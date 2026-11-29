@@ -114,8 +114,8 @@ Compare the original draft receipt and target ID with the mutable draft. Keep th
 a partial upload, rerun `just release-stage` from the same clean checkout and handoff directory. It confirms already uploaded assets and resumes
 missing entries. A competing draft, changed asset ID, changed bytes or additional asset requires reconciliation.
 
-For an interrupted benchmark dispatch, inspect the original request journal and the workflow history for this tag.
-Open the existing run and compare its inputs to the retained transfer. An uncertain request or conflicting inventory requires reconciliation before another dispatch.
+Repeat `just release-benchmarks "$TAG"` to print the original run URL from its retained request and verified run ID.
+If GitHub's response was lost, inspect the request journal and workflow history for the tag. Reconcile the run's inputs with the retained transfer before another dispatch.
 Once the complete transfer is retained and required checks pass, [review the draft](RELEASING.md#4-review-the-draft).
 
 ## Recover GitHub publication

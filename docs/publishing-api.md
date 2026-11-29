@@ -176,9 +176,10 @@ decision in `reviewed-ci.json` and publication revalidates it. [Reusing CI evide
 Point the signed native policy `tooling/release-evidence.toml` at the CI jobs that produced the original
 Cargo archive or Python distributions. Configure `tooling/draft-receipt.toml` for the original tag-push
 draft preparation workflow and its receipt artifact. Enable immutable GitHub releases. Set the package,
-repository, required checks and attachments in the publishing configuration. Install the appropriate
-[Cargo workflow](../src/research_repo_tools/templates/publish-crates.yml) or
-[Python workflow](../src/research_repo_tools/templates/publish-python.yml).
+repository, required checks and attachments in the publishing configuration. The default event policy looks for the
+Cargo template at `.github/workflows/publish-crates.yml` and the Python template at `.github/workflows/publish.yml`.
+If you install the workflow under another name, set `event-policy` to a policy that names the installed workflow.
+[Cargo template](../src/research_repo_tools/templates/publish-crates.yml) · [Python template](../src/research_repo_tools/templates/publish-python.yml)
 
 If the package manifest is below the checkout root, set `path-in-vcs` in the native evidence policy.
 For a Cargo crate at `crate/Cargo.toml`, set `path-in-vcs = "crate"` and enable `release_cargo` in the consumer Justfile.
@@ -188,10 +189,12 @@ Release metadata uses the selected package alongside the repository's root chang
 
 The staged registry workflow requires a signing job and the `cargo-archive` or `python-distributions` guarantee for the configured package.
 For PyPI, obtain evidence that binds the wheel and sdist to `https://pypi.org` before tagging.
-The Python template passes the verified distribution artifact ID and its upload deadline to
-the approved publisher. The deadline uses the original run's maximum age and the evidence
-artifact's expiration. After approval and download, the job checks the clock immediately before
-uploading the same retained bytes. If approval took too long, the job stops before contacting PyPI.
+The Python template passes the verified distribution artifact ID, upload deadline and original published-event
+run ID and attempt to the approved publisher. The workflow requests 31 days of distribution retention to cover GitHub's
+30-day approval window and the subsequent download. Repository and organization retention limits can shorten availability.
+After approval and download, the publisher uses read-only Actions access to confirm that the release event is still on its
+successful first attempt. It checks the signed deadline immediately before uploading the retained bytes. That deadline is
+the earlier of the original validation run's maximum age and the evidence artifact's expiration.
 Standalone verification also supports signed source checks and separately approved Python destinations.
 [Verifying release evidence](VERIFYING_RELEASE_EVIDENCE.md)
 

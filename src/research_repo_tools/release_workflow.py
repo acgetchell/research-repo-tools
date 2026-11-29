@@ -143,12 +143,14 @@ def _benchmark_files(settings: Config, state: Path, name: str, tag: str) -> dict
 
     owner = _owner(state)
     name = relative_path(name.replace("{tag}", tag))
-    if "/" in name or name in {"policy.json", "acceptance.json", "run.json", "evidence.json"}:
+    if "/" in name or name.casefold() in {"policy.json", "acceptance.json", "run.json", "evidence.json"}:
         raise ValueError("benchmark asset must be a distinct filename")
     for source in ("run.json", "evidence.json"):
         _retain(state / source, _read(owner / source, 256 << 20))
-    publish_publication(plan_candidate_archive(state, "run.json", "evidence.json", "policy.json", "acceptance.json", name))
-    return {item: _read(state / item, 256 << 20) for item in (name, "policy.json", "acceptance.json")}
+    # A public attachment name must never choose a path in the local handoff.
+    archive = "benchmark.tar.gz"
+    publish_publication(plan_candidate_archive(state, "run.json", "evidence.json", "policy.json", "acceptance.json", archive))
+    return {name: _read(state / archive, 256 << 20), **{item: _read(state / item, 256 << 20) for item in ("policy.json", "acceptance.json")}}
 
 
 def _collect(settings: Config, tag: str, commit: str, state: Path) -> tuple[ReleaseTarget, dict[str, bytes]]:
@@ -318,6 +320,7 @@ def add_commands(release) -> None:
         if action in {"check-dispatch", "event-receipt"}:
             command.add_argument("--output", type=Path, required=action == "event-receipt")
             if action == "check-dispatch":
+                command.add_argument("--github-output", type=Path, help="export the authenticated release run ID and attempt for the approved Python upload")
                 command.add_argument(
                     "--print-upload-deadline", action="store_true", help="print the final eligible Unix microsecond for the verified Python distributions"
                 )

@@ -333,8 +333,7 @@ def test_workflow_template_keeps_authentication_and_native_upload_in_approved_jo
     assert "cargo package --no-verify --locked" in steps[auth - 2]["run"]
     assert steps[auth + 1]["env"]["CARGO_REGISTRY_TOKEN"] == "${{ steps.auth.outputs.token }}"
     assert "cargo publish --locked --no-verify --registry crates-io" in steps[auth + 1]["run"]
-    assert "!cancelled()" in steps[auth + 2]["if"]
-    assert "steps.auth.outcome == 'success'" in steps[auth + 2]["if"]
+    assert steps[auth + 2]["if"] == "${{ !cancelled() && steps.auth.outcome == 'success' }}"
     assert 'release verify "$RELEASE_TAG" --attempts 7 --interval 10 --require-crate-asset --publication-only' in steps[auth + 2]["run"]
     assert "continue-on-error" not in steps[auth + 1]
     for job in (verify, publish):

@@ -188,7 +188,32 @@ def benchmarks(settings: Config, target: ReleaseTarget, state: Path, config: dic
     if Path(workflow).name != workflow:
         raise ValueError("benchmark workflow must be a workflow filename")
     transfer = _read(state / "transfer.json", 1024 * 1024)
-    _dispatch(settings, target, workflow, {"tag": target.tag, "transfer": transfer.decode(), "digest": sha256(transfer)}, state / "benchmark-dispatch.json")
+    inputs = {"tag": target.tag, "transfer": transfer.decode(), "digest": sha256(transfer)}
+    journal = state / "benchmark-dispatch.json"
+    if journal.exists():
+        request = _read(journal, 1024 * 1024)
+        receipt = journal.with_suffix(".run.json")
+        if not receipt.is_file() or parse_release_json(request) != {"ref": target.tag, "inputs": inputs}:
+            raise ValueError(f"benchmark dispatch outcome is uncertain; reconcile the original run with the request at {journal}")
+        saved = _object(parse_release_json(_read(receipt, 1024)), "benchmark dispatch receipt", {"run", "request_sha256"})
+        identifier = _integer(saved["run"], "original benchmark dispatch ID")
+        if saved["request_sha256"] != sha256(request):
+            raise ValueError("benchmark dispatch receipt differs from the retained request")
+        run = _object(api(f"actions/runs/{identifier}", repository=target.repository), "original benchmark run")
+        path = f".github/workflows/{workflow}"
+        if (
+            _integer(run.get("id"), "benchmark run ID") != identifier
+            or _integer(run.get("run_attempt"), "benchmark run attempt") != 1
+            or run.get("event") != "workflow_dispatch"
+            or run.get("head_sha") != target.commit
+            or run.get("head_branch") != target.tag
+            or run.get("path") not in (path, f"{path}@{target.tag}", f"{path}@refs/tags/{target.tag}")
+            or _object(run.get("repository"), "benchmark run repository").get("full_name") != target.repository
+        ):
+            raise ValueError("benchmark workflow run differs from the original dispatch")
+        print(f"Inspect the original benchmark run at https://github.com/{target.repository}/actions/runs/{identifier}")
+        return
+    _dispatch(settings, target, workflow, inputs, journal)
 
 
 def _recover_dispatch_receipt(target: ReleaseTarget, run: dict[str, Any], inputs: dict[str, Any]) -> None:
@@ -366,6 +391,7 @@ def _verify_hosted(settings: Config, args: argparse.Namespace) -> int | None:
     fields = {"run", "attempt", "artifact", "digest", "transfer"}
     fields.update(("acceptance", "acquisition", "publication") if policy.benchmark_asset else ("native",))
     proof = _object(parse_release_json(selected), "registry dispatch proof", fields)
+    selection = _event_selection(proof)
     digest = _digest(proof.get("transfer"), "reviewed transfer digest")
     release = verify_published_inventory(settings.root, target, transfer, transfer_sha256=digest)
     archive = None
@@ -394,13 +420,18 @@ def _verify_hosted(settings: Config, args: argparse.Namespace) -> int | None:
         _, recheck_event = _receive_event(
             policy,
             target,
-            _event_selection(proof),
+            selection,
             partial(api, repository=target.repository),
         )
         check_reviewed_release(settings, target.tag, target=target, require_crate_asset=publishing.registry == "crates-io")
         files = _native_files(settings, target, release, proof.get("native"), archive)
     if args.output is not None and publishing.registry != "pypi":
         raise ValueError("distribution output requires a Python release")
+    if args.github_output is not None:
+        if args.output is None or args.github_output.resolve().is_relative_to(args.output.resolve()) or not args.github_output.is_file():
+            raise ValueError("the Actions command file must exist outside the verified Python distributions")
+        if selection.run >= 10**19:
+            raise ValueError("published release run ID exceeds the Actions output limit")
     deadline = None
     if args.print_upload_deadline:
         from research_repo_tools.release_evidence import _verified_upload_deadline
@@ -418,4 +449,9 @@ def _verify_hosted(settings: Config, args: argparse.Namespace) -> int | None:
                 (stage / name).write_bytes(data)
         verify_published_inventory(settings.root, target, transfer, transfer_sha256=digest)
         recheck_event()
+    if args.github_output is not None:
+        from research_repo_tools.ci import export_environment
+
+        values = {"published_run_id": str(selection.run), "published_run_attempt": str(selection.attempt)}
+        export_environment(args.github_output, tuple(values), environment=values)
     return deadline

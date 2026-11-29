@@ -1677,6 +1677,38 @@ class TestPythonDistributionEvidence(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "kind"):
             read_package_info(self.root, kind="unknown")  # ty: ignore[invalid-argument-type]  Exercise untyped callers.
 
+    def test_selected_package_manifest_stays_inside_the_supplied_checkout(self):
+        checkout = self.root / "checkout"
+        package = checkout / "package"
+        outside = self.root / "outside"
+        spelling = self.root / "checkout-alias"
+        package.mkdir(parents=True)
+        outside.mkdir()
+        for source in (package, outside):
+            (source / "Cargo.toml").write_bytes(b'[package]\nname="example"\nversion="1.2.3"\n')
+            (source / "pyproject.toml").write_bytes(b'[project]\nname="example"\nversion="1.2.3"\n')
+        for link, target in ((spelling, checkout), (checkout / "escaped", outside)):
+            if os.name == "nt":
+                subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(target)], check=True, capture_output=True, timeout=30)
+            else:
+                link.symlink_to(target, target_is_directory=True)
+            self.assertTrue(link.samefile(target))
+        with contextlib.chdir(self.root):
+            for kind in ("cargo", "python"):
+                with self.subTest(kind=kind):
+                    self.assertEqual(
+                        read_package_info(Path("checkout-alias/package"), kind=kind, checkout=Path("checkout-alias")), PackageInfo("example", "1.2.3")
+                    )
+                    with self.assertRaisesRegex(ValueError, "repository-contained"):
+                        read_package_info(Path("checkout-alias/escaped"), kind=kind, checkout=Path("checkout-alias"))
+        if os.name != "nt":
+            # File links can also redirect a literal Cargo version before workspace lookup.
+            (package / "Cargo.toml").unlink()
+            (package / "Cargo.toml").symlink_to(outside / "Cargo.toml")
+            self.assertTrue((package / "Cargo.toml").samefile(outside / "Cargo.toml"))
+            with self.assertRaisesRegex(ValueError, "repository-contained"):
+                read_package_info(package, checkout=checkout)
+
     def test_policy_rejects_implicit_identity_unsafe_inventory_and_destination(self):
         assert PYTHON.distributions is not None
         for changes in (

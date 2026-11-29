@@ -3367,6 +3367,11 @@ sys.exit(status)
                 files = release_workflow._benchmark_files(settings, state, "fixture-{tag}.tar.gz", tag)
                 self.assertEqual(set(files), {"policy.json", "acceptance.json", f"fixture-{tag}.tar.gz"})
                 self.assertEqual(hashlib.sha256(files[f"fixture-{tag}.tar.gz"]).hexdigest(), json.loads(accepted)["archive_sha256"])
+                reviewed_digest = state / "reviewed.sha256"
+                reviewed_digest.write_bytes(b"original transfer digest\n")
+                renamed = release_workflow._benchmark_files(settings, state, reviewed_digest.name, tag)
+                self.assertEqual(renamed[reviewed_digest.name], files[f"fixture-{tag}.tar.gz"])
+                self.assertEqual(reviewed_digest.read_bytes(), b"original transfer digest\n")
 
     def test_candidate_retention_uses_two_fresh_checks_and_preserves_originals_on_failure(self):
         from research_repo_tools.candidate_reuse import retain_candidate_release
@@ -3888,7 +3893,7 @@ sys.exit(status)
         from research_repo_tools.registry import RegistryVersion
         from research_repo_tools.release_assets import GitHubRelease, serialize_release_target
         from research_repo_tools.release_evidence import create_evidence_manifest, verify_release_evidence
-        from research_repo_tools.release_interfaces import load_published_event_policy
+        from research_repo_tools.release_interfaces import _read_candidate_input, load_published_event_policy
         from tests.fixtures.receipts import Provider as EventProvider
         from tests.fixtures.receipts import TagPushPolicy
         from tests.fixtures.release_evidence import Provider as NativeProvider
@@ -4049,13 +4054,30 @@ sys.exit(status)
             "tools.json",
         ]
         before = self.log.read_bytes()
+        policy_files = {path: path.read_bytes() for path in (owner / "event.toml", owner / "evidence.toml")}
+        replaced = False
+
+        def replace_policies_after_capture(path, *, limit):
+            nonlocal replaced
+            data = _read_candidate_input(path, limit=limit)
+            if path == owner / "transfer.json" and not replaced:
+                for policy_path in policy_files:
+                    policy_path.write_bytes(b"schema = 99\n")
+                replaced = True
+            return data
 
         def replace_caller_archive_after_native_verification(*args, **kwargs):
             accepted = verify_candidate_release(*args, **kwargs)
             (owner / crate).write_bytes(b"another packaging run")
+            for policy_path, original in policy_files.items():
+                self.assertEqual(policy_path.read_bytes(), b"schema = 99\n")
+                policy_path.write_bytes(original)
             return accepted
 
-        with patch("research_repo_tools.candidate_reuse.verify_candidate_release", side_effect=replace_caller_archive_after_native_verification):
+        with (
+            patch("research_repo_tools.candidate_reuse.verify_candidate_release", side_effect=replace_caller_archive_after_native_verification),
+            patch("research_repo_tools.release_interfaces._read_candidate_input", side_effect=replace_policies_after_capture),
+        ):
             self.assertEqual(main(cmd), 0)
         self.assertEqual((owner / crate).read_bytes(), b"another packaging run")
         (owner / crate).write_bytes(payloads[crate])

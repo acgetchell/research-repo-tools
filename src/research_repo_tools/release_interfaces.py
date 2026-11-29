@@ -77,10 +77,14 @@ def _workflow_jobs(jobs: object) -> tuple[list[tuple[str, tuple[str, ...]]], lis
 
 def load_published_event_policy(path: Path) -> PublishedEventPolicy:
     """Load the trusted published-event workflow identity, hosted gates and receipt format."""
+    return _parse_published_event_policy(path.read_bytes())
+
+
+def _parse_published_event_policy(payload: bytes) -> PublishedEventPolicy:
     from research_repo_tools.published_event import PublishedEventPolicy
 
     raw = _document(
-        path.read_bytes(),
+        payload,
         {"repository", "workflow", "workflow-name", "jobs"},
         {"artifact-prefix", "receipt-member", "display-title", "benchmark-asset", "acceptance-asset", "policy-asset"},
     )
@@ -691,7 +695,7 @@ def _run_published_event(args: argparse.Namespace, settings: Config) -> None:
     _validate_distinct_paths(paths)
     inputs = {path: _read_candidate_input(path, limit=1024 * 1024) for path in paths}
     target = parse_release_target(inputs[args.target])
-    policy = load_published_event_policy(configuration)
+    policy = _parse_published_event_policy(inputs[configuration])
     if args.operation == "published-event":
         selection = PublishedEventSelection(args.run_id, args.attempt, args.artifact_id, args.artifact_digest)
         verify_published_event(policy, target, selection, partial(api, repository=target.repository))
@@ -706,7 +710,7 @@ def _run_published_event(args: argparse.Namespace, settings: Config) -> None:
             target,
             inputs[args.transfer],
             proof,
-            load_evidence_policy(args.native_policy),
+            _parse_evidence_policy(inputs[args.native_policy]),
             reproduced_archive=args.reproduced_archive,
             reproduced_tools=tools,
         )

@@ -249,6 +249,45 @@ class TestReleaseStaging(unittest.TestCase):
                 _dispatch(settings, self.target, "publish.yml", {"tag": TAG}, self.journal)
             self.assertEqual(send.call_count, 1)
 
+    def test_benchmark_retry_identifies_the_original_run_and_sends_one_request(self):
+        from research_repo_tools.registry_dispatch import benchmarks
+
+        settings = config.parse({}, root=self.root)
+        options = {"benchmark-workflow": "benchmark.yml"}
+        transfer = self.root / "transfer.json"
+        transfer.write_bytes(b'{"selected":"original"}\n')
+        run = {
+            "id": 31,
+            "run_attempt": 1,
+            "event": "workflow_dispatch",
+            "head_sha": self.target.commit,
+            "head_branch": TAG,
+            "path": ".github/workflows/benchmark.yml",
+            "repository": {"full_name": self.target.repository},
+        }
+        response = subprocess.CompletedProcess([], 0, b'{"workflow_run_id":31}', b"")
+        with (
+            patch("research_repo_tools.registry_dispatch.run_command_bytes", return_value=response) as send,
+            patch("research_repo_tools.registry_dispatch.api", return_value=run) as read,
+        ):
+            benchmarks(settings, self.target, self.root, options)
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                benchmarks(settings, self.target, self.root, options)
+            self.assertIn("/actions/runs/31", output.getvalue())
+            read.assert_called_once_with("actions/runs/31", repository=self.target.repository)
+            with patch.dict(run, run_attempt=2), self.assertRaisesRegex(ValueError, "differs from the original"):
+                benchmarks(settings, self.target, self.root, options)
+            with self.assertRaisesRegex(ValueError, "differs from the original"):
+                benchmarks(settings, self.target, self.root, {"benchmark-workflow": "other.yml"})
+            transfer.write_bytes(b'{"selected":"different"}\n')
+            with self.assertRaisesRegex(ValueError, "uncertain"):
+                benchmarks(settings, self.target, self.root, options)
+            (self.root / "benchmark-dispatch.run.json").unlink()
+            transfer.write_bytes(b'{"selected":"original"}\n')
+            with self.assertRaisesRegex(ValueError, "uncertain"):
+                benchmarks(settings, self.target, self.root, options)
+            self.assertEqual(send.call_count, 1)
+
     def test_oversize_dispatch_stops_before_claiming_the_journal(self):
         from research_repo_tools.registry_dispatch import _dispatch
 

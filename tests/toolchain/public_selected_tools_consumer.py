@@ -27,8 +27,9 @@ from research_repo_tools.toolchain_config import RUSTUP_VERSION, BinaryTool, exe
 class SelectedTools:
     """Inert installer/process boundary; all selection and verification stays real."""
 
-    def __init__(self, root):
+    def __init__(self, root, *, workflow_manifest=None):
         self.root = root
+        self.workflow_manifest = workflow_manifest
         self.plan = toolchain_config.load(config.load(root=root))
         self.runtime = toolchain.Runtime(self.plan)
         self.calls = []
@@ -84,17 +85,19 @@ class SelectedTools:
             return subprocess.CompletedProcess([], status, "", "")
         if path == executable(self.runtime.rustup.parent, "cargo") and args[0] in {"fetch", "package", "publish"}:
             assert "--locked" in args
-            manifest = Path(kwargs["cwd"]) / args[args.index("--manifest-path") + 1]
-            assert manifest == self.root / os.environ["FIXTURE_CARGO_MANIFEST"]
-            assert tomllib.loads(manifest.read_text(encoding="utf-8"))["package"]["name"] == "sample"
+            assert kwargs["env"]["SDKROOT"] == "native fixture"
+            assert kwargs["env"]["CARGO_HOME"] == str(self.runtime.manager / "cargo")
+            if self.workflow_manifest is not None:
+                manifest = Path(kwargs["cwd"]) / args[args.index("--manifest-path") + 1]
+                assert manifest == self.workflow_manifest
+                assert tomllib.loads(manifest.read_text(encoding="utf-8"))["package"]["name"] == "sample"
+                if args[0] != "fetch":
+                    assert args[args.index("--package") + 1] == "sample"
             if args[0] == "fetch":
                 assert "--package" not in args and "CARGO_REGISTRY_TOKEN" not in kwargs["env"]
                 return subprocess.CompletedProcess([], 0, "", "")
-            assert args[args.index("--package") + 1] == "sample"
             if args[0] == "publish":
                 assert args[args.index("--registry") + 1] == "crates-io"
-            assert kwargs["env"]["SDKROOT"] == "native fixture"
-            assert kwargs["env"]["CARGO_HOME"] == str(self.runtime.manager / "cargo")
             if "--target-dir" in args:
                 assert "CARGO_REGISTRY_TOKEN" not in kwargs["env"]
                 target = Path(args[args.index("--target-dir") + 1]) / "package"
@@ -331,6 +334,7 @@ def cargo_workflow_fixture(arguments):
         return
     if arguments[:1] == ["venv"]:
         assert arguments == ["venv", "--managed-python", (runner / "release-tools").as_posix()]
+        (runner / "release-tools/bin").mkdir(parents=True)
         return
     if arguments[:2] == ["pip", "install"]:
         assert arguments[2:] == [
@@ -345,14 +349,16 @@ def cargo_workflow_fixture(arguments):
             (runner / "tooling.txt").as_posix(),
         ]
         assert (runner / "tooling.txt").read_bytes() == b"fixture wheel hashes"
+        (runner / "release-tools/bin/research-repo-tools").touch()
         return
     if arguments[:1] == ["direct"]:
+        assert (runner / "release-tools/bin/research-repo-tools").is_file(), "direct calls require the installed external verifier"
         assert Path(os.environ["GITHUB_PATH"]).read_text(encoding="utf-8").strip().replace(chr(92), "/") == (runner / "release-tools/bin").as_posix()
         request = arguments[1:]
     else:
         assert arguments[:4] == ["run", "--locked", "--no-sync", "research-repo-tools"]
         request = arguments[4:]
-    fixture = SelectedTools(root)
+    fixture = SelectedTools(root, workflow_manifest=root / os.environ["FIXTURE_CARGO_MANIFEST"])
     fixture.fail = "publish" if os.environ.get("FIXTURE_UPLOAD_TIMEOUT") else None
     sha = "a" * 40
     retained_crate = b"fixture crate bytes"

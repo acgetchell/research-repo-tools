@@ -5,6 +5,7 @@ import io
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import tomllib
 import unittest
@@ -111,6 +112,14 @@ class TestReleaseConsumer(unittest.TestCase):
                     (crate / "src").mkdir(parents=True)
                     (crate / "src/lib.rs").write_bytes(b"")
                     (crate / "Cargo.toml").write_bytes(f'[package]\nname="{name}"\n{version}\nedition="2021"\n'.encode())
+                (owner / "crates/ordinary.txt").write_bytes(b"an ordinary file matched by the members glob")
+                independent = owner / "crates/independent"
+                support = independent / "support"
+                (support / "src").mkdir(parents=True)
+                (support / "src/lib.rs").write_bytes(b"")
+                (support / "Cargo.toml").write_bytes(b'[package]\nname="support"\nversion.workspace=true\nedition="2021"\n')
+                with (independent / "Cargo.toml").open("ab") as stream:
+                    stream.write(b'[dependencies]\nsupport={path="support"}\n')
                 subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=owner, capture_output=True, check=True, timeout=30)
                 lock = owner / "Cargo.lock"
                 original = lock.read_bytes()
@@ -128,7 +137,8 @@ class TestReleaseConsumer(unittest.TestCase):
                 self.assertNotIn((selected if inherited else manifest).relative_to(root), edits)
                 apply_release(plan)
                 versions = {entry["name"]: entry["version"] for entry in tomllib.loads(lock.read_text(encoding="utf-8"))["package"]}
-                self.assertEqual(versions, {"example": "1.2.4", "peer": "1.2.4" if inherited else "1.2.3", "independent": "0.9.0"})
+                shared = "1.2.4" if inherited else "1.2.3"
+                self.assertEqual(versions, {"example": "1.2.4", "peer": shared, "independent": "0.9.0", "support": shared})
                 resolved = subprocess.run(
                     ["cargo", "metadata", "--locked", "--offline", "--format-version", "1"], cwd=selected.parent, capture_output=True, check=True, timeout=30
                 )
@@ -210,6 +220,39 @@ class TestReleaseConsumer(unittest.TestCase):
             self.assertEqual({edit.path for edit in plan.edits}, {Path("workspace/Cargo.toml"), Path("workspace/Cargo.lock")})
             apply_release(plan)
             subprocess.run(["cargo", "metadata", "--locked", "--offline", "--format-version", "1"], cwd=selected, capture_output=True, check=True, timeout=30)
+
+    def test_selected_python_member_updates_its_workspace_lock(self) -> None:
+        owner = self.root / "python"
+        member = owner / "packages" / "app"
+        member.mkdir(parents=True)
+        (owner / "pyproject.toml").write_bytes(b'[tool.uv.workspace]\nmembers=["packages/*"]\n')
+        env = {**os.environ, "UV_CACHE_DIR": str(self.root / "cache"), "UV_PYTHON_DOWNLOADS": "never"}
+        for directory, name, version in ((member, "Example.App", "1.2.3"), (owner / "packages" / "other", "other", "0.9.0")):
+            directory.mkdir(exist_ok=True)
+            (directory / "pyproject.toml").write_bytes(
+                f'[project]\nname="{name}"\nversion="{version}"\nrequires-python=">=3.11"\n[tool.uv]\npackage=true\n'.encode()
+            )
+        lock_cmd = ["uv", "lock", "--offline", "--python", sys.executable]
+        subprocess.run(lock_cmd, cwd=member, env=env, capture_output=True, check=True, timeout=60)
+        self.assertFalse((member / "uv.lock").exists())
+        lock = owner / "uv.lock"
+        original = lock.read_bytes()
+        entries = tomllib.loads(original.decode())["package"]
+        self.assertIn({"name": "example-app", "version": "1.2.3", "source": {"editable": "packages/app"}}, entries)
+        policy = ReleasePolicy(package_path="python/packages/app", package_kind="python")
+        lock.write_bytes(original.replace(b'"1.2.3"', b'"0.8.0"'))
+        self.assertFalse(check_release(self.root, policy=policy).ok)
+        lock.write_bytes(original.replace(b'editable = "packages/app"', b'editable = "elsewhere"'))
+        with self.assertRaisesRegex(ValueError, "exactly one.*found 0"):
+            check_release(self.root, policy=policy)
+        lock.write_bytes(original)
+        unrelated = (self.root / "uv.lock").read_bytes()
+        plan = plan_release(self.root, "v1.2.4", policy=policy, previous_tag="v1.2.3")
+        self.assertIn(Path("python/uv.lock"), {edit.path for edit in plan.edits})
+        apply_release(plan)
+        self.assertEqual(lock.read_bytes(), original.replace(b'"1.2.3"', b'"1.2.4"'))
+        self.assertEqual((self.root / "uv.lock").read_bytes(), unrelated)
+        subprocess.run([*lock_cmd, "--check"], cwd=member, env=env, capture_output=True, check=True, timeout=60)
 
     def test_release_package_path_requires_a_string(self) -> None:
         for invalid in (None, False, 0, []):

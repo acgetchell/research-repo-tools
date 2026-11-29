@@ -883,14 +883,18 @@ def test_split_signed_release_workflow_stages_reviews_and_publishes_original_fil
     monkeypatch.setenv("GITHUB_REF", f"refs/tags/{TAG}")
     monkeypatch.setenv("GITHUB_SHA", commit)
     output = tmp_path / "approved-distributions"
-    arguments = ["--root", str(root), "release", "workflow", "check-dispatch", "--output", str(output)]
+    actions_output = tmp_path / "actions-output"
+    actions_output.write_bytes(b"")
+    arguments = ["--root", str(root), "release", "workflow", "check-dispatch", "--output", str(output), "--github-output", str(actions_output)]
     protected = False
     assert cli.main(arguments) == 1
     assert "protected default branch" in capsys.readouterr().err
     assert not output.exists()
+    assert actions_output.read_bytes() == b""
     protected = True
     assert cli.main(arguments) == 0, capsys.readouterr()
     assert {p.name: p.read_bytes() for p in output.iterdir()} == remote["contents"]
+    assert actions_output.read_bytes() == b"published_run_id=101\npublished_run_attempt=1\n"
     for change in ({"signer": {**selection["signer"], "ref": "refs/heads/other"}}, {"run": {**selection["run"], "run_attempt": True}}, {"schema": "other"}):
         with pytest.raises(ValueError, match="original signed Python distribution selection changed"):
             registry_dispatch._native_files(settings, target, immutable, {**selection, **change}, None)
@@ -1551,8 +1555,17 @@ def test_workflows_preserve_native_gates_and_promote_without_rebuilding():
                 assert "if" not in step
     final = publish["jobs"]["publish"]
     assert final["needs"] == "verify" and final["environment"]["name"] == "pypi"
-    assert final["permissions"] == {"id-token": "write"}
-    assert len(final["steps"]) == 2 and final["steps"][1]["uses"].startswith("pypa/gh-action-pypi-publish@")
+    assert final["permissions"] == {"actions": "read", "id-token": "write"}
+    download, recheck, upload = final["steps"]
+    assert download["with"]["artifact-ids"] == "${{ needs.verify.outputs.artifact-id }}"
+    assert upload["uses"].startswith("pypa/gh-action-pypi-publish@")
+    template = yaml.load((ROOT / "src/research_repo_tools/templates/publish-python.yml").read_bytes(), Loader=yaml.BaseLoader)
+    assert recheck == template["jobs"]["publish"]["steps"][1]
+    verify = publish["jobs"]["verify"]
+    for key in ("published-run-id", "published-run-attempt"):
+        assert verify["outputs"][key] == template["jobs"]["verify"]["outputs"][key]
+    assert '--github-output "$GITHUB_OUTPUT"' in next(step["run"] for step in verify["steps"] if step.get("id") == "verify")
+    assert int(next(step["with"]["retention-days"] for step in verify["steps"] if step.get("id") == "distributions")) > 30
 
 
 def test_preparation_wait_covers_the_producer_critical_path_and_leaves_promotion_time():
