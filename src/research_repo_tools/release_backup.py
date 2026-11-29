@@ -1,13 +1,12 @@
 """Accept original signed CI artifact ZIPs for one clean pre-tag release commit."""
 
 import hashlib
+import ntpath
 import tempfile
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 from typing import Any
-
-from packaging.utils import canonicalize_name
 
 from research_repo_tools import release_validation
 from research_repo_tools._git_checkout import _in_checkout
@@ -17,16 +16,24 @@ from research_repo_tools.files import _directory_target, _sync_directory_tree
 from research_repo_tools.release_validation import ArtifactBackup, parse_release_json
 
 
+def handoff_directory(root: Path, repository: str, tag: str) -> Path:
+    """Return the tag directory for a GitHub owner and repository, preserving RRT's original handoffs."""
+    owner, name = release_validation._repository(repository).lower().split("/")
+    # GitHub identifiers can be Windows device names or end with a dot. The
+    # escape prefix cannot occur in a validated repository identifier.
+    parts = (name,) if f"{owner}/{name}" == release_validation.REPOSITORY else (owner, name)
+    components = [f"%{part.encode('ascii').hex()}" if ntpath.isreserved(part) else part for part in parts]
+    tag = release_validation._stable_tag(tag)
+    checkout = root.resolve(strict=True)
+    directory = _directory_target(checkout.parent.joinpath("release-handoffs", *components, tag))
+    if _in_checkout(directory, checkout):
+        raise ValueError("retain the release handoff outside the release checkout")
+    return directory
+
+
 def evidence_directory(root: Path, repository: str, tag: str, commit: str) -> Path:
     """Return the external commit-specific directory shared by acceptance and staging."""
-    repository_name = release_validation._repository(repository).split("/")[1]
-    tag = release_validation._stable_tag(tag)
-    commit = release_validation._commit(commit)
-    checkout = root.resolve(strict=True)
-    directory = _directory_target(checkout.parent / "release-handoffs" / repository_name / tag / commit / "evidence")
-    if _in_checkout(directory, checkout):
-        raise ValueError("retain pre-tag evidence outside the release checkout")
-    return directory
+    return _directory_target(handoff_directory(root, repository, tag) / release_validation._commit(commit) / "evidence")
 
 
 def _record(path: Path) -> bytes:
@@ -148,10 +155,7 @@ def accept_native_evidence(
     if policy.signing_job is None:
         raise ValueError("pre-tag acceptance requires signed CI evidence")
     publishing = _settings(settings)
-    observed, expected = publishing.package, policy.package
-    if publishing.registry == "pypi":
-        observed, expected = canonicalize_name(observed), canonicalize_name(expected)
-    if publishing.repository != policy.validation.repository or observed != expected:
+    if publishing.repository != policy.validation.repository or not publishing.matches_package(policy.package):
         raise ValueError("pre-tag evidence policy differs from the configured publishing identity")
     version = read_package_info(settings.root / policy.path_in_vcs, kind=policy.package_kind).version
     commit = resolve_revision(settings.root, "HEAD")

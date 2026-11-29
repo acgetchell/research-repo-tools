@@ -7,6 +7,7 @@ import http.client
 import io
 import json
 import os
+import re
 import runpy
 import shutil
 import socket
@@ -659,6 +660,24 @@ class TestSources(unittest.TestCase):
         self.assertEqual(verified.artifacts[0].sha256, DIGEST)
         self.assertEqual(provider.calls, [PYTHON_API])
 
+    def test_simple_api_versions_gate_both_metadata_formats(self) -> None:
+        source = dependency_sources.IndexedRelease("python", "sample-pkg", "1.2.3", "test", "https://index.example/simple", ("files.pythonhosted.org",))
+        page = source.url + "/sample-pkg/"
+        filename = PYTHON_URL.rsplit("/", 1)[1]
+        anchor = f'<a href="{PYTHON_URL}#sha256={DIGEST}">{filename}</a>'
+        upload = {"filename": filename, "url": PYTHON_URL, "hashes": {"sha256": DIGEST}}
+        for version in (None, "1.4", "2.0", "1.2a1"):
+            meta = {} if version is None else {"meta": {"api-version": version}}
+            header = "" if version is None else f'<meta name="pypi:repository-version" content="{version}">'
+            for payload in ((header + anchor).encode(), json.dumps({"name": "sample-pkg", "files": [upload]} | meta).encode()):
+                with self.subTest(version=version, format=payload[:1]):
+                    self.provider.responses[page] = payload
+                    if version in (None, "1.4"):
+                        self.assertEqual(verify_source(source, provider=self.provider).artifacts[0].sha256, DIGEST)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "unsupported Simple API version"):
+                            verify_source(source, provider=self.provider)
+
     def test_floating_competing_and_unsupported_selectors_fail_before_lookup(self) -> None:
         baseline = {"ecosystem": "cargo", "package": "sample-crate", "github": "example/upstream", "commit": COMMIT}
         for changes in (
@@ -968,6 +987,13 @@ class TestSourceWorkflows(unittest.TestCase):
             )
             self.assertEqual(download.call_count, 1)
             self.assertEqual(download.call_args.args, (cuda_url,))
+            for path in (policy, manifest, lock):
+                with self.subTest(equivalent_url=path.name):
+                    original = path.read_bytes()
+                    alternate = index.replace("download.pytorch.org", "DOWNLOAD.PYTORCH.ORG:443") + "/"
+                    path.write_bytes(original.replace(index.encode(), alternate.encode()))
+                    self.assertEqual(check_dependency_policy(self.root, provider=self.provider), observed)
+                    path.write_bytes(original)
             installed = site / "torch/__init__.py"
             installed.write_bytes(b"changed after installation")
             with self.assertRaisesRegex(ValueError, "installed or isolated runtime bytes differ"):
@@ -975,6 +1001,7 @@ class TestSourceWorkflows(unittest.TestCase):
         for path, old, new, diagnostic in (
             (policy, host, "unapproved.example", "supported registry URL"),
             (manifest, index, "https://example.test/whl/cu134", "explicit release index policy"),
+            (manifest, index, index + "/other", "explicit release index policy"),
             (manifest, "explicit=true", "explicit=false", "explicit release index policy"),
             (manifest, "sys_platform != 'darwin'", "sys_platform == 'linux'", "marker differs"),
             (manifest, 'index="pytorch-cu134"', 'git="https://example.test/torch"', "permits only an index"),
@@ -983,6 +1010,7 @@ class TestSourceWorkflows(unittest.TestCase):
             (lock, version, "2.15.0+cu130", "authorized release index pin"),
             (lock, "sys_platform != 'darwin'", "sys_platform == 'darwin'", "authorized source marker"),
             (lock, hashlib.sha256(artifacts[cuda_url]).hexdigest(), "d" * 64, "differs from published registry bytes"),
+            (lock, hashlib.sha256(artifacts[cuda_url]).hexdigest(), "invalid", rf"pytorch-cu134.*{re.escape(host)}.*SHA-256.*size if present"),
             (lock, "wheels=[{url=", "wheels=[{size=1,url=", "differs from published registry bytes"),
         ):
             original = path.read_bytes()
@@ -992,6 +1020,11 @@ class TestSourceWorkflows(unittest.TestCase):
             with self.subTest(path=path.name, old=old, new=new), self.assertRaisesRegex(ValueError, diagnostic):
                 check_dependency_policy(self.root, provider=self.provider)
             path.write_bytes(original)
+        original = policy.read_bytes()
+        policy.write_bytes(original + b"\n" + pins[1].replace("sys_platform != 'darwin'", "sys_platform == 'win32'").encode())
+        with self.assertRaisesRegex(ValueError, "combined marker"):
+            load_policy(self.root)
+        policy.write_bytes(original)
         page = index + "/torch/"
         document = json.loads(self.provider.responses[page])
         for changes, diagnostic in (
@@ -1914,7 +1947,8 @@ class TestSourceWorkflows(unittest.TestCase):
         marker.unlink()
         cache_file = self.root / ".uv-cache" / "entry"
         cache_file.parent.mkdir()
-        cache_file.write_bytes(b"cache entry created after planning")
+        original_cache = b"cache entry created after planning"
+        cache_file.write_bytes(original_cache)
         real_replace = files._replace_path
         attempts = 0
 
@@ -1928,7 +1962,7 @@ class TestSourceWorkflows(unittest.TestCase):
         with patch.object(files, "_replace_path", side_effect=fail_second):
             with self.assertRaisesRegex(OSError, "publication failed"):
                 apply_source(plan, provider=self.provider)
-        self.assertEqual(self.snapshot(), original | {".uv-cache/entry": cache_file.read_bytes()})
+        self.assertEqual(self.snapshot(), original | {".uv-cache/entry": original_cache})
         cache_file.write_bytes(b"updated cache entry")
         apply_source(plan, provider=self.provider)
         self.assertIn(COMMIT.encode(), (self.root / "uv.lock").read_bytes())

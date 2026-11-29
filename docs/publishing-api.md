@@ -182,8 +182,13 @@ The optional keys `native-policy`, `draft-receipt-policy` and `event-policy` sel
 policy files. The benchmark workflow receives the reviewed tag, staging transfer and digest. Set
 `RRT_RELEASE_ACQUISITION` to the absolute directory holding the original `run.json`, `evidence.json`,
 `policy.json`, `publication.json`, `acquisition.sha256` and `publication.sha256`. The default
-is `../release-handoffs/REPOSITORY/TAG/acquisition`. The commit-specific handoff beside it contains the
+is `../release-handoffs/OWNER/REPOSITORY/TAG/acquisition`. Run `just release-status` to see the exact
+commit-specific directory, including its portable spelling for Windows-reserved names. The handoff contains the
 native selection, staging journal, completed transfer and reviewed SHA-256. Keep that directory for retries.
+
+Registry and benchmark dispatches send the transfer and its verification data as workflow inputs. If the
+serialized inputs exceed GitHub's 65,535-character limit, the command stops before recording
+or sending a dispatch. [GitHub workflow dispatch inputs](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#providing-inputs)
 
 ## Reviewing a published release before registry approval
 
@@ -313,7 +318,6 @@ with `just release-upload "$TAG"`. A failed verification with a skipped publishe
 `just release-upload "$TAG" "$FAILED_RUN_ID"` after correcting the cause. An ambiguous dispatch leaves
 its serialized request in the commit-scoped handoff. Inspect the workflow history for that tag and
 commit before making another request.
-
 
 The bounded alternative review included the upstream command and registry
 interfaces, [cargo-release's publication configuration](https://github.com/crate-ci/cargo-release/blob/main/docs/reference.md),

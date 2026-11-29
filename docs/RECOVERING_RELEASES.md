@@ -190,7 +190,7 @@ git fetch origin main &&
 ```
 
 This selects the PR's merge commit and leaves your local `main` where it is.
-Resume [main CI verification](RELEASING.md#1-synchronize-main-and-wait-for-ci), then
+Keep that commit checked out and skip main synchronization. Resume at [inspect CI at the merge commit](RELEASING.md#inspect-ci-at-the-merge-commit), then
 [accept the original evidence](RELEASING.md#2-accept-the-evidence-and-push-the-annotated-tag).
 
 ## Inspect the original runs

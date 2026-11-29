@@ -44,6 +44,8 @@ class DependencyProject:
             raise ValueError("index-sources requires Python index release declarations")
         if len({(s.package, s.marker) for s in sources}) != len(sources):
             raise ValueError("a Python package and source marker must select exactly one index")
+        if len({(s.package, s.url, s.version) for s in sources}) != len(sources):
+            raise ValueError("declare each package, index URL and version once using a combined marker")
         if len({(s.index, s.url) for s in sources}) != len({s.index for s in sources}):
             raise ValueError("a Python index name cannot select multiple URLs")
         object.__setattr__(self, "index_sources", sources)

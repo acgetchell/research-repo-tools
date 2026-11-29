@@ -32,7 +32,7 @@ from research_repo_tools._dependency_probe import MAX_NATIVE_BYTES, inspect_inst
 from research_repo_tools._git_checkout import _in_checkout
 from research_repo_tools._venv_config import isolated_configuration
 from research_repo_tools.dependency_progress import DependencyProgress, report, reporting
-from research_repo_tools.dependency_sources import IndexedRelease, RegistryRelease, VerifiedSource
+from research_repo_tools.dependency_sources import IndexedRelease, RegistryRelease, VerifiedSource, locked_artifact_requirements, locked_index_url
 from research_repo_tools.evidence import _load_json, deterministic_json, sha256
 from research_repo_tools.release_policy import dependency_names
 
@@ -175,7 +175,7 @@ def _artifacts(locked: dict[str, Any], *, require_sdist: bool = True, index: Ind
             or re.fullmatch(r"sha256:[0-9a-f]{64}", digest) is None
             or ((index is None or "size" in artifact) and (type(size) is not int or size <= 0))
         ):
-            raise ValueError("locked artifact requires unique PyPI URL, SHA-256 and positive byte size")
+            raise ValueError(locked_artifact_requirements(index))
         seen.add(url)
     return artifacts
 
@@ -334,7 +334,7 @@ def _published_wheel(
     from research_repo_tools import registry
 
     index = verified.source if verified is not None and isinstance(verified.source, IndexedRelease) else None
-    if index is not None and locked.get("source") not in ({"registry": index.url}, {"registry": index.url + "/"}):
+    if index is not None and locked_index_url(locked.get("source")) != index.url:
         raise ValueError(f"{name}: verified index source differs from the lock")
     artifacts = _artifacts(locked, require_sdist=require_sdist, index=index)
     if verified is None:

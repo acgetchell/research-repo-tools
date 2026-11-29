@@ -140,5 +140,5 @@ If interrupted, rerun against the same tag and captured release. Once verified, 
 
 Inspect the merged PR, including its base branch and full merge SHA, and compare the SHA with `git rev-parse HEAD`.
 If `main` has advanced, fetch `origin/main` and use a clean detached checkout of that verified merge SHA.
-Resume [main CI verification](RELEASING.md#1-synchronize-main-and-wait-for-ci), then
+Keep that commit checked out and skip main synchronization. Resume at [inspect CI at the merge commit](RELEASING.md#inspect-ci-at-the-merge-commit), then
 [accept the original evidence](RELEASING.md#2-accept-the-evidence-and-push-the-annotated-tag).

@@ -626,6 +626,28 @@ class TestEvidenceInterfaces(unittest.TestCase):
             str(self.command_file),
         ]
 
+    def test_sibling_forks_keep_independent_handoffs_for_the_same_commit_and_tag(self):
+        from research_repo_tools.release_backup import evidence_directory
+
+        fork = self.root / "second checkout"
+        fork.mkdir()
+        tag = "v1.2.3"
+        external = self.root / "release-handoffs"
+        upstream = evidence_directory(self.checkout, "example/package", tag, COMMIT)
+        downstream = evidence_directory(fork, "fork/package", tag, COMMIT)
+        self.assertEqual(upstream, external / "example" / "package" / tag / COMMIT / "evidence")
+        self.assertEqual(downstream, external / "fork" / "package" / tag / COMMIT / "evidence")
+        for path in (upstream, downstream):
+            path.mkdir(parents=True)
+        self.assertEqual(evidence_directory(fork, "EXAMPLE/Package", tag, COMMIT), upstream)
+        self.assertEqual(
+            evidence_directory(self.checkout, release_validation.REPOSITORY, tag, COMMIT),
+            external / "research-repo-tools" / tag / COMMIT / "evidence",
+        )
+        portable = evidence_directory(fork, "con/package.", tag, COMMIT)
+        portable.mkdir(parents=True)
+        self.assertEqual(portable, external / "%636f6e" / "%7061636b6167652e" / tag / COMMIT / "evidence")
+
     def test_pre_tag_cargo_backup_replays_signed_zip_and_rejects_drift(self):
         from research_repo_tools import config
         from research_repo_tools.release_backup import accept_native_evidence, evidence_directory, require_tag_evidence

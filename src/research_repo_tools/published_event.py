@@ -37,7 +37,11 @@ _RECEIPT_LIMIT = 65_536
 
 @dataclass(frozen=True, slots=True)
 class PublishedEventSelection:
-    """Original release-event run and independently selected GitHub artifact identity."""
+    """Original release-event run and independently selected GitHub artifact identity.
+
+    A later rerun invalidates an existing selection, including one verified before
+    the rerun. Verification requires GitHub's current run to remain on attempt one.
+    """
 
     run: int
     attempt: int

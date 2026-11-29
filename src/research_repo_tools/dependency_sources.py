@@ -72,6 +72,25 @@ def exact_version(ecosystem: Ecosystem, value: object, *, local: bool = False) -
     return value
 
 
+def index_url(value: object) -> str:
+    """Validate and normalize a Simple index URL without changing its path."""
+    from research_repo_tools.registry import pypi_destination
+
+    parsed = urlsplit(pypi_destination(string(value, "index URL").removesuffix("/")))
+    authority = parsed.netloc.lower()
+    if parsed.port == 443:
+        authority = authority.rsplit(":", 1)[0]
+    return parsed._replace(netloc=authority).geturl()
+
+
+def locked_index_url(value: object) -> str:
+    """Require the lock to name only the selected registry."""
+    origin = table(value, "locked index source")
+    if set(origin) != {"registry"}:
+        raise ValueError("locked Python source differs from the authorized release index pin")
+    return index_url(origin["registry"])
+
+
 def relative_directory(value: object, *, patterns: bool = False) -> str:
     """Require a normalized portable directory without traversal components."""
     if not isinstance(value, str):
@@ -109,7 +128,7 @@ class IndexedRelease(RegistryRelease):
             raise ValueError("alternate index sources require a named Python index")
         object.__setattr__(self, "package", package_name("python", self.package))
         exact_version("python", self.version, local=True)
-        object.__setattr__(self, "url", pypi_destination(string(self.url, "index URL").removesuffix("/")))
+        object.__setattr__(self, "url", index_url(self.url))
         if isinstance(self.artifact_hosts, (str, bytes)) or not self.artifact_hosts:
             raise ValueError("index source requires an explicit list of authorized artifact hosts")
         hosts = tuple(self.artifact_hosts)
@@ -122,6 +141,13 @@ class IndexedRelease(RegistryRelease):
         object.__setattr__(self, "artifact_hosts", tuple(sorted(hosts)))
         if self.marker is not None:
             object.__setattr__(self, "marker", str(Marker(string(self.marker, "source marker"))))
+
+
+def locked_artifact_requirements(index: IndexedRelease | None) -> str:
+    """Describe the selected registry's lockfile requirements on a validation error."""
+    if index is None:
+        return "locked artifact requires a unique PyPI URL, SHA-256 and positive byte size"
+    return f"locked artifact from index {index.index} requires a unique HTTPS URL on {', '.join(index.artifact_hosts)}, SHA-256 and a positive byte size if present"
 
 
 @dataclass(frozen=True, slots=True)

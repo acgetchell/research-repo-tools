@@ -25,6 +25,7 @@ from research_repo_tools.release_assets import ReleaseTarget
 from research_repo_tools.release_evidence import EvidencePolicy, PythonDistributionPolicy, create_evidence_manifest
 from research_repo_tools.release_receipts import TagPushPolicy
 from research_repo_tools.release_validation import ValidationPolicy
+from tests.fixture_environment import git_environment
 from tests.fixtures.receipts import Provider as ReceiptProvider
 from tests.fixtures.release_evidence import Provider as EvidenceProvider
 from tests.fixtures.release_evidence import interface_policy
@@ -168,7 +169,7 @@ def project(work, *, cargo, tool_files):
     command(root, "git", "remote", "add", "origin", str(remote))
     release = {
         "registry": "crates-io" if cargo else "pypi",
-        "package": "sample",
+        "package": "sample" if cargo else "Sample",
         "repository": REPOSITORY,
         "required-checks": [{"name": "ci", "app-id": 7}],
         "required-assets": [CRATE] if cargo else [WHEEL, SDIST],
@@ -333,10 +334,12 @@ class RegistryProvider:
         return self.files[url.removeprefix(prefix)]
 
 
+@unittest.skipIf(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", "Git mutations disabled by local policy")
 class TestMaintainerWorkflow(unittest.TestCase):
     def exercise(self, work, *, cargo):
         from unittest.mock import patch
 
+        self.enterContext(patch.dict(os.environ, git_environment(), clear=True))
         tool_files = {TOOL_WHEEL: fixture_wheel(TOOL, VERSION, "py3-none-any"), TOOL_SDIST: b"locked source"} if cargo else {}
         root, native, draft_policy = project(work, cargo=cargo, tool_files=tool_files)
         commit = command(root, "git", "rev-parse", "HEAD")
@@ -398,8 +401,8 @@ class TestMaintainerWorkflow(unittest.TestCase):
 
         run = subprocess.run
         with contextlib.ExitStack() as stack:
-            if cargo:
-                site = bootstrap_verifier(root, work, tool_files)
+            site = bootstrap_verifier(root, work, tool_files) if cargo else None
+            if site is not None:
                 self.assertFalse((root / ".venv").exists())
                 stack.enter_context(patch.object(sys, "path", [str(site), *sys.path]))
             bindings = {
@@ -417,7 +420,7 @@ class TestMaintainerWorkflow(unittest.TestCase):
             for name, method in bindings.items():
                 stack.enter_context(patch(name, side_effect=method))
             cli_command("release", "evidence", "accept")
-            state = work / "release-handoffs" / "project" / TAG / commit
+            state = work / "release-handoffs" / "example" / "project" / TAG / commit
             selection = (state / "evidence" / "selection.json").read_bytes()
             self.assertFalse(command(root, "git", "tag", "--list"))
             cli_command("changelog", "tag", TAG)
@@ -465,7 +468,7 @@ class TestMaintainerWorkflow(unittest.TestCase):
             dispatch_file.write_bytes(deterministic_json({"inputs": request["inputs"]}))
             with patch.dict(os.environ, {**env, "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_EVENT_PATH": str(dispatch_file), "GITHUB_RUN_ID": "301"}):
                 options = ["--target-dir", str(work / "dist")] if cargo else ["--output", str(work / "approved")]
-                if cargo:
+                if site is not None:
                     module = site / "workflow_tool" / "__init__.py"
                     original = module.read_bytes()
                     module.write_bytes(b"changed after installation\n")

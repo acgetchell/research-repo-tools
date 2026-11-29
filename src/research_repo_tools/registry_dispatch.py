@@ -1,6 +1,7 @@
 """Dispatch one reviewed registry deployment and recover its original approval run."""
 
 import argparse
+import json
 import os
 from dataclasses import asdict
 from functools import partial
@@ -118,7 +119,11 @@ def _retryable(target: ReleaseTarget, history: list[dict[str, Any]], failed_run:
 
 
 def _dispatch(settings: Config, target: ReleaseTarget, workflow: str, inputs: dict[str, str], journal: Path) -> None:
-    request = deterministic_json({"ref": target.tag, "inputs": inputs})
+    # Measure the serialized inputs exactly as they will appear in the POST.
+    serialized = json.dumps(inputs, ensure_ascii=False, separators=(",", ":"))
+    if len(serialized) > 65_535:
+        raise ValueError("workflow dispatch inputs exceed GitHub's 65,535-character limit")
+    request = json.dumps({"ref": target.tag, "inputs": inputs}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     # Claim before sending. An interrupted request may already have launched a run.
     # Reconcile the provider history before an operator clears a failed claim.
     try:
@@ -211,7 +216,12 @@ def _native_files(settings: Config, target: ReleaseTarget, release: GitHubReleas
         policy = load_evidence_policy(settings.path(_configuration(settings).get("native-policy", "tooling/release-evidence.toml")))
         publishing = _settings(settings)
         required = "cargo-archive" if publishing.registry == "crates-io" else "python-distributions"
-        if (policy.validation.repository, policy.package, policy.guarantee) != (target.repository, publishing.package, required) or policy.signing_job is None:
+        if (
+            policy.validation.repository != target.repository
+            or not publishing.matches_package(policy.package)
+            or policy.guarantee != required
+            or policy.signing_job is None
+        ):
             raise ValueError("dispatch requires signed native package evidence matching the configured repository and registry")
         if policy.distributions is not None and policy.distributions.index_url != "https://pypi.org":
             raise ValueError("Python dispatch requires evidence for the configured PyPI destination")

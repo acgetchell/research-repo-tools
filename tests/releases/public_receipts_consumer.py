@@ -90,7 +90,7 @@ class TestDraftReceipts(unittest.TestCase):
             replace(selection, attempt=2)
 
     def test_published_event_rechecks_provider_identity_after_receipt_download(self):
-        for source in ("workflow", "job", "receipt", "digest"):
+        for source in ("workflow", "rerun", "job", "receipt", "digest"):
             provider, policy, selection, receipt = self.published()
             if source == "workflow":
 
@@ -99,6 +99,8 @@ class TestDraftReceipts(unittest.TestCase):
                     provider.run["workflow_id"] = provider.workflow["id"]
 
                 provider.after_download = change_ids
+            elif source == "rerun":
+                provider.after_download = lambda: provider.run.update(run_attempt=2)
             elif source == "job":
                 provider.after_download = lambda: provider.jobs[0].update(id=99)
             elif source == "digest":

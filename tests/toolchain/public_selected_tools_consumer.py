@@ -407,6 +407,7 @@ def cargo_workflow_fixture(arguments):
 
 
 class TestCargoWorkflowShell(unittest.TestCase):
+    @unittest.skipIf(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", "disposable Git mutations disabled")
     def test_exact_checkout_dry_run_archive_matches_immutable_release(self):
         from research_repo_tools.release_publishing import _compare_crate
 
@@ -423,7 +424,10 @@ class TestCargoWorkflowShell(unittest.TestCase):
                 b'[tool.research-repo-tools.publishing]\nregistry="crates-io"\npackage="sample"\nrepository="example/package"\n'
                 b'required-checks=[{name="native", app-id=15368}]\n'
             )
-            env = {**os.environ, "CARGO_HOME": str(base / "cache"), "CARGO_REGISTRIES_FIXTURE_INDEX": index.as_uri()}
+            support = runpy.run_path(str(Path(__file__).resolve().parents[1] / "fixture_environment.py"))
+            env = support["git_environment"](support["cargo_environment"](base / "cache"))
+            env["CARGO_REGISTRIES_FIXTURE_INDEX"] = index.as_uri()
+            self.enterContext(patch.dict(os.environ, env, clear=True))
 
             def run(cwd, *command):
                 return subprocess.run(command, cwd=cwd, env=env, check=True, capture_output=True, text=True, encoding="utf-8", timeout=120).stdout.strip()

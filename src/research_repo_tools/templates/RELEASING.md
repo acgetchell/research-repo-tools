@@ -93,6 +93,8 @@ Record the local gate results and release tracker in the PR. Wait for all requir
 git switch main && git pull --ff-only origin main
 ```
 
+#### Inspect CI at the merge commit
+
 Open the CI run for the push to `main` at the release PR's merge commit. Wait for the complete successful attempt, including signing, native
 platforms and required security results. Verify its full SHA against `git rev-parse HEAD`.
 [Check out the release commit](RECOVERING_RELEASES.md#check-out-the-release-commit).
@@ -104,7 +106,7 @@ just release-evidence
 ```
 
 Check the commit, workflow run, attempt, signer and artifact identities. Keep the exact ZIPs with `selection.json` and `acceptance.json` in
-`../release-handoffs/<repository>/<tag>/<commit>/evidence/`. When benchmarks are enabled, confirm the selection and acceptance refer to the
+`../release-handoffs/<owner>/<repository>/<tag>/<commit>/evidence/`. When benchmarks are enabled, confirm the selection and acceptance refer to the
 original acquisition and reviewed native run.
 [Recover the original signed evidence](RECOVERING_RELEASES.md#recover-the-original-signed-evidence).
 

@@ -25,6 +25,9 @@ from research_repo_tools.dependency_sources import (
     SourceProvider,
     VerifiedSource,
     exact_version,
+    index_url,
+    locked_artifact_requirements,
+    locked_index_url,
     package_name,
     string,
     table,
@@ -160,7 +163,7 @@ def _index_declarations(uv: dict[str, object], project: DependencyProject) -> se
     allowed = {(source.index, source.url) for source in project.index_sources}
     declared = set()
     for entry in _records(uv.get("index", []), "uv indexes"):
-        identity = (string(entry.get("name"), "index name"), string(entry.get("url"), "index URL").removesuffix("/"))
+        identity = (string(entry.get("name"), "index name"), index_url(entry.get("url")))
         if set(entry) != {"name", "url", "explicit"} or entry.get("explicit") is not True or identity not in allowed or identity in declared:
             raise ValueError("uv index differs from the explicit release index policy")
         declared.add(identity)
@@ -289,20 +292,21 @@ def inspect_project(checkout: Path, project: DependencyProject, *, release: bool
     helper_packages = {(name, version) for name, version, _ in owned} if owner else set()
     for item in _records(lock.get("package"), "locked packages"):
         name = package_name(project.ecosystem, string(item.get("name"), "locked name"))
-        version = exact_version(project.ecosystem, item.get("version"), local=any(pin.package == name for pin in project.index_sources))
+        pins = tuple(pin for pin in project.index_sources if pin.package == name)
+        version = exact_version(project.ecosystem, item.get("version"), local=bool(pins))
         source = item.get("source")
+        if pins:
+            source = {"registry": locked_index_url(source)}
         key = (name, version, repr(source))
         if key in seen:
             raise ValueError("duplicate locked package identity")
         seen.add(key)
         if project.ecosystem == "python":
             origin = table(source, "uv locked source")
-            pins = tuple(pin for pin in project.index_sources if pin.package == name)
             indexed = None
             if pins:
-                registry = origin.get("registry")
-                index_pins = [pin for pin in pins if isinstance(registry, str) and registry.removesuffix("/") == pin.url and pin.version == version]
-                if set(origin) != {"registry"} or len(index_pins) != 1:
+                index_pins = [pin for pin in pins if pin.url == origin["registry"] and pin.version == version]
+                if len(index_pins) != 1:
                     raise ValueError("locked Python source or version differs from the authorized release index pin")
                 indexed = index_pins[0]
                 if len(pins) > 1:
@@ -330,7 +334,7 @@ def inspect_project(checkout: Path, project: DependencyProject, *, release: bool
                         or re.fullmatch(r"sha256:[0-9a-f]{64}", digest) is None
                         or ((indexed is None or "size" in artifact) and (type(size) is not int or size <= 0))
                     ):
-                        raise ValueError("uv locked artifacts require URL, SHA-256 and positive size")
+                        raise ValueError(locked_artifact_requirements(indexed))
                     artifacts.append((url, digest[7:], size if isinstance(size, int) else None))
                 if not artifacts or len(set(artifacts)) != len(artifacts) or len({a[0] for a in artifacts}) != len(artifacts):
                     raise ValueError("uv locked artifacts are missing or ambiguous")

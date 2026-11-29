@@ -814,7 +814,8 @@ In `pyproject.toml`, declare the same named `[[tool.uv.index]]` with `explicit =
 and select it for `torch` under `[tool.uv.sources]`. For conditional sources,
 add `marker` to each policy entry and its uv source mapping. Give each supported
 variant its exact index, local version label if applicable, and permitted artifact
-hosts. Every locked variant of a selected package must match an explicit pin.
+hosts. When several platforms use the same version from the same index, declare
+it once with a combined marker. Every locked variant of a selected package must match an explicit pin.
 Other packages continue to use PyPI. [Release verification and limits](dependency-provenance-api.md#registry-and-lock-verification)
 
 The first `release-owned` directory identifies the package being released;

@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import Literal, cast
 from urllib.parse import quote, urlsplit
 
+from packaging.utils import canonicalize_name
+
 from research_repo_tools.evidence import _load_json
 from research_repo_tools.process import run_git_command, run_safe_command
 from research_repo_tools.registry import RegistryVersion, identity, wait_for_version
@@ -99,6 +101,12 @@ class PublishingSettings:
             reused = {RequiredCheck(name, self.reuse.app_id) for name, _ in self.reuse.validation.required_steps}
             if self.reuse.validation.repository != self.repository or not reused < set(self.required_checks):
                 raise ValueError("reuse must cover a strict subset of required checks in this repository; retain exact-commit package checks")
+
+    def matches_package(self, name: str | None) -> bool:
+        """Compare package names using the destination registry's identity rules."""
+        if self.registry == "pypi" and name is not None:
+            return canonicalize_name(self.package) == canonicalize_name(name)
+        return self.package == name
 
 
 def parse_publishing(data: dict[str, object]) -> PublishingSettings:
@@ -196,7 +204,7 @@ def check_metadata(config: Config, tag: str, *, previous_tag: str | None = None)
     package = release_metadata.read_package_info(config.root)
     if package.version != version:
         raise ValueError(f"tag {tag} does not match package version {package.version!r}")
-    if config.publishing is not None and package.name != config.publishing.package:
+    if config.publishing is not None and not config.publishing.matches_package(package.name):
         raise ValueError("manifest package differs from publishing.package")
     if release_metadata.check(config.root, policy=replace(config.release, final_changelog=True), previous_tag=previous_tag):
         raise ValueError("release metadata validation failed")

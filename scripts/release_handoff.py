@@ -17,13 +17,13 @@ from research_repo_tools._diagnostics import format_exception_diagnostics
 from research_repo_tools._git_checkout import READ_ONLY_OPTIONS, git_context
 from research_repo_tools.files import _publish_new_file
 from research_repo_tools.process import run_command_bytes
-from research_repo_tools.release_backup import _distribution_selection, accept_distribution_evidence
+from research_repo_tools.release_backup import _distribution_selection, accept_distribution_evidence, handoff_directory
 from research_repo_tools.release_summary import render_distribution_summary
 from research_repo_tools.release_validation import REPOSITORY, api, redact_release_diagnostic
 
 
 def _handoff_directory(root: Path, tag: str) -> Path:
-    return root.parent / "release-handoffs" / "research-repo-tools" / release_assets._stable_tag(tag)
+    return handoff_directory(root, REPOSITORY, tag)
 
 
 def _target_path(root: Path, tag: str, commit: str) -> Path:

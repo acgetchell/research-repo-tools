@@ -1,5 +1,6 @@
 """Inert Simple repository metadata for explicitly authorized Python releases."""
 
+import re
 from html.parser import HTMLParser
 from pathlib import PurePosixPath
 from typing import override
@@ -15,6 +16,11 @@ from research_repo_tools.evidence import _load_json
 _LIMIT = 1024 * 1024
 
 
+def _require_api_version(value: object) -> None:
+    if not isinstance(value, str) or re.fullmatch(r"0*1\.[0-9]+", value) is None:
+        raise ValueError("unsupported Simple API version: expected a 1.x repository")
+
+
 class _SimpleLinks(HTMLParser):
     """Read Simple HTML anchors, preserving the filename and presence of data-yanked."""
 
@@ -28,6 +34,11 @@ class _SimpleLinks(HTMLParser):
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag == "base":
             raise ValueError("Simple index base URL overrides are unsupported")
+        if tag == "meta" and any(key == "name" and (value or "").lower() == "pypi:repository-version" for key, value in attrs):
+            metadata = dict(attrs)
+            if len(metadata) != len(attrs):
+                raise ValueError("ambiguous Simple API version declaration")
+            _require_api_version(metadata.get("content"))
         if tag == "a":
             attributes = dict(attrs)
             if self.anchor is not None or len(attributes) != len(attrs):
@@ -57,6 +68,7 @@ def index_wheels(source: IndexedRelease, provider: SourceProvider | None) -> tup
         raise ValueError("Simple index metadata exceeds its byte limit")
     if payload.lstrip().startswith(b"{"):
         document = table(_load_json(payload, "Simple metadata"), "Simple metadata")
+        _require_api_version(table(document.get("meta", {}), "Simple metadata version").get("api-version", "1.0"))
         files = document.get("files")
         if package_name("python", string(document.get("name"), "Simple project")) != source.package or not isinstance(files, list):
             raise ValueError("Simple project identity or file list differs")

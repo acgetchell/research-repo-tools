@@ -234,6 +234,21 @@ class TestReleaseStaging(unittest.TestCase):
             self.assertIn("trusted transfer", error.getvalue())
             self.assertEqual(publish.call_count, 1)
 
+    def test_oversize_dispatch_stops_before_claiming_the_journal(self):
+        from research_repo_tools.registry_dispatch import _dispatch
+
+        settings = config.parse({}, root=self.root)
+        inputs: dict[str, str] = {"transfer": "é" * (65_535 - len('{"transfer":""}'))}
+        with patch("research_repo_tools.registry_dispatch.run_command_bytes", return_value=subprocess.CompletedProcess([], 0, b"", b"")) as send:
+            with self.assertRaisesRegex(ValueError, "65,535-character"):
+                _dispatch(settings, self.target, "publish.yml", {"transfer": inputs["transfer"] + "x"}, self.journal)
+            self.assertFalse(self.journal.exists())
+            send.assert_not_called()
+            _dispatch(settings, self.target, "publish.yml", inputs, self.journal)
+            posted = send.call_args.kwargs["input"]
+            self.assertEqual(json.loads(posted), {"ref": TAG, "inputs": inputs})
+            self.assertEqual(self.journal.read_bytes(), posted)
+
     def test_independent_dispatch_verifies_the_complete_published_inventory(self):
         transfer = self.stage()
         digest = hashlib.sha256(transfer).hexdigest()
