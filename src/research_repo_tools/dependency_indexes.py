@@ -1,5 +1,6 @@
 """Inert Simple repository metadata for explicitly authorized Python releases."""
 
+import binascii
 import re
 from html.parser import HTMLParser
 from pathlib import PurePosixPath
@@ -21,6 +22,16 @@ def _api_minor_version(value: object) -> int:
     if not isinstance(value, str) or re.fullmatch(r"0*1\.[0-9]+", value) is None:
         raise ValueError("unsupported Simple API version: expected a 1.x repository")
     return int(value.partition(".")[2])
+
+
+def _digest_bytes(value: object) -> bytes | None:
+    """Decode a nonempty Simple API hexadecimal digest, preserving strict ASCII syntax."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return binascii.unhexlify(value)
+    except ValueError:
+        return None
 
 
 class _SimpleLinks(HTMLParser):
@@ -112,13 +123,17 @@ def index_wheels(source: IndexedRelease, provider: SourceProvider | None) -> tup
         url, fragment = urldefrag(urljoin(page, href))
         if fragment:
             algorithm, separator, checksum = fragment.partition("=")
-            if not separator or not re.fullmatch(r"[a-z0-9_]+", algorithm) or not re.fullmatch(r"[0-9a-f]+", checksum) or hashes.get(algorithm) != checksum:
+            digest = _digest_bytes(checksum)
+            if not separator or not re.fullmatch(r"[a-z0-9_]+", algorithm) or digest is None or digest != _digest_bytes(hashes.get(algorithm)):
                 raise ValueError("Simple index URL hash fragment differs from the declared file hashes")
         if any(c.isspace() or ord(c) < 32 for c in href):
             raise ValueError("Simple index artifact URL contains whitespace or control characters")
         if not is_json and unquote(PurePosixPath(urlsplit(url).path).name) != filename:
             raise ValueError("Simple index filename differs from the artifact URL")
-        result.append(Artifact(filename, url, string(hashes.get("sha256"), "Simple wheel SHA-256"), size, source))
+        sha256 = _digest_bytes(hashes.get("sha256"))
+        if sha256 is None or len(sha256) != 32:
+            raise ValueError("Simple wheel SHA-256 must contain 64 hexadecimal digits")
+        result.append(Artifact(filename, url, sha256.hex(), size, source))
     if not result or len({item.filename for item in result}) != len(result) or len({item.url for item in result}) != len(result):
         raise ValueError("Simple index has no unambiguous wheels for the selected package and version")
     return tuple(result)

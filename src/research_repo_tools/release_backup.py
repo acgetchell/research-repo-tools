@@ -93,10 +93,17 @@ def _accept(
             raise ValueError("pre-tag evidence destination changed")
         try:
             candidate.rename(directory)
-        except OSError:
+        except OSError as rename_error:
             # Concurrent acceptance may win the rename. Only identical verified
             # contents in that immutable, nonempty directory constitute success.
-            if not directory.is_dir() or _directory_target(directory) != directory or verify_directory(directory, replay=True) != result:
+            if not directory.is_dir():
+                raise
+            try:
+                matches = _directory_target(directory) == directory and verify_directory(directory, replay=True) == result
+            except Exception as replay_error:
+                replay_error.add_note(f"Could not publish pre-tag evidence to {directory}: {rename_error}")
+                raise
+            if not matches:
                 raise
         return result
 

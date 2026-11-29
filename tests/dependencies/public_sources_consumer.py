@@ -682,7 +682,7 @@ class TestSources(unittest.TestCase):
         source = dependency_sources.IndexedRelease("python", "sample-pkg", "1.2.3", "test", "https://index.example/simple", ("files.pythonhosted.org",))
         page = source.url + "/sample-pkg/"
         filename = PYTHON_URL.rsplit("/", 1)[1]
-        wheel = f'<a href="{PYTHON_URL}#sha256={DIGEST}">{filename}</a>'
+        wheel = f'<a href="{PYTHON_URL}#sha256={DIGEST.upper()}">{filename}</a>'
         self.provider.responses[page] = ('<a id="top"></a><a id="intro">Introduction</a>' + wheel).encode()
         (artifact,) = verify_source(source, provider=self.provider).artifacts
         self.assertEqual((artifact.filename, artifact.sha256, artifact.size), (filename, DIGEST, None))
@@ -713,8 +713,16 @@ class TestSources(unittest.TestCase):
         hashes = {"sha256": DIGEST, "sha512": "c" * 128}
         for href, declared, error in (
             (PYTHON_URL + "#sha256=" + DIGEST, hashes, None),
+            (PYTHON_URL, {"sha256": DIGEST.upper()}, None),
+            (PYTHON_URL + "#sha256=" + DIGEST, {"sha256": DIGEST.upper()}, None),
+            (PYTHON_URL + "#sha256=" + DIGEST.upper(), hashes, None),
             (PYTHON_URL + "#sha512=" + hashes["sha512"], hashes, None),
+            (PYTHON_URL + "#sha512=" + hashes["sha512"].upper(), hashes, None),
             (PYTHON_URL + "#sha256=" + "a" * 64, hashes, "fragment differs"),
+            (PYTHON_URL + "#sha256=" + "A" * 64, {"sha256": DIGEST.upper()}, "fragment differs"),
+            (PYTHON_URL + "#sha256=" + "Z" * 64, {"sha256": "Z" * 64}, "fragment differs"),
+            (PYTHON_URL, {"sha256": "B" * 62}, "Simple wheel SHA-256"),
+            (PYTHON_URL, {"sha256": "BB " * 32}, "Simple wheel SHA-256"),
             (PYTHON_URL + "#sha256=" + DIGEST, {}, "fragment differs"),
             (PYTHON_URL + "#sha512=" + hashes["sha512"], {"sha512": hashes["sha512"]}, "Simple wheel SHA-256"),
             (PYTHON_URL + "?mirror=1#sha256=" + DIGEST, hashes, "supported registry URL"),
@@ -1012,7 +1020,7 @@ class TestSourceWorkflows(unittest.TestCase):
                 {
                     "meta": {"api-version": "1.0"},
                     "name": "torch",
-                    "files": [{"filename": filename, "url": url, "hashes": {"sha256": digest}, "size": len(payload), "yanked": False}],
+                    "files": [{"filename": filename, "url": url, "hashes": {"sha256": digest.upper()}, "size": len(payload), "yanked": False}],
                 },
             )
             manifest_sources.append(f'{{index="pytorch-{build}", marker="{marker}"}}')
@@ -1101,6 +1109,7 @@ class TestSourceWorkflows(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "installed or isolated runtime bytes differ"):
                     check_dependency_policy(self.root, provider=self.provider)
         cuda_package = next(package for package in packages if f'source={{registry="{index}"}}' in package)
+        cuda_digest = hashlib.sha256(artifacts[cuda_url]).hexdigest()
         for path, old, new, diagnostic in (
             (policy, host, "unapproved.example", "supported registry URL"),
             (manifest, index, "https://example.test/whl/cu134", "explicit release index policy"),
@@ -1112,8 +1121,9 @@ class TestSourceWorkflows(unittest.TestCase):
             (lock, index, "https://pypi.org/simple", "authorized release index pin"),
             (lock, cuda_package, cuda_package.replace(f'\nversion="{version}"\n', '\nversion="2.15.0+cu130"\n'), "authorized release index pin"),
             (lock, "sys_platform != 'darwin'", "sys_platform == 'darwin'", "authorized source marker"),
-            (lock, hashlib.sha256(artifacts[cuda_url]).hexdigest(), "d" * 64, "differs from published registry bytes"),
-            (lock, hashlib.sha256(artifacts[cuda_url]).hexdigest(), "invalid", rf"pytorch-cu134.*{re.escape(host)}.*SHA-256.*size if present"),
+            (lock, cuda_digest, "d" * 64, "differs from published registry bytes"),
+            (lock, cuda_digest, "invalid", rf"pytorch-cu134.*{re.escape(host)}.*SHA-256.*size if present"),
+            (lock, cuda_digest, cuda_digest.upper(), rf"pytorch-cu134.*{re.escape(host)}.*SHA-256.*size if present"),
             (lock, "wheels=[{url=", "wheels=[{size=1,url=", "differs from published registry bytes"),
         ):
             original = path.read_bytes()

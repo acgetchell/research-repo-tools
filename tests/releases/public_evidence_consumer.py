@@ -706,8 +706,24 @@ class TestEvidenceInterfaces(unittest.TestCase):
             self.assertFalse(directory.exists())
             override_policy.rmdir()
             override_policy.write_bytes(original_policy)
-            with contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(cli.run(cli.parser().parse_args(["release", "evidence", "accept", "tooling/custom.toml"]), settings), 0)
+            accept = cli.parser().parse_args(["release", "evidence", "accept", "tooling/custom.toml"])
+
+            def competing_rename(candidate, destination):
+                self.assertEqual(destination, directory)
+                shutil.copytree(candidate, destination, ignore=omitted)
+                raise FileExistsError("competing evidence directory won the rename")
+
+            omitted = shutil.ignore_patterns("acceptance.json")
+            with patch.object(Path, "rename", competing_rename), self.assertRaises(ValueError) as conflict:
+                cli.run(accept, settings)
+            self.assertIn("competing evidence directory won the rename", str(conflict.exception))
+            self.assertIn(f"incomplete or invalid accepted release evidence: {directory / 'acceptance.json'}", str(conflict.exception))
+            self.assertEqual((directory / "42.zip").read_bytes(), provider.payload)
+            directory.rename(self.root / "incomplete competing evidence")
+
+            omitted = None
+            with patch.object(Path, "rename", competing_rename), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.run(accept, settings), 0)
             enrolled = {path.name: path.read_bytes() for path in directory.iterdir()}
             self.assertEqual(enrolled["42.zip"], provider.payload)
             record = json.loads(enrolled["selection.json"])

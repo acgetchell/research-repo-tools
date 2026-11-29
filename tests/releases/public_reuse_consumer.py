@@ -501,7 +501,8 @@ class TestReuseConsumer(unittest.TestCase):
             settings = self.settings(checkout)
             target = ReleaseTarget(release.repository, release.tag, release.identifier, RELEASE)
             state = evidence_directory(checkout, target.repository, target.tag, target.commit).parent
-            state.mkdir(parents=True)
+            (state / "evidence").mkdir(parents=True)
+            (state / "evidence" / "selection.json").write_bytes(b"{}\n")
             (state / "reviewed-ci.json").write_bytes(saved)
             payload = b"staged package bytes"
             asset_name = release.assets[0][0]
@@ -518,7 +519,9 @@ class TestReuseConsumer(unittest.TestCase):
             )
             (state / "transfer.json").write_bytes(transfer)
             (state / "reviewed.sha256").write_bytes(hashlib.sha256(transfer).hexdigest().encode("ascii") + b"\n")
-            args = cli.parser().parse_args(["release", "workflow", "publish", target.tag, "--approve"])
+            with patch.dict(os.environ):
+                os.environ.pop("RRT_RELEASE_REUSE_EVIDENCE", None)
+                args = cli.parser().parse_args(["release", "workflow", "publish", target.tag, "--approve"])
             prepared = (target, {asset_name: payload})
             with (
                 patch(

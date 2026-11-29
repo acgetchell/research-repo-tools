@@ -9,9 +9,9 @@ If you use the shared tools in another repository, see [consumer workflows](#con
 
 In a fresh shell, set `TAG` again. Keep the original checkout, tag, draft and
 `../release-handoffs/research-repo-tools/<tag>/` intact while you inspect them.
-Run `just release-status` to inspect the commit-specific handoff. The directory holds `evidence-<run>-<attempt>.md`,
-`<commit>/evidence/` with the original ZIPs and acceptance, and, after capture,
-`<commit>/target.json`. Older handoffs may keep the matching target at the tag root.
+The tag directory holds the `evidence-<run>-<attempt>.md` summaries. Run `just release-status` to find its
+commit-specific directory. That directory holds `evidence/` with the original ZIPs and acceptance, and the staging and review records.
+Draft capture writes `target.json` there. Older handoffs may keep the matching target at the tag root.
 If a tagged checkout predates automatic target lookup, supply its original
 `target.json` to its publish and verify recipes with `--target PATH`.
 
@@ -98,9 +98,8 @@ The external `evidence/` directory must contain both records and every original 
 Repeat `just release-evidence` on the same clean commit; it revalidates an existing selection using its saved ZIPs and live identities.
 
 For damaged or incomplete saved files, restore the **whole original directory** from an independent backup and revalidate.
-A changed or expired artifact, signer, or attempt needs a separate maintainer decision to renew evidence.
-Preserve the old selection and ZIPs for audit. Resume [tagging](RELEASING.md#2-accept-the-evidence-and-push-the-annotated-tag)
-only after the accepted evidence matches the intended commit.
+A changed or expired artifact, signer, or attempt needs a separate maintainer decision.
+Follow the [evidence renewal procedure](#artifact-retention-and-recovery-window) to preserve the old handoff.
 
 ## Reconcile the tag push
 
@@ -379,34 +378,50 @@ still requires [current evidence](#artifact-retention-and-recovery-window).
 ## Artifact retention and recovery window
 
 The main CI workflow requests 30 days of retention for the build distributions and signed main evidence.
-If main evidence is missing, expired or split across attempts, set `MAIN_RUN_ID`
-to the ID of the [original main-push run](#inspect-the-original-runs). Use
-`gh run rerun "$MAIN_RUN_ID"` to rerun **all** jobs of the original main-push run
-while it is eligible. Wait for the complete attempt, including `release-evidence`.
-Preserve the old summary and record the new attempt, artifact IDs and digests.
+If that evidence is missing, expired or split across attempts, first [check the local and remote tag](#reconcile-the-tag-push).
+Confirm any pushed tag still peels to the reviewed commit. Use the [release listing](#draft-creation-or-upload-failed)
+to confirm the same mutable draft by ID, or the absence of a release when no ID was ever captured.
+Check that PyPI has no files for this version with `just release-registry "$TAG" --expect absent`.
+If publication or registry dispatch started, its outcome is uncertain, or the handoff contains `published-event.json` or `dispatch.json`,
+keep the handoff in place and [reconcile publication](#recover-github-publication-or-pypi-upload).
+Published releases retain their original attestation.
+
+With maintainer approval, set `MAIN_RUN_ID` to the [original main-push run](#inspect-the-original-runs).
+Use `gh run rerun "$MAIN_RUN_ID"` to rerun **all** jobs while it is eligible. Wait for the complete attempt, including `release-evidence`.
+Record the new run attempt, artifact IDs and digests and obtain approval to accept them.
 [GitHub Actions rerun window](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs)
 
-For an unpublished tag, first obtain explicit maintainer approval for the renewed attempt and its new artifact identities.
-Preserve the original commit-scoped `evidence/` directory by moving it intact to a distinct archive in the same handoff. Preserve the
-staging journal, transfer, draft target, registry dispatch and all independent approval records with it. Run `just release-evidence` to accept the
-renewed attempt only after deciding how to reconcile the original draft and any frozen approvals.
+Before accepting the new attempt, move the **entire commit directory** printed by `just release-status` intact to an unused sibling
+such as `<commit>-superseded-attempt-2`. This archives `evidence/`, `target.json`, `draft/target.json`, `package/`, `staging.json`,
+`transfer.json`, `reviewed/`, `reviewed.sha256`, `reviewed-ci.json` and any other records together.
+Leave the run summaries and any legacy `target.json` at the tag root. Preserve independent approvals with their original transfer.
+Run `just release-evidence` on the clean release commit and review the new acceptance. If neither tag exists,
+resume [tagging](RELEASING.md#2-accept-the-evidence-and-push-the-annotated-tag).
+For a local-only tag, [reconcile its annotation and commit](#reconcile-the-tag-push) before pushing.
+
+For a pushed tag, use the original captured ID when reconciling the draft, including when its target is now in the archive.
 Confirm the original tag-push preparation run is eligible for a rerun before
 clearing any assets. Follow [steps 1–3 of draft reconciliation](#draft-creation-or-upload-failed)
 even when the old and new wheel hashes match. Require a fresh listing that shows
 the same mutable draft with zero assets, or no release and no prior captured ID.
 Then rerun **all jobs** of the original preparation run with
 `gh run rerun "$PREPARATION_RUN_ID"`. It promotes the renewed evidence and
-uploads all three assets. After it succeeds, capture the reconciled draft and stage its new transfer.
+uploads all three assets. After it succeeds, capture the reconciled draft. Compare its numeric release ID with any previously captured ID
+before staging the new transfer.
 
 ```bash
 just release-draft "$TAG"
+```
+
+If the captured ID changed, keep both targets and stop for maintainer reconciliation. After confirming the draft identity, run
+
+```bash
 just release-stage "$TAG"
 ```
 
 [Inspect the draft](RELEASING.md#4-review-the-draft) against the renewed summary and run `just release-review "$TAG"` for the new transfer.
 
 If either original run is no longer eligible, [replace the unpublished candidate](#replace-an-unpublished-candidate).
-Published releases retain their original attestation.
 
 ## Recover GitHub publication or PyPI upload
 

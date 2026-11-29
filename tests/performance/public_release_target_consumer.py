@@ -5,6 +5,7 @@ import copy
 import hashlib
 import io
 import json
+import os
 import subprocess
 import sys
 import tarfile
@@ -319,6 +320,31 @@ class TestReleaseStaging(unittest.TestCase):
             _dispatch(settings, self.target, "publish.yml", {"tag": TAG}, self.journal)
         self.assertEqual(json.loads(self.journal.with_suffix(".run.json").read_bytes())["run"], 31)
 
+    def test_unsent_dispatch_identifies_the_claim_when_cleanup_fails(self):
+        from research_repo_tools.process import ExecutableNotFoundError
+        from research_repo_tools.registry_dispatch import _dispatch
+
+        settings = config.parse({}, root=self.root)
+        missing = ExecutableNotFoundError("missing gh")
+        unlink = Path.unlink
+
+        def refuse_claim_removal(path, *, missing_ok=False):
+            if path == self.journal:
+                raise PermissionError("claim is locked")
+            return unlink(path, missing_ok=missing_ok)
+
+        with (
+            patch("research_repo_tools.registry_dispatch.run_command_bytes", side_effect=missing),
+            patch.object(Path, "unlink", refuse_claim_removal),
+            self.assertRaisesRegex(ValueError, "No workflow request was sent") as raised,
+        ):
+            _dispatch(settings, self.target, "publish.yml", {"tag": TAG}, self.journal)
+        self.assertIs(raised.exception.__cause__, missing)
+        self.assertIn(str(self.journal), str(raised.exception))
+        self.assertIn("claim is locked", str(raised.exception))
+        self.assertEqual(json.loads(self.journal.read_bytes()), {"ref": TAG, "inputs": {"tag": TAG}})
+        self.assertFalse(self.journal.with_suffix(".run.json").exists())
+
     def test_rejected_dispatch_preserves_the_response_status_and_request_for_reconciliation(self):
         from research_repo_tools.registry_dispatch import _dispatch
 
@@ -354,7 +380,9 @@ class TestReleaseStaging(unittest.TestCase):
         approval = self.root / "approval.json"
         original = b'{"selection": "original"}\n'
         approval.write_bytes(original)
-        parser = cli.parser()
+        with patch.dict(os.environ):
+            os.environ.pop("RRT_RELEASE_REUSE_EVIDENCE", None)
+            parser = cli.parser()
         review = parser.parse_args(["release", "workflow", "review", TAG, "--reuse-evidence", str(approval)])
         publish = parser.parse_args(["release", "workflow", "publish", TAG, "--approve"])
         selected = _reviewed_ci(settings, self.root, review)

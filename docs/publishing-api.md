@@ -227,9 +227,11 @@ For example, a handoff under `../release-handoffs/example/library/v1.2.3/COMMIT`
 to the absolute directory holding the original `run.json`, `evidence.json`, `policy.json`, `publication.json`,
 `acquisition.sha256` and `publication.sha256`.
 
-Registry and benchmark dispatches send the transfer and its verification data as workflow inputs. If the
-serialized inputs exceed GitHub's 65,535-character limit, the command stops before recording
-or sending a dispatch. [GitHub workflow dispatch inputs](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#providing-inputs)
+Registry and benchmark dispatches send the transfer and its verification data as workflow inputs.
+Before publishing the draft, `just release-publish TAG` measures the serialized registry inputs with
+space for the full-width GitHub run and artifact IDs that publication will create. Each dispatch
+also checks its actual inputs against GitHub's 65,535-character limit before recording or sending
+the request. [GitHub workflow dispatch inputs](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#providing-inputs)
 
 ## Reviewing a published release before registry approval
 

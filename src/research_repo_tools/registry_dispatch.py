@@ -144,11 +144,15 @@ def _retryable(target: ReleaseTarget, history: list[dict[str, Any]], failed_run:
                     raise ValueError(f"registry recovery requires exactly one {name} job with conclusion {required} in run {run['id']} attempt {attempt}")
 
 
-def _dispatch(settings: Config, target: ReleaseTarget, workflow: str, inputs: dict[str, str], journal: Path) -> None:
+def _require_dispatch_capacity(inputs: dict[str, str]) -> None:
     # Measure the serialized inputs exactly as they will appear in the POST.
     serialized = json.dumps(inputs, ensure_ascii=False, separators=(",", ":"))
     if len(serialized) > 65_535:
         raise ValueError("workflow dispatch inputs exceed GitHub's 65,535-character limit")
+
+
+def _dispatch(settings: Config, target: ReleaseTarget, workflow: str, inputs: dict[str, str], journal: Path) -> None:
+    _require_dispatch_capacity(inputs)
     request = json.dumps({"ref": target.tag, "inputs": inputs}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     # Claim before sending. An interrupted request may already have launched a run.
     # Reconcile the provider history before an operator clears a failed claim.
@@ -172,9 +176,12 @@ def _dispatch(settings: Config, target: ReleaseTarget, workflow: str, inputs: di
             input=request,
             cwd=settings.root,
         )
-    except ExecutableNotFoundError:
+    except ExecutableNotFoundError as error:
         # Executable discovery failed before a child existed or any bytes were sent.
-        journal.unlink()
+        try:
+            journal.unlink(missing_ok=True)
+        except OSError as cleanup:
+            raise ValueError(f"No workflow request was sent ({error}). Could not remove its claim at {journal}: {cleanup}") from error
         raise
     except (subprocess.SubprocessError, OSError) as error:
         from research_repo_tools._diagnostics import format_exception_diagnostics, workflow_diagnostic
@@ -260,6 +267,27 @@ def _recover_dispatch_receipt(target: ReleaseTarget, run: dict[str, Any], inputs
         raise ValueError("registry dispatch identity changed during receipt recovery")
 
 
+def _registry_inputs(policy: PublishedEventPolicy, tag: str, state: Path, transfer: bytes, selected: PublishedEventSelection) -> dict[str, str]:
+    proof = {**asdict(selected), "transfer": sha256(transfer)}
+    if policy.benchmark_asset:
+        proof.update(
+            acceptance=sha256(_read(state / "acceptance.json", 1024 * 1024)),
+            acquisition=_digest_file(_owner(state) / "acquisition.sha256"),
+            publication=_digest_file(_owner(state) / "publication.sha256"),
+        )
+    else:
+        proof["native"] = parse_release_json(_read(state / "evidence" / "selection.json", 1024 * 1024))
+    return {"tag": tag, "transfer": transfer.decode(), "proof": deterministic_json(proof).decode()}
+
+
+def check_upload_capacity(settings: Config, tag: str, state: Path, transfer: bytes) -> None:
+    """Prove that the reviewed inputs can carry the future published-event identity."""
+    # GitHub assigns signed int64 run and artifact IDs. The original attempt and SHA-256 have fixed widths.
+    largest_id = 2**63 - 1
+    event = PublishedEventSelection(largest_id, 1, largest_id, "sha256:" + "0" * 64)
+    _require_dispatch_capacity(_registry_inputs(_policy(settings), tag, state, transfer, event))
+
+
 def upload(settings: Config, target: ReleaseTarget, state: Path, *, failed_run: int | None = None) -> None:
     publishing = _settings(settings)
     transfer = _read(state / "transfer.json", 1024 * 1024)
@@ -300,17 +328,8 @@ def upload(settings: Config, target: ReleaseTarget, state: Path, *, failed_run: 
             return
         raise ValueError(f"inspect the completed registry run and registry before retrying: {url}")
     selected = _selection(policy, target)
-    proof = {**asdict(selected), "transfer": digest}
-    if policy.benchmark_asset:
-        proof.update(
-            acceptance=sha256(_read(state / "acceptance.json", 1024 * 1024)),
-            acquisition=_digest_file(_owner(state) / "acquisition.sha256"),
-            publication=_digest_file(_owner(state) / "publication.sha256"),
-        )
-    else:
-        proof["native"] = parse_release_json(_read(state / "evidence" / "selection.json", 1024 * 1024))
+    inputs = _registry_inputs(policy, target.tag, state, transfer, selected)
     _retain(state / "published-event.json", deterministic_json(asdict(selected)))
-    inputs = {"tag": target.tag, "transfer": transfer.decode(), "proof": deterministic_json(proof).decode()}
     _dispatch(settings, target, Path(policy.validation.workflow).name, inputs, state / (f"dispatch-after-{failed_run}.json" if failed_run else "dispatch.json"))
 
 

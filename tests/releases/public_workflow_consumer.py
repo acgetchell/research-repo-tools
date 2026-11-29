@@ -157,7 +157,7 @@ def bootstrap_verifier(root, work, tool_files):
     return Path(command(root, str(python), "-I", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"))
 
 
-def project(work, *, cargo, tool_files, crate_path=""):
+def project(work, *, cargo, tool_files, crate_path="", oversized_dispatch=False):
     root = work / "release checkout"
     root.mkdir()
     remote = work / "remote.git"
@@ -204,6 +204,9 @@ def project(work, *, cargo, tool_files, crate_path=""):
     directory = root / "tooling"
     directory.mkdir()
     jobs = (("build", ("Verify the package",)),)
+    if oversized_dispatch:
+        steps = tuple(f"Verify the installed distribution and native dependencies in environment {i}" for i in range(10))
+        jobs = tuple((f"target-{i}", steps) for i in range(90))
     validation = ValidationPolicy(REPOSITORY, ".github/workflows/ci.yml", "CI", jobs)
     policy = EvidencePolicy(
         validation,
@@ -428,7 +431,7 @@ class TestMaintainerWorkflow(unittest.TestCase):
                 if expected:
                     self.assertIn(b"evidence is missing or expired", result.stderr)
 
-    def exercise(self, work, *, cargo, crate_path=""):
+    def exercise(self, work, *, cargo, crate_path="", oversized_dispatch=False):
         environment = {
             name: value
             for name, value in git_environment().items()
@@ -437,7 +440,7 @@ class TestMaintainerWorkflow(unittest.TestCase):
         environment["UV_CACHE_DIR"] = str(work / "uv-cache")
         self.enterContext(patch.dict(os.environ, environment, clear=True))
         tool_files = {TOOL_WHEEL: fixture_wheel(TOOL, VERSION, "py3-none-any"), TOOL_SDIST: b"locked source"} if cargo else {}
-        root, native, draft_policy = project(work, cargo=cargo, tool_files=tool_files, crate_path=crate_path)
+        root, native, draft_policy = project(work, cargo=cargo, tool_files=tool_files, crate_path=crate_path, oversized_dispatch=oversized_dispatch)
         commit = command(root, "git", "rev-parse", "HEAD")
         target = ReleaseTarget(REPOSITORY, TAG, 9, commit, TAG)
         producer, packages = package(root, work, native, target)
@@ -550,6 +553,14 @@ class TestMaintainerWorkflow(unittest.TestCase):
             workflow("review", TAG)
             transfer = (state / "transfer.json").read_bytes()
             self.assertEqual((state / "reviewed.sha256").read_text().strip(), hashlib.sha256(transfer).hexdigest())
+            if oversized_dispatch:
+                immutability = {"enabled": True}
+                self.assertLess(len(transfer), 65_535)
+                self.assertIn("65,535-character limit", workflow("publish", TAG, "--approve", status=1))
+                self.assertTrue(server.release["draft"])
+                self.assertEqual(server.published, 0)
+                self.assertEqual(registry.requests, [])
+                return
             self.assertIn("release tag must use stable", workflow("publish", "", "--approve", status=1))
             self.assertTrue(server.release["draft"])
             # GitHub responds with 404 when the setting is disabled or hidden.
@@ -723,6 +734,10 @@ class TestMaintainerWorkflow(unittest.TestCase):
     def test_python_release_stages_reviews_dispatches_resumes_and_verifies(self):
         with tempfile.TemporaryDirectory(prefix="python release café ") as directory:
             self.exercise(Path(directory).resolve(), cargo=False)
+
+    def test_large_signed_native_selection_leaves_the_reviewed_release_in_draft(self):
+        with tempfile.TemporaryDirectory(prefix="dispatch capacity café ") as directory:
+            self.exercise(Path(directory).resolve(), cargo=False, oversized_dispatch=True)
 
     def test_cargo_release_stages_reviews_dispatches_resumes_and_verifies(self):
         self.enterContext(patch.dict(os.environ, {"UV_DEFAULT_INDEX": "https://mirror.invalid/simple", "UV_INDEX": "https://extra.invalid/simple"}))

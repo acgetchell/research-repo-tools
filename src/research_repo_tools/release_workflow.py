@@ -291,7 +291,8 @@ def run_workflow(settings: Config, args: argparse.Namespace, *, prepared: tuple[
             _stage_or_review(settings, action, state, target, files, reuse=reuse)
         else:
             digest = _digest_file(state / "reviewed.sha256")
-            assets = _reviewed_inventory(target, _read(state / "transfer.json", 1024 * 1024), digest)
+            transfer = _read(state / "transfer.json", 1024 * 1024)
+            assets = _reviewed_inventory(target, transfer, digest)
             if {(name, len(data), sha256(data)) for name, data in files.items()} != {(name, size, hashed) for name, _, size, hashed in assets}:
                 raise ValueError("original reviewed transfer and current verified candidate differ")
             from dataclasses import replace
@@ -301,6 +302,7 @@ def run_workflow(settings: Config, args: argparse.Namespace, *, prepared: tuple[
             if reuse is not None:
                 # The packaged release-event and dispatch jobs require every check on the release commit.
                 check_release_source(settings, tag, commit=target.commit)
+            registry_dispatch.check_upload_capacity(settings, tag, state, transfer)
             _require_immutable_releases(settings.root, target.repository)
             staged_settings = replace(settings, publishing=replace(publishing, require_immutable=True))
             publish_reviewed_release(staged_settings, tag, target=target, expected_assets=assets, reuse_evidence=reuse)
