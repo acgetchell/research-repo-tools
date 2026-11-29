@@ -3,7 +3,9 @@
 import os
 import re
 import tempfile
+import time
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
@@ -75,12 +77,25 @@ def release_metadata(name: str, tag: str) -> dict[str, Any]:
     return value
 
 
+def _retry_sharing_violation[T](operation: Callable[[], T]) -> T:
+    """Allow a short-lived Windows handle on the executable to close."""
+    for delay in (0.1, 0.2, 0.4, 0.8, 1.6):
+        try:
+            return operation()
+        except OSError as error:
+            if getattr(error, "winerror", None) != 32:  # ERROR_SHARING_VIOLATION
+                raise
+            time.sleep(delay)
+    return operation()
+
+
 def version_at(path: Path, tool: BinaryTool, *, cwd: Path, env: dict[str, str]) -> str:
     """Run the selected executable and extract its version from the tool's expected output."""
     if not path.is_file() or path.is_symlink():
         raise ValueError("missing managed executable")
     args = ["version"] if tool.name == "gitleaks" else ["--version"]
-    output = run_safe_command(str(path), args, cwd=cwd, env=release_credentials.environment(env), timeout=30).stdout.strip()
+    result = _retry_sharing_violation(lambda: run_safe_command(str(path), args, cwd=cwd, env=release_credentials.environment(env), timeout=30))
+    output = result.stdout.strip()
     pattern = {
         "dprint": r"dprint ([0-9]+\.[0-9]+\.[0-9]+)",
         "gitleaks": r"(?:gitleaks )?v?([0-9]+\.[0-9]+\.[0-9]+)",
@@ -100,6 +115,7 @@ def install(tool: BinaryTool, host: str, destination: Path, *, cwd: Path, env: d
     fail closed. Archive members pass the shared portable archive validator.
     """
     name = asset_name(tool, host)
+    windows = HOSTS[host][0] == "windows"
     tag = tool.version if tool.name == "dprint" else f"v{tool.version}"
     metadata = release_metadata(tool.name, f"v{tool.version}")
     assets = metadata.get("assets")
@@ -122,12 +138,14 @@ def install(tool: BinaryTool, host: str, destination: Path, *, cwd: Path, env: d
         candidate = downloaded
         if tool.name != "osv-scanner":
             extract_archive(downloaded, stage / "unpacked", limits=limits)
-            binary = tool.name + (".exe" if HOSTS[host][0] == "windows" else "")
+            binary = tool.name + (".exe" if windows else "")
             matches = [path for path in (stage / "unpacked").rglob(binary) if path.is_file()]
             if len(matches) != 1:
                 raise ValueError(f"release archive requires exactly one {binary}")
             candidate = matches[0]
-        candidate.chmod(0o700)
+        # Windows needs no execute bit. chmod there can require an exclusive handle.
+        if not windows:
+            candidate.chmod(0o700)
         if version_at(candidate, tool, cwd=cwd, env=env) != tool.version:
             raise ValueError(f"{tool.name} downloaded executable version mismatch; installation unchanged")
-        os.replace(candidate, destination)
+        _retry_sharing_violation(lambda: os.replace(candidate, destination))

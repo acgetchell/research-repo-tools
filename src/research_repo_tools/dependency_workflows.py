@@ -199,8 +199,23 @@ def _source_files(root: Path, manifests: tuple[Path, ...]) -> tuple[Path, ...]:
                 path = Path(entry.path)
                 if entry.name == ".git":
                     continue
-                excluded = entry.name in {".venv", "target", "dist", "coverage", "__pycache__", ".pytest_cache", ".ruff_cache"}
-                if excluded and entry.is_dir(follow_symlinks=False) and not any(manifest.is_relative_to(path) for manifest in manifests):
+                excluded = entry.name in {
+                    ".pytest_cache",
+                    ".research-repo-tools",
+                    ".ruff_cache",
+                    ".uv-cache",
+                    ".venv",
+                    "__pycache__",
+                    "coverage",
+                    "dist",
+                    "target",
+                }
+                if (
+                    excluded
+                    and entry.is_dir(follow_symlinks=False)
+                    and not path.is_junction()
+                    and not any(manifest.is_relative_to(path) for manifest in manifests)
+                ):
                     continue
                 entries += 1
                 if entries > MAX_SNAPSHOT_FILES:

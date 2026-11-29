@@ -909,7 +909,7 @@ class TestPublishingConsumer(unittest.TestCase):
         opener.assert_called_once()
 
     def test_installed_resources_and_bounded_dependency_policy(self):
-        for name in ["RELEASING.md", "publish-crates.yml", "publishing.toml"]:
+        for name in ["RELEASING.md", "publish-crates.yml", "publish-python.yml", "publishing.toml"]:
             rendered = changelog.template(name, owner="example", repository="project")
             self.assertNotIn("__OWNER__", rendered)
             self.assertTrue(rendered.strip())
@@ -948,7 +948,7 @@ class TestPublishingConsumer(unittest.TestCase):
         for arguments in [["v1.2.3"], ["v1.2.3", "--previous-release", "v1.2.2", "--date", "2026-09-01", "--dry-run"]]:
             with self.subTest(arguments=arguments):
                 self.assertIn('release update "$@"', dry_run(self.root, "update-version", arguments).stderr)
-        self.assertIn('release verify --attempts 7 --interval 10 "$@"', dry_run(self.root, "release-verify", ["v1.2.3"]).stderr)
+        self.assertIn('release workflow verify "$@"', dry_run(self.root, "release-verify", ["v1.2.3"]).stderr)
 
     def test_tag_preview_stdout_contains_only_the_annotation(self):
         notes = "Release notes for café.\n"

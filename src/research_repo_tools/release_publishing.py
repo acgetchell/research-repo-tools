@@ -1,5 +1,6 @@
 """Shared release gates and human-reviewed GitHub publication, without Cargo policy."""
 
+import hashlib
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import partial
@@ -19,6 +20,7 @@ from research_repo_tools.release_assets import (
     _remote_commit,
     _repository,
     _require_identity,
+    _require_reviewed_inventory,
     _sha,
     _stable_tag,
     lookup_release,
@@ -295,6 +297,35 @@ def _retained_crate_sha256(release: GitHubRelease, registry: str, package: str, 
     raise ValueError(f"immutable GitHub Release requires an uploaded {filename} with a SHA-256 for the retained crate")
 
 
+def _compare_crate(config: Config, tag: str, target_dir: Path) -> Path:
+    """Verify the archive built from this exact checkout before asking for approval."""
+    settings = _settings(config)
+    version = _tag(tag)
+    commit = _remote_commit(config.root, settings.repository, tag)
+    require_release_checkout(config.root, commit)
+    release = lookup_release(config.root, settings.repository, tag)
+    _release_assertions(config, release, tag, draft=False)
+    expected = _retained_crate_sha256(release, settings.registry, settings.package, version)
+    filename = f"{settings.package}-{version}.crate"
+    directory = target_dir / "package"
+    # Current Cargo keeps publish --dry-run outputs in its temporary package
+    # and registry directories. cargo package exposes the final file directly.
+    paths = [folder / filename for folder in (directory / "tmp-crate", directory / "tmp-registry", directory)]
+    found = []
+    for path in paths:
+        if path.is_symlink() or path.parent.is_symlink() or path.parent.is_junction():
+            raise ValueError(f"unexpected linked Cargo package output: {path}")
+        if path.is_file():
+            with path.open("rb") as stream:
+                actual = hashlib.file_digest(stream, "sha256").hexdigest()
+            if actual != expected:
+                raise ValueError(f"Cargo dry-run SHA-256 for {filename} is {actual}, expected {expected} from the immutable release")
+            found.append(path)
+    if not found:
+        raise ValueError(f"missing regular Cargo archive {filename} under {directory}")
+    return found[0]
+
+
 def _release_assertions(config: Config, release: GitHubRelease, tag: str, *, draft: bool) -> None:
     from research_repo_tools.changelog import notes
 
@@ -421,10 +452,8 @@ def publish_reviewed_release(
         raise ValueError("reviewed asset publication requires its original draft target")
 
     def check_inventory(observed: GitHubRelease) -> None:
-        if expected_assets is not None and (
-            set(observed.assets) != expected_assets or any(dict(observed.asset_states).get(identifier) != "uploaded" for _, identifier, _, _ in expected_assets)
-        ):
-            raise ValueError("release assets differ from the reviewed inventory")
+        if expected_assets is not None:
+            _require_reviewed_inventory(observed, expected_assets)
 
     print("Running initial checks on release metadata, CI results, and the GitHub draft.", flush=True)
     head = _sha(run_git_command(["--no-pager", "rev-parse", "HEAD"], cwd=config.root).stdout.strip())

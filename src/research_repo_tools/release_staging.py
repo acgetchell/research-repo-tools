@@ -16,6 +16,7 @@ from research_repo_tools.release_assets import (
     _asset_name,
     _download,
     _observe_release_target,
+    _require_reviewed_inventory,
     _upload_asset,
     _verified_asset,
     parse_release_target,
@@ -24,7 +25,7 @@ from research_repo_tools.release_assets import (
 from research_repo_tools.release_policy import relative_path
 from research_repo_tools.release_validation import redact_release_diagnostic
 
-__all__ = ["receive_release_assets", "stage_release_assets"]
+__all__ = ["receive_release_assets", "stage_release_assets", "verify_published_inventory"]
 _SCHEMA = "research-repo-tools/release-asset-batch/v1"
 
 
@@ -110,6 +111,16 @@ def _reviewed_inventory(
     if len({identifier for _, identifier, _, _ in expected}) != len(assets) or sum(size for _, _, size, _ in expected) > limits.content_bytes:
         raise ValueError("invalid staged asset IDs or aggregate size")
     return frozenset(expected)
+
+
+def verify_published_inventory(root: Path, target: ReleaseTarget, transfer: bytes, *, transfer_sha256: str) -> GitHubRelease:
+    """Match every immutable published asset and the remote tag to the independently selected staging batch."""
+    expected = _reviewed_inventory(target, transfer, transfer_sha256)
+    release = _observe_release_target(root, target, checkout=None, allow_published=True)
+    if release.draft or release.prerelease or not release.immutable:
+        raise ValueError("expected an immutable published stable release")
+    _require_reviewed_inventory(release, expected)
+    return release
 
 
 def receive_release_assets(

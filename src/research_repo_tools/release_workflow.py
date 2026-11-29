@@ -1,0 +1,289 @@
+"""Maintainer commands for staging and promoting one independently selected release."""
+
+import argparse
+import os
+import tomllib
+from pathlib import Path
+
+from research_repo_tools.config import Config
+from research_repo_tools.evidence import _digest, sha256
+from research_repo_tools.files import _publish_new_file
+from research_repo_tools.process import run_git_command
+from research_repo_tools.release_assets import ReleaseTarget, _read_target, _stable_tag, require_release_checkout, serialize_release_target
+from research_repo_tools.release_metadata import read_package_info
+from research_repo_tools.release_policy import relative_path
+from research_repo_tools.release_publishing import _settings, check_reviewed_release, publish_reviewed_release, verify_publication
+from research_repo_tools.release_staging import _read, _reviewed_inventory, receive_release_assets, stage_release_assets
+
+__all__: list[str] = []
+
+_NATIVE = "tooling/release-evidence.toml"
+_RECEIPT = "tooling/draft-receipt.toml"
+
+
+def _run(settings: Config, *arguments: str) -> None:
+    from research_repo_tools import cli
+
+    args = cli.parser().parse_args(["release", *arguments])
+    if cli.run(args, settings):
+        raise ValueError(f"release {' '.join(arguments[:2])} failed; retain the original handoff")
+
+
+def _retain(path: Path, payload: bytes) -> None:
+    try:
+        _publish_new_file(path, payload)
+    except FileExistsError:
+        if _read(path, len(payload)) != payload:
+            raise ValueError(f"original release handoff differs at {path}") from None
+
+
+def _configuration(settings: Config) -> dict[str, str]:
+    path = settings.root / "tooling/release-workflow.toml"
+    if not path.exists():
+        return {}
+    raw = tomllib.loads(_read(path, 65536).decode("utf-8"))
+    schema = raw.pop("schema", None)
+    if (
+        type(schema) is not int
+        or schema != 1
+        or raw.keys() - {"native-policy", "draft-receipt-policy", "benchmark-asset", "benchmark-workflow", "event-policy"}
+    ):
+        raise ValueError("unsupported release workflow configuration")
+    if ("benchmark-asset" in raw) != ("benchmark-workflow" in raw):
+        raise ValueError("configure benchmark-asset and benchmark-workflow together")
+    return {key: relative_path(value) for key, value in raw.items()}
+
+
+def _state(settings: Config, tag: str, commit: str) -> Path:
+    from research_repo_tools.release_backup import evidence_directory
+
+    return evidence_directory(settings.root, _settings(settings).repository, tag, commit).parent
+
+
+def _owner(state: Path) -> Path:
+    path = Path(os.environ.get("RRT_RELEASE_ACQUISITION", state.parent / "acquisition"))
+    if not path.is_absolute():
+        raise ValueError("RRT_RELEASE_ACQUISITION must identify the original absolute acquisition directory")
+    return path
+
+
+def _digest_file(path: Path) -> str:
+    return _digest(_read(path, 66).decode("ascii").strip(), path.name)
+
+
+def accept_benchmarks(settings: Config, tag: str, commit: str, selection: bytes, *, require_saved: bool) -> None:
+    """Bind the configured original acquisition to the same selected native run."""
+    config = _configuration(settings)
+    if "benchmark-asset" not in config:
+        return
+    state = _state(settings, tag, commit)
+    owner = _owner(state)
+    accepted = state / "acceptance.json"
+    original = accepted.exists()
+    if require_saved and not original:
+        raise ValueError("accept the benchmark acquisition with release-evidence before tagging")
+    # The existing candidate verifier guards the native selection, required hosted
+    # checks and original acquisition digests throughout its grouped file update.
+    _run(
+        settings,
+        "evidence",
+        "candidate",
+        config.get("native-policy", _NATIVE),
+        "--required-checks",
+        "--checkout",
+        str(settings.root),
+        "--commit",
+        commit,
+        "--policy",
+        str(owner / "policy.json"),
+        "--policy-output",
+        str(state / "policy.json"),
+        "--payload",
+        str(owner / "run.json"),
+        "--manifest",
+        str(owner / "evidence.json"),
+        "--acquisition-sha256",
+        _digest_file(owner / "acquisition.sha256"),
+        "--publication-receipt",
+        str(owner / "publication.json"),
+        "--publication-sha256",
+        _digest_file(owner / "publication.sha256"),
+        "--native-output",
+        str(state / "evidence" / "selection.json"),
+        "--output",
+        str(state / ("revalidated.json" if original else "acceptance.json")),
+        *(("--acceptance", str(accepted)) if original else ()),
+        "--format",
+        "summary",
+    )
+    if _read(state / "evidence" / "selection.json", len(selection)) != selection:
+        raise ValueError("benchmark acceptance and saved native selection differ")
+
+
+def _benchmark_files(settings: Config, state: Path, name: str, tag: str) -> dict[str, bytes]:
+    from research_repo_tools.candidate_reuse import plan_candidate_archive
+    from research_repo_tools.publication import publish_publication
+
+    owner = _owner(state)
+    name = relative_path(name.replace("{tag}", tag))
+    if "/" in name or name in {"policy.json", "acceptance.json", "run.json", "evidence.json"}:
+        raise ValueError("benchmark asset must be a distinct filename")
+    for source in ("run.json", "evidence.json"):
+        _retain(state / source, _read(owner / source, 256 << 20))
+    publish_publication(plan_candidate_archive(state, "run.json", "evidence.json", "policy.json", "acceptance.json", name))
+    return {item: _read(state / item, 256 << 20) for item in (name, "policy.json", "acceptance.json")}
+
+
+def _collect(settings: Config, tag: str, commit: str, state: Path) -> tuple[ReleaseTarget, dict[str, bytes]]:
+    from research_repo_tools.release_backup import accept_native_evidence
+
+    config = _configuration(settings)
+    files: dict[str, bytes] = {}
+    _, selection = accept_native_evidence(settings, Path(config.get("native-policy", _NATIVE)), require_saved=True, collect_files=files)
+    _run(
+        settings,
+        "assets",
+        "retrieve",
+        config.get("draft-receipt-policy", _RECEIPT),
+        "--tag",
+        tag,
+        "--commit",
+        commit,
+        "--expected-native-sha256",
+        sha256(selection),
+        "--output",
+        str(state / "draft"),
+    )
+    target = _read_target(state / "draft" / "target.json")
+    if "benchmark-asset" in config:
+        extra = _benchmark_files(settings, state, config["benchmark-asset"], tag)
+        if extra.keys() & files.keys():
+            raise ValueError("benchmark filename conflicts with a native release file")
+        files.update(extra)
+    return target, files
+
+
+def _stage_or_review(settings: Config, action: str, state: Path, target: ReleaseTarget, files: dict[str, bytes]) -> None:
+    transfer = state / "transfer.json"
+    if action == "stage":
+        paths = []
+        for name, payload in files.items():
+            if relative_path(name) != Path(name).name:
+                raise ValueError("release assets must be filenames")
+            path = state / "package" / name
+            _retain(path, payload)
+            paths.append(path)
+        stage_release_assets(
+            settings.root,
+            target,
+            paths,
+            checkout=settings.root,
+            dependencies=settings.release.published_dependencies,
+            journal=state / "staging.json",
+            destination=transfer,
+            approve=True,
+        )
+        return
+    payload = _read(transfer, 1024 * 1024)
+    digest = sha256(payload)
+    expected = _reviewed_inventory(target, payload, digest)
+    if {(name, len(data), sha256(data)) for name, data in files.items()} != {(name, size, hashed) for name, _, size, hashed in expected}:
+        raise ValueError("staged transfer differs from signed release files")
+    release = check_reviewed_release(settings, target.tag, draft=True, target=target)
+    from research_repo_tools.release_assets import _require_reviewed_inventory
+
+    _require_reviewed_inventory(release, expected)
+    receive_release_assets(settings.root, target, payload, transfer_sha256=digest, output=state / "reviewed")
+    _retain(state / "reviewed.sha256", (digest + "\n").encode("ascii"))
+    print(f"Reviewed release {target.release_id}, transfer SHA-256 {digest}")
+    for name, identifier, size, hashed in sorted(expected):
+        print(f"{name}  {size} bytes  asset {identifier}  sha256:{hashed}")
+
+
+def _published(settings: Config, target: ReleaseTarget, state: Path) -> dict[str, str]:
+    from research_repo_tools.release_staging import verify_published_inventory
+
+    transfer = _read(state / "transfer.json", 1024 * 1024)
+    digest = _digest_file(state / "reviewed.sha256")
+    verify_published_inventory(settings.root, target, transfer, transfer_sha256=digest)
+    return {name: hashed for name, _, _, hashed in _reviewed_inventory(target, transfer, digest)}
+
+
+def _verify(settings: Config, target: ReleaseTarget, state: Path, *, attempts: int, interval: int) -> None:
+    from research_repo_tools.registry import verify_published_distributions
+
+    publishing = _settings(settings)
+    hashes = _published(settings, target, state)
+    verify_publication(settings, target.tag, target=target, require_crate_asset=publishing.registry == "crates-io", attempts=attempts, interval=interval)
+    if publishing.registry == "pypi":
+        benchmark = _configuration(settings).get("benchmark-asset", "").replace("{tag}", target.tag)
+        distributions = {name: digest for name, digest in hashes.items() if name.endswith((".whl", ".tar.gz")) and name != benchmark}
+        verify_published_distributions(publishing.package, target.tag[1:], distributions)
+
+
+def run_workflow(settings: Config, args: argparse.Namespace, *, prepared: tuple[ReleaseTarget, dict[str, bytes]] | None = None) -> None:
+    """Carry the retained target and transfer through the maintainer's release actions."""
+    from research_repo_tools import registry_dispatch
+    from research_repo_tools.release_assets import _sha
+
+    publishing = _settings(settings)
+    package = read_package_info(settings.root, kind="cargo" if publishing.registry == "crates-io" else "python")
+    tag = _stable_tag(args.tag or f"v{package.version}")
+    if tag != f"v{package.version}":
+        raise ValueError("requested release tag differs from checkout package version")
+    commit = _sha(run_git_command(["--no-pager", "rev-parse", "HEAD"], cwd=settings.root).stdout.strip())
+    state = _state(settings, tag, commit)
+    action = args.operation
+    if action == "status":
+        print(f"{tag} at {commit}\n{state}")
+        for entry in ("evidence/acceptance.json", "draft/target.json", "staging.json", "transfer.json", "reviewed.sha256", "dispatch.json"):
+            print(f"{'retained' if (state / entry).is_file() else 'missing '}  {entry}")
+        return
+    require_release_checkout(settings.root, commit)
+    if action in ("stage", "review", "publish"):
+        target, files = prepared if prepared is not None else _collect(settings, tag, commit, state)
+        if (target.repository, target.tag, target.commit) != (publishing.repository, tag, commit):
+            raise ValueError("captured draft differs from this release")
+        _retain(state / "draft" / "target.json", serialize_release_target(target))
+        if action in ("stage", "review"):
+            _stage_or_review(settings, action, state, target, files)
+        else:
+            digest = _digest_file(state / "reviewed.sha256")
+            assets = _reviewed_inventory(target, _read(state / "transfer.json", 1024 * 1024), digest)
+            if {(name, len(data), sha256(data)) for name, data in files.items()} != {(name, size, hashed) for name, _, size, hashed in assets}:
+                raise ValueError("original reviewed transfer and current verified candidate differ")
+            from research_repo_tools.cli import _reuse_payload
+
+            publish_reviewed_release(settings, tag, target=target, expected_assets=assets, reuse_evidence=_reuse_payload(args, settings))
+        return
+    target = _read_target(state / "draft" / "target.json")
+    if (target.repository, target.tag, target.commit) != (publishing.repository, tag, commit):
+        raise ValueError("retained target differs from this release checkout")
+    if action == "verify":
+        _verify(settings, target, state, attempts=args.attempts, interval=args.interval)
+    elif action == "benchmarks":
+        registry_dispatch.benchmarks(settings, target, state, _configuration(settings))
+    elif action == "upload":
+        registry_dispatch.upload(settings, target, state, failed_run=args.failed_run)
+
+
+def add_commands(release) -> None:
+    commands = release.add_parser("workflow", help="stage, review and promote the retained exact-commit release").add_subparsers(
+        dest="operation", required=True
+    )
+    for action in ("benchmarks", "check-dispatch", "event-receipt", "publish", "review", "stage", "status", "upload", "verify"):
+        command = commands.add_parser(action)
+        if action in {"check-dispatch", "event-receipt"}:
+            command.add_argument("--output", type=Path, required=action == "event-receipt")
+            command.add_argument("--target-dir", type=Path)
+            continue
+        command.add_argument("tag", nargs="?" if action in {"stage", "status"} else None)
+        if action in {"publish", "stage", "upload"}:
+            command.add_argument("--approve", action="store_true", required=True)
+        if action == "publish":
+            command.add_argument("--reuse-evidence", type=Path)
+        if action == "upload":
+            command.add_argument("failed_run", type=int, nargs="?", help="latest failed dispatch whose verification failed before upload")
+        if action == "verify":
+            command.add_argument("--attempts", type=int, default=7)
+            command.add_argument("--interval", type=int, default=10)

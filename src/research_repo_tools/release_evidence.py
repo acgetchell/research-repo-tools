@@ -25,6 +25,7 @@ from research_repo_tools.evidence import deterministic_json
 from research_repo_tools.registry import pypi_destination
 from research_repo_tools.release_validation import (
     MAX_BYTES,
+    ArtifactBackup,
     ValidationPolicy,
     _commit,
     artifact_identity,
@@ -416,6 +417,8 @@ def verify_release_evidence(
     reproduced_tools: Mapping[str, str] | None = None,
     distributions: Path | None = None,
     collect_crate: Callable[[bytes], None] | None = None,
+    backup: ArtifactBackup | None = None,
+    collect_files: dict[str, bytes] | None = None,
 ) -> bytes:
     """Verify one exact complete push; return a deterministic JSON approval record.
 
@@ -452,12 +455,21 @@ def verify_release_evidence(
         names += (f"{policy.package}-{version}.crate",)
     if policy.distributions is not None:
         names += policy.distributions.filenames(policy.package, version)
+    verified_files: dict[str, bytes] = {}
     archive_bytes = None
     with tempfile.TemporaryDirectory(prefix="research-release-evidence-") as temporary:
         directory = Path(temporary) / "retained"
         max_bytes = MAX_BYTES if policy.distributions is None else policy.distributions.max_artifact_bytes
         expanded = MAX_BYTES if policy.distributions is None else policy.distributions.max_distribution_bytes + 2 * MAX_METADATA_BYTES
-        download_artifact(policy.validation.repository, selected["artifact"], directory, names, max_bytes=max_bytes, max_expanded_bytes=expanded)
+        download_artifact(
+            policy.validation.repository,
+            selected["artifact"],
+            directory,
+            names,
+            max_bytes=max_bytes,
+            max_expanded_bytes=expanded,
+            **({"backup": backup} if backup is not None else {}),
+        )
         manifest_bytes = _bounded_file(directory / MANIFEST, MAX_METADATA_BYTES)
         document = _object(parse_release_json(manifest_bytes))
         wanted = _manifest(policy, version, run)
@@ -472,6 +484,10 @@ def verify_release_evidence(
             wanted["files"] = verify_distributions(
                 retained, f"v{version}", package=policy.package, filenames=filenames, max_total_bytes=policy.distributions.max_distribution_bytes
             )
+            if collect_files is not None:
+                verified_files = {name: _bounded_file(retained / name, policy.distributions.max_distribution_bytes) for name in filenames}
+                if {name: hashlib.sha256(data).hexdigest() for name, data in verified_files.items()} != wanted["files"]:
+                    raise ValueError("verified distributions changed during retention")
             if (
                 distributions is not None
                 and verify_distributions(
@@ -485,10 +501,11 @@ def verify_release_evidence(
             recorded_tools = _tools(_object(archive.get("tools")))
             digest = verify_cargo_archive(directory / names[-1], policy.package, version, commit, path_in_vcs=policy.path_in_vcs)
             wanted["archive"] = {"file": names[-1], "sha256": digest, "tools": recorded_tools}
-            if collect_crate is not None:
+            if collect_crate is not None or collect_files is not None:
                 archive_bytes = _bounded_file(directory / names[-1], MAX_BYTES)
                 if hashlib.sha256(archive_bytes).hexdigest() != digest:
                     raise ValueError("verified archive changed during retention")
+                verified_files[names[-1]] = archive_bytes
             if reproduced_archive is not None and reproduced_tools is not None:
                 reproduced = verify_cargo_archive(reproduced_archive, policy.package, version, commit, path_in_vcs=policy.path_in_vcs)
                 if reproduced != digest or _tools(reproduced_tools) != recorded_tools:
@@ -518,4 +535,6 @@ def verify_release_evidence(
         raise ValueError("approved evidence manifest changed")
     if collect_crate is not None and archive_bytes is not None:
         collect_crate(archive_bytes)
+    if collect_files is not None:
+        collect_files.update(verified_files)
     return deterministic_json(selected)

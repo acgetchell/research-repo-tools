@@ -31,6 +31,9 @@ from urllib.parse import urlsplit
 from packaging.specifiers import SpecifierSet
 from packaging.version import Version
 
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
 from research_repo_tools import (
     _registry_requests,
     cli,
@@ -54,6 +57,7 @@ from research_repo_tools.dependency_progress import DependencyProgress, reportin
 from research_repo_tools.dependency_provenance import check_release_dependencies
 from research_repo_tools.dependency_sources import GitCommit, RegistryRelease, VerifiedSource, parse_source, verify_source
 from research_repo_tools.dependency_workflows import apply_source, check_dependency_policy, plan_source
+from tests.fixtures.wheels import fixture_wheel
 
 COMMIT = "a" * 40
 DIGEST = "b" * 64
@@ -892,6 +896,115 @@ class TestSourceWorkflows(unittest.TestCase):
                 self.assertEqual(self.snapshot(), before)
                 self.native.assert_called()
 
+    def test_conditional_index_sources_bind_versions_markers_and_installed_wheels(self) -> None:
+        version = "2.15.0+cu134"
+        index = "https://download.pytorch.org/whl/cu134"
+        cpu_index = "https://download.pytorch.org/whl/cpu"
+        host = "download-r2.pytorch.org"
+        tag = "cp315-cp315-manylinux_2_28_x86_64"
+        artifacts = {}
+        manifest_sources = []
+        indexes = []
+        pins = []
+        packages = []
+        for build, release, selected_index, marker in (
+            ("cpu", "2.15.0", cpu_index, "sys_platform == 'darwin'"),
+            ("cu134", version, index, "sys_platform != 'darwin'"),
+        ):
+            filename = f"torch-{release}-{tag}.whl"
+            url = f"https://{host}/whl/{build}/" + filename.replace("+", "%2B")
+            payload = fixture_wheel("torch", release, tag)
+            digest = hashlib.sha256(payload).hexdigest()
+            artifacts[url] = payload
+            self.provider.put(
+                selected_index + "/torch/",
+                {
+                    "meta": {"api-version": "1.0"},
+                    "name": "torch",
+                    "files": [{"filename": filename, "url": url, "hashes": {"sha256": digest}, "size": len(payload), "yanked": False}],
+                },
+            )
+            manifest_sources.append(f'{{index="pytorch-{build}", marker="{marker}"}}')
+            indexes.append(f'[[tool.uv.index]]\nname="pytorch-{build}"\nurl="{selected_index}"\nexplicit=true')
+            pins.append(
+                f'[[projects.main.index-sources]]\npackage="torch"\nversion="{release}"\nmarker="{marker}"\nindex="pytorch-{build}"\nurl="{selected_index}"\nartifact-hosts=["{host}"]'
+            )
+            packages.append(
+                f'[[package]]\nname="torch"\nversion="{release}"\nresolution-markers=["{marker}"]\nsource={{registry="{selected_index}"}}\nwheels=[{{url="{url}",hash="sha256:{digest}"}}]'
+            )
+        policy = self.root / "dependency-sources.toml"
+        policy.write_bytes(('schema=1\n[projects.main]\necosystem="python"\n' + "\n".join(pins)).encode())
+        manifest = self.root / "pyproject.toml"
+        manifest.write_bytes(
+            (
+                '[project]\nname="fixture"\nversion="0.1.0"\ndependencies=["torch==2.15.0"]\n[tool.uv.sources]\ntorch=['
+                + ",".join(manifest_sources)
+                + "]\n"
+                + "\n".join(indexes)
+            ).encode()
+        )
+        lock = self.root / "uv.lock"
+        lock.write_bytes(('version=1\n[[package]]\nname="fixture"\nversion="0.1.0"\nsource={virtual="."}\n' + "\n".join(packages)).encode())
+        environment = self.root / ".venv"
+        site = environment / ("Lib/site-packages" if os.name == "nt" else "lib/python3.15/site-packages")
+        site.mkdir(parents=True)
+        (environment / "pyvenv.cfg").write_bytes(b"include-system-site-packages = false\n")
+        cuda_url = next(url for url in artifacts if "cu134" in url)
+        with zipfile.ZipFile(io.BytesIO(artifacts[cuda_url])) as archive:
+            for filename in archive.namelist():
+                path = site / filename
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(archive.read(filename))
+        with (
+            patch.object(self.native, "side_effect", dependency_graphs.check_native_graph),
+            patch("research_repo_tools.dependency_provenance._check_lock"),
+            patch.object(_registry_requests, "read_custom_index", side_effect=lambda url, **kwargs: artifacts[url]) as download,
+        ):
+            observed = check_dependency_policy(self.root, provider=self.provider)
+            self.assertEqual(len(observed), 2)
+            self.assertEqual(
+                {(proof.version, proof.source.url) for proof in observed if isinstance(proof.source, dependency_sources.IndexedRelease)},
+                {("2.15.0", cpu_index), (version, index)},
+            )
+            self.assertEqual(download.call_count, 1)
+            self.assertEqual(download.call_args.args, (cuda_url,))
+            installed = site / "torch/__init__.py"
+            installed.write_bytes(b"changed after installation")
+            with self.assertRaisesRegex(ValueError, "installed or isolated runtime bytes differ"):
+                check_dependency_policy(self.root, provider=self.provider)
+        for path, old, new, diagnostic in (
+            (policy, host, "unapproved.example", "supported registry URL"),
+            (manifest, index, "https://example.test/whl/cu134", "explicit release index policy"),
+            (manifest, "explicit=true", "explicit=false", "explicit release index policy"),
+            (manifest, "sys_platform != 'darwin'", "sys_platform == 'linux'", "marker differs"),
+            (manifest, 'index="pytorch-cu134"', 'git="https://example.test/torch"', "permits only an index"),
+            (manifest, "[tool.uv.sources]", '[tool.uv.sources]\nother={index="pytorch-cu134"}', "workspace packages only"),
+            (lock, index, "https://pypi.org/simple", "authorized release index pin"),
+            (lock, version, "2.15.0+cu130", "authorized release index pin"),
+            (lock, "sys_platform != 'darwin'", "sys_platform == 'darwin'", "authorized source marker"),
+            (lock, hashlib.sha256(artifacts[cuda_url]).hexdigest(), "d" * 64, "differs from published registry bytes"),
+            (lock, "wheels=[{url=", "wheels=[{size=1,url=", "differs from published registry bytes"),
+        ):
+            original = path.read_bytes()
+            altered = original.replace(old.encode(), new.encode())
+            self.assertNotEqual(altered, original)
+            path.write_bytes(altered)
+            with self.subTest(path=path.name, old=old, new=new), self.assertRaisesRegex(ValueError, diagnostic):
+                check_dependency_policy(self.root, provider=self.provider)
+            path.write_bytes(original)
+        page = index + "/torch/"
+        document = json.loads(self.provider.responses[page])
+        for changes, diagnostic in (
+            ({"files": []}, "no unambiguous wheels"),
+            ({"files": [document["files"][0] | {"yanked": "withdrawn"}]}, "yanked"),
+            ({"files": [document["files"][0] | {"url": cuda_url.replace(host, "unapproved.example")}]}, "supported registry URL"),
+            ({"files": [document["files"][0] | {"filename": "torch-2.15.0+cu130-py3-none-any.whl"}]}, "no unambiguous wheels"),
+            ({"files": [document["files"][0] | {"url": cuda_url.replace("manylinux", "other")}]}, "filename differs"),
+        ):
+            self.provider.put(page, document | changes)
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, diagnostic):
+                check_dependency_policy(self.root, provider=self.provider)
+
     def test_graph_parses_captured_manifest_and_lock_bytes(self) -> None:
         self.python()
         manifest, lock = (self.root / name for name in ("pyproject.toml", "uv.lock"))
@@ -1316,15 +1429,16 @@ class TestSourceWorkflows(unittest.TestCase):
         policy.write_bytes(
             b'schema=1\n[projects.main]\necosystem="python"\n[sources.tooling]\nproject="main"\npackage="research-repo-tools"\nversion="1.2.3"\n'
         )
-        member = self.root / "member" / "pyproject.toml"
+        member_directory = "projects/.uv-cache/member"
+        member = self.root / member_directory / "pyproject.toml"
         if workspace:
-            manifest.write_bytes(manifest.read_bytes() + b'[tool.uv.workspace]\nmembers=["member"]\n')
-            member.parent.mkdir()
+            manifest.write_bytes(manifest.read_bytes() + f'[tool.uv.workspace]\nmembers=["{member_directory}"]\n'.encode())
+            member.parent.mkdir(parents=True)
             member.write_bytes(
                 b'[project]\nname="member"\nversion="0.1.0"\nrequires-python=">=3.15.1"\n'
                 b'dependencies=["research-repo-tools==1.2.3"]\n[tool.uv]\npackage=false\n'
             )
-            policy.write_bytes(policy.read_bytes().replace(b'ecosystem="python"', b'ecosystem="python"\nrelease-owned=[".", "member"]'))
+            policy.write_bytes(policy.read_bytes().replace(b'ecosystem="python"', f'ecosystem="python"\nrelease-owned=[".", "{member_directory}"]'.encode()))
         project_api = f"https://pypi.org/pypi/{name}/json"
         release_api = f"https://pypi.org/pypi/{name}/1.3.0/json"
         versions = {
@@ -1338,6 +1452,8 @@ class TestSourceWorkflows(unittest.TestCase):
             "2.3.1": [{"yanked": False, "requires_python": ">=3.15.1"}],
         }
         self.provider.put(project_api, {"info": {"name": name}, "releases": versions})
+        wheel_payload = fixture_wheel(name, "1.3.0", "py3-none-any")
+        wheel_digest = hashlib.sha256(wheel_payload).hexdigest()
 
         def uploads(version: str) -> list[dict[str, object]]:
             return [
@@ -1346,8 +1462,8 @@ class TestSourceWorkflows(unittest.TestCase):
                     "url": f"https://files.pythonhosted.org/packages/fixture/{filename}",
                     "yanked": False,
                     "packagetype": kind,
-                    "size": 12,
-                    "digests": {"sha256": DIGEST},
+                    "size": len(wheel_payload) if kind == "bdist_wheel" else 12,
+                    "digests": {"sha256": wheel_digest if kind == "bdist_wheel" else DIGEST},
                 }
                 for filename, kind in (
                     (f"research_repo_tools-{version}-py3-none-any.whl", "bdist_wheel"),
@@ -1368,35 +1484,55 @@ class TestSourceWorkflows(unittest.TestCase):
                 (
                     'version=1\n[[package]]\nname="consumer"\nversion="0.1.0"\nsource={virtual="."}\n'
                     f'[[package]]\nname="{name}"\nversion="{version}"\nsource={{registry="https://pypi.org/simple"}}\n'
-                    f'wheels=[{{url="{wheel["url"]}",hash="sha256:{DIGEST}",size=12}}]\n'
+                    f'wheels=[{{url="{wheel["url"]}",hash="sha256:{wheel_digest}",size={len(wheel_payload)}}}]\n'
                     f'sdist={{url="{sdist["url"]}",hash="sha256:{DIGEST}",size=12}}\n'
                 ).encode()
             )
 
             if workspace:
-                path.write_bytes(path.read_bytes() + b'[[package]]\nname="member"\nversion="0.1.0"\nsource={virtual="member"}\n')
+                path.write_bytes(path.read_bytes() + f'[[package]]\nname="member"\nversion="0.1.0"\nsource={{virtual="{member_directory}"}}\n'.encode())
 
         write_lock(lock, "1.2.3")
         environment = self.root / ".venv"
         environment.mkdir()
         (environment / "pyvenv.cfg").write_bytes(b"original")
+        caches = [Path(".uv-cache"), Path("tooling/semgrep/.uv-cache"), Path(".research-repo-tools")]
+        for relative in caches:
+            cache = self.root / relative
+            cache.mkdir(parents=True)
+            link = cache / "linked-environment"
+            if os.name == "nt":
+                subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(environment)], check=True, capture_output=True, timeout=30)
+                self.assertTrue(link.is_junction())
+            else:
+                link.symlink_to(environment, target_is_directory=True)
+                self.assertTrue(link.is_symlink())
         before = self.snapshot()
         arguments = ["--root", str(self.root), "deps", "update-python", "--all-projects", "--adopt-supplier", "tooling"]
 
         def resolve(root: Path, verified, **_options) -> None:
             self.assertEqual(verified.version, "1.3.0")
+            for relative in caches:
+                self.assertFalse((root / relative).exists())
             write_lock(root / "uv.lock", verified.version)
 
         def sync(_uv, args, **_kwargs) -> None:
             if args[0] == "sync":
                 environment.mkdir(exist_ok=True)
                 (environment / "pyvenv.cfg").write_bytes(b"candidate")
+                site = environment / ("Lib/site-packages" if os.name == "nt" else "lib/python3.15/site-packages")
+                with zipfile.ZipFile(io.BytesIO(wheel_payload)) as archive:
+                    for filename in archive.namelist():
+                        path = site / filename
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_bytes(archive.read(filename))
 
         original_manifest = manifest.read_bytes()
         transient_manifest = original_manifest.replace(b'requires-python=">=3.15.1"', b'requires-python=">=3.15.2"')
         self.assertNotEqual(transient_manifest, original_manifest)
         select = python_promotion._selection
         read = self.provider.read
+        original_install = python_promotion.check_promoted_installation
 
         def select_before_edit(checkout: Path, source_name: str):
             selected = select(checkout, source_name)
@@ -1433,9 +1569,13 @@ class TestSourceWorkflows(unittest.TestCase):
             self.assertIn("installed bytes differ", errors.getvalue())
             self.assertEqual(self.provider.calls.count(narrowed_api), 1)
             self.assertEqual(self.snapshot(), before)
-            installed.side_effect = None
-            self.assertEqual(cli.main(arguments), 0, errors.getvalue())
-            self.assertEqual(cli.main(arguments), 0, errors.getvalue())
+            installed.side_effect = original_install
+            with (
+                patch.object(registry, "_json", side_effect=lambda url: json.loads(self.provider.read(url))),
+                patch.object(_registry_requests, "read_registry", return_value=wheel_payload),
+            ):
+                self.assertEqual(cli.main(arguments), 0, errors.getvalue())
+                self.assertEqual(cli.main(arguments), 0, errors.getvalue())
             self.assertEqual(resolver.call_count, 2)
             self.assertEqual(installed.call_count, 2)
         self.assertEqual(tomllib.loads(manifest.read_text(encoding="utf-8"))["dependency-groups"]["tooling"], [f"{name}[python-tools]==1.3.0"])
@@ -1772,6 +1912,9 @@ class TestSourceWorkflows(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "inventory changed"):
             apply_source(plan, provider=self.provider)
         marker.unlink()
+        cache_file = self.root / ".uv-cache" / "entry"
+        cache_file.parent.mkdir()
+        cache_file.write_bytes(b"cache entry created after planning")
         real_replace = files._replace_path
         attempts = 0
 
@@ -1785,7 +1928,8 @@ class TestSourceWorkflows(unittest.TestCase):
         with patch.object(files, "_replace_path", side_effect=fail_second):
             with self.assertRaisesRegex(OSError, "publication failed"):
                 apply_source(plan, provider=self.provider)
-        self.assertEqual(self.snapshot(), original)
+        self.assertEqual(self.snapshot(), original | {".uv-cache/entry": cache_file.read_bytes()})
+        cache_file.write_bytes(b"updated cache entry")
         apply_source(plan, provider=self.provider)
         self.assertIn(COMMIT.encode(), (self.root / "uv.lock").read_bytes())
 

@@ -300,18 +300,24 @@ def test_workflow_template_keeps_authentication_and_native_upload_in_approved_jo
     import yaml
 
     data = yaml.safe_load(changelog.template("publish-crates.yml", owner="example", repository="project"))
-    assert data[True] == {"release": {"types": ["published"]}}
+    assert data[True]["release"] == {"types": ["published"]}
+    assert set(data[True]["workflow_dispatch"]["inputs"]) == {"tag", "transfer", "proof"}
     assert data["concurrency"]["cancel-in-progress"] is False
     verify, publish = data["jobs"]["verify"], data["jobs"]["publish"]
     assert "id-token" not in verify["permissions"]
-    assert any('release gate "$RELEASE_TAG" --require-crate-asset' in step.get("run", "") for step in verify["steps"])
+    assert "workflow_dispatch" in verify["if"] and publish["needs"] == "verify"
+    commands = [step["run"] for step in verify["steps"] if "run" in step]
+    dry_run = next(i for i, command in enumerate(commands) if "cargo publish --dry-run" in command)
+    assert "--locked" in commands[dry_run] and "--no-verify" not in commands[dry_run]
+    assert "workflow check-dispatch" in commands[dry_run + 1]
+    assert all('--target-dir "$RUNNER_TEMP/candidate"' in command for command in commands[dry_run : dry_run + 2])
     assert publish["environment"] == "crates-io" and publish["permissions"]["id-token"] == "write"
     steps = publish["steps"]
     auth = next(index for index, step in enumerate(steps) if step.get("id") == "auth")
-    assert "--expect absent" in steps[auth - 1]["run"]
-    assert 'release gate "$RELEASE_TAG" --require-crate-asset' in steps[auth - 1]["run"]
+    assert "workflow check-dispatch" in steps[auth - 1]["run"]
+    assert "cargo package --no-verify --locked" in steps[auth - 2]["run"]
     assert steps[auth + 1]["env"]["CARGO_REGISTRY_TOKEN"] == "${{ steps.auth.outputs.token }}"
-    assert "cargo publish --locked --registry crates-io" in steps[auth + 1]["run"]
+    assert "cargo publish --locked --no-verify --registry crates-io" in steps[auth + 1]["run"]
     assert "!cancelled()" in steps[auth + 2]["if"]
     assert "steps.auth.outcome == 'success'" in steps[auth + 2]["if"]
     assert 'release verify "$RELEASE_TAG" --attempts 7 --interval 10 --require-crate-asset --publication-only' in steps[auth + 2]["run"]
@@ -321,7 +327,8 @@ def test_workflow_template_keeps_authentication_and_native_upload_in_approved_jo
             if "uses" in step:
                 assert len(step["uses"].split("@")[1]) == 40
             assert "--allow-dirty" not in step.get("run", "")
-            assert "--no-verify" not in step.get("run", "")
+            if job is verify:
+                assert "--no-verify" not in step.get("run", "")
 
 
 def test_common_release_recipes_and_guides_share_argument_contracts(tmp_path):
@@ -344,20 +351,15 @@ def test_common_release_recipes_and_guides_share_argument_contracts(tmp_path):
         ("update-version", ["v1.2.3"], 'release update "$@"'),
         ("update-version", ["v1.2.3", "--previous-release", "v1.2.2", "--date", "2026-09-01"], 'release update "$@"'),
         ("release-version-check", [], "release check --final-release"),
-        ("release-verify", ["v1.2.3"], '--attempts 7 --interval 10 "$@"'),
-        ("release-verify", ["v1.2.3", "--attempts", "2", "--interval", "0"], '--attempts 7 --interval 10 "$@"'),
+        ("release-verify", ["v1.2.3"], 'workflow verify "$@"'),
+        ("release-verify", ["v1.2.3", "--attempts", "2", "--interval", "0"], 'workflow verify "$@"'),
     ]:
         for path in [root / "justfile", justfile]:
             result = publishing.run_safe_command("just", ["--justfile", str(path), "--dry-run", recipe, *arguments], cwd=tmp_path)
             assert expected in result.stderr
-            if recipe == "release-publish" and path == root / "justfile":
-                assert 'scripts/release_handoff.py publish "$@" --approve' in result.stderr
-            elif recipe in {"release-publish", "release-verify"}:
+            if recipe in {"release-publish", "release-verify"}:
                 action = recipe.removeprefix("release-")
-                assert f"research-repo-tools release {action} " in result.stderr
-                if path == root / "justfile":
-                    assert 'scripts/release_handoff.py target-path "$1"' in result.stderr
-                    assert f'release {action} --target "$target" ' in result.stderr
+                assert f'workflow {action} "$@"' in result.stderr
         assert maintained.recipes[recipe]["parameters"] == packaged.recipes[recipe]["parameters"]
 
     for inspected in [maintained, packaged]:
@@ -380,12 +382,7 @@ def test_common_release_recipes_and_guides_share_argument_contracts(tmp_path):
     def commands(text):
         return [line for line in text.splitlines() if line.startswith("just ")]
 
-    # Consumers supply their own target. The maintainer recipes resolve the same
-    # argument from Step 2.5's saved file.
-    common = [
-        command.removesuffix(' --target "$RELEASE_TARGET"') if command.startswith(("just release-publish ", "just release-verify ")) else command
-        for command in commands(changelog.template("RELEASING.md"))
-    ]
+    common = commands(changelog.template("RELEASING.md"))
     shared_recipes = {command.split()[1] for command in common}
     documented = commands((root / "docs/RELEASING.md").read_text(encoding="utf-8"))
     shared = [command for command in documented if command.split()[1] in shared_recipes]

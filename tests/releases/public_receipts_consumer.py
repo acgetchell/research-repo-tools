@@ -17,8 +17,10 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from research_repo_tools import cli
+from research_repo_tools.published_event import PublishedEventPolicy, PublishedEventSelection, verify_published_event
 from research_repo_tools.release_assets import serialize_release_target
 from research_repo_tools.release_receipts import DiscoverOriginal, FrozenReceipt, OriginalRun, TagSource, retrieve_draft_receipt
+from research_repo_tools.release_validation import ValidationPolicy
 from tests.fixtures.receipts import COMMIT, POLICY, SOURCE, Provider
 
 
@@ -46,6 +48,70 @@ class TestDraftReceipts(unittest.TestCase):
         self.provider.history = [dict(self.provider.run, id=102)]
         self.assertEqual(self.retrieve(selection=FrozenReceipt(result.selection)), result)
         self.assertFalse(any("/runs?" in call or "/artifacts?" in call for call in self.provider.calls))
+
+    def published(self):
+        policy = PublishedEventPolicy(
+            ValidationPolicy(
+                POLICY.repository,
+                POLICY.workflow,
+                POLICY.workflow_name,
+                POLICY.required_steps,
+                runner_labels=tuple((name, ("ubuntu-24.04",)) for name, _ in POLICY.required_steps),
+            )
+        )
+        provider = Provider()
+        receipt = provider.retain_published()
+        selection = PublishedEventSelection(101, 1, 201, provider.artifact["digest"])
+        return provider, policy, selection, receipt
+
+    def test_published_event_confirms_the_original_artifact_and_hosted_steps(self):
+        provider, policy, selection, receipt = self.published()
+        with patch("research_repo_tools.release_validation.subprocess.run", side_effect=provider.execute):
+            self.assertEqual(verify_published_event(policy, provider.target, selection, provider.read), receipt)
+        for field, change in (("workflow_id", 17), ("event", "workflow_dispatch"), ("run_attempt", 2), ("display_title", POLICY.workflow_name)):
+            with self.subTest(field=field), patch.dict(provider.run, {field: change}), self.assertRaisesRegex(ValueError, "published event run"):
+                verify_published_event(policy, provider.target, selection, provider.read)
+        failures = [
+            (provider.workflow, {"name": "Other publisher"}, "workflow identity"),
+            (provider.artifact, {"expired": True}, "expired"),
+            (provider.artifact, {"id": 301}, "selected ID or digest"),
+            (provider.artifact, {"digest": "sha256:" + "a" * 64}, "selected ID or digest"),
+            (provider.jobs[0], {"labels": ["self-hosted", "ubuntu-24.04"]}, "hosted platform"),
+            (provider.jobs[1], {"steps": []}, "required step"),
+        ]
+        for record, change, diagnostic in failures:
+            with self.subTest(change=change), patch.dict(record, change), self.assertRaisesRegex(ValueError, diagnostic):
+                verify_published_event(policy, provider.target, selection, provider.read)
+        provider.workflow_text = b"on: {release: {types: [edited, published]}}\n"
+        with self.assertRaisesRegex(ValueError, "published release event"):
+            verify_published_event(policy, provider.target, selection, provider.read)
+        self.assertEqual(len(provider.downloads), 1)
+        with self.assertRaisesRegex(ValueError, "original release event attempt"):
+            replace(selection, attempt=2)
+
+    def test_published_event_rechecks_provider_identity_after_receipt_download(self):
+        for source in ("workflow", "job", "receipt", "digest"):
+            provider, policy, selection, receipt = self.published()
+            if source == "workflow":
+
+                def change_ids():
+                    provider.workflow["id"] += 5
+                    provider.run["workflow_id"] = provider.workflow["id"]
+
+                provider.after_download = change_ids
+            elif source == "job":
+                provider.after_download = lambda: provider.jobs[0].update(id=99)
+            elif source == "digest":
+                provider.after_download = lambda: provider.artifact.update(digest="sha256:" + "a" * 64)
+            else:
+                provider.retain({"published-release.json": json.dumps(dict(receipt, release_id=True)).encode()})
+                selection = replace(selection, digest=provider.artifact["digest"])
+            with (
+                self.subTest(source=source),
+                patch("research_repo_tools.release_validation.subprocess.run", side_effect=provider.execute),
+                self.assertRaises(ValueError),
+            ):
+                verify_published_event(policy, provider.target, selection, provider.read)
 
     def test_branch_tag_collisions_require_source_workflow_with_tag_only_push(self):
         for trigger in ("on: push", "on: [push]", "on: {push: {}}", 'on: {push: {branches: ["v1.2.3"]}}', 'on: {push: {tags: ["v*"], branches: ["*"]}}'):
@@ -78,7 +144,6 @@ class TestDraftReceipts(unittest.TestCase):
             ("workflow_id", 8),
             ("path", ".github/workflows/other.yml"),
             ("path", POLICY.workflow + "@refs/heads/v1.2.3"),
-            ("name", "other"),
             ("head_sha", "b" * 40),
             ("head_branch", "main"),
             ("event", "pull_request"),
@@ -97,6 +162,13 @@ class TestDraftReceipts(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.retrieve(selection=OriginalRun(101))
                 self.assertEqual(self.provider.downloads, [])
+
+    def test_custom_run_name_is_distinct_from_the_static_workflow(self):
+        self.provider.run.update(name="Prepare original v1.2.3 draft", display_title="Prepare original v1.2.3 draft")
+        self.assertEqual(self.retrieve().target, self.provider.target)
+        self.provider.workflow["name"] = "Unexpected workflow"
+        with self.assertRaisesRegex(ValueError, "workflow identity"):
+            self.retrieve()
 
     def test_missing_ambiguous_and_paginated_history_never_selects_latest(self):
         for history in ([], [101, 101], [101, 102]):

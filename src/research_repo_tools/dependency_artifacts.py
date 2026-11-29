@@ -55,7 +55,7 @@ def _cargo_input(path: Path, verified: VerifiedSource, *, provider: SourceProvid
     """Verify used extracted crate files against the exact published .crate."""
     (artifact,) = verified.artifacts
     prefix = f"{verified.source.package}-{verified.version}"
-    if artifact.size > CARGO_MAX_COMPRESSED_BYTES:
+    if artifact.size is None or artifact.size > CARGO_MAX_COMPRESSED_BYTES:
         raise ValueError(f"{prefix}: Cargo archive exceeds the {CARGO_MAX_COMPRESSED_BYTES}-byte compressed limit")
     # Cargo uses the same registry directory name under src and cache. The
     # layout can change, so treat it as a hint and authenticate either source.

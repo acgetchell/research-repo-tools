@@ -626,6 +626,112 @@ class TestEvidenceInterfaces(unittest.TestCase):
             str(self.command_file),
         ]
 
+    def test_pre_tag_cargo_backup_replays_signed_zip_and_rejects_drift(self):
+        from research_repo_tools import config
+        from research_repo_tools.release_backup import accept_native_evidence, evidence_directory, require_tag_evidence
+
+        policy = replace(CARGO, signing_job=SOURCE.signing_job)
+        tooling = self.checkout / "tooling"
+        tooling.mkdir()
+        interface_policy(tooling, policy).rename(tooling / "release-evidence.toml")
+        settings = config.parse(
+            {
+                "publishing": {
+                    "registry": "crates-io",
+                    "package": "sample",
+                    "repository": "example/package",
+                    "required-checks": [{"name": "linux", "app-id": 7}],
+                }
+            },
+            root=self.checkout,
+        )
+        provider = Provider(policy)
+        archive = self.root / "sample-1.2.3.crate"
+        archive.write_bytes(crate())
+        provider.retain(create_evidence_manifest(policy, "1.2.3", COMMIT, 123, 2, provider.read, archive=archive, tools=TOOLS), archive.read_bytes())
+        directory = evidence_directory(self.checkout, "example/package", "v1.2.3", COMMIT)
+        tag = "v1.2.3"
+        with (
+            patch("research_repo_tools.measurement.resolve_revision", return_value=COMMIT),
+            patch("research_repo_tools.release_interfaces.require_release_checkout") as checkout,
+            patch("research_repo_tools.release_validation.api", side_effect=lambda endpoint, **kwargs: provider.read(endpoint)),
+            patch("research_repo_tools.release_validation.subprocess.run", provider.execute),
+        ):
+            with self.assertRaisesRegex(ValueError, "missing accepted pre-tag"):
+                require_tag_evidence(settings, tag, COMMIT)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.run(cli.parser().parse_args(["release", "evidence", "accept"]), settings), 0)
+            enrolled = {path.name: path.read_bytes() for path in directory.iterdir()}
+            self.assertEqual(enrolled["42.zip"], provider.payload)
+            record = json.loads(enrolled["selection.json"])
+            self.assertEqual(record["run"]["head_sha"], COMMIT)
+            self.assertEqual(record["run"]["run_attempt"], 2)
+            self.assertEqual(record["policy"]["signing_job"], {"sign": ["Capture", "Sign", "Upload"]})
+            self.assertEqual(json.loads(enrolled["acceptance.json"])["archives"], {"42.zip": provider.artifact["digest"]})
+
+            provider.commands.clear()
+            files = {}
+            self.assertEqual(accept_native_evidence(settings, collect_files=files), (directory, enrolled["selection.json"]))
+            self.assertEqual(files, {archive.name: archive.read_bytes()})
+            self.assertEqual(require_tag_evidence(settings, tag, COMMIT), COMMIT)
+            self.assertFalse(any(command[-1].endswith("/zip") for command in provider.commands))
+            checkout.assert_called_with(self.checkout, COMMIT)
+            self.assertFalse(any("git/ref/tags/" in endpoint for endpoint in provider.requests))
+            provider.run["run_attempt"] = 3
+            with self.assertRaisesRegex(ValueError, "attempt changed"):
+                require_tag_evidence(settings, tag, COMMIT)
+            provider.run["run_attempt"] = 2
+            provider.artifact["id"] = 43
+            with self.assertRaises(ValueError):
+                accept_native_evidence(settings)
+            self.assertEqual({path.name: path.read_bytes() for path in directory.iterdir()}, enrolled)
+            provider.artifact["id"] = 42
+            (directory / "42.zip").write_bytes(b"damaged")
+            with self.assertRaisesRegex(ValueError, "size or SHA-256"):
+                require_tag_evidence(settings, tag, COMMIT)
+            self.assertEqual((directory / "42.zip").read_bytes(), b"damaged")
+
+    def test_release_recipe_runs_locked_tooling_outside_checkout_with_real_uv(self):
+        # Probe the real Just and uv boundary with a single offline wheel; the
+        # evidence acceptance test exercises the verifier installed from RRT.
+        from research_repo_tools.process import resolve_executable
+
+        root = self.root / "python release café"
+        root.mkdir()
+        wheel = self.root / "research_repo_tools-1.2.3-py3-none-any.whl"
+        info = "research_repo_tools-1.2.3.dist-info"
+        main = "import json, sys\nfrom pathlib import Path\nprint(json.dumps([str(Path(__file__).resolve()), sys.argv[1:], sys.flags.isolated]))\n"
+        with zipfile.ZipFile(wheel, "w") as package:
+            files = {
+                f"{info}/METADATA": "Metadata-Version: 2.1\nName: research-repo-tools\nVersion: 1.2.3\n",
+                f"{info}/WHEEL": "Wheel-Version: 1.0\nGenerator: fixture\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+                "research_repo_tools/__init__.py": "",
+                "research_repo_tools/__main__.py": main,
+            }
+            files[f"{info}/RECORD"] = "".join(f"{name},,\n" for name in (*files, f"{info}/RECORD"))
+            for name, data in files.items():
+                package.writestr(name, data)
+        (root / "pyproject.toml").write_text(
+            '[project]\nname="release-fixture"\nversion="0.1.0"\nrequires-python=">=3.15"\n[dependency-groups]\ntooling=["research-repo-tools==1.2.3"]\n'
+            f'[tool.uv.sources]\nresearch-repo-tools={{path="../{wheel.name}"}}\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        (root / "justfile").write_text(template("justfile"), encoding="utf-8", newline="\n")
+        # An ordinary interpreter started from this checkout could import it.
+        (root / "research_repo_tools.py").write_bytes(b'raise RuntimeError("checkout module was imported")\n')
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("UV_")}
+        env.update(UV_OFFLINE="1", UV_PYTHON=sys.executable, UV_CACHE_DIR=str(root / ".uv-cache"))
+        uv = resolve_executable("uv", cwd=root)
+        just = resolve_executable("just", cwd=root)
+        subprocess.run([uv, "lock", "--offline"], cwd=root, env=env, check=True, capture_output=True, timeout=60)
+        probe = subprocess.run([just, "release-evidence"], cwd=root, env=env, check=True, capture_output=True, timeout=60)
+        path, args, isolated = json.loads(probe.stdout)
+        self.assertEqual(args, ["release", "evidence", "accept"])
+        self.assertEqual(isolated, 1)
+        self.assertFalse(Path(path).is_relative_to(root))
+        self.assertFalse((root / ".venv").exists())
+
     def test_cli_wait_uses_exact_main_run_without_setup_or_evidence_effects(self):
         provider = Provider(SOURCE)
         polls = 0
@@ -1382,6 +1488,40 @@ class TestPythonDistributionEvidence(unittest.TestCase):
     def verify(self, provider, **kwargs):
         with patch("research_repo_tools.release_validation.subprocess.run", provider.execute):
             return verify_release_evidence(provider.policy, "1.2.3", COMMIT, provider.read, **kwargs)
+
+    def test_pre_tag_python_backup_yields_exact_files_for_canonical_project_name(self):
+        from research_repo_tools import config
+        from research_repo_tools.release_backup import accept_native_evidence
+
+        checkout = self.root.resolve() / "checkout"
+        tooling = checkout / "tooling"
+        tooling.mkdir(parents=True)
+        (checkout / "pyproject.toml").write_bytes(b'[project]\nname="example_app"\nversion="1.2.3"\n')
+        policy = replace(PYTHON, signing_job=SOURCE.signing_job)
+        interface_policy(tooling, policy).rename(tooling / "release-evidence.toml")
+        provider = self.provider(policy)
+        settings = config.parse(
+            {
+                "publishing": {
+                    "registry": "pypi",
+                    "package": "example-app",
+                    "repository": "example/package",
+                    "required-checks": [{"name": "native", "app-id": 7}],
+                }
+            },
+            root=checkout,
+        )
+        with (
+            patch("research_repo_tools.measurement.resolve_revision", return_value=COMMIT),
+            patch("research_repo_tools.release_interfaces.require_release_checkout"),
+            patch("research_repo_tools.release_validation.api", side_effect=lambda endpoint, **kwargs: provider.read(endpoint)),
+            patch("research_repo_tools.release_validation.subprocess.run", provider.execute),
+        ):
+            directory, original = accept_native_evidence(settings)
+            files = {}
+            self.assertEqual(accept_native_evidence(settings, require_saved=True, collect_files=files), (directory, original))
+            self.assertEqual(files, self.files)
+            self.assertEqual((directory / "42.zip").read_bytes(), provider.payload)
 
     def test_explicit_python_identity_preserves_cargo_and_virtual_workspace_defaults(self):
         (self.root / "pyproject.toml").write_bytes(b'[project]\nname="Example.App"\nversion="1.2.3"\n')

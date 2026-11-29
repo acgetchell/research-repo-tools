@@ -287,6 +287,11 @@ def _require_identity(release: GitHubRelease, target: ReleaseTarget) -> None:
         raise ValueError("release title differs from captured assertion")
 
 
+def _require_reviewed_inventory(release: GitHubRelease, expected: frozenset[tuple[str, int, int, str]]) -> None:
+    if frozenset(release.assets) != expected or dict(release.asset_states) != {identifier: "uploaded" for _, identifier, _, _ in expected}:
+        raise ValueError("release assets differ from the reviewed inventory")
+
+
 def require_release_checkout(checkout: Path, commit: str, *, offline: bool = False) -> None:
     """Observe a clean checkout at the asserted commit without executing its code.
 

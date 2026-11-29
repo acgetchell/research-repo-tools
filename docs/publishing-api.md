@@ -4,6 +4,7 @@ Part of the [supported interface contract](api.md). Use the [task guides](../REA
 for setup and ordinary workflows.
 
 - [Reviewed registry publication API](#reviewed-registry-publication-api)
+- [Reviewing a published release before registry approval](#reviewing-a-published-release-before-registry-approval)
 - [Cargo publication policy](#cargo-publication-policy)
 - [Python release API](#python-release-api)
 
@@ -151,18 +152,109 @@ retrying the read-only check with the same pins and retaining the original CI
 source and attempt assertions. PyPI requires both wheel and sdist upload evidence.
 Crates.io requires a valid archive checksum.
 
-The root and consumer Justfiles share these release recipes.
-`release-check TAG`, `release-first TAG DATE`, `release-notes TAG`,
-`release-publish TAG [ARGS...]`, `release-registry TAG --expect absent|present`,
-`release-reuse COMMIT ARGS...`,
+The root and consumer Justfiles expose `release-benchmarks TAG`, `release-check TAG`,
+`release-evidence`, `release-first TAG DATE`, `release-notes TAG`, `release-publish TAG`,
+`release-registry TAG --expect absent|present`, `release-reuse COMMIT ARGS...`,
+`release-review TAG`, `release-stage`, `release-status`, `release-upload TAG [FAILED_RUN]`,
 `release-verify TAG [ARGS...]`, `release-version-check`, `tag TAG [--commit SHA] [--force]`,
 `tag-preview TAG [--commit SHA] [--force]`, and `update-version TAG [ARGS...]`.
-`release-verify` defaults to seven attempts at ten-second intervals; optional
-flags override those defaults. `release-version-check` validates the current
-prepared version without a tag argument. `tag TAG [--commit SHA]` and
-`tag-preview TAG [--commit SHA]` perform the final metadata and dependency
-checks themselves. Tag creation reports the commit and annotation.
-The low-level CLI also retains untagged `release check` for metadata inspection.
+Registry verification defaults to seven attempts at ten-second intervals. The release
+guide describes the command order and the protected approval step.
+
+### Configuring a consumer release
+
+Point the signed native policy `tooling/release-evidence.toml` at the CI jobs that produced the original
+Cargo archive or Python distributions. Configure `tooling/draft-receipt.toml` for the original tag-push
+draft preparation workflow and its receipt artifact. Enable immutable GitHub releases. Set the package,
+repository, required checks and attachments in the publishing configuration. Install the appropriate
+[Cargo workflow](../src/research_repo_tools/templates/publish-crates.yml) or
+[Python workflow](../src/research_repo_tools/templates/publish-python.yml).
+
+Consumers with a signed benchmark acquisition can add a `tooling/release-workflow.toml` file.
+
+```toml
+schema = 1
+benchmark-asset = "example-{tag}-benchmarks.tar.gz"
+benchmark-workflow = "release-benchmarks.yml"
+```
+
+The optional keys `native-policy`, `draft-receipt-policy` and `event-policy` select repository-relative
+policy files. The benchmark workflow receives the reviewed tag, staging transfer and digest. Set
+`RRT_RELEASE_ACQUISITION` to the absolute directory holding the original `run.json`, `evidence.json`,
+`policy.json`, `publication.json`, `acquisition.sha256` and `publication.sha256`. The default
+is `../release-handoffs/REPOSITORY/TAG/acquisition`. The commit-specific handoff beside it contains the
+native selection, staging journal, completed transfer and reviewed SHA-256. Keep that directory for retries.
+
+## Reviewing a published release before registry approval
+
+An independently dispatched registry job can call
+`release assets verify-published --target TARGET --transfer TRANSFER --transfer-sha256 HEX`.
+Supply the original captured target, the complete staging transfer and the digest
+from the independent review. The operation reads the remote tag, release ID and
+paginated asset inventory. It requires a stable immutable release and every
+reviewed name, provider ID, byte size and SHA-256 in the uploaded state.
+The Python API `research_repo_tools.release_staging.verify_published_inventory(root,
+target, transfer, *, transfer_sha256)` returns the verified `GitHubRelease`.
+MCMC can replace its local published-transfer comparison with this operation
+after pinning and testing the supplying release.
+
+For a publisher that also records a GitHub `release.published` event,
+`release evidence published-event EVENT_POLICY --target TARGET --run-id RUN
+--attempt 1 --artifact-id ID --artifact-digest sha256:HEX` authenticates the
+original run, its required hosted jobs and steps, and the exact downloaded receipt.
+Configure the producer using the same job/step declarations as native evidence.
+This example shows a published-event producer for a Cargo project.
+
+```toml
+schema = 1
+repository = "example/library"
+workflow = ".github/workflows/publish-crates.yml"
+workflow-name = "Publish to crates.io"
+display-title = "Verify published release {tag} (release {release_id})"
+artifact-prefix = "published-release"
+receipt-member = "published-release.json"
+benchmark-asset = "{package}-{tag}-cdt-series.tar.gz"
+acceptance-asset = "acceptance.json"
+policy-asset = "policy.json"
+
+[[jobs]]
+name = "published-release"
+steps = [
+    "Verify the published event, source, required checks and crate asset",
+    "Reproduce the signed crate without building or uploading",
+    "Retain the published release identity for registry approval",
+]
+runner-labels = ["ubuntu-latest"]
+```
+
+The verifier checks the active workflow record's static name, path and ID. It
+matches the selected run to that ID and checks its event-specific `display_title`.
+The workflow at the release commit must select `release.types = [published]`.
+It may also handle dispatch. The artifact name is `PREFIX-RUN-ATTEMPT`. Its ZIP
+contains the configured receipt member with `repository`, `tag`, `commit`,
+integer `release_id`, and string `run` and `attempt`. The verifier checks
+the ZIP digest, parses the receipt and rechecks the live identities.
+
+CDT can replace its local registry candidate verifier with the composed operation
+after pinning and testing the supplying release. Run it before approval and again
+before obtaining the upload credential, using the independently selected inputs.
+
+```sh
+research-repo-tools release evidence published-candidate tooling/published-event.toml \
+  --checkout "$CHECKOUT" --target "$TARGET" --transfer "$TRANSFER" --proof "$PROOF" \
+  --native-policy tooling/release-evidence.toml --reproduced-archive "$CRATE" --tools "$TOOLS"
+```
+
+The proof JSON uses integer `run`, `attempt` and `artifact`, the GitHub
+`digest` with its `sha256:` prefix, and bare SHA-256 strings for `transfer`,
+`acceptance`, `acquisition` and `publication`. Select those digests from
+the reviewed handoff. The event receipt adds `acceptance_sha256` and
+`crate_sha256`. The native policy declares the configured package, a
+`cargo-archive` guarantee and a signing job. The tools JSON contains the
+observed `cargo` and `rustc` strings from reproduction. The verifier composes the
+published inventory check with the signed native selection, original benchmark
+acquisition, publication receipt, reproduced crate and source checks. The
+consumer retains ownership of approval, OIDC, upload and registry verification.
 
 ## Cargo publication policy
 
@@ -189,9 +281,39 @@ of Cargo's publication checks.
 The [packaged Cargo workflow](../src/research_repo_tools/templates/publish-crates.yml)
 uses the validated `.crate` attached to the immutable GitHub Release as its
 checksum reference. Attach the archive to the draft before publishing on GitHub.
-The workflow checks that attachment before requesting a token and fails
-verification if crates.io reports a different SHA-256 after upload. GitHub
-publication and registry deployment approval remain separate steps.
+The uncredentialed job builds the package with pinned Cargo and compares the dry-run output against
+the immutable release attachment. After deployment approval the publisher packages the exact release
+commit again with `--no-verify`, checks the digest and checks registry absence before requesting its
+short-lived token. The upload uses `--no-verify` to keep the build in the earlier job. Cargo packages
+again during upload, so the final check compares crates.io’s checksum with the original attachment.
+
+Each Cargo job fetches the locked graph into the managed Cargo cache before
+offline metadata verification. The read-only event and dispatch jobs prepare
+any configured Python source builds and authenticate the resulting checkout
+environment with machine-local receipts. The approved job starts from a fresh
+checkout and installs its verifier outside the project from the locked tooling
+group, using published wheels and their exported hashes. All tooling
+dependencies therefore need a compatible wheel for the publish runner.
+Declare the exact verifier pin in `release.published-dependencies` so that
+the final dispatch check compares its executing bytes with the published wheel.
+
+To repeat the comparison from the existing clean release checkout after a stopped job, use an empty
+target directory outside the checkout and the same pinned Cargo and packaging inputs as the workflow.
+
+```sh
+CANDIDATE=$(mktemp -d)
+uv run --locked --no-sync research-repo-tools toolchain run --tool cargo -- cargo publish --dry-run --locked --target-dir "$CANDIDATE" --registry crates-io
+uv run --locked --no-sync research-repo-tools release compare-crate "$TAG" --target-dir "$CANDIDATE"
+just release-registry "$TAG" --expect present
+```
+
+If the registry lookup finds the version, run `just release-verify "$TAG"` to confirm the checksum.
+If the lookup confirms absence, inspect the original dispatch and its approval state before resuming
+with `just release-upload "$TAG"`. A failed verification with a skipped publisher can be retried with
+`just release-upload "$TAG" "$FAILED_RUN_ID"` after correcting the cause. An ambiguous dispatch leaves
+its serialized request in the commit-scoped handoff. Inspect the workflow history for that tag and
+commit before making another request.
+
 
 The bounded alternative review included the upstream command and registry
 interfaces, [cargo-release's publication configuration](https://github.com/crate-ci/cargo-release/blob/main/docs/reference.md),

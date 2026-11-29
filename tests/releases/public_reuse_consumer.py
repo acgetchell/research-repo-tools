@@ -226,6 +226,11 @@ class TestReuseConsumer(unittest.TestCase):
                 return verify_ci_reuse(POLICY, RELEASE, provider.read, now=NOW, **kwargs)
             return verify_ci_reuse(POLICY, RELEASE, provider.read, now=NOW, pull_request=9, run_id=123, attempt=2, **kwargs)
 
+    def test_custom_run_name_is_distinct_from_the_static_workflow(self):
+        provider = self.provider()
+        provider.run.update(name="Validate pull request 9", display_title="Validate pull request 9")
+        self.assertTrue(self.verify(provider))
+
     def test_equal_tree_different_commit_and_approval_success(self):
         provider = self.provider()
         saved = self.verify(provider)
@@ -305,6 +310,7 @@ class TestReuseConsumer(unittest.TestCase):
             ("run", "conclusion", "failure"),
             ("run", "status", "in_progress"),
             ("workflow", "id", 99),
+            ("workflow", "name", "Unexpected workflow"),
             ("workflow", "state", "disabled_manually"),
             ("certificate", "buildTrigger", "push"),
             ("certificate", "runInvocationURI", "https://github.com/example/project/actions/runs/123/attempts/1"),

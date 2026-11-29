@@ -192,6 +192,14 @@ class TestValidationConsumer(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     select_main_run(POLICY, COMMIT, read, attempts=1, interval=0)
 
+    def test_custom_run_name_is_distinct_from_the_static_workflow(self):
+        selected = dict(run(), name="Validate release commit", display_title="Validate release commit")
+        validate_run(POLICY, selected, COMMIT, WORKFLOW)
+        with self.assertRaisesRegex(ValueError, "workflow identity"):
+            validate_run(POLICY, selected, COMMIT, dict(WORKFLOW, name="Unexpected workflow"))
+        with self.assertRaisesRegex(ValueError, "main-push"):
+            validate_run(POLICY, dict(selected, workflow_id=77), COMMIT, WORKFLOW)
+
     def test_generic_policy_accepts_one_complete_main_attempt(self):
         selected = run()
         validate_run(POLICY, selected, COMMIT, WORKFLOW)

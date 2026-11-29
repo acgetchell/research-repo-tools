@@ -60,6 +60,12 @@ just shared-python-update "$VERSION"
 just python-check
 ```
 
+If an older updater stops with `source transitions require an unlinked
+candidate checkout` on a link inside a generated `.uv-cache` or
+`.research-repo-tools` directory, use this exact-version bootstrap once.
+Select a published supplier release that includes the cache fix. After
+adoption, ordinary `just update` handles subsequent eligible releases.
+
 The bootstrap recipes run the exact target package outside the old project environment,
 using the packaged standard-library-only `python-bootstrap.py` beside the Justfile.
 Copy both templates when installing this contract. The helper runs on older
@@ -788,9 +794,28 @@ and checks before running `just release-dependencies`. In the run-tooling Action
 the corresponding arguments are `["deps", "source", "upstream", "--apply"]` and
 `["release", "dependencies"]` (with release intent).
 
-Release dependencies must come from PyPI or crates.io. Only dependency-free
+Release dependencies use PyPI or crates.io by default. Only dependency-free
 checkouts can omit the policy. Workspace membership and source overrides require
 an explicit declaration. The older `published-dependencies` setting adds checks.
+
+For a wheel supplied by a named explicit uv index, add an exact package and version
+to the owning Python project's `index-sources` in `dependency-sources.toml`:
+
+```toml
+[[projects.fixture.index-sources]]
+package = "torch"
+version = "2.15.0+cu134"
+index = "pytorch-cu134"
+url = "https://download.pytorch.org/whl/cu134"
+artifact-hosts = ["download-r2.pytorch.org"]
+```
+
+In `pyproject.toml`, declare the same named `[[tool.uv.index]]` with `explicit = true`
+and select it for `torch` under `[tool.uv.sources]`. For conditional sources,
+add `marker` to each policy entry and its uv source mapping. Give each supported
+variant its exact index, local version label if applicable, and permitted artifact
+hosts. Every locked variant of a selected package must match an explicit pin.
+Other packages continue to use PyPI. [Release verification and limits](dependency-provenance-api.md#registry-and-lock-verification)
 
 The first `release-owned` directory identifies the package being released;
 additional directories must be declared workspace members that are private
@@ -833,7 +858,8 @@ new preview. No source transition upgrades tooling or publishes a package.
 Snapshots retain ignored and untracked inputs, with limits of 10,000 inventory
 entries, 32 MiB per file and 128 MiB in aggregate. Oversized inputs fail before
 copying or resolution; move unrelated large data outside the checkout before
-retrying. Generated/cache directories are omitted unless they contain declared
+retrying. Generated directories, including root and nested `.uv-cache` and
+`.research-repo-tools` directories, are omitted unless they contain declared
 workspace manifests. Required workspace inputs are never omitted just to meet
 these limits.
 

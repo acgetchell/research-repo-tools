@@ -190,6 +190,9 @@ def parser() -> argparse.ArgumentParser:
     command.add_argument("tag", nargs="?", help="canonical stable tag; requires final metadata and release notes")
     command.add_argument("--final-release", action="store_true")
     command.add_argument("--previous-release")
+    command = release.add_parser("compare-crate", help="compare the local Cargo dry-run archive with the immutable release attachment")
+    command.add_argument("tag")
+    command.add_argument("--target-dir", type=Path, required=True, help="target directory used by cargo publish --dry-run")
     dependencies = release.add_parser("dependencies", help="verify selected upstream pins, lock and installed bytes before release acquisition or publication")
     dependencies.add_argument("--progress", choices=("human", "json", "none"), default="human")
     release.add_parser("dependency-builds", help="rebuild configured source dependencies and authenticate their local wheel outputs")
@@ -243,6 +246,9 @@ def parser() -> argparse.ArgumentParser:
     command.add_argument("--repository", required=True, help="GitHub owner/name")
     command.add_argument("--required-asset", action="append", default=[], help="exact uploaded asset filename (repeatable)")
     command.add_argument("--target", type=Path, help="independently captured release target to preserve through final verification")
+    from research_repo_tools.release_workflow import add_commands as add_workflow_commands
+
+    add_workflow_commands(release)
     review = groups.add_parser("review", help="run an opt-in CodeRabbit review").add_subparsers(dest="action", required=True)
     command = review.add_parser("branch", help="review branch and local changes against a verified base", allow_abbrev=False)
     command.add_argument("--base", default="origin/main")
@@ -906,6 +912,15 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
         pending = settings.path(str(args.pending)) if args.pending is not None else None
         return review.run(settings.root, base=args.base if args.action == "branch" else None, pending_path=pending, timeout=args.timeout)
     if args.group == "release":
+        if args.action == "workflow":
+            from research_repo_tools.registry_dispatch import hosted
+            from research_repo_tools.release_workflow import run_workflow
+
+            if args.operation in {"check-dispatch", "event-receipt"}:
+                hosted(settings, args)
+            else:
+                run_workflow(settings, args)
+            return 0
         if args.action == "runtime":
             from research_repo_tools.runtime_policy_cli import run as run_runtime
 
@@ -962,6 +977,9 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
 
             target = _read_target(settings.path(str(args.target)))
         target_options = {"target": target} if target is not None else {}
+        if args.action == "compare-crate":
+            release_publishing._compare_crate(settings, args.tag, settings.path(str(args.target_dir)))
+            return 0
         if args.action == "gate":
             from research_repo_tools.evidence import _load_json
 

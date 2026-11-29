@@ -1,0 +1,99 @@
+"""Inert Simple repository metadata for explicitly authorized Python releases."""
+
+from html.parser import HTMLParser
+from pathlib import PurePosixPath
+from typing import override
+from urllib.parse import unquote, urldefrag, urljoin, urlsplit
+
+from packaging.utils import parse_wheel_filename
+from packaging.version import Version
+
+from research_repo_tools._registry_requests import read_custom_index
+from research_repo_tools.dependency_sources import Artifact, IndexedRelease, SourceProvider, YankedPythonRelease, package_name, string, table
+from research_repo_tools.evidence import _load_json
+
+_LIMIT = 1024 * 1024
+
+
+class _SimpleLinks(HTMLParser):
+    """Read Simple HTML anchors, preserving the filename and presence of data-yanked."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.links: list[tuple[str, str, object, object, object]] = []
+        self.anchor: dict[str, str | None] | None = None
+        self.filename = ""
+
+    @override
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "base":
+            raise ValueError("Simple index base URL overrides are unsupported")
+        if tag == "a":
+            attributes = dict(attrs)
+            if self.anchor is not None or len(attributes) != len(attrs):
+                raise ValueError("ambiguous Simple index link")
+            self.anchor = attributes
+            self.filename = ""
+
+    @override
+    def handle_data(self, data: str) -> None:
+        if self.anchor is not None:
+            self.filename += data
+
+    @override
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "a" and self.anchor is not None:
+            url, fragment = urldefrag(string(self.anchor.get("href"), "Simple artifact link"))
+            digest = fragment.removeprefix("sha256=") if fragment.startswith("sha256=") else None
+            self.links.append((self.filename, url, digest, None, "data-yanked" in self.anchor))
+            self.anchor = None
+
+
+def index_wheels(source: IndexedRelease, provider: SourceProvider | None) -> tuple[Artifact, ...]:
+    """Authenticate wheel names, origins and hashes on the selected project's Simple page."""
+    page = f"{source.url}/{source.package}/"
+    payload = read_custom_index(page, limit=_LIMIT, metadata=False) if provider is None else provider.read(page)
+    if not isinstance(payload, bytes) or len(payload) > _LIMIT:
+        raise ValueError("Simple index metadata exceeds its byte limit")
+    if payload.lstrip().startswith(b"{"):
+        document = table(_load_json(payload, "Simple metadata"), "Simple metadata")
+        files = document.get("files")
+        if package_name("python", string(document.get("name"), "Simple project")) != source.package or not isinstance(files, list):
+            raise ValueError("Simple project identity or file list differs")
+        links = []
+        for value in files:
+            entry = table(value, "Simple file")
+            links.append(
+                (
+                    string(entry.get("filename"), "Simple filename"),
+                    string(entry.get("url"), "Simple file URL"),
+                    table(entry.get("hashes"), "Simple file hashes").get("sha256"),
+                    entry.get("size"),
+                    entry.get("yanked", False),
+                )
+            )
+    else:
+        parser = _SimpleLinks()
+        parser.feed(payload.decode("utf-8"))
+        parser.close()
+        if parser.anchor is not None:
+            raise ValueError("incomplete Simple index link")
+        links = parser.links
+    result = []
+    for filename, href, digest, size, yanked in links:
+        if not filename.endswith(".whl"):
+            continue
+        name, version, _, _ = parse_wheel_filename(filename)
+        if name != source.package or version != Version(source.version):
+            continue
+        if yanked is not False:
+            raise YankedPythonRelease("selected Simple index wheel is yanked or has unknown availability")
+        if size is not None and type(size) is not int:
+            raise ValueError("Simple index wheel size must be an integer")
+        url = urljoin(page, href)
+        if unquote(PurePosixPath(urlsplit(url).path).name) != filename or any(c.isspace() or ord(c) < 32 for c in href):
+            raise ValueError("Simple index filename differs from the artifact URL")
+        result.append(Artifact(filename, url, string(digest, "Simple wheel SHA-256"), size, source))
+    if not result or len({item.filename for item in result}) != len(result) or len({item.url for item in result}) != len(result):
+        raise ValueError("Simple index has no unambiguous wheels for the selected package and version")
+    return tuple(result)

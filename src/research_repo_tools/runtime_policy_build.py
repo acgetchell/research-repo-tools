@@ -217,7 +217,7 @@ def record_runtime_policy(root: Path, destination: Path, *, provider: SourceProv
             if len(candidates) != 1:
                 raise ValueError(f"{name}: runtime needs exactly one matching locked published wheel")
             artifact = candidates[0]
-            if artifact.size > MAX_NATIVE_BYTES or total_bytes + artifact.size > MAX_BUNDLE_BYTES:
+            if artifact.size is None or artifact.size > MAX_NATIVE_BYTES or total_bytes + artifact.size > MAX_BUNDLE_BYTES:
                 raise ValueError("runtime wheel exceeds its byte limit")
             if provider is None:
                 from research_repo_tools._registry_requests import read_registry

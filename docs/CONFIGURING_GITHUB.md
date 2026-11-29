@@ -125,7 +125,7 @@ Normal changes go through pull requests. The maintainer performs Git mutations
 under [AGENTS.md](../AGENTS.md).
 
 For each release, the maintainer approves the protected `pypi` deployment
-after the verification job passes. [Open the run and approve publishing](RELEASING.md#6-open-the-run-and-approve-publishing-to-pypi)
+after the verification job passes. [Open the run and approve publishing](RELEASING.md#6-open-the-run-and-approve-publishing)
 
 For consumer adoption, follow the [migration guide](migration.md) and
 [installation guide](INSTALLING.md), then validate the exact published package

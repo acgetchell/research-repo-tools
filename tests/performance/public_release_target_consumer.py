@@ -234,6 +234,51 @@ class TestReleaseStaging(unittest.TestCase):
             self.assertIn("trusted transfer", error.getvalue())
             self.assertEqual(publish.call_count, 1)
 
+    def test_independent_dispatch_verifies_the_complete_published_inventory(self):
+        transfer = self.stage()
+        digest = hashlib.sha256(transfer).hexdigest()
+        (self.root / "target.json").write_bytes(serialize_release_target(self.target))
+        args = [
+            "--root",
+            str(self.root),
+            "release",
+            "assets",
+            "verify-published",
+            "--target",
+            "target.json",
+            "--transfer",
+            "transfer.json",
+            "--transfer-sha256",
+        ]
+        self.server.release.update(draft=False, immutable=True)
+        self.server.release["assets"].reverse()
+        self.server.calls.clear()
+        self.assertEqual(cli.main([*args, digest]), 0)
+        with contextlib.redirect_stderr(io.StringIO()) as error:
+            self.assertEqual(cli.main([*args, "0" * 64]), 1)
+            self.assertIn("trusted transfer", error.getvalue())
+        published = copy.deepcopy(self.server.release)
+        asset, *others = published["assets"]
+        cases = [
+            {"draft": True, "immutable": False},
+            {"immutable": False},
+            {"prerelease": True},
+            {"id": 51},
+            {"assets": others},
+            {"assets": [asset, *others, dict(asset, id=99, name="extra.json")]},
+            *({"assets": [dict(asset, **change), *others]} for change in ({"id": 99}, {"size": 99}, {"digest": "sha256:" + "0" * 64}, {"state": "starter"})),
+        ]
+        for change in cases:
+            with self.subTest(change=change):
+                self.server.release = {**published, **change}
+                with self.assertRaises(ValueError):
+                    release_staging.verify_published_inventory(self.root, self.target, transfer, transfer_sha256=digest)
+        self.server.release = published
+        self.server.commit = "d" * 40
+        with self.assertRaisesRegex(ValueError, "remote release tag commit"):
+            release_staging.verify_published_inventory(self.root, self.target, transfer, transfer_sha256=digest)
+        self.assertTrue(all(call[0] == "api" and "--method" not in call for call in self.server.calls))
+
     def test_batch_rejects_nonportable_names_before_opening_files_or_contacting_github(self):
         for name in ("report.", "CON.txt"):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, "normalized repository-relative path"):

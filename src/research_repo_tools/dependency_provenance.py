@@ -32,7 +32,7 @@ from research_repo_tools._dependency_probe import MAX_NATIVE_BYTES, inspect_inst
 from research_repo_tools._git_checkout import _in_checkout
 from research_repo_tools._venv_config import isolated_configuration
 from research_repo_tools.dependency_progress import DependencyProgress, report, reporting
-from research_repo_tools.dependency_sources import RegistryRelease, VerifiedSource
+from research_repo_tools.dependency_sources import IndexedRelease, RegistryRelease, VerifiedSource
 from research_repo_tools.evidence import _load_json, deterministic_json, sha256
 from research_repo_tools.release_policy import dependency_names
 
@@ -152,7 +152,7 @@ def _locked(root: Path, name: str, version: str) -> dict[str, Any]:
     return selected[0]
 
 
-def _artifacts(locked: dict[str, Any], *, require_sdist: bool = True) -> tuple[dict[str, Any], ...]:
+def _artifacts(locked: dict[str, Any], *, require_sdist: bool = True, index: IndexedRelease | None = None) -> tuple[dict[str, Any], ...]:
     wheels, sdist = locked.get("wheels"), locked.get("sdist")
     if not isinstance(wheels, list) or not wheels or (require_sdist or sdist is not None) and not isinstance(sdist, dict):
         raise ValueError("published dependency proof requires locked wheel and sdist artifacts")
@@ -165,7 +165,7 @@ def _artifacts(locked: dict[str, Any], *, require_sdist: bool = True) -> tuple[d
         if (
             not isinstance(url, str)
             or urlsplit(url).scheme != "https"
-            or urlsplit(url).hostname != "files.pythonhosted.org"
+            or urlsplit(url).netloc not in (("files.pythonhosted.org",) if index is None else index.artifact_hosts)
             or urlsplit(url).username is not None
             or urlsplit(url).password is not None
             or urlsplit(url).query
@@ -173,8 +173,7 @@ def _artifacts(locked: dict[str, Any], *, require_sdist: bool = True) -> tuple[d
             or url in seen
             or not isinstance(digest, str)
             or re.fullmatch(r"sha256:[0-9a-f]{64}", digest) is None
-            or type(size) is not int
-            or size <= 0
+            or ((index is None or "size" in artifact) and (type(size) is not int or size <= 0))
         ):
             raise ValueError("locked artifact requires unique PyPI URL, SHA-256 and positive byte size")
         seen.add(url)
@@ -331,20 +330,26 @@ def _published_wheel(
     scripts: Path | None = None,
     verified: VerifiedSource | None = None,
 ) -> None:
-    """Match installed files to a locked and verified PyPI wheel for the package."""
+    """Match installed files to a locked and verified registry wheel for the package."""
     from research_repo_tools import registry
 
-    artifacts = _artifacts(locked, require_sdist=require_sdist)
+    index = verified.source if verified is not None and isinstance(verified.source, IndexedRelease) else None
+    if index is not None and locked.get("source") not in ({"registry": index.url}, {"registry": index.url + "/"}):
+        raise ValueError(f"{name}: verified index source differs from the lock")
+    artifacts = _artifacts(locked, require_sdist=require_sdist, index=index)
     if verified is None:
         by_url = _pypi_inventory(name, version)
     else:
-        if verified.source != RegistryRelease("python", name, version) or verified.version != version:
+        if (verified.source.ecosystem, verified.source.package, verified.version) != ("python", name, version) or not isinstance(
+            verified.source, RegistryRelease
+        ):
             raise ValueError(f"{name}: verified source differs from the locked Python identity")
         by_url = {artifact.url: (artifact.filename, artifact.sha256, artifact.size) for artifact in verified.artifacts}
     for artifact in artifacts:
         upload = by_url.get(artifact["url"])
-        if upload is None or upload[1:] != (artifact["hash"][7:], artifact["size"]):
-            raise ValueError(f"{name}: locked artifact is missing, yanked or differs from PyPI")
+        if upload is None or upload[1] != artifact["hash"][7:] or (artifact.get("size") is not None and upload[2] not in (None, artifact["size"])):
+            registry_name = index.index if index is not None else "PyPI"
+            raise ValueError(f"{name}: locked artifact is missing, yanked or differs from {registry_name}")
     payloads: dict[str, bytes] = {}
     for observed in installed:
         wheel = observed.get("wheel")
@@ -362,18 +367,19 @@ def _published_wheel(
         if len(candidates) != 1:
             raise ValueError(f"{name}: installed wheel needs exactly one matching locked published artifact")
         artifact = candidates[0]
-        if artifact["size"] > limit:
+        size = artifact.get("size", by_url[artifact["url"]][2])
+        if size is not None and size > limit:
             raise ValueError("published dependency wheel exceeds the byte limit")
         url = registry.pypi_destination(artifact["url"])
         if url not in payloads:
-            from research_repo_tools._registry_requests import read_registry
+            from research_repo_tools._registry_requests import read_custom_index, read_registry
 
             try:
-                payloads[url] = read_registry(url, limit=limit)
+                payloads[url] = read_registry(url, limit=limit) if index is None else read_custom_index(url, limit=limit, metadata=False)
             except http.client.IncompleteRead as error:
                 raise _TruncatedWheel(name, error) from error
         payload = payloads[url]
-        if len(payload) != artifact["size"] or hashlib.sha256(payload).hexdigest() != artifact["hash"][7:]:
+        if len(payload) > limit or (size is not None and len(payload) != size) or hashlib.sha256(payload).hexdigest() != artifact["hash"][7:]:
             raise ValueError("published dependency wheel bytes differ from the lock")
         verify_wheel_payload(name, payload, observed, scripts=scripts, limit=limit)
 
@@ -443,7 +449,12 @@ def _policy_identities(root: Path) -> tuple[DependencyIdentity, ...]:
     verified = check_dependency_policy(root)
     return tuple(
         dict.fromkeys(
-            DependencyIdentity(item.source.package, item.version, INDEX if item.source.ecosystem == "python" else "https://crates.io") for item in verified
+            DependencyIdentity(
+                item.source.package,
+                item.version,
+                item.source.url if isinstance(item.source, IndexedRelease) else INDEX if item.source.ecosystem == "python" else "https://crates.io",
+            )
+            for item in verified
         )
     )
 

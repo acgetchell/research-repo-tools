@@ -1,0 +1,497 @@
+"""Exercise the installed maintainer commands on packaged Python and Cargo releases."""
+
+import contextlib
+import hashlib
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+import urllib.error
+from datetime import UTC, datetime, timedelta
+from email.message import Message
+from pathlib import Path
+
+import tomli_w
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from research_repo_tools import cli
+from research_repo_tools.evidence import deterministic_json
+from research_repo_tools.release_assets import ReleaseTarget
+from research_repo_tools.release_evidence import EvidencePolicy, PythonDistributionPolicy, create_evidence_manifest
+from research_repo_tools.release_receipts import TagPushPolicy
+from research_repo_tools.release_validation import ValidationPolicy
+from tests.fixtures.receipts import Provider as ReceiptProvider
+from tests.fixtures.release_evidence import Provider as EvidenceProvider
+from tests.fixtures.release_evidence import interface_policy
+from tests.fixtures.wheels import fixture_wheel
+from tests.performance.public_release_target_consumer import REPOSITORY, TAG, BatchGitHubFixture
+
+VERSION = TAG[1:]
+WHEEL = f"sample-{VERSION}-py3-none-any.whl"
+SDIST = f"sample-{VERSION}.tar.gz"
+CRATE = f"sample-{VERSION}.crate"
+TOOL = "workflow-tool"
+TOOL_WHEEL = f"workflow_tool-{VERSION}-py3-none-any.whl"
+TOOL_SDIST = f"workflow_tool-{VERSION}.tar.gz"
+
+# The offline fixture has no registry build dependencies. Its in-tree PEP 517
+# backend delegates actual wheel and sdist packaging to the runner's uv.
+BACKEND = b"""import subprocess
+def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
+    return subprocess.check_output(["uv", "build-backend", "build-wheel", wheel_directory], text=True).strip()
+def build_sdist(sdist_directory, config_settings=None):
+    return subprocess.check_output(["uv", "build-backend", "build-sdist", sdist_directory], text=True).strip()
+"""
+
+
+def command(root, *arguments):
+    return subprocess.run(arguments, cwd=root, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", timeout=120).stdout.strip()
+
+
+def registry_files(files):
+    return [
+        {
+            "filename": name,
+            "packagetype": "bdist_wheel" if name.endswith(".whl") else "sdist",
+            "size": len(data),
+            "digests": {"sha256": hashlib.sha256(data).hexdigest()},
+            "yanked": False,
+            "url": f"https://files.pythonhosted.org/packages/fixture/{name}",
+        }
+        for name, data in files.items()
+    ]
+
+
+def cargo_dependency_policy(root, pyproject, tool_files):
+    pyproject["project"] = {"name": "sample", "version": VERSION, "requires-python": ">=3.15"}
+    pyproject["dependency-groups"] = {"tooling": [f"{TOOL}=={VERSION}"], "build": []}
+    pyproject["tool"]["research-repo-tools"]["release"]["published-dependencies"] = [TOOL]
+    uploads = {
+        item["filename"]: {"url": item["url"], "size": item["size"], "hash": "sha256:" + item["digests"]["sha256"]} for item in registry_files(tool_files)
+    }
+    lock = {
+        "version": 1,
+        "revision": 5,
+        "requires-python": ">=3.15",
+        "package": [
+            {
+                "name": "sample",
+                "version": VERSION,
+                "source": {"virtual": "."},
+                "dev-dependencies": {"build": [], "tooling": [{"name": TOOL}]},
+                "metadata": {"requires-dev": {"build": [], "tooling": [{"name": TOOL, "specifier": f"=={VERSION}"}]}},
+            },
+            {
+                "name": TOOL,
+                "version": VERSION,
+                "source": {"registry": "https://pypi.org/simple"},
+                "sdist": uploads[TOOL_SDIST],
+                "wheels": [uploads[TOOL_WHEEL]],
+            },
+        ],
+    }
+    (root / "uv.lock").write_bytes(tomli_w.dumps(lock).encode())
+    (root / "dependency-sources.toml").write_bytes(
+        tomli_w.dumps(
+            {
+                "schema": 1,
+                "projects": {"python": {"ecosystem": "python"}, "rust": {"ecosystem": "cargo"}},
+                "source-builds": {"packages": [TOOL], "group": "build"},
+            }
+        ).encode()
+    )
+
+
+def bootstrap_verifier(root, work, tool_files):
+    wheelhouse = work / "wheels"
+    wheelhouse.mkdir()
+    wheel = wheelhouse / TOOL_WHEEL
+    wheel.write_bytes(tool_files[TOOL_WHEEL])
+    requirements = work / "tooling.txt"
+    command(
+        root,
+        "uv",
+        "export",
+        "--locked",
+        "--offline",
+        "--only-group",
+        "tooling",
+        "--no-emit-project",
+        "--no-emit-workspace",
+        "--format",
+        "requirements-txt",
+        "--output-file",
+        str(requirements),
+    )
+    environment = work / "release-tools"
+    command(root, "uv", "venv", "--no-python-downloads", "--python", sys.executable, str(environment))
+    windows = os.name == "nt"
+    python = environment / ("Scripts/python.exe" if windows else "bin/python")
+    command(
+        root,
+        "uv",
+        "pip",
+        "install",
+        "--no-config",
+        "--no-cache",
+        "--offline",
+        "--no-index",
+        "--find-links",
+        str(wheelhouse),
+        "--require-hashes",
+        "--only-binary",
+        ":all:",
+        "--python",
+        str(python),
+        "-r",
+        str(requirements),
+    )
+    return Path(command(root, str(python), "-I", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"))
+
+
+def project(work, *, cargo, tool_files):
+    root = work / "release checkout"
+    root.mkdir()
+    remote = work / "remote.git"
+    command(work, "git", "init", "--bare", str(remote))
+    command(root, "git", "init", "-b", "main")
+    command(root, "git", "config", "user.email", "fixture@example.org")
+    command(root, "git", "config", "user.name", "Fixture")
+    command(root, "git", "config", "commit.gpgsign", "false")
+    command(root, "git", "config", "tag.gpgsign", "false")
+    command(root, "git", "config", "core.autocrlf", "false")
+    command(root, "git", "remote", "add", "origin", str(remote))
+    release = {
+        "registry": "crates-io" if cargo else "pypi",
+        "package": "sample",
+        "repository": REPOSITORY,
+        "required-checks": [{"name": "ci", "app-id": 7}],
+        "required-assets": [CRATE] if cargo else [WHEEL, SDIST],
+        "expected-title": "tag",
+        "require-immutable": True,
+    }
+    pyproject = {"tool": {"research-repo-tools": {"release": {"date-policy": "declared"}, "publishing": release}}}
+    src = root / "src"
+    src.mkdir()
+    if cargo:
+        cargo_dependency_policy(root, pyproject, tool_files)
+        (root / "Cargo.toml").write_bytes(b'[package]\nname="sample"\nversion="1.2.3"\nedition="2021"\n')
+        (src / "lib.rs").write_bytes(b"pub fn value() -> u32 { 7 }\n")
+        (root / "rust-toolchain.toml").write_bytes((Path(__file__).resolve().parents[2] / "rust-toolchain.toml").read_bytes())
+        command(root, "cargo", "generate-lockfile", "--offline")
+    else:
+        (root / ".gitignore").write_bytes(b"__pycache__/\n")
+        pyproject.update(
+            {
+                "project": {"name": "sample", "version": VERSION, "requires-python": ">=3.15"},
+                "build-system": {"requires": [], "build-backend": "backend", "backend-path": ["."]},
+            }
+        )
+        pyproject["tool"]["uv"] = {"build-backend": {"source-include": ["backend.py"]}}
+        (root / "backend.py").write_bytes(BACKEND)
+        (src / "sample").mkdir()
+        (src / "sample/__init__.py").write_bytes(b'"""Public consumer fixture."""\n')
+    (root / "pyproject.toml").write_bytes(tomli_w.dumps(pyproject).encode())
+    (root / "CHANGELOG.md").write_bytes(b"# Changelog\n\n## [1.2.3] - 2026-11-29\n\n- Release the consumer.\n")
+    directory = root / "tooling"
+    directory.mkdir()
+    jobs = (("build", ("Verify the package",)),)
+    validation = ValidationPolicy(REPOSITORY, ".github/workflows/ci.yml", "CI", jobs)
+    policy = EvidencePolicy(
+        validation,
+        "sample",
+        "native",
+        "cargo-archive" if cargo else "python-distributions",
+        ("sign", ("Sign",)),
+        package_kind="cargo" if cargo else "python",
+        distributions=None if cargo else PythonDistributionPolicy(tuple(name.replace(VERSION, "{version}") for name in (WHEEL, SDIST))),
+    )
+    interface_policy(directory, policy).rename(directory / "release-evidence.toml")
+    draft = TagPushPolicy(REPOSITORY, ".github/workflows/prepare.yml", "Prepare", (("stage", ("Retain",)),))
+    (directory / "draft-receipt.toml").write_bytes(
+        tomli_w.dumps(
+            {
+                "schema": 1,
+                "repository": REPOSITORY,
+                "workflow": draft.workflow,
+                "workflow-name": draft.workflow_name,
+                "jobs": [{"name": "stage", "steps": ["Retain"]}],
+            }
+        ).encode()
+    )
+    command(root, "git", "add", ".")
+    command(root, "git", "commit", "-m", "Prepare release")
+    command(root, "git", "push", "origin", "main")
+    return root, policy, draft
+
+
+def package(root, work, native, target):
+    dist = work / "dist"
+    dist.mkdir()
+    producer = EvidenceProvider(native, commit=target.commit, version=VERSION)
+    if native.guarantee == "cargo-archive":
+        command(root, "cargo", "package", "--offline", "--locked", "--target-dir", str(dist))
+        archive = dist / "package" / CRATE
+        tools = {"cargo": command(root, "cargo", "--version"), "rustc": command(root, "rustc", "--version", "--verbose")}
+        manifest = create_evidence_manifest(native, VERSION, target.commit, 123, 2, producer.read, archive=archive, tools=tools)
+        producer.retain(manifest, archive.read_bytes())
+        return producer, {CRATE: archive.read_bytes()}
+    command(root, "uv", "build", "--offline", "--no-config", "--cache-dir", str(work / "uv-cache"), "--out-dir", str(dist))
+    files = {path.name: path.read_bytes() for path in dist.iterdir() if path.name in (SDIST, WHEEL)}
+    assert set(files) == {SDIST, WHEEL}
+    timestamp = datetime.now(UTC) - timedelta(minutes=10)
+    producer.run["created_at"] = timestamp.isoformat()
+    producer.artifact.update(created_at=(timestamp + timedelta(minutes=1)).isoformat(), expires_at=(timestamp + timedelta(days=1)).isoformat())
+    uploaded = work / "distributions"
+    uploaded.mkdir()
+    for name, data in files.items():
+        (uploaded / name).write_bytes(data)
+    producer.retain(create_evidence_manifest(native, VERSION, target.commit, 123, 2, producer.read, distributions=uploaded))
+    producer.files.update(files)
+    producer.repack()
+    return producer, files
+
+
+class RegistryProvider:
+    def __init__(self, target, cargo, packages, tool_files):
+        self.target = target
+        self.cargo = cargo
+        self.packages = packages
+        self.tool_files = tool_files
+        self.files = {}
+        self.requests = []
+        self.history = []
+        workflow = "publish-crates.yml" if cargo else "publish.yml"
+        title = "Publish to crates.io" if cargo else "Publish to PyPI"
+        self.event = ReceiptProvider(
+            TagPushPolicy(
+                REPOSITORY, f".github/workflows/{workflow}", title, (("published-release", ("Verify published release", "Retain published release receipt")),)
+            ),
+            target,
+        )
+        self.event.retain_published()
+
+    def workflow(self, endpoint, *, repository):
+        assert repository == REPOSITORY
+        if "/runs?event=" in endpoint:
+            runs = self.history if "event=workflow_dispatch" in endpoint else [self.event.run]
+            return {"total_count": len(runs), "workflow_runs": runs}
+        return self.event.read(endpoint)
+
+    def dispatch(self, program, arguments, *, input, cwd):
+        assert program == "gh" and arguments == [
+            "api",
+            "--method",
+            "POST",
+            f"repos/{REPOSITORY}/actions/workflows/{Path(self.event.policy.workflow).name}/dispatches",
+            "--input",
+            "-",
+        ]
+        request = json.loads(input)
+        assert request["ref"] == self.target.tag and request["inputs"]["tag"] == self.target.tag
+        self.requests.append(request)
+        self.history.append(
+            dict(
+                self.event.run,
+                id=301,
+                status="waiting",
+                conclusion=None,
+                event="workflow_dispatch",
+                display_title=f"Publish {TAG} to {'crates.io' if self.cargo else 'PyPI'}",
+            )
+        )
+        return subprocess.CompletedProcess(arguments, 0, b"", b"")
+
+    def registry(self, url, *, limit):
+        if self.tool_files:
+            if url == f"https://pypi.org/pypi/{TOOL}/{VERSION}/json":
+                return deterministic_json({"info": {"name": TOOL, "version": VERSION}, "urls": registry_files(self.tool_files)})
+            for item in registry_files(self.tool_files):
+                if url == item["url"]:
+                    return self.tool_files[item["filename"]]
+        if not self.files:
+            raise urllib.error.HTTPError(url, 404, "not uploaded", Message(), None)
+        if self.cargo:
+            assert url == f"https://crates.io/api/v1/crates/sample/{VERSION}"
+            return deterministic_json(
+                {"version": {"crate": "sample", "num": VERSION, "yanked": False, "checksum": hashlib.sha256(self.files[CRATE]).hexdigest()}}
+            )
+        if url == f"https://pypi.org/pypi/sample/{VERSION}/json":
+            return deterministic_json(
+                {
+                    "info": {"name": "sample", "version": VERSION},
+                    "urls": registry_files(self.files),
+                }
+            )
+        prefix = "https://files.pythonhosted.org/packages/fixture/"
+        assert url.startswith(prefix)
+        return self.files[url.removeprefix(prefix)]
+
+
+class TestMaintainerWorkflow(unittest.TestCase):
+    def exercise(self, work, *, cargo):
+        from unittest.mock import patch
+
+        tool_files = {TOOL_WHEEL: fixture_wheel(TOOL, VERSION, "py3-none-any"), TOOL_SDIST: b"locked source"} if cargo else {}
+        root, native, draft_policy = project(work, cargo=cargo, tool_files=tool_files)
+        commit = command(root, "git", "rev-parse", "HEAD")
+        target = ReleaseTarget(REPOSITORY, TAG, 9, commit, TAG)
+        producer, packages = package(root, work, native, target)
+        draft = ReceiptProvider(draft_policy, target)
+        server = BatchGitHubFixture()
+        server.commit = commit
+        server.fail_after_upload = 1
+        registry = RegistryProvider(target, cargo, packages, tool_files)
+
+        from research_repo_tools.process import run_command_bytes
+
+        def github(program, arguments, **kwargs):
+            if Path(program).stem != "gh":
+                return run_command_bytes(program, arguments, **kwargs)
+            if "PATCH" in arguments:
+                server.release["immutable"] = True
+            return server.run(program, arguments, **kwargs)
+
+        def checks(directory, repository, endpoint, *, paginate=False):
+            assert directory == root and repository == REPOSITORY
+            if not endpoint:
+                return {"full_name": repository, "default_branch": "main"}
+            if endpoint == "branches/main":
+                return {"name": "main", "protected": True}
+            if endpoint == f"compare/{commit}...main":
+                return {"status": "identical"}
+            assert paginate and endpoint == f"commits/{commit}/check-runs?filter=latest&per_page=100"
+            return [
+                {
+                    "total_count": 1,
+                    "check_runs": [{"id": 10, "name": "ci", "head_sha": commit, "app": {"id": 7}, "status": "completed", "conclusion": "success"}],
+                }
+            ]
+
+        def hosted(endpoint, *, repository):
+            if any(part in endpoint for part in ("ci.yml", "/123", "artifacts/42")):
+                self.assertEqual(repository, REPOSITORY)
+                return producer.read(endpoint)
+            return registry.workflow(endpoint, repository=repository)
+
+        def execute(original, args, **kwargs):
+            if Path(args[0]).stem == "gh":
+                normalized = ["gh", *args[1:]]
+                if normalized[-1].endswith("/201/zip"):
+                    return (registry.event if server.published else draft).execute(normalized, **kwargs)
+                return producer.execute(normalized, **kwargs)
+            return original(args, **kwargs)
+
+        def cli_command(*arguments, status=0):
+            with contextlib.redirect_stderr(io.StringIO()) as err, contextlib.redirect_stdout(io.StringIO()) as out:
+                result = cli.main(["--root", str(root), *arguments])
+            self.assertEqual(result, status, f"{arguments}\n{err.getvalue()}\n{out.getvalue()}")
+            return err.getvalue() if status else out.getvalue()
+
+        def workflow(*arguments, status=0):
+            return cli_command("release", "workflow", *arguments, status=status)
+
+        run = subprocess.run
+        with contextlib.ExitStack() as stack:
+            if cargo:
+                site = bootstrap_verifier(root, work, tool_files)
+                self.assertFalse((root / ".venv").exists())
+                stack.enter_context(patch.object(sys, "path", [str(site), *sys.path]))
+            bindings = {
+                "research_repo_tools.release_validation.api": lambda endpoint, *, repository: producer.read(endpoint),
+                "research_repo_tools.release_interfaces.api": lambda endpoint, *, repository: draft.read(endpoint),
+                "research_repo_tools.release_assets.run_command_bytes": github,
+                "research_repo_tools.release_assets._download": server.download,
+                "research_repo_tools.release_staging._download": server.download,
+                "research_repo_tools.release_publishing._api": checks,
+                "research_repo_tools.registry_dispatch.api": hosted,
+                "research_repo_tools.registry_dispatch.run_command_bytes": registry.dispatch,
+                "research_repo_tools._registry_requests.read_registry": registry.registry,
+                "subprocess.run": lambda args, **kwargs: execute(run, args, **kwargs),
+            }
+            for name, method in bindings.items():
+                stack.enter_context(patch(name, side_effect=method))
+            cli_command("release", "evidence", "accept")
+            state = work / "release-handoffs" / "project" / TAG / commit
+            selection = (state / "evidence" / "selection.json").read_bytes()
+            self.assertFalse(command(root, "git", "tag", "--list"))
+            cli_command("changelog", "tag", TAG)
+            command(root, "git", "push", "origin", f"refs/tags/{TAG}")
+            self.assertEqual(command(root, "git", "cat-file", "-t", TAG), "tag")
+            self.assertIn(commit, command(root, "git", "ls-remote", "origin", f"refs/tags/{TAG}^{{}}"))
+            draft.receipt["selection_sha256"] = hashlib.sha256(selection).hexdigest()
+            draft.retain()
+            self.assertIn("connection lost", workflow("stage", "--approve", status=1))
+            journal = (state / "staging.json").read_bytes()
+            self.assertEqual(json.loads(journal)["target"], json.loads((state / "draft" / "target.json").read_bytes()))
+            workflow("stage", "--approve")
+            self.assertCountEqual(server.uploaded, list(packages.values()))
+            self.assertIn("no benchmark", workflow("benchmarks", TAG))
+            workflow("review", TAG)
+            transfer = (state / "transfer.json").read_bytes()
+            self.assertEqual((state / "reviewed.sha256").read_text().strip(), hashlib.sha256(transfer).hexdigest())
+            workflow("publish", TAG, "--approve")
+            self.assertTrue(server.release["immutable"])
+            self.assertEqual(server.published, 1)
+            self.assertEqual(registry.requests, [])
+
+            event_file = work / "release.json"
+            event_file.write_bytes(deterministic_json({"action": "published", "repository": {"full_name": REPOSITORY}, "release": server.release}))
+            event_receipt = work / "published-release.json"
+            env = {
+                "GITHUB_EVENT_NAME": "release",
+                "GITHUB_REPOSITORY": REPOSITORY,
+                "GITHUB_SHA": commit,
+                "GITHUB_REF": f"refs/tags/{TAG}",
+                "GITHUB_RUN_ATTEMPT": "1",
+                "GITHUB_RUN_ID": "101",
+                "GITHUB_EVENT_PATH": str(event_file),
+            }
+            with patch.dict(os.environ, env):
+                workflow("event-receipt", "--output", str(event_receipt))
+            registry.event.retain({"published-release.json": event_receipt.read_bytes()})
+            workflow("upload", TAG, "--approve")
+            self.assertEqual(len(registry.requests), 1)
+            self.assertIn("/actions/runs/301", workflow("upload", TAG, "--approve"))
+            self.assertEqual(registry.files, {})
+            request = registry.requests[0]
+            self.assertEqual(request["inputs"]["transfer"].encode(), transfer)
+            dispatch_file = work / "dispatch.json"
+            dispatch_file.write_bytes(deterministic_json({"inputs": request["inputs"]}))
+            with patch.dict(os.environ, {**env, "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_EVENT_PATH": str(dispatch_file), "GITHUB_RUN_ID": "301"}):
+                options = ["--target-dir", str(work / "dist")] if cargo else ["--output", str(work / "approved")]
+                if cargo:
+                    module = site / "workflow_tool" / "__init__.py"
+                    original = module.read_bytes()
+                    module.write_bytes(b"changed after installation\n")
+                    self.assertIn("bytes differ from the published wheel", workflow("check-dispatch", *options, status=1))
+                    module.write_bytes(original)
+                workflow("check-dispatch", *options)
+                if not cargo:
+                    self.assertEqual({p.name: p.read_bytes() for p in (work / "approved").iterdir()}, packages)
+            # The protected registry backend now models one approved upload.
+            registry.files.update(packages)
+            workflow("verify", TAG, "--attempts", "1", "--interval", "0")
+            self.assertIn("Verified the published", workflow("upload", TAG, "--approve"))
+            self.assertEqual(len(registry.requests), 1)
+            name = next(iter(packages))
+            registry.files[name] += b"changed bytes"
+            self.assertIn("differ" if not cargo else "SHA-256", workflow("verify", TAG, "--attempts", "1", "--interval", "0", status=1))
+            self.assertEqual(command(root, "git", "status", "--porcelain"), "")
+
+    def test_python_release_stages_reviews_dispatches_resumes_and_verifies(self):
+        with tempfile.TemporaryDirectory(prefix="python release café ") as directory:
+            self.exercise(Path(directory).resolve(), cargo=False)
+
+    def test_cargo_release_stages_reviews_dispatches_resumes_and_verifies(self):
+        with tempfile.TemporaryDirectory(prefix="cargo release café ") as directory:
+            self.exercise(Path(directory).resolve(), cargo=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

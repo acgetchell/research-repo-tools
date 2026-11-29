@@ -25,6 +25,7 @@ lazy from research_repo_tools.postprocess_changelog import check_markdown, fix_m
 
 TEMPLATES = (
     "CHANGELOG.md",
+    "RECOVERING_RELEASES.md",
     "RELEASING.md",
     "VALIDATING_WORKFLOWS.md",
     "action-updates.toml",
@@ -45,6 +46,7 @@ TEMPLATES = (
     "performance-report.toml",
     "profiling.toml",
     "publish-crates.yml",
+    "publish-python.yml",
     "publishing.toml",
     "python-bootstrap.py",
     "python-validation.toml",
@@ -449,6 +451,10 @@ def tag(config: Config, version: str, *, commit: str | None = None, force: bool 
         raise ValueError(f"tag {version} already exists; use --force to replace it")
     check_release_dependencies(config.root, packages=config.release.published_dependencies)
     if not dry_run:
+        if config.publishing is not None:
+            from research_repo_tools.release_backup import require_tag_evidence
+
+            commit = require_tag_evidence(config, version, commit)
         if commit is not None:
             require_release_checkout(config.root, commit)
         args = ["tag", "-a", version, "-F", "-", "--cleanup=verbatim"]

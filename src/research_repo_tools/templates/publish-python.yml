@@ -1,0 +1,122 @@
+# Install this workflow as .github/workflows/publish.yml.
+name: Publish to PyPI
+run-name: >-
+  ${{ github.event_name == 'release' && format('Verify published release {0} (release {1})', github.event.release.tag_name, github.event.release.id)
+  || format('Publish {0} to PyPI', inputs.tag) }}
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Reviewed stable tag
+        required: true
+        type: string
+      transfer:
+        description: Complete reviewed staging transfer
+        required: true
+        type: string
+      proof:
+        description: Independently selected published-event evidence and digests
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  checks: read
+  actions: read
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  published-release:
+    if: >-
+      github.repository == '__OWNER__/__REPOSITORY__' &&
+      github.event_name == 'release' &&
+      !github.event.release.draft &&
+      !github.event.release.prerelease
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require the release commit on main and an unchanged tag
+        run: |
+          git --no-pager merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          test "$(git --no-pager rev-parse "$GITHUB_REF^{commit}")" = "$GITHUB_SHA"
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version-file: "pyproject.toml"
+      - name: Install the exact locked tooling
+        run: uv sync --locked --managed-python --only-group tooling
+      - name: Prepare configured Python source-build receipts
+        run: uv run --locked --no-sync research-repo-tools release dependency-builds
+      - name: Verify published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: uv run --locked --no-sync research-repo-tools release workflow event-receipt --output "$RUNNER_TEMP/published-release.json"
+      - name: Retain published release receipt
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: published-release-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/published-release.json
+          if-no-files-found: error
+          retention-days: 30
+
+  verify:
+    if: >-
+      github.repository == '__OWNER__/__REPOSITORY__' && github.event_name == 'workflow_dispatch' &&
+      github.ref == format('refs/tags/{0}', inputs.tag)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      artifact-id: ${{ steps.distributions.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require the release commit on main and an unchanged tag
+        run: |
+          git --no-pager merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          test "$(git --no-pager rev-parse "$GITHUB_REF^{commit}")" = "$GITHUB_SHA"
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version-file: "pyproject.toml"
+      - name: Install the exact locked tooling
+        run: uv sync --locked --managed-python --only-group tooling
+      - name: Prepare configured Python source-build receipts
+        run: uv run --locked --no-sync research-repo-tools release dependency-builds
+      - name: Verify dispatch and recover the reviewed distribution bytes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: uv run --locked --no-sync research-repo-tools release workflow check-dispatch --output "$RUNNER_TEMP/verified-dist"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: distributions
+        with:
+          name: verified-release-distributions-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/verified-dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment:
+      name: pypi
+    permissions:
+      id-token: write # Exchange this job's identity for short-lived PyPI credentials.
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.verify.outputs.artifact-id }}
+          path: dist
+          merge-multiple: true
+      - name: Publish validated release assets with attestations
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
