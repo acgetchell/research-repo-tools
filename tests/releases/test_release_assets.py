@@ -435,6 +435,17 @@ def release_handoff(monkeypatch):
     return importlib.import_module("release_handoff")
 
 
+@pytest.mark.parametrize("operation", ["event-receipt", "check-dispatch"])
+def test_release_handoff_routes_hosted_operations_through_the_event_guard(release_handoff, tmp_path, monkeypatch, capsys, operation):
+    output = tmp_path / "dispatch-output"
+    monkeypatch.setenv("RRT_RELEASE_CHECKOUT", str(ROOT))
+    monkeypatch.setenv("GITHUB_REPOSITORY", "other/project")
+    monkeypatch.setattr("sys.argv", ["release_handoff.py", "workflow", operation, "--output", str(output)])
+    assert release_handoff.main() == 1
+    assert "unexpected workflow repository" in capsys.readouterr().err
+    assert not output.exists()
+
+
 def release_pr(commit, branch=f"release/{TAG}"):
     repo = {"full_name": release.REPOSITORY}
     return {"merge_commit_sha": commit, "merged_at": "2026-11-23T03:24:38Z", "head": {"ref": branch, "repo": repo}, "base": {"ref": "main", "repo": repo}}
@@ -822,6 +833,8 @@ def test_split_signed_release_workflow_stages_reviews_and_publishes_original_fil
 
     def checks(directory, repository, endpoint, *, paginate=False):
         assert directory == root and repository == release.REPOSITORY
+        if endpoint == "immutable-releases":
+            return {"enabled": True, "enforced_by_owner": False}
         if endpoint == "":
             return {"default_branch": "main", "full_name": repository}
         if endpoint == "branches/main":

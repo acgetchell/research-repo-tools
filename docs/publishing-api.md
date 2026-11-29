@@ -95,6 +95,11 @@ draft check and in the publication response. Hold exclusive control of draft
 edits and uploads through confirmation. The [staging and publication guide](VERIFYING_RELEASE_EVIDENCE.md#release-evidence-and-attachment-handoffs)
 shows how the CLI obtains that inventory from a verified transfer.
 
+Before promoting a staged draft, `release workflow publish` confirms that the
+repository has immutable releases enabled. The maintainer's credential needs
+repository Administration read access for this check. An unavailable setting
+leaves the draft open for retry. [GitHub's immutable releases API](https://docs.github.com/en/rest/repos/repos#check-if-immutable-releases-are-enabled-for-a-repository)
+
 `verify_publication(config, tag, *, attempts=1, interval=10, target=None,
 require_crate_asset=False)`
 rechecks upstream dependencies and requires a published stable GitHub Release,
@@ -161,6 +166,11 @@ The root and consumer Justfiles expose `release-benchmarks TAG`, `release-check 
 Registry verification defaults to seven attempts at ten-second intervals. The release
 guide describes the command order and the protected approval step.
 
+The packaged registry workflows require the configured checks on the release commit. Consumers with a
+CI reuse policy and a deployment workflow that verifies the same selection can set
+`RRT_RELEASE_REUSE_EVIDENCE` to the original approval file before draft review. Review retains the
+decision in `reviewed-ci.json` and publication revalidates it. [Reusing CI evidence](REUSING_CI.md)
+
 ### Configuring a consumer release
 
 Point the signed native policy `tooling/release-evidence.toml` at the CI jobs that produced the original
@@ -169,6 +179,11 @@ draft preparation workflow and its receipt artifact. Enable immutable GitHub rel
 repository, required checks and attachments in the publishing configuration. Install the appropriate
 [Cargo workflow](../src/research_repo_tools/templates/publish-crates.yml) or
 [Python workflow](../src/research_repo_tools/templates/publish-python.yml).
+
+The staged registry workflow requires a signing job and the `cargo-archive` or `python-distributions` guarantee for the configured package.
+For PyPI, obtain evidence that binds the wheel and sdist to `https://pypi.org` before tagging.
+Standalone verification also supports signed source checks and separately approved Python destinations.
+[Verifying release evidence](VERIFYING_RELEASE_EVIDENCE.md)
 
 Consumers with a signed benchmark acquisition can add a `tooling/release-workflow.toml` file.
 

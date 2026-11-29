@@ -249,6 +249,27 @@ class TestReleaseStaging(unittest.TestCase):
             self.assertEqual(json.loads(posted), {"ref": TAG, "inputs": inputs})
             self.assertEqual(self.journal.read_bytes(), posted)
 
+    def test_publish_reuses_only_the_ci_approval_selected_at_draft_review(self):
+        from research_repo_tools.release_workflow import _reviewed_ci
+
+        settings = config.parse({}, root=self.root)
+        approval = self.root / "approval.json"
+        original = b'{"selection": "original"}\n'
+        approval.write_bytes(original)
+        parser = cli.parser()
+        review = parser.parse_args(["release", "workflow", "review", TAG, "--reuse-evidence", str(approval)])
+        publish = parser.parse_args(["release", "workflow", "publish", TAG, "--approve"])
+        selected = _reviewed_ci(settings, self.root, review)
+        self.assertEqual(selected, original)
+        record = self.root / "reviewed-ci.json"
+        record.write_bytes(original)
+        approval.write_bytes(b'{"selection": "another"}\n')
+        self.assertEqual(_reviewed_ci(settings, self.root, publish), original)
+        publish.reuse_evidence = approval
+        with self.assertRaisesRegex(ValueError, "differs from the selection"):
+            _reviewed_ci(settings, self.root, publish)
+        self.assertEqual(record.read_bytes(), original)
+
     def test_independent_dispatch_verifies_the_complete_published_inventory(self):
         transfer = self.stage()
         digest = hashlib.sha256(transfer).hexdigest()

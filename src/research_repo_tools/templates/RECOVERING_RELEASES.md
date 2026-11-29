@@ -78,6 +78,12 @@ A changed or expired artifact, signer, or attempt needs a separate maintainer de
 Preserve the old selection and ZIPs for audit. Resume [tagging](RELEASING.md#2-accept-the-evidence-and-push-the-annotated-tag)
 only after the accepted evidence matches the intended commit.
 
+For an unpublished tag whose draft already exists, check its original tag-push receipt against the renewed selection.
+If that attempt-one receipt identifies the old evidence or is unavailable, keep the draft, receipts and transfer for maintainer reconciliation.
+For an approved replacement candidate, accept its evidence before pushing its tag. Wait for its original preparation run, then run
+`just release-stage "$TAG"` to retrieve its matching draft and create the transfer. Run `just release-benchmarks "$TAG"`, wait for any configured
+checks, [inspect the draft](RELEASING.md#4-review-the-draft), and run `just release-review "$TAG"` against that transfer.
+
 ## Reconcile the tag push
 
 ```bash
@@ -107,12 +113,18 @@ Once the complete transfer is retained and required checks pass, [review the dra
 
 Use the captured numeric release ID from `target.json` to inspect its current lifecycle and complete asset inventory on GitHub.
 If the original mutable draft still matches the transfer, [complete the review and publish](RELEASING.md#5-publish-the-github-release).
-If the same immutable release is published with all reviewed asset IDs and bytes, [open its registry run](RELEASING.md#6-open-the-run-and-approve-publishing).
+If the same immutable release is published with all reviewed asset IDs and bytes, [check the original event receipt](#recover-registry-approval-and-upload).
 Hold the operation if the ID, tag or assets differ.
 
 ## Recover registry approval and upload
 
-Inspect the existing protected workflow run by its selected ID and attempt. For Cargo, compare the archive from the exact tag with the immutable
+Inspect attempt 1 of the original `release.published` run for the immutable release ID, tag and commit.
+Wait for the `published-release` job and its receipt artifact. If the job failed, the artifact is missing or expired, or its identity cannot be verified,
+stop before registry dispatch. Preserve the immutable release, event run ID and logs, asset IDs and reviewed transfer for maintainer reconciliation.
+A rerun produces a later attempt. Failed-dispatch recovery requires a verified attempt-one event receipt and an actual registry dispatch.
+
+Once the original receipt verifies, [open the registry run](RELEASING.md#6-open-the-run-and-approve-publishing)
+and inspect the protected workflow by its selected ID and attempt. For Cargo, compare the archive from the exact tag with the immutable
 release crate as described in the
 [Cargo publishing contract](https://github.com/acgetchell/research-repo-tools/blob/main/docs/publishing-api.md#cargo-publication-policy). If
 approval is pending, reopen that **existing** run and [approve its protected deployment](RELEASING.md#6-open-the-run-and-approve-publishing).

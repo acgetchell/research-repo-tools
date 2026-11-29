@@ -679,6 +679,13 @@ class TestEvidenceInterfaces(unittest.TestCase):
             patch("research_repo_tools.release_validation.api", side_effect=lambda endpoint, **kwargs: provider.read(endpoint)),
             patch("research_repo_tools.release_validation.subprocess.run", provider.execute),
         ):
+            interface_policy(tooling, SOURCE).replace(tooling / "release-evidence.toml")
+            with self.assertRaisesRegex(ValueError, "signed cargo-archive evidence"):
+                accept_native_evidence(settings)
+            with self.assertRaisesRegex(ValueError, "signed cargo-archive evidence"):
+                require_tag_evidence(settings, tag, COMMIT)
+            self.assertFalse(directory.exists())
+            interface_policy(tooling, policy).replace(tooling / "release-evidence.toml")
             with self.assertRaisesRegex(ValueError, "missing accepted pre-tag"):
                 require_tag_evidence(settings, tag, COMMIT)
             with contextlib.redirect_stdout(io.StringIO()):
@@ -1519,8 +1526,8 @@ class TestPythonDistributionEvidence(unittest.TestCase):
         tooling = checkout / "tooling"
         tooling.mkdir(parents=True)
         (checkout / "pyproject.toml").write_bytes(b'[project]\nname="example_app"\nversion="1.2.3"\n')
-        policy = replace(PYTHON, signing_job=SOURCE.signing_job)
-        interface_policy(tooling, policy).rename(tooling / "release-evidence.toml")
+        assert PYTHON.distributions is not None
+        policy = replace(PYTHON, signing_job=SOURCE.signing_job, distributions=replace(PYTHON.distributions, index_url="https://pypi.org"))
         provider = self.provider(policy)
         settings = config.parse(
             {
@@ -1539,6 +1546,13 @@ class TestPythonDistributionEvidence(unittest.TestCase):
             patch("research_repo_tools.release_validation.api", side_effect=lambda endpoint, **kwargs: provider.read(endpoint)),
             patch("research_repo_tools.release_validation.subprocess.run", provider.execute),
         ):
+            for destination in (None, "https://test.pypi.org"):
+                other = replace(policy, distributions=replace(PYTHON.distributions, index_url=destination))
+                interface_policy(tooling, other).replace(tooling / "release-evidence.toml")
+                with self.subTest(destination=destination), self.assertRaisesRegex(ValueError, "obtain signed distribution evidence.*https://pypi.org"):
+                    accept_native_evidence(settings)
+            self.assertFalse((checkout.parent / "release-handoffs").exists())
+            interface_policy(tooling, policy).replace(tooling / "release-evidence.toml")
             directory, original = accept_native_evidence(settings)
             files = {}
             self.assertEqual(accept_native_evidence(settings, require_saved=True, collect_files=files), (directory, original))

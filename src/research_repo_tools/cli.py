@@ -913,13 +913,9 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
         return review.run(settings.root, base=args.base if args.action == "branch" else None, pending_path=pending, timeout=args.timeout)
     if args.group == "release":
         if args.action == "workflow":
-            from research_repo_tools.registry_dispatch import hosted
             from research_repo_tools.release_workflow import run_workflow
 
-            if args.operation in {"check-dispatch", "event-receipt"}:
-                hosted(settings, args)
-            else:
-                run_workflow(settings, args)
+            run_workflow(settings, args)
             return 0
         if args.action == "runtime":
             from research_repo_tools.runtime_policy_cli import run as run_runtime

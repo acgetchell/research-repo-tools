@@ -1,6 +1,7 @@
 """Shared release gates and human-reviewed GitHub publication, without Cargo policy."""
 
 import hashlib
+import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import partial
@@ -216,6 +217,18 @@ def _api(root: Path, repository: str, endpoint: str, *, paginate: bool = False) 
     args = ["api", *(["--paginate", "--slurp"] if paginate else []), f"repos/{repository}" + (f"/{endpoint}" if endpoint else "")]
     payload = run_safe_command("gh", args, cwd=root, timeout=120).stdout
     return _load_json(payload.encode("utf-8"), "GitHub release evidence")
+
+
+def _require_immutable_releases(root: Path, repository: str) -> None:
+    """Confirm the repository will lock newly published releases before promoting a staged draft."""
+    message = f"Staged publication requires immutable releases enabled for {repository} and a credential with Administration read access."
+    try:
+        status = _api(root, repository, "immutable-releases")
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
+        error.add_note(message)
+        raise
+    if not isinstance(status, dict) or status.get("enabled") is not True:
+        raise ValueError(message)
 
 
 def require_checks(pages: object, commit: str, checks: tuple[RequiredCheck, ...]) -> None:

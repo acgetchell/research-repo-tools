@@ -174,7 +174,6 @@ def project(work, *, cargo, tool_files):
         "required-checks": [{"name": "ci", "app-id": 7}],
         "required-assets": [CRATE] if cargo else [WHEEL, SDIST],
         "expected-title": "tag",
-        "require-immutable": True,
     }
     pyproject = {"tool": {"research-repo-tools": {"release": {"date-policy": "declared"}, "publishing": release}}}
     src = root / "src"
@@ -339,7 +338,7 @@ class TestMaintainerWorkflow(unittest.TestCase):
     def exercise(self, work, *, cargo):
         from unittest.mock import patch
 
-        self.enterContext(patch.dict(os.environ, git_environment(), clear=True))
+        self.enterContext(patch.dict(os.environ, {**git_environment(), "UV_CACHE_DIR": str(work / "uv-cache")}, clear=True))
         tool_files = {TOOL_WHEEL: fixture_wheel(TOOL, VERSION, "py3-none-any"), TOOL_SDIST: b"locked source"} if cargo else {}
         root, native, draft_policy = project(work, cargo=cargo, tool_files=tool_files)
         commit = command(root, "git", "rev-parse", "HEAD")
@@ -360,8 +359,14 @@ class TestMaintainerWorkflow(unittest.TestCase):
                 server.release["immutable"] = True
             return server.run(program, arguments, **kwargs)
 
+        immutability: object = None
+
         def checks(directory, repository, endpoint, *, paginate=False):
             assert directory == root and repository == REPOSITORY
+            if endpoint == "immutable-releases":
+                if immutability is None:
+                    raise subprocess.CalledProcessError(1, ["gh", "api", endpoint], stderr="HTTP 404")
+                return immutability
             if not endpoint:
                 return {"full_name": repository, "default_branch": "main"}
             if endpoint == "branches/main":
@@ -438,6 +443,22 @@ class TestMaintainerWorkflow(unittest.TestCase):
             workflow("review", TAG)
             transfer = (state / "transfer.json").read_bytes()
             self.assertEqual((state / "reviewed.sha256").read_text().strip(), hashlib.sha256(transfer).hexdigest())
+            # GitHub responds with 404 when the setting is disabled or hidden.
+            # A malformed response likewise cannot establish publication policy.
+            if not cargo:
+                for immutability in (None, {"enabled": "true"}):
+                    with self.subTest(immutability=immutability):
+                        self.assertIn("requires immutable releases enabled", workflow("publish", TAG, "--approve", status=1))
+                        self.assertTrue(server.release["draft"])
+                        self.assertEqual(server.published, 0)
+            immutability = {"enabled": True, "enforced_by_owner": cargo}
+            if not cargo:
+                # Model a separate publication where GitHub reports a mutable
+                # release despite the enabled setting observed before the PATCH.
+                response = {**server.release, "draft": False, "immutable": False}
+                with patch.multiple(server, release=server.release.copy(), published=0, publication_response=response):
+                    self.assertIn("publication outcome unknown", workflow("publish", TAG, "--approve", status=1))
+                    self.assertEqual(server.published, 1)
             workflow("publish", TAG, "--approve")
             self.assertTrue(server.release["immutable"])
             self.assertEqual(server.published, 1)
@@ -474,6 +495,19 @@ class TestMaintainerWorkflow(unittest.TestCase):
                     module.write_bytes(b"changed after installation\n")
                     self.assertIn("bytes differ from the published wheel", workflow("check-dispatch", *options, status=1))
                     module.write_bytes(original)
+                native_execute = producer.execute
+
+                def rerun_during_native_signature(args, **kwargs):
+                    result = native_execute(args, **kwargs)
+                    if args[:3] == ["gh", "attestation", "verify"]:
+                        registry.event.run["run_attempt"] = 2
+                    return result
+
+                with patch.object(producer, "execute", side_effect=rerun_during_native_signature):
+                    self.assertIn("published event run differs", workflow("check-dispatch", *options, status=1))
+                self.assertEqual(registry.event.run["run_attempt"], 2)
+                self.assertFalse((work / "approved").exists())
+                registry.event.run["run_attempt"] = 1
                 workflow("check-dispatch", *options)
                 if not cargo:
                     self.assertEqual({p.name: p.read_bytes() for p in (work / "approved").iterdir()}, packages)

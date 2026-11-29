@@ -5,15 +5,15 @@ import os
 import tomllib
 from pathlib import Path
 
-from research_repo_tools.config import Config
-from research_repo_tools.evidence import _digest, sha256
-from research_repo_tools.files import _publish_new_file
-from research_repo_tools.process import run_git_command
-from research_repo_tools.release_assets import ReleaseTarget, _read_target, _stable_tag, require_release_checkout, serialize_release_target
-from research_repo_tools.release_metadata import read_package_info
-from research_repo_tools.release_policy import relative_path
-from research_repo_tools.release_publishing import _settings, check_reviewed_release, publish_reviewed_release, verify_publication
-from research_repo_tools.release_staging import _read, _reviewed_inventory, receive_release_assets, stage_release_assets
+lazy from research_repo_tools.config import Config
+lazy from research_repo_tools.evidence import _digest, sha256
+lazy from research_repo_tools.files import _publish_new_file
+lazy from research_repo_tools.process import run_git_command
+lazy from research_repo_tools.release_assets import ReleaseTarget, _read_target, _stable_tag, require_release_checkout, serialize_release_target
+lazy from research_repo_tools.release_metadata import read_package_info
+lazy from research_repo_tools.release_policy import relative_path
+lazy from research_repo_tools.release_publishing import _settings, check_reviewed_release, publish_reviewed_release, verify_publication
+lazy from research_repo_tools.release_staging import _read, _reviewed_inventory, receive_release_assets, stage_release_assets
 
 __all__: list[str] = []
 
@@ -163,7 +163,22 @@ def _collect(settings: Config, tag: str, commit: str, state: Path) -> tuple[Rele
     return target, files
 
 
-def _stage_or_review(settings: Config, action: str, state: Path, target: ReleaseTarget, files: dict[str, bytes]) -> None:
+def _reviewed_ci(settings: Config, state: Path, args: argparse.Namespace) -> bytes | None:
+    """Use the CI decision retained during draft review on every publication pass."""
+    from research_repo_tools.cli import _reuse_payload
+
+    selected = _reuse_payload(args, settings)
+    path = state / "reviewed-ci.json"
+    if args.operation == "review" and not path.exists():
+        return selected
+    record = _read(path, 1024 * 1024)
+    original = None if record == b"null\n" else record
+    if selected is not None and selected != original:
+        raise ValueError("CI reuse approval differs from the selection used for draft review")
+    return original
+
+
+def _stage_or_review(settings: Config, action: str, state: Path, target: ReleaseTarget, files: dict[str, bytes], *, reuse: bytes | None = None) -> None:
     transfer = state / "transfer.json"
     if action == "stage":
         paths = []
@@ -189,11 +204,12 @@ def _stage_or_review(settings: Config, action: str, state: Path, target: Release
     expected = _reviewed_inventory(target, payload, digest)
     if {(name, len(data), sha256(data)) for name, data in files.items()} != {(name, size, hashed) for name, _, size, hashed in expected}:
         raise ValueError("staged transfer differs from signed release files")
-    release = check_reviewed_release(settings, target.tag, draft=True, target=target)
+    release = check_reviewed_release(settings, target.tag, draft=True, target=target, reuse_evidence=reuse)
     from research_repo_tools.release_assets import _require_reviewed_inventory
 
     _require_reviewed_inventory(release, expected)
     receive_release_assets(settings.root, target, payload, transfer_sha256=digest, output=state / "reviewed")
+    _retain(state / "reviewed-ci.json", reuse if reuse is not None else b"null\n")
     _retain(state / "reviewed.sha256", (digest + "\n").encode("ascii"))
     print(f"Reviewed release {target.release_id}, transfer SHA-256 {digest}")
     for name, identifier, size, hashed in sorted(expected):
@@ -226,6 +242,9 @@ def run_workflow(settings: Config, args: argparse.Namespace, *, prepared: tuple[
     from research_repo_tools import registry_dispatch
     from research_repo_tools.release_assets import _sha
 
+    if args.operation in {"check-dispatch", "event-receipt"}:
+        registry_dispatch.hosted(settings, args)
+        return
     publishing = _settings(settings)
     package = read_package_info(settings.root, kind="cargo" if publishing.registry == "crates-io" else "python")
     tag = _stable_tag(args.tag or f"v{package.version}")
@@ -245,16 +264,21 @@ def run_workflow(settings: Config, args: argparse.Namespace, *, prepared: tuple[
         if (target.repository, target.tag, target.commit) != (publishing.repository, tag, commit):
             raise ValueError("captured draft differs from this release")
         _retain(state / "draft" / "target.json", serialize_release_target(target))
+        reuse = _reviewed_ci(settings, state, args) if action in {"review", "publish"} else None
         if action in ("stage", "review"):
-            _stage_or_review(settings, action, state, target, files)
+            _stage_or_review(settings, action, state, target, files, reuse=reuse)
         else:
             digest = _digest_file(state / "reviewed.sha256")
             assets = _reviewed_inventory(target, _read(state / "transfer.json", 1024 * 1024), digest)
             if {(name, len(data), sha256(data)) for name, data in files.items()} != {(name, size, hashed) for name, _, size, hashed in assets}:
                 raise ValueError("original reviewed transfer and current verified candidate differ")
-            from research_repo_tools.cli import _reuse_payload
+            from dataclasses import replace
 
-            publish_reviewed_release(settings, tag, target=target, expected_assets=assets, reuse_evidence=_reuse_payload(args, settings))
+            from research_repo_tools.release_publishing import _require_immutable_releases
+
+            _require_immutable_releases(settings.root, target.repository)
+            staged_settings = replace(settings, publishing=replace(publishing, require_immutable=True))
+            publish_reviewed_release(staged_settings, tag, target=target, expected_assets=assets, reuse_evidence=reuse)
         return
     target = _read_target(state / "draft" / "target.json")
     if (target.repository, target.tag, target.commit) != (publishing.repository, tag, commit):
@@ -280,8 +304,10 @@ def add_commands(release) -> None:
         command.add_argument("tag", nargs="?" if action in {"stage", "status"} else None)
         if action in {"publish", "stage", "upload"}:
             command.add_argument("--approve", action="store_true", required=True)
-        if action == "publish":
-            command.add_argument("--reuse-evidence", type=Path)
+        if action in {"review", "publish"}:
+            command.add_argument(
+                "--reuse-evidence", type=Path, default=os.environ.get("RRT_RELEASE_REUSE_EVIDENCE"), help="original CI reuse approval for this draft"
+            )
         if action == "upload":
             command.add_argument("failed_run", type=int, nargs="?", help="latest failed dispatch whose verification failed before upload")
         if action == "verify":

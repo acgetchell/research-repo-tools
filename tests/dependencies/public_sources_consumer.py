@@ -678,6 +678,28 @@ class TestSources(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, "unsupported Simple API version"):
                             verify_source(source, provider=self.provider)
 
+    def test_simple_json_hash_fragments_bind_the_selected_download(self) -> None:
+        source = dependency_sources.IndexedRelease("python", "sample-pkg", "1.2.3", "test", "https://index.example/simple", ("files.pythonhosted.org",))
+        filename = PYTHON_URL.rsplit("/", 1)[1]
+        hashes = {"sha256": DIGEST, "sha512": "c" * 128}
+        for href, declared, error in (
+            (PYTHON_URL + "#sha256=" + DIGEST, hashes, None),
+            (PYTHON_URL + "#sha512=" + hashes["sha512"], hashes, None),
+            (PYTHON_URL + "#sha256=" + "a" * 64, hashes, "fragment differs"),
+            (PYTHON_URL + "#sha256=" + DIGEST, {}, "fragment differs"),
+            (PYTHON_URL + "#sha512=" + hashes["sha512"], {"sha512": hashes["sha512"]}, "Simple wheel SHA-256"),
+            (PYTHON_URL + "?mirror=1#sha256=" + DIGEST, hashes, "supported registry URL"),
+            (PYTHON_URL.replace("files.pythonhosted.org", "other.example") + "#sha256=" + DIGEST, hashes, "supported registry URL"),
+        ):
+            with self.subTest(href=href, hashes=declared):
+                self.provider.put(source.url + "/sample-pkg/", {"name": "sample-pkg", "files": [{"filename": filename, "url": href, "hashes": declared}]})
+                if error:
+                    with self.assertRaisesRegex(ValueError, error):
+                        verify_source(source, provider=self.provider)
+                else:
+                    (wheel,) = verify_source(source, provider=self.provider).artifacts
+                    self.assertEqual((wheel.url, wheel.sha256), (PYTHON_URL, DIGEST))
+
     def test_floating_competing_and_unsupported_selectors_fail_before_lookup(self) -> None:
         baseline = {"ecosystem": "cargo", "package": "sample-crate", "github": "example/upstream", "commit": COMMIT}
         for changes in (

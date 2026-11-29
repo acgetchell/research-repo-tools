@@ -26,7 +26,7 @@ class _SimpleLinks(HTMLParser):
 
     def __init__(self) -> None:
         super().__init__()
-        self.links: list[tuple[str, str, object, object, object]] = []
+        self.links: list[tuple[str, str, dict[str, object], object, object]] = []
         self.anchor: dict[str, str | None] | None = None
         self.filename = ""
 
@@ -56,7 +56,7 @@ class _SimpleLinks(HTMLParser):
         if tag == "a" and self.anchor is not None:
             url, fragment = urldefrag(string(self.anchor.get("href"), "Simple artifact link"))
             digest = fragment.removeprefix("sha256=") if fragment.startswith("sha256=") else None
-            self.links.append((self.filename, url, digest, None, "data-yanked" in self.anchor))
+            self.links.append((self.filename, url, {"sha256": digest}, None, "data-yanked" in self.anchor))
             self.anchor = None
 
 
@@ -79,7 +79,7 @@ def index_wheels(source: IndexedRelease, provider: SourceProvider | None) -> tup
                 (
                     string(entry.get("filename"), "Simple filename"),
                     string(entry.get("url"), "Simple file URL"),
-                    table(entry.get("hashes"), "Simple file hashes").get("sha256"),
+                    table(entry.get("hashes"), "Simple file hashes"),
                     entry.get("size"),
                     entry.get("yanked", False),
                 )
@@ -92,7 +92,7 @@ def index_wheels(source: IndexedRelease, provider: SourceProvider | None) -> tup
             raise ValueError("incomplete Simple index link")
         links = parser.links
     result = []
-    for filename, href, digest, size, yanked in links:
+    for filename, href, hashes, size, yanked in links:
         if not filename.endswith(".whl"):
             continue
         name, version, _, _ = parse_wheel_filename(filename)
@@ -102,10 +102,14 @@ def index_wheels(source: IndexedRelease, provider: SourceProvider | None) -> tup
             raise YankedPythonRelease("selected Simple index wheel is yanked or has unknown availability")
         if size is not None and type(size) is not int:
             raise ValueError("Simple index wheel size must be an integer")
-        url = urljoin(page, href)
+        url, fragment = urldefrag(urljoin(page, href))
+        if fragment:
+            algorithm, separator, checksum = fragment.partition("=")
+            if not separator or not re.fullmatch(r"[a-z0-9_]+", algorithm) or not re.fullmatch(r"[0-9a-f]+", checksum) or hashes.get(algorithm) != checksum:
+                raise ValueError("Simple index URL hash fragment differs from the declared file hashes")
         if unquote(PurePosixPath(urlsplit(url).path).name) != filename or any(c.isspace() or ord(c) < 32 for c in href):
             raise ValueError("Simple index filename differs from the artifact URL")
-        result.append(Artifact(filename, url, string(digest, "Simple wheel SHA-256"), size, source))
+        result.append(Artifact(filename, url, string(hashes.get("sha256"), "Simple wheel SHA-256"), size, source))
     if not result or len({item.filename for item in result}) != len(result) or len({item.url for item in result}) != len(result):
         raise ValueError("Simple index has no unambiguous wheels for the selected package and version")
     return tuple(result)

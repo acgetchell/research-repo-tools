@@ -152,7 +152,8 @@ command set up as described in [task guide](../README.md), use:
 ```sh
 just release-reuse RELEASE_SHA --pull-request PR_NUMBER --run-id RUN_ID \
   --attempt ATTEMPT --output /path/outside/checkout/ci-approval.json
-just release-publish TAG --reuse-evidence /path/outside/checkout/ci-approval.json
+export RRT_RELEASE_REUSE_EVIDENCE=/path/outside/checkout/ci-approval.json
+just release-review TAG release-publish TAG
 ```
 
 The first command is read-only on GitHub and writes a new selection file only
@@ -161,9 +162,10 @@ dangling symlinks, and preserves a competing file created during verification. I
 rejects destinations inside the resolved checkout before querying evidence,
 including paths through directory aliases. Save the file outside the release
 checkout so it does not make that checkout dirty.
-The second command retains the usual explicit approval of the reviewed draft.
-It verifies the saved selection again on both preflight passes before publishing
-the GitHub Release. It does not itself upload registry packages.
+Draft review retains the CI selection alongside the reviewed transfer. Publication checks that same
+selection on both preflight passes before publishing the GitHub Release. The packaged registry workflows
+require exact-commit checks. A consumer using CI reuse must carry its selection through a deployment
+workflow that revalidates it as described below.
 
 The equivalent API is `verify_ci_reuse(policy, release_commit, read, *,
 pull_request=None, run_id=None, attempt=None, expected=None, now=None)`. Initial

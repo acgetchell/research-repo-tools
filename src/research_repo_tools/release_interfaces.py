@@ -142,6 +142,25 @@ def load_evidence_policy(path: Path) -> EvidencePolicy:
     )
 
 
+def _load_registry_evidence_policy(settings: Config, path: Path) -> EvidencePolicy:
+    """Require the signed artifacts and registry destination used by the staged publication workflow."""
+    from research_repo_tools.registry import pypi_destination
+    from research_repo_tools.release_publishing import _settings
+
+    policy = load_evidence_policy(path)
+    publishing = _settings(settings)
+    if policy.validation.repository != publishing.repository or not publishing.matches_package(policy.package):
+        raise ValueError("native evidence policy differs from the configured publishing identity")
+    required = "cargo-archive" if publishing.registry == "crates-io" else "python-distributions"
+    if policy.signing_job is None or policy.guarantee != required:
+        raise ValueError(f"staged {publishing.registry} publication requires signed {required} evidence")
+    if policy.distributions is not None:
+        destination = policy.distributions.index_url
+        if destination is None or pypi_destination(destination) != "https://pypi.org":
+            raise ValueError("obtain signed distribution evidence for the configured PyPI destination https://pypi.org before tagging or staging")
+    return policy
+
+
 @dataclass(frozen=True, slots=True)
 class AssetPolicy:
     """The consumer repository and optional release title required by release-asset commands."""

@@ -95,7 +95,6 @@ class SelectedTools:
                 target.mkdir(parents=True, exist_ok=True)
                 (target / "sample-1.2.3.crate").write_bytes(b"fixture crate bytes")
             else:
-                assert "--no-verify" in args
                 assert kwargs["env"]["CARGO_REGISTRY_TOKEN"] == "inert oidc token"
                 (self.root / "published").write_bytes(b"one inert upload\n")
             return subprocess.CompletedProcess([], 101 if self.fail == "publish" else 0, "", "")
@@ -399,7 +398,7 @@ def cargo_workflow_fixture(arguments):
         stack.enter_context(patch("research_repo_tools.release_assets._remote_commit", return_value=sha))
         # The installed published-event suite exercises workflow, jobs, artifact,
         # receipt and their races. This suite exercises the runner commands.
-        stack.enter_context(patch("research_repo_tools.registry_dispatch.verify_published_event", return_value={}))
+        stack.enter_context(patch("research_repo_tools.registry_dispatch._receive_event", return_value=({}, lambda: None)))
         stack.enter_context(patch("research_repo_tools.registry_dispatch._native_files", return_value={"sample-1.2.3.crate": retained_crate}))
         stack.enter_context(patch("research_repo_tools.dependency_builds.prepare_dependency_builds", return_value=()))
         sys.argv = ["research_repo_tools", *request]
@@ -606,7 +605,9 @@ class TestCargoWorkflowShell(unittest.TestCase):
                     if upload:
                         self.assertTrue((root / "published").exists())
             calls = [json.loads(line) for line in (root / "calls.jsonl").read_text(encoding="utf-8").splitlines()]
-            self.assertEqual(sum("publish" in args and "--dry-run" not in args for args in calls), 1)
+            uploads = [args for args in calls if "publish" in args and "--dry-run" not in args]
+            self.assertEqual(len(uploads), 1)
+            self.assertIn("--no-verify", uploads[0])
             self.assertEqual(
                 calls[-1], ["direct", "release", "verify", "v1.2.3", "--attempts", "7", "--interval", "10", "--require-crate-asset", "--publication-only"]
             )

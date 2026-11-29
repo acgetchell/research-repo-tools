@@ -144,19 +144,13 @@ def accept_native_evidence(
     from research_repo_tools._dependency_observation import DependencyOperation
     from research_repo_tools.measurement import resolve_revision
     from research_repo_tools.release_evidence import verify_release_evidence
-    from research_repo_tools.release_interfaces import _checkout, load_evidence_policy
+    from research_repo_tools.release_interfaces import _checkout, _load_registry_evidence_policy
     from research_repo_tools.release_metadata import read_package_info
-    from research_repo_tools.release_publishing import _settings
     from research_repo_tools.release_workflow import _configuration, accept_benchmarks
 
     path = settings.path(str(configuration) if configuration is not None else _configuration(settings).get("native-policy", "tooling/release-evidence.toml"))
     original = path.read_bytes()
-    policy = load_evidence_policy(path)
-    if policy.signing_job is None:
-        raise ValueError("pre-tag acceptance requires signed CI evidence")
-    publishing = _settings(settings)
-    if publishing.repository != policy.validation.repository or not publishing.matches_package(policy.package):
-        raise ValueError("pre-tag evidence policy differs from the configured publishing identity")
+    policy = _load_registry_evidence_policy(settings, path)
     version = read_package_info(settings.root / policy.path_in_vcs, kind=policy.package_kind).version
     commit = resolve_revision(settings.root, "HEAD")
     tag = f"v{version}"

@@ -3,6 +3,8 @@
 import argparse
 import json
 import os
+from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import asdict
 from functools import partial
 from pathlib import Path
@@ -11,9 +13,15 @@ from typing import Any
 
 from research_repo_tools.config import Config
 from research_repo_tools.evidence import _digest, _object, deterministic_json, sha256
-from research_repo_tools.files import _publish_new_file
+from research_repo_tools.files import _publish_new_file, publish_directory
 from research_repo_tools.process import run_command_bytes, run_safe_command
-from research_repo_tools.published_event import PublishedEventPolicy, PublishedEventSelection, verify_published_candidate, verify_published_event
+from research_repo_tools.published_event import (
+    PublishedEventPolicy,
+    PublishedEventSelection,
+    _receive_event,
+    verify_published_candidate,
+    verify_published_event,
+)
 from research_repo_tools.registry import lookup_version
 from research_repo_tools.release_assets import GitHubRelease, ReleaseTarget, parse_release_target
 from research_repo_tools.release_publishing import _compare_crate, _settings, check_reviewed_release, validate_event
@@ -195,7 +203,7 @@ def _tools(root: Path) -> dict[str, str]:
 def _native_files(settings: Config, target: ReleaseTarget, release: GitHubRelease, native: object, archive: Path | None) -> dict[str, bytes]:
     from research_repo_tools import release_validation
     from research_repo_tools.release_evidence import verify_release_evidence
-    from research_repo_tools.release_interfaces import load_evidence_policy
+    from research_repo_tools.release_interfaces import _load_registry_evidence_policy
 
     selected = _object(native, "reviewed native selection")
     files: dict[str, bytes] = {}
@@ -213,18 +221,9 @@ def _native_files(settings: Config, target: ReleaseTarget, release: GitHubReleas
                 raise ValueError("signed promotion inventory differs from the reviewed immutable release")
             files = {path.name: path.read_bytes() for path in output.iterdir()}
     else:
-        policy = load_evidence_policy(settings.path(_configuration(settings).get("native-policy", "tooling/release-evidence.toml")))
-        publishing = _settings(settings)
-        required = "cargo-archive" if publishing.registry == "crates-io" else "python-distributions"
-        if (
-            policy.validation.repository != target.repository
-            or not publishing.matches_package(policy.package)
-            or policy.guarantee != required
-            or policy.signing_job is None
-        ):
-            raise ValueError("dispatch requires signed native package evidence matching the configured repository and registry")
-        if policy.distributions is not None and policy.distributions.index_url != "https://pypi.org":
-            raise ValueError("Python dispatch requires evidence for the configured PyPI destination")
+        policy = _load_registry_evidence_policy(settings, settings.path(_configuration(settings).get("native-policy", "tooling/release-evidence.toml")))
+        if policy.validation.repository != target.repository:
+            raise ValueError("dispatch target differs from the native evidence repository")
         verify_release_evidence(
             policy,
             target.tag[1:],
@@ -287,6 +286,7 @@ def hosted(settings: Config, args: argparse.Namespace) -> None:
             raise ValueError("registry approval requires the exact Cargo packaging directory")
         archive = _compare_crate(settings, target.tag, args.target_dir)
     files: dict[str, bytes] = {}
+    recheck_event: Callable[[], None] | None = None
     if policy.benchmark_asset:
         from research_repo_tools.release_interfaces import load_evidence_policy
 
@@ -304,7 +304,7 @@ def hosted(settings: Config, args: argparse.Namespace) -> None:
             reproduced_tools=_tools(settings.root),
         )
     else:
-        verify_published_event(
+        _, recheck_event = _receive_event(
             policy,
             target,
             PublishedEventSelection(proof["run"], proof["attempt"], proof["artifact"], proof["digest"]),
@@ -312,16 +312,16 @@ def hosted(settings: Config, args: argparse.Namespace) -> None:
         )
         check_reviewed_release(settings, target.tag, target=target, require_crate_asset=publishing.registry == "crates-io")
         files = _native_files(settings, target, release, proof.get("native"), archive)
-    if args.output is not None:
-        from research_repo_tools.files import publish_directory
-
-        if publishing.registry != "pypi":
-            raise ValueError("distribution output requires a Python release")
-        if not any(name.endswith(".whl") for name in files) or not any(name.endswith(".tar.gz") for name in files):
-            raise ValueError("expected the signed Python wheel and source distribution")
-        with publish_directory(args.output) as stage:
+    if args.output is not None and publishing.registry != "pypi":
+        raise ValueError("distribution output requires a Python release")
+    if lookup_version(publishing.registry, publishing.package, target.tag[1:]).present:
+        raise ValueError("registry version already exists; verify its checksum before recovery")
+    with publish_directory(args.output) if args.output is not None else nullcontext() as stage:
+        if stage is not None:
+            if not any(name.endswith(".whl") for name in files) or not any(name.endswith(".tar.gz") for name in files):
+                raise ValueError("expected the signed Python wheel and source distribution")
             for name, data in files.items():
                 (stage / name).write_bytes(data)
             verify_published_inventory(settings.root, target, transfer, transfer_sha256=digest)
-    if lookup_version(publishing.registry, publishing.package, target.tag[1:]).present:
-        raise ValueError("registry version already exists; verify its checksum before recovery")
+        if recheck_event is not None:
+            recheck_event()

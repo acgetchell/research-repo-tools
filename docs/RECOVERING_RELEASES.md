@@ -128,12 +128,18 @@ Once the complete transfer is retained and required checks pass, [review the dra
 
 Use the captured numeric release ID from `target.json` to inspect its current lifecycle and complete asset inventory on GitHub.
 If the original mutable draft still matches the transfer, [complete the review and publish](RELEASING.md#5-publish-the-github-release).
-If the same immutable release is published with all reviewed asset IDs and bytes, [open its registry run](RELEASING.md#6-open-the-run-and-approve-publishing).
+If the same immutable release is published with all reviewed asset IDs and bytes, [check the original event receipt](#recover-registry-approval-and-upload).
 Hold the operation if the ID, tag or assets differ.
 
 ## Recover registry approval and upload
 
-Check the original published-event receipt, then inspect the **Publish to PyPI** verification and upload jobs on the selected dispatch run.
+Inspect attempt 1 of the original `release.published` run for the immutable release ID, tag and commit.
+Wait for the `published-release` job and its receipt artifact. If the job failed, the artifact is missing or expired, or its identity cannot be verified,
+stop before registry dispatch. Preserve the immutable release, event run ID and logs, asset IDs and reviewed transfer for maintainer reconciliation.
+A rerun produces a later attempt. Failed-dispatch recovery requires a verified attempt-one event receipt and an actual registry dispatch.
+
+Once the original receipt verifies, [open the registry run](RELEASING.md#6-open-the-run-and-approve-publishing)
+and inspect its **Publish to PyPI** verification and upload jobs.
 For a partial or uncertain PyPI upload,
 [compare the complete PyPI file inventory](#recover-github-publication-or-pypi-upload). If approval is pending, reopen that **existing** run and
 [approve its protected deployment](RELEASING.md#6-open-the-run-and-approve-publishing).
@@ -232,7 +238,8 @@ gh run rerun "$PREPARATION_RUN_ID" --failed
 ```
 
 From the tagged checkout, run `just release-evidence`. In Actions, check the new
-attempt of **Prepare GitHub release**. Once it shows **Success**, run `just release-draft "$TAG"`.
+attempt of **Prepare GitHub release**. Once it shows **Success**, run `just release-draft "$TAG"`, then
+[stage its transfer](RELEASING.md#3-stage-the-prepared-draft) before [draft review](RELEASING.md#4-review-the-draft).
 
 ## Inspect a draft from the command line
 
@@ -366,8 +373,14 @@ even when the old and new wheel hashes match. Require a fresh listing that shows
 the same mutable draft with zero assets, or no release and no prior captured ID.
 Then rerun **all jobs** of the original preparation run with
 `gh run rerun "$PREPARATION_RUN_ID"`. It promotes the renewed evidence and
-stages all three assets. After it succeeds, run `just release-draft "$TAG"` and
-[review the draft](RELEASING.md#4-review-the-draft) against the renewed summary.
+uploads all three assets. After it succeeds, capture the reconciled draft and stage its new transfer.
+
+```bash
+just release-draft "$TAG"
+just release-stage "$TAG"
+```
+
+[Inspect the draft](RELEASING.md#4-review-the-draft) against the renewed summary and run `just release-review "$TAG"` for the new transfer.
 
 If either original run is no longer eligible, [replace the unpublished candidate](#replace-an-unpublished-candidate).
 Published releases retain their original attestation.
@@ -386,8 +399,7 @@ gh api "repos/{owner}/{repo}/releases/${RELEASE_ID:?}" --jq '{id,tag_name,draft,
 - **Same mutable draft.** Confirm the tag, commit, assets and evidence still
   match, then repeat [draft review and publication](RELEASING.md#4-review-the-draft).
   A missing release or changed ID needs maintainer reconciliation.
-- **Same immutable release.** Wait for the original published-event receipt at this tag and commit.
-  Use [the registry dispatch and approval procedure](#recover-registry-approval-and-upload) to locate the protected upload.
+- **Same immutable release.** [Check the original event receipt](#recover-registry-approval-and-upload) before opening a registry run.
 - **Upload failed or its result is unknown.** Wait for the original uploader to stop. Inspect the exact version with
   `just release-registry "$TAG" --expect present` and the [PyPI file inventory](https://docs.pypi.org/api/json/#get-a-release).
   If both files match the signed bytes, [verify the package](RELEASING.md#7-verify-the-published-package).
@@ -605,10 +617,11 @@ tag push and corrected commit. Once it shows **Success**, capture the new draft.
 
 ```bash
 just release-draft "$TAG"
+just release-stage "$TAG"
 ```
 
-Confirm the saved target identifies the corrected commit and the new draft ID.
-[Review the draft](RELEASING.md#4-review-the-draft). Check the title, notes, and
+Confirm the saved target identifies the corrected commit and the new draft ID, and the transfer identifies its uploaded assets.
+[Inspect the draft](RELEASING.md#4-review-the-draft) and run `just release-review "$TAG"`. Check the title, notes, and
 three uploaded assets. Match the wheel and sdist digests to the saved evidence
 and the attestation to the same CI run and attempt.
 
