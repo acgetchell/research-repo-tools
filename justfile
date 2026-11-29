@@ -140,6 +140,10 @@ python-check:
 release-assets +args:
     uv run --locked research-repo-tools release assets "$@"
 
+# Dispatch verification of the configured benchmark attachment.
+release-benchmarks tag *args:
+    uv run --locked python scripts/release_handoff.py workflow benchmarks "$@"
+
 # Read-only publication preflight; does not create or push a tag.
 release-check tag:
     uv run --locked research-repo-tools release check "$1"
@@ -171,9 +175,9 @@ release-first tag date:
 release-notes tag:
     uv run --locked research-repo-tools changelog notes "$1"
 
-# Approve the reviewed draft GitHub Release and trigger registry publication.
+# Publish the reviewed GitHub draft using its frozen full inventory.
 release-publish tag *args:
-    @uv run --locked python scripts/release_handoff.py publish "$@" --approve
+    uv run --locked python scripts/release_handoff.py workflow publish "$@" --approve
 
 # Recover an unpublished candidate one step at a time: record, notes, tag, push.
 release-recover action tag:
@@ -187,14 +191,29 @@ release-registry tag +args:
 release-reuse commit +args:
     uv run --locked research-repo-tools release reuse "$@"
 
+# Compare the full draft inventory with the accepted files and freeze its digest.
+release-review tag:
+    uv run --locked python scripts/release_handoff.py workflow review "$1"
+
 # Resolve, record, install or verify an independently selected release runtime.
 release-runtime +args:
     uv run --locked research-repo-tools release runtime "$@"
 
-# Require the stable GitHub Release/assets and exact published registry version.
+# Stage or resume the authenticated release on its original draft.
+release-stage *args:
+    uv run --locked python scripts/release_handoff.py workflow stage "$@" --approve
+
+# Inspect the retained records for this release commit.
+release-status *args:
+    uv run --locked python scripts/release_handoff.py workflow status "$@"
+
+# Request the protected registry deployment or resume its existing run.
+release-upload tag *args:
+    uv run --locked python scripts/release_handoff.py workflow upload "$@" --approve
+
+# Verify the exact published package against the reviewed assets.
 release-verify tag *args:
-    @target=$(uv run --locked python scripts/release_handoff.py target-path "$1") && \
-        uv run --locked research-repo-tools release verify --target "$target" --attempts 7 --interval 10 "$@"
+    uv run --locked python scripts/release_handoff.py workflow verify "$@"
 
 # Require synchronized package metadata and complete dated release notes.
 release-version-check:
@@ -287,5 +306,5 @@ update-version tag *args:
 # Run actionlint and zizmor with authenticated online audits when available.
 workflow-check:
     uv run --locked actionlint
-    uv run --locked actionlint src/research_repo_tools/templates/publish-crates.yml src/research_repo_tools/templates/zizmor.yml
-    uv run --locked research-repo-tools zizmor check .github src/research_repo_tools/templates/publish-crates.yml src/research_repo_tools/templates/zizmor.yml
+    uv run --locked actionlint src/research_repo_tools/templates/publish-crates.yml src/research_repo_tools/templates/publish-python.yml src/research_repo_tools/templates/zizmor.yml
+    uv run --locked research-repo-tools zizmor check .github src/research_repo_tools/templates/publish-crates.yml src/research_repo_tools/templates/publish-python.yml src/research_repo_tools/templates/zizmor.yml

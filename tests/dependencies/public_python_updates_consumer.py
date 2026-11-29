@@ -3,7 +3,6 @@
 import io
 import json
 import os
-import shlex
 import subprocess
 import sys
 import tempfile
@@ -15,9 +14,13 @@ from pathlib import Path
 from typing import override
 from unittest.mock import patch
 
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
 from research_repo_tools import cli, dependencies, python_updates
 from research_repo_tools.changelog import template
 from research_repo_tools.process import run_command_live
+from tests.fixture_environment import justfile_with_uv_launcher
 
 
 def wheel(directory: Path, name: str, version: str, requires: tuple[str, ...] = (), *, requires_python: str = ">=3.15", extras: tuple[str, ...] = ()) -> Path:
@@ -226,9 +229,8 @@ class TestPythonUpdates(unittest.TestCase):
             encoding="utf-8",
             newline="\n",
         )
-        command = shlex.join([sys.executable, "-I", "-X", "utf8", str(launcher)])
         justfile = self.project / "justfile"
-        justfile.write_text(template("justfile").replace("uv run", command + " run"), encoding="utf-8", newline="\n")
+        justfile.write_text(justfile_with_uv_launcher(template("justfile"), sys.executable, str(launcher)), encoding="utf-8", newline="\n")
         for version in ("1.0", "2.0"):
             with self.subTest(version=version):
                 wheel(self.wheels, "fixture-tool", version)

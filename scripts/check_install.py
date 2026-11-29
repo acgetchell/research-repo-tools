@@ -494,6 +494,7 @@ def check(dist: Path, *, changelog_only: bool = False) -> None:
                 "performance/public_performance_consumer.py",
                 "performance/public_workflows_consumer.py",
                 "performance/public_release_target_consumer.py",
+                "releases/public_workflow_consumer.py",
                 "performance/public_complete_consumer.py",
                 "performance/public_rendering_consumer.py",
                 "performance/public_acquisition_consumer.py",

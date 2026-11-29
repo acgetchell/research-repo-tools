@@ -26,7 +26,7 @@ from packaging.utils import canonicalize_name, parse_wheel_filename
 from packaging.version import Version
 
 from research_repo_tools._dependency_probe import MAX_NATIVE_BYTES, distribution_inventory, inspect_distribution
-from research_repo_tools._venv_config import isolated_configuration
+from research_repo_tools._venv_config import isolated_configuration, matches_running_python
 from research_repo_tools.dependency_build_receipts import read_regular
 from research_repo_tools.dependency_provenance import verify_wheel_payload
 from research_repo_tools.evidence import _digest, _load_json, sha256, verify_sha256
@@ -159,17 +159,7 @@ def _layout(environment: Path) -> Path:
         raise ValueError("runtime environment must not be a link")
     configuration = read_regular(environment / "pyvenv.cfg", 65536).decode("utf-8")
     fields = isolated_configuration(configuration)
-    versions = [fields[key] for key in ("version_info", "version") if key in fields]
-    base_home = Path(getattr(sys, "_base_executable", sys.executable)).resolve().parent
-    home = Path(fields.get("home", ""))
-    shared_interpreter = home.is_absolute() and home.is_dir() and home.samefile(base_home)
-    # uv can retain a major.minor declaration for a managed interpreter whose
-    # patch version changed. Only the already trusted running base can resolve
-    # that ambiguity without executing a possibly hostile target interpreter.
-    if not versions or any(
-        Version(value) != Version(platform.python_version()) and not (value == f"{sys.version_info.major}.{sys.version_info.minor}" and shared_interpreter)
-        for value in versions
-    ):
+    if not matches_running_python(fields):
         raise ValueError("runtime pyvenv.cfg Python version differs from the selected policy context")
     sites: list[Path] = [environment / "Lib/site-packages"] if os.name == "nt" else list((environment / "lib").glob("python*/site-packages"))
     sites = [site for site in sites if site.is_dir()]

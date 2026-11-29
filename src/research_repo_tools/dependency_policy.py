@@ -12,7 +12,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 
 from research_repo_tools.dependency_build_policy import SourceBuildPolicy, parse_build_policy
-from research_repo_tools.dependency_sources import Ecosystem, Source, parse_source, relative_directory, string, table
+from research_repo_tools.dependency_sources import Ecosystem, IndexedRelease, Source, parse_source, relative_directory, string, table
 
 POLICY_FILE = "dependency-sources.toml"
 MAX_SNAPSHOT_FILES = 10000
@@ -28,6 +28,7 @@ class DependencyProject:
     directory: str = "."
     owned: tuple[str, ...] = (".",)
     cargo_owner: DependencyProject | None = None
+    index_sources: tuple[IndexedRelease, ...] = ()
 
     def __post_init__(self) -> None:
         if self.ecosystem not in ("python", "cargo"):
@@ -38,6 +39,16 @@ class DependencyProject:
         object.__setattr__(self, "owned", tuple(relative_directory(value) for value in self.owned))
         if not self.owned or len(set(self.owned)) != len(self.owned):
             raise ValueError("release-owned must contain distinct workspace directories")
+        sources = tuple(self.index_sources)
+        if sources and self.ecosystem != "python":
+            raise ValueError("index-sources requires Python index release declarations")
+        if len({(s.package, s.marker) for s in sources}) != len(sources):
+            raise ValueError("a Python package and source marker must select exactly one index")
+        if len({(s.package, s.url, s.version) for s in sources}) != len(sources):
+            raise ValueError("declare each package, index URL and version once using a combined marker")
+        if len({(s.index, s.url) for s in sources}) != len({s.index for s in sources}):
+            raise ValueError("a Python index name cannot select multiple URLs")
+        object.__setattr__(self, "index_sources", sources)
         owner = self.cargo_owner
         if owner is not None and (
             not isinstance(owner, DependencyProject)
@@ -70,6 +81,32 @@ class DependencyPolicy:
     source_builds: SourceBuildPolicy | None = None
 
 
+def _index_sources(value: object) -> tuple[IndexedRelease, ...]:
+    if not isinstance(value, list):
+        raise ValueError("index-sources must be an array of tables")
+    result = []
+    for entry in value:
+        data = table(entry, "index source")
+        required = {"package", "version", "index", "url", "artifact-hosts"}
+        if set(data) not in (required, required | {"marker"}):
+            raise ValueError("index source requires package, version, index, url, artifact-hosts and optional marker")
+        hosts = data["artifact-hosts"]
+        if not isinstance(hosts, list):
+            raise ValueError("index artifact-hosts must be a list")
+        result.append(
+            IndexedRelease(
+                "python",
+                string(data["package"], "index package"),
+                string(data["version"], "index version"),
+                string(data["index"], "index name"),
+                string(data["url"], "index URL"),
+                tuple(string(host, "artifact host") for host in hosts),
+                string(data["marker"], "index source marker") if "marker" in data else None,
+            )
+        )
+    return tuple(result)
+
+
 def parse_policy(value: object) -> DependencyPolicy:
     """Validate project ownership, source selections, and source-build policy as one declaration."""
     data = table(value, "dependency policy")
@@ -79,7 +116,7 @@ def parse_policy(value: object) -> DependencyPolicy:
     owners: dict[str, str] = {}
     for name, raw in table(data.get("projects"), "projects").items():
         project = table(raw, "dependency project")
-        if set(project) - {"cargo-owner", "ecosystem", "directory", "release-owned"}:
+        if set(project) - {"cargo-owner", "ecosystem", "directory", "release-owned", "index-sources"}:
             raise ValueError("unknown dependency project field")
         ecosystem = project.get("ecosystem")
         if ecosystem not in ("python", "cargo"):
@@ -87,7 +124,12 @@ def parse_policy(value: object) -> DependencyPolicy:
         owned = project.get("release-owned", ["."])
         if not isinstance(owned, list) or any(not isinstance(path, str) for path in owned):
             raise ValueError("release-owned must be a list of workspace directories")
-        projects[name] = DependencyProject("python" if ecosystem == "python" else "cargo", relative_directory(project.get("directory", ".")), tuple(owned))
+        projects[name] = DependencyProject(
+            "python" if ecosystem == "python" else "cargo",
+            relative_directory(project.get("directory", ".")),
+            tuple(owned),
+            index_sources=_index_sources(project.get("index-sources", [])),
+        )
         if "cargo-owner" in project:
             owners[name] = string(project["cargo-owner"], "cargo-owner")
     for name, owner in owners.items():

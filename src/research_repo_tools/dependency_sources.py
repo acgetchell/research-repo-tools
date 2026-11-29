@@ -10,11 +10,12 @@ import json
 import re
 import tomllib
 import urllib.error
-from dataclasses import asdict, dataclass
+from dataclasses import InitVar, asdict, dataclass
 from pathlib import PurePosixPath
-from typing import Literal, Protocol, TypeIs
+from typing import Literal, Protocol, TypeIs, override
 from urllib.parse import quote, urlsplit
 
+from packaging.markers import Marker
 from packaging.utils import canonicalize_name, parse_sdist_filename, parse_wheel_filename
 from packaging.version import InvalidVersion, Version
 
@@ -23,7 +24,17 @@ from research_repo_tools.release_policy import _relative_path, relative_path
 from research_repo_tools.toml_source import inherits_workspace
 from research_repo_tools.tool_pins import SEMVER
 
-__all__ = ["Artifact", "GitCommit", "RegistryRelease", "SourceProvider", "VerifiedSource", "YankedPythonRelease", "parse_source", "verify_source"]
+__all__ = [
+    "Artifact",
+    "GitCommit",
+    "IndexedRelease",
+    "RegistryRelease",
+    "SourceProvider",
+    "VerifiedSource",
+    "YankedPythonRelease",
+    "parse_source",
+    "verify_source",
+]
 
 type Ecosystem = Literal["python", "cargo"]
 _SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -45,8 +56,8 @@ def package_name(ecosystem: Ecosystem, name: str) -> str:
     return name
 
 
-def exact_version(ecosystem: Ecosystem, value: object) -> str:
-    """Require a canonical public Python version or an exact Cargo SemVer version."""
+def exact_version(ecosystem: Ecosystem, value: object, *, local: bool = False) -> str:
+    """Require a canonical version, permitting a Python local label on explicitly trusted indexes."""
     if not isinstance(value, str):
         raise ValueError("dependency version must be an exact version string")
     if ecosystem == "python":
@@ -54,11 +65,30 @@ def exact_version(ecosystem: Ecosystem, value: object) -> str:
             version = Version(value)
         except InvalidVersion as error:
             raise ValueError("Python dependency requires an exact PEP 440 version") from error
-        if str(version) != value or version.local is not None:
-            raise ValueError("Python dependency requires a canonical public PEP 440 version")
+        if str(version) != value or (version.local is not None and not local):
+            raise ValueError("Python dependency requires a canonical PEP 440 version supported by its registry")
     elif ecosystem != "cargo" or SEMVER.fullmatch(value) is None:
         raise ValueError("Cargo dependency requires an exact SemVer version")
     return value
+
+
+def index_url(value: object) -> str:
+    """Validate and normalize a Simple index URL without changing its path."""
+    from research_repo_tools.registry import pypi_destination
+
+    parsed = urlsplit(pypi_destination(string(value, "index URL").removesuffix("/")))
+    authority = parsed.netloc.lower()
+    if parsed.port == 443:
+        authority = authority.rsplit(":", 1)[0]
+    return parsed._replace(netloc=authority).geturl()
+
+
+def locked_index_url(value: object) -> str:
+    """Require the lock to name only the selected registry."""
+    origin = table(value, "locked index source")
+    if set(origin) != {"registry"}:
+        raise ValueError("locked Python source differs from the authorized release index pin")
+    return index_url(origin["registry"])
 
 
 def relative_directory(value: object, *, patterns: bool = False) -> str:
@@ -79,6 +109,45 @@ class RegistryRelease:
     def __post_init__(self) -> None:
         object.__setattr__(self, "package", package_name(self.ecosystem, self.package))
         exact_version(self.ecosystem, self.version)
+
+
+@dataclass(frozen=True, slots=True)
+class IndexedRelease(RegistryRelease):
+    """An exact Python wheel release authorized for one explicit uv source."""
+
+    index: str
+    url: str
+    artifact_hosts: tuple[str, ...]
+    marker: str | None = None
+
+    @override
+    def __post_init__(self) -> None:
+        from research_repo_tools.registry import pypi_destination
+
+        if self.ecosystem != "python" or re.fullmatch(r"[A-Za-z0-9._-]+", string(self.index, "index name")) is None:
+            raise ValueError("alternate index sources require a named Python index")
+        object.__setattr__(self, "package", package_name("python", self.package))
+        exact_version("python", self.version, local=True)
+        object.__setattr__(self, "url", index_url(self.url))
+        if isinstance(self.artifact_hosts, (str, bytes)) or not self.artifact_hosts:
+            raise ValueError("index source requires an explicit list of authorized artifact hosts")
+        hosts = tuple(self.artifact_hosts)
+        for host in hosts:
+            if re.fullmatch(r"[a-z0-9.-]+(?::[0-9]+)?", string(host, "artifact host")) is None:
+                raise ValueError("artifact hosts must be explicit lowercase HTTPS authorities")
+            pypi_destination(f"https://{host}")
+        if len(set(hosts)) != len(hosts):
+            raise ValueError("artifact hosts must be distinct")
+        object.__setattr__(self, "artifact_hosts", tuple(sorted(hosts)))
+        if self.marker is not None:
+            object.__setattr__(self, "marker", str(Marker(string(self.marker, "source marker"))))
+
+
+def locked_artifact_requirements(index: IndexedRelease | None) -> str:
+    """Describe the selected registry's lockfile requirements on a validation error."""
+    if index is None:
+        return "locked artifact requires a unique PyPI URL, SHA-256 and positive byte size"
+    return f"locked artifact from index {index.index} requires a unique HTTPS URL on {', '.join(index.artifact_hosts)}, SHA-256 and a positive byte size if present"
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,18 +246,22 @@ class Artifact:
     filename: str
     url: str
     sha256: str
-    size: int
+    size: int | None
+    index_source: InitVar[IndexedRelease | None] = None
 
-    def __post_init__(self) -> None:
+    def __post_init__(self, index_source: IndexedRelease | None) -> None:
         if "/" in relative_path(self.filename):
             raise ValueError("artifact requires a plain filename")
-        if _SHA256.fullmatch(string(self.sha256, "artifact SHA-256")) is None or type(self.size) is not int or self.size <= 0:
+        if _SHA256.fullmatch(string(self.sha256, "artifact SHA-256")) is None or (
+            (self.size is not None or index_source is None) and (type(self.size) is not int or self.size <= 0)
+        ):
             raise ValueError("artifact requires a SHA-256 and positive byte size")
         url = string(self.url, "artifact URL")
         parsed = urlsplit(url)
         if (
             parsed.scheme != "https"
-            or parsed.netloc not in {"files.pythonhosted.org", "static.crates.io"}
+            or parsed.netloc not in (index_source.artifact_hosts if index_source is not None else ("files.pythonhosted.org", "static.crates.io"))
+            or "\\" in url
             or "?" in url
             or "#" in url
             or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in url)
@@ -288,6 +361,10 @@ def verify_source(source: Source, *, provider: SourceProvider | None = None, rel
         raise TypeError("source must be a parsed RegistryRelease or GitCommit")
     if release and isinstance(source, GitCommit):
         raise ValueError("release requires a published registry source; commits are development-only")
+    if isinstance(source, IndexedRelease):
+        from research_repo_tools.dependency_indexes import index_wheels
+
+        return _verified(source, source.version, index_wheels(source, provider))
     if provider is None:
         provider = HttpSourceProvider()
 

@@ -28,6 +28,7 @@ lazy from research_repo_tools.files import _validate_distinct_paths, replace_man
 lazy from research_repo_tools.measurement import resolve_revision
 lazy from research_repo_tools.publication import _path
 lazy from research_repo_tools.publication_config import _table
+lazy from research_repo_tools.published_event import PublishedEventPolicy
 lazy from research_repo_tools.registry import verify_published_distributions
 lazy from research_repo_tools.release_assets import (
     _read_target,
@@ -44,11 +45,11 @@ lazy from research_repo_tools.release_metadata import read_package_info
 lazy from research_repo_tools.release_receipts import TagPushPolicy
 lazy from research_repo_tools.release_validation import ValidationPolicy, api, parse_release_json, redact_release_diagnostic, select_main_run
 
-__all__ = ["AssetPolicy", "load_asset_policy", "load_evidence_policy", "load_receipt_policy", "write_release_outputs"]
+__all__ = ["AssetPolicy", "load_asset_policy", "load_evidence_policy", "load_published_event_policy", "load_receipt_policy", "write_release_outputs"]
 
 
-def _document(path: Path, required: set[str], optional: set[str]) -> dict[str, object]:
-    raw = _table(tomllib.loads(path.read_bytes().decode("utf-8")), "release policy", required | {"schema"}, optional)
+def _document(payload: bytes, required: set[str], optional: set[str]) -> dict[str, object]:
+    raw = _table(tomllib.loads(payload.decode("utf-8")), "release policy", required | {"schema"}, optional)
     if type(raw["schema"]) is not int or raw["schema"] != 1:
         raise ValueError("release policy schema must be integer 1")
     return raw
@@ -60,23 +61,74 @@ def _strings(value: object, context: str) -> tuple[str, ...]:
     return tuple(_string(item, context) for item in value)
 
 
-def load_evidence_policy(path: Path) -> EvidencePolicy:
-    """Load exact repository/workflow, job/step/platform and signer requirements."""
-    raw = _document(
-        path,
-        {"repository", "package", "workflow", "workflow-name", "artifact-prefix", "guarantee", "jobs"},
-        {"branch", "distributions", "package-kind", "path-in-vcs", "signing-job"},
-    )
-    jobs = raw["jobs"]
+def _workflow_jobs(jobs: object) -> tuple[list[tuple[str, tuple[str, ...]]], list[tuple[str, tuple[str, ...]]]]:
     if not isinstance(jobs, list):
-        raise ValueError("evidence jobs requires an array of tables")
-    steps, labels = [], []
+        raise ValueError("release workflow jobs requires an array of tables")
+    steps: list[tuple[str, tuple[str, ...]]] = []
+    labels: list[tuple[str, tuple[str, ...]]] = []
     for item in jobs:
-        job = _table(item, "evidence job", {"name", "steps"}, {"runner-labels"})
+        job = _table(item, "release workflow job", {"name", "steps"}, {"runner-labels"})
         name = _string(job["name"], "job name")
         steps.append((name, _strings(job["steps"], "job steps")))
         if "runner-labels" in job:
             labels.append((name, _strings(job["runner-labels"], "runner labels")))
+    return steps, labels
+
+
+def load_published_event_policy(path: Path) -> PublishedEventPolicy:
+    """Load the trusted published-event workflow identity, hosted gates and receipt format."""
+    return _parse_published_event_policy(path.read_bytes())
+
+
+def _parse_published_event_policy(payload: bytes) -> PublishedEventPolicy:
+    from research_repo_tools.published_event import PublishedEventPolicy
+
+    raw = _document(
+        payload,
+        {"repository", "workflow", "workflow-name", "jobs"},
+        {"artifact-prefix", "receipt-member", "display-title", "benchmark-asset", "acceptance-asset", "policy-asset"},
+    )
+    steps, labels = _workflow_jobs(raw["jobs"])
+    validation = ValidationPolicy(
+        _string(raw["repository"], "repository"),
+        _string(raw["workflow"], "workflow"),
+        _string(raw["workflow-name"], "workflow name"),
+        tuple(steps),
+        runner_labels=tuple(labels),
+    )
+    options = {
+        name.replace("-", "_"): _string(value, name)
+        for name, value in raw.items()
+        if name in {"artifact-prefix", "receipt-member", "display-title", "benchmark-asset", "acceptance-asset", "policy-asset"}
+    }
+    return PublishedEventPolicy(validation, **options)
+
+
+def load_evidence_policy(path: Path) -> EvidencePolicy:
+    """Load exact repository/workflow, job/step/platform and signer requirements."""
+    return _parse_evidence_policy(path.read_bytes())
+
+
+def _native_policy_bytes(checkout: Path, name: str) -> bytes:
+    """Observe the bounded native policy inside the release checkout."""
+    from research_repo_tools.path_identity import MissingPath, RegularFile, observe_paths
+    from research_repo_tools.release_evidence import MAX_METADATA_BYTES
+
+    value = observe_paths(checkout, (name,), max_file_bytes=MAX_METADATA_BYTES).observations[0].value
+    if isinstance(value, MissingPath):
+        raise FileNotFoundError(f"missing native evidence policy: {name}")
+    if not isinstance(value, RegularFile):
+        raise ValueError(f"native evidence policy must be a regular file: {name}")
+    return value.content
+
+
+def _parse_evidence_policy(payload: bytes) -> EvidencePolicy:
+    raw = _document(
+        payload,
+        {"repository", "package", "workflow", "workflow-name", "artifact-prefix", "guarantee", "jobs"},
+        {"branch", "distributions", "package-kind", "path-in-vcs", "signing-job"},
+    )
+    steps, labels = _workflow_jobs(raw["jobs"])
     signing = None
     if "signing-job" in raw:
         signer = _table(raw["signing-job"], "signing-job", {"name", "steps"})
@@ -111,6 +163,24 @@ def load_evidence_policy(path: Path) -> EvidencePolicy:
     )
 
 
+def _registry_evidence_policy(settings: Config, policy: EvidencePolicy) -> EvidencePolicy:
+    """Require the signed artifacts and registry destination used by the staged publication workflow."""
+    from research_repo_tools.registry import pypi_destination
+    from research_repo_tools.release_publishing import _settings
+
+    publishing = _settings(settings)
+    if policy.validation.repository != publishing.repository or not publishing.matches_package(policy.package):
+        raise ValueError("native evidence policy differs from the configured publishing identity")
+    required = "cargo-archive" if publishing.registry == "crates-io" else "python-distributions"
+    if policy.signing_job is None or policy.guarantee != required:
+        raise ValueError(f"staged {publishing.registry} publication requires signed {required} evidence")
+    if policy.distributions is not None:
+        destination = policy.distributions.index_url
+        if destination is None or pypi_destination(destination) != "https://pypi.org":
+            raise ValueError("obtain signed distribution evidence for the configured PyPI destination https://pypi.org before tagging or staging")
+    return policy
+
+
 @dataclass(frozen=True, slots=True)
 class AssetPolicy:
     """The consumer repository and optional release title required by release-asset commands."""
@@ -126,7 +196,7 @@ class AssetPolicy:
 
 def load_asset_policy(path: Path) -> AssetPolicy:
     """Load standard exact-byte retry policy and optional tag-as-title assertion."""
-    raw = _document(path, {"repository"}, {"expected-title"})
+    raw = _document(path.read_bytes(), {"repository"}, {"expected-title"})
     return AssetPolicy(_string(raw["repository"], "repository"), _string(raw["expected-title"], "expected-title") if "expected-title" in raw else None)
 
 
@@ -134,16 +204,8 @@ def load_receipt_policy(path: Path) -> "TagPushPolicy":
     """Load a separate original tag-push receipt policy, never a branch policy."""
     from research_repo_tools.release_receipts import TagPushPolicy
 
-    raw = _document(path, {"repository", "workflow", "workflow-name", "jobs"}, {"artifact-prefix"})
-    if not isinstance(raw["jobs"], list):
-        raise ValueError("receipt jobs requires an array of tables")
-    steps, labels = [], []
-    for item in raw["jobs"]:
-        job = _table(item, "receipt job", {"name", "steps"}, {"runner-labels"})
-        name = _string(job["name"], "job name")
-        steps.append((name, _strings(job["steps"], "job steps")))
-        if "runner-labels" in job:
-            labels.append((name, _strings(job["runner-labels"], "runner labels")))
+    raw = _document(path.read_bytes(), {"repository", "workflow", "workflow-name", "jobs"}, {"artifact-prefix"})
+    steps, labels = _workflow_jobs(raw["jobs"])
     return TagPushPolicy(
         _string(raw["repository"], "repository"),
         _string(raw["workflow"], "workflow"),
@@ -217,7 +279,7 @@ def _checkout(
     if _in_checkout(Path(__file__), checkout.resolve()):
         raise ValueError("release verification requires a trusted installed runtime outside the observed checkout")
     require_release_checkout(checkout, commit)
-    observed = read_package_info(checkout / path_in_vcs, kind=package_kind)
+    observed = read_package_info(checkout / path_in_vcs, kind=package_kind, checkout=checkout)
     name = canonicalize_name(observed.name) if package_kind == "python" and observed.name is not None else observed.name
     expected = canonicalize_name(package) if package_kind == "python" else package
     if (name, observed.version) != (expected, version):
@@ -229,14 +291,17 @@ def add_commands(release) -> None:
     assets = release.add_parser("assets", help="prepare drafts, capture/revalidate targets and upload verified inert assets").add_subparsers(
         dest="operation", required=True
     )
-    for operation in ("plan", "preflight", "prepare", "prepare-authenticated", "receive", "retrieve", "stage", "upload", "verify"):
+    for operation in ("plan", "preflight", "prepare", "prepare-authenticated", "receive", "retrieve", "stage", "upload", "verify", "verify-published"):
         command = assets.add_parser(operation)
-        if operation == "receive":
-            command.description = "Download a complete independently reviewed staged batch by original asset ID, without a checkout."
+        if operation in ("receive", "verify-published"):
             command.add_argument("--target", type=Path, required=True)
             command.add_argument("--transfer", type=Path, required=True)
             command.add_argument("--transfer-sha256", required=True)
-            command.add_argument("--output", type=Path, required=True)
+            if operation == "receive":
+                command.description = "Download a complete independently reviewed staged batch by original asset ID, without a checkout."
+                command.add_argument("--output", type=Path, required=True)
+            else:
+                command.description = "Verify a published immutable release against the complete independently reviewed staging batch."
             continue
         command.add_argument("configuration")
         if operation == "plan":
@@ -317,6 +382,8 @@ def add_evidence_commands(release) -> None:
     commands = release.add_parser("evidence", help="create or verify exact-commit release evidence and file-based approval handoffs").add_subparsers(
         dest="operation", required=True
     )
+    accept = commands.add_parser("accept", help="retain signed evidence ZIPs and the approved selection for this clean release commit")
+    accept.add_argument("configuration", nargs="?", type=Path, help="configured consumer native policy used for tagging; omit for RRT's built-in policy")
     _add_python_approval_command(commands, "approve-python")
     archive = commands.add_parser("archive", help="derive or verify the exact archive frozen by candidate acceptance").add_subparsers(
         dest="archive_operation", required=True
@@ -380,7 +447,38 @@ def add_evidence_commands(release) -> None:
     preflight.add_argument("--policy", type=Path, required=True, help="original acquisition policy")
     preflight.add_argument("--publication-receipt", type=Path, help="original shared-publisher receipt captured before promotion")
     preflight.add_argument("--publication-sha256", help="independent Step 1 publication digest from the trusted owner")
-    for operation in ("create", "published", "published-python", "receive-acquisition", "verify", "verify-python-approval"):
+    for operation in (
+        "create",
+        "published",
+        "published-candidate",
+        "published-event",
+        "published-python",
+        "receive-acquisition",
+        "verify",
+        "verify-python-approval",
+    ):
+        if operation in ("published-candidate", "published-event"):
+            command = commands.add_parser(
+                operation,
+                help="authenticate the original published-release receipt"
+                if operation == "published-event"
+                else "verify the published release and original signed Cargo candidate",
+            )
+            command.add_argument("configuration", help="trusted published-event policy")
+            command.add_argument("--target", type=Path, required=True)
+            if operation == "published-event":
+                command.add_argument("--artifact-id", type=int, required=True)
+                command.add_argument("--artifact-digest", required=True, help="independently selected GitHub sha256: digest")
+                command.add_argument("--attempt", type=int, required=True)
+                command.add_argument("--run-id", type=int, required=True)
+            else:
+                command.add_argument("--checkout", type=Path, required=True)
+                command.add_argument("--native-policy", type=Path, required=True)
+                command.add_argument("--proof", type=Path, required=True)
+                command.add_argument("--reproduced-archive", type=Path, required=True)
+                command.add_argument("--tools", type=Path, required=True)
+                command.add_argument("--transfer", type=Path, required=True)
+            continue
         if operation in ("published-python", "verify-python-approval"):
             _add_python_approval_command(commands, operation)
             continue
@@ -434,6 +532,22 @@ def run_evidence(args: argparse.Namespace, settings: Config) -> None:
     """Execute the selected release evidence operation using consumer policy."""
     from research_repo_tools._dependency_observation import DependencyOperation
 
+    if args.operation == "accept":
+        from research_repo_tools.release_backup import accept_distribution_evidence, accept_native_evidence
+        from research_repo_tools.release_validation import REPOSITORY
+
+        if settings.publishing is not None and settings.publishing.repository == REPOSITORY:
+            if args.configuration is not None:
+                raise ValueError("omit the policy path for RRT's built-in distribution evidence")
+            directory, payload = accept_distribution_evidence(settings.root)
+            from research_repo_tools.release_summary import render_distribution_summary
+
+            print(render_distribution_summary(parse_release_json(payload)), end="")
+        else:
+            directory, payload = accept_native_evidence(settings, args.configuration)
+            _present_evidence(payload, "summary")
+        print(console_text(f"Accepted pre-tag evidence: {directory}", sys.stdout))
+        return
     if args.operation == "wait":
         path = _path(settings.root, args.configuration)
         original = path.read_bytes()
@@ -451,6 +565,9 @@ def run_evidence(args: argparse.Namespace, settings: Config) -> None:
             f"Main validation workflow completed: https://github.com/{policy.validation.repository}/actions/runs/{selected['id']} "
             f"(attempt {selected['run_attempt']}). Verify its release evidence before preparation."
         )
+        return
+    if args.operation in ("published-candidate", "published-event"):
+        _run_published_event(args, settings)
         return
     if args.operation in ("approve-python", "published-python", "verify-python-approval"):
         _run_python_approval(args, settings)
@@ -577,6 +694,45 @@ def _present_evidence(
         policy = (record["native"] if candidate else record).get("policy", {})
         if policy.get("distributions", {}).get("index_url", "legacy") is None:
             print("Registry destination undecided; this evidence does not authorize publication.")
+
+
+def _run_published_event(args: argparse.Namespace, settings: Config) -> None:
+    from dataclasses import replace
+
+    from research_repo_tools.evidence import sha256
+    from research_repo_tools.published_event import PublishedEventSelection, _reproduced_bytes, _verify_published_candidate, verify_published_event
+
+    configuration = _path(settings.root, args.configuration)
+    paths = (configuration, args.target)
+    if args.operation == "published-candidate":
+        paths += (args.native_policy, args.proof, args.tools, args.transfer)
+    _validate_distinct_paths(paths)
+    inputs = {path: _read_candidate_input(path, limit=1024 * 1024) for path in paths}
+    target = parse_release_target(inputs[args.target])
+    policy = _parse_published_event_policy(inputs[configuration])
+    crate_digest = None
+    if args.operation == "published-event":
+        selection = PublishedEventSelection(args.run_id, args.attempt, args.artifact_id, args.artifact_digest)
+        verify_published_event(policy, target, selection, partial(api, repository=target.repository))
+    else:
+        proof = parse_release_json(inputs[args.proof])
+        tools = parse_release_json(inputs[args.tools])
+        if not isinstance(proof, dict) or not isinstance(tools, dict):
+            raise ValueError("published candidate proof and reproduced tool identities must be JSON objects")
+        crate_digest, _ = _verify_published_candidate(
+            replace(settings, root=args.checkout.resolve(strict=True)),
+            policy,
+            target,
+            inputs[args.transfer],
+            proof,
+            _parse_evidence_policy(inputs[args.native_policy]),
+            reproduced_archive=args.reproduced_archive,
+            reproduced_tools=tools,
+        )
+    if any(_read_candidate_input(path, limit=1024 * 1024) != payload for path, payload in inputs.items()):
+        raise ValueError("published event policy or selected evidence changed during verification")
+    if crate_digest is not None and sha256(_reproduced_bytes(args.reproduced_archive)) != crate_digest:
+        raise ValueError("reproduced Cargo archive changed during verification")
 
 
 def _add_python_approval_command(commands, operation: str) -> None:
@@ -976,13 +1132,16 @@ def run_assets(args: argparse.Namespace, settings: Config) -> None:
     """Plan, acquire, verify, or publish candidate assets according to the selected operation."""
     from research_repo_tools.dependency_provenance import check_release_dependencies
 
-    if args.operation == "receive":
-        from research_repo_tools.release_staging import receive_release_assets
+    if args.operation in ("receive", "verify-published"):
+        from research_repo_tools.release_staging import receive_release_assets, verify_published_inventory
 
-        _validate_distinct_paths((args.target, args.transfer, args.output))
+        _validate_distinct_paths((args.target, args.transfer, *([args.output] if args.operation == "receive" else [])))
         target = parse_release_target(_read_candidate_input(args.target))
         transfer = _read_candidate_input(args.transfer, limit=1024 * 1024)
-        receive_release_assets(settings.root, target, transfer, transfer_sha256=args.transfer_sha256, output=args.output)
+        if args.operation == "receive":
+            receive_release_assets(settings.root, target, transfer, transfer_sha256=args.transfer_sha256, output=args.output)
+        else:
+            verify_published_inventory(settings.root, target, transfer, transfer_sha256=args.transfer_sha256)
         return
 
     if args.operation in ("plan", "prepare-authenticated"):

@@ -17,12 +17,13 @@ from research_repo_tools._diagnostics import format_exception_diagnostics
 from research_repo_tools._git_checkout import READ_ONLY_OPTIONS, git_context
 from research_repo_tools.files import _publish_new_file
 from research_repo_tools.process import run_command_bytes
+from research_repo_tools.release_backup import _distribution_selection, accept_distribution_evidence, handoff_directory
 from research_repo_tools.release_summary import render_distribution_summary
 from research_repo_tools.release_validation import REPOSITORY, api, redact_release_diagnostic
 
 
 def _handoff_directory(root: Path, tag: str) -> Path:
-    return root.parent / "release-handoffs" / "research-repo-tools" / release_assets._stable_tag(tag)
+    return handoff_directory(root, REPOSITORY, tag)
 
 
 def _target_path(root: Path, tag: str, commit: str) -> Path:
@@ -42,17 +43,27 @@ def _target_path(root: Path, tag: str, commit: str) -> Path:
 
 
 def _inspect_release(root: Path) -> dict[str, Any]:
-    """Verify the exact pushed tag, including from a clean descendant checkout."""
+    """Accept pre-tag evidence at HEAD, or inspect a historical pushed release from its descendant."""
     tag, head = release_validation._checkout_identity(root)
-    commit = release_assets._resolve_tag_commit(tag, release_validation.api)
-    if commit != head:
-        _require_merged_release(root, tag, commit)
-        git, environment = git_context(root)
-        ancestry = subprocess.run(
-            [git, *READ_ONLY_OPTIONS, "merge-base", "--is-ancestor", commit, head], cwd=root, env=environment, capture_output=True, timeout=30
-        )
-        if ancestry.returncode != 0:
-            raise ValueError("cannot establish that the remote release tag is an ancestor of the clean checkout")
+    endpoint = f"git/ref/tags/{tag}"
+    try:
+        remote = release_validation.api(endpoint)
+    except subprocess.CalledProcessError as error:
+        if "HTTP 404" not in format_exception_diagnostics(error):
+            raise
+        commit = head
+    else:
+        commit = release_assets._resolve_tag_commit(tag, lambda address: remote if address == endpoint else release_validation.api(address))
+    if commit == head:
+        _, selection = accept_distribution_evidence(root)
+        return release_validation.parse_release_json(selection)
+    _require_merged_release(root, tag, commit)
+    git, environment = git_context(root)
+    ancestry = subprocess.run(
+        [git, *READ_ONLY_OPTIONS, "merge-base", "--is-ancestor", commit, head], cwd=root, env=environment, capture_output=True, timeout=30
+    )
+    if ancestry.returncode != 0:
+        raise ValueError("cannot establish that the remote release tag is an ancestor of the clean checkout")
     with TemporaryDirectory() as temporary:
         proof = release_validation._retrieve_evidence(tag, commit, Path(temporary) / "dist", attempts=1, interval=0)
     if release_validation._checkout_identity(root) != (tag, head):
@@ -123,6 +134,11 @@ def record_evidence(root: Path, issue: str | None = None) -> str:
     if issue is not None:
         return _post_summary(root, issue, body)
     receipt = f"{summary}Saved evidence: {path}"
+    if "signer" in result:
+        from research_repo_tools.release_backup import evidence_directory
+
+        receipt += f"\nAccepted pre-tag evidence: {evidence_directory(root, REPOSITORY, result['tag'], result['commit'])}"
+
     try:
         tracker = _tracker(root, result["tag"])
         if tracker is not None:
@@ -228,17 +244,45 @@ def _publish_draft(root: Path, args: argparse.Namespace) -> None:
     cli._publish(args, settings, target, expected_assets=assets)
 
 
+def _workflow(root: Path, args: argparse.Namespace) -> None:
+    from research_repo_tools.release_workflow import run_workflow
+
+    settings = config.load(root=root)
+    if args.operation in {"stage", "review", "publish"}:
+        _, original = accept_distribution_evidence(root, require_saved=True)
+        selected = release_validation.parse_release_json(original)
+        tag = selected["tag"] if args.tag is None else args.tag
+        if selected["tag"] != tag:
+            raise ValueError("requested tag differs from the retained release evidence")
+        target = release_assets._read_target(capture_draft(root, tag))
+        if selected["commit"] != target.commit:
+            raise ValueError("captured draft and pre-tag evidence commits differ")
+        files: dict[str, bytes] = {}
+        document, _ = release_validation._verify_release_assets(tag, target.commit, target.release_id, collect_files=files)
+        if original != _distribution_selection(document):
+            raise ValueError("signed draft files differ from the pre-tag selection")
+        run_workflow(settings, args, prepared=(target, files))
+    else:
+        run_workflow(settings, args)
+
+
 def main() -> int:
     """Run one maintainer handoff and print its comment URL or target path."""
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("draft").add_argument("tag")
+    from research_repo_tools.release_workflow import add_commands
+
+    add_commands(commands)
     commands.add_parser("evidence").add_argument("issue", nargs="?")
     cli._publish_arguments(commands.add_parser("publish", allow_abbrev=False))
     commands.add_parser("target-path").add_argument("tag")
     args = parser.parse_args()
     root = Path(os.environ.get("RRT_RELEASE_CHECKOUT", ".")).resolve()
     try:
+        if args.command == "workflow":
+            _workflow(root, args)
+            return 0
         if args.command == "publish":
             _publish_draft(root, args)
             return 0

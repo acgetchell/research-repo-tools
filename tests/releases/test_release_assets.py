@@ -227,9 +227,9 @@ def remote(monkeypatch):
     return mock_remote(monkeypatch)
 
 
-def prepare(tmp_path, remote):
+def prepare(tmp_path, remote, commit=COMMIT):
     """Seal the simulated signer's predicate once, independently of subsequent checkout edits."""
-    release.promote(TAG, COMMIT, tmp_path / "dist", tmp_path / "promotion.json", attempts=1, interval=0)
+    release.promote(TAG, commit, tmp_path / "dist", tmp_path / "promotion.json", attempts=1, interval=0)
     remote["signed_predicate"] = (tmp_path / "promotion.json").read_bytes()
     bundle = tmp_path / "promotion.sigstore.json"
     bundle.write_bytes(b"signed promotion bundle")
@@ -435,6 +435,17 @@ def release_handoff(monkeypatch):
     return importlib.import_module("release_handoff")
 
 
+@pytest.mark.parametrize("operation", ["event-receipt", "check-dispatch"])
+def test_release_handoff_routes_hosted_operations_through_the_event_guard(release_handoff, tmp_path, monkeypatch, capsys, operation):
+    output = tmp_path / "dispatch-output"
+    monkeypatch.setenv("RRT_RELEASE_CHECKOUT", str(ROOT))
+    monkeypatch.setenv("GITHUB_REPOSITORY", "other/project")
+    monkeypatch.setattr("sys.argv", ["release_handoff.py", "workflow", operation, "--output", str(output)])
+    assert release_handoff.main() == 1
+    assert "unexpected workflow repository" in capsys.readouterr().err
+    assert not output.exists()
+
+
 def release_pr(commit, branch=f"release/{TAG}"):
     repo = {"full_name": release.REPOSITORY}
     return {"merge_commit_sha": commit, "merged_at": "2026-11-23T03:24:38Z", "head": {"ref": branch, "repo": repo}, "base": {"ref": "main", "repo": repo}}
@@ -530,6 +541,96 @@ def test_default_recipe_saves_evidence_without_a_tracker(checkout, release_hando
     assert str(saved) in console.out and "Signature: passed" in console.out
     assert ("Optional issue handoff incomplete" in console.err) == (tracking != "none")
     assert git("status", "--porcelain") == ""
+
+
+def test_before_tag_backup_requires_both_original_signed_zips(checkout, release_handoff, monkeypatch):
+    from research_repo_tools.release_backup import accept_distribution_evidence, evidence_directory
+
+    root, git, remote = checkout
+    commit = git("rev-parse", "HEAD")
+    directory = evidence_directory(root, release.REPOSITORY, TAG, commit)
+    original = release.api
+
+    def before_tag(endpoint, **kwargs):
+        if endpoint == f"git/ref/tags/{TAG}":
+            raise subprocess.CalledProcessError(1, ["gh", "api"], stderr="gh: Not Found (HTTP 404)")
+        return original(endpoint, **kwargs)
+
+    monkeypatch.setattr(release, "api", before_tag)
+    with pytest.raises(ValueError, match="missing accepted"):
+        accept_distribution_evidence(root, require_saved=True)
+    signed = remote["zip"][31]
+    remote["zip"][31] = b"interrupted distribution transport"
+    with pytest.raises(ValueError, match="ZIP size or SHA-256"):
+        release_handoff._inspect_release(root)
+    assert not directory.exists()
+    remote["zip"][31] = signed
+    # Simulate interruption at the single publication boundary after both
+    # transfers, signatures and checkout checks succeeded.
+    with monkeypatch.context() as interrupt:
+        interrupt.setattr(Path, "rename", lambda *_: (_ for _ in ()).throw(InterruptedError("interrupted backup")))
+        with pytest.raises(InterruptedError, match="interrupted backup"):
+            release_handoff._inspect_release(root)
+    assert not directory.exists()
+    rename = Path.rename
+
+    def interrupt_after_rename(source, destination):
+        rename(source, destination)
+        raise KeyboardInterrupt("interrupted after acceptance")
+
+    with monkeypatch.context() as interrupt:
+        interrupt.setattr(Path, "rename", interrupt_after_rename)
+        with pytest.raises(KeyboardInterrupt, match="interrupted after acceptance"):
+            release_handoff._inspect_release(root)
+    before = {path.name: path.read_bytes() for path in directory.iterdir()}
+    assert {name for name in before if name.endswith(".zip")} == {"31.zip", "32.zip"}
+    assert all(before[f"{identifier}.zip"] == data for identifier, data in remote["zip"].items())
+    acceptance = json.loads(before["acceptance.json"])
+    assert acceptance["selection_sha256"] == hashlib.sha256(before["selection.json"]).hexdigest()
+    remote["calls"].clear()
+    assert release_handoff._inspect_release(root)["commit"] == commit
+    assert accept_distribution_evidence(root, require_saved=True) == (directory, before["selection.json"])
+    assert not any(isinstance(call, tuple) and str(call[-1]).endswith("/zip") for call in remote["calls"])
+    assert any(isinstance(call, tuple) and call[:2] == ("attestation", "verify") for call in remote["calls"])
+    (directory / "31.zip").unlink()
+    with pytest.raises(ValueError, match="ZIP is missing"):
+        accept_distribution_evidence(root, require_saved=True)
+    assert not (directory / "31.zip").exists()
+    assert (directory / "32.zip").read_bytes() == before["32.zip"]
+
+
+def test_tag_requires_accepted_zips_then_creates_annotation_at_verified_head(checkout, monkeypatch):
+    from research_repo_tools import changelog, config
+    from research_repo_tools.release_backup import accept_distribution_evidence
+
+    root, git, _ = checkout
+    (root / "CHANGELOG.md").write_bytes(f"# Changelog\n\n## [{TAG[1:]}] - 2026-11-28\n\n- Release candidate.\n".encode())
+    git("add", "CHANGELOG.md")
+    git("commit", "-m", "Prepare release")
+    git("config", "user.name", "Release fixture")
+    git("config", "user.email", "release@example.invalid")
+    git("config", "tag.gpgsign", "false")
+    commit = git("rev-parse", "HEAD")
+    mock_remote(monkeypatch, commit=commit)
+    settings = config.parse(
+        {
+            "release": {"date-policy": "declared"},
+            "publishing": {
+                "registry": "pypi",
+                "package": "research-repo-tools",
+                "repository": release.REPOSITORY,
+                "required-checks": [{"name": "package", "app-id": 7}],
+            },
+        },
+        root=root,
+    )
+    with pytest.raises(ValueError, match="missing accepted pre-tag"):
+        changelog.tag(settings, TAG, commit=commit)
+    assert git("tag", "--list") == ""
+    accept_distribution_evidence(root)
+    changelog.tag(settings, TAG, commit=commit)
+    assert git("cat-file", "-t", TAG) == "tag"
+    assert git("rev-parse", f"{TAG}^{{commit}}") == commit
 
 
 def test_reviewed_tag_outside_checkout_history_cannot_supply_evidence(checkout, monkeypatch, release_handoff):
@@ -670,7 +771,11 @@ def test_maintainer_draft_revalidates_without_replacing_original(tmp_path, monke
 
 @pytest.fixture
 def published(remote, tmp_path):
-    bundle = prepare(tmp_path, remote)
+    return promoted_release(remote, tmp_path)
+
+
+def promoted_release(remote, tmp_path, commit=COMMIT):
+    bundle = prepare(tmp_path, remote, commit)
     release.stage(TAG, tmp_path / "dist", bundle, tmp_path / "promotion.json")
     uploaded = remote["uploaded"]
     assert set(uploaded) == {*NAMES, release.BUNDLE}
@@ -685,6 +790,138 @@ def published(remote, tmp_path):
     remote["release"] = {"id": 17, "tag_name": TAG, "draft": False, "prerelease": False, "immutable": True, "assets": assets}
     remote["downloads"] = {asset["id"]: uploaded[asset["name"]] for asset in assets}
     return {"action": "published", "repository": {"full_name": release.REPOSITORY}, "release": remote["release"]}
+
+
+def test_split_signed_release_workflow_stages_reviews_and_publishes_original_files(checkout, release_handoff, tmp_path, monkeypatch, capsys):
+    from research_repo_tools import cli, registry_dispatch, release_assets, release_publishing, release_staging
+    from research_repo_tools.registry import RegistryVersion
+    from research_repo_tools.release_backup import accept_distribution_evidence
+    from research_repo_tools.release_receipts import TagPushPolicy
+    from tests.fixtures.receipts import Provider
+
+    root, git, _ = checkout
+    (root / "CHANGELOG.md").write_bytes(b"# Changelog\n\n## [0.2.3] - 2026-11-28\n\n- Release the distribution.\n")
+    with (root / "pyproject.toml").open("ab") as stream:
+        stream.write(
+            f'\n[tool.research-repo-tools.release]\ndate-policy = "declared"\n'
+            f'[tool.research-repo-tools.publishing]\nregistry = "pypi"\npackage = "research-repo-tools"\nrepository = "{release.REPOSITORY}"\n'
+            'required-checks = [{name = "package", app-id = 7}]\nexpected-title = "tag"\nrequire-immutable = true\n'.encode()
+        )
+    git("add", "CHANGELOG.md", "pyproject.toml")
+    git("commit", "-m", "Prepare release")
+    commit = git("rev-parse", "HEAD")
+    remote = mock_remote(monkeypatch, commit=commit)
+    evidence, original = accept_distribution_evidence(root)
+    git("tag", "-a", TAG, "-m", TAG)
+    promoted_release(remote, tmp_path, commit)
+    current = remote["release"]
+    current.update(url=f"https://api.github.com/repos/{release.REPOSITORY}/releases/17", name=TAG, draft=True, immutable=False)
+
+    def github(directory, args):
+        assert directory == root
+        if args == ["api", "--method", "PATCH", f"repos/{release.REPOSITORY}/releases/17", "--field", "draft=false"]:
+            assert current["draft"]
+            current.update(draft=False, immutable=True)
+            return json.dumps(current).encode()
+        if args[0] == "release":
+            assert args[:3] == ["release", "view", TAG]
+            return json.dumps({"tagName": TAG, "databaseId": 17}).encode()
+        endpoint = args[-1].removeprefix(f"repos/{release.REPOSITORY}/")
+        if endpoint == "releases?per_page=100":
+            return json.dumps([[current]]).encode()
+        if endpoint == "releases/17/assets?per_page=100":
+            return json.dumps([current["assets"]]).encode()
+        assert args[0] == "api" and "POST" not in args
+        return json.dumps(release.api(endpoint)).encode()
+
+    def download(directory, repository, identifier, limit):
+        assert directory == root and repository == release.REPOSITORY
+        assert len(remote["downloads"][identifier]) <= limit
+        return remote["downloads"][identifier]
+
+    protected = True
+
+    def checks(directory, repository, endpoint, *, paginate=False):
+        assert directory == root and repository == release.REPOSITORY
+        if endpoint == "immutable-releases":
+            return {"enabled": True, "enforced_by_owner": False}
+        if endpoint == "":
+            return {"default_branch": "main", "full_name": repository}
+        if endpoint == "branches/main":
+            return {"name": "main", "protected": protected}
+        if endpoint == f"compare/{commit}...main":
+            return {"status": "identical"}
+        assert paginate and endpoint == f"commits/{commit}/check-runs?filter=latest&per_page=100"
+        return [
+            {
+                "total_count": 1,
+                "check_runs": [{"id": 10, "app": {"id": 7}, "name": "package", "head_sha": commit, "status": "completed", "conclusion": "success"}],
+            }
+        ]
+
+    monkeypatch.setattr(release_assets, "_gh", github)
+    monkeypatch.setattr(release_assets, "_download", download)
+    monkeypatch.setattr(release_staging, "_download", download)
+    monkeypatch.setattr(release_publishing, "_api", checks)
+    monkeypatch.setattr(release_handoff, "_listing", lambda directory, endpoint, label: [release_pr(commit)])
+    monkeypatch.setattr(release_handoff, "api", lambda endpoint: {"total_count": 1, "workflow_runs": [preparation_run(head_sha=commit)]})
+    monkeypatch.setenv("RRT_RELEASE_CHECKOUT", str(root))
+    for action in ("stage", "review", "publish"):
+        if action == "publish":
+            monkeypatch.setattr(release_handoff.sys, "argv", ["release_handoff.py", "workflow", action, "", "--approve"])
+            assert release_handoff.main() == 1
+            assert "requested tag differs from the retained release evidence" in capsys.readouterr().err
+            assert current["draft"]
+        monkeypatch.setattr(release_handoff.sys, "argv", ["release_handoff.py", "workflow", action, TAG, *(["--approve"] if action != "review" else [])])
+        assert release_handoff.main() == 0, capsys.readouterr()
+        assert current["draft"] is (action != "publish")
+    state = evidence.parent
+    assert {p.name: p.read_bytes() for p in (state / "reviewed").iterdir()} == remote["uploaded"]
+    transfer = (state / "transfer.json").read_bytes()
+    digest = hashlib.sha256(transfer).hexdigest()
+    assert (state / "reviewed.sha256").read_bytes() == (digest + "\n").encode()
+    target = release_assets._read_target(state / "draft" / "target.json")
+    immutable = release_staging.verify_published_inventory(root, target, transfer, transfer_sha256=digest)
+    settings = release_handoff.config.load(root=root)
+    selection = json.loads(original)
+    policy = registry_dispatch._policy(settings).validation
+    event = Provider(TagPushPolicy(policy.repository, policy.workflow, policy.workflow_name, policy.required_steps), target)
+    event.retain_published()
+    remote["zip"][201] = event.zip
+    monkeypatch.setattr(registry_dispatch, "api", lambda endpoint, *, repository: event.read(endpoint))
+    monkeypatch.setattr(registry_dispatch, "lookup_version", lambda registry, package, version: RegistryVersion(registry, package, version, present=False))
+    dispatch = tmp_path / "dispatch.json"
+    proof = {"run": 101, "attempt": 1, "artifact": 201, "digest": event.artifact["digest"], "transfer": digest, "native": selection}
+    dispatch.write_bytes(json.dumps({"inputs": {"tag": TAG, "transfer": transfer.decode(), "proof": json.dumps(proof)}}).encode())
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(dispatch))
+    monkeypatch.setenv("GITHUB_REF", f"refs/tags/{TAG}")
+    monkeypatch.setenv("GITHUB_SHA", commit)
+    output = tmp_path / "approved-distributions"
+    actions_output = tmp_path / "actions-output"
+    actions_output.write_bytes(b"")
+    arguments = ["--root", str(root), "release", "workflow", "check-dispatch", "--output", str(output), "--github-output", str(actions_output)]
+    protected = False
+    assert cli.main(arguments) == 1
+    assert "protected default branch" in capsys.readouterr().err
+    assert not output.exists()
+    assert actions_output.read_bytes() == b""
+    protected = True
+    assert cli.main([*arguments, "--print-upload-deadline"]) == 1
+    assert "an upload deadline requires verified Python distribution evidence with a freshness policy" in capsys.readouterr().err
+    assert not output.exists()
+    assert actions_output.read_bytes() == b""
+    assert cli.main(arguments) == 0, capsys.readouterr()
+    assert {p.name: p.read_bytes() for p in output.iterdir()} == remote["contents"]
+    assert actions_output.read_bytes() == b"published_run_id=101\npublished_run_attempt=1\npublished_release_id=17\npypi_project=research-repo-tools\n"
+    for change in ({"signer": {**selection["signer"], "ref": "refs/heads/other"}}, {"run": {**selection["run"], "run_attempt": True}}, {"schema": "other"}):
+        with pytest.raises(ValueError, match="original signed Python distribution selection changed"):
+            registry_dispatch._native_files(settings, target, immutable, {**selection, **change}, None)
+    # Keep the exact signed promotion bytes but change the receipt's asset ID in the release.
+    next(asset for asset in current["assets"] if asset["name"] == release.BUNDLE)["id"] = 88
+    remote["downloads"][88] = remote["uploaded"][release.BUNDLE]
+    with pytest.raises(ValueError, match="signed promotion inventory differs"):
+        registry_dispatch._native_files(settings, target, immutable, selection, None)
 
 
 @pytest.mark.parametrize("damage", [None, "distribution", "receipt"])
@@ -982,7 +1219,6 @@ def test_remote_staging_failure_retains_evidence_until_operator_inspection(remot
         ("head_sha", "c" * 40),
         ("workflow_id", 13),
         ("path", ".github/workflows/other.yml"),
-        ("name", "Untrusted"),
         ("run_attempt", 0),
         ("id", True),
         ("pull_requests", [{"id": 1}]),
@@ -996,6 +1232,14 @@ def test_wrong_run_identity_never_reaches_artifact_retrieval(remote, tmp_path, f
         field, "exact commit's trusted main-push"
     )
     with pytest.raises(ValueError, match=diagnostic):
+        prepare(tmp_path, remote)
+    assert not any(isinstance(call, str) and "/artifacts" in call for call in remote["calls"])
+    assert not (tmp_path / "dist").exists()
+
+
+def test_wrong_static_workflow_name_never_reaches_artifact_retrieval(remote, tmp_path, monkeypatch):
+    monkeypatch.setitem(WORKFLOW, "name", "Untrusted")
+    with pytest.raises(ValueError, match="active workflow identity"):
         prepare(tmp_path, remote)
     assert not any(isinstance(call, str) and "/artifacts" in call for call in remote["calls"])
     assert not (tmp_path / "dist").exists()
@@ -1330,8 +1574,19 @@ def test_workflows_preserve_native_gates_and_promote_without_rebuilding():
                 assert "if" not in step
     final = publish["jobs"]["publish"]
     assert final["needs"] == "verify" and final["environment"]["name"] == "pypi"
-    assert final["permissions"] == {"id-token": "write"}
-    assert len(final["steps"]) == 2 and final["steps"][1]["uses"].startswith("pypa/gh-action-pypi-publish@")
+    assert final["permissions"] == {"actions": "read", "contents": "read", "id-token": "write"}
+    attempt_guard, download, recheck, upload = final["steps"]
+    assert download["with"]["artifact-ids"] == "${{ needs.verify.outputs.artifact-id }}"
+    assert upload["uses"].startswith("pypa/gh-action-pypi-publish@")
+    template = yaml.load((ROOT / "src/research_repo_tools/templates/publish-python.yml").read_bytes(), Loader=yaml.BaseLoader)
+    template_steps = template["jobs"]["publish"]["steps"]
+    assert attempt_guard == template_steps[0]
+    assert recheck == template_steps[2]
+    verify = publish["jobs"]["verify"]
+    for key in ("attempt", "pypi-project", "published-release-id", "published-run-id", "published-run-attempt"):
+        assert verify["outputs"][key] == template["jobs"]["verify"]["outputs"][key]
+    assert '--github-output "$GITHUB_OUTPUT"' in next(step["run"] for step in verify["steps"] if step.get("id") == "verify")
+    assert int(next(step["with"]["retention-days"] for step in verify["steps"] if step.get("id") == "distributions")) > 30
 
 
 def test_preparation_wait_covers_the_producer_critical_path_and_leaves_promotion_time():

@@ -99,35 +99,36 @@ def interface_fixture(root, arguments):
 class Provider:
     """Model GitHub workflow evidence, artifact downloads, and attestation verification for one run."""
 
-    def __init__(self, policy):
+    def __init__(self, policy, *, commit=COMMIT, version="1.2.3"):
         self.policy = policy
+        self.version = version
         self.run: dict[str, Any] = {
             "id": 123,
             "run_attempt": 2,
-            "head_sha": COMMIT,
+            "head_sha": commit,
             "head_branch": "main",
             "workflow_id": 13,
-            "path": ".github/workflows/ci.yml",
-            "name": "CI",
+            "path": policy.validation.workflow,
+            "name": policy.validation.workflow_name,
             "event": "push",
             "status": "completed",
             "conclusion": "success",
-            "repository": {"id": 7, "full_name": "example/package"},
-            "head_repository": {"id": 7, "full_name": "example/package"},
+            "repository": {"id": 7, "full_name": policy.validation.repository},
+            "head_repository": {"id": 7, "full_name": policy.validation.repository},
         }
-        self.workflow: dict[str, object] = {"id": 13, "path": ".github/workflows/ci.yml", "name": "CI", "state": "active"}
-        requirements = (*VALIDATION.required_steps, *((policy.signing_job,) if policy.signing_job is not None else ()))
+        self.workflow: dict[str, object] = {"id": 13, "path": policy.validation.workflow, "name": policy.validation.workflow_name, "state": "active"}
+        requirements = (*policy.validation.required_steps, *((policy.signing_job,) if policy.signing_job is not None else ()))
         self.jobs = [
             {
                 "id": index,
                 "name": name,
                 "run_id": 123,
                 "run_attempt": 2,
-                "head_sha": COMMIT,
+                "head_sha": commit,
                 "head_branch": "main",
                 "status": "completed",
                 "conclusion": "success",
-                "labels": list(dict(VALIDATION.runner_labels).get(name, ("ubuntu-latest",))),
+                "labels": list(dict(policy.validation.runner_labels).get(name, ("ubuntu-latest",))),
                 "steps": [{"name": step, "status": "completed", "conclusion": "success"} for step in steps],
             }
             for index, (name, steps) in enumerate(requirements, 10)
@@ -136,9 +137,9 @@ class Provider:
             "id": 42,
             "name": f"{policy.artifact_prefix}-123-2",
             "expired": False,
-            "workflow_run": {"id": 123, "head_sha": COMMIT, "head_branch": "main", "repository_id": 7, "head_repository_id": 7},
+            "workflow_run": {"id": 123, "head_sha": commit, "head_branch": "main", "repository_id": 7, "head_repository_id": 7},
         }
-        self.certificate = {"runInvocationURI": "https://github.com/example/package/actions/runs/123/attempts/2", "buildTrigger": "push"}
+        self.certificate = {"runInvocationURI": f"https://github.com/{policy.validation.repository}/actions/runs/123/attempts/2", "buildTrigger": "push"}
         self.requests = []
         self.commands = []
         self.files = {}
@@ -151,7 +152,7 @@ class Provider:
         if self.policy.signing_job is not None:
             self.files["validation.sigstore.json"] = b"inert bundle checked by modeled gh"
         if archive is not None:
-            self.files["sample-1.2.3.crate"] = archive
+            self.files[f"{self.policy.package}-{self.version}.crate"] = archive
         self.repack()
 
     def repack(self):
@@ -169,7 +170,7 @@ class Provider:
     def read(self, endpoint):
         """Serve a modeled GitHub API response and record the request."""
         self.requests.append(endpoint)
-        if endpoint == "actions/workflows/ci.yml":
+        if endpoint == f"actions/workflows/{Path(self.policy.validation.workflow).name}":
             result = self.workflow
         elif endpoint == "actions/runs/123":
             result = self.run
@@ -189,7 +190,7 @@ class Provider:
     def execute(self, args, **kwargs):
         """Handle expected GitHub artifact or attestation commands."""
         self.commands.append(args)
-        if args == ["gh", "api", f"repos/example/package/actions/artifacts/{self.artifact['id']}/zip"]:
+        if args == ["gh", "api", f"repos/{self.policy.validation.repository}/actions/artifacts/{self.artifact['id']}/zip"]:
             kwargs["stdout"].write(self.payload)
             return subprocess.CompletedProcess(args, 0)
         if args[:3] == ["gh", "attestation", "verify"]:

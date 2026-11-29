@@ -136,12 +136,10 @@ class DraftReceipt:
     receipt_bytes: bytes
 
 
-def _workflow_source(policy: TagPushPolicy, source: TagSource, read: Callable[[str], Any]) -> dict[str, str]:
-    # GitHub's head_branch is a short name shared by branch and tag namespaces.
-    # A successful push from a tag-only workflow proves which namespace ran.
-    # Read that workflow at the independently asserted commit, never at HEAD/tag.
-    data = _object(read(f"contents/{policy.workflow}?ref={source.commit}"), "workflow source")
-    if data.get("type") != "file" or data.get("path") != policy.workflow or data.get("encoding") != "base64":
+def _workflow_definition(workflow: str, commit: str, read: Callable[[str], Any]) -> tuple[str, bytes]:
+    """Read the workflow at the selected commit and verify its Git blob identity."""
+    data = _object(read(f"contents/{workflow}?ref={commit}"), "workflow source")
+    if data.get("type") != "file" or data.get("path") != workflow or data.get("encoding") != "base64":
         raise ValueError("workflow source identity or encoding differs")
     size = _integer(data.get("size"), "workflow source size")
     content = data.get("content")
@@ -151,6 +149,14 @@ def _workflow_source(policy: TagPushPolicy, source: TagSource, read: Callable[[s
     blob = hashlib.sha1(b"blob " + str(len(payload)).encode("ascii") + b"\0" + payload).hexdigest()
     if len(payload) != size or data.get("sha") != blob:
         raise ValueError("workflow source bytes differ from provider blob identity")
+    return blob, payload
+
+
+def _workflow_source(policy: TagPushPolicy, source: TagSource, read: Callable[[str], Any]) -> dict[str, str]:
+    # GitHub's head_branch is a short name shared by branch and tag namespaces.
+    # A successful push from a tag-only workflow proves which namespace ran.
+    # Read that workflow at the independently asserted commit, never at HEAD/tag.
+    blob, payload = _workflow_definition(policy.workflow, source.commit, read)
     path = Path(policy.workflow)
     document = _document(path, payload.decode("utf-8"))
     event = document.get("on")
@@ -190,7 +196,6 @@ def _current(
         _integer(run.get("id"), "run ID") != identifier
         or _integer(run.get("workflow_id"), "run workflow ID") != _workflow_identity(policy.workflow, policy.workflow_name, workflow)
         or run.get("path") not in {policy.workflow, f"{policy.workflow}@{source.ref}", f"{policy.workflow}@{source.tag}"}
-        or run.get("name") != policy.workflow_name
         or run.get("event") != "push"
         or run.get("head_branch") != source.tag
         or run.get("head_sha") != source.commit

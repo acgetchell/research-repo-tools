@@ -14,7 +14,7 @@ from typing import Any, cast
 from unittest.mock import patch
 
 from research_repo_tools import files
-from research_repo_tools.release_validation import ValidationPolicy, api, download_artifact, gh, select_main_run, validate_jobs, validate_run
+from research_repo_tools.release_validation import ArtifactBackup, ValidationPolicy, api, download_artifact, gh, select_main_run, validate_jobs, validate_run
 
 COMMIT = "a" * 40
 POLICY = ValidationPolicy("example/package", ".github/workflows/package.yml", "Package", (("build", ("Build",)), ("native", ("Install wheel and sdist",))))
@@ -192,6 +192,14 @@ class TestValidationConsumer(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     select_main_run(POLICY, COMMIT, read, attempts=1, interval=0)
 
+    def test_custom_run_name_is_distinct_from_the_static_workflow(self):
+        selected = dict(run(), name="Validate release commit", display_title="Validate release commit")
+        validate_run(POLICY, selected, COMMIT, WORKFLOW)
+        with self.assertRaisesRegex(ValueError, "workflow identity"):
+            validate_run(POLICY, selected, COMMIT, dict(WORKFLOW, name="Unexpected workflow"))
+        with self.assertRaisesRegex(ValueError, "main-push"):
+            validate_run(POLICY, dict(selected, workflow_id=77), COMMIT, WORKFLOW)
+
     def test_generic_policy_accepts_one_complete_main_attempt(self):
         selected = run()
         validate_run(POLICY, selected, COMMIT, WORKFLOW)
@@ -259,6 +267,96 @@ class TestValidationConsumer(unittest.TestCase):
                 with self.assertRaisesRegex(OSError, "injected artifact publication"):
                     download_artifact(POLICY.repository, artifact, failed, tuple(contents))
             self.assertFalse(failed.exists())
+
+    def test_zip_recording_and_extracted_output_form_one_transaction(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="artifact backup café "))).resolve()
+        backup = ArtifactBackup(root / "recording", replay=False)
+        backup.directory.mkdir()
+        saved, destination = backup.directory / "42.zip", root / "dist"
+        contents = {"wheel.whl": b"native\r\n\0\xff", "source.tar.gz": b"source"}
+        stream = io.BytesIO()
+        with zipfile.ZipFile(stream, "w") as archive:
+            for name, data in contents.items():
+                archive.writestr(name, data)
+        payload = stream.getvalue()
+        artifact = {"id": 42, "digest": f"sha256:{hashlib.sha256(payload).hexdigest()}", "size_in_bytes": len(payload)}
+        transport = self.enterContext(patch("research_repo_tools.release_validation._download_zip", return_value=payload))
+
+        def record():
+            download_artifact(POLICY.repository, artifact, destination, tuple(contents), backup=backup)
+
+        saved.write_bytes(b"prior ZIP")
+        with self.assertRaises(FileExistsError):
+            record()
+        self.assertEqual(saved.read_bytes(), b"prior ZIP")
+        self.assertFalse(destination.exists())
+        saved.unlink()
+        destination.mkdir()
+        original_file = destination / "keep"
+        original_file.write_bytes(b"prior contents")
+        with self.assertRaises(FileExistsError):
+            record()
+        self.assertEqual({p.name: p.read_bytes() for p in destination.iterdir()}, {"keep": b"prior contents"})
+        self.assertEqual(list(backup.directory.iterdir()), [])
+        original_file.unlink()
+        destination.rmdir()
+
+        operation = "rename" if os.name == "nt" else "link"
+        publish_zip = getattr(os, operation)
+        for competing in (True, False):
+
+            def interrupted_publish(source, target):
+                if competing:
+                    saved.write_bytes(b"competing ZIP")
+                publish_zip(source, target)
+                raise InterruptedError("interrupted after publishing ZIP")
+
+            with self.subTest(competing=competing), patch.object(files.os, operation, side_effect=interrupted_publish):
+                with self.assertRaises(FileExistsError if competing else InterruptedError):
+                    record()
+                self.assertFalse(destination.exists())
+                if competing:
+                    self.assertEqual(saved.read_bytes(), b"competing ZIP")
+                    saved.unlink()
+                self.assertEqual(list(backup.directory.iterdir()), [])
+
+        replace = files._replace_path
+        unlink = Path.unlink
+
+        def fail_member(source, target):
+            if target == destination / "source.tar.gz":
+                self.assertEqual(saved.read_bytes(), payload)
+                raise OSError("second member failed")
+            return replace(source, target)
+
+        def fail_zip_rollback(path, *args, **kwargs):
+            if path == saved:
+                raise PermissionError("ZIP rollback failed")
+            return unlink(path, *args, **kwargs)
+
+        with patch.object(files, "_replace_path", side_effect=fail_member):
+            with self.assertRaisesRegex(OSError, "second member failed"):
+                record()
+            self.assertFalse(destination.exists())
+            self.assertEqual(list(backup.directory.iterdir()), [])
+            with patch.object(Path, "unlink", fail_zip_rollback), self.assertRaises(ExceptionGroup) as failure:
+                record()
+            original, recovery = failure.exception.exceptions
+            self.assertEqual(str(original), "second member failed")
+            self.assertIsInstance(recovery, files.RecoveryError)
+            self.assertEqual(cast(files.RecoveryError, recovery).target, saved)
+            self.assertIsInstance(recovery.__cause__, PermissionError)
+            self.assertFalse(destination.exists())
+            self.assertEqual(saved.read_bytes(), payload)
+        saved.unlink()
+
+        record()
+        self.assertEqual(saved.read_bytes(), payload)
+        self.assertEqual({p.name: p.read_bytes() for p in destination.iterdir()}, contents)
+        transport.side_effect = AssertionError("replay fetched a new ZIP")
+        replay = root / "replay"
+        download_artifact(POLICY.repository, artifact, replay, tuple(contents), backup=ArtifactBackup(backup.directory, replay=True))
+        self.assertEqual({p.name: p.read_bytes() for p in replay.iterdir()}, contents)
 
     def test_nonportable_names_fail_before_transport(self):
         for names in (("../escape",), ("CON.txt",), ("name.",), ("Case", "case"), ("a/b",), ("x:y",)):

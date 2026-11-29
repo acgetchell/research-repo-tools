@@ -1,0 +1,27 @@
+"""Construct small wheel archives for installed consumer fixtures."""
+
+import base64
+import hashlib
+import io
+import zipfile
+
+
+def fixture_wheel(name: str, version: str, tag: str, *, module: bytes = b'raise RuntimeError("consumer input must remain inert")\r\n') -> bytes:
+    package = name.replace("-", "_")
+    dist = f"{package}-{version}.dist-info"
+    members = {
+        f"{package}/__init__.py": module,
+        f"{dist}/METADATA": f"Metadata-Version: 2.4\nName: {name}\nVersion: {version}\n".encode(),
+        f"{dist}/WHEEL": f"Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: {tag}\n".encode(),
+    }
+    record = []
+    for path, payload in members.items():
+        digest = base64.urlsafe_b64encode(hashlib.sha256(payload).digest()).rstrip(b"=").decode("ascii")
+        record.append(f"{path},sha256={digest},{len(payload)}\n")
+    record.append(f"{dist}/RECORD,,\n")
+    members[f"{dist}/RECORD"] = "".join(record).encode()
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        for path, payload in members.items():
+            archive.writestr(path, payload)
+    return buffer.getvalue()

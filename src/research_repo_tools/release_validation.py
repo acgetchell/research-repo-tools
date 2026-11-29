@@ -39,7 +39,7 @@ if __package__:
     from research_repo_tools._diagnostics import format_exception_diagnostics
     from research_repo_tools._diagnostics import redact_credentials as redact_release_diagnostic
     from research_repo_tools._git_checkout import READ_ONLY_OPTIONS, git_context, require_checkout
-    from research_repo_tools.files import _publish_new_file, replace_many
+    from research_repo_tools.files import _publish_new_file, _staged_new_file, replace_many
     from research_repo_tools.release_summary import render_distribution_summary
 else:
     # The install-free runner loads reviewed sibling source, never site packages.
@@ -56,9 +56,11 @@ else:
     git_context = _checkout_helpers["git_context"]
     _file_helpers = runpy.run_path(str(Path(__file__).with_name("files.py")))
     replace_many, _publish_new_file = _file_helpers["replace_many"], _file_helpers["_publish_new_file"]
+    _staged_new_file = _file_helpers["_staged_new_file"]
     render_distribution_summary = runpy.run_path(str(Path(__file__).with_name("release_summary.py")))["render_distribution_summary"]
 
 __all__ = [
+    "ArtifactBackup",
     "ValidationPolicy",
     "api",
     "artifact_identity",
@@ -387,7 +389,6 @@ def validate_run(policy: ValidationPolicy, run: dict[str, Any], commit: str, wor
     if (
         _integer(run.get("workflow_id"), "run workflow ID") != workflow_id
         or run.get("path") != policy.workflow
-        or run.get("name") != policy.workflow_name
         or run.get("event") != "push"
         or run.get("head_branch") != policy.branch
         or run.get("head_sha") != commit
@@ -554,7 +555,9 @@ def _available_artifact(identifier: object) -> dict[str, Any]:
         ) from error
 
 
-def _publish_distributions(destination: Path, contents: dict[str, bytes], *, evidence: tuple[Path, bytes] | None = None) -> None:
+def _publish_distributions(
+    destination: Path, contents: dict[str, bytes], *, evidence: tuple[Path, bytes] | None = None, before_publish: Callable[[], None] | None = None
+) -> None:
     """Publish a new distribution directory and its optional proof with rollback."""
     if destination.exists() or destination.is_symlink() or destination.is_junction():
         raise FileExistsError(f"distribution destination already exists: {destination}")
@@ -564,43 +567,18 @@ def _publish_distributions(destination: Path, contents: dict[str, bytes], *, evi
         if path in updates:
             raise ValueError("evidence must be separate from the distributions")
         updates[path] = payload
-    replace_many(updates)
+    replace_many(updates, verify=before_publish)
 
 
-def download_artifact(
-    repository: str,
-    artifact: dict[str, Any],
-    destination: Path,
-    names: tuple[str, ...],
-    *,
-    max_bytes: int = MAX_BYTES,
-    max_expanded_bytes: int | None = None,
-) -> None:
-    """Retrieve one immutable ID, verify original ZIP digest, and extract flat files.
+@dataclass(frozen=True, slots=True)
+class ArtifactBackup:
+    """Private staging directory, or the immutable original directory during replay."""
 
-    Refuse links, directory entries, duplicates, aliases, extras and resource
-    excesses before creating the destination. Never call extractall on input.
-    max_bytes bounds the ZIP; max_expanded_bytes defaults to that same limit.
-    Retry transient HTTP transport failures at most twice for this immutable ID.
-    """
-    _repository(repository)
-    _integer(max_bytes, "artifact byte limit")
-    expanded_limit = max_bytes if max_expanded_bytes is None else _integer(max_expanded_bytes, "expanded artifact byte limit")
-    if (
-        not names
-        or len({name.casefold() for name in names}) != len(names)
-        or any(
-            re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name) is None
-            or name.endswith(".")
-            or re.fullmatch(r"(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\..*)?", name, flags=re.IGNORECASE)
-            for name in names
-        )
-    ):
-        raise ValueError("expected artifact names must be distinct portable plain filenames")
-    identifier = _integer(artifact.get("id"), "artifact ID")
-    expected_size = _integer(artifact.get("size_in_bytes"), "artifact size")
-    if expected_size > max_bytes:
-        raise ValueError("artifact size exceeds the release bound")
+    directory: Path
+    replay: bool
+
+
+def _download_zip(repository: str, identifier: int, expected_size: int) -> bytes:
     with tempfile.TemporaryFile() as stream:
         for attempt in range(3):
             # A failed transfer may have written a partial or longer response.
@@ -623,7 +601,54 @@ def download_artifact(
                     raise
                 time.sleep(2**attempt)
         stream.seek(0)
-        payload = stream.read(expected_size + 1)
+        return stream.read(expected_size + 1)
+
+
+def download_artifact(
+    repository: str,
+    artifact: dict[str, Any],
+    destination: Path,
+    names: tuple[str, ...],
+    *,
+    max_bytes: int = MAX_BYTES,
+    max_expanded_bytes: int | None = None,
+    backup: ArtifactBackup | None = None,
+) -> None:
+    """Retrieve one immutable ID, verify original ZIP digest, and extract flat files.
+
+    Refuse links, directory entries, duplicates, aliases, extras and resource
+    excesses before creating the destination. Never call extractall on input.
+    max_bytes bounds the ZIP; max_expanded_bytes defaults to that same limit.
+    Retry transient HTTP transport failures at most twice for this immutable ID.
+    A backup stores the exact ZIP in the private acceptance transaction. Replay
+    verifies those saved bytes against the supplied live identity before extraction.
+    """
+    _repository(repository)
+    _integer(max_bytes, "artifact byte limit")
+    expanded_limit = max_bytes if max_expanded_bytes is None else _integer(max_expanded_bytes, "expanded artifact byte limit")
+    if (
+        not names
+        or len({name.casefold() for name in names}) != len(names)
+        or any(
+            re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name) is None
+            or name.endswith(".")
+            or re.fullmatch(r"(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\..*)?", name, flags=re.IGNORECASE)
+            for name in names
+        )
+    ):
+        raise ValueError("expected artifact names must be distinct portable plain filenames")
+    identifier = _integer(artifact.get("id"), "artifact ID")
+    expected_size = _integer(artifact.get("size_in_bytes"), "artifact size")
+    if expected_size > max_bytes:
+        raise ValueError("artifact size exceeds the release bound")
+    if backup is not None and backup.replay:
+        path = backup.directory / f"{identifier}.zip"
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("the accepted artifact ZIP is missing or linked")
+        with path.open("rb") as stream:
+            payload = stream.read(expected_size + 1)
+    else:
+        payload = _download_zip(repository, identifier, expected_size)
     if len(payload) != expected_size or f"sha256:{_sha(payload)}" != artifact.get("digest"):
         raise ValueError("downloaded artifact ZIP size or SHA-256 differs from immutable API identity")
     with zipfile.ZipFile(io.BytesIO(payload)) as archive:
@@ -635,7 +660,11 @@ def download_artifact(
         if any(member.file_size <= 0 for member in members) or sum(member.file_size for member in members) > expanded_limit:
             raise ValueError("artifact expanded size exceeds the release bound")
         contents = {member.filename: archive.read(member) for member in members}
-    _publish_distributions(destination, contents)
+    if backup is not None and not backup.replay:
+        with _staged_new_file(backup.directory / f"{identifier}.zip", payload) as record:
+            _publish_distributions(destination, contents, before_publish=record)
+    else:
+        _publish_distributions(destination, contents)
 
 
 def _distribution_member(name: str, paths: ArchivePaths, *, directory: bool) -> None:
@@ -925,7 +954,7 @@ def consume(artifact_id: int, dist: Path) -> None:
         _publish_distributions(dist, {name: (candidate / name).read_bytes() for name in names})
 
 
-def _validate_evidence(document: dict[str, Any], tag: str, commit: str, dist: Path) -> None:
+def _validate_evidence(document: dict[str, Any], tag: str, commit: str, dist: Path, *, require_tag: bool = True) -> None:
     """Recheck signed original validation and live attempt association, never rebuild."""
     if document.get("tag") != tag or document.get("commit") != commit:
         raise ValueError("promotion evidence tag or commit differs")
@@ -961,22 +990,33 @@ def _validate_evidence(document: dict[str, Any], tag: str, commit: str, dist: Pa
         (path / MANIFEST).write_bytes(manifest_text.encode("utf-8"))
         (path / VALIDATION_BUNDLE).write_bytes(bundle_text.encode("utf-8"))
         _signature(path / MANIFEST, path / VALIDATION_BUNDLE, commit, POLICY.workflow, "refs/heads/main", run["id"], run["run_attempt"])
-    _remote_tag(tag, commit)
+    if require_tag:
+        _remote_tag(tag, commit)
     _current(run)
 
 
-def _retrieve_evidence(tag: str, commit: str, dist: Path, *, attempts: int, interval: int) -> dict[str, Any]:
+def _retrieve_evidence(
+    tag: str, commit: str, dist: Path, *, attempts: int, interval: int, backup: ArtifactBackup | None = None, expected: dict[str, Any] | None = None
+) -> dict[str, Any]:
     """Share exact signed main validation between local inspection and promotion."""
     distribution_names(tag)
     _commit(commit)
-    _remote_tag(tag, commit)
-    run = select_main_run(POLICY, commit, api, attempts=attempts, interval=interval)
+    if backup is None:
+        _remote_tag(tag, commit)
+    if expected is None:
+        run = select_main_run(POLICY, commit, api, attempts=attempts, interval=interval)
+    else:
+        run = _current(_object(expected.get("run"), "accepted main-push run"))
+        if run["head_sha"] != commit:
+            raise ValueError("accepted evidence belongs to another release commit")
     validate_jobs(POLICY, run, _jobs(run))
     artifact = _find_artifact(run, f"distributions-{run['run_attempt']}")
     proof = _find_artifact(run, f"validated-evidence-{run['run_attempt']}")
+    if expected is not None and (not _same_json(artifact, expected.get("artifact")) or not _same_json(proof, expected.get("evidence_artifact"))):
+        raise ValueError("hosted artifact identity differs from the original pre-tag acceptance")
     with tempfile.TemporaryDirectory() as temporary:
         path = Path(temporary) / "evidence"
-        download_artifact(REPOSITORY, proof, path, (MANIFEST, VALIDATION_BUNDLE))
+        download_artifact(REPOSITORY, proof, path, (MANIFEST, VALIDATION_BUNDLE), backup=backup)
         document = {
             "tag": tag,
             "commit": commit,
@@ -987,8 +1027,8 @@ def _retrieve_evidence(tag: str, commit: str, dist: Path, *, attempts: int, inte
     manifest = _json(document["manifest"])
     if manifest.get("artifact") != artifact or manifest.get("run") != _identity(run):
         raise ValueError("signed validation does not describe the selected run and artifact")
-    download_artifact(REPOSITORY, artifact, dist, distribution_names(tag))
-    _validate_evidence(document, tag, commit, dist)
+    download_artifact(REPOSITORY, artifact, dist, distribution_names(tag), backup=backup)
+    _validate_evidence(document, tag, commit, dist, require_tag=backup is None)
     return document
 
 
@@ -1160,7 +1200,7 @@ def verify(event: dict[str, Any], commit: str, output: Path) -> None:
 
 
 def _verify_release_assets(
-    tag: str, commit: str, release_id: int, *, output: Path | None = None
+    tag: str, commit: str, release_id: int, *, output: Path | None = None, collect_files: dict[str, bytes] | None = None
 ) -> tuple[dict[str, Any], frozenset[tuple[str, int, int, str]]]:
     """Authenticate the draft inventory or retain distributions from an immutable published release."""
     names = distribution_names(tag)
@@ -1233,6 +1273,9 @@ def _verify_release_assets(
             raise ValueError("release metadata or assets changed during verification; inspect before retrying")
         if output is not None:
             _publish_distributions(output, {name: (candidate / name).read_bytes() for name in names}, evidence=(output.parent / BUNDLE, bundle.read_bytes()))
+        if collect_files is not None:
+            collect_files.update({name: (candidate / name).read_bytes() for name in names})
+            collect_files[BUNDLE] = bundle.read_bytes()
     inventory = frozenset((asset["name"], asset["id"], asset["size"], asset["digest"].removeprefix("sha256:")) for asset in assets)
     return document, inventory
 

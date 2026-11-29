@@ -6,12 +6,23 @@ import os
 import tarfile
 from pathlib import Path, PurePosixPath
 
+from packaging.markers import Marker, UndefinedEnvironmentName
+
 from research_repo_tools._archive_paths import ArchivePaths
 from research_repo_tools._dependency_observation import retain_guard
-from research_repo_tools._venv_config import isolated_configuration
+from research_repo_tools._venv_config import isolated_configuration, matches_running_python
 from research_repo_tools.dependency_policy import MAX_SNAPSHOT_FILE_BYTES, MAX_SNAPSHOT_FILES, InputSnapshot, _read_input
 from research_repo_tools.dependency_progress import report
-from research_repo_tools.dependency_sources import HttpSourceProvider, SourceProvider, VerifiedSource, table
+from research_repo_tools.dependency_sources import (
+    HttpSourceProvider,
+    IndexedRelease,
+    RegistryRelease,
+    SourceProvider,
+    VerifiedSource,
+    locked_index_url,
+    table,
+    verify_source,
+)
 from research_repo_tools.evidence import deterministic_json, sha256
 lazy from research_repo_tools.dependency_graphs import DependencyGraph
 
@@ -55,7 +66,7 @@ def _cargo_input(path: Path, verified: VerifiedSource, *, provider: SourceProvid
     """Verify used extracted crate files against the exact published .crate."""
     (artifact,) = verified.artifacts
     prefix = f"{verified.source.package}-{verified.version}"
-    if artifact.size > CARGO_MAX_COMPRESSED_BYTES:
+    if artifact.size is None or artifact.size > CARGO_MAX_COMPRESSED_BYTES:
         raise ValueError(f"{prefix}: Cargo archive exceeds the {CARGO_MAX_COMPRESSED_BYTES}-byte compressed limit")
     # Cargo uses the same registry directory name under src and cache. The
     # layout can change, so treat it as a hint and authenticate either source.
@@ -152,6 +163,23 @@ def python_environment_layout(graph: DependencyGraph) -> tuple[Path, tuple[Path,
     return environment, sites
 
 
+def _active_indexes(pins: tuple[IndexedRelease, ...]) -> dict[str, IndexedRelease]:
+    """Select one authorized source per installed package for the verified native interpreter."""
+    active: dict[str, IndexedRelease] = {}
+    for pin in pins:
+        try:
+            if pin.marker is not None and not Marker(pin.marker).evaluate(context="requirement"):
+                continue
+        except UndefinedEnvironmentName as error:
+            raise ValueError(f"{pin.package}: index source marker must depend only on interpreter or platform fields") from error
+        if pin.package in active:
+            raise ValueError(f"{pin.package}: multiple index sources are active for the target interpreter")
+        active[pin.package] = pin
+    if missing := {pin.package for pin in pins} - active.keys():
+        raise ValueError(f"no index source is active for installed packages on the target interpreter: {', '.join(sorted(missing))}")
+    return active
+
+
 def verify_python_environment(graph: DependencyGraph, *, build_directory: Path | None = None, sources: tuple[VerifiedSource, ...] = ()) -> None:
     """Inspect existing site-packages statically; never import consumer packages.
 
@@ -168,18 +196,25 @@ def verify_python_environment(graph: DependencyGraph, *, build_directory: Path |
 
     environment, sites = python_environment_layout(graph)
     environment_snapshot = InputSnapshot.capture((environment / "pyvenv.cfg",))
+    inventory = distribution_inventory(sites) if sites else {}
+    pins = tuple(pin for pin in graph.project.index_sources if pin.package in inventory)
+    conditional = any(pin.marker is not None for pin in pins)
 
     def layout_unchanged() -> None:
         environment_snapshot.verify()
         if python_environment_layout(graph) != (environment, sites):
             raise ValueError("dependency environment layout changed during verification")
+        if conditional:
+            configuration = environment_snapshot.files[0][1]
+            if configuration is None or not matches_running_python(isolated_configuration(configuration.decode("utf-8")), require_base=True):
+                raise ValueError("conditional index sources require the target environment's base Python interpreter; run the verifier with that interpreter")
 
+    layout_unchanged()
     retain_guard(layout_unchanged, environment_snapshot.digest)
     if not sites:
         return
     from packaging.utils import canonicalize_name
 
-    inventory = distribution_inventory(tuple(sites))
     installed = set(inventory)
     owned = {name for name, _, _ in graph.owned}
     unexpected = set(installed) - owned - {dependency.source.package for dependency in graph.dependencies}
@@ -207,7 +242,8 @@ def verify_python_environment(graph: DependencyGraph, *, build_directory: Path |
     # The locked Linux Semgrep wheel expands to 286,642,049 bytes (>256 MiB).
     # Keep a finite package bound without changing selected-tool verification defaults.
     native_limit = MAX_NATIVE_BYTES
-    verified_sources = {(source.source.package, source.version): source for source in sources}
+    verified_sources = {source.source: source for source in sources}
+    active_indexes = _active_indexes(pins)
     observations = []
     source_wheels = []
     scripts = environment / ("Scripts" if os.name == "nt" else "bin")
@@ -219,6 +255,9 @@ def verify_python_environment(graph: DependencyGraph, *, build_directory: Path |
         # own distribution; unrecorded additions still fail their namespace scan.
         observed = inspect_distribution(inventory[name], limit=native_limit, shared_files=frozenset(shared_files))
         matches = [item for item in locked if canonicalize_name(item["name"]) == name and item["version"] == observed.get("version")]
+        selected = active_indexes.get(name)
+        if selected is not None:
+            matches = [item for item in matches if item["version"] == selected.version and locked_index_url(item["source"]) == selected.url]
         if len(matches) != 1 or observed.get("direct_url") is not None:
             raise ValueError("installed dependency differs from the registry lock or has development provenance")
         _check_installation(observed, name, matches[0]["version"])
@@ -229,6 +268,9 @@ def verify_python_environment(graph: DependencyGraph, *, build_directory: Path |
             source_wheels.append((name, version, source, observed))
         else:
             version = matches[0]["version"]
+            proof = verified_sources.get(selected or RegistryRelease("python", name, version))
+            if selected is not None and proof is None:
+                proof = verify_source(selected, release=True)
             _published_wheel(
                 name,
                 version,
@@ -237,7 +279,7 @@ def verify_python_environment(graph: DependencyGraph, *, build_directory: Path |
                 require_sdist=False,
                 limit=native_limit,
                 scripts=scripts,
-                verified=verified_sources.get((name, version)),
+                verified=proof,
             )
         observations.append((name, observed))
         report("verified", "installed bytes", graph=scope, checked=index + 1, total=len(installed - owned), detail=name)
@@ -259,5 +301,6 @@ def verify_python_environment(graph: DependencyGraph, *, build_directory: Path |
             verify_wheel_payload(name, receipt.payload, observed, scripts=scripts, limit=MAX_WHEEL_BYTES)
 
     unchanged()
+    layout_unchanged()
     retain_guard(unchanged, sha256(deterministic_json({"observations": observations, "inventory": sorted(inventory), "roots": sorted(roots)})))
     report("completed", "installed bytes", graph=scope, checked=len(observations), total=len(installed - owned))

@@ -1,41 +1,26 @@
 # Releasing research-repo-tools
 
-## Contents
+Land library and tool updates in a separate maintenance PR **before release preparation**. Run `just update` there. Use the reviewed libraries,
+lockfiles and pinned `uv` from preparation through registry verification.
+[Recover after an unintended update or mid-release uv change](RECOVERING_RELEASES.md#recover-after-an-unintended-update).
 
-1. [Set the release tag](#step-1-set-the-release-tag)
-2. [Prepare the release PR](#step-2-prepare-the-release-pr)
-   - [Update metadata and generate notes](#1-prepare-the-release-branch-and-metadata)
-   - [Run the release checks](#2-run-the-release-checks)
-   - [Review and open the PR](#3-review-and-open-the-pr)
-3. [Publish after the PR is merged](#step-3-publish-after-the-pr-is-merged)
-   - [Wait for main CI](#1-synchronize-main-and-wait-for-ci)
-   - [Create and push the annotated tag](#2-create-and-push-the-annotated-tag)
-   - [Save evidence and capture the draft](#3-save-the-signed-evidence-and-capture-the-draft)
-   - [Review the draft](#4-review-the-draft)
-   - [Publish the GitHub Release](#5-publish-the-github-release)
-   - [Open the run and approve publishing to PyPI](#6-open-the-run-and-approve-publishing-to-pypi)
-   - [Verify the published package](#7-verify-the-published-package)
+## Step 1: Prepare the release PR
 
-**Resuming a release?** [Choose a recovery path](RECOVERING_RELEASES.md#choose-the-recovery-path).
-See also [reusable CI evidence](#reusable-ci-evidence).
+### 1. Prepare the environment
 
-## Step 1: Set the release tag
-
-Replace `X.Y.Z` with the version you intend to release and run this in Bash or zsh.
+From a clean, current `main`, set the intended tag in Bash or zsh. Keep this shell and the reviewed tool versions for the release.
 
 ```bash
 TAG=vX.Y.Z
+just setup
+gh auth status
 ```
 
-Use this shell variable throughout the release. The annotated Git tag is created
-after the PR merges. Start from a clean, up-to-date `main` with the
-[development environment](../CONTRIBUTING.md#development-environment) and a working
-`gh auth status`. Use `just changelog-setup` if the pinned generator is missing.
-Land dependency and tool upgrades separately.
+Check the prepared version in `pyproject.toml`, `uv.lock` and `CITATION.cff`. Review the README quickstart and
+[upgrade examples](UPDATING_DEPENDENCIES.md#shared-python-adoption) for the new version.
+[Recover the release environment](RECOVERING_RELEASES.md#recover-the-release-environment).
 
-## Step 2: Prepare the release PR
-
-### 1. Prepare the release branch and metadata
+### 2. Prepare metadata and notes
 
 ```bash
 git switch -c "release/$TAG"
@@ -43,13 +28,10 @@ just update-version "$TAG"
 just changelog-release "$TAG"
 ```
 
-Review the version in `pyproject.toml`, `uv.lock` and `CITATION.cff`. Check the
-top changelog entry and any rotated archives. Generation reuses the prepared
-citation date, including on a later day. Review the README quickstart and
-[upgrade examples](UPDATING_DEPENDENCIES.md#shared-python-adoption) against the new version.
-Keep historical and minimum-version examples where they still apply.
+For the first stable release, use `just release-first "$TAG" YYYY-MM-DD` in place of `update-version`. Review the version, citation date,
+notes and changelog archives. [Recover metadata and notes](RECOVERING_RELEASES.md#recover-metadata-and-notes).
 
-### 2. Run the release checks
+### 3. Run the release checks and commit
 
 ```bash
 just release-dependency-builds
@@ -57,19 +39,19 @@ just release-dependencies
 just release-version-check
 ```
 
-These check the source-built dependency receipts, published upstreams, package
-version and dated notes. Stage only the reviewed release files. Use the commit
-subject below so later changelog generation skips the preparation commit.
+Review the generated changelog entry, any rotated archives, and package metadata. The complete local CI gate exercises both installed distributions.
+
+Stage the reviewed files, inspect the diff, then commit the candidate.
 
 ```bash
+git --no-pager diff --cached --check
 git --no-pager diff --cached
 git commit -m "chore(release): prepare $TAG"
 ```
 
-### 3. Review and open the PR
+[Recover the release checks and candidate commit](RECOVERING_RELEASES.md#recover-the-release-checks-and-candidate-commit).
 
-Run the push gates on the final release commit. `just ci` includes strict
-distribution metadata and isolated wheel and sdist installation checks.
+### 4. Validate the candidate
 
 ```bash
 just security
@@ -77,103 +59,100 @@ just ci
 just review origin/main
 ```
 
-After addressing findings, follow [preparation corrections](RECOVERING_RELEASES.md#preparation-corrections)
-and repeat the gates. Once they pass, push the branch and open the PR.
+The package checks cover metadata, archive contents and isolated wheel and sdist installations.
+[Recover the push gates](RECOVERING_RELEASES.md#recover-the-push-gates).
+
+### 5. Open and merge the release PR
 
 ```bash
-git push -u origin "release/$TAG" &&
-  gh pr create --base main --head "release/$TAG" --title "chore(release): release $TAG"
+git push -u origin "release/$TAG"
 ```
 
-Include the gate results in the PR description. Wait for required checks and
-reviews before merging.
+#### Open the PR
 
-## Step 3: Publish after the PR is merged
+```bash
+gh pr create --base main --head "release/$TAG" --title "chore(release): release $TAG"
+```
+
+#### Wait for hosted checks and merge
+
+Record the local gate results and release tracker in the PR. Wait for all required hosted checks and reviews before merging. Keep its merge commit.
+[Recover the release PR](RECOVERING_RELEASES.md#recover-the-release-pr).
+
+## Step 2: Publish after the PR is merged
 
 ### 1. Synchronize main and wait for CI
-
-From a clean checkout, update your local `main` after the release PR merges.
 
 ```bash
 git switch main && git pull --ff-only origin main
 ```
 
-In **Actions → Package checks**, open the push to `main` for the release PR you
-just merged. Wait for **Success**, including Linux, macOS, Windows and the
-`release-evidence` job. When the commit shown on the run matches your local
-checkout, continue to tagging. If your pull brought in a later commit,
-[check out the release commit](RECOVERING_RELEASES.md#check-out-the-release-commit).
-If the run is missing or ambiguous, [inspect the original runs](RECOVERING_RELEASES.md#inspect-the-original-runs).
+#### Inspect CI at the merge commit
 
-### 2. Create and push the annotated tag
+Open the CI run for the push to `main` at the release PR's merge commit. Wait for the complete successful attempt, including signing, native
+platforms and required security results. Verify its full SHA against `git rev-parse HEAD`.
+[Check out the release commit](RECOVERING_RELEASES.md#check-out-the-release-commit).
 
-```bash
-just tag "$TAG"
-```
-
-Confirm the printed SHA and annotation, then push just that tag to start **Prepare GitHub release**.
-
-```bash
-git push origin "refs/tags/$TAG"
-```
-
-### 3. Save the signed evidence and capture the draft
-
-**Save the evidence after pushing the tag.** From the clean tagged checkout,
-run this as soon as the tag is on GitHub. It reads the signed distributions
-from the successful **Package checks** run on `main`, even while draft preparation is running.
+### 2. Accept the evidence and push the annotated tag
 
 ```bash
 just release-evidence
 ```
 
-Keep the printed summary in `../release-handoffs/research-repo-tools/<tag>/`.
-It records the commit, main run and attempt, artifact IDs and digests, and
-SHA-256 of each file. If there is one open issue titled
-`release: validate and publish research-repo-tools <tag>`, the recipe also posts
-the summary there. Use `just release-evidence ISSUE_NUMBER` for another tracker.
-
-**Confirm preparation in GitHub.** Open
-[Actions → Prepare GitHub release](https://github.com/acgetchell/research-repo-tools/actions/workflows/prepare-release.yml)
-and select the run triggered by your tag push. Once that run shows **Success**,
-capture the prepared draft from the same checkout.
+Check the commit, workflow run, attempt, signer and artifact identities. Keep the exact ZIPs with `selection.json` and `acceptance.json` in
+`../release-handoffs/research-repo-tools/<tag>/<commit>/evidence/`. The backup contains both the signed validation ZIP and the distribution ZIP. The
+recipe also saves a summary and mirrors it to a matching open release tracker when available.
+[Recover the original signed evidence](RECOVERING_RELEASES.md#recover-the-original-signed-evidence).
 
 ```bash
-just release-draft "$TAG"
+just tag "$TAG"
 ```
 
-The recipe rechecks the original tag-push run, verifies the draft ID, tag, title
-and commit, and prints the retained `target.json` path. Keep it with the
-evidence. Publish and verify both use this target.
+Inspect the printed SHA and annotation, then explicitly push the reviewed tag.
+
+```bash
+git push origin "refs/tags/$TAG"
+```
+
+[Reconcile the tag push](RECOVERING_RELEASES.md#reconcile-the-tag-push).
+
+### 3. Stage the prepared draft
+
+Wait for the original tag-push preparation run to succeed. The original **Prepare GitHub release** run stages the verified distributions and their
+promotion attestation. The stage command captures the reviewed draft and its complete transfer.
+
+```bash
+just release-stage
+just release-benchmarks "$TAG"
+```
+
+Wait for any configured benchmark verification to pass. Keep the captured draft ID, transfer and the original handoff directory.
+[Recover staging](RECOVERING_RELEASES.md#recover-staging).
 
 ### 4. Review the draft
 
-Open the draft for your tag in [GitHub Releases](https://github.com/acgetchell/research-repo-tools/releases).
-Read the title and notes as they will appear to users. Under **Assets**, look for the
-wheel (`.whl`), source distribution (`.tar.gz`) and `release-attestation.json`.
-If the draft looks right, continue to step 5. [Command-line draft checks](RECOVERING_RELEASES.md#inspect-a-draft-from-the-command-line)
+Open the draft by its captured ID. Read the title, notes and changelog as users will see them. Compare the complete uploaded inventory,
+including provider IDs, sizes and SHA-256 digests. Match the wheel, source distribution and `release-attestation.json` to the signed evidence.
+[Inspect the draft and resolve conflicts](RECOVERING_RELEASES.md#recover-staging).
 
 ### 5. Publish the GitHub Release
 
-From the clean tagged checkout and a human GitHub CLI session, publish the reviewed draft.
-
 ```bash
-just release-publish "$TAG"
+just release-review "$TAG" release-publish "$TAG"
 ```
 
-The recipe verifies the wheel, source distribution and signed provenance against
-the evidence saved in step 3. It then checks release metadata, required CI results
-and the captured draft. Immediately before publishing, it rechecks the draft
-and all three asset IDs, sizes and SHA-256 digests. A mismatch stops publication.
-Keep exclusive control of the draft until GitHub confirms publication and triggers
-the separate PyPI workflow.
+Use a human GitHub CLI session. Keep exclusive control of the draft until publication confirms the reviewed inventory on the immutable release.
+[Recover GitHub publication](RECOVERING_RELEASES.md#recover-github-publication).
 
-### 6. Open the run and approve publishing to PyPI
+### 6. Open the run and approve publishing
 
-1. In [Actions → Publish to PyPI](https://github.com/acgetchell/research-repo-tools/actions/workflows/publish.yml),
-   open the run for the release you just published. Wait for `verify` to pass and `publish` to request approval.
-2. Click **Review deployments**, select **pypi**, then click **Approve and deploy**.
-3. Wait for `publish` to succeed before checking the files on PyPI.
+```bash
+just release-upload "$TAG"
+```
+
+Open the indicated registry run for the immutable release. After verification succeeds, click **Review deployments**, select the **pypi**
+environment on **Publish to PyPI**,
+then **Approve and deploy**. Wait for the upload to finish. [Recover registry approval and upload](RECOVERING_RELEASES.md#recover-registry-approval-and-upload).
 
 ### 7. Verify the published package
 
@@ -181,17 +160,12 @@ the separate PyPI workflow.
 just release-verify "$TAG"
 ```
 
-Confirm the exact wheel and sdist downloaded from PyPI match the signed
-filenames and hashes, then install the exact version in a fresh consumer and run
-its focused checks. [Commands for verifying PyPI files and a fresh install](RECOVERING_RELEASES.md#verify-pypi-files-and-a-fresh-install)
-
-Record the publication run, attempt and consumer results with the handoff.
-If Zenodo is enabled, check the version record's date, authors, ORCID and license
-against `CITATION.cff` and record its DOI. Then remove the merged release branch locally and on GitHub.
+Compare both PyPI filenames and SHA-256 digests with the approved wheel and source distribution. Exercise the exact version in a fresh consumer.
+Record the package hashes, run and attempt, and consumer result in the release tracker.
+If Zenodo is enabled, check the version-specific date, authors, ORCID, license and DOI against `CITATION.cff`.
+Then remove the merged release branch locally and on GitHub. [Recover downstream verification](RECOVERING_RELEASES.md#recover-downstream-verification).
 
 ## Reusable CI evidence
 
-The complete main-push attempt signs the distribution and native validation
-records. Tag preparation signs promotion of the same files. PyPI verification
-checks both signatures and the live artifact identities before approval.
-[Evidence contracts](VERIFYING_RELEASE_EVIDENCE.md)
+The complete main-push attempt signs the distributions and native validation records. Tag preparation signs promotion of the same files.
+PyPI verification checks both signatures and the live artifact identities before approval. [Evidence contracts](VERIFYING_RELEASE_EVIDENCE.md)

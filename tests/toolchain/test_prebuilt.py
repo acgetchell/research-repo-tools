@@ -8,6 +8,7 @@ import tarfile
 import urllib.error
 import zipfile
 from email.message import Message
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -181,18 +182,24 @@ def test_archive_safety_precedes_execution(tmp_path):
     assert not (tmp_path / "bin/gitleaks").exists()
 
 
-def test_verified_binary_published(tmp_path):
+@pytest.mark.parametrize("host", ["aarch64-apple-darwin", "x86_64-pc-windows-msvc"])
+def test_verified_binary_published(tmp_path, host):
     tool = BinaryTool("osv-scanner", "2.6.0")
-    host = "aarch64-apple-darwin"
     payload = b"verified"
-    target = tmp_path / "bin/osv-scanner"
+    windows = host == "x86_64-pc-windows-msvc"
+    target = tmp_path / "bin" / ("osv-scanner.exe" if windows else "osv-scanner")
     with (
         patch.object(prebuilt, "release_metadata", return_value=release(tool, host, payload)),
         patch.object(prebuilt, "download_asset", side_effect=lambda _url, destination, **_: destination.write_bytes(payload)),
-        patch.object(prebuilt, "version_at", return_value=tool.version),
+        patch.object(prebuilt, "version_at", return_value=tool.version) as probe,
+        patch.object(Path, "chmod", autospec=True, side_effect=Path.chmod) as chmod,
     ):
         prebuilt.install(tool, host, target, cwd=tmp_path, env={})
     assert target.read_bytes() == payload
+    if windows:
+        chmod.assert_not_called()
+    else:
+        chmod.assert_called_once_with(probe.call_args.args[0], 0o700)
 
 
 @pytest.mark.parametrize(

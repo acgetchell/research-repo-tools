@@ -169,12 +169,20 @@ CI workflow, registry and approval environment.
 
 ```sh
 just templates RELEASING.md
+just templates RECOVERING_RELEASES.md
 ```
 
-With publication configured, `just release-registry v1.2.3 --expect absent`
-checks the proposed version before publication. After publication, run
-`just release-verify v1.2.3`. The [consumer release guide][consumer-release-guide]
-covers the intervening approval and publication steps.
+Configure the signed native evidence and original draft receipt policies for your repository.
+Install the matching publisher template as `.github/workflows/publish.yml` for PyPI or
+`.github/workflows/publish-crates.yml` for crates.io. Configure its protected deployment
+environment and registry trusted publisher before preparing a release.
+
+After the release PR merges, `just release-evidence` saves the verified original CI artifacts
+before tagging. After the explicit tag push, `just release-stage` records the draft and its
+assets. Review the draft, run `just release-review "$TAG" release-publish "$TAG"`, then
+`just release-upload "$TAG"` to request the registry deployment. After approval and upload,
+`just release-verify "$TAG"` checks the published files against the reviewed bytes.
+The [consumer release guide][consumer-release-guide] includes the full sequence and recovery commands.
 
 ## Release availability
 

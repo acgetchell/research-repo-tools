@@ -27,8 +27,9 @@ POLICY = TagPushPolicy(
 class Provider:
     """Serve a tag workflow, original run history, and a retained receipt archive for one policy."""
 
-    def __init__(self, policy: TagPushPolicy = POLICY):
+    def __init__(self, policy: TagPushPolicy = POLICY, target: ReleaseTarget | None = None):
         self.policy = policy
+        self.target = target or ReleaseTarget(policy.repository, SOURCE.tag, 91, COMMIT, SOURCE.tag)
         self.calls = []
         self.downloads = []
         self.after_download = lambda: None
@@ -40,8 +41,8 @@ class Provider:
             "workflow_id": 7,
             "path": self.policy.workflow,
             "name": self.policy.workflow_name,
-            "head_sha": COMMIT,
-            "head_branch": SOURCE.tag,
+            "head_sha": self.target.commit,
+            "head_branch": self.target.tag,
             "event": "push",
             "repository": {"id": 4, "full_name": self.policy.repository},
             "head_repository": {"id": 4, "full_name": self.policy.repository},
@@ -57,8 +58,8 @@ class Provider:
                 "name": name,
                 "run_id": 101,
                 "run_attempt": 1,
-                "head_sha": COMMIT,
-                "head_branch": SOURCE.tag,
+                "head_sha": self.target.commit,
+                "head_branch": self.target.tag,
                 "status": "completed",
                 "conclusion": "success",
                 "labels": ["ubuntu-24.04"],
@@ -66,15 +67,14 @@ class Provider:
             }
             for index, (name, steps) in enumerate(self.policy.required_steps, 10)
         ]
-        self.target = ReleaseTarget(self.policy.repository, SOURCE.tag, 91, COMMIT, SOURCE.tag)
         self.receipt = {
             "schema": "research-repo-tools/draft-receipt/v1",
             "repository": self.policy.repository,
-            "tag": SOURCE.tag,
-            "commit": COMMIT,
-            "title": SOURCE.tag,
+            "tag": self.target.tag,
+            "commit": self.target.commit,
+            "title": self.target.tag,
             "state": "captured",
-            "release_id": 91,
+            "release_id": self.target.release_id,
             "notes_sha256": "b" * 64,
             "selection_sha256": "c" * 64,
         }
@@ -82,12 +82,31 @@ class Provider:
             "id": 201,
             "name": "draft-receipt-101-1",
             "expired": False,
-            "workflow_run": {"id": 101, "head_sha": COMMIT, "head_branch": SOURCE.tag, "repository_id": 4, "head_repository_id": 4},
+            "workflow_run": {"id": 101, "head_sha": self.target.commit, "head_branch": self.target.tag, "repository_id": 4, "head_repository_id": 4},
         }
         self.artifacts = [self.artifact]
         self.annotated = False
-        self.tag_commit = COMMIT
+        self.tag_commit = self.target.commit
         self.retain()
+
+    def retain_published(self, **fields):
+        """Retain the original event receipt using a release-only publisher and CDT's run title."""
+        self.workflow_text = b"on: {release: {types: [published]}, workflow_dispatch: {}}\n"
+        target = self.target
+        title = f"Verify published release {target.tag} (release {target.release_id})"
+        self.run.update(event="release", name=title, display_title=title, path=f"{self.policy.workflow}@refs/tags/{target.tag}")
+        self.artifact["name"] = "published-release-101-1"
+        receipt = {
+            "run": "101",
+            "attempt": "1",
+            "release_id": target.release_id,
+            "repository": target.repository,
+            "commit": target.commit,
+            "tag": target.tag,
+            **fields,
+        }
+        self.retain({"published-release.json": json.dumps(receipt).encode()})
+        return receipt
 
     def retain(self, files=None):
         """Rebuild the immutable artifact bytes and their advertised digest from the selected files."""
@@ -100,13 +119,16 @@ class Provider:
     def read(self, endpoint):
         """Serve a copy of one GitHub response and record its endpoint."""
         self.calls.append(endpoint)
-        if endpoint == "git/ref/tags/v1.2.3":
-            value = {"ref": SOURCE.ref, "object": {"type": "tag" if self.annotated else "commit", "sha": "d" * 40 if self.annotated else self.tag_commit}}
+        if endpoint == f"git/ref/tags/{self.target.tag}":
+            value = {
+                "ref": f"refs/tags/{self.target.tag}",
+                "object": {"type": "tag" if self.annotated else "commit", "sha": "d" * 40 if self.annotated else self.tag_commit},
+            }
         elif endpoint == f"git/tags/{'d' * 40}":
             value = {"sha": "d" * 40, "object": {"type": "commit", "sha": self.tag_commit}}
         elif endpoint == f"actions/workflows/{Path(self.policy.workflow).name}":
             value = self.workflow
-        elif endpoint == f"contents/{self.policy.workflow}?ref={COMMIT}":
+        elif endpoint == f"contents/{self.policy.workflow}?ref={self.target.commit}":
             value = {
                 "type": "file",
                 "path": self.policy.workflow,

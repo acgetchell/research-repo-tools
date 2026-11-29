@@ -1,0 +1,231 @@
+# Recovering an unfinished release
+
+Restore the original checkout, tag variable and external handoff before resuming. Run `just release-status` to find the commit-scoped records for this checkout.
+
+## Recover the release environment
+
+Inspect `git status --short --branch`, the reviewed `uv --version` and `gh auth status`.
+Restore the pinned tools and run `just setup` from the release checkout. If setup or authentication is incomplete,
+resume at [prepare the environment](RELEASING.md#1-prepare-the-environment). When both pass, continue with
+[metadata and notes](RELEASING.md#2-prepare-metadata-and-notes).
+
+## Recover after an unintended update
+
+Pause and inspect the checkout, including staged changes.
+
+```bash
+uv --version
+git --no-pager status --short
+git --no-pager diff HEAD -- pyproject.toml uv.lock Cargo.toml Cargo.lock dependency-sources.toml
+```
+
+Compare the changed manifests, locks and tools with the reviewed release branch or merge commit, including any prepared release version.
+Restore the intended pins and prepared metadata from that record. Restore the exact `uv` required by the reviewed `pyproject.toml` on `PATH`.
+Confirm `uv --version`, run `just setup`, then run `just tools-check`. Revalidate any acquisition whose recorded inputs changed.
+
+Resume at the first unfinished [preparation action](RELEASING.md#step-1-prepare-the-release-pr) or
+[publication action](RELEASING.md#step-2-publish-after-the-pr-is-merged). Inspect existing branch, tag, draft or registry state before repeating a write.
+
+## Recover metadata and notes
+
+Inspect `git status --short --branch` and the prepared manifest, lock, citation and changelog. Reuse the existing `release/$TAG` branch after
+confirming its base. If metadata is incomplete, resume [metadata preparation](RELEASING.md#2-prepare-metadata-and-notes). If only notes remain,
+rerun `just changelog-release "$TAG"` with the prepared citation date. When the diff is complete, continue with
+[release checks](RELEASING.md#3-run-the-release-checks-and-commit).
+
+## Recover the release checks and candidate commit
+
+Read the failed build, source-verification or metadata diagnostic. Restore the recorded dependency source or build prerequisites;
+rerun `just release-dependency-builds`, `just release-dependencies` and `just release-version-check` for any affected inputs.
+For Cargo, fetch the same locked dependencies with `just release-cargo-fetch`, passing `--manifest-path PATH` for a nested crate.
+For a failed scientific check, correct the reported cause and rerun
+the original workload. Resume an interrupted benchmark with its saved acquisition owner and checkpoint. Revalidate and render its report before
+committing.
+[Benchmark recovery decisions](https://github.com/acgetchell/research-repo-tools/blob/main/docs/REUSING_BENCHMARKS.md#release-recovery-decisions)
+
+Use `git status --short`, `git diff --cached --check` and `git log -1 --stat` to see whether the candidate commit succeeded.
+Complete the first unfinished [check or commit](RELEASING.md#3-run-the-release-checks-and-commit).
+If HEAD already contains the complete reviewed candidate and the tree is clean, proceed to [local gates](RELEASING.md#4-validate-the-candidate).
+
+## Recover the push gates
+
+Inspect the diagnostic and compare HEAD with the commit covered by security, CI and branch review. Fix valid findings, repeat affected release checks,
+and rerun [the gates on the final candidate](RELEASING.md#4-validate-the-candidate). Once all three pass on that content,
+continue to [the release branch push](RELEASING.md#5-open-and-merge-the-release-pr).
+
+## Recover the release PR
+
+```bash
+git rev-parse HEAD
+git ls-remote --heads origin "refs/heads/release/$TAG"
+gh pr list --head "release/$TAG" --base main --state all --json number,state,url,headRefOid,mergeCommit
+```
+
+- If a successful lookup confirms no branch or PR, [push the reviewed branch](RELEASING.md#5-open-and-merge-the-release-pr).
+- If the remote branch matches HEAD and no PR exists, [open the PR](RELEASING.md#open-the-pr).
+- If its PR is open, [wait for hosted checks and merge](RELEASING.md#wait-for-hosted-checks-and-merge).
+- If it merged, retain its merge SHA and [wait for main CI](RELEASING.md#1-synchronize-main-and-wait-for-ci).
+- If the branch changed or the PR closed unmerged, inspect the remote commit and PR history before deciding whether to correct or reopen it.
+
+## Recover the original signed evidence
+
+Inspect the original push to `main` at the exact PR merge commit. Wait for all required jobs and signing to finish successfully in the same attempt.
+Return to [accept the evidence](RELEASING.md#2-accept-the-evidence-and-push-the-annotated-tag) when it is ready.
+After an interrupted initial acceptance, inspect the external commit directory printed by `just release-status`. Before the
+final rename, `evidence/` is absent. After the rename, it contains `selection.json`, `acceptance.json` and every original artifact ZIP, even if
+the command stopped before reporting success. In either case, rerun `just release-evidence` on the same clean commit.
+It completes a missing acceptance or revalidates the saved selection and ZIPs against the live identities.
+
+For damaged or incomplete saved files, wait for all release commands using this handoff to finish. Prepare the **whole original
+directory** from an independent backup in a sibling location, move the damaged directory aside, then rename the complete restoration
+to `evidence/`. Resume with `just release-evidence` after the restoration is in place.
+A changed or expired artifact, signer, or attempt needs a separate maintainer decision to renew evidence.
+
+**Before tagging**, confirm that neither the local nor remote tag exists using the [tag checks below](#reconcile-the-tag-push).
+Obtain a complete signed main attempt for the same clean commit and review its run, attempt and artifact identities.
+After the maintainer approves renewal, move the entire commit directory printed by `just release-status` to a previously unused
+sibling, such as `<commit>-superseded-attempt-2`. Keep its native ZIPs, selection, benchmark acceptance and any other records together.
+For benchmark-backed releases, keep the original acquisition directory and independent digests at their selected location.
+Run `just release-evidence` to create the new commit directory and verify the native evidence and configured benchmark acceptance.
+If benchmark acceptance alone failed, confirm that the selected native attempt is still current and its original artifacts are available and unexpired
+on GitHub. Then restore the original acquisition inputs and retry in place.
+Review the new acceptance before resuming [tagging](RELEASING.md#2-accept-the-evidence-and-push-the-annotated-tag).
+
+For an unpublished tag whose draft already exists, check its original tag-push receipt against the renewed selection.
+If that attempt-one receipt identifies the old evidence or is unavailable, keep the draft, receipts and transfer for maintainer reconciliation.
+For an approved replacement candidate, accept its evidence before pushing its tag. Wait for its original preparation run, then run
+`just release-stage "$TAG"` to retrieve its matching draft and create the transfer. Run `just release-benchmarks "$TAG"`, wait for any configured
+checks, [inspect the draft](RELEASING.md#4-review-the-draft), and run `just release-review "$TAG"` against that transfer.
+
+## Reconcile the tag push
+
+```bash
+git rev-parse HEAD
+git show-ref --verify "refs/tags/$TAG"
+git ls-remote origin "refs/tags/$TAG" "refs/tags/$TAG^{}"
+```
+
+If the local tag is absent and GitHub also confirms absence, resume [tag creation](RELEASING.md#2-accept-the-evidence-and-push-the-annotated-tag).
+For a local annotated tag, use `git show --no-patch "$TAG"` to inspect the annotation and peeled commit.
+If the local tag matches the reviewed commit and the remote is absent, run `just release-evidence` again.
+After it succeeds, keep the annotated tag and resume the [explicit tag push](RELEASING.md#2-accept-the-evidence-and-push-the-annotated-tag).
+When the local and remote tag objects and peeled commits match, [stage the prepared draft](RELEASING.md#3-stage-the-prepared-draft).
+Preserve any conflicting tag for reconciliation.
+
+### Renew evidence for a local-only tag
+
+If the saved evidence expired before the push, pause other publishers. Confirm from GitHub that the tag was never pushed,
+there is no release or preparation run for it, and the registry version is absent. An unavailable provider or evidence of
+an earlier push requires reconciliation with that provider. With maintainer approval, preserve the original annotated object
+under a local recovery ref and remove only the original local tag. Run this on the clean reviewed commit.
+
+```bash
+(
+  set -eu
+  remote=$(git ls-remote --refs origin "refs/tags/${TAG:?}")
+  test -z "$remote"
+  old=$(git rev-parse --verify "refs/tags/$TAG^{tag}")
+  test "$(git rev-parse "$old^{commit}")" = "$(git rev-parse HEAD)"
+  printf 'create refs/release-recovery/%s/%s %s\ndelete refs/tags/%s %s\n' "$TAG" "$old" "$old" "$TAG" "$old" |
+    git update-ref --stdin
+)
+```
+
+After the transaction succeeds, follow [evidence renewal](#recover-the-original-signed-evidence), retaining the old handoff.
+Run `just tag "$TAG"` with the renewed acceptance, inspect its annotation and peeled commit, and push only after revalidation.
+
+## Recover staging
+
+Compare the original draft receipt and target ID with the mutable draft. Keep the staging journal, asset inputs, target and transfer together. On
+a partial upload, rerun `just release-stage` from the same clean checkout and handoff directory. It confirms already uploaded assets and resumes
+missing entries. A competing draft, changed asset ID, changed bytes or additional asset requires reconciliation.
+
+Repeat `just release-benchmarks "$TAG"` to print the original run URL from its retained request and verified run ID.
+If GitHub's dispatch response was lost, preserve `benchmark-dispatch.json` in the commit directory printed by `just release-status`.
+Identify the original attempt from the configured benchmark workflow history at the release tag and commit. For a workflow that retains
+its input receipt, restore the missing `benchmark-dispatch.run.json` with
+`just release-benchmarks "$TAG" --recover-run "$BENCHMARK_RUN_ID"`. This command checks the live run and its original inputs against the journal,
+restores the receipt, and prints the existing run URL. If multiple runs remain indistinguishable or the hosted input receipt is unavailable,
+retain the journal for maintainer reconciliation or restore the original matching receipt from an independent backup.
+[Benchmark workflow receipt format](https://github.com/acgetchell/research-repo-tools/blob/main/docs/REUSING_BENCHMARKS.md#recover-a-lost-benchmark-dispatch-response)
+Once the complete transfer is retained and required checks pass, [review the draft](RELEASING.md#4-review-the-draft).
+
+## Recover GitHub publication
+
+Use the captured numeric release ID from `target.json` to inspect its current lifecycle and complete asset inventory on GitHub.
+If the original mutable draft still matches the transfer, [complete the review and publish](RELEASING.md#5-publish-the-github-release).
+If the same immutable release is published with all reviewed asset IDs and bytes, [check the original event receipt](#recover-registry-approval-and-upload).
+Hold the operation if the ID, tag or assets differ.
+
+## Recover registry approval and upload
+
+Inspect attempt 1 of the original `release.published` run for the immutable release ID, tag and commit.
+Wait for the `published-release` job and its receipt artifact. If the job failed, the artifact is missing or expired, or its identity cannot be verified,
+stop before registry dispatch. Preserve the immutable release, event run ID and logs, asset IDs and reviewed transfer for maintainer reconciliation.
+A rerun produces a later attempt. Failed-dispatch recovery requires a verified attempt-one event receipt and an actual registry dispatch.
+
+Once the original receipt verifies, [open the registry run](RELEASING.md#6-open-the-run-and-approve-publishing)
+and inspect the protected workflow by its selected ID and attempt. For Cargo, compare the archive from the exact tag with the immutable
+release crate as described in the
+[Cargo publishing contract](https://github.com/acgetchell/research-repo-tools/blob/main/docs/publishing-api.md#cargo-publication-policy). If
+approval is pending, reopen that **existing** run and [approve its protected deployment](RELEASING.md#6-open-the-run-and-approve-publishing).
+If the uploader stopped or its outcome is unknown, inspect registry visibility with `just release-registry "$TAG" --expect present`.
+For a present version, compare every expected file and checksum. A match resumes [registry verification](RELEASING.md#7-verify-the-published-package)
+without another upload. A mismatch or partial inventory requires maintainer reconciliation.
+
+If the original dispatch reached the publisher, open that run and confirm the publisher has stopped. Set `REGISTRY_RUN_ID` to its numeric ID
+from the retained dispatch receipt. From the release repository, confirm the exact version is absent and rerun **all jobs** on that same run.
+
+```bash
+just release-registry "$TAG" --expect absent && gh run rerun "${REGISTRY_RUN_ID:?Set the original registry dispatch ID}"
+```
+
+Wait for verification to succeed on the new attempt. Follow the URL from `just release-upload "$TAG"` to
+[approve that attempt](RELEASING.md#6-open-the-run-and-approve-publishing). The protected job requires verification from its own attempt.
+
+When the exact version is absent and every previous dispatch attempt failed `verify` and skipped `publish`, inspect the latest failed run.
+After restoring its prerequisites, pass that run's numeric ID to the recovery command:
+
+```bash
+just release-upload "$TAG" "$FAILED_RUN_ID"
+```
+
+It checks registry absence and prior job history before requesting a new dispatch. `just release-upload "$TAG"` prints the pending run's URL only
+when its ID matches GitHub's saved response to the original request. If the response was lost, wait for the original verification job to
+retain its dispatch inputs, then repeat the same command. It compares every input with the request journal and restores the run ID without
+another dispatch. Preserve conflicting receipts or inputs for reconciliation. A matching registry checksum resumes [final verification](RELEASING.md#7-verify-the-published-package).
+
+If the verification job has finished without retaining its dispatch inputs, restore the original local `.run.json` receipt from a trusted handoff backup.
+A failed or canceled job alone cannot establish which inputs GitHub received. Preserve the journal for reconciliation if both receipts are unavailable.
+The failed-run command requires failed verification and a skipped publisher in every prior attempt.
+
+### Retry a rejected dispatch
+
+If GitHub explicitly rejected the workflow dispatch before creating a run (for example, HTTP 401 for an expired credential),
+save the response, correct its cause, and recheck the workflow history for the exact tag and commit. For a registry dispatch, also confirm the
+version is absent. Coordinate with other publishers before moving the request. Keep the claim in place for timeouts, lost responses, an existing
+run receipt, or any uncertainty about whether GitHub accepted the request.
+
+For a confirmed rejection with no new run or receipt, set `REQUEST` to the original journal path printed by the failed command.
+Archive that single request in a new directory beside it. Keep the reviewed transfer and all earlier run receipts in place.
+
+```bash
+test -f "$REQUEST" && test ! -e "${REQUEST%.json}.run.json" && \
+  REJECTED=$(mktemp -d "$(dirname "$REQUEST")/rejected-dispatch.XXXXXX") && \
+  mv "$REQUEST" "$REJECTED/"
+```
+
+After the move succeeds, repeat the same dispatch command with its original arguments. The archived request and saved response document the rejected attempt.
+
+## Recover downstream verification
+
+Check the immutable release, registry version and each package checksum with `just release-verify "$TAG"`.
+If interrupted, rerun against the same tag and captured release. Once verified, resume the
+[fresh consumer check and final record](RELEASING.md#7-verify-the-published-package).
+
+## Check out the release commit
+
+Inspect the merged PR, including its base branch and full merge SHA, and compare the SHA with `git rev-parse HEAD`.
+If `main` has advanced, fetch `origin/main` and use a clean detached checkout of that verified merge SHA.
+Keep that commit checked out and skip main synchronization. Resume at [inspect CI at the merge commit](RELEASING.md#inspect-ci-at-the-merge-commit), then
+[accept the original evidence](RELEASING.md#2-accept-the-evidence-and-push-the-annotated-tag).

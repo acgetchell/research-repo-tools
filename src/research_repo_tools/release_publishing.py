@@ -1,11 +1,15 @@
 """Shared release gates and human-reviewed GitHub publication, without Cargo policy."""
 
+import hashlib
+import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from typing import Literal, cast
 from urllib.parse import quote, urlsplit
+
+from packaging.utils import canonicalize_name
 
 from research_repo_tools.evidence import _load_json
 from research_repo_tools.process import run_git_command, run_safe_command
@@ -19,6 +23,7 @@ from research_repo_tools.release_assets import (
     _remote_commit,
     _repository,
     _require_identity,
+    _require_reviewed_inventory,
     _sha,
     _stable_tag,
     lookup_release,
@@ -97,6 +102,12 @@ class PublishingSettings:
             reused = {RequiredCheck(name, self.reuse.app_id) for name, _ in self.reuse.validation.required_steps}
             if self.reuse.validation.repository != self.repository or not reused < set(self.required_checks):
                 raise ValueError("reuse must cover a strict subset of required checks in this repository; retain exact-commit package checks")
+
+    def matches_package(self, name: str | None) -> bool:
+        """Compare package names using the destination registry's identity rules."""
+        if self.registry == "pypi" and name is not None:
+            return canonicalize_name(self.package) == canonicalize_name(name)
+        return self.package == name
 
 
 def parse_publishing(data: dict[str, object]) -> PublishingSettings:
@@ -191,12 +202,13 @@ def check_metadata(config: Config, tag: str, *, previous_tag: str | None = None)
     from research_repo_tools import changelog, release_metadata
 
     version = _tag(tag)
-    package = release_metadata.read_package_info(config.root)
+    policy = release_metadata.configured_metadata_policy(config)
+    package = release_metadata.read_package_info(config.root / policy.package_path, kind=policy.package_kind, checkout=config.root)
     if package.version != version:
         raise ValueError(f"tag {tag} does not match package version {package.version!r}")
-    if config.publishing is not None and package.name != config.publishing.package:
+    if config.publishing is not None and not config.publishing.matches_package(package.name):
         raise ValueError("manifest package differs from publishing.package")
-    if release_metadata.check(config.root, policy=replace(config.release, final_changelog=True), previous_tag=previous_tag):
+    if release_metadata.check(config.root, policy=replace(policy, final_changelog=True), previous_tag=previous_tag):
         raise ValueError("release metadata validation failed")
     changelog.check(config)
     changelog.notes(config, tag)
@@ -206,6 +218,18 @@ def _api(root: Path, repository: str, endpoint: str, *, paginate: bool = False) 
     args = ["api", *(["--paginate", "--slurp"] if paginate else []), f"repos/{repository}" + (f"/{endpoint}" if endpoint else "")]
     payload = run_safe_command("gh", args, cwd=root, timeout=120).stdout
     return _load_json(payload.encode("utf-8"), "GitHub release evidence")
+
+
+def _require_immutable_releases(root: Path, repository: str) -> None:
+    """Confirm the repository will lock newly published releases before promoting a staged draft."""
+    message = f"Staged publication requires immutable releases enabled for {repository} and a credential with Administration read access."
+    try:
+        status = _api(root, repository, "immutable-releases")
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
+        error.add_note(message)
+        raise
+    if not isinstance(status, dict) or status.get("enabled") is not True:
+        raise ValueError(message)
 
 
 def require_checks(pages: object, commit: str, checks: tuple[RequiredCheck, ...]) -> None:
@@ -293,6 +317,35 @@ def _retained_crate_sha256(release: GitHubRelease, registry: str, package: str, 
         if name == filename and size > 0 and states.get(identifier) == "uploaded" and digest is not None:
             return digest
     raise ValueError(f"immutable GitHub Release requires an uploaded {filename} with a SHA-256 for the retained crate")
+
+
+def _compare_crate(config: Config, tag: str, target_dir: Path) -> Path:
+    """Verify the archive built from this exact checkout before asking for approval."""
+    settings = _settings(config)
+    version = _tag(tag)
+    commit = _remote_commit(config.root, settings.repository, tag)
+    require_release_checkout(config.root, commit)
+    release = lookup_release(config.root, settings.repository, tag)
+    _release_assertions(config, release, tag, draft=False)
+    expected = _retained_crate_sha256(release, settings.registry, settings.package, version)
+    filename = f"{settings.package}-{version}.crate"
+    directory = target_dir / "package"
+    # Current Cargo keeps publish --dry-run outputs in its temporary package
+    # and registry directories. cargo package exposes the final file directly.
+    paths = [folder / filename for folder in (directory / "tmp-crate", directory / "tmp-registry", directory)]
+    found = []
+    for path in paths:
+        if path.is_symlink() or path.parent.is_symlink() or path.parent.is_junction():
+            raise ValueError(f"unexpected linked Cargo package output: {path}")
+        if path.is_file():
+            with path.open("rb") as stream:
+                actual = hashlib.file_digest(stream, "sha256").hexdigest()
+            if actual != expected:
+                raise ValueError(f"Cargo dry-run SHA-256 for {filename} is {actual}, expected {expected} from the immutable release")
+            found.append(path)
+    if not found:
+        raise ValueError(f"missing regular Cargo archive {filename} under {directory}")
+    return found[0]
 
 
 def _release_assertions(config: Config, release: GitHubRelease, tag: str, *, draft: bool) -> None:
@@ -421,10 +474,8 @@ def publish_reviewed_release(
         raise ValueError("reviewed asset publication requires its original draft target")
 
     def check_inventory(observed: GitHubRelease) -> None:
-        if expected_assets is not None and (
-            set(observed.assets) != expected_assets or any(dict(observed.asset_states).get(identifier) != "uploaded" for _, identifier, _, _ in expected_assets)
-        ):
-            raise ValueError("release assets differ from the reviewed inventory")
+        if expected_assets is not None:
+            _require_reviewed_inventory(observed, expected_assets)
 
     print("Running initial checks on release metadata, CI results, and the GitHub draft.", flush=True)
     head = _sha(run_git_command(["--no-pager", "rev-parse", "HEAD"], cwd=config.root).stdout.strip())

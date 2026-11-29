@@ -3304,6 +3304,96 @@ sys.exit(status)
             self.assertEqual(json.loads((self.root / "native.json").read_bytes()), json.loads(accepted)["native"])
             self.assertIsNone(parse_candidate_policy((self.root / "policy.json").read_bytes()).commit)
 
+    def test_release_workflow_reuses_the_original_benchmark_and_native_selection(self):
+        from research_repo_tools import config, release_workflow
+        from tests.fixtures.release_evidence import interface_policy
+
+        _, policy, native, verifier, accepted, _ = self.candidate_fixture(generated=True)
+        tag, commit = policy.tag, policy.commit
+        self.assertIsNotNone(commit)
+        assert commit is not None
+        with tempfile.TemporaryDirectory() as outside:
+            state = Path(outside).resolve() / commit
+            owner = state.parent / "acquisition"
+            owner.mkdir()
+            (state / "evidence").mkdir(parents=True)
+            tooling = self.root / "tooling"
+            tooling.mkdir(exist_ok=True)
+            (tooling / "release-workflow.toml").write_bytes(
+                b'schema=1\nnative-policy="evidence.toml"\nbenchmark-asset="fixture-{tag}.tar.gz"\nbenchmark-workflow="release-benchmarks.yml"\n'
+            )
+            interface_policy(self.root, native)
+            for name in ("run.json", "evidence.json"):
+                (owner / name).write_bytes((self.root / name).read_bytes())
+            (owner / "policy.json").write_bytes(serialize_candidate_policy(replace(policy, commit=None)))
+            (owner / "acquisition.sha256").write_bytes(acquisition_assertion_digest(policy).encode("ascii"))
+            (owner / "publication.json").write_bytes(self.publication_receipt)
+            (owner / "publication.sha256").write_bytes(self.publication_digest.encode("ascii"))
+            selection = deterministic_json(json.loads(accepted)["native"])
+            (state / "evidence/selection.json").write_bytes(selection)
+            settings = config.parse(
+                {
+                    "publishing": {
+                        "package": native.package,
+                        "registry": "crates-io",
+                        "repository": policy.repository,
+                        "required-checks": [{"name": "native", "app-id": 15368}],
+                    }
+                },
+                root=self.root,
+            )
+            with (
+                patch.dict(os.environ, {"RRT_RELEASE_ACQUISITION": str(owner)}),
+                patch.object(release_workflow, "_state", return_value=state),
+                patch("research_repo_tools.release_interfaces.require_release_checkout"),
+                patch(
+                    "research_repo_tools.release_publishing._api",
+                    return_value=[
+                        {
+                            "total_count": 1,
+                            "check_runs": [
+                                {"id": 33, "head_sha": commit, "name": "native", "app": {"id": 15368}, "status": "completed", "conclusion": "success"}
+                            ],
+                        }
+                    ],
+                ),
+                patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("unexpected benchmark acquisition")),
+            ):
+                with self.assertRaisesRegex(ValueError, "accept the benchmark acquisition"):
+                    release_workflow.accept_benchmarks(settings, tag, commit, selection, require_saved=True)
+                different = json.loads(selection)
+                different["run"]["run_attempt"] += 1
+                different["artifact"]["id"] += 1
+                for saved, diagnostic in ((False, "already contains different evidence"), (True, "native selection, acquisition, or archive changed")):
+                    with self.subTest(saved=saved):
+                        verifier.return_value = deterministic_json(different)
+                        with self.assertRaisesRegex(ValueError, diagnostic):
+                            release_workflow.accept_benchmarks(settings, tag, commit, selection, require_saved=saved)
+                        self.assertEqual((state / "evidence/selection.json").read_bytes(), selection)
+                        self.assertFalse((state / "revalidated.json").exists())
+                        if saved:
+                            self.assertEqual((state / "acceptance.json").read_bytes(), accepted)
+                        else:
+                            self.assertFalse((state / "acceptance.json").exists())
+                            self.assertFalse((state / "policy.json").exists())
+                        verifier.return_value = selection
+                        release_workflow.accept_benchmarks(settings, tag, commit, selection, require_saved=saved)
+                self.assertEqual((state / "revalidated.json").read_bytes(), accepted)
+                self.assertEqual((state / "acceptance.json").read_bytes(), accepted)
+                files = release_workflow._benchmark_files(settings, state, "fixture-{tag}.tar.gz", tag)
+                self.assertEqual(set(files), {"policy.json", "acceptance.json", f"fixture-{tag}.tar.gz"})
+                self.assertEqual(hashlib.sha256(files[f"fixture-{tag}.tar.gz"]).hexdigest(), json.loads(accepted)["archive_sha256"])
+                configured = "{package}-{version}-benchmarks.tar.gz"
+                rendered = f"{native.package}-{tag.removeprefix('v')}-benchmarks.tar.gz"
+                versioned_files = release_workflow._benchmark_files(settings, state, configured, tag)
+                self.assertEqual(set(versioned_files), {"policy.json", "acceptance.json", rendered})
+                self.assertEqual(versioned_files[rendered], files[f"fixture-{tag}.tar.gz"])
+                reviewed_digest = state / "reviewed.sha256"
+                reviewed_digest.write_bytes(b"original transfer digest\n")
+                renamed = release_workflow._benchmark_files(settings, state, reviewed_digest.name, tag)
+                self.assertEqual(renamed[reviewed_digest.name], files[f"fixture-{tag}.tar.gz"])
+                self.assertEqual(reviewed_digest.read_bytes(), b"original transfer digest\n")
+
     def test_candidate_retention_uses_two_fresh_checks_and_preserves_originals_on_failure(self):
         from research_repo_tools.candidate_reuse import retain_candidate_release
         from research_repo_tools.dependency_provenance import check_release_dependencies
@@ -3819,6 +3909,272 @@ sys.exit(status)
         with self.assertRaisesRegex(ValueError, "checkout changed"):
             verify_candidate_release(self.root, evidence, policy, native, lambda endpoint: {}, acquisition_sha256=acquisition_assertion_digest(policy))
         provider.assert_called_once()
+
+    def test_dispatched_published_candidate_verifies_the_original_acquisition_and_signed_crate(self):
+        from research_repo_tools import config
+        from research_repo_tools.published_event import verify_published_candidate
+        from research_repo_tools.registry import RegistryVersion
+        from research_repo_tools.release_assets import GitHubRelease, serialize_release_target
+        from research_repo_tools.release_evidence import create_evidence_manifest, verify_release_evidence
+        from research_repo_tools.release_interfaces import _read_candidate_input, load_published_event_policy
+        from tests.fixtures.receipts import Provider as EventProvider
+        from tests.fixtures.receipts import TagPushPolicy
+        from tests.fixtures.release_evidence import Provider as NativeProvider
+        from tests.fixtures.release_evidence import interface_policy
+
+        evidence, policy, native, verify_native, _, _ = self.candidate_fixture(generated=True)
+        assert policy.commit is not None
+        version = policy.tag.removeprefix("v")
+        native = replace(native, guarantee="cargo-archive")
+        checkout = self.root
+        owner = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        target = ReleaseTarget(policy.repository, policy.tag, 17, policy.commit)
+        event = EventProvider(
+            TagPushPolicy(target.repository, ".github/workflows/publish.yml", "Publish", (("published-release", ("Verify source",)),)), target
+        )
+        crate = f"{native.package}-{version}.crate"
+        tools = {"cargo": "cargo fixture", "rustc": "rustc fixture"}
+        with tarfile.open(owner / crate, mode="w:gz") as tar:
+            for name, payload in (
+                ("Cargo.toml", f'[package]\nname="{native.package}"\nversion="{version}"\n'.encode()),
+                (".cargo_vcs_info.json", deterministic_json({"git": {"sha1": target.commit}, "path_in_vcs": ""})),
+            ):
+                info = tarfile.TarInfo(f"{native.package}-{version}/{name}")
+                info.size = len(payload)
+                tar.addfile(info, io.BytesIO(payload))
+        producer = NativeProvider(native, commit=target.commit, version=version)
+        manifest = create_evidence_manifest(native, version, target.commit, 123, 2, producer.read, archive=owner / crate, tools=tools)
+        producer.retain(manifest, (owner / crate).read_bytes())
+        # Exercise the installed native verifier against its own signed artifact.
+        verify_native.side_effect = verify_release_evidence
+        self.enterContext(patch("research_repo_tools.release_validation.subprocess.run", side_effect=producer.execute))
+        accepted = verify_candidate_release(
+            checkout,
+            evidence,
+            policy,
+            native,
+            producer.read,
+            acquisition_sha256=acquisition_assertion_digest(policy),
+            publication_receipt=self.publication_receipt,
+            publication_sha256=self.publication_digest,
+        )
+        for name, data in (
+            ("run.json", serialize_evidence(evidence)[0]),
+            ("evidence.json", serialize_evidence(evidence)[1]),
+            ("policy.json", serialize_candidate_policy(policy)),
+            ("acceptance.json", accepted),
+        ):
+            (owner / name).write_bytes(data)
+        archive = "benchmark.tar.gz"
+        publish_publication(plan_candidate_archive(owner, "run.json", "evidence.json", "policy.json", "acceptance.json", archive))
+        payloads = {name: (owner / name).read_bytes() for name in (crate, archive, "policy.json", "acceptance.json")}
+        assets = tuple((name, identifier, len(data), hashlib.sha256(data).hexdigest()) for identifier, (name, data) in enumerate(payloads.items(), 10))
+        inventory = {name: {"id": identifier, "size": size, "sha256": digest} for name, identifier, size, digest in assets}
+        (owner / "target.json").write_bytes(serialize_release_target(target))
+        transfer = deterministic_json(
+            {
+                "schema": "research-repo-tools/release-asset-batch/v1",
+                "state": "complete",
+                "target": json.loads(serialize_release_target(target)),
+                "assets": inventory,
+                "inputs": {name: {"size": info["size"], "sha256": info["sha256"]} for name, info in inventory.items()},
+                "dependencies_sha256": "d" * 64,
+            }
+        )
+        event.retain_published(acceptance_sha256=inventory["acceptance.json"]["sha256"], crate_sha256=inventory[crate]["sha256"])
+        proof = {
+            "run": 101,
+            "attempt": 1,
+            "artifact": 201,
+            "digest": event.artifact["digest"],
+            "transfer": hashlib.sha256(transfer).hexdigest(),
+            "acquisition": acquisition_assertion_digest(policy),
+            "publication": self.publication_digest,
+            "acceptance": hashlib.sha256(accepted).hexdigest(),
+        }
+        (owner / "proof.json").write_bytes(deterministic_json(proof))
+        (owner / "transfer.json").write_bytes(transfer)
+        (owner / "tools.json").write_bytes(deterministic_json(tools))
+        interface_policy(owner, native)
+        (owner / "event.toml").write_bytes(
+            tomli_w.dumps(
+                {
+                    "schema": 1,
+                    "repository": target.repository,
+                    "workflow": event.policy.workflow,
+                    "workflow-name": "Publish",
+                    "benchmark-asset": archive,
+                    "jobs": [{"name": "published-release", "steps": ["Verify source"], "runner-labels": ["ubuntu-24.04"]}],
+                }
+            ).encode()
+        )
+        (owner / "pyproject.toml").write_bytes(
+            tomli_w.dumps(
+                {
+                    "tool": {
+                        "research-repo-tools": {
+                            "publishing": {
+                                "registry": "crates-io",
+                                "package": native.package,
+                                "repository": target.repository,
+                                "required-checks": [{"name": "ci", "app-id": 1}],
+                            }
+                        }
+                    }
+                }
+            ).encode()
+        )
+        release = GitHubRelease(
+            target.repository,
+            target.tag,
+            target.release_id,
+            False,
+            True,
+            False,
+            assets,
+            asset_states=tuple((identifier, "uploaded") for _, identifier, _, _ in assets),
+        )
+
+        def read(endpoint, *, repository):
+            self.assertEqual(repository, target.repository)
+            return (event if any(part in endpoint for part in ("publish.yml", "/101", "/201")) else producer).read(endpoint)
+
+        def execute(command, **kwargs):
+            return (event if "/201/zip" in command[-1] else producer).execute(command, **kwargs)
+
+        def download(root, repo, identifier, limit):
+            self.assertEqual((root, repo), (checkout, target.repository))
+            (name,) = (name for name, item in inventory.items() if item["id"] == identifier)
+            return payloads[name]
+
+        self.enterContext(patch("research_repo_tools.release_assets._remote_commit", return_value=target.commit))
+        observation = self.enterContext(patch("research_repo_tools.release_assets._release_by_id", return_value=release))
+        self.enterContext(patch("research_repo_tools.release_assets.lookup_release", return_value=release))
+        self.enterContext(patch("research_repo_tools.release_assets._download", side_effect=download))
+        self.enterContext(patch("research_repo_tools.published_event.api", side_effect=read))
+        self.enterContext(patch("research_repo_tools.release_validation.subprocess.run", side_effect=execute))
+        self.enterContext(patch("research_repo_tools.release_publishing.check_release_source", return_value=target.commit))
+        cmd = [
+            "--root",
+            str(owner),
+            "release",
+            "evidence",
+            "published-candidate",
+            "event.toml",
+            "--checkout",
+            str(checkout),
+            "--target",
+            "target.json",
+            "--transfer",
+            "transfer.json",
+            "--proof",
+            "proof.json",
+            "--native-policy",
+            "evidence.toml",
+            "--reproduced-archive",
+            crate,
+            "--tools",
+            "tools.json",
+        ]
+        before = self.log.read_bytes()
+        policy_files = {path: path.read_bytes() for path in (owner / "event.toml", owner / "evidence.toml")}
+        replaced = False
+
+        def replace_policies_after_capture(path, *, limit):
+            nonlocal replaced
+            data = _read_candidate_input(path, limit=limit)
+            if path == owner / "transfer.json" and not replaced:
+                for policy_path in policy_files:
+                    policy_path.write_bytes(b"schema = 99\n")
+                replaced = True
+            return data
+
+        def restore_policy_files(*args, **kwargs):
+            accepted = verify_candidate_release(*args, **kwargs)
+            for policy_path, original in policy_files.items():
+                self.assertEqual(policy_path.read_bytes(), b"schema = 99\n")
+                policy_path.write_bytes(original)
+            return accepted
+
+        with (
+            patch("research_repo_tools.candidate_reuse.verify_candidate_release", side_effect=restore_policy_files),
+            patch("research_repo_tools.release_interfaces._read_candidate_input", side_effect=replace_policies_after_capture),
+        ):
+            self.assertEqual(main(cmd), 0)
+        self.assertEqual(len(event.downloads), 1)
+
+        def replace_reproduction(*args, **kwargs):
+            accepted = verify_candidate_release(*args, **kwargs)
+            (owner / crate).write_bytes(b"another packaging run")
+            return accepted
+
+        with patch("research_repo_tools.candidate_reuse.verify_candidate_release", side_effect=replace_reproduction):
+            verify_published_candidate(
+                config.load(owner / "pyproject.toml", root=checkout),
+                load_published_event_policy(owner / "event.toml"),
+                target,
+                transfer,
+                proof,
+                native,
+                reproduced_archive=owner / crate,
+                reproduced_tools=tools,
+            )
+            self.assertEqual((owner / crate).read_bytes(), b"another packaging run")
+            (owner / crate).write_bytes(payloads[crate])
+            with patch("sys.stderr", new_callable=io.StringIO) as error:
+                self.assertEqual(main(cmd), 1)
+                self.assertIn("reproduced Cargo archive changed during verification", error.getvalue())
+        (owner / crate).write_bytes(payloads[crate])
+        self.assertEqual(self.log.read_bytes(), before)
+        dispatch = owner / "dispatch.json"
+        dispatch.write_bytes(deterministic_json({"inputs": {"tag": target.tag, "transfer": transfer.decode(), "proof": json.dumps(proof)}}))
+        hosted = ["--root", str(checkout), "--config", str(owner / "pyproject.toml"), "release", "workflow", "check-dispatch", "--target-dir", str(owner)]
+        env = {
+            "GITHUB_REPOSITORY": target.repository,
+            "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_EVENT_PATH": str(dispatch),
+            "GITHUB_SHA": target.commit,
+            "GITHUB_REF": f"refs/tags/{target.tag}",
+        }
+        with (
+            patch.dict(os.environ, env),
+            patch("research_repo_tools.registry_dispatch._policy", return_value=load_published_event_policy(owner / "event.toml")),
+            patch("research_repo_tools.registry_dispatch._compare_crate", return_value=owner / crate),
+            patch("research_repo_tools.registry_dispatch._tools", return_value=tools),
+            patch("research_repo_tools.release_interfaces.load_evidence_policy", return_value=native),
+        ):
+            for race, diagnostic in (("rerun", "published event run differs"), ("prerelease", "stable"), ("unchanged", None)):
+                event.run["run_attempt"] = 1
+                observation.return_value = release
+
+                def registry_lookup(registry, package, version):
+                    if race == "rerun":
+                        event.run["run_attempt"] = 2
+                    elif race == "prerelease":
+                        observation.return_value = replace(release, prerelease=True)
+                    return RegistryVersion(registry, package, version, present=False)
+
+                with self.subTest(race=race), patch("research_repo_tools.registry_dispatch.lookup_version", side_effect=registry_lookup) as lookup:
+                    with patch("sys.stderr", new_callable=io.StringIO) as error:
+                        self.assertEqual(main(hosted), int(diagnostic is not None), error.getvalue())
+                        if diagnostic:
+                            self.assertIn(diagnostic, error.getvalue())
+                    lookup.assert_called_once()
+        for filename, bad, diagnostic in (
+            ("proof.json", deterministic_json({**proof, "acquisition": "9" * 64}), "assertions differ from trusted Step 1 handoff"),
+            ("proof.json", deterministic_json({**proof, "publication": "9" * 64}), "publication"),
+            ("proof.json", deterministic_json({**proof, "acceptance": "9" * 64}), "acceptance"),
+            ("tools.json", deterministic_json({**tools, "rustc": "another compiler"}), "Cargo reproduction bytes or tools differ"),
+            (crate, b"changed reproduction", "Cargo archive is not a readable"),
+        ):
+            original = (owner / filename).read_bytes()
+            with self.subTest(filename=filename, diagnostic=diagnostic), patch("sys.stderr", new_callable=io.StringIO) as error:
+                (owner / filename).write_bytes(bad)
+                self.assertEqual(main(cmd), 1)
+                self.assertIn(diagnostic, error.getvalue())
+                (owner / filename).write_bytes(original)
+        self.assertEqual(self.log.read_bytes(), before)
 
     def test_candidate_forwards_cargo_reproduction_and_preserves_native_rejection(self):
         evidence, policy, native, provider, accepted, _ = self.candidate_fixture()

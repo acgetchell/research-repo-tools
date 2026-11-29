@@ -193,7 +193,7 @@ def _run(policy: ReusePolicy, run_id: int, attempt: int, read: Callable[[str], A
         or run.get("event") != "pull_request"
         or workflow.get("state") != "active"
         or (workflow.get("path"), run.get("path")) != (policy.validation.workflow, policy.validation.workflow)
-        or (workflow.get("name"), run.get("name")) != (policy.validation.workflow_name, policy.validation.workflow_name)
+        or workflow.get("name") != policy.validation.workflow_name
         or _positive(workflow.get("id")) != _positive(run.get("workflow_id"))
     ):
         raise ValueError("reuse run, attempt, event or workflow identity differs")

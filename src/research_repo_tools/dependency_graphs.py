@@ -7,8 +7,9 @@ import tomllib
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
+from packaging.markers import Marker
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 
@@ -18,10 +19,15 @@ from research_repo_tools.dependency_policy import POLICY_FILE, DependencyProject
 from research_repo_tools.dependency_progress import report
 from research_repo_tools.dependency_sources import (
     GitCommit,
+    IndexedRelease,
     RegistryRelease,
     Source,
     SourceProvider,
     VerifiedSource,
+    exact_version,
+    index_url,
+    locked_artifact_requirements,
+    locked_index_url,
     package_name,
     string,
     table,
@@ -40,7 +46,7 @@ class LockedDependency:
 
     source: Source
     version: str
-    artifacts: tuple[tuple[str, str, int], ...] = ()
+    artifacts: tuple[tuple[str, str, int | None], ...] = ()
     checksum: str | None = None
 
 
@@ -152,6 +158,30 @@ def _git_source(ecosystem: str, name: str, value: str) -> GitCommit:
     )
 
 
+def _index_declarations(uv: dict[str, object], project: DependencyProject) -> set[tuple[str, str]]:
+    """Match each effective named index to an explicit project authorization."""
+    allowed = {(source.index, source.url) for source in project.index_sources}
+    declared = set()
+    for entry in _records(uv.get("index", []), "uv indexes"):
+        identity = (string(entry.get("name"), "index name"), index_url(entry.get("url")))
+        if set(entry) != {"name", "url", "explicit"} or entry.get("explicit") is not True or identity not in allowed or identity in declared:
+            raise ValueError("uv index differs from the explicit release index policy")
+        declared.add(identity)
+    return declared
+
+
+def _index_mapping(value: object, pins: tuple[IndexedRelease, ...]) -> None:
+    rows = _records(value if isinstance(value, list) else [value], "uv index source")
+    mappings = set()
+    for row in rows:
+        if set(row) not in ({"index"}, {"index", "marker"}):
+            raise ValueError("indexed release source permits only an index and optional marker")
+        marker = str(Marker(string(row["marker"], "uv source marker"))) if "marker" in row else None
+        mappings.add((string(row["index"], "uv source index"), marker))
+    if len(mappings) != len(rows) or mappings != {(pin.index, pin.marker) for pin in pins}:
+        raise ValueError("uv source index or marker differs from release policy")
+
+
 def inspect_project(checkout: Path, project: DependencyProject, *, release: bool = True) -> DependencyGraph:
     """Reject non-registry declarations/locks before any native process or lookup."""
     checkout = checkout.resolve(strict=True)
@@ -209,16 +239,28 @@ def inspect_project(checkout: Path, project: DependencyProject, *, release: bool
     owned_paths = {path for _, _, path in owned}
     owned_names = {name for name, _, _ in owned}
     uses_owner = False
+    declared_indexes: set[tuple[str, str]] = set()
+    mapped_packages: set[str] = set()
     for manifest, document in documents.items():
         if project.ecosystem == "python":
             uv = table(table(document.get("tool", {}), "tool").get("uv", {}), "uv")
-            if set(uv) & {"index", "index-url", "extra-index-url", "find-links", "no-index", "dependency-metadata"}:
-                raise ValueError("Python release proof supports only PyPI without alternate indexes or metadata overrides")
+            if set(uv) & {"index-url", "extra-index-url", "find-links", "no-index", "dependency-metadata", "override-dependency-metadata"}:
+                raise ValueError("Python release proof does not support implicit indexes or metadata overrides")
+            declared_indexes.update(_index_declarations(uv, project))
             for requirement in _requirements(document):
                 if requirement.url and release:
                     raise ValueError("Python release dependency declarations cannot use direct URLs, Git or paths")
+            source_names = set()
             for name, raw in table(uv.get("sources", {}), "uv sources").items():
-                if release and not (canonicalize_name(name) in owned_names and inherits_workspace(raw)):
+                package = package_name("python", name)
+                if package in source_names:
+                    raise ValueError("ambiguous Python source aliases")
+                source_names.add(package)
+                pins = tuple(source for source in project.index_sources if source.package == package)
+                if pins:
+                    _index_mapping(raw, pins)
+                    mapped_packages.add(package)
+                elif release and not (package in owned_names and inherits_workspace(raw)):
                     raise ValueError("Python release source overrides must select release-owned workspace packages only")
         else:
             patches = table(document.get("patch", {}), "Cargo patches")
@@ -243,28 +285,45 @@ def inspect_project(checkout: Path, project: DependencyProject, *, release: bool
     if owner and not uses_owner:
         raise ValueError("Cargo helper must depend by path on its declared owner package")
     lock = load_document(lock_path, "dependency lock")
+    if declared_indexes != {(s.index, s.url) for s in project.index_sources} or mapped_packages != {s.package for s in project.index_sources}:
+        raise ValueError("release index source is missing its explicit uv index or package mapping")
     dependencies: list[LockedDependency] = []
     seen: set[tuple[str, str, str]] = set()
     helper_packages = {(name, version) for name, version, _ in owned} if owner else set()
     for item in _records(lock.get("package"), "locked packages"):
         name = package_name(project.ecosystem, string(item.get("name"), "locked name"))
-        version = RegistryRelease(project.ecosystem, name, string(item.get("version"), "locked version")).version
+        pins = tuple(pin for pin in project.index_sources if pin.package == name)
+        version = exact_version(project.ecosystem, item.get("version"), local=bool(pins))
         source = item.get("source")
+        if pins:
+            source = {"registry": locked_index_url(source)}
         key = (name, version, repr(source))
         if key in seen:
             raise ValueError("duplicate locked package identity")
         seen.add(key)
         if project.ecosystem == "python":
             origin = table(source, "uv locked source")
+            indexed = None
+            if pins:
+                index_pins = [pin for pin in pins if pin.url == origin["registry"] and pin.version == version]
+                if len(index_pins) != 1:
+                    raise ValueError("locked Python source or version differs from the authorized release index pin")
+                indexed = index_pins[0]
+                if len(pins) > 1:
+                    markers = item.get("resolution-markers")
+                    if not isinstance(markers, list) or [str(Marker(string(value, "resolution marker"))) for value in markers] != [indexed.marker]:
+                        raise ValueError("locked index variant differs from its authorized source marker")
             if set(origin) in ({"editable"}, {"virtual"}):
                 relative = string(next(iter(origin.values())), "workspace path")
                 candidate = inside(root, relative).resolve()
                 if (name, version, candidate) not in owned:
                     raise ValueError("uv lock contains an external path or separately published workspace package")
                 continue
-            if origin == {"registry": PYPI}:
+            if origin == {"registry": PYPI} or indexed is not None:
                 artifacts = []
                 raw_artifacts = list(_records(item.get("wheels", []), "locked wheels"))
+                if indexed is not None and (not raw_artifacts or "sdist" in item):
+                    raise ValueError("alternate index release proof requires locked wheels only")
                 if "sdist" in item:
                     raw_artifacts.append(table(item["sdist"], "locked sdist"))
                 for artifact in raw_artifacts:
@@ -273,14 +332,13 @@ def inspect_project(checkout: Path, project: DependencyProject, *, release: bool
                         not isinstance(url, str)
                         or not isinstance(digest, str)
                         or re.fullmatch(r"sha256:[0-9a-f]{64}", digest) is None
-                        or type(size) is not int
-                        or size <= 0
+                        or ((indexed is None or "size" in artifact) and (type(size) is not int or size <= 0))
                     ):
-                        raise ValueError("uv locked artifacts require URL, SHA-256 and positive size")
-                    artifacts.append((url, digest[7:], size))
+                        raise ValueError(locked_artifact_requirements(indexed))
+                    artifacts.append((url, digest[7:], size if isinstance(size, int) else None))
                 if not artifacts or len(set(artifacts)) != len(artifacts) or len({a[0] for a in artifacts}) != len(artifacts):
                     raise ValueError("uv locked artifacts are missing or ambiguous")
-                dependencies.append(LockedDependency(RegistryRelease("python", name, version), version, tuple(artifacts)))
+                dependencies.append(LockedDependency(indexed or RegistryRelease("python", name, version), version, tuple(artifacts)))
             elif not release and set(origin) == {"git"}:
                 dependencies.append(LockedDependency(_git_source("python", name, string(origin["git"], "git source")), version))
             else:
@@ -472,9 +530,14 @@ def _verify_graph(
             sources[dependency.source] = verified
         if verified.version != dependency.version:
             raise ValueError("verified source version differs from the lock")
-        artifacts = {(a.url, a.sha256, a.size) for a in verified.artifacts}
-        if dependency.artifacts and not set(dependency.artifacts) <= artifacts:
-            raise ValueError("locked Python artifact differs from published PyPI bytes")
+        artifacts = {(a.url, a.sha256): a for a in verified.artifacts}
+        for url, digest, size in dependency.artifacts:
+            artifact = artifacts.get((url, digest))
+            if artifact is None or (size is not None and artifact.size not in (size, None)):
+                raise ValueError("locked Python artifact differs from published registry bytes")
+            # uv derives the locked registry wheel filename from its URL.
+            if isinstance(dependency.source, IndexedRelease) and artifact.filename != unquote(urlsplit(url).path.rsplit("/", 1)[-1]):
+                raise ValueError("locked wheel filename differs from the Simple index filename")
         if dependency.checksum is not None and (len(verified.artifacts) != 1 or verified.artifacts[0].sha256 != dependency.checksum):
             raise ValueError("locked Cargo checksum differs from crates.io")
         results.append(verified)

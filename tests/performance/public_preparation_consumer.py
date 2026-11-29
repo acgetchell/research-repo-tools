@@ -121,6 +121,57 @@ suites=[{{name="shared",command=["inert","--list"]}}]
 
 
 class TestPreparation(unittest.TestCase):
+    def test_release_intent_accepts_public_cuda_wheel_from_trusted_simple_index(self):
+        self.models()
+        with tempfile.TemporaryDirectory(prefix="CUDA provenance ") as temporary:
+            root = Path(temporary).resolve()
+            settings = fixture(root)
+            index = "https://download.pytorch.org/whl/cu134"
+            host = "download-r2.pytorch.org"
+            filename = "torch-2.15.0+cu134-cp315-cp315-manylinux_2_28_x86_64.whl"
+            url = f"https://{host}/whl/cu134/" + filename.replace("+", "%2B")
+            digest = "802615df50d4b1174c0df683faf537d280ab77ace3fafef539b75597e41e10a6"
+            marker = "platform_machine == 'x86_64' and sys_platform == 'linux'"
+            manifest = root / "pyproject.toml"
+            manifest.write_bytes(
+                manifest.read_bytes()
+                + (
+                    'requires-python=">=3.15,<3.16"\ndependencies=["torch==2.15.0+cu134"]\n'
+                    f'[tool.uv]\nenvironments=["{marker}"]\n[tool.uv.sources]\ntorch={{index="pytorch-cu134"}}\n'
+                    f'[[tool.uv.index]]\nname="pytorch-cu134"\nurl="{index}"\nexplicit=true\n'
+                ).encode()
+            )
+            (root / "dependency-sources.toml").write_bytes(
+                (
+                    'schema=1\n[projects.fixture]\necosystem="python"\n[[projects.fixture.index-sources]]\n'
+                    f'package="torch"\nversion="2.15.0+cu134"\nindex="pytorch-cu134"\nurl="{index}"\nartifact-hosts=["{host}"]\n'
+                ).encode()
+            )
+            (root / "uv.lock").write_bytes(
+                (
+                    f'version=1\nrevision=5\nrequires-python="==3.15.*"\nresolution-markers=["{marker}"]\nsupported-markers=["{marker}"]\n'
+                    '[[package]]\nname="fixture"\nversion="1.1.0"\nsource={virtual="."}\ndependencies=[{name="torch"}]\n'
+                    f'[package.metadata]\nrequires-dist=[{{name="torch",specifier="==2.15.0+cu134",index="{index}"}}]\n'
+                    f'[[package]]\nname="torch"\nversion="2.15.0+cu134"\nsource={{registry="{index}"}}\nwheels=[{{url="{url}",hash="sha256:{digest}"}}]\n'
+                ).encode()
+            )
+            metadata = f'<a href="{url}#sha256={digest}">{filename}</a>'.encode()
+            environment = {key: value for key, value in os.environ.items() if not key.upper().startswith("UV_")}
+            with patch.dict(os.environ, environment, clear=True), patch("research_repo_tools._registry_requests._OPENER.open") as lookup:
+                page = index + "/torch/"
+                response = lookup.return_value.__enter__.return_value
+                response.status, response.url = 200, page
+                response.read.return_value = metadata
+                self.assertEqual(main(["--root", str(root), "performance", "prepare", "release.toml", "--release-intent"]), 0)
+                self.assertEqual(load_preparation(root, settings).current_revision, CURRENT)
+                lookup.assert_called_once()
+                (request,) = lookup.call_args.args
+                self.assertEqual((request.get_method(), request.full_url), ("GET", page))
+                self.assertEqual(
+                    request.get_header("Accept"), "application/vnd.pypi.simple.v1+json, application/vnd.pypi.simple.v1+html;q=0.9, text/html;q=0.8"
+                )
+                response.read.assert_called_once_with(1024 * 1024 + 1)
+
     def test_suite_selection_enforces_active_floors_with_availability_boundaries(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

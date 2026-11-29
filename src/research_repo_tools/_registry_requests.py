@@ -244,7 +244,7 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(RegistryHTTPSHandler(), _NoRedirectHandler())
 
 
-def read_custom_index(url: str, *, limit: int, metadata: bool) -> bytes:
+def read_custom_index(url: str, *, limit: int, metadata: bool, metadata_accept: str = "application/json") -> bytes:
     """Read up to limit + 1 bytes once from a configured metadata or distribution URL.
 
     The caller checks the returned size against the metadata limit or the declared
@@ -253,7 +253,7 @@ def read_custom_index(url: str, *, limit: int, metadata: bool) -> bytes:
     request: str | urllib.request.Request = url
     if metadata:
         request = urllib.request.Request(
-            url, headers={"Accept": "application/json", "User-Agent": "research-repo-tools (https://github.com/acgetchell/research-repo-tools)"}
+            url, headers={"Accept": metadata_accept, "User-Agent": "research-repo-tools (https://github.com/acgetchell/research-repo-tools)"}
         )
     with closing_http_errors(), _OPENER.open(request, timeout=15 if metadata else 30) as response:
         payload = cast(http.client.HTTPResponse, response).read(limit + 1)

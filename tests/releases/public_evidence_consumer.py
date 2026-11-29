@@ -626,6 +626,330 @@ class TestEvidenceInterfaces(unittest.TestCase):
             str(self.command_file),
         ]
 
+    def test_sibling_forks_keep_independent_handoffs_for_the_same_commit_and_tag(self):
+        from research_repo_tools.release_backup import evidence_directory
+
+        fork = self.root / "second checkout"
+        fork.mkdir()
+        tag = "v1.2.3"
+        external = self.root / "release-handoffs"
+        upstream = evidence_directory(self.checkout, "example/package", tag, COMMIT)
+        downstream = evidence_directory(fork, "fork/package", tag, COMMIT)
+        self.assertEqual(upstream, external / "example" / "package" / tag / COMMIT / "evidence")
+        self.assertEqual(downstream, external / "fork" / "package" / tag / COMMIT / "evidence")
+        for path in (upstream, downstream):
+            path.mkdir(parents=True)
+        self.assertEqual(evidence_directory(fork, "EXAMPLE/Package", tag, COMMIT), upstream)
+        self.assertEqual(
+            evidence_directory(self.checkout, release_validation.REPOSITORY, tag, COMMIT),
+            external / "research-repo-tools" / tag / COMMIT / "evidence",
+        )
+        portable = evidence_directory(fork, "con/package.", tag, COMMIT)
+        portable.mkdir(parents=True)
+        self.assertEqual(portable, external / "%636f6e" / "%7061636b6167652e" / tag / COMMIT / "evidence")
+
+    def test_pre_tag_cargo_backup_replays_signed_zip_and_rejects_drift(self):
+        from research_repo_tools import config
+        from research_repo_tools.release_backup import accept_native_evidence, evidence_directory, require_tag_evidence
+
+        policy = replace(CARGO, signing_job=SOURCE.signing_job)
+        tooling = self.checkout / "tooling"
+        tooling.mkdir()
+        interface_policy(tooling, policy).rename(tooling / "release-evidence.toml")
+        settings = config.parse(
+            {
+                "publishing": {
+                    "registry": "crates-io",
+                    "package": "sample",
+                    "repository": "example/package",
+                    "required-checks": [{"name": "linux", "app-id": 7}],
+                }
+            },
+            root=self.checkout,
+        )
+        provider = Provider(policy)
+        archive = self.root / "sample-1.2.3.crate"
+        archive.write_bytes(crate())
+        provider.retain(create_evidence_manifest(policy, "1.2.3", COMMIT, 123, 2, provider.read, archive=archive, tools=TOOLS), archive.read_bytes())
+        directory = evidence_directory(self.checkout, "example/package", "v1.2.3", COMMIT)
+        tag = "v1.2.3"
+        with (
+            patch("research_repo_tools.measurement.resolve_revision", return_value=COMMIT),
+            patch("research_repo_tools.release_interfaces.require_release_checkout") as checkout,
+            patch("research_repo_tools.release_validation.api", side_effect=lambda endpoint, **kwargs: provider.read(endpoint)),
+            patch("research_repo_tools.release_validation.subprocess.run", provider.execute),
+        ):
+            interface_policy(tooling, SOURCE).replace(tooling / "release-evidence.toml")
+            with self.assertRaisesRegex(ValueError, "signed cargo-archive evidence"):
+                accept_native_evidence(settings)
+            with self.assertRaisesRegex(ValueError, "signed cargo-archive evidence"):
+                require_tag_evidence(settings, tag, COMMIT)
+            self.assertFalse(directory.exists())
+            interface_policy(tooling, policy).replace(tooling / "release-evidence.toml")
+            with self.assertRaisesRegex(ValueError, "missing accepted pre-tag"):
+                require_tag_evidence(settings, tag, COMMIT)
+            override_policy = (tooling / "release-evidence.toml").rename(tooling / "custom.toml")
+            with self.assertRaisesRegex(ValueError, "configured native policy.*tooling/release-workflow.toml"):
+                cli.run(cli.parser().parse_args(["release", "evidence", "accept", str(override_policy)]), settings)
+            self.assertFalse(directory.exists())
+            (tooling / "release-workflow.toml").write_bytes(b'schema = 1\nnative-policy = "tooling/custom.toml"\n')
+            original_policy = override_policy.read_bytes()
+
+            def replace_policy(endpoint, **kwargs):
+                if override_policy.is_file():
+                    override_policy.unlink()
+                    override_policy.mkdir()
+                return provider.read(endpoint)
+
+            with patch("research_repo_tools.release_validation.api", side_effect=replace_policy), self.assertRaisesRegex(ValueError, "unsupported-kind"):
+                accept_native_evidence(settings)
+            self.assertFalse(directory.exists())
+            override_policy.rmdir()
+            override_policy.write_bytes(original_policy)
+            accept = cli.parser().parse_args(["release", "evidence", "accept", "tooling/custom.toml"])
+
+            def reserve_destination(endpoint, **kwargs):
+                directory.mkdir(exist_ok=True)
+                return provider.read(endpoint)
+
+            with patch("research_repo_tools.release_validation.api", side_effect=reserve_destination), self.assertRaisesRegex(ValueError, "selection.json"):
+                cli.run(accept, settings)
+            self.assertEqual(list(directory.iterdir()), [])
+            directory.rmdir()
+
+            def competing_rename(candidate, destination):
+                self.assertEqual(destination, directory)
+                shutil.copytree(candidate, destination, ignore=omitted)
+                raise FileExistsError("competing evidence directory won the rename")
+
+            omitted = shutil.ignore_patterns("acceptance.json")
+            with patch.object(Path, "rename", competing_rename), self.assertRaises(ValueError) as conflict:
+                cli.run(accept, settings)
+            self.assertIn("competing evidence directory won the rename", str(conflict.exception))
+            self.assertIn(f"incomplete or invalid accepted release evidence: {directory / 'acceptance.json'}", str(conflict.exception))
+            self.assertEqual((directory / "42.zip").read_bytes(), provider.payload)
+            directory.rename(self.root / "incomplete competing evidence")
+
+            omitted = None
+            with patch.object(Path, "rename", competing_rename), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.run(accept, settings), 0)
+            enrolled = {path.name: path.read_bytes() for path in directory.iterdir()}
+            self.assertEqual(enrolled["42.zip"], provider.payload)
+            record = json.loads(enrolled["selection.json"])
+            self.assertEqual(record["run"]["head_sha"], COMMIT)
+            self.assertEqual(record["run"]["run_attempt"], 2)
+            self.assertEqual(record["policy"]["signing_job"], {"sign": ["Capture", "Sign", "Upload"]})
+            self.assertEqual(json.loads(enrolled["acceptance.json"])["archives"], {"42.zip": provider.artifact["digest"]})
+
+            provider.commands.clear()
+            files = {}
+            self.assertEqual(accept_native_evidence(settings, collect_files=files), (directory, enrolled["selection.json"]))
+            self.assertEqual(files, {archive.name: archive.read_bytes()})
+            self.assertEqual(require_tag_evidence(settings, tag, COMMIT), COMMIT)
+            self.assertFalse(any(command[-1].endswith("/zip") for command in provider.commands))
+            checkout.assert_called_with(self.checkout, COMMIT)
+            self.assertFalse(any("git/ref/tags/" in endpoint for endpoint in provider.requests))
+            with patch.dict(provider.artifact, {"expired": True}), self.assertRaisesRegex(ValueError, "expired"):
+                accept_native_evidence(settings)
+            provider.run["run_attempt"] = 3
+            with self.assertRaisesRegex(ValueError, "attempt changed"):
+                require_tag_evidence(settings, tag, COMMIT)
+            provider.run["run_attempt"] = 2
+            provider.artifact["id"] = 43
+            with self.assertRaises(ValueError):
+                accept_native_evidence(settings)
+            self.assertEqual({path.name: path.read_bytes() for path in directory.iterdir()}, enrolled)
+            provider.artifact["id"] = 42
+            (directory / "42.zip").write_bytes(b"damaged")
+            with self.assertRaisesRegex(ValueError, "size or SHA-256"):
+                require_tag_evidence(settings, tag, COMMIT)
+            self.assertEqual((directory / "42.zip").read_bytes(), b"damaged")
+            (directory / "42.zip").write_bytes(enrolled["42.zip"])
+
+            # A maintainer can archive the complete untagged handoff before accepting a newly reviewed attempt.
+            provider.run["run_attempt"] = 3
+            for job in provider.jobs:
+                job["run_attempt"] = 3
+            provider.certificate["runInvocationURI"] = "https://github.com/example/package/actions/runs/123/attempts/3"
+            provider.artifact.update(id=44, name=f"{policy.artifact_prefix}-123-3")
+            provider.retain(create_evidence_manifest(policy, "1.2.3", COMMIT, 123, 3, provider.read, archive=archive, tools=TOOLS), archive.read_bytes())
+            with self.assertRaisesRegex(ValueError, "attempt changed"):
+                accept_native_evidence(settings)
+            archived = directory.parent.with_name(f"{COMMIT}-attempt-2")
+            directory.parent.rename(archived)
+            with self.assertRaisesRegex(ValueError, "missing accepted pre-tag"):
+                require_tag_evidence(settings, tag, COMMIT)
+            path, renewed = accept_native_evidence(settings)
+            self.assertEqual(path, directory)
+            self.assertEqual(json.loads(renewed)["run"]["run_attempt"], 3)
+            self.assertEqual(require_tag_evidence(settings, tag, COMMIT), COMMIT)
+            self.assertEqual({path.name: path.read_bytes() for path in (archived / "evidence").iterdir()}, enrolled)
+
+    def test_pre_tag_policy_requires_bounded_regular_file(self):
+        from research_repo_tools.release_evidence import MAX_METADATA_BYTES
+
+        tooling = self.checkout / "tooling"
+        tooling.mkdir()
+        policy = tooling / "release-evidence.toml"
+        (self.checkout / "pyproject.toml").write_bytes(
+            b'[tool.research-repo-tools.publishing]\nregistry = "crates-io"\npackage = "sample"\nrepository = "example/package"\n'
+            b'required-checks = [{name = "linux", app-id = 7}]\n'
+        )
+        command = [sys.executable, "-I", "-B", "-X", "utf8", "-m", "research_repo_tools", "--root", str(self.checkout), "release", "evidence", "accept"]
+
+        def rejected(diagnostic):
+            result = subprocess.run(command, cwd=self.checkout, capture_output=True, timeout=30, check=False)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn(diagnostic, result.stderr)
+            self.assertFalse((self.root / "release-handoffs").exists())
+
+        policy.write_bytes(b"#" * (MAX_METADATA_BYTES + 1))
+        rejected(b"exceeds the byte budget")
+        policy.unlink()
+        policy.mkdir()
+        rejected(b"unsupported-kind")
+        mkfifo = getattr(os, "mkfifo", None)
+        if mkfifo is not None:
+            policy.rmdir()
+            mkfifo(policy)
+            rejected(b"unsupported-kind")
+
+    def test_package_selection_requires_a_policy_inside_the_checkout(self):
+        from research_repo_tools import config
+        from research_repo_tools.release_metadata import configured_metadata_policy
+        from research_repo_tools.release_workflow import cargo_target
+
+        settings = config.parse(
+            {
+                "publishing": {
+                    "registry": "crates-io",
+                    "package": "sample",
+                    "repository": "example/package",
+                    "required-checks": [{"name": "linux", "app-id": 7}],
+                }
+            },
+            root=self.checkout,
+        )
+        tooling = self.checkout / "tooling"
+        tooling.mkdir()
+        self.assertEqual(configured_metadata_policy(settings), settings.release)
+        options = tooling / "release-workflow.toml"
+        options.write_bytes(b'schema=1\nnative-policy="policies/native.toml"\n')
+        with self.assertRaisesRegex(FileNotFoundError, "missing native evidence policy"):
+            configured_metadata_policy(settings)
+        outside = self.root / "outside"
+        outside.mkdir()
+        policy = outside / "native.toml"
+        policy.write_bytes(self.policy.read_bytes())
+        alias = self.checkout / "policies"
+        if os.name == "nt":
+            subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", alias.name, r"..\outside"], cwd=self.checkout, check=True, capture_output=True, timeout=30)
+            self.assertTrue(alias.is_junction())
+        else:
+            alias.mkdir()
+            (alias / policy.name).symlink_to(policy)
+        self.assertTrue((alias / policy.name).samefile(policy))
+        for select in (configured_metadata_policy, cargo_target):
+            with self.subTest(select=select.__name__), self.assertRaisesRegex(ValueError, "regular file|unsupported-kind"):
+                select(settings)
+        options.unlink()
+        tooling.rmdir()
+        alias.rename(tooling)
+        default = tooling / "release-evidence.toml"
+        if os.name != "nt":
+            (tooling / policy.name).rename(default)
+            policy.unlink()
+            self.assertTrue(default.is_symlink())
+        self.assertFalse(default.exists())
+        with self.assertRaisesRegex(ValueError, "regular file|unsupported-kind"):
+            configured_metadata_policy(settings)
+
+    def test_built_in_distribution_acceptance_rejects_an_explicit_policy_before_verifying(self):
+        from research_repo_tools import config
+
+        settings = config.parse(
+            {
+                "publishing": {
+                    "registry": "pypi",
+                    "package": "research-repo-tools",
+                    "repository": release_validation.REPOSITORY,
+                    "required-checks": [{"name": "linux", "app-id": 7}],
+                }
+            },
+            root=self.checkout,
+        )
+        args = cli.parser().parse_args(["release", "evidence", "accept", "typo.toml"])
+        with patch("research_repo_tools.release_backup.accept_distribution_evidence") as verify, self.assertRaisesRegex(ValueError, "omit the policy path"):
+            cli.run(args, settings)
+        verify.assert_not_called()
+
+    def test_release_recipe_runs_locked_tooling_outside_checkout_with_real_uv(self):
+        # Probe the real Just and uv boundary with offline wheels; the
+        # evidence acceptance test exercises the verifier installed from RRT.
+        from research_repo_tools.process import resolve_executable
+        from tests.fixtures.wheels import fixture_wheel
+
+        root = self.root / "python release café"
+        root.mkdir()
+        wheel = self.root / "research_repo_tools-1.2.3-py3-none-any.whl"
+        info = "research_repo_tools-1.2.3.dist-info"
+        main = (
+            "import json, os, sys\nfrom pathlib import Path\n"
+            "Path(os.environ['RRT_VERIFIER_MARKER']).touch()\n"
+            "print(json.dumps([str(Path(__file__).resolve()), sys.argv[1:], sys.flags.isolated]))\n"
+        )
+        with zipfile.ZipFile(wheel, "w") as package:
+            files = {
+                f"{info}/METADATA": "Metadata-Version: 2.1\nName: research-repo-tools\nVersion: 1.2.3\n",
+                f"{info}/WHEEL": "Wheel-Version: 1.0\nGenerator: fixture\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+                "research_repo_tools/__init__.py": "",
+                "research_repo_tools/__main__.py": main,
+            }
+            files[f"{info}/RECORD"] = "".join(f"{name},,\n" for name in (*files, f"{info}/RECORD"))
+            for name, data in files.items():
+                package.writestr(name, data)
+        project = root / "pyproject.toml"
+        project.write_text(
+            '[project]\nname="release-fixture"\nversion="0.1.0"\nrequires-python=">=3.15"\n[dependency-groups]\ntooling=["research-repo-tools==1.2.3"]\n'
+            f'[tool.uv.sources]\nresearch-repo-tools={{path="../{wheel.name}"}}\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        (root / "justfile").write_text(template("justfile"), encoding="utf-8", newline="\n")
+        # An ordinary interpreter started from this checkout could import it.
+        (root / "research_repo_tools.py").write_bytes(b'raise RuntimeError("checkout module was imported")\n')
+        marker = self.root / "verifier-started"
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("UV_")}
+        env.update(UV_OFFLINE="1", UV_PYTHON=sys.executable, UV_CACHE_DIR=str(root / ".uv-cache"), RRT_VERIFIER_MARKER=str(marker))
+        uv = resolve_executable("uv", cwd=root)
+        just = resolve_executable("just", cwd=root)
+        subprocess.run([uv, "lock", "--offline"], cwd=root, env=env, check=True, capture_output=True, timeout=60)
+        probe = subprocess.run([just, "release-evidence"], cwd=root, env=env, check=True, capture_output=True, timeout=60)
+        path, args, isolated = json.loads(probe.stdout)
+        self.assertEqual(args, ["release", "evidence", "accept"])
+        self.assertEqual(isolated, 1)
+        self.assertFalse(Path(path).is_relative_to(root))
+        self.assertFalse((root / ".venv").exists())
+        self.assertTrue(marker.is_file())
+        marker.unlink()
+
+        # The new requirement is satisfiable offline, so an unlocked run could start the verifier.
+        lock = root / "uv.lock"
+        original = lock.read_bytes()
+        helper = self.root / "fixture_helper-1.0.0-py3-none-any.whl"
+        helper.write_bytes(fixture_wheel("fixture-helper", "1.0.0", "py3-none-any"))
+        project.write_bytes(
+            project.read_bytes().replace(b'tooling=["research-repo-tools==1.2.3"]', b'tooling=["research-repo-tools==1.2.3", "fixture-helper==1.0.0"]')
+            + f'fixture-helper={{path="../{helper.name}"}}\n'.encode()
+        )
+        stale = subprocess.run([just, "release-evidence"], cwd=root, env=env, check=False, capture_output=True, timeout=60)
+        self.assertNotEqual(stale.returncode, 0)
+        self.assertIn(b"--locked", stale.stderr)
+        self.assertFalse(marker.exists())
+        self.assertEqual(lock.read_bytes(), original)
+        subprocess.run([uv, "lock", "--offline"], cwd=root, env=env, check=True, capture_output=True, timeout=60)
+        self.assertNotEqual(lock.read_bytes(), original)
+
     def test_cli_wait_uses_exact_main_run_without_setup_or_evidence_effects(self):
         provider = Provider(SOURCE)
         polls = 0
@@ -1383,8 +1707,69 @@ class TestPythonDistributionEvidence(unittest.TestCase):
         with patch("research_repo_tools.release_validation.subprocess.run", provider.execute):
             return verify_release_evidence(provider.policy, "1.2.3", COMMIT, provider.read, **kwargs)
 
+    def test_pre_tag_python_backup_yields_exact_files_for_canonical_project_name(self):
+        from research_repo_tools import config
+        from research_repo_tools.release_backup import accept_native_evidence
+
+        checkout = self.root.resolve() / "checkout"
+        tooling = checkout / "tooling"
+        tooling.mkdir(parents=True)
+        (checkout / "pyproject.toml").write_bytes(b'[project]\nname="example_app"\nversion="1.2.3"\n[tool.uv]\npackage=false\n')
+        lock = checkout / "uv.lock"
+        lock.write_bytes(b'[[package]]\nname="example-app"\nversion="1.2.3"\nsource={virtual="."}\n')
+        (checkout / "Cargo.toml").write_bytes(b'[package]\nname="other"\nversion="9.8.7"\n')
+        (checkout / "CHANGELOG.md").write_bytes(b"# Changelog\n\n## [1.2.3] - 2026-09-01\n\n- Ready.\n")
+        assert PYTHON.distributions is not None
+        policy = replace(PYTHON, signing_job=SOURCE.signing_job, distributions=replace(PYTHON.distributions, index_url="https://pypi.org"))
+        provider = self.provider(policy)
+        settings = config.parse(
+            {
+                "publishing": {
+                    "registry": "pypi",
+                    "package": "example-app",
+                    "repository": "example/package",
+                    "required-checks": [{"name": "native", "app-id": 7}],
+                }
+            },
+            root=checkout,
+        )
+        with (
+            patch("research_repo_tools.measurement.resolve_revision", return_value=COMMIT),
+            patch("research_repo_tools.release_interfaces.require_release_checkout"),
+            patch("research_repo_tools.release_validation.api", side_effect=lambda endpoint, **kwargs: provider.read(endpoint)),
+            patch("research_repo_tools.release_validation.subprocess.run", provider.execute),
+        ):
+            for destination in (None, "https://test.pypi.org"):
+                other = replace(policy, distributions=replace(PYTHON.distributions, index_url=destination))
+                interface_policy(tooling, other).replace(tooling / "release-evidence.toml")
+                with self.subTest(destination=destination), self.assertRaisesRegex(ValueError, "obtain signed distribution evidence.*https://pypi.org"):
+                    accept_native_evidence(settings)
+            self.assertFalse((checkout.parent / "release-handoffs").exists())
+            interface_policy(tooling, policy).replace(tooling / "release-evidence.toml")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.run(cli.parser().parse_args(["release", "check", "v1.2.3"]), settings), 0)
+            original_lock = lock.read_bytes()
+            lock.write_bytes(original_lock.replace(b"1.2.3", b"0.1.0"))
+            try:
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaisesRegex(ValueError, "metadata validation failed"):
+                    cli.run(cli.parser().parse_args(["release", "check", "v1.2.3"]), settings)
+            finally:
+                lock.write_bytes(original_lock)
+            directory, original = accept_native_evidence(settings)
+            files = {}
+            self.assertEqual(accept_native_evidence(settings, require_saved=True, collect_files=files), (directory, original))
+            self.assertEqual(files, self.files)
+            self.assertEqual((directory / "42.zip").read_bytes(), provider.payload)
+
     def test_explicit_python_identity_preserves_cargo_and_virtual_workspace_defaults(self):
+        from research_repo_tools.release_metadata import package_version_reference
+
         (self.root / "pyproject.toml").write_bytes(b'[project]\nname="Example.App"\nversion="1.2.3"\n')
+        info = read_package_info(self.root)
+        self.assertEqual(package_version_reference(self.root, info), (self.root / "pyproject.toml", 3))
+        with self.assertRaises(FileNotFoundError) as missing:
+            package_version_reference(self.root, info, kind="cargo")
+        self.assertEqual(Path(missing.exception.filename), self.root / "Cargo.toml")
         for cargo, expected in (
             (b'[workspace]\nmembers=[]\n[workspace.package]\nversion="9.8.7"\n', PackageInfo(None, "9.8.7")),
             (b'[package]\nname="rust-package"\nversion="9.8.7"\n', PackageInfo("rust-package", "9.8.7")),
@@ -1399,6 +1784,92 @@ class TestPythonDistributionEvidence(unittest.TestCase):
             read_package_info(self.root, kind="python")
         with self.assertRaisesRegex(ValueError, "kind"):
             read_package_info(self.root, kind="unknown")  # ty: ignore[invalid-argument-type]  Exercise untyped callers.
+
+    def test_explicit_inherited_cargo_version_in_an_extracted_workspace(self):
+        workspace = self.root.resolve()
+        member = workspace / "crates" / "app"
+        member.mkdir(parents=True)
+        (member / "Cargo.toml").write_bytes(b'[package]\nname="app"\nversion.workspace=true\nworkspace="../.."\n')
+        owner = workspace / "Cargo.toml"
+        manifest = b'[workspace]\nmembers=["crates/app"]\n[workspace.package]\nversion="1.2.3"\n'
+        owner.write_bytes(manifest)
+        # An installation runner may place its temporary directory inside a Git checkout.
+        outer_markers = {parent / ".git" for parent in workspace.parents}
+        exists = Path.exists
+
+        def exists_in_archive(path, *, follow_symlinks=True):
+            return path not in outer_markers and exists(path, follow_symlinks=follow_symlinks)
+
+        self.enterContext(patch.object(Path, "exists", exists_in_archive))
+        self.assertEqual(read_package_info(member, kind="cargo"), PackageInfo("app", "1.2.3"))
+        with self.assertRaisesRegex(ValueError, "repository-contained"):
+            read_package_info(member, kind="cargo", checkout=member.parent)
+        owner.write_bytes(manifest.replace(b'["crates/app"]', b"[]"))
+        with self.assertRaisesRegex(ValueError, "does not include this member"):
+            read_package_info(member, kind="cargo")
+        owner.write_bytes(manifest)
+        (member.parent / ".git").mkdir()
+        with self.assertRaisesRegex(ValueError, "repository-contained"):
+            read_package_info(member, kind="cargo")
+
+    def test_explicit_metadata_requires_regular_manifests_before_open(self):
+        package = self.root / "package"
+        package.mkdir()
+        for kind, name in (("cargo", "Cargo.toml"), ("python", "pyproject.toml")):
+            manifest = package / name
+            if hasattr(os, "mkfifo"):
+                os.mkfifo(manifest)
+                self.assertTrue(manifest.is_fifo())
+            else:
+                manifest.mkdir()
+                self.assertTrue(manifest.is_dir())
+            with (
+                self.subTest(kind=kind),
+                patch.object(Path, "open", side_effect=AssertionError("nonregular manifest reached the parser")),
+                self.assertRaisesRegex(ValueError, "regular file"),
+            ):
+                read_package_info(package, kind=kind, checkout=self.root)
+
+    def test_selected_package_manifest_stays_inside_the_supplied_checkout(self):
+        fixture = self.root / "literal %SystemRoot%"
+        checkout = fixture / "checkout"
+        package = checkout / "package"
+        outside = fixture / "outside"
+        spelling = fixture / "checkout-alias"
+        package.mkdir(parents=True)
+        outside.mkdir()
+        for source in (package, outside):
+            (source / "Cargo.toml").write_bytes(b'[package]\nname="example"\nversion="1.2.3"\n')
+            (source / "pyproject.toml").write_bytes(b'[project]\nname="example"\nversion="1.2.3"\n')
+        for link, target in ((spelling, checkout), (checkout / "escaped", outside)):
+            if os.name == "nt":
+                # Only the fixture's fixed relative names pass through cmd.exe.
+                subprocess.run(
+                    ["cmd.exe", "/d", "/c", "mklink", "/J", link.name, os.path.relpath(target, link.parent)],
+                    cwd=link.parent,
+                    check=True,
+                    capture_output=True,
+                    timeout=30,
+                )
+                self.assertTrue(link.is_junction())
+            else:
+                link.symlink_to(target, target_is_directory=True)
+            self.assertTrue(link.samefile(target))
+        with contextlib.chdir(fixture):
+            for kind in ("cargo", "python"):
+                with self.subTest(kind=kind):
+                    self.assertEqual(
+                        read_package_info(Path("checkout-alias/package"), kind=kind, checkout=Path("checkout-alias")), PackageInfo("example", "1.2.3")
+                    )
+                    with self.assertRaisesRegex(ValueError, "repository-contained"):
+                        read_package_info(Path("checkout-alias/escaped"), kind=kind, checkout=Path("checkout-alias"))
+        if os.name != "nt":
+            # File links can also redirect a literal Cargo version before workspace lookup.
+            (package / "Cargo.toml").unlink()
+            (package / "Cargo.toml").symlink_to(outside / "Cargo.toml")
+            self.assertTrue((package / "Cargo.toml").samefile(outside / "Cargo.toml"))
+            with self.assertRaisesRegex(ValueError, "repository-contained"):
+                read_package_info(package, checkout=checkout)
 
     def test_policy_rejects_implicit_identity_unsafe_inventory_and_destination(self):
         assert PYTHON.distributions is not None
@@ -1608,6 +2079,8 @@ class TestPythonDistributionEvidence(unittest.TestCase):
 
     def test_freshness_accepts_exact_maximum_run_age_and_rechecks_saved_approval(self):
         """A run ages out one microsecond past its limit, even with an unchanged artifact."""
+        from research_repo_tools.release_evidence import _verified_upload_deadline
+
         provider = self.provider()
         assert PYTHON.distributions is not None
         cutoff = self.now - timedelta(seconds=PYTHON.distributions.max_age_seconds)
@@ -1615,6 +2088,7 @@ class TestPythonDistributionEvidence(unittest.TestCase):
         provider.artifact["created_at"] = self.now.isoformat()
         selection = self.verify(provider)
         self.assertEqual(json.loads(selection)["freshness"]["run_created_at"], cutoff.isoformat())
+        self.assertEqual(_verified_upload_deadline(json.loads(selection)), (self.now - datetime(1970, 1, 1, tzinfo=UTC)) // timedelta(microseconds=1))
         provider.commands.clear()
         self.clock.now.return_value = self.now + timedelta(microseconds=1)
         with self.assertRaisesRegex(ValueError, "stale, expired or has inconsistent timestamps"):

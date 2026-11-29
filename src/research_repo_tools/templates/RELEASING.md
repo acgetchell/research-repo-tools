@@ -1,36 +1,27 @@
 # Releasing
 
-## Contents
+Land library and tool updates in a separate maintenance PR **before release preparation**. Run `just update` there. Use the reviewed libraries,
+lockfiles and pinned `uv` from preparation through registry verification.
+[Recover after an unintended update or mid-release uv change](RECOVERING_RELEASES.md#recover-after-an-unintended-update).
 
-1. [Set the release tag](#step-1-set-the-release-tag)
-2. [Prepare the release PR](#step-2-prepare-the-release-pr)
-3. [Publish after the PR is merged](#step-3-publish-after-the-pr-is-merged)
-   - [Open the run and approve publishing](#8-open-the-publishing-run-and-approve-the-registry-deployment)
-   - Verify [crates.io](#rust-crates-on-cratesio) or [PyPI](#python-packages-on-pypi)
+## Step 1: Prepare the release PR
 
-**Resuming a release?** [Choose where to resume](#choose-where-to-resume).
+### 1. Prepare the environment
 
-## Step 1: Set the release tag
-
-Set the target tag first, replacing `X.Y.Z` with the intended version.
+From a clean, current `main`, set the intended tag in Bash or zsh. Keep this shell and the reviewed tool versions for the release.
 
 ```bash
 TAG=vX.Y.Z
+just setup
+gh auth status
 ```
 
-Start from clean, current `main`. Use the same Bash or zsh session throughout and check `gh auth status`.
-Use `just setup` for the locked development tools. Land any tool or dependency
-updates separately before preparing the release PR.
-[Consumer setup](https://github.com/acgetchell/research-repo-tools/blob/main/README.md#install-with-uv)
+Keep the consumer's exact published RRT pin in its manifest, lock and isolated runtime. Configure the native jobs, signing workflow, protected
+registry environment and required assets before preparing the release.
+[Publication configuration](https://github.com/acgetchell/research-repo-tools/blob/main/docs/publishing-api.md)
+[Recover the release environment](RECOVERING_RELEASES.md#recover-the-release-environment).
 
-Declare `published-dependencies = ["research-repo-tools"]` in
-`[tool.research-repo-tools.release]`. Use the exact verified PyPI release in
-the manifest, lock, and isolated runtime. Full Git SHAs are available for ordinary
-CI and rehearsal. Use `--release-intent` when preparing or acquiring release
-performance evidence.
-[Supplier adoption and release checks](https://github.com/acgetchell/research-repo-tools/blob/main/docs/UPDATING_DEPENDENCIES.md)
-
-## Step 2: Prepare the release PR
+### 2. Prepare metadata and notes
 
 ```bash
 git switch -c "release/$TAG"
@@ -38,232 +29,147 @@ just update-version "$TAG"
 just changelog-release "$TAG"
 ```
 
-For a first stable release, use `just release-first "$TAG" YYYY-MM-DD` in place
-of `update-version`. The changelog generator uses the prepared citation date.
-Review the metadata, lock, changelog, and generated archive diff.
+For the first stable release, use `just release-first "$TAG" YYYY-MM-DD` in place of `update-version`. Review the version, citation date,
+notes and changelog archives. [Recover metadata and notes](RECOVERING_RELEASES.md#recover-metadata-and-notes).
 
-For a Cargo project, prepare the locked graph with `just release-cargo-fetch`
-before checking dependencies or acquiring release benchmarks. If the Cargo
-project lives in a subdirectory, pass `--manifest-path PATH` for its manifest.
-When there is no root `Cargo.toml`, set `release_cargo := "true"` in the Justfile.
-The managed release commands use the same cache and root toolchain declaration.
+### 3. Run the release checks and commit
+
+For a root Cargo manifest, populate the managed cache with `just release-cargo-fetch` first. For a nested crate, use
+`just release-cargo-fetch --manifest-path "crate/Cargo.toml"` with its configured path. Repeat for each additional locked Cargo root.
 
 ```bash
 just release-dependency-builds
 just release-dependencies
+just release-version-check
 ```
 
-When release performance evidence is required, run the repository's declared
-acquisition and report commands after these dependency checks. Keep the original
-acquisition, checkpoints, publication receipt, and digests outside the checkout.
-Include the generated report in the release PR.
-[Benchmark acquisition and recovery](https://github.com/acgetchell/research-repo-tools/blob/main/docs/REUSING_BENCHMARKS.md)
+Run the project's required slow scientific tests. If benchmarks are enabled, run its release-intent acquisition, promote the report,
+and review generated documentation. Retain the acquisition, checkpoints, publication receipt and their independently reviewed digests outside the checkout.
+Keep the original acquisition directory available through approval.
 
-Stage the reviewed release metadata and generated artifacts. Commit them with
-the subject `chore(release): prepare $TAG`, substituting the release tag.
+Stage the reviewed files, inspect the diff, then commit the candidate.
 
 ```bash
-just release-version-check
-just ci
+git --no-pager diff --cached --check
+git --no-pager diff --cached
+git commit -m "chore(release): prepare $TAG"
 ```
 
-Require verified published dependencies, synchronized metadata and dated
-notes, and the repository's packaging, platform, and scientific checks.
-Run the repository's local security gate on this commit.
+[Recover the release checks and candidate commit](RECOVERING_RELEASES.md#recover-the-release-checks-and-candidate-commit).
 
-If your review policy assigns one archived raw payload to offline preflight,
-verify it on the clean preparation commit using the original owner receipts
-and independent digests. Use the linked worktree procedure to exclude only
-`<report archive>/runs/<verified identity>/run.json` from local branch review.
-Every sibling must be reviewed. An in-scope skip blocks the gate.
-[Reviewing a large archived payload](https://github.com/acgetchell/research-repo-tools/blob/main/docs/REUSING_BENCHMARKS.md#reviewing-a-large-archived-payload)
+### 4. Validate the candidate
 
-Run the repository's local branch review on the preparation commit. If a
-correction changes the candidate, commit it and repeat the validation and
-review gates on the final commit. Once the gates pass, push the branch and
-open the release PR:
+```bash
+just security
+just ci
+just review origin/main
+```
 
-```sh
+For projects with an archived benchmark payload assigned to offline preflight, review every in-scope sibling.
+[Archived payload review](https://github.com/acgetchell/research-repo-tools/blob/main/docs/REUSING_BENCHMARKS.md#reviewing-a-large-archived-payload)
+[Recover the push gates](RECOVERING_RELEASES.md#recover-the-push-gates).
+
+### 5. Open and merge the release PR
+
+```bash
 git push -u origin "release/$TAG"
+```
+
+#### Open the PR
+
+```bash
 gh pr create --base main --head "release/$TAG" --title "chore(release): release $TAG"
 ```
 
-Include validation results and links to any separately retained evidence in the PR.
+#### Wait for hosted checks and merge
 
-## Step 3: Publish after the PR is merged
+Record the local gate results and release tracker in the PR. Wait for all required hosted checks and reviews before merging. Keep its merge commit.
+[Recover the release PR](RECOVERING_RELEASES.md#recover-the-release-pr).
 
-### 1. Synchronize `main`
+## Step 2: Publish after the PR is merged
 
-From a clean checkout, update your local `main` after the release PR merges.
+### 1. Synchronize main and wait for CI
 
-```sh
+```bash
 git switch main && git pull --ff-only origin main
 ```
 
-In GitHub **Actions**, open the push to `main` for the release PR you just merged.
-Wait for the complete validation run to succeed, including the package producer
-and native jobs. Confirm the commit shown on the run matches your local checkout.
-If your pull brought in a later commit, [check out the release commit][release-checkout].
+#### Inspect CI at the merge commit
 
-If benchmarks are required, verify and save acceptance for this checkout using
-the original acquisition and publication receipts and the repository's external trusted runtime.
-[Verifying release evidence](https://github.com/acgetchell/research-repo-tools/blob/main/docs/VERIFYING_RELEASE_EVIDENCE.md)
+Open the CI run for the push to `main` at the release PR's merge commit. Wait for the complete successful attempt, including signing, native
+platforms and required security results. Verify its full SHA against `git rev-parse HEAD`.
+[Check out the release commit](RECOVERING_RELEASES.md#check-out-the-release-commit).
 
-### 2. Create and verify the annotated tag
+### 2. Accept the evidence and push the annotated tag
+
+```bash
+just release-evidence
+```
+
+Check the commit, workflow run, attempt, signer and artifact identities. Keep the exact ZIPs with `selection.json` and `acceptance.json` in
+`../release-handoffs/<owner>/<repository>/<tag>/<commit>/evidence/`. When benchmarks are enabled, confirm the selection and acceptance refer to the
+original acquisition and reviewed native run.
+[Recover the original signed evidence](RECOVERING_RELEASES.md#recover-the-original-signed-evidence).
 
 ```bash
 just tag "$TAG"
 ```
 
-Success prints the local tag, reviewed SHA, and annotation or canonical
-changelog link. Use `just tag-preview "$TAG"` from the same checkout for
-optional inspection. For a cold managed Cargo cache, run `just release-cargo-fetch`
-and retry the same tag and commit. Projects with additional independent Cargo
-roots can pass `--manifest-path PATH` to fetch each declared lock.
-
-### 3. Push the tag
+Inspect the printed SHA and annotation, then explicitly push the reviewed tag.
 
 ```bash
 git push origin "refs/tags/$TAG"
 ```
 
-### 4. Verify the release commit
+[Reconcile the tag push](RECOVERING_RELEASES.md#reconcile-the-tag-push).
 
-Use the repository's evidence workflow or `just release-evidence` wrapper with
-its reviewed selection. Record the run, attempt, artifact IDs, and digests for
-the exact tagged commit.
+### 3. Stage the prepared draft
 
-### 5. Create the draft GitHub release
-
-In GitHub **Actions**, open the preparation run triggered by your tag push.
-Confirm it shows **Success** before retrieving the draft. If it produces RRT draft
-receipts, follow the [receipt retrieval command][draft-receipt]
-from this release checkout with the same `TAG`. It saves the original run,
-attempt, draft ID and commit outside the checkout. A retry revalidates those
-same records. If your workflow supplies its own authenticated target, use the
-original file it produced. For workflows that only create a draft, capture it
-once using the [release target handoff][release-target].
-Set `RELEASE_TARGET` to the saved target file for the remaining steps.
-
-[draft-receipt]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/PREPARING_DRAFTS.md#retrieve-original-preparation-output
-[release-checkout]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/RECOVERING_RELEASES.md#check-out-the-release-commit
-[release-target]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/VERIFYING_RELEASE_EVIDENCE.md#trusted-release-target-handoff
-
-### 6. Review the draft
-
-Open the draft for your tag in GitHub **Releases**. Confirm the title and
-read the notes or linked changelog as they will appear to users. Under
-**Assets**, check that every required attachment is uploaded and nonempty.
-Compare the names and SHA-256 digests with the retained validation evidence.
-[Command-line draft checks](https://github.com/acgetchell/research-repo-tools/blob/main/docs/RECOVERING_RELEASES.md#inspect-a-draft-from-the-command-line)
-If a required file is missing or differs, leave the draft unpublished.
-If the repository attaches benchmarks separately, run its attachment recipe
-with the original acceptance and captured draft target before approving the inventory.
-
-For the [Cargo publication workflow template](https://github.com/acgetchell/research-repo-tools/blob/main/src/research_repo_tools/templates/publish-crates.yml),
-enable immutable releases and attach the exact `PACKAGE-VERSION.crate` retained
-by validation to this draft. Include its name pattern in `publishing.required-assets`
-so `just release-publish` requires it at the GitHub approval step.
-
-### 7. Publish the reviewed GitHub Release
+Wait for the original tag-push preparation run to succeed. The stage command retrieves the original tag-push receipt, binds its draft to the
+pre-tag selection, and uses its retained staging journal.
 
 ```bash
-just release-publish "$TAG" --target "$RELEASE_TARGET"
+just release-stage
+just release-benchmarks "$TAG"
 ```
 
-Preserve any required receipt and acceptance arguments from the repository's
-publication policy. Publish from a human GitHub CLI session. For repositories
-that dispatch the registry workflow explicitly, use the same tag and original
-approved handoff.
+Wait for any configured benchmark verification to pass. Keep the captured draft ID, transfer and the original handoff directory.
+[Recover staging](RECOVERING_RELEASES.md#recover-staging).
 
-### 8. Open the publishing run and approve the registry deployment
+### 4. Review the draft
 
-In GitHub Actions, open the publishing run for the reviewed tag and commit.
-If the repository dispatches publication explicitly, open that dispatch run.
+Open the draft by its captured ID. Read the title, notes and changelog as users will see them. Compare the complete uploaded inventory,
+including provider IDs, sizes and SHA-256 digests. Match the signed crate or the wheel and sdist to the approved selection. Include the archived
+measurements, policy and acceptance when benchmarks are enabled.
+[Inspect the draft and resolve conflicts](RECOVERING_RELEASES.md#recover-staging).
 
-| Destination | Workflow run | Protected environment to select |
-| --- | --- | --- |
-| Python package on PyPI | **Publish to PyPI** | `pypi` |
-| Rust crate on crates.io | **Publish to crates.io** | `crates-io` |
-
-Use the names configured in your repository if they differ. Once verification
-passes and the upload job requests approval, click **Review deployments**,
-select the environment above, then click **Approve and deploy**. Wait for the
-upload job to succeed before verifying the registry version.
-[GitHub deployment review](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/review-deployments)
-
-### 9. Verify registry availability and downstream resolution
+### 5. Publish the GitHub Release
 
 ```bash
-just release-verify "$TAG" --target "$RELEASE_TARGET"
+just release-review "$TAG" release-publish "$TAG"
 ```
 
-Require the published stable GitHub Release, its required assets, and the exact
-registry version. Check the package in a fresh consumer and record the release,
-workflow, artifact, and consumer identities after its registry checksum check passes.
+Use a human GitHub CLI session. Keep exclusive control of the draft until publication confirms the reviewed inventory on the immutable release.
+[Recover GitHub publication](RECOVERING_RELEASES.md#recover-github-publication).
 
-#### Rust crates on crates.io
+### 6. Open the run and approve publishing
 
-`cargo publish` packages the reviewed checkout for upload. The `--no-verify`
-flag skips the verification build. The packaged workflow checks that the
-immutable GitHub Release has the retained `.crate` before obtaining a registry
-token. After upload, it compares the crates.io SHA-256 with the SHA-256 GitHub
-records for that attachment. A mismatch fails the workflow. To repeat this check,
-run `just release-verify "$TAG" --require-crate-asset --publication-only`.
-The workflow checks current dependency yank status after deployment approval,
-before requesting the token.
-
-For a manual check from outside the checkout, set `REPOSITORY` to the GitHub
-`owner/repo` and `PACKAGE` to the crates.io name, then run the installed CLI:
-
-```sh
-research-repo-tools release visibility "$TAG" \
-  --repository "$REPOSITORY" --registry crates-io --package "$PACKAGE"
+```bash
+just release-upload "$TAG"
 ```
 
-Pass `--target PATH` if you have the original captured release target. Compare
-the printed `Registry archive SHA-256` with the SHA-256 of the retained `.crate`.
-Require an exact match before recording the upload as verified.
+Open the indicated registry run for the immutable release. After verification succeeds, click **Review deployments**, select the configured
+**crates-io** or **pypi** environment,
+then **Approve and deploy**. Wait for the upload to finish. [Recover registry approval and upload](RECOVERING_RELEASES.md#recover-registry-approval-and-upload).
 
-#### Python packages on PyPI
+### 7. Verify the published package
 
-The publication workflow downloads the wheel and sdist attached to the GitHub
-Release, verifies them against signed evidence, and uploads those exact files.
-Compare the published wheel and sdist with the approved hashes of those
-attachments before recording the upload as verified.
-[Published distribution verification](https://github.com/acgetchell/research-repo-tools/blob/main/docs/publishing-api.md#reviewed-registry-publication-api)
+```bash
+just release-verify "$TAG"
+```
 
-### 10. Verify the Zenodo release metadata
-
-If enabled, verify the new version-specific record against the citation
-metadata and record its DOI.
-
-### 11. Remove the merged release branch
-
-Remove the merged release branch locally and on the remote after registry,
-asset, consumer, and applicable Zenodo verification.
-
-## Choose where to resume
-
-Set the release tag again and find the original push to `main` for the merged release or corrective PR.
-Restore `RELEASE_TARGET` to the original captured file. Reuse the retained
-owner directory, acceptance and receipt when running the same recipes in a new shell.
-
-| Stop | Next operation |
-| --- | --- |
-| Notes failed after metadata was prepared | Fix the generator prerequisite and rerun `just changelog-release "$TAG"`. |
-| Acquisition or rendering interrupted | Resume the repository's capture command with its original owner directory and evidence. [Benchmark recovery](https://github.com/acgetchell/research-repo-tools/blob/main/docs/REUSING_BENCHMARKS.md#release-recovery-decisions) |
-| Local `main` has advanced past the merged release PR | [Check out the release commit][release-checkout] and wait for its push to `main` to pass CI. |
-| Main CI pending or an external tag prerequisite failed | Wait for the release's main CI run or fix the prerequisite, then retry `just tag "$TAG"` from the reviewed checkout. |
-| Tag preflight requires a tracked metadata correction | Merge the corrective PR, [validate and select its checkout](#1-synchronize-main), then retry `just tag "$TAG"`. |
-| Draft retrieval or attachment interrupted | Reuse the original output directory with `just release-assets retrieve`, then retry the configured attachment recipe with that target. [Draft recovery](https://github.com/acgetchell/research-repo-tools/blob/main/docs/PREPARING_DRAFTS.md#retry-and-recovery) |
-| GitHub Release published, registry approval pending | [Open the original publishing run and approve its registry deployment](#8-open-the-publishing-run-and-approve-the-registry-deployment). |
-| Registry upload interrupted | Inspect the original GitHub Release and publishing run. Check the exact registry version with `just release-registry "$TAG" --expect present` and compare any published checksums before deciding whether to retry. |
-| Registry verification timed out | Rerun the failing recipe with `RRT_REGISTRY_TIMEOUT_SECONDS=180` and the same candidate records. |
-
-### Recovering a failed run
-
-Preserve the original tag, evidence and draft while diagnosing a failure. Use
-the [consumer recovery procedures](https://github.com/acgetchell/research-repo-tools/blob/main/docs/RECOVERING_RELEASES.md#consumer-workflows)
-for failed workflow attempts, uncertain writes, and unpublished candidate
-replacement. Corrections to already published contents require a new version.
+For Cargo, check the crates.io checksum against the immutable release crate. For Python, compare the downloaded wheel and sdist with the approved
+filenames and hashes. Exercise the exact version in a fresh consumer. Record the package hashes, run and attempt, and consumer result in the
+release tracker.
+If Zenodo is enabled, check the version-specific date, authors, ORCID, license and DOI against `CITATION.cff`.
+Then remove the merged release branch locally and on GitHub. [Recover downstream verification](RECOVERING_RELEASES.md#recover-downstream-verification).

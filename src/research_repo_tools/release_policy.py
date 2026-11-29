@@ -140,8 +140,15 @@ class ReleasePolicy:
     rules: tuple[ReleaseRule, ...] = ()
     tag_policy: Literal["normalized-stable", "canonical-stable"] = "normalized-stable"
     published_dependencies: tuple[str, ...] = ()
+    # Derived from the native evidence policy when selecting a package for release.
+    package_path: str = ""
+    package_kind: Literal["auto", "cargo", "python"] = "auto"
 
     def __post_init__(self) -> None:
+        if self.package_path != "":
+            relative_path(self.package_path)
+        if self.package_kind not in ("auto", "cargo", "python"):
+            raise ValueError("release package kind must be auto, cargo or python")
         object.__setattr__(self, "published_dependencies", dependency_names(self.published_dependencies))
         if not isinstance(self.tag_policy, str) or self.tag_policy not in {"normalized-stable", "canonical-stable"}:
             raise ValueError("tag policy must be normalized-stable or canonical-stable")

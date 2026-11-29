@@ -518,6 +518,10 @@ class TestToolchainConsumer(unittest.TestCase):
                 self.assertEqual(plan_clean(settings).removals, ())
 
 
+class _SharingViolation(PermissionError):
+    winerror = 32
+
+
 class TestManagedReleaseConsumer(unittest.TestCase):
     """The supported CLI authenticates only metadata and repairs verified caches."""
 
@@ -571,6 +575,8 @@ class TestManagedReleaseConsumer(unittest.TestCase):
         def probe(command, args, *, cwd, env, **kwargs):
             self.assertEqual(args, ["--version"])
             self.probes.append(Path(command))
+            if self.failure == "sharing" and len(self.probes) == 1:
+                raise _SharingViolation("staged executable is in use")
             if self.failure == "probe":
                 raise subprocess.CalledProcessError(19, [command, *args], stderr="synthetic-github and synthetic-gh probe failure")
             code = (
@@ -616,6 +622,57 @@ class TestManagedReleaseConsumer(unittest.TestCase):
         self.assertEqual(len(self.requests), 2)
         self.assertEqual(len(self.downloads), 2)
         self.assertEqual(len(self.probes), 6)
+
+    def test_sync_recovers_from_a_sharing_violation_at_probe_and_publication(self):
+        self.failure = "sharing"
+        replace = os.replace
+        publications = []
+
+        def replace_with_contention(source, destination):
+            if Path(destination) == self.target:
+                publications.append(Path(source))
+                if len(publications) == 1:
+                    if os.name == "nt":
+                        # An ordinary Windows reader denies delete sharing during rename.
+                        with Path(source).open("rb"):
+                            return replace(source, destination)
+                    raise _SharingViolation("staged executable is in use")
+            return replace(source, destination)
+
+        with patch.object(os, "replace", side_effect=replace_with_contention):
+            status, _, stderr = self.invoke()
+        self.assertEqual(status, 0, stderr)
+        self.assertEqual(self.target.read_bytes(), self.payload)
+        self.assertEqual(len(publications), 2)
+        self.assertEqual(publications[0], publications[1])
+        self.assertEqual(self.probes, [publications[0], publications[0], self.target])
+        self.assertEqual(self.downloads, [self.url])
+
+    def test_persistent_lock_and_unrelated_permission_error_preserve_cached_binary(self):
+        self.target.parent.mkdir(parents=True)
+        self.target.write_bytes(b"previous cached binary")
+        replace = os.replace
+        for error in (_SharingViolation("persistent lock"), PermissionError("access denied")):
+            with self.subTest(error=error):
+                attempts = []
+
+                def fail_publication(source, destination):
+                    if Path(destination) == self.target:
+                        attempts.append(source)
+                        self.assertLess(len(attempts), 20, "unbounded publication retries")
+                        raise error
+                    return replace(source, destination)
+
+                with patch.object(os, "replace", side_effect=fail_publication), patch("time.sleep"):
+                    status, _, stderr = self.invoke()
+                self.assertEqual(status, 1)
+                self.assertIn(str(error), stderr)
+                self.assertEqual(self.target.read_bytes(), b"previous cached binary")
+                self.assertEqual(list(self.target.parent.iterdir()), [self.target])
+                if isinstance(error, _SharingViolation):
+                    self.assertGreater(len(attempts), 1)
+                else:
+                    self.assertEqual(len(attempts), 1)
 
     def test_lookup_checksum_and_probe_failures_preserve_cache_and_redact_diagnostics(self):
         self.target.parent.mkdir(parents=True)

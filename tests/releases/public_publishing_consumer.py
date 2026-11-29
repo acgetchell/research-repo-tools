@@ -20,9 +20,11 @@ from pathlib import Path
 from typing import Any, cast, override
 from unittest.mock import patch
 
+import yaml
+
 from research_repo_tools import _registry_requests, changelog, cli, config, registry, release_metadata, toolchain, toolchain_config, update_release
 from research_repo_tools.just_inspect import dry_run, inspect_justfile
-from research_repo_tools.process import run_git_command
+from research_repo_tools.process import get_safe_executable, run_git_command
 from research_repo_tools.release_assets import GitHubRelease, ReleaseTarget, serialize_release_target
 from research_repo_tools.release_publishing import (
     RequiredCheck,
@@ -908,8 +910,30 @@ class TestPublishingConsumer(unittest.TestCase):
         self.assertTrue(response.closed)
         opener.assert_called_once()
 
+    def test_protected_registry_upload_requires_verification_from_the_current_dispatch_attempt(self):
+        shell = get_safe_executable("sh")
+        for workflow in ("publish-crates.yml", "publish-python.yml"):
+            jobs = yaml.safe_load(changelog.template(workflow, owner="example", repository="project"))["jobs"]
+            self.assertEqual(jobs["verify"]["outputs"]["attempt"], "${{ github.run_attempt }}")
+            publish = jobs["publish"]
+            self.assertEqual(publish["needs"], "verify")
+            guard = publish["steps"][0]
+            self.assertEqual(guard["env"], {"VERIFIED_ATTEMPT": "${{ needs.verify.outputs.attempt }}"})
+            for current, verified, status in (("1", "1", 0), ("2", "2", 0), ("2", "1", 1), ("2", "", 1)):
+                with self.subTest(workflow=workflow, current=current, verified=verified):
+                    result = subprocess.run(
+                        [shell, "-eu", "-c", guard["run"]],
+                        cwd=self.root,
+                        env={**os.environ, "GITHUB_RUN_ATTEMPT": current, "VERIFIED_ATTEMPT": verified},
+                        capture_output=True,
+                        timeout=30,
+                    )
+                    self.assertEqual(result.returncode, status, result.stderr)
+                    if status:
+                        self.assertIn(b"Rerun all jobs of the original dispatch", result.stderr)
+
     def test_installed_resources_and_bounded_dependency_policy(self):
-        for name in ["RELEASING.md", "publish-crates.yml", "publishing.toml"]:
+        for name in ["RELEASING.md", "publish-crates.yml", "publish-python.yml", "publishing.toml"]:
             rendered = changelog.template(name, owner="example", repository="project")
             self.assertNotIn("__OWNER__", rendered)
             self.assertTrue(rendered.strip())
@@ -948,7 +972,7 @@ class TestPublishingConsumer(unittest.TestCase):
         for arguments in [["v1.2.3"], ["v1.2.3", "--previous-release", "v1.2.2", "--date", "2026-09-01", "--dry-run"]]:
             with self.subTest(arguments=arguments):
                 self.assertIn('release update "$@"', dry_run(self.root, "update-version", arguments).stderr)
-        self.assertIn('release verify --attempts 7 --interval 10 "$@"', dry_run(self.root, "release-verify", ["v1.2.3"]).stderr)
+        self.assertIn('release workflow verify "$@"', dry_run(self.root, "release-verify", ["v1.2.3"]).stderr)
 
     def test_tag_preview_stdout_contains_only_the_annotation(self):
         notes = "Release notes for café.\n"

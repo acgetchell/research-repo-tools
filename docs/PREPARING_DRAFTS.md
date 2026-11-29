@@ -285,10 +285,11 @@ runner-labels = ["ubuntu-24.04"]
 
 Run the consumer's `release-assets` wrapper from the reviewed checkout selected
 from the merged PR. Use the same `TAG` you pushed. The command reads the commit
-from that checkout independently of the receipt.
+from that checkout independently of the receipt. Run `just release-status` and set `HANDOFF_DIR`
+to the absolute commit-specific directory it prints.
 
 ```sh
-RELEASE_DIR="../release-handoffs/$(basename "$PWD")/${TAG:?Set TAG first}"
+RELEASE_DIR="${HANDOFF_DIR:?Set HANDOFF_DIR first}/draft"
 just release-assets retrieve tooling/draft-receipt.toml \
   --tag "$TAG" --commit "$(git rev-parse --verify HEAD)" --output "$RELEASE_DIR"
 RELEASE_TARGET="$RELEASE_DIR/target.json"

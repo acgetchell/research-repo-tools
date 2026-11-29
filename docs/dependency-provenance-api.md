@@ -55,7 +55,7 @@ and 512 MiB compressed/uncompressed bounds per package for the complete native
 development environment, which may include large engines such as Semgrep.
 Retained source-built wheels are bounded at 256 MiB. All checks retain a
 10,000 member/file limit.
-Custom indexes, missing wheel artifacts, or ambiguous installed wheel tags fail
+For individually selected tooling, custom indexes, missing wheel artifacts, or ambiguous installed wheel tags fail
 closed. Package directories are inventoried for added code, including files
 omitted from RECORD. In complete-environment checks, shared namespace files are
 verified against their owning distributions; unrecorded files still fail.
@@ -233,8 +233,10 @@ an old candidate or modify its independent assertions to fit the final pin.
 `research_repo_tools.dependency_sources` owns `RegistryRelease`, `GitCommit`,
 `parse_source` and `verify_source`. Each immutable selector validates its own
 syntax; `verify_source` alone creates `VerifiedSource` availability evidence.
-Python versions follow public PEP 440 rules; Cargo versions follow SemVer.
-Supported release registries are exclusively PyPI and crates.io. Development
+Python versions follow public PEP 440 rules for PyPI. An `IndexedRelease` binds
+an exact canonical Python version, including its optional local label, to a named
+explicit HTTPS index and an allowlist of artifact hosts. Cargo versions follow SemVer
+and use crates.io. Development
 repositories are GitHub repositories pinned to full commit SHAs. A provider's
 `read(url) -> bytes` supplies the response bytes for each lookup. Passing a
 provider selects that transport even when it represents an empty cache. Omitting
@@ -287,11 +289,36 @@ targets. Cargo additionally checks an all-features, unfiltered-target native
 metadata graph with `--locked --offline`. uv checks lock freshness offline with
 builds and interpreter downloads disabled. Neither inspection runs consumer
 startup or build hooks. The native inspector executable must be outside the
-observed checkout. Source replacements, alternate registries/indexes, external
+observed checkout. Unauthorized source replacements and indexes, external
 paths, floating selectors, ambiguous metadata and unsupported provenance fail
 closed. Python build requirements must also have a matching locked identity;
 include them in a dependency group when uv would otherwise resolve them only
 in an isolated build environment.
+
+A Python project's [index source declarations](UPDATING_DEPENDENCIES.md#verified-dependency-sources)
+authorize the exact uv index URL, package, canonical version, source marker and
+HTTPS artifact authorities. A named index must set `explicit = true`. A
+marker-split package with multiple index sources must have distinct, matching
+resolution markers for each locked variant. Use one declaration per distinct
+package/version/index combination. More complex uv resolution forks require
+an explicit reconciliation before release. The verifier reads the package's
+Simple HTML or JSON project page with a 1 MiB limit and checks each locked
+wheel's URL, filename, package, version, non-yanked status and SHA-256.
+Simple JSON can identify a wheel by its declared filename at an opaque download URL.
+For release verification, uv derives a registry wheel's locked filename from the URL's final path component.
+That filename must match the one published by the index.
+The verifier compares sizes whenever the index and lock both supply one. For an installed
+wheel it checks every available size, the hash of the downloaded wheel and its
+installed bytes under the same native byte limits. URI-encoded names such as
+`%2Bcu134` identify the wheel's literal `+cu134` version label.
+
+The installed wheel must match the one source marker active on the target interpreter,
+including when separate indexes publish the same version. For conditional
+sources, run the verifier using the base Python installation recorded by the
+project environment in `pyvenv.cfg` so marker evaluation uses that interpreter.
+The verifier inspects the project environment without running its Python.
+These checks support wheel-only index releases. Alternate source distributions, redirects,
+credentials, HTTP artifact URLs and fallback to other registries are rejected.
 
 Availability proof binds exact PyPI upload URLs, sizes and SHA-256 digests, or
 the crates.io archive checksum and size, and rejects yanked uploads. Cargo's

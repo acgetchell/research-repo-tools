@@ -5,6 +5,7 @@ import copy
 import hashlib
 import io
 import json
+import os
 import subprocess
 import sys
 import tarfile
@@ -14,6 +15,9 @@ from pathlib import Path
 from typing import Any, override
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from research_repo_tools import cli, config, release_assets, release_staging
 from research_repo_tools.release_assets import (
@@ -28,6 +32,7 @@ from research_repo_tools.release_assets import (
 )
 from research_repo_tools.release_publishing import publish_reviewed_release
 from research_repo_tools.release_staging import stage_release_assets
+from tests.fixtures.receipts import Provider
 
 REPOSITORY = "example/project"
 TAG = "v1.2.3"
@@ -233,6 +238,248 @@ class TestReleaseStaging(unittest.TestCase):
                 self.assertEqual(cli.main(args), 1)
             self.assertIn("trusted transfer", error.getvalue())
             self.assertEqual(publish.call_count, 1)
+
+    def test_uncertain_dispatch_retains_the_request_and_reports_its_path(self):
+        from research_repo_tools.registry_dispatch import _dispatch
+
+        settings = config.parse({}, root=self.root)
+        failure = subprocess.TimeoutExpired("gh", 30)
+        with patch("research_repo_tools.registry_dispatch.run_command_bytes", side_effect=failure) as send:
+            with self.assertRaisesRegex(ValueError, "inspect the original workflow run") as raised:
+                _dispatch(settings, self.target, "publish.yml", {"tag": TAG}, self.journal)
+            self.assertIn(str(self.journal), str(raised.exception))
+            self.assertIs(raised.exception.__cause__, failure)
+            self.assertEqual(json.loads(self.journal.read_bytes()), {"ref": TAG, "inputs": {"tag": TAG}})
+            with self.assertRaisesRegex(ValueError, "dispatch outcome is uncertain"):
+                _dispatch(settings, self.target, "publish.yml", {"tag": TAG}, self.journal)
+            self.assertEqual(send.call_count, 1)
+
+    def test_accepted_dispatch_reports_run_when_the_local_receipt_cannot_be_saved(self):
+        from research_repo_tools.registry_dispatch import _dispatch
+
+        settings = config.parse({}, root=self.root)
+        response = subprocess.CompletedProcess(["gh"], 0, b'{"workflow_run_id":31}')
+        # Preserve a conflicting receipt so the operator can reconcile both run IDs.
+        receipt = self.journal.with_suffix(".run.json")
+        receipt.write_bytes(b'{"run":30}')
+        with patch("research_repo_tools.registry_dispatch.run_command_bytes", return_value=response) as send:
+            with self.assertRaisesRegex(ValueError, "GitHub accepted workflow run 31") as raised:
+                _dispatch(settings, self.target, "publish.yml", {"tag": TAG}, self.journal)
+            self.assertIn(str(self.journal), str(raised.exception))
+            self.assertEqual(json.loads(self.journal.read_bytes()), {"ref": TAG, "inputs": {"tag": TAG}})
+            self.assertEqual(receipt.read_bytes(), b'{"run":30}')
+            with self.assertRaisesRegex(ValueError, "dispatch outcome is uncertain"):
+                _dispatch(settings, self.target, "publish.yml", {"tag": TAG}, self.journal)
+            send.assert_called_once()
+
+    def test_benchmark_retry_identifies_the_original_run_and_sends_one_request(self):
+        from research_repo_tools.registry_dispatch import benchmarks
+
+        settings = config.parse({}, root=self.root)
+        options = {"benchmark-workflow": "benchmark.yml"}
+        transfer = self.root / "transfer.json"
+        transfer.write_bytes(b'{"selected":"original"}\n')
+        run = {
+            "id": 31,
+            "run_attempt": 1,
+            "event": "workflow_dispatch",
+            "head_sha": self.target.commit,
+            "head_branch": TAG,
+            "path": ".github/workflows/benchmark.yml",
+            "repository": {"full_name": self.target.repository},
+        }
+        response = subprocess.CompletedProcess([], 0, b'{"workflow_run_id":31}', b"")
+        with (
+            patch("research_repo_tools.registry_dispatch.run_command_bytes", return_value=response) as send,
+            patch("research_repo_tools.registry_dispatch.api", return_value=run) as read,
+        ):
+            benchmarks(settings, self.target, self.root, options)
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                benchmarks(settings, self.target, self.root, options)
+            self.assertIn("/actions/runs/31", output.getvalue())
+            read.assert_called_once_with("actions/runs/31", repository=self.target.repository)
+            with patch.dict(run, run_attempt=2), self.assertRaisesRegex(ValueError, "differs from the original"):
+                benchmarks(settings, self.target, self.root, options)
+            with self.assertRaisesRegex(ValueError, "differs from the original"):
+                benchmarks(settings, self.target, self.root, {"benchmark-workflow": "other.yml"})
+            transfer.write_bytes(b'{"selected":"different"}\n')
+            with self.assertRaisesRegex(ValueError, "uncertain"):
+                benchmarks(settings, self.target, self.root, options)
+            (self.root / "benchmark-dispatch.run.json").unlink()
+            transfer.write_bytes(b'{"selected":"original"}\n')
+            with self.assertRaisesRegex(ValueError, "uncertain"):
+                benchmarks(settings, self.target, self.root, options)
+            self.assertEqual(send.call_count, 1)
+
+    def test_lost_benchmark_response_recovers_the_original_inputs_without_redispatch(self):
+        from research_repo_tools.registry_dispatch import benchmarks
+        from research_repo_tools.release_receipts import TagPushPolicy
+
+        settings = config.parse({}, root=self.root)
+        options = {"benchmark-workflow": "benchmark.yml"}
+        provider = Provider(TagPushPolicy(REPOSITORY, ".github/workflows/benchmark.yml", "Benchmark", (("run", ("Measure",)),)), self.target)
+        provider.run["event"] = "workflow_dispatch"
+        provider.artifact["name"] = "benchmark-dispatch-101-1"
+        (self.root / "transfer.json").write_bytes(b'{"selected":"original"}\n')
+        receipt = self.root / "benchmark-dispatch.run.json"
+        with (
+            patch("research_repo_tools.registry_dispatch.run_command_bytes", side_effect=subprocess.TimeoutExpired("gh", 30)) as send,
+            patch("research_repo_tools.registry_dispatch.api", side_effect=lambda endpoint, *, repository: provider.read(endpoint)),
+            patch("research_repo_tools.release_validation._download_zip", side_effect=lambda repository, identifier, limit: provider.zip),
+        ):
+            with self.assertRaisesRegex(ValueError, "requires the original request"):
+                benchmarks(settings, self.target, self.root, options, recover_run=101)
+            send.assert_not_called()
+            with self.assertRaisesRegex(ValueError, "uncertain"):
+                benchmarks(settings, self.target, self.root, options)
+            request = (self.root / "benchmark-dispatch.json").read_bytes()
+            inputs = json.loads(request)["inputs"]
+            record = {"run": "101", "attempt": "1", "inputs": inputs}
+            provider.retain({"benchmark-dispatch.json": json.dumps({**record, "inputs": {**inputs, "digest": "0" * 64}}).encode()})
+            with self.assertRaisesRegex(ValueError, "inputs differ"):
+                benchmarks(settings, self.target, self.root, options, recover_run=101)
+            self.assertFalse(receipt.exists())
+            provider.retain({"benchmark-dispatch.json": json.dumps(record).encode()})
+            benchmarks(settings, self.target, self.root, options, recover_run=101)
+            self.assertEqual(json.loads(receipt.read_bytes()), {"run": 101, "request_sha256": hashlib.sha256(request).hexdigest()})
+            benchmarks(settings, self.target, self.root, options)
+            send.assert_called_once()
+
+    def test_dispatch_can_be_retried_after_restoring_a_missing_github_cli(self):
+        from research_repo_tools.process import ExecutableNotFoundError
+        from research_repo_tools.registry_dispatch import _dispatch
+
+        settings = config.parse({}, root=self.root)
+        response = subprocess.CompletedProcess([], 0, b'{"workflow_run_id":31}', b"")
+        with patch("research_repo_tools.registry_dispatch.run_command_bytes", side_effect=[ExecutableNotFoundError("missing gh"), response]):
+            with self.assertRaisesRegex(ExecutableNotFoundError, "missing gh"):
+                _dispatch(settings, self.target, "publish.yml", {"tag": TAG}, self.journal)
+            self.assertFalse(self.journal.exists())
+            _dispatch(settings, self.target, "publish.yml", {"tag": TAG}, self.journal)
+        self.assertEqual(json.loads(self.journal.with_suffix(".run.json").read_bytes())["run"], 31)
+
+    def test_unsent_dispatch_identifies_the_claim_when_cleanup_fails(self):
+        from research_repo_tools.process import ExecutableNotFoundError
+        from research_repo_tools.registry_dispatch import _dispatch
+
+        settings = config.parse({}, root=self.root)
+        missing = ExecutableNotFoundError("missing gh")
+        unlink = Path.unlink
+
+        def refuse_claim_removal(path, *, missing_ok=False):
+            if path == self.journal:
+                raise PermissionError("claim is locked")
+            return unlink(path, missing_ok=missing_ok)
+
+        with (
+            patch("research_repo_tools.registry_dispatch.run_command_bytes", side_effect=missing),
+            patch.object(Path, "unlink", refuse_claim_removal),
+            self.assertRaisesRegex(ValueError, "No workflow request was sent") as raised,
+        ):
+            _dispatch(settings, self.target, "publish.yml", {"tag": TAG}, self.journal)
+        self.assertIs(raised.exception.__cause__, missing)
+        self.assertIn(str(self.journal), str(raised.exception))
+        self.assertIn("claim is locked", str(raised.exception))
+        self.assertEqual(json.loads(self.journal.read_bytes()), {"ref": TAG, "inputs": {"tag": TAG}})
+        self.assertFalse(self.journal.with_suffix(".run.json").exists())
+
+    def test_rejected_dispatch_preserves_the_response_status_and_request_for_reconciliation(self):
+        from research_repo_tools.registry_dispatch import _dispatch
+
+        settings = config.parse({}, root=self.root)
+        rejection = subprocess.CalledProcessError(1, ["gh", "api"], stderr=b"gh: Bad credentials (HTTP 401)")
+        with patch("research_repo_tools.registry_dispatch.run_command_bytes", side_effect=rejection):
+            with self.assertRaisesRegex(ValueError, "HTTP 401"):
+                _dispatch(settings, self.target, "publish.yml", {"tag": TAG}, self.journal)
+        self.assertEqual(json.loads(self.journal.read_bytes()), {"ref": TAG, "inputs": {"tag": TAG}})
+        self.assertFalse(self.journal.with_suffix(".run.json").exists())
+
+    def test_oversize_dispatch_stops_before_claiming_the_journal(self):
+        from research_repo_tools.registry_dispatch import _dispatch
+
+        settings = config.parse({}, root=self.root)
+        inputs: dict[str, str] = {"transfer": "é" * (65_535 - len('{"transfer":""}'))}
+        with patch(
+            "research_repo_tools.registry_dispatch.run_command_bytes", return_value=subprocess.CompletedProcess([], 0, b'{"workflow_run_id":31}', b"")
+        ) as send:
+            with self.assertRaisesRegex(ValueError, "65,535-character"):
+                _dispatch(settings, self.target, "publish.yml", {"transfer": inputs["transfer"] + "x"}, self.journal)
+            self.assertFalse(self.journal.exists())
+            send.assert_not_called()
+            _dispatch(settings, self.target, "publish.yml", inputs, self.journal)
+            posted = send.call_args.kwargs["input"]
+            self.assertEqual(json.loads(posted), {"ref": TAG, "inputs": inputs})
+            self.assertEqual(self.journal.read_bytes(), posted)
+
+    def test_publish_reuses_only_the_ci_approval_selected_at_draft_review(self):
+        from research_repo_tools.release_workflow import _reviewed_ci
+
+        settings = config.parse({}, root=self.root)
+        approval = self.root / "approval.json"
+        original = b'{"selection": "original"}\n'
+        approval.write_bytes(original)
+        with patch.dict(os.environ):
+            os.environ.pop("RRT_RELEASE_REUSE_EVIDENCE", None)
+            parser = cli.parser()
+        review = parser.parse_args(["release", "workflow", "review", TAG, "--reuse-evidence", str(approval)])
+        publish = parser.parse_args(["release", "workflow", "publish", TAG, "--approve"])
+        selected = _reviewed_ci(settings, self.root, review)
+        self.assertEqual(selected, original)
+        record = self.root / "reviewed-ci.json"
+        record.write_bytes(original)
+        approval.write_bytes(b'{"selection": "another"}\n')
+        self.assertEqual(_reviewed_ci(settings, self.root, publish), original)
+        publish.reuse_evidence = approval
+        with self.assertRaisesRegex(ValueError, "differs from the selection"):
+            _reviewed_ci(settings, self.root, publish)
+        self.assertEqual(record.read_bytes(), original)
+
+    def test_independent_dispatch_verifies_the_complete_published_inventory(self):
+        transfer = self.stage()
+        digest = hashlib.sha256(transfer).hexdigest()
+        (self.root / "target.json").write_bytes(serialize_release_target(self.target))
+        args = [
+            "--root",
+            str(self.root),
+            "release",
+            "assets",
+            "verify-published",
+            "--target",
+            "target.json",
+            "--transfer",
+            "transfer.json",
+            "--transfer-sha256",
+        ]
+        self.server.release.update(draft=False, immutable=True)
+        self.server.release["assets"].reverse()
+        self.server.calls.clear()
+        self.assertEqual(cli.main([*args, digest]), 0)
+        with contextlib.redirect_stderr(io.StringIO()) as error:
+            self.assertEqual(cli.main([*args, "0" * 64]), 1)
+            self.assertIn("trusted transfer", error.getvalue())
+        published = copy.deepcopy(self.server.release)
+        asset, *others = published["assets"]
+        cases = [
+            {"draft": True, "immutable": False},
+            {"immutable": False},
+            {"prerelease": True},
+            {"id": 51},
+            {"assets": others},
+            {"assets": [asset, *others, dict(asset, id=99, name="extra.json")]},
+            *({"assets": [dict(asset, **change), *others]} for change in ({"id": 99}, {"size": 99}, {"digest": "sha256:" + "0" * 64}, {"state": "starter"})),
+        ]
+        for change in cases:
+            with self.subTest(change=change):
+                self.server.release = {**published, **change}
+                with self.assertRaises(ValueError):
+                    release_staging.verify_published_inventory(self.root, self.target, transfer, transfer_sha256=digest)
+        self.server.release = published
+        self.server.commit = "d" * 40
+        with self.assertRaisesRegex(ValueError, "remote release tag commit"):
+            release_staging.verify_published_inventory(self.root, self.target, transfer, transfer_sha256=digest)
+        for call in self.server.calls:
+            self.assertIn(call[:-1], (["api"], ["api", "--paginate", "--slurp"]))
+            self.assertTrue(call[-1].startswith(f"repos/{REPOSITORY}/"))
 
     def test_batch_rejects_nonportable_names_before_opening_files_or_contacting_github(self):
         for name in ("report.", "CON.txt"):

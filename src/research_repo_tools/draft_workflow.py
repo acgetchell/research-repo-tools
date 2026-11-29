@@ -61,7 +61,7 @@ def plan_release_draft(config: Config, evidence_policy: Path, source: TagSource,
     settings = _settings(config)
     original = _read(evidence_policy)
     policy = load_evidence_policy(evidence_policy)
-    if policy.validation.repository != settings.repository or policy.package != settings.package or policy.signing_job is None:
+    if policy.validation.repository != settings.repository or not settings.matches_package(policy.package) or policy.signing_job is None:
         raise ValueError("draft planning requires matching repository/package and signed evidence policy")
     pinned = None if expected is None else _object(parse_release_json(expected), "original draft handoff")
     selection = None if pinned is None else deterministic_json(pinned.get("selection"))
