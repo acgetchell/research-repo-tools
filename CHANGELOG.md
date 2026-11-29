@@ -5,6 +5,96 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.4] - 2026-11-29
+
+### Merged Pull Requests
+
+- Unify verified releases for Python and Cargo and support trusted uv indexes [#294](https://github.com/acgetchell/research-repo-tools/pull/294)
+- Bump the github-actions group with 4 updates [#289](https://github.com/acgetchell/research-repo-tools/pull/289)
+- Validate release handoffs and preserve case in coverage reports [#284](https://github.com/acgetchell/research-repo-tools/pull/284)
+
+### Changed
+
+- Unify verified releases for Python and Cargo and support trusted uv indexes [#294](https://github.com/acgetchell/research-repo-tools/pull/294)
+  [`b4e0b20`](https://github.com/acgetchell/research-repo-tools/commit/b4e0b204c728a3cc6919d8d3610947e27eed79f5)
+
+#### feat(release): unify verified publication and dependency provenance
+
+#### fix(release): tighten handoff recovery and index validation
+
+#### fix(release): revalidate publication decisions across approval steps
+
+#### fix(release): bind approval retries and verify native package workflows
+
+#### fix(release): recover dispatch receipts and resolve workspace metadata
+
+#### fix(release): select the configured Cargo package across publication
+
+#### fix(release): preserve reviewed evidence through registry approval
+
+#### fix(release): handle unsent dispatches and Simple API variants
+
+#### fix(release): reconcile rejected requests and verify provider metadata
+
+#### fix(release): recheck verified archives and isolate workflow fixtures
+
+#### fix(release): preserve backup and dispatch receipts across publication failures
+
+#### fix(release): check dispatch capacity before publishing reviewed assets
+
+#### fix(release): verify pending approvals and preserve recoverable evidence
+
+#### fix(release): recheck the approved release and recover advancing registry runs
+
+#### fix(release): recover benchmark receipts and recheck publication inputs
+
+#### fix(release): reverify stopped registry runs before renewed approval
+
+### Fixed
+
+- Validate release handoffs and preserve case in coverage reports [#284](https://github.com/acgetchell/research-repo-tools/pull/284)
+  [`9efa8d4`](https://github.com/acgetchell/research-repo-tools/commit/9efa8d4c439eb8c4bce36ccd73a7a3364b9c10da)
+
+#### fix: validate release handoffs and preserve case in coverage reports
+
+- Reject malformed GitHub listings before accepting a prepared draft or
+  posting release evidence, and distinguish the final publishing check.
+- Keep case-distinct Cobertura filenames and prefix matches separate on
+  Windows when a report comes from a case-sensitive checkout.
+- Simplify the maintainer and consumer release checklists, document the
+  v0.3.3 upgrade, and consolidate Actions and benchmark publishing guidance.
+
+#### fix: verify signed draft assets before publishing GitHub releases
+
+### Maintenance
+
+- Bump the github-actions group with 4 updates [#289](https://github.com/acgetchell/research-repo-tools/pull/289)
+  [`0277b85`](https://github.com/acgetchell/research-repo-tools/commit/0277b850049855b95178c5e4cbc0607eb7226fef)
+
+  Bumps the github-actions group with 4 updates: [astral-sh/setup-uv](https://github.com/astral-sh/setup-uv),
+  [github/codeql-action/init](https://github.com/github/codeql-action), [github/codeql-action/analyze](https://github.com/github/codeql-action) and
+  [github/codeql-action/upload-sarif](https://github.com/github/codeql-action).
+
+  Updates `astral-sh/setup-uv` from 10.3.3 to 10.4.0
+
+  - [Release notes](https://github.com/astral-sh/setup-uv/releases)
+  - [Commits](https://github.com/astral-sh/setup-uv/compare/68559e99cc807c1eb7e9238fd43a15bba460eec2...1db35dd8eee11c5894872e0b383ae6c406cf738d)
+
+  Updates `github/codeql-action/init` from 4.39.3 to 4.39.4
+  - [Release notes](https://github.com/github/codeql-action/releases)
+  - [Changelog](https://github.com/github/codeql-action/blob/main/CHANGELOG.md)
+  - [Commits](https://github.com/github/codeql-action/compare/33d7b85da1a04171e211befe2c739303b9a4c066...1bd86f2fdb4b86187fa4059f16f31a3202acc9ea)
+
+  Updates `github/codeql-action/analyze` from 4.39.3 to 4.39.4
+  - [Release notes](https://github.com/github/codeql-action/releases)
+  - [Changelog](https://github.com/github/codeql-action/blob/main/CHANGELOG.md)
+  - [Commits](https://github.com/github/codeql-action/compare/33d7b85da1a04171e211befe2c739303b9a4c066...1bd86f2fdb4b86187fa4059f16f31a3202acc9ea)
+
+  Updates `github/codeql-action/upload-sarif` from 4.39.3 to 4.39.4
+  - [Release notes](https://github.com/github/codeql-action/releases)
+  - [Changelog](https://github.com/github/codeql-action/blob/main/CHANGELOG.md)
+  - [Commits](https://github.com/github/codeql-action/compare/33d7b85da1a04171e211befe2c739303b9a4c066...1bd86f2fdb4b86187fa4059f16f31a3202acc9ea)
+
 ## [0.3.3] - 2026-11-26
 
 ### Merged Pull Requests
@@ -333,6 +423,7 @@ Older releases are archived by minor series:
 - [0.2.x](docs/archives/changelog/0.2.md)
 - [0.1.x](docs/archives/changelog/0.1.md)
 
+[0.3.4]: https://github.com/acgetchell/research-repo-tools/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/acgetchell/research-repo-tools/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/acgetchell/research-repo-tools/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/acgetchell/research-repo-tools/compare/v0.3.0...v0.3.1
