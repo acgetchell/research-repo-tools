@@ -689,9 +689,25 @@ class TestEvidenceInterfaces(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "missing accepted pre-tag"):
                 require_tag_evidence(settings, tag, COMMIT)
             override_policy = (tooling / "release-evidence.toml").rename(tooling / "custom.toml")
+            with self.assertRaisesRegex(ValueError, "configured native policy.*tooling/release-workflow.toml"):
+                cli.run(cli.parser().parse_args(["release", "evidence", "accept", str(override_policy)]), settings)
+            self.assertFalse(directory.exists())
+            (tooling / "release-workflow.toml").write_bytes(b'schema = 1\nnative-policy = "tooling/custom.toml"\n')
+            original_policy = override_policy.read_bytes()
+
+            def replace_policy(endpoint, **kwargs):
+                if override_policy.is_file():
+                    override_policy.unlink()
+                    override_policy.mkdir()
+                return provider.read(endpoint)
+
+            with patch("research_repo_tools.release_validation.api", side_effect=replace_policy), self.assertRaisesRegex(ValueError, "unsupported-kind"):
+                accept_native_evidence(settings)
+            self.assertFalse(directory.exists())
+            override_policy.rmdir()
+            override_policy.write_bytes(original_policy)
             with contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(cli.run(cli.parser().parse_args(["release", "evidence", "accept", str(override_policy)]), settings), 0)
-            override_policy.rename(tooling / "release-evidence.toml")
+                self.assertEqual(cli.run(cli.parser().parse_args(["release", "evidence", "accept", "tooling/custom.toml"]), settings), 0)
             enrolled = {path.name: path.read_bytes() for path in directory.iterdir()}
             self.assertEqual(enrolled["42.zip"], provider.payload)
             record = json.loads(enrolled["selection.json"])
@@ -708,6 +724,8 @@ class TestEvidenceInterfaces(unittest.TestCase):
             self.assertFalse(any(command[-1].endswith("/zip") for command in provider.commands))
             checkout.assert_called_with(self.checkout, COMMIT)
             self.assertFalse(any("git/ref/tags/" in endpoint for endpoint in provider.requests))
+            with patch.dict(provider.artifact, {"expired": True}), self.assertRaisesRegex(ValueError, "expired"):
+                accept_native_evidence(settings)
             provider.run["run_attempt"] = 3
             with self.assertRaisesRegex(ValueError, "attempt changed"):
                 require_tag_evidence(settings, tag, COMMIT)
@@ -741,6 +759,35 @@ class TestEvidenceInterfaces(unittest.TestCase):
             self.assertEqual(json.loads(renewed)["run"]["run_attempt"], 3)
             self.assertEqual(require_tag_evidence(settings, tag, COMMIT), COMMIT)
             self.assertEqual({path.name: path.read_bytes() for path in (archived / "evidence").iterdir()}, enrolled)
+
+    def test_pre_tag_policy_requires_bounded_regular_file(self):
+        from research_repo_tools.release_evidence import MAX_METADATA_BYTES
+
+        tooling = self.checkout / "tooling"
+        tooling.mkdir()
+        policy = tooling / "release-evidence.toml"
+        (self.checkout / "pyproject.toml").write_bytes(
+            b'[tool.research-repo-tools.publishing]\nregistry = "crates-io"\npackage = "sample"\nrepository = "example/package"\n'
+            b'required-checks = [{name = "linux", app-id = 7}]\n'
+        )
+        command = [sys.executable, "-I", "-B", "-X", "utf8", "-m", "research_repo_tools", "--root", str(self.checkout), "release", "evidence", "accept"]
+
+        def rejected(diagnostic):
+            result = subprocess.run(command, cwd=self.checkout, capture_output=True, timeout=30, check=False)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn(diagnostic, result.stderr)
+            self.assertFalse((self.root / "release-handoffs").exists())
+
+        policy.write_bytes(b"#" * (MAX_METADATA_BYTES + 1))
+        rejected(b"exceeds the byte budget")
+        policy.unlink()
+        policy.mkdir()
+        rejected(b"unsupported-kind")
+        mkfifo = getattr(os, "mkfifo", None)
+        if mkfifo is not None:
+            policy.rmdir()
+            mkfifo(policy)
+            rejected(b"unsupported-kind")
 
     def test_built_in_distribution_acceptance_rejects_an_explicit_policy_before_verifying(self):
         from research_repo_tools import config

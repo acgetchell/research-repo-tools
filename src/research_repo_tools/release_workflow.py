@@ -54,6 +54,23 @@ def _configuration(settings: Config) -> dict[str, str]:
     return {key: relative_path(value) for key, value in raw.items()}
 
 
+def cargo_target(settings: Config) -> tuple[str, str]:
+    """Select the Cargo manifest and package used by the signed registry workflow."""
+    from research_repo_tools.release_interfaces import _registry_evidence_policy, load_evidence_policy
+    from research_repo_tools.release_metadata import _read_toml, _require_table
+
+    if _settings(settings).registry != "crates-io":
+        raise ValueError("a Cargo release target requires crates-io publishing")
+    policy = _registry_evidence_policy(settings, load_evidence_policy(settings.path(_configuration(settings).get("native-policy", _NATIVE))))
+    relative = relative_path((Path(policy.path_in_vcs) / "Cargo.toml").as_posix())
+    manifest = settings.root.resolve() / relative
+    if not manifest.is_file() or manifest.resolve() != manifest:
+        raise ValueError(f"expected a regular Cargo manifest in the checkout at {relative}")
+    if _require_table(_read_toml(manifest), "package", manifest).get("name") != policy.package:
+        raise ValueError(f"{relative} must declare the configured Cargo package {policy.package}")
+    return f"./{relative}", policy.package
+
+
 def _state(settings: Config, tag: str, commit: str) -> Path:
     from research_repo_tools.release_backup import evidence_directory
 

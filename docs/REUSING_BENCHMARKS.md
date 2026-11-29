@@ -275,7 +275,8 @@ the original acquisition contract before its raw data can be reused.
 | Draft replaced for an otherwise accepted candidate | Preserve raw evidence if its reuse contract still passes. | Capture the new draft target and derive/reverify its attachment. Old target and upload receipts belong to the old draft. |
 
 For consumers using `just release-evidence`, the native selection can already be saved when benchmark acceptance fails.
-If the native attempt is unchanged, restore the original acquisition inputs and retry.
+If the selected native attempt is unchanged and its original artifacts are still available and unexpired on GitHub, restore the acquisition inputs and retry.
+When the artifacts have expired or disappeared, obtain a complete new signed attempt before renewing acceptance.
 For a renewed native attempt on the same **untagged** commit, obtain maintainer approval and move the entire commit directory printed by
 `just release-status` to a previously unused sibling. Keep the original acquisition directory and its independent digests available.
 Run `just release-evidence` and review the renewed native and benchmark acceptances before tagging. After a tag push, the original draft receipt

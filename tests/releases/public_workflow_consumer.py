@@ -560,6 +560,16 @@ class TestMaintainerWorkflow(unittest.TestCase):
             dispatch_file.write_bytes(deterministic_json({"inputs": request["inputs"]}))
             with patch.dict(os.environ, {**env, "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_EVENT_PATH": str(dispatch_file), "GITHUB_RUN_ID": "301"}):
                 options = ["--target-dir", str(work / "dist")] if cargo else ["--output", str(work / "approved"), "--print-upload-deadline"]
+                for field, malformed, diagnostic in (
+                    ("proof", "[]", "registry dispatch proof must be a JSON object"),
+                    ("proof", "{}", "registry dispatch proof fields"),
+                    ("transfer", "[]", "registry dispatch transfer must be a JSON object"),
+                ):
+                    with self.subTest(field=field, malformed=malformed), patch.dict(request["inputs"], {field: malformed}):
+                        dispatch_file.write_bytes(deterministic_json({"inputs": request["inputs"]}))
+                        self.assertIn(diagnostic, workflow("check-dispatch", *options, status=1))
+                        self.assertFalse((work / "approved").exists())
+                dispatch_file.write_bytes(deterministic_json({"inputs": request["inputs"]}))
                 if site is not None:
                     module = site / "workflow_tool" / "__init__.py"
                     original = module.read_bytes()

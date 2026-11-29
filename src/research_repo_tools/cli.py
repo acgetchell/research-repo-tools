@@ -186,6 +186,8 @@ def parser() -> argparse.ArgumentParser:
     from research_repo_tools.runtime_policy_cli import add_commands as add_runtime_commands
 
     add_release_assets(release)
+    command = release.add_parser("cargo-target", help="read the manifest and package selected by the native publishing policy as JSON")
+    command.add_argument("--github-env", type=Path, help="append RRT_CARGO_MANIFEST and RRT_CARGO_PACKAGE to a GitHub Actions environment file")
     command = release.add_parser("check")
     command.add_argument("tag", nargs="?", help="canonical stable tag; requires final metadata and release notes")
     command.add_argument("--final-release", action="store_true")
@@ -912,6 +914,17 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
         pending = settings.path(str(args.pending)) if args.pending is not None else None
         return review.run(settings.root, base=args.base if args.action == "branch" else None, pending_path=pending, timeout=args.timeout)
     if args.group == "release":
+        if args.action == "cargo-target":
+            from research_repo_tools.ci import export_environment
+            from research_repo_tools.release_workflow import cargo_target
+
+            manifest, package = cargo_target(settings)
+            if args.github_env is None:
+                write_json_stdout({"manifest": manifest, "package": package})
+            else:
+                environment = {"RRT_CARGO_MANIFEST": manifest, "RRT_CARGO_PACKAGE": package}
+                export_environment(settings.path(str(args.github_env)), tuple(environment), environment=environment)
+            return 0
         if args.action == "workflow":
             from research_repo_tools.release_workflow import run_workflow
 

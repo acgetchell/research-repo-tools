@@ -16,15 +16,21 @@ just release-version-check
 For metadata inspection before generating final release notes, the underlying
 `research-repo-tools release check` command omits the final-changelog requirement.
 
-The owning version comes from the package selected by the native evidence policy. Without that policy, discovery uses the root Cargo package,
-Cargo workspace, or Python project in that order. For a selected Cargo workspace member, a literal version belongs to its own manifest.
-An inherited version belongs to `[workspace.package]`; updating it also updates the lock entries for other members inheriting that version.
-Both cases use the workspace's `Cargo.lock`. Declared Python package versions follow the selected version. A Python
-dependency environment beside Cargo with `[tool.uv] package=false` is excluded
-from version synchronization because it is not another releasable package. Existing
-local Cargo and uv lock entries are synchronized; a lockfile is not required.
-Cargo workspace members inheriting the workspace version participate, while
-registry dependencies and independently versioned members retain their versions.
+When publishing is configured, the native evidence policy selects the package that owns the release version. Metadata discovery uses
+`tooling/release-evidence.toml` by default. An explicit `native-policy` path must exist. Without publishing configuration, or when the
+default policy file is absent, discovery uses the root Cargo package, Cargo workspace, or Python project in that order.
+
+For a selected Cargo workspace member, a literal version belongs to its own manifest. An inherited version belongs to
+`[workspace.package]`. Updating it also updates the local lock entries for every member inheriting that version, including
+implicit members introduced by path dependencies. Use relative paths for workspace members and their in-workspace dependencies so the
+isolated release candidate resolves the same manifests. Cargo expands globs in `workspace.members`. An entry in `workspace.exclude`
+names a directory and its descendants. An exclusion such as `"crates/*"` has no wildcard effect. An explicitly named member takes precedence
+over an exclusion. Both cases use the workspace's `Cargo.lock`. Registry dependencies and
+independently versioned members retain their versions.
+
+Python package versions declared beside the selected manifest follow the release version. For a nested Cargo release, a root Python
+distribution also participates when it declares a build system or sets `[tool.uv] package=true`. With `[tool.uv] package=false`,
+the Python environment stays independent of the Cargo release. Existing local Cargo and uv lock entries are synchronized when present.
 Python lock entries are selected by normalized distribution name and editable or
 virtual source. Name matching ignores case and treats runs of hyphens, underscores,
 and periods alike. Multiple matching local entries fail validation.

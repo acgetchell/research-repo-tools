@@ -22,8 +22,8 @@ from research_repo_tools.release_metadata import (
     _iter_markdown_files,
     cargo_lock_references,
     package_version_reference,
-    python_version_references,
     read_package_info,
+    release_python_references,
 )
 from research_repo_tools.toml_source import KEY_PATTERN
 
@@ -120,7 +120,7 @@ def _prepare_updates(root: Path, tag: str, previous: str | None, release_date: s
     references = [
         package_version_reference(package_root, package, kind=kind, checkout=root),
         *((reference.path, reference.line) for reference in (cargo_lock_references(package_root, package, checkout=root) if kind != "python" else ())),
-        *((reference.path, reference.line) for reference in python_version_references(package_root, kind=kind)),
+        *((reference.path, reference.line) for reference in release_python_references(root, package_root, kind)),
     ]
     citation = root / "CITATION.cff"
     if citation.is_file():

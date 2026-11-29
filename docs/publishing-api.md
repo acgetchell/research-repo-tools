@@ -181,9 +181,10 @@ repository, required checks and attachments in the publishing configuration. Ins
 [Python workflow](../src/research_repo_tools/templates/publish-python.yml).
 
 If the package manifest is below the checkout root, set `path-in-vcs` in the native evidence policy.
-For a Cargo crate at `crate/Cargo.toml`, set `path-in-vcs = "crate"`, enable `release_cargo` in the consumer Justfile,
-and pass `--manifest-path crate/Cargo.toml` to the template's Cargo fetch and publish commands. Release metadata uses the selected package alongside
-the repository's root changelog, citation and Git history.
+For a Cargo crate at `crate/Cargo.toml`, set `path-in-vcs = "crate"` and enable `release_cargo` in the consumer Justfile.
+The Cargo workflow passes that manifest to each locked fetch. Its dry run, archive reproduction and upload also select
+the exact configured package by name, including when the workspace has other default members.
+Release metadata uses the selected package alongside the repository's root changelog, citation and Git history.
 
 The staged registry workflow requires a signing job and the `cargo-archive` or `python-distributions` guarantee for the configured package.
 For PyPI, obtain evidence that binds the wheel and sdist to `https://pypi.org` before tagging.
@@ -204,7 +205,9 @@ benchmark-workflow = "release-benchmarks.yml"
 ```
 
 The optional keys `native-policy`, `draft-receipt-policy` and `event-policy` select repository-relative
-policy files. The benchmark workflow receives the reviewed tag, staging transfer and digest. Set
+policy files. Both `just release-evidence` and the tag guard use `native-policy`, which defaults to
+`tooling/release-evidence.toml`. An explicit policy path passed to `release evidence accept` must identify that configured file.
+The benchmark workflow receives the reviewed tag, staging transfer and digest. Set
 `RRT_RELEASE_ACQUISITION` to the absolute directory holding the original `run.json`, `evidence.json`,
 `policy.json`, `publication.json`, `acquisition.sha256` and `publication.sha256`. The default
 is `../release-handoffs/OWNER/REPOSITORY/TAG/acquisition`. Run `just release-status` to see the exact
@@ -331,7 +334,12 @@ target directory outside the checkout and the same pinned Cargo and packaging in
 
 ```sh
 CANDIDATE=$(mktemp -d)
-uv run --locked --no-sync research-repo-tools toolchain run --tool cargo -- cargo publish --dry-run --locked --target-dir "$CANDIDATE" --registry crates-io
+uv run --locked --no-sync research-repo-tools release cargo-target > "$CANDIDATE/target.json"
+MANIFEST=$(jq -er .manifest "$CANDIDATE/target.json")
+PACKAGE=$(jq -er .package "$CANDIDATE/target.json")
+uv run --locked --no-sync research-repo-tools toolchain run --tool cargo -- cargo fetch --locked --manifest-path "$MANIFEST"
+uv run --locked --no-sync research-repo-tools toolchain run --tool cargo -- cargo publish --dry-run --locked \
+  --target-dir "$CANDIDATE" --registry crates-io --manifest-path "$MANIFEST" --package "$PACKAGE"
 uv run --locked --no-sync research-repo-tools release compare-crate "$TAG" --target-dir "$CANDIDATE"
 just release-registry "$TAG" --expect present
 ```

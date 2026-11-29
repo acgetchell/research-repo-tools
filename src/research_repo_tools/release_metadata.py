@@ -1,12 +1,13 @@
 """Validate synchronized release metadata against the package version."""
 
 import argparse
+import glob
 import os
 import re
 import subprocess
 import sys
 import tomllib
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, replace
 from datetime import date
 from enum import StrEnum
@@ -168,23 +169,44 @@ def _read_python_project_info(pyproject_toml: Path) -> PythonProjectInfo:
     )
 
 
-def _cargo_workspace_root(package: Path, *, checkout: Path | None = None) -> Path:
-    """Find the enclosing declared workspace without leaving the selected checkout."""
+def _workspace_manifest(directory: Path, checkout: Path | None) -> Path:
+    manifest = directory / "Cargo.toml"
+    resolved = manifest.resolve()
+    if resolved != Path(os.path.abspath(manifest)) or (checkout is not None and not resolved.is_relative_to(checkout)):
+        raise ReleaseCheckError(f"workspace member must be a repository-contained regular file: {manifest}")
+    return resolved
+
+
+def _cargo_workspace(package: Path, *, checkout: Path | None) -> tuple[Path, list[Path]]:
+    """Resolve the version and lock owner together with its member manifests."""
     package = package.resolve()
     limit = checkout.resolve() if checkout is not None else None
     if limit is not None and not package.is_relative_to(limit):
         raise ReleaseCheckError(f"Cargo package is outside its release checkout: {package}")
     selected = package / "Cargo.toml"
-    for directory in (package, *package.parents):
-        manifest = directory / "Cargo.toml"
-        if manifest.is_file() and "workspace" in _read_toml(manifest):
-            if directory == package or selected in (path.resolve() for path in workspace_member_manifests(directory)):
-                return directory
-            # An excluded independent crate does not use this workspace's lock.
-            break
-        if directory == limit or (directory / ".git").exists():
-            break
-    return package
+    declaration = _read_toml(selected).get("package", {})
+    explicit = declaration.get("workspace") if _is_parsed_object(declaration) else None
+    if explicit is not None:
+        if not isinstance(explicit, str) or Path(explicit).is_absolute():
+            raise ReleaseCheckError(f"{selected}: package.workspace must be a relative path")
+        if limit is None:
+            limit = next((path for path in (package, *package.parents) if (path / ".git").exists()), package)
+        owner = _workspace_manifest(package / explicit, limit).parent
+    else:
+        for owner in (package, *package.parents):
+            if (owner / "Cargo.toml").is_file() and "workspace" in _read_toml(_workspace_manifest(owner, limit)):
+                break
+            if owner == limit or (owner / ".git").exists():
+                return package, []
+        else:
+            return package, []
+
+    members = workspace_member_manifests(owner, checkout=limit or owner)
+    if package == owner or selected in members:
+        return owner, members
+    if explicit is not None:
+        raise ReleaseCheckError(f"{selected}: package.workspace does not include this member: {owner}")
+    return package, []
 
 
 def _cargo_version_source(root: Path, data: ParsedObject, *, checkout: Path | None) -> tuple[Path, str, ParsedObject]:
@@ -194,7 +216,8 @@ def _cargo_version_source(root: Path, data: ParsedObject, *, checkout: Path | No
         if not inherits_workspace(package.get("version")):
             return manifest, "package", package
         if "workspace" not in data:
-            manifest = _cargo_workspace_root(root, checkout=checkout) / "Cargo.toml"
+            owner, _ = _cargo_workspace(root, checkout=checkout)
+            manifest = owner / "Cargo.toml"
             data = _read_toml(manifest)
     return manifest, "workspace.package", _require_table(_require_table(data, "workspace", manifest), "package", manifest)
 
@@ -244,10 +267,39 @@ def package_version_reference(
     return project, _toml_table_key_line(project, "project", "version")
 
 
-def workspace_member_manifests(root: Path) -> list[Path]:
-    """Expand declared workspace members and exclusions once for release tooling."""
-    workspace = _read_toml(root / "Cargo.toml").get("workspace", {})
-    workspace = _require_parsed_object(workspace, "workspace")
+def _local_cargo_dependencies(manifest: Path, root: Path, workspace_deps: ParsedObject) -> Iterator[Path]:
+    from research_repo_tools.dependency_graphs import _cargo_dependencies
+
+    document = _read_toml(manifest)
+    if manifest.parent != root and "workspace" in document:
+        raise ReleaseCheckError(f"multiple Cargo workspace roots: {root} and {manifest.parent}")
+    if "package" not in document:
+        return
+    explicit = _require_table(document, "package", manifest).get("workspace")
+    if explicit is not None and (not isinstance(explicit, str) or Path(explicit).is_absolute() or (manifest.parent / explicit).resolve() != root):
+        raise ReleaseCheckError(f"{manifest}: package.workspace must refer to the owning workspace by relative path: {root}")
+    # A workspace dependency joins only when a member actually uses it.
+    document.pop("workspace", None)
+    for name, dependency in _cargo_dependencies(document):
+        base = manifest.parent
+        if dependency.get("workspace") is True:
+            inherited = workspace_deps.get(name)
+            if not _is_parsed_object(inherited):
+                continue
+            dependency, base = inherited, root
+        path = dependency.get("path")
+        if isinstance(path, str):
+            if Path(path).is_absolute() and Path(path).is_relative_to(root):
+                raise ReleaseCheckError(f"{manifest}: use a relative path for a release workspace dependency: {path}")
+            yield Path(os.path.abspath(base / path))
+
+
+def workspace_member_manifests(root: Path, *, checkout: Path | None = None) -> list[Path]:
+    """Resolve declared and transitive local workspace members within the release checkout."""
+    document = _read_toml(root / "Cargo.toml")
+    if "workspace" not in document:
+        return []
+    workspace = _require_parsed_object(document["workspace"], "workspace")
 
     def path_patterns(field: str) -> list[str]:
         patterns = workspace.get(field, [])
@@ -255,20 +307,45 @@ def workspace_member_manifests(root: Path) -> list[Path]:
             raise ReleaseCheckError(f"workspace.{field} must be an array of nonempty path patterns")
         return cast(list[str], patterns)
 
-    excluded_paths = {path.resolve() for pattern in path_patterns("exclude") for path in root.glob(pattern)}
-    manifests: set[Path] = set()
-    for pattern in path_patterns("members"):
+    # Cargo gives literal member declarations precedence over excludes. For
+    # glob-selected and implicit members, exclusions apply to entire subtrees.
+    root = root.resolve()
+    boundary = checkout.resolve() if checkout is not None else root
+    excluded = tuple((root / path).resolve() for path in path_patterns("exclude"))
+    patterns = path_patterns("members")
+    literal_members = {(root / pattern).resolve() for pattern in patterns if not glob.has_magic(pattern)}
+
+    def excluded_member(directory: Path) -> bool:
+        return directory not in literal_members and any(directory.is_relative_to(path) for path in excluded)
+
+    pending = [root / "Cargo.toml"]
+    for pattern in patterns:
         matched = sorted(root.glob(pattern))
         if not matched:
             raise ReleaseCheckError(f"workspace member not found: {pattern}")
-        for directory in matched:
-            if directory.resolve() in excluded_paths:
+        pending.extend(_workspace_manifest(directory, boundary) for directory in matched if not excluded_member(directory.resolve()))
+
+    workspace_deps = _require_parsed_object(workspace.get("dependencies", {}), "workspace.dependencies")
+    seen: set[Path] = set()
+    while pending:
+        manifest = pending.pop()
+        if manifest in seen:
+            continue
+        seen.add(manifest)
+        for directory in _local_cargo_dependencies(manifest, root, workspace_deps):
+            if not directory.is_relative_to(boundary) or excluded_member(directory):
                 continue
-            manifest = directory / "Cargo.toml"
-            if not manifest.resolve().is_relative_to(root.resolve()) or manifest.is_symlink():
-                raise ReleaseCheckError(f"workspace member must be a repository-contained regular file: {manifest}")
-            manifests.add(manifest)
-    return sorted(manifests)
+            member = _workspace_manifest(directory, boundary)
+            if not directory.is_relative_to(root):
+                # A sibling path dependency is only a workspace member if it
+                # explicitly joins this workspace (or is in workspace.members).
+                if not member.is_file():
+                    continue
+                other = _require_table(_read_toml(member), "package", member).get("workspace")
+                if not isinstance(other, str) or (directory / other).resolve() != root:
+                    continue
+            pending.append(member)
+    return sorted(seen - {root / "Cargo.toml"})
 
 
 def cargo_lock_references(root: Path, package: PackageInfo, *, checkout: Path | None = None) -> list[VersionReference]:
@@ -276,7 +353,7 @@ def cargo_lock_references(root: Path, package: PackageInfo, *, checkout: Path | 
     cargo = root / "Cargo.toml"
     if not cargo.is_file():
         return []
-    workspace_root = _cargo_workspace_root(root, checkout=checkout)
+    workspace_root, members = _cargo_workspace(root, checkout=checkout)
     lock = workspace_root / "Cargo.lock"
     if not lock.is_file():
         return []
@@ -288,11 +365,8 @@ def cargo_lock_references(root: Path, package: PackageInfo, *, checkout: Path | 
     if workspace_root != root.resolve():
         cargo = workspace_root / "Cargo.toml"
         data = _read_toml(cargo)
-    workspace = _require_table(data, "workspace", cargo)
-    if not workspace.get("members"):
-        raise ReleaseCheckError("workspace.members must explicitly name member paths")
     seen = {package.name} if root_package is not None else set()
-    manifests = [cargo, *workspace_member_manifests(workspace_root)] if "package" in data else workspace_member_manifests(workspace_root)
+    manifests = [cargo, *members] if "package" in data else members
     for manifest in manifests:
         data = _require_table(_read_toml(manifest), "package", manifest)
         if not inherits_workspace(data.get("version")):
@@ -612,15 +686,20 @@ def _cargo_add_references(path: Path, package_name: str) -> list[VersionReferenc
     return references
 
 
-def python_version_references(root: Path, *, kind: Literal["auto", "cargo", "python"] = "auto") -> list[VersionReference]:
+def python_version_references(root: Path, *, kind: Literal["auto", "cargo", "python"] = "auto", packaged_only: bool = False) -> list[VersionReference]:
     """Locate declared Python versions and their optional local uv lock entry."""
     path = root / "pyproject.toml"
-    if not path.is_file() or "project" not in _read_toml(path):
+    if not path.is_file():
         return []
     document = _read_toml(path)
+    if "project" not in document:
+        return []
     tool = document.get("tool", {})
     uv = tool.get("uv", {}) if _is_parsed_object(tool) else {}
-    if kind != "python" and (root / "Cargo.toml").is_file() and _is_parsed_object(uv) and uv.get("package") is False:
+    packaged = uv.get("package") if _is_parsed_object(uv) else None
+    if packaged_only and packaged is not True and "build-system" not in document:
+        return []
+    if kind != "python" and (packaged_only or (root / "Cargo.toml").is_file()) and packaged is False:
         # A dependency-only Python environment is not another released package.
         # Keep its own project/lock identity independent of the Rust release.
         return []
@@ -632,13 +711,21 @@ def python_version_references(root: Path, *, kind: Literal["auto", "cargo", "pyt
     return references
 
 
+def release_python_references(root: Path, package_root: Path, kind: Literal["auto", "cargo", "python"]) -> list[VersionReference]:
+    """Include an explicitly packaged Python distribution at the root of a nested Cargo release."""
+    references = python_version_references(package_root, kind=kind)
+    if package_root != root and kind != "python" and (package_root / "Cargo.toml").is_file():
+        references.extend(python_version_references(root, packaged_only=True))
+    return references
+
+
 def _version_references(root: Path, package: PackageInfo, policy: ReleasePolicy | None = None, *, allow_unreleased: bool = False) -> list[VersionReference]:
     """Collect all current-release references that should match the package manifest."""
     changelog_path = root / "CHANGELOG.md"
     package_root = root / policy.package_path if policy else root
     cargo = (policy is None or policy.package_kind != "python") and (package_root / "Cargo.toml").is_file()
     references: list[VersionReference] = cargo_lock_references(package_root, package, checkout=root) if cargo else []
-    references.extend(python_version_references(package_root, kind=policy.package_kind if policy else "auto"))
+    references.extend(release_python_references(root, package_root, policy.package_kind if policy else "auto"))
     parsed = _parsed_changelog(changelog_path)
     if not allow_unreleased or parsed.release_headings or parsed.unreleased is None:
         references.append(_changelog_reference(changelog_path))

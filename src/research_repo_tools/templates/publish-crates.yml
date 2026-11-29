@@ -1,4 +1,4 @@
-# Consumer-owned example for one root crate. Pin a release with --require-crate-asset.
+# Consumer-owned example for one configured crate. Pin a release with --require-crate-asset.
 # Pin its exact published version in the locked tooling group; configure publishing
 # and release.published-dependencies = ["research-repo-tools"]. The release gate
 # rechecks dependency provenance before provider access and credential acquisition.
@@ -68,10 +68,14 @@ jobs:
         run: uv sync --locked --managed-python --only-group tooling
       - name: Prepare configured Python source-build receipts
         run: uv run --locked --no-sync research-repo-tools release dependency-builds
+      - name: Select the configured Cargo manifest and package
+        run: uv run --locked --no-sync research-repo-tools release cargo-target --github-env "$GITHUB_ENV"
       - name: Install only pinned Rust and Cargo
         run: uv run --locked --no-sync research-repo-tools toolchain sync --tool cargo
       - name: Fetch the reviewed dependency graph into the managed Cargo cache
-        run: uv run --locked --no-sync research-repo-tools toolchain run --tool cargo -- cargo fetch --locked
+        run: >-
+          uv run --locked --no-sync research-repo-tools toolchain run --tool cargo -- cargo fetch --locked
+          --manifest-path "$RRT_CARGO_MANIFEST"
       - name: Verify published release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -118,12 +122,18 @@ jobs:
         run: uv sync --locked --managed-python --only-group tooling
       - name: Prepare configured Python source-build receipts
         run: uv run --locked --no-sync research-repo-tools release dependency-builds
+      - name: Select the configured Cargo manifest and package
+        run: uv run --locked --no-sync research-repo-tools release cargo-target --github-env "$GITHUB_ENV"
       - name: Install only pinned Rust and Cargo
         run: uv run --locked --no-sync research-repo-tools toolchain sync --tool cargo
       - name: Fetch the reviewed dependency graph into the managed Cargo cache
-        run: uv run --locked --no-sync research-repo-tools toolchain run --tool cargo -- cargo fetch --locked
+        run: >-
+          uv run --locked --no-sync research-repo-tools toolchain run --tool cargo -- cargo fetch --locked
+          --manifest-path "$RRT_CARGO_MANIFEST"
       - name: Build and verify the native package without publishing credentials
-        run: uv run --locked --no-sync research-repo-tools toolchain run --tool cargo -- cargo publish --dry-run --locked --target-dir "$RUNNER_TEMP/candidate" --registry crates-io
+        run: >-
+          uv run --locked --no-sync research-repo-tools toolchain run --tool cargo -- cargo publish --dry-run --locked --target-dir "$RUNNER_TEMP/candidate" --registry crates-io
+          --manifest-path "$RRT_CARGO_MANIFEST" --package "$RRT_CARGO_PACKAGE"
       - name: Verify the original dispatch and reproduced archive
         env:
           GH_TOKEN: ${{ github.token }}
@@ -154,12 +164,18 @@ jobs:
           uv venv --managed-python "$RUNNER_TEMP/release-tools"
           uv pip install --no-config --no-cache --require-hashes --only-binary :all: --python "$RUNNER_TEMP/release-tools/bin/python" -r "$RUNNER_TEMP/tooling.txt"
           echo "$RUNNER_TEMP/release-tools/bin" >> "$GITHUB_PATH"
+      - name: Select the configured Cargo manifest and package
+        run: research-repo-tools release cargo-target --github-env "$GITHUB_ENV"
       - name: Install only pinned Rust and Cargo
         run: research-repo-tools toolchain sync --tool cargo
       - name: Fetch the reviewed dependency graph into the managed Cargo cache
-        run: research-repo-tools toolchain run --tool cargo -- cargo fetch --locked
+        run: >-
+          research-repo-tools toolchain run --tool cargo -- cargo fetch --locked
+          --manifest-path "$RRT_CARGO_MANIFEST"
       - name: Reproduce the checked archive without running a verification build
-        run: research-repo-tools toolchain run --tool cargo -- cargo package --no-verify --locked --target-dir "$RUNNER_TEMP/candidate"
+        run: >-
+          research-repo-tools toolchain run --tool cargo -- cargo package --no-verify --locked --target-dir "$RUNNER_TEMP/candidate"
+          --manifest-path "$RRT_CARGO_MANIFEST" --package "$RRT_CARGO_PACKAGE"
       - name: Verify the original dispatch and reproduced archive
         env:
           GH_TOKEN: ${{ github.token }}
@@ -170,7 +186,9 @@ jobs:
       - name: Package and upload the verified source without a credential-bearing build
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
-        run: research-repo-tools toolchain run --tool cargo -- cargo publish --locked --no-verify --registry crates-io
+        run: >-
+          research-repo-tools toolchain run --tool cargo -- cargo publish --locked --no-verify --registry crates-io
+          --manifest-path "$RRT_CARGO_MANIFEST" --package "$RRT_CARGO_PACKAGE"
       - name: Verify the published checksum even after a Cargo upload timeout
         if: ${{ !cancelled() && steps.auth.outcome == 'success' }}
         env:

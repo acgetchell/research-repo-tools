@@ -19,6 +19,7 @@ from research_repo_tools.process import ExecutableNotFoundError, run_command_byt
 from research_repo_tools.published_event import (
     PublishedEventPolicy,
     PublishedEventSelection,
+    _event_selection,
     _receive_event,
     _verified_candidate_event,
     verify_published_event,
@@ -278,7 +279,7 @@ def _tools(root: Path) -> dict[str, str]:
 def _native_files(settings: Config, target: ReleaseTarget, release: GitHubRelease, native: object, archive: Path | None) -> dict[str, bytes]:
     from research_repo_tools import release_validation
     from research_repo_tools.release_evidence import verify_release_evidence
-    from research_repo_tools.release_interfaces import _load_registry_evidence_policy
+    from research_repo_tools.release_interfaces import _registry_evidence_policy, load_evidence_policy
 
     selected = _object(native, "reviewed native selection")
     files: dict[str, bytes] = {}
@@ -296,7 +297,8 @@ def _native_files(settings: Config, target: ReleaseTarget, release: GitHubReleas
                 raise ValueError("signed promotion inventory differs from the reviewed immutable release")
             files = {path.name: path.read_bytes() for path in output.iterdir()}
     else:
-        policy = _load_registry_evidence_policy(settings, settings.path(_configuration(settings).get("native-policy", "tooling/release-evidence.toml")))
+        path = settings.path(_configuration(settings).get("native-policy", "tooling/release-evidence.toml"))
+        policy = _registry_evidence_policy(settings, load_evidence_policy(path))
         if policy.validation.repository != target.repository:
             raise ValueError("dispatch target differs from the native evidence repository")
         verify_release_evidence(
@@ -357,10 +359,13 @@ def _verify_hosted(settings: Config, args: argparse.Namespace) -> int | None:
     if not isinstance(serialized, str) or not isinstance(selected, str):
         raise ValueError("registry dispatch requires the original serialized transfer and proof")
     transfer = serialized.encode("utf-8")
-    target = parse_release_target(deterministic_json(parse_release_json(transfer)["target"]))
+    transfer_record = _object(parse_release_json(transfer), "registry dispatch transfer")
+    target = parse_release_target(deterministic_json(transfer_record.get("target")))
     if (publishing.repository, ref, commit, inputs["tag"]) != (target.repository, f"refs/tags/{target.tag}", target.commit, target.tag):
         raise ValueError("registry dispatch assertions differ from the release target")
-    proof = parse_release_json(selected)
+    fields = {"run", "attempt", "artifact", "digest", "transfer"}
+    fields.update(("acceptance", "acquisition", "publication") if policy.benchmark_asset else ("native",))
+    proof = _object(parse_release_json(selected), "registry dispatch proof", fields)
     digest = _digest(proof.get("transfer"), "reviewed transfer digest")
     release = verify_published_inventory(settings.root, target, transfer, transfer_sha256=digest)
     archive = None
@@ -389,7 +394,7 @@ def _verify_hosted(settings: Config, args: argparse.Namespace) -> int | None:
         _, recheck_event = _receive_event(
             policy,
             target,
-            PublishedEventSelection(proof["run"], proof["attempt"], proof["artifact"], proof["digest"]),
+            _event_selection(proof),
             partial(api, repository=target.repository),
         )
         check_reviewed_release(settings, target.tag, target=target, require_crate_asset=publishing.registry == "crates-io")

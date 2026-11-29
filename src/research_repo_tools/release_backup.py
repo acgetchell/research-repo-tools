@@ -143,14 +143,25 @@ def accept_native_evidence(
     """Accept or revalidate a consumer's signed native selection on the exact clean checkout."""
     from research_repo_tools._dependency_observation import DependencyOperation
     from research_repo_tools.measurement import resolve_revision
-    from research_repo_tools.release_evidence import verify_release_evidence
-    from research_repo_tools.release_interfaces import _checkout, _load_registry_evidence_policy
+    from research_repo_tools.path_identity import RegularFile, observe_paths
+    from research_repo_tools.release_evidence import MAX_METADATA_BYTES, verify_release_evidence
+    from research_repo_tools.release_interfaces import _checkout, _parse_evidence_policy, _registry_evidence_policy
     from research_repo_tools.release_metadata import read_package_info
-    from research_repo_tools.release_workflow import _configuration, accept_benchmarks
+    from research_repo_tools.release_workflow import _NATIVE, _configuration, accept_benchmarks
 
-    path = settings.path(str(configuration) if configuration is not None else _configuration(settings).get("native-policy", "tooling/release-evidence.toml"))
-    original = path.read_bytes()
-    policy = _load_registry_evidence_policy(settings, path)
+    configured = _configuration(settings).get("native-policy", _NATIVE)
+    if configuration is not None and settings.path(str(configuration)).resolve() != settings.path(configured).resolve():
+        raise ValueError(f"pre-tag evidence requires the configured native policy {configured}; select a custom native-policy in tooling/release-workflow.toml")
+
+    def policy_bytes() -> bytes:
+        inventory = observe_paths(settings.root, (configured,), max_file_bytes=MAX_METADATA_BYTES)
+        value = inventory.observations[0].value
+        if not isinstance(value, RegularFile):
+            raise ValueError(f"pre-tag evidence policy must be a regular file: {configured}")
+        return value.content
+
+    original = policy_bytes()
+    policy = _registry_evidence_policy(settings, _parse_evidence_policy(original))
     version = read_package_info(settings.root / policy.path_in_vcs, kind=policy.package_kind, checkout=settings.root).version
     commit = resolve_revision(settings.root, "HEAD")
     tag = f"v{version}"
@@ -160,7 +171,7 @@ def accept_native_evidence(
 
     def observe() -> None:
         _checkout(settings.root, policy.package, version, commit, path_in_vcs=policy.path_in_vcs, package_kind=policy.package_kind)
-        if path.read_bytes() != original:
+        if _configuration(settings).get("native-policy", _NATIVE) != configured or policy_bytes() != original:
             raise ValueError("pre-tag evidence policy changed")
         dependencies.verify()
 

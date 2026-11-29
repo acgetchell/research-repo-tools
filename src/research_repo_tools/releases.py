@@ -5,7 +5,6 @@ They read the selected candidate tree and return edits or validation messages.
 All publication goes through :func:`apply_release` and the shared byte transaction.
 """
 
-import os
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -193,11 +192,11 @@ def _inventory(root: Path, policy: ReleasePolicy, inputs: tuple[str, ...]) -> tu
     for path in paths:
         _safe_file(root, path)
     if policy.package_kind != "python" and (package_root / "Cargo.toml").is_file():
-        owner = metadata._cargo_workspace_root(package_root, checkout=root)
+        owner, members = metadata._cargo_workspace(package_root, checkout=root)
         paths.add(owner / "Cargo.toml")
         if (owner / "Cargo.lock").exists():
             paths.add(owner / "Cargo.lock")
-        paths.update(Path(os.path.abspath(path)) for path in metadata.workspace_member_manifests(owner))
+        paths.update(members)
     for path in paths:
         _safe_file(root, path)
     return tuple(sorted((path.relative_to(root) for path in paths), key=lambda path: path.as_posix()))

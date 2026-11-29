@@ -48,8 +48,8 @@ lazy from research_repo_tools.release_validation import ValidationPolicy, api, p
 __all__ = ["AssetPolicy", "load_asset_policy", "load_evidence_policy", "load_published_event_policy", "load_receipt_policy", "write_release_outputs"]
 
 
-def _document(path: Path, required: set[str], optional: set[str]) -> dict[str, object]:
-    raw = _table(tomllib.loads(path.read_bytes().decode("utf-8")), "release policy", required | {"schema"}, optional)
+def _document(payload: bytes, required: set[str], optional: set[str]) -> dict[str, object]:
+    raw = _table(tomllib.loads(payload.decode("utf-8")), "release policy", required | {"schema"}, optional)
     if type(raw["schema"]) is not int or raw["schema"] != 1:
         raise ValueError("release policy schema must be integer 1")
     return raw
@@ -80,7 +80,7 @@ def load_published_event_policy(path: Path) -> PublishedEventPolicy:
     from research_repo_tools.published_event import PublishedEventPolicy
 
     raw = _document(
-        path,
+        path.read_bytes(),
         {"repository", "workflow", "workflow-name", "jobs"},
         {"artifact-prefix", "receipt-member", "display-title", "benchmark-asset", "acceptance-asset", "policy-asset"},
     )
@@ -102,8 +102,12 @@ def load_published_event_policy(path: Path) -> PublishedEventPolicy:
 
 def load_evidence_policy(path: Path) -> EvidencePolicy:
     """Load exact repository/workflow, job/step/platform and signer requirements."""
+    return _parse_evidence_policy(path.read_bytes())
+
+
+def _parse_evidence_policy(payload: bytes) -> EvidencePolicy:
     raw = _document(
-        path,
+        payload,
         {"repository", "package", "workflow", "workflow-name", "artifact-prefix", "guarantee", "jobs"},
         {"branch", "distributions", "package-kind", "path-in-vcs", "signing-job"},
     )
@@ -142,12 +146,11 @@ def load_evidence_policy(path: Path) -> EvidencePolicy:
     )
 
 
-def _load_registry_evidence_policy(settings: Config, path: Path) -> EvidencePolicy:
+def _registry_evidence_policy(settings: Config, policy: EvidencePolicy) -> EvidencePolicy:
     """Require the signed artifacts and registry destination used by the staged publication workflow."""
     from research_repo_tools.registry import pypi_destination
     from research_repo_tools.release_publishing import _settings
 
-    policy = load_evidence_policy(path)
     publishing = _settings(settings)
     if policy.validation.repository != publishing.repository or not publishing.matches_package(policy.package):
         raise ValueError("native evidence policy differs from the configured publishing identity")
@@ -176,7 +179,7 @@ class AssetPolicy:
 
 def load_asset_policy(path: Path) -> AssetPolicy:
     """Load standard exact-byte retry policy and optional tag-as-title assertion."""
-    raw = _document(path, {"repository"}, {"expected-title"})
+    raw = _document(path.read_bytes(), {"repository"}, {"expected-title"})
     return AssetPolicy(_string(raw["repository"], "repository"), _string(raw["expected-title"], "expected-title") if "expected-title" in raw else None)
 
 
@@ -184,7 +187,7 @@ def load_receipt_policy(path: Path) -> "TagPushPolicy":
     """Load a separate original tag-push receipt policy, never a branch policy."""
     from research_repo_tools.release_receipts import TagPushPolicy
 
-    raw = _document(path, {"repository", "workflow", "workflow-name", "jobs"}, {"artifact-prefix"})
+    raw = _document(path.read_bytes(), {"repository", "workflow", "workflow-name", "jobs"}, {"artifact-prefix"})
     steps, labels = _workflow_jobs(raw["jobs"])
     return TagPushPolicy(
         _string(raw["repository"], "repository"),
@@ -363,7 +366,7 @@ def add_evidence_commands(release) -> None:
         dest="operation", required=True
     )
     accept = commands.add_parser("accept", help="retain signed evidence ZIPs and the approved selection for this clean release commit")
-    accept.add_argument("configuration", nargs="?", type=Path, help="consumer native release policy; omit for RRT's built-in distribution policy")
+    accept.add_argument("configuration", nargs="?", type=Path, help="configured consumer native policy used for tagging; omit for RRT's built-in policy")
     _add_python_approval_command(commands, "approve-python")
     archive = commands.add_parser("archive", help="derive or verify the exact archive frozen by candidate acceptance").add_subparsers(
         dest="archive_operation", required=True

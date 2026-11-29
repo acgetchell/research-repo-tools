@@ -34,7 +34,8 @@ notes and changelog archives. [Recover metadata and notes](RECOVERING_RELEASES.m
 
 ### 3. Run the release checks and commit
 
-For Cargo packages, populate the managed cache with `just release-cargo-fetch` first. Pass `--manifest-path PATH` for each additional locked Cargo root.
+For a root Cargo manifest, populate the managed cache with `just release-cargo-fetch` first. For a nested crate, use
+`just release-cargo-fetch --manifest-path "crate/Cargo.toml"` with its configured path. Repeat for each additional locked Cargo root.
 
 ```bash
 just release-dependency-builds

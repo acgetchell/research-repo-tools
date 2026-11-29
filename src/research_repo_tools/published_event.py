@@ -182,6 +182,15 @@ def _receive_event(
     return receipt, recheck
 
 
+def _event_selection(proof: Mapping[str, object]) -> PublishedEventSelection:
+    digest = proof.get("digest")
+    if not isinstance(digest, str):
+        raise ValueError("invalid published event artifact SHA-256")
+    return PublishedEventSelection(
+        _integer(proof.get("run"), "run"), _integer(proof.get("attempt"), "attempt"), _integer(proof.get("artifact"), "artifact"), digest
+    )
+
+
 def verify_published_candidate(
     config: Config,
     event_policy: PublishedEventPolicy,
@@ -217,10 +226,7 @@ def _verified_candidate_event(
     from research_repo_tools.release_staging import verify_published_inventory
 
     data = _object(dict(proof), "published candidate proof", {"run", "attempt", "artifact", "digest", "transfer", "acquisition", "publication", "acceptance"})
-    digest = data["digest"]
-    if not isinstance(digest, str):
-        raise ValueError("invalid published event artifact SHA-256")
-    selection = PublishedEventSelection(_integer(data["run"], "run"), _integer(data["attempt"], "attempt"), _integer(data["artifact"], "artifact"), digest)
+    selection = _event_selection(data)
     transfer_sha256, acquisition, publication, acceptance = (_digest(data[key], key) for key in ("transfer", "acquisition", "publication", "acceptance"))
     package = native_policy.package
     settings = config.publishing

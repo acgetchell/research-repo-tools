@@ -96,7 +96,10 @@ class TestReleaseConsumer(unittest.TestCase):
                 owner = root / "rust"
                 owner.mkdir()
                 manifest = owner / "Cargo.toml"
-                manifest.write_bytes(b'[workspace]\nmembers=["crates/*"]\nresolver="2"\n[workspace.package]\nversion="1.2.3"\n')
+                manifest.write_bytes(
+                    b'[workspace]\nmembers=["crates/*", "crates/independent"]\nexclude=["crates/*", "crates/independent"]\n'
+                    b'resolver="2"\n[workspace.package]\nversion="1.2.3"\n'
+                )
                 (root / "CHANGELOG.md").write_bytes(b"# Changelog\n\n## [1.2.3] - 2026-09-01\n\n- Ready.\n")
                 selected = owner / "crates" / "example" / "Cargo.toml"
                 for name, version in (
@@ -126,9 +129,87 @@ class TestReleaseConsumer(unittest.TestCase):
                 apply_release(plan)
                 versions = {entry["name"]: entry["version"] for entry in tomllib.loads(lock.read_text(encoding="utf-8"))["package"]}
                 self.assertEqual(versions, {"example": "1.2.4", "peer": "1.2.4" if inherited else "1.2.3", "independent": "0.9.0"})
-                subprocess.run(
+                resolved = subprocess.run(
                     ["cargo", "metadata", "--locked", "--offline", "--format-version", "1"], cwd=selected.parent, capture_output=True, check=True, timeout=30
                 )
+                metadata = json.loads(resolved.stdout)
+                members = {Path(pkg["manifest_path"]).relative_to(root) for pkg in metadata["packages"] if pkg["id"] in metadata["workspace_members"]}
+                self.assertEqual({path for path in plan.discovery.files if path.name == "Cargo.toml"}, members | {manifest.relative_to(root)})
+
+    def test_implicit_cargo_members_and_packaged_root_python_share_release_metadata(self) -> None:
+        (self.root / "Cargo.toml").write_bytes(
+            b'[package]\nname="root"\nversion="0.4.0"\nedition="2021"\n'
+            b'[workspace]\nexclude=["excluded"]\n[workspace.package]\nversion="1.2.3"\n'
+            b'[workspace.dependencies]\npeer={path="peer"}\nunused={path="unused"}\n'
+            b'[dependencies]\npeer.workspace=true\nexcluded={path="excluded/nested"}\n'
+        )
+        for name, version in (
+            ("peer", "version.workspace=true"),
+            ("leaf", "version.workspace=true"),
+            ("excluded", 'version="0.4.0"'),
+            ("unused", 'version="0.4.0"'),
+        ):
+            directory = self.root / ("excluded/nested" if name == "excluded" else name)
+            (directory / "src").mkdir(parents=True)
+            (directory / "src/lib.rs").write_bytes(b"")
+            dependency = '[dependencies]\nleaf={path="../leaf"}\n' if name == "peer" else ""
+            (directory / "Cargo.toml").write_bytes(f'[package]\nname="{name}"\n{version}\nedition="2021"\n{dependency}'.encode())
+        (self.root / "src").mkdir()
+        (self.root / "src/lib.rs").write_bytes(b"")
+        lock = self.root / "Cargo.lock"
+        lock.unlink()
+        policy = ReleasePolicy(package_path="leaf", package_kind="cargo")
+        # Membership resolution works before a lockfile exists and checking never creates one.
+        project = self.root / "pyproject.toml"
+        original = project.read_bytes() + b'\n[build-system]\nrequires=["hatchling"]\nbuild-backend="hatchling.build"\n'
+        project.write_bytes(original)
+        self.assertTrue(check_release(self.root, policy=policy).ok)
+        self.assertFalse(lock.exists())
+        subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=self.root, capture_output=True, check=True, timeout=30)
+        resolved = subprocess.run(
+            ["cargo", "metadata", "--locked", "--offline", "--no-deps", "--format-version", "1"], cwd=self.root, capture_output=True, check=True, timeout=30
+        )
+        metadata = json.loads(resolved.stdout)
+        members = {Path(pkg["manifest_path"]).relative_to(self.root) for pkg in metadata["packages"] if pkg["id"] in metadata["workspace_members"]}
+        self.assertEqual(members, {Path("Cargo.toml"), Path("peer/Cargo.toml"), Path("leaf/Cargo.toml")})
+        registry = b'\n[[package]]\nname = "leaf"\nversion = "0.7.0"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n'
+        lock.write_bytes(lock.read_bytes() + registry)
+        project.write_bytes(original.replace(b"1.2.3", b"0.8.0"))
+        self.assertFalse(check_release(self.root, policy=policy).ok)
+        project.write_bytes(project.read_bytes() + b"[tool.uv]\npackage=false\n")
+        self.assertTrue(check_release(self.root, policy=policy).ok)
+        project.write_bytes(original)
+        uv_lock = self.root / "uv.lock"
+        original_uv_lock = uv_lock.read_bytes()
+        uv_lock.write_bytes(original_uv_lock.replace(b"1.2.3", b"0.8.0"))
+        self.assertFalse(check_release(self.root, policy=policy).ok)
+        uv_lock.write_bytes(original_uv_lock)
+        plan = plan_release(self.root, "v1.2.4", policy=policy, previous_tag="v1.2.3")
+        self.assertEqual({path for path in plan.discovery.files if path.name == "Cargo.toml"}, members)
+        apply_release(plan)
+        versions = {entry["name"]: entry["version"] for entry in tomllib.loads(lock.read_text(encoding="utf-8"))["package"] if "source" not in entry}
+        self.assertEqual(versions, {"root": "0.4.0", "excluded": "0.4.0", "peer": "1.2.4", "leaf": "1.2.4"})
+        self.assertIn(registry, lock.read_bytes())
+        self.assertEqual(project.read_bytes(), original.replace(b"1.2.3", b"1.2.4"))
+        self.assertEqual(uv_lock.read_bytes(), original_uv_lock.replace(b"1.2.3", b"1.2.4"))
+        self.assertFalse((self.root / "leaf/Cargo.lock").exists())
+
+    def test_explicit_cargo_workspace_can_be_a_sibling_inside_the_checkout(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            owner, selected = root / "workspace", root / "member"
+            owner.mkdir()
+            (selected / "src").mkdir(parents=True)
+            (selected / "src/lib.rs").write_bytes(b"")
+            (owner / "Cargo.toml").write_bytes(b'[workspace]\nmembers=["../member"]\nresolver="2"\n[workspace.package]\nversion="1.2.3"\n')
+            (selected / "Cargo.toml").write_bytes(b'[package]\nname="member"\nversion.workspace=true\nworkspace="../workspace"\n')
+            (root / "CHANGELOG.md").write_bytes(b"# Changelog\n\n## [1.2.3] - 2026-09-01\n\n- Ready.\n")
+            subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=selected, capture_output=True, check=True, timeout=30)
+            policy = ReleasePolicy(package_path="member", package_kind="cargo")
+            plan = plan_release(root, "v1.2.4", policy=policy, previous_tag="v1.2.3")
+            self.assertEqual({edit.path for edit in plan.edits}, {Path("workspace/Cargo.toml"), Path("workspace/Cargo.lock")})
+            apply_release(plan)
+            subprocess.run(["cargo", "metadata", "--locked", "--offline", "--format-version", "1"], cwd=selected, capture_output=True, check=True, timeout=30)
 
     def test_release_package_path_requires_a_string(self) -> None:
         for invalid in (None, False, 0, []):

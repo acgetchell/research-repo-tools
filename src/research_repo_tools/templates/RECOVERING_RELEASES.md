@@ -37,7 +37,8 @@ rerun `just changelog-release "$TAG"` with the prepared citation date. When the 
 
 Read the failed build, source-verification or metadata diagnostic. Restore the recorded dependency source or build prerequisites;
 rerun `just release-dependency-builds`, `just release-dependencies` and `just release-version-check` for any affected inputs.
-For Cargo, fetch the same locked dependencies with `just release-cargo-fetch`. For a failed scientific check, correct the reported cause and rerun
+For Cargo, fetch the same locked dependencies with `just release-cargo-fetch`, passing `--manifest-path PATH` for a nested crate.
+For a failed scientific check, correct the reported cause and rerun
 the original workload. Resume an interrupted benchmark with its saved acquisition owner and checkpoint. Revalidate and render its report before
 committing.
 [Benchmark recovery decisions](https://github.com/acgetchell/research-repo-tools/blob/main/docs/REUSING_BENCHMARKS.md#release-recovery-decisions)
@@ -82,7 +83,8 @@ After the maintainer approves renewal, move the entire commit directory printed 
 sibling, such as `<commit>-superseded-attempt-2`. Keep its native ZIPs, selection, benchmark acceptance and any other records together.
 For benchmark-backed releases, keep the original acquisition directory and independent digests at their selected location.
 Run `just release-evidence` to create the new commit directory and verify the native evidence and configured benchmark acceptance.
-If benchmark acceptance alone failed and the native attempt is still current, restore its original acquisition inputs and retry in place.
+If benchmark acceptance alone failed, confirm that the selected native attempt is still current and its original artifacts are available and unexpired
+on GitHub. Then restore the original acquisition inputs and retry in place.
 Review the new acceptance before resuming [tagging](RELEASING.md#2-accept-the-evidence-and-push-the-annotated-tag).
 
 For an unpublished tag whose draft already exists, check its original tag-push receipt against the renewed selection.
