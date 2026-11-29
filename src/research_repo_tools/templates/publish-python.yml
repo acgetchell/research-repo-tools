@@ -75,6 +75,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     outputs:
+      attempt: ${{ github.run_attempt }}
       artifact-id: ${{ steps.distributions.outputs.artifact-id }}
       pypi-project: ${{ steps.verify.outputs.pypi_project }}
       published-release-id: ${{ steps.verify.outputs.published_release_id }}
@@ -135,6 +136,14 @@ jobs:
       contents: read
       id-token: write # Exchange this job's identity for short-lived PyPI credentials.
     steps:
+      - name: Require verification from this dispatch attempt
+        env:
+          VERIFIED_ATTEMPT: ${{ needs.verify.outputs.attempt }}
+        run: |
+          if [ -z "$VERIFIED_ATTEMPT" ] || [ "$VERIFIED_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]; then
+            echo "Rerun all jobs of the original dispatch to verify this publishing attempt." >&2
+            exit 1
+          fi
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.verify.outputs.artifact-id }}

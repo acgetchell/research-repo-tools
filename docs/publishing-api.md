@@ -190,6 +190,8 @@ Its dry run, archive reproduction and upload use the selected manifest and packa
 Release metadata uses the selected package alongside the repository's root changelog, citation and Git history.
 
 The staged registry workflow requires a signing job and the `cargo-archive` or `python-distributions` guarantee for the configured package.
+Both registries bind the protected publisher to verification from the current dispatch attempt. When recovering a stopped publisher,
+rerunning all jobs of the original dispatch preserves its inputs and repeats verification before the next protected approval.
 For PyPI, obtain evidence that binds the wheel and sdist to `https://pypi.org` before tagging.
 The Python template passes the verified distribution artifact ID, PyPI project, upload deadline, GitHub release ID and
 original event run ID and attempt to the approved publisher. The workflow requests 31 days of distribution retention to cover GitHub's
@@ -370,8 +372,9 @@ just release-registry "$TAG" --expect present
 ```
 
 If the registry lookup finds the version, run `just release-verify "$TAG"` to confirm the checksum.
-If the lookup confirms absence, inspect the original dispatch and its approval state before resuming
-with `just release-upload "$TAG"`. If every attempt failed verification and skipped publication,
+If the lookup confirms absence, inspect the original dispatch. Resume a pending approval with `just release-upload "$TAG"`.
+If the publisher started and stopped, rerun all jobs of that same dispatch and approve the new attempt after verification.
+If every attempt failed verification and skipped publication,
 correct the cause and use `just release-upload "$TAG" "$FAILED_RUN_ID"`. The retry requires the
 original serialized request and either its saved run receipt or the matching input receipt from
 the hosted verification job. If both receipts are unavailable, reconcile the original run and

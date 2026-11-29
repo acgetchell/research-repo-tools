@@ -296,8 +296,9 @@ class RegistryProvider:
         if "/runs?event=" in endpoint:
             runs = self.history if "event=workflow_dispatch" in endpoint else [dict(self.event.run, id=99, head_branch="v1.2.2"), self.event.run]
             return {"total_count": len(runs), "workflow_runs": runs}
-        if endpoint == "actions/runs/301":
-            return {**self.history[0], **self.dispatch_update}
+        for run in self.history:
+            if endpoint == f"actions/runs/{run['id']}":
+                return {**run, **self.dispatch_update}
         if endpoint == "actions/runs/301/artifacts?per_page=100&page=1":
             return {"total_count": len(self.recovery.artifacts), "artifacts": self.recovery.artifacts}
         return self.event.read(endpoint)
@@ -334,6 +335,14 @@ class RegistryProvider:
         self.recovery.artifact["name"] = f"registry-dispatch-{run_id}-1"
         self.recovery.artifact["workflow_run"]["id"] = run_id
         self.recovery.retain({"registry-dispatch.json": deterministic_json({"inputs": inputs, "run": str(run_id), "attempt": "1"})})
+
+    def completed_jobs(self, run_id, attempt, **conclusions):
+        jobs = [
+            {"name": name, "run_id": run_id, "run_attempt": attempt, "status": "completed", "conclusion": conclusion}
+            for name, conclusion in conclusions.items()
+        ]
+        self.attempt_jobs[f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100&page=1"] = jobs
+        return jobs
 
     def registry(self, url, *, limit):
         if self.tool_files:
@@ -385,7 +394,7 @@ class TestMaintainerWorkflow(unittest.TestCase):
         publish = jobs["publish"]
         self.assertEqual(publish["environment"]["name"], "pypi")
         self.assertEqual(publish["permissions"], {"actions": "read", "contents": "read", "id-token": "write"})
-        download, event, freshness, upload = publish["steps"]
+        _, download, event, freshness, upload = publish["steps"]
         self.assertEqual(download["with"]["artifact-ids"], "${{ needs.verify.outputs.artifact-id }}")
         self.assertEqual(download["with"]["path"], "dist")
         self.assertTrue(upload["uses"].startswith("pypa/gh-action-pypi-publish@"))
@@ -502,7 +511,7 @@ class TestMaintainerWorkflow(unittest.TestCase):
                 if expected:
                     self.assertIn(b"evidence is missing or expired", result.stderr)
 
-    def exercise(self, work, *, cargo, crate_path="", oversized_dispatch=False):
+    def exercise(self, work, *, cargo, crate_path="", oversized_dispatch=False, publisher_only_retry=False):
         environment = {
             name: value
             for name, value in git_environment().items()
@@ -668,6 +677,9 @@ class TestMaintainerWorkflow(unittest.TestCase):
                 "GITHUB_EVENT_PATH": str(event_file),
             }
             with patch.dict(os.environ, env):
+                with patch.dict(os.environ, {"GITHUB_RUN_ATTEMPT": "2"}):
+                    self.assertIn("expected original published release event", workflow("event-receipt", "--output", str(event_receipt), status=1))
+                    self.assertFalse(event_receipt.exists())
                 workflow("event-receipt", "--output", str(event_receipt))
             registry.event.retain({"published-release.json": event_receipt.read_bytes()})
             if not cargo:
@@ -713,11 +725,7 @@ class TestMaintainerWorkflow(unittest.TestCase):
             if not cargo:
                 registry.history[0].update(run_attempt=2, status="completed", conclusion="failure")
                 for attempt in (1, 2):
-                    endpoint = f"actions/runs/301/attempts/{attempt}/jobs?per_page=100&page=1"
-                    registry.attempt_jobs[endpoint] = [
-                        {"name": "verify", "run_id": 301, "run_attempt": attempt, "status": "completed", "conclusion": "failure"},
-                        {"name": "publish", "run_id": 301, "run_attempt": attempt, "status": "completed", "conclusion": "skipped"},
-                    ]
+                    registry.completed_jobs(301, attempt, verify="failure", publish="skipped")
                 for attempt, index in ((1, 0), (2, 1)):
                     job = registry.attempt_jobs[f"actions/runs/301/attempts/{attempt}/jobs?per_page=100&page=1"][index]
                     required = job.pop("conclusion")
@@ -814,7 +822,65 @@ class TestMaintainerWorkflow(unittest.TestCase):
                         },
                     )
                     self.check_python_upload(deadline, outputs["published_run_id"], outputs["published_run_attempt"], outputs["published_release_id"])
+
+            # The verified dispatch reached its publisher, which stopped without a visible version.
+            dispatched = registry.history[-1]
+            run_id = dispatched["id"]
+            sent = len(registry.requests)
+            dispatched.update(status="completed", conclusion="failure")
+            _, publisher = registry.completed_jobs(run_id, 1, verify="success", publish="failure")
+            cli_command("release", "registry", TAG, "--expect", "absent")
+            self.assertIn("verify job with conclusion failure", workflow("upload", TAG, str(run_id), "--approve", status=1))
+            self.assertEqual(len(registry.requests), sent)
+
+            retry_attempt = 2
+            if publisher_only_retry:
+                # A publisher-only rerun failed its attempt guard before upload. GitHub lists no verify job for that attempt.
+                registry.completed_jobs(run_id, 2, publish="failure")
+                retry_attempt = 3
+            # GitHub's all-jobs rerun keeps the run ID, tag, commit and original dispatch inputs.
+            dispatched.update(run_attempt=retry_attempt, status="in_progress", conclusion=None)
+            retry_output = work / f"approved-attempt-{retry_attempt}"
+            if cargo:
+                retry_target = work / f"cargo-attempt-{retry_attempt}"
+                command(root / native.path_in_vcs, "cargo", "package", "--offline", "--locked", "--target-dir", str(retry_target))
+                retry_options = ["--target-dir", str(retry_target)]
+            else:
+                retry_options = ["--output", str(retry_output), "--print-upload-deadline"]
+            with patch.dict(publisher, conclusion="success"):
+                self.assertIn("stopped publisher", workflow("upload", TAG, "--approve", status=1))
+            with patch.dict(os.environ, {**dispatch_env, "GITHUB_RUN_ATTEMPT": str(retry_attempt)}):
+                if publisher_only_retry:
+                    with patch.dict(registry.attempt_jobs):
+                        registry.completed_jobs(run_id, 1, publish="failure")
+                        self.assertIn("stopped publisher", workflow("check-dispatch", *retry_options, status=1))
+                with patch.dict(os.environ, {"GITHUB_RUN_ID": str(run_id + 1)}):
+                    self.assertIn("latest active registry dispatch", workflow("check-dispatch", *retry_options, status=1))
+                with patch.dict(publisher, conclusion="success"):
+                    self.assertIn("stopped publisher", workflow("check-dispatch", *retry_options, status=1))
+                if not cargo:
+                    # Run 302 was authorized only because run 301 never reached its publisher.
+                    prior_verify, prior_publish = registry.attempt_jobs["actions/runs/301/attempts/1/jobs?per_page=100&page=1"]
+                    with patch.dict(prior_verify, conclusion="success"), patch.dict(prior_publish, conclusion="failure"):
+                        self.assertIn("verify job with conclusion failure", workflow("check-dispatch", *retry_options, status=1))
+                with patch.dict(registry.event.run, run_attempt=2):
+                    self.assertIn("published event run differs", workflow("check-dispatch", *retry_options, status=1))
+                name = next(iter(packages))
+                with patch.dict(registry.files, {name: packages[name]}):
+                    diagnostic = "registry version already exists" if cargo else "PyPI version requires both wheel and sdist"
+                    self.assertIn(diagnostic, workflow("check-dispatch", *retry_options, status=1))
+                self.assertFalse(retry_output.exists())
+                verified = workflow("check-dispatch", *retry_options)
+                if not cargo:
+                    self.assertEqual(verified, result)
+                    self.assertEqual({p.name: p.read_bytes() for p in retry_output.iterdir()}, packages)
+            dispatched["status"] = "waiting"
+            self.assertIn(
+                f"Continue the existing registry deployment at https://github.com/{REPOSITORY}/actions/runs/{run_id}", workflow("upload", TAG, "--approve")
+            )
+            self.assertEqual(len(registry.requests), sent)
             # The protected registry backend now models one approved upload.
+            dispatched.update(status="completed", conclusion="success")
             registry.files.update(packages)
             workflow("verify", TAG, "--attempts", "1", "--interval", "0")
             self.assertIn("Verified the published", workflow("upload", TAG, "--approve"))
@@ -839,7 +905,7 @@ class TestMaintainerWorkflow(unittest.TestCase):
 
     def test_nested_cargo_release_uses_its_manifest_and_the_root_changelog(self):
         with tempfile.TemporaryDirectory(prefix="nested release café ") as directory:
-            self.exercise(Path(directory).resolve(), cargo=True, crate_path="crate")
+            self.exercise(Path(directory).resolve(), cargo=True, crate_path="crate", publisher_only_retry=True)
 
 
 if __name__ == "__main__":

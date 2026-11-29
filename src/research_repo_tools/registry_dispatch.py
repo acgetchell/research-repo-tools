@@ -111,37 +111,84 @@ def _history(policy: PublishedEventPolicy, target: ReleaseTarget, title: str) ->
             run.get("event") != "workflow_dispatch"
             or run.get("head_branch") != target.tag
             or run.get("head_sha") != target.commit
-            or run.get("workflow_id") != workflow_id
+            or _integer(run.get("workflow_id"), "dispatch workflow ID") != workflow_id
             or repo.get("full_name") != target.repository
             or head_repo.get("full_name") != target.repository
             or _integer(head_repo.get("id"), "dispatch head repository ID") != _integer(repo.get("id"), "dispatch repository ID")
         ):
             raise ValueError("registry dispatch history conflicts with the reviewed release")
         _integer(run.get("id"), "dispatch ID")
-        _integer(run.get("run_attempt"), "dispatch attempt")
+        _dispatch_attempt(run.get("run_attempt"))
     if len({run["id"] for run in history}) != len(history):
         raise ValueError("duplicate registry dispatch run IDs")
     return sorted(history, key=lambda run: run["id"])
 
 
+def _dispatch_attempt(value: object) -> int:
+    attempt = _integer(value, "dispatch attempt")
+    # Actions permits up to 50 reruns after the original attempt.
+    if attempt > 51:
+        raise ValueError("unexpected registry dispatch attempt")
+    return attempt
+
+
+def _runner_number(name: str) -> int:
+    value = os.environ.get(name, "")
+    if not 1 <= len(value) <= 19 or not value.isascii() or not value.isdecimal() or value.startswith("0"):
+        raise ValueError(f"invalid registry dispatch {name}")
+    return int(value)
+
+
+def _completed_dispatch_jobs(target: ReleaseTarget, run_id: int, attempt: int) -> list[dict[str, Any]]:
+    jobs = read_pages(partial(api, repository=target.repository), f"actions/runs/{run_id}/attempts/{attempt}/jobs", "jobs")
+    if any(
+        (_integer(job.get("run_id"), "job run ID"), _integer(job.get("run_attempt"), "job attempt"), job.get("status")) != (run_id, attempt, "completed")
+        for job in jobs
+    ):
+        raise ValueError("incomplete registry dispatch job history")
+    return jobs
+
+
 def _retryable(target: ReleaseTarget, history: list[dict[str, Any]], failed_run: int) -> None:
     if not history or history[-1]["id"] != failed_run:
         raise ValueError("recovery requires the latest failed dispatch ID")
-    read = partial(api, repository=target.repository)
     for run in history:
         if (run.get("status"), run.get("conclusion")) != ("completed", "failure"):
             raise ValueError("inspect the existing registry run before attempting another dispatch")
         for attempt in range(1, run["run_attempt"] + 1):
-            jobs = read_pages(read, f"actions/runs/{run['id']}/attempts/{attempt}/jobs", "jobs")
-            if any(
-                (_integer(job.get("run_id"), "job run ID"), _integer(job.get("run_attempt"), "job attempt"), job.get("status"))
-                != (run["id"], attempt, "completed")
-                for job in jobs
-            ):
-                raise ValueError("incomplete registry dispatch job history")
+            jobs = _completed_dispatch_jobs(target, run["id"], attempt)
             for name, required in (("verify", "failure"), ("publish", "skipped")):
                 if [job.get("conclusion") for job in jobs if job.get("name") == name] != [required]:
                     raise ValueError(f"registry recovery requires exactly one {name} job with conclusion {required} in run {run['id']} attempt {attempt}")
+
+
+def _active_dispatch(run: dict[str, Any]) -> bool:
+    return run.get("status") in ("requested", "queued", "pending", "waiting", "in_progress") and run.get("conclusion") is None
+
+
+def _require_registry_rerun(target: ReleaseTarget, history: list[dict[str, Any]], run_id: int, attempt: int) -> None:
+    if not history or (history[-1]["id"], history[-1]["run_attempt"]) != (run_id, attempt) or not _active_dispatch(history[-1]):
+        raise ValueError("recovery requires the latest active registry dispatch and its current attempt")
+    if len(history) > 1:
+        _retryable(target, history[:-1], history[-2]["id"])
+    stopped_publisher = False
+    stopped = (["failure"], ["cancelled"], ["timed_out"])
+    for prior in range(1, attempt):
+        jobs = _completed_dispatch_jobs(target, run_id, prior)
+        verify = [job.get("conclusion") for job in jobs if job.get("name") == "verify"]
+        publish = [job.get("conclusion") for job in jobs if job.get("name") == "publish"]
+        if verify == ["success"] and publish in stopped:
+            stopped_publisher = True
+        elif stopped_publisher and not verify and (publish in stopped or publish == ["skipped"]):
+            # A failed-jobs-only rerun can omit verify and stop at the publisher's attempt guard.
+            continue
+        elif verify not in stopped or publish != ["skipped"]:
+            raise ValueError(f"same-run registry recovery requires a stopped publisher and unambiguous job history for attempt {prior}")
+    if not stopped_publisher:
+        raise ValueError("same-run registry recovery requires a stopped publisher in the original dispatch")
+    current = _current_dispatch(target, history[-1], "registry rerun no longer matches the latest active registry dispatch")
+    if not _active_dispatch(current):
+        raise ValueError("recovery requires the latest active registry dispatch and its current attempt")
 
 
 def _require_dispatch_capacity(inputs: dict[str, str]) -> None:
@@ -286,13 +333,21 @@ def _recover_dispatch_receipt(
         recorded = parse_release_json(_read(output / member, limit))
     if recorded != {"run": str(identifier), "attempt": "1", "inputs": inputs}:
         raise ValueError("the workflow's dispatch inputs differ from the retained request")
-    current = _object(read(f"actions/runs/{identifier}"), f"current {kind} dispatch")
+    return _current_dispatch(target, run, f"{kind} dispatch identity changed during receipt recovery")
+
+
+def _current_dispatch(target: ReleaseTarget, run: dict[str, Any], mismatch: str) -> dict[str, Any]:
+    current = _object(api(f"actions/runs/{run['id']}", repository=target.repository), "current dispatch")
     if (
         any(_integer(current.get(key), key) != run[key] for key in ("id", "run_attempt", "workflow_id"))
         or any(current.get(key) != run.get(key) for key in ("head_branch", "head_sha", "event", "display_title", "path"))
-        or any(_object(current.get(repo), repo).get(key) != run[repo][key] for repo in ("repository", "head_repository") for key in ("id", "full_name"))
+        or any(
+            _integer(_object(current.get(repo), repo).get("id"), "dispatch repository ID") != run[repo]["id"]
+            or _object(current.get(repo), repo).get("full_name") != run[repo]["full_name"]
+            for repo in ("repository", "head_repository")
+        )
     ):
-        raise ValueError(f"{kind} dispatch identity changed during receipt recovery")
+        raise ValueError(mismatch)
     return current
 
 
@@ -348,10 +403,10 @@ def upload(settings: Config, target: ReleaseTarget, state: Path, *, failed_run: 
         if failed_run is None:
             latest = history[-1]
             url = f"https://github.com/{target.repository}/actions/runs/{latest['id']}"
-            if latest["run_attempt"] != 1:
-                raise ValueError(f"registry dispatch was rerun; reconcile the original deployment before approval: {url}")
-            if latest.get("status") not in {"requested", "queued", "pending", "waiting", "in_progress"} or latest.get("conclusion") is not None:
+            if not _active_dispatch(latest):
                 raise ValueError(f"inspect the completed registry run and registry before retrying: {url}")
+            if latest["run_attempt"] > 1:
+                _require_registry_rerun(target, history, latest["id"], latest["run_attempt"])
             proof = saved_inputs.get("proof")
             if not isinstance(proof, str):
                 raise ValueError("missing published-event proof in the original dispatch request")
@@ -453,8 +508,9 @@ def _verify_hosted(settings: Config, args: argparse.Namespace) -> int | None:
             )
         _retain(args.output, deterministic_json(receipt))
         return None
-    if os.environ["GITHUB_EVENT_NAME"] != "workflow_dispatch" or os.environ["GITHUB_RUN_ATTEMPT"] != "1":
-        raise ValueError("expected original registry workflow dispatch")
+    if os.environ["GITHUB_EVENT_NAME"] != "workflow_dispatch":
+        raise ValueError("expected a registry workflow dispatch")
+    attempt = _dispatch_attempt(_runner_number("GITHUB_RUN_ATTEMPT"))
     inputs = _object(event.get("inputs"), "registry dispatch inputs", {"tag", "transfer", "proof"})
     serialized, selected = inputs["transfer"], inputs["proof"]
     if not isinstance(serialized, str) or not isinstance(selected, str):
@@ -515,6 +571,10 @@ def _verify_hosted(settings: Config, args: argparse.Namespace) -> int | None:
         if args.output is None or publishing.registry != "pypi":
             raise ValueError("the upload deadline requires verified Python distribution output")
         deadline = _verified_upload_deadline(_object(proof.get("native"), "reviewed native selection"))
+    if attempt > 1:
+        # Actions preserves the original event inputs on a rerun of the same run ID.
+        history = _history(policy, target, f"Publish {target.tag} to {_name(settings)}")
+        _require_registry_rerun(target, history, _runner_number("GITHUB_RUN_ID"), attempt)
     if lookup_version(publishing.registry, publishing.package, target.tag[1:]).present:
         raise ValueError("registry version already exists; verify its checksum before recovery")
     with publish_directory(args.output) if args.output is not None else nullcontext() as stage:

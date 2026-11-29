@@ -149,6 +149,17 @@ For a partial or uncertain PyPI upload,
 If the uploader stopped or its outcome is unknown, inspect registry visibility with `just release-registry "$TAG" --expect present`.
 For a present version, compare every expected file and checksum. A match resumes [registry verification](RELEASING.md#7-verify-the-published-package)
 without another upload. A mismatch or partial inventory requires maintainer reconciliation.
+
+If the original dispatch reached the publisher, open that run and confirm the publisher has stopped. Set `REGISTRY_RUN_ID` to its numeric ID
+from the retained dispatch receipt. From the release repository, confirm the exact version is absent and rerun **all jobs** on that same run.
+
+```bash
+just release-registry "$TAG" --expect absent && gh run rerun "${REGISTRY_RUN_ID:?Set the original registry dispatch ID}"
+```
+
+Wait for verification to succeed on the new attempt. Follow the URL from `just release-upload "$TAG"` to
+[approve that attempt](RELEASING.md#6-open-the-run-and-approve-publishing). The protected job requires verification from its own attempt.
+
 When the exact version is absent and every previous dispatch attempt failed `verify` and skipped `publish`, inspect the latest failed run.
 After restoring its prerequisites, pass that run's numeric ID to the recovery command:
 

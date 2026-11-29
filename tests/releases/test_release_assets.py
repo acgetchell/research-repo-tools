@@ -1575,13 +1575,15 @@ def test_workflows_preserve_native_gates_and_promote_without_rebuilding():
     final = publish["jobs"]["publish"]
     assert final["needs"] == "verify" and final["environment"]["name"] == "pypi"
     assert final["permissions"] == {"actions": "read", "contents": "read", "id-token": "write"}
-    download, recheck, upload = final["steps"]
+    attempt_guard, download, recheck, upload = final["steps"]
     assert download["with"]["artifact-ids"] == "${{ needs.verify.outputs.artifact-id }}"
     assert upload["uses"].startswith("pypa/gh-action-pypi-publish@")
     template = yaml.load((ROOT / "src/research_repo_tools/templates/publish-python.yml").read_bytes(), Loader=yaml.BaseLoader)
-    assert recheck == template["jobs"]["publish"]["steps"][1]
+    template_steps = template["jobs"]["publish"]["steps"]
+    assert attempt_guard == template_steps[0]
+    assert recheck == template_steps[2]
     verify = publish["jobs"]["verify"]
-    for key in ("pypi-project", "published-release-id", "published-run-id", "published-run-attempt"):
+    for key in ("attempt", "pypi-project", "published-release-id", "published-run-id", "published-run-attempt"):
         assert verify["outputs"][key] == template["jobs"]["verify"]["outputs"][key]
     assert '--github-output "$GITHUB_OUTPUT"' in next(step["run"] for step in verify["steps"] if step.get("id") == "verify")
     assert int(next(step["with"]["retention-days"] for step in verify["steps"] if step.get("id") == "distributions")) > 30
