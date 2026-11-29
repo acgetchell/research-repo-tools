@@ -3,8 +3,8 @@
 import argparse
 import json
 import os
-from collections.abc import Callable
-from contextlib import nullcontext
+import sys
+from contextlib import nullcontext, redirect_stdout
 from dataclasses import asdict
 from functools import partial
 from pathlib import Path
@@ -19,7 +19,7 @@ from research_repo_tools.published_event import (
     PublishedEventPolicy,
     PublishedEventSelection,
     _receive_event,
-    verify_published_candidate,
+    _verified_candidate_event,
     verify_published_event,
 )
 from research_repo_tools.registry import lookup_version
@@ -140,13 +140,26 @@ def _dispatch(settings: Config, target: ReleaseTarget, workflow: str, inputs: di
         raise ValueError(f"dispatch outcome is uncertain; inspect workflow history and the original request at {journal}") from None
     response = run_command_bytes(
         "gh",
-        ["api", "--method", "POST", f"repos/{target.repository}/actions/workflows/{workflow}/dispatches", "--input", "-"],
+        [
+            "api",
+            "--method",
+            "POST",
+            "-H",
+            "X-GitHub-Api-Version: 2026-03-10",
+            f"repos/{target.repository}/actions/workflows/{workflow}/dispatches",
+            "--input",
+            "-",
+        ],
         input=request,
         cwd=settings.root,
     )
-    print(f"Dispatched {workflow} for release {target.release_id} at {target.tag}.")
-    if response.stdout.strip():
-        print(response.stdout.decode("utf-8").strip())
+    try:
+        document = _object(parse_release_json(response.stdout), "workflow dispatch response")
+        run = _integer(document.get("workflow_run_id"), "dispatched workflow run ID")
+    except ValueError as error:
+        raise ValueError(f"dispatch outcome is uncertain; no valid run ID was returned for the request at {journal}") from error
+    _retain(journal.with_suffix(".run.json"), deterministic_json({"run": run, "request_sha256": sha256(request)}))
+    print(f"Dispatched {workflow} for {target.tag} at https://github.com/{target.repository}/actions/runs/{run}")
 
 
 def benchmarks(settings: Config, target: ReleaseTarget, state: Path, config: dict[str, str]) -> None:
@@ -172,11 +185,24 @@ def upload(settings: Config, target: ReleaseTarget, state: Path, *, failed_run: 
         return
     policy = _policy(settings)
     history = _history(policy, target, f"Publish {target.tag} to {_name(settings)}")
+    if history:
+        journal = state / (f"dispatch-after-{history[-2]['id']}.json" if len(history) > 1 else "dispatch.json")
+        receipt = journal.with_suffix(".run.json")
+        if not journal.is_file() or not receipt.is_file():
+            raise ValueError("ambiguous registry dispatch; reconcile the original request and provider run ID before approval")
+        request = _read(journal, 1024 * 1024)
+        expected = deterministic_json({"run": history[-1]["id"], "request_sha256": sha256(request)})
+        saved = _object(parse_release_json(request), "original dispatch request")
+        saved_inputs = _object(saved.get("inputs"), "original dispatch inputs")
+        if _read(receipt, 1024) != expected or saved.get("ref") != target.tag or saved_inputs.get("transfer") != transfer.decode():
+            raise ValueError("registry run differs from the retained dispatch request or provider run ID")
     if failed_run is not None:
         _retryable(target, history, failed_run)
     elif history:
         latest = history[-1]
         url = f"https://github.com/{target.repository}/actions/runs/{latest['id']}"
+        if latest["run_attempt"] != 1:
+            raise ValueError(f"registry dispatch was rerun; reconcile the original deployment before approval: {url}")
         if latest.get("status") in {"requested", "queued", "pending", "waiting", "in_progress"}:
             print(f"Continue the existing registry deployment at {url}")
             return
@@ -242,6 +268,14 @@ def _native_files(settings: Config, target: ReleaseTarget, release: GitHubReleas
 
 def hosted(settings: Config, args: argparse.Namespace) -> None:
     """Authenticate the runner event or dispatch before its job may advance."""
+    report_deadline = args.operation == "check-dispatch" and args.print_upload_deadline
+    with redirect_stdout(sys.stderr) if report_deadline else nullcontext():
+        deadline = _verify_hosted(settings, args)
+    if deadline is not None:
+        print(deadline)
+
+
+def _verify_hosted(settings: Config, args: argparse.Namespace) -> int | None:
     publishing = _settings(settings)
     policy = _policy(settings)
     if os.environ.get("GITHUB_REPOSITORY") != publishing.repository:
@@ -266,7 +300,7 @@ def hosted(settings: Config, args: argparse.Namespace) -> None:
                 acceptance_sha256=_digest(digests.get(policy.acceptance_asset), "published acceptance"),
             )
         _retain(args.output, deterministic_json(receipt))
-        return
+        return None
     if os.environ["GITHUB_EVENT_NAME"] != "workflow_dispatch" or os.environ["GITHUB_RUN_ATTEMPT"] != "1":
         raise ValueError("expected original registry workflow dispatch")
     inputs = _object(event.get("inputs"), "registry dispatch inputs", {"tag", "transfer", "proof"})
@@ -286,14 +320,13 @@ def hosted(settings: Config, args: argparse.Namespace) -> None:
             raise ValueError("registry approval requires the exact Cargo packaging directory")
         archive = _compare_crate(settings, target.tag, args.target_dir)
     files: dict[str, bytes] = {}
-    recheck_event: Callable[[], None] | None = None
     if policy.benchmark_asset:
         from research_repo_tools.release_interfaces import load_evidence_policy
 
         if archive is None:
             raise ValueError("benchmark candidate approval requires reproduced crate bytes")
         native = load_evidence_policy(settings.path(_configuration(settings).get("native-policy", "tooling/release-evidence.toml")))
-        verify_published_candidate(
+        recheck_event = _verified_candidate_event(
             settings,
             policy,
             target,
@@ -314,6 +347,13 @@ def hosted(settings: Config, args: argparse.Namespace) -> None:
         files = _native_files(settings, target, release, proof.get("native"), archive)
     if args.output is not None and publishing.registry != "pypi":
         raise ValueError("distribution output requires a Python release")
+    deadline = None
+    if args.print_upload_deadline:
+        from research_repo_tools.release_evidence import _verified_upload_deadline
+
+        if args.output is None or publishing.registry != "pypi":
+            raise ValueError("the upload deadline requires verified Python distribution output")
+        deadline = _verified_upload_deadline(_object(proof.get("native"), "reviewed native selection"))
     if lookup_version(publishing.registry, publishing.package, target.tag[1:]).present:
         raise ValueError("registry version already exists; verify its checksum before recovery")
     with publish_directory(args.output) if args.output is not None else nullcontext() as stage:
@@ -322,6 +362,6 @@ def hosted(settings: Config, args: argparse.Namespace) -> None:
                 raise ValueError("expected the signed Python wheel and source distribution")
             for name, data in files.items():
                 (stage / name).write_bytes(data)
-            verify_published_inventory(settings.root, target, transfer, transfer_sha256=digest)
-        if recheck_event is not None:
-            recheck_event()
+        verify_published_inventory(settings.root, target, transfer, transfer_sha256=digest)
+        recheck_event()
+    return deadline

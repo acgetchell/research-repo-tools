@@ -9,11 +9,32 @@ import tempfile
 import unittest
 from pathlib import Path
 
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
 from research_repo_tools.changelog import template
 from research_repo_tools.process import resolve_executable
+from tests.fixture_environment import justfile_with_uv_launcher
 
 
 class TestDependencyRecipes(unittest.TestCase):
+    def test_windows_launcher_paths_remain_shell_arguments_in_the_packaged_template(self):
+        python = r"C:\Users\Runner\tool space\python.exe"
+        launcher = r"C:\Users\Runner\café examples\template launcher.py"
+        result = subprocess.run(
+            [resolve_executable("just"), "--justfile", "-", "--dry-run", "update", "release-status"],
+            input=justfile_with_uv_launcher(template("justfile"), python, launcher),
+            capture_output=True,
+            encoding="utf-8",
+            check=True,
+            timeout=30,
+        )
+        update, *_, status = (shlex.split(line) for line in result.stderr.splitlines())
+        self.assertEqual(update[:6], [python, "-I", "-X", "utf8", launcher, "run"])
+        self.assertEqual(status[:3], ["uv", "run", "--locked"])
+        self.assertIn("--isolated", status)
+        self.assertEqual(status[-4:], ["release", "workflow", "status", "$@"])
+
     def test_audit_security_and_updates_preserve_explicit_scope_and_failure_status(self):
         with tempfile.TemporaryDirectory(prefix="audit recipes café ") as directory:
             root = Path(directory).resolve()
@@ -41,8 +62,7 @@ class TestDependencyRecipes(unittest.TestCase):
                 path.write_bytes(b"old resolution\n")
             (root / "Cargo.toml").write_bytes(b"[workspace]\nmembers=[]\n")
             source = template("justfile").replace('(security-osv "uv.lock")', "(security-osv " + " ".join(json.dumps(name) for name in locks) + ")")
-            command = shlex.join([sys.executable, "-I", "-X", "utf8", str(recorder)])
-            (root / "justfile").write_text(source.replace("uv run", command + " run"), encoding="utf-8", newline="\n")
+            (root / "justfile").write_text(justfile_with_uv_launcher(source, sys.executable, str(recorder)), encoding="utf-8", newline="\n")
             for recipe in ("audit", "security", "update-dependencies", "update", "update-tools"):
                 for failure in (0, 1, 23, 124):
                     with self.subTest(recipe=recipe, failure=failure):

@@ -113,12 +113,14 @@ def sync_changelog_date(root: Path, tag: str) -> None:
 
 def _prepare_updates(root: Path, tag: str, previous: str | None, release_date: str, *, policy: ReleasePolicy | None = None) -> dict[Path, str]:
     version = tag.removeprefix("v")
-    package = read_package_info(root)
+    package_root = root / policy.package_path if policy else root
+    kind = policy.package_kind if policy else "auto"
+    package = read_package_info(package_root, kind=kind)
     allowed = frozenset({version, previous.removeprefix("v") if previous else package.version})
     references = [
-        package_version_reference(root, package),
-        *((reference.path, reference.line) for reference in cargo_lock_references(root, package)),
-        *((reference.path, reference.line) for reference in python_version_references(root)),
+        package_version_reference(package_root, package, kind=kind),
+        *((reference.path, reference.line) for reference in (cargo_lock_references(package_root, package) if kind != "python" else ())),
+        *((reference.path, reference.line) for reference in python_version_references(package_root)),
     ]
     citation = root / "CITATION.cff"
     if citation.is_file():
@@ -137,7 +139,7 @@ def _prepare_updates(root: Path, tag: str, previous: str | None, release_date: s
     updates[changelog] = _changelog_with_date(changelog, version, release_date)
     for path in _iter_markdown_files(root, policy):
         text = _read_text(path)
-        if package.name and (root / "Cargo.toml").is_file():
+        if package.name and kind != "python" and (package_root / "Cargo.toml").is_file():
             text = _dependency_regex(package.name).sub(
                 lambda match: _replace_version_match(match, version, allowed, "plain" if match.group("plain") is not None else "table"), text
             )

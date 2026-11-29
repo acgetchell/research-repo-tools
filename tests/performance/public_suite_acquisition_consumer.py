@@ -3885,8 +3885,10 @@ sys.exit(status)
         provider.assert_called_once()
 
     def test_dispatched_published_candidate_verifies_the_original_acquisition_and_signed_crate(self):
+        from research_repo_tools.registry import RegistryVersion
         from research_repo_tools.release_assets import GitHubRelease, serialize_release_target
         from research_repo_tools.release_evidence import create_evidence_manifest, verify_release_evidence
+        from research_repo_tools.release_interfaces import load_published_event_policy
         from tests.fixtures.receipts import Provider as EventProvider
         from tests.fixtures.receipts import TagPushPolicy
         from tests.fixtures.release_evidence import Provider as NativeProvider
@@ -4018,7 +4020,7 @@ sys.exit(status)
             return payloads[name]
 
         self.enterContext(patch("research_repo_tools.release_assets._remote_commit", return_value=target.commit))
-        self.enterContext(patch("research_repo_tools.release_assets._release_by_id", return_value=release))
+        observation = self.enterContext(patch("research_repo_tools.release_assets._release_by_id", return_value=release))
         self.enterContext(patch("research_repo_tools.release_assets.lookup_release", return_value=release))
         self.enterContext(patch("research_repo_tools.release_assets._download", side_effect=download))
         self.enterContext(patch("research_repo_tools.published_event.api", side_effect=read))
@@ -4050,6 +4052,41 @@ sys.exit(status)
         self.assertEqual(main(cmd), 0)
         self.assertEqual(len(event.downloads), 1)
         self.assertEqual(self.log.read_bytes(), before)
+        dispatch = owner / "dispatch.json"
+        dispatch.write_bytes(deterministic_json({"inputs": {"tag": target.tag, "transfer": transfer.decode(), "proof": json.dumps(proof)}}))
+        hosted = ["--root", str(checkout), "--config", str(owner / "pyproject.toml"), "release", "workflow", "check-dispatch", "--target-dir", str(owner)]
+        env = {
+            "GITHUB_REPOSITORY": target.repository,
+            "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_EVENT_PATH": str(dispatch),
+            "GITHUB_SHA": target.commit,
+            "GITHUB_REF": f"refs/tags/{target.tag}",
+        }
+        with (
+            patch.dict(os.environ, env),
+            patch("research_repo_tools.registry_dispatch._policy", return_value=load_published_event_policy(owner / "event.toml")),
+            patch("research_repo_tools.registry_dispatch._compare_crate", return_value=owner / crate),
+            patch("research_repo_tools.registry_dispatch._tools", return_value=tools),
+            patch("research_repo_tools.release_interfaces.load_evidence_policy", return_value=native),
+        ):
+            for race, diagnostic in (("rerun", "published event run differs"), ("prerelease", "stable"), ("unchanged", None)):
+                event.run["run_attempt"] = 1
+                observation.return_value = release
+
+                def registry_lookup(registry, package, version):
+                    if race == "rerun":
+                        event.run["run_attempt"] = 2
+                    elif race == "prerelease":
+                        observation.return_value = replace(release, prerelease=True)
+                    return RegistryVersion(registry, package, version, present=False)
+
+                with self.subTest(race=race), patch("research_repo_tools.registry_dispatch.lookup_version", side_effect=registry_lookup) as lookup:
+                    with patch("sys.stderr", new_callable=io.StringIO) as error:
+                        self.assertEqual(main(hosted), int(diagnostic is not None), error.getvalue())
+                        if diagnostic:
+                            self.assertIn(diagnostic, error.getvalue())
+                    lookup.assert_called_once()
         for filename, bad, diagnostic in (
             ("proof.json", deterministic_json({**proof, "acquisition": "9" * 64}), "assertions differ from trusted Step 1 handoff"),
             ("proof.json", deterministic_json({**proof, "publication": "9" * 64}), "publication"),

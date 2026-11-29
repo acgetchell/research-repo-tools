@@ -4,11 +4,11 @@ import io
 import zipfile
 
 
-def fixture_wheel(name: str, version: str, tag: str) -> bytes:
+def fixture_wheel(name: str, version: str, tag: str, *, module: bytes = b'raise RuntimeError("consumer input must remain inert")\r\n') -> bytes:
     package = name.replace("-", "_")
     dist = f"{package}-{version}.dist-info"
     members = {
-        f"{package}/__init__.py": b'raise RuntimeError("consumer input must remain inert")\r\n',
+        f"{package}/__init__.py": module,
         f"{dist}/METADATA": f"Metadata-Version: 2.4\nName: {name}\nVersion: {version}\n".encode(),
         f"{dist}/WHEEL": f"Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: {tag}\n".encode(),
     }

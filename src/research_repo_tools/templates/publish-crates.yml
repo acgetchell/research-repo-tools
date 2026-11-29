@@ -44,7 +44,11 @@ concurrency:
 
 jobs:
   published-release:
-    if: github.repository == '__OWNER__/__REPOSITORY__' && github.event_name == 'release'
+    if: >-
+      github.repository == '__OWNER__/__REPOSITORY__' &&
+      github.event_name == 'release' &&
+      !github.event.release.draft &&
+      !github.event.release.prerelease
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:

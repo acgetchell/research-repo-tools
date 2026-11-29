@@ -1031,9 +1031,11 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
             release_publishing.check_metadata(settings, args.tag, previous_tag=args.previous_release)
             print(f"Ready to validate packages for {args.tag}.")
             return 0
-        policy = replace(settings.release, final_changelog=True) if args.final_release else settings.release
         from research_repo_tools import release_metadata, update_release
 
+        policy = release_metadata.configured_metadata_policy(settings)
+        if args.final_release:
+            policy = replace(policy, final_changelog=True)
         if args.action == "check":
             return release_metadata.check(settings.root, policy=policy, previous_tag=args.previous_release)
         if not args.version:

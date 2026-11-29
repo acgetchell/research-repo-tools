@@ -1,9 +1,16 @@
 """Test-only subprocess isolation shared by source and standalone consumers."""
 
 import os
+import shlex
 import tomllib
 from collections.abc import Mapping
 from pathlib import Path
+
+
+def justfile_with_uv_launcher(source: str, python: str, launcher: str) -> str:
+    """Substitute the fixture launcher in shell recipe bodies, preserving Just expressions."""
+    command = shlex.join([python, "-I", "-X", "utf8", launcher, "run"])
+    return "".join(line.replace("uv run", command) if line.startswith("    ") else line for line in source.splitlines(keepends=True))
 
 
 def rust_channel() -> str:

@@ -68,8 +68,9 @@ def registry_files(files):
     ]
 
 
-def cargo_dependency_policy(root, pyproject, tool_files):
-    pyproject["project"] = {"name": "sample", "version": VERSION, "requires-python": ">=3.15"}
+def cargo_dependency_policy(root, pyproject, tool_files, crate_path):
+    project_name, project_version = ("consumer-tooling", "0.0.0") if crate_path else ("sample", VERSION)
+    pyproject["project"] = {"name": project_name, "version": project_version, "requires-python": ">=3.15"}
     pyproject["dependency-groups"] = {"tooling": [f"{TOOL}=={VERSION}"], "build": []}
     pyproject["tool"]["research-repo-tools"]["release"]["published-dependencies"] = [TOOL]
     uploads = {
@@ -81,8 +82,8 @@ def cargo_dependency_policy(root, pyproject, tool_files):
         "requires-python": ">=3.15",
         "package": [
             {
-                "name": "sample",
-                "version": VERSION,
+                "name": project_name,
+                "version": project_version,
                 "source": {"virtual": "."},
                 "dev-dependencies": {"build": [], "tooling": [{"name": TOOL}]},
                 "metadata": {"requires-dev": {"build": [], "tooling": [{"name": TOOL, "specifier": f"=={VERSION}"}]}},
@@ -101,7 +102,7 @@ def cargo_dependency_policy(root, pyproject, tool_files):
         tomli_w.dumps(
             {
                 "schema": 1,
-                "projects": {"python": {"ecosystem": "python"}, "rust": {"ecosystem": "cargo"}},
+                "projects": {"python": {"ecosystem": "python"}, "rust": {"ecosystem": "cargo", "directory": crate_path or "."}},
                 "source-builds": {"packages": [TOOL], "group": "build"},
             }
         ).encode()
@@ -155,7 +156,7 @@ def bootstrap_verifier(root, work, tool_files):
     return Path(command(root, str(python), "-I", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"))
 
 
-def project(work, *, cargo, tool_files):
+def project(work, *, cargo, tool_files, crate_path=""):
     root = work / "release checkout"
     root.mkdir()
     remote = work / "remote.git"
@@ -176,14 +177,15 @@ def project(work, *, cargo, tool_files):
         "expected-title": "tag",
     }
     pyproject = {"tool": {"research-repo-tools": {"release": {"date-policy": "declared"}, "publishing": release}}}
-    src = root / "src"
-    src.mkdir()
+    package_root = root / crate_path
+    src = package_root / "src"
+    src.mkdir(parents=True)
     if cargo:
-        cargo_dependency_policy(root, pyproject, tool_files)
-        (root / "Cargo.toml").write_bytes(b'[package]\nname="sample"\nversion="1.2.3"\nedition="2021"\n')
+        cargo_dependency_policy(root, pyproject, tool_files, crate_path)
+        (package_root / "Cargo.toml").write_bytes(b'[package]\nname="sample"\nversion="1.2.3"\nedition="2021"\n')
         (src / "lib.rs").write_bytes(b"pub fn value() -> u32 { 7 }\n")
         (root / "rust-toolchain.toml").write_bytes((Path(__file__).resolve().parents[2] / "rust-toolchain.toml").read_bytes())
-        command(root, "cargo", "generate-lockfile", "--offline")
+        command(package_root, "cargo", "generate-lockfile", "--offline")
     else:
         (root / ".gitignore").write_bytes(b"__pycache__/\n")
         pyproject.update(
@@ -209,6 +211,7 @@ def project(work, *, cargo, tool_files):
         "cargo-archive" if cargo else "python-distributions",
         ("sign", ("Sign",)),
         package_kind="cargo" if cargo else "python",
+        path_in_vcs=crate_path,
         distributions=None if cargo else PythonDistributionPolicy(tuple(name.replace(VERSION, "{version}") for name in (WHEEL, SDIST))),
     )
     interface_policy(directory, policy).rename(directory / "release-evidence.toml")
@@ -235,7 +238,7 @@ def package(root, work, native, target):
     dist.mkdir()
     producer = EvidenceProvider(native, commit=target.commit, version=VERSION)
     if native.guarantee == "cargo-archive":
-        command(root, "cargo", "package", "--offline", "--locked", "--target-dir", str(dist))
+        command(root / native.path_in_vcs, "cargo", "package", "--offline", "--locked", "--target-dir", str(dist))
         archive = dist / "package" / CRATE
         tools = {"cargo": command(root, "cargo", "--version"), "rustc": command(root, "rustc", "--version", "--verbose")}
         manifest = create_evidence_manifest(native, VERSION, target.commit, 123, 2, producer.read, archive=archive, tools=tools)
@@ -288,6 +291,8 @@ class RegistryProvider:
             "api",
             "--method",
             "POST",
+            "-H",
+            "X-GitHub-Api-Version: 2026-03-10",
             f"repos/{REPOSITORY}/actions/workflows/{Path(self.event.policy.workflow).name}/dispatches",
             "--input",
             "-",
@@ -305,7 +310,7 @@ class RegistryProvider:
                 display_title=f"Publish {TAG} to {'crates.io' if self.cargo else 'PyPI'}",
             )
         )
-        return subprocess.CompletedProcess(arguments, 0, b"", b"")
+        return subprocess.CompletedProcess(arguments, 0, b'{"workflow_run_id":301}', b"")
 
     def registry(self, url, *, limit):
         if self.tool_files:
@@ -335,12 +340,43 @@ class RegistryProvider:
 
 @unittest.skipIf(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", "Git mutations disabled by local policy")
 class TestMaintainerWorkflow(unittest.TestCase):
-    def exercise(self, work, *, cargo):
+    def check_python_upload(self, deadline):
+        import yaml
+
+        from research_repo_tools.changelog import template
+
+        jobs = yaml.safe_load(template("publish-python.yml", owner="example", repository="project"))["jobs"]
+        verify = jobs["verify"]
+        self.assertEqual(verify["outputs"]["upload-deadline-us"], "${{ steps.verify.outputs.upload-deadline-us }}")
+        verifier = next(step for step in verify["steps"] if step.get("id") == "verify")
+        self.assertIn("--print-upload-deadline", verifier["run"])
+        self.assertIn('"$GITHUB_OUTPUT"', verifier["run"])
+        publish = jobs["publish"]
+        self.assertEqual(publish["environment"]["name"], "pypi")
+        download, freshness, upload = publish["steps"]
+        self.assertEqual(download["with"]["artifact-ids"], "${{ needs.verify.outputs.artifact-id }}")
+        self.assertEqual(download["with"]["path"], "dist")
+        self.assertTrue(upload["uses"].startswith("pypa/gh-action-pypi-publish@"))
+        self.assertEqual(freshness["env"]["UPLOAD_DEADLINE_US"], "${{ needs.verify.outputs.upload-deadline-us }}")
+        self.assertEqual(freshness["shell"], "python3 -I -S {0}")
+        for value, now, expected in ((str(deadline), deadline, 0), (str(deadline), deadline + 1, 1), ("", deadline, 1), ("1e99", deadline, 1)):
+            with self.subTest(value=value, now=now):
+                result = subprocess.run(
+                    [sys.executable, "-I", "-S", "-c", f"import time\ntime.time_ns = lambda: {now * 1000}\n{freshness['run']}"],
+                    env={**os.environ, "UPLOAD_DEADLINE_US": value},
+                    capture_output=True,
+                    timeout=30,
+                )
+                self.assertEqual(result.returncode, expected, result.stderr)
+                if expected:
+                    self.assertIn(b"evidence is missing or expired", result.stderr)
+
+    def exercise(self, work, *, cargo, crate_path=""):
         from unittest.mock import patch
 
         self.enterContext(patch.dict(os.environ, {**git_environment(), "UV_CACHE_DIR": str(work / "uv-cache")}, clear=True))
         tool_files = {TOOL_WHEEL: fixture_wheel(TOOL, VERSION, "py3-none-any"), TOOL_SDIST: b"locked source"} if cargo else {}
-        root, native, draft_policy = project(work, cargo=cargo, tool_files=tool_files)
+        root, native, draft_policy = project(work, cargo=cargo, tool_files=tool_files, crate_path=crate_path)
         commit = command(root, "git", "rev-parse", "HEAD")
         target = ReleaseTarget(REPOSITORY, TAG, 9, commit, TAG)
         producer, packages = package(root, work, native, target)
@@ -424,6 +460,13 @@ class TestMaintainerWorkflow(unittest.TestCase):
             }
             for name, method in bindings.items():
                 stack.enter_context(patch(name, side_effect=method))
+            if crate_path:
+                self.assertFalse((root / "Cargo.toml").exists())
+                preview = cli_command("release", "update", "v1.2.4", "--previous-release", TAG, "--date", "2026-12-01", "--dry-run")
+                self.assertIn(str(Path(crate_path) / "Cargo.toml"), preview)
+                self.assertIn(str(Path(crate_path) / "Cargo.lock"), preview)
+                self.assertNotIn("pyproject.toml", preview)
+                self.assertIn(commit, workflow("status"))
             cli_command("release", "evidence", "accept")
             state = work / "release-handoffs" / "example" / "project" / TAG / commit
             selection = (state / "evidence" / "selection.json").read_bytes()
@@ -482,13 +525,21 @@ class TestMaintainerWorkflow(unittest.TestCase):
             workflow("upload", TAG, "--approve")
             self.assertEqual(len(registry.requests), 1)
             self.assertIn("/actions/runs/301", workflow("upload", TAG, "--approve"))
+            with patch.dict(registry.history[0], id=302):
+                self.assertIn("differs from the retained dispatch", workflow("upload", TAG, "--approve", status=1))
+            receipt = state / "dispatch.run.json"
+            original_receipt = receipt.read_bytes()
+            receipt.unlink()
+            self.assertIn("ambiguous registry dispatch", workflow("upload", TAG, "--approve", status=1))
+            receipt.write_bytes(original_receipt)
+            self.assertEqual(len(registry.requests), 1)
             self.assertEqual(registry.files, {})
             request = registry.requests[0]
             self.assertEqual(request["inputs"]["transfer"].encode(), transfer)
             dispatch_file = work / "dispatch.json"
             dispatch_file.write_bytes(deterministic_json({"inputs": request["inputs"]}))
             with patch.dict(os.environ, {**env, "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_EVENT_PATH": str(dispatch_file), "GITHUB_RUN_ID": "301"}):
-                options = ["--target-dir", str(work / "dist")] if cargo else ["--output", str(work / "approved")]
+                options = ["--target-dir", str(work / "dist")] if cargo else ["--output", str(work / "approved"), "--print-upload-deadline"]
                 if site is not None:
                     module = site / "workflow_tool" / "__init__.py"
                     original = module.read_bytes()
@@ -508,9 +559,25 @@ class TestMaintainerWorkflow(unittest.TestCase):
                 self.assertEqual(registry.event.run["run_attempt"], 2)
                 self.assertFalse((work / "approved").exists())
                 registry.event.run["run_attempt"] = 1
-                workflow("check-dispatch", *options)
+                from research_repo_tools.registry import lookup_version
+
+                def mark_prerelease(*args):
+                    observed = lookup_version(*args)
+                    server.release["prerelease"] = True
+                    return observed
+
+                with patch("research_repo_tools.registry_dispatch.lookup_version", side_effect=mark_prerelease):
+                    self.assertIn("stable", workflow("check-dispatch", *options, status=1))
+                self.assertTrue(server.release["prerelease"])
+                self.assertFalse((work / "approved").exists())
+                server.release["prerelease"] = False
+                result = workflow("check-dispatch", *options)
                 if not cargo:
                     self.assertEqual({p.name: p.read_bytes() for p in (work / "approved").iterdir()}, packages)
+                    expires = datetime.fromisoformat(producer.artifact["expires_at"])
+                    deadline = (expires - datetime(1970, 1, 1, tzinfo=UTC)) // timedelta(microseconds=1) - 1
+                    self.assertEqual(result.strip(), str(deadline))
+                    self.check_python_upload(deadline)
             # The protected registry backend now models one approved upload.
             registry.files.update(packages)
             workflow("verify", TAG, "--attempts", "1", "--interval", "0")
@@ -528,6 +595,10 @@ class TestMaintainerWorkflow(unittest.TestCase):
     def test_cargo_release_stages_reviews_dispatches_resumes_and_verifies(self):
         with tempfile.TemporaryDirectory(prefix="cargo release café ") as directory:
             self.exercise(Path(directory).resolve(), cargo=True)
+
+    def test_nested_cargo_release_uses_its_manifest_and_the_root_changelog(self):
+        with tempfile.TemporaryDirectory(prefix="nested release café ") as directory:
+            self.exercise(Path(directory).resolve(), cargo=True, crate_path="crate")
 
 
 if __name__ == "__main__":

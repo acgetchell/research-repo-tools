@@ -407,10 +407,10 @@ def tag(config: Config, version: str, *, commit: str | None = None, force: bool 
     if commit is not None:
         require_release_checkout(config.root, commit)
     check(config)
-    policy = config.release
-    from research_repo_tools.release_metadata import read_package_info
+    from research_repo_tools.release_metadata import configured_metadata_policy, read_package_info
 
-    package = read_package_info(config.root)
+    policy = configured_metadata_policy(config)
+    package = read_package_info(config.root / policy.package_path, kind=policy.package_kind)
     if version.removeprefix("v") != package.version:
         raise ValueError(f"tag {version} does not match package version {package.version!r}")
     body, source, heading = notes(config, version)
@@ -484,6 +484,7 @@ def tag_with_preflight(
     A metadata correction requires a newly reviewed commit. A tag operation failure can retry the original one.
     """
     from research_repo_tools.release_metadata import check as check_metadata
+    from research_repo_tools.release_metadata import configured_metadata_policy
 
     if commit is None:
         commit = run_git_command(["rev-parse", "HEAD"], cwd=config.root).stdout.strip()
@@ -504,7 +505,7 @@ def tag_with_preflight(
             command.append("--force")
         return shlex.join(command)
 
-    if check_metadata(config.root, policy=replace(config.release, final_changelog=True), quiet=dry_run):
+    if check_metadata(config.root, policy=replace(configured_metadata_policy(config), final_changelog=True), quiet=dry_run):
         raise ValueError(
             f"tagging preflight failed for {version} at {commit}. Correct the reported metadata. "
             "If tracked files change, commit and review the correction. Replace REVIEWED_COMMIT with the reviewed SHA. "

@@ -192,6 +192,23 @@ def verify_published_candidate(
     reproduced_tools: Mapping[str, str],
 ) -> None:
     """Revalidate the immutable release, event receipt, signed crate and original acquisition, without registry effects."""
+    _verified_candidate_event(
+        config, event_policy, target, transfer, proof, native_policy, reproduced_archive=reproduced_archive, reproduced_tools=reproduced_tools
+    )
+
+
+def _verified_candidate_event(
+    config: Config,
+    event_policy: PublishedEventPolicy,
+    target: ReleaseTarget,
+    transfer: bytes,
+    proof: Mapping[str, object],
+    native_policy: EvidencePolicy,
+    *,
+    reproduced_archive: Path,
+    reproduced_tools: Mapping[str, str],
+) -> Callable[[], None]:
+    """Verify the candidate and retain its original event snapshot for the final registry decision."""
     from research_repo_tools.candidate_reuse import parse_candidate_policy, verify_candidate_archive, verify_candidate_release
     from research_repo_tools.release_publishing import _release_assertions, check_release_source
     from research_repo_tools.release_staging import verify_published_inventory
@@ -255,3 +272,4 @@ def verify_published_candidate(
     current = verify_published_inventory(config.root, target, transfer, transfer_sha256=transfer_sha256)
     _release_assertions(config, current, target.tag, draft=False)
     recheck_event()
+    return recheck_event

@@ -184,14 +184,16 @@ def _safe_file(root: Path, path: Path) -> Path:
 
 def _inventory(root: Path, policy: ReleasePolicy, inputs: tuple[str, ...]) -> tuple[Path, ...]:
     paths = {root / name for name in _CORE_FILES if (root / name).exists() or (root / name).is_symlink()}
+    package_root = root / policy.package_path
+    paths.update(package_root / name for name in ("Cargo.toml", "Cargo.lock", "pyproject.toml", "uv.lock") if (package_root / name).exists())
     paths.update(metadata._iter_markdown_files(root, policy))
     paths.update(root / name for name in (*policy.required_files, *inputs))
     paths.update(root / rule.path for rule in policy.rules)
     # Check core and explicitly selected paths before parsing or remote lookup.
     for path in paths:
         _safe_file(root, path)
-    if (root / "Cargo.toml").is_file():
-        paths.update(Path(os.path.abspath(path)) for path in metadata.workspace_member_manifests(root))
+    if policy.package_kind != "python" and (package_root / "Cargo.toml").is_file():
+        paths.update(Path(os.path.abspath(path)) for path in metadata.workspace_member_manifests(package_root))
     for path in paths:
         _safe_file(root, path)
     return tuple(sorted((path.relative_to(root) for path in paths), key=lambda path: path.as_posix()))
@@ -204,7 +206,7 @@ def discover_release(
     root = root.resolve()
     policy = load(root=root).release if policy is None else policy
     paths = _inventory(root, policy, adapter.input_files if adapter is not None else ())
-    package = metadata.read_package_info(root)
+    package = metadata.read_package_info(root / policy.package_path, kind=policy.package_kind)
     references = tuple(metadata._version_references(root, package, policy, allow_unreleased=allow_unreleased))
     captures: dict[str, list[tuple[int, int]]] = {}
     for rule in policy.rules:

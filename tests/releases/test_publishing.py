@@ -301,6 +301,21 @@ def test_workflow_template_keeps_authentication_and_native_upload_in_approved_jo
 
     data = yaml.safe_load(changelog.template("publish-crates.yml", owner="example", repository="project"))
     assert data[True]["release"] == {"types": ["published"]}
+    receipt = data["jobs"]["published-release"]
+    assert receipt["if"].split(" && ") == [
+        "github.repository == 'example/project'",
+        "github.event_name == 'release'",
+        "!github.event.release.draft",
+        "!github.event.release.prerelease",
+    ]
+    guide = (Path(__file__).resolve().parents[2] / "docs/publishing-api.md").read_text(encoding="utf-8")
+    examples = [tomllib.loads(block.split("\n```", 1)[0]) for block in guide.split("```toml\n")[1:]]
+    event_policy = next(example for example in examples if "display-title" in example)
+    benchmark = next(example for example in examples if "benchmark-workflow" in example)
+    assert event_policy["benchmark-asset"] == benchmark["benchmark-asset"]
+    job = event_policy["jobs"][0]
+    assert job["name"] == "published-release" and job["runner-labels"] == [receipt["runs-on"]]
+    assert set(job["steps"]) <= {step.get("name") for step in receipt["steps"]}
     assert set(data[True]["workflow_dispatch"]["inputs"]) == {"tag", "transfer", "proof"}
     assert data["concurrency"]["cancel-in-progress"] is False
     verify, publish = data["jobs"]["verify"], data["jobs"]["publish"]

@@ -239,7 +239,9 @@ class TestReleaseStaging(unittest.TestCase):
 
         settings = config.parse({}, root=self.root)
         inputs: dict[str, str] = {"transfer": "é" * (65_535 - len('{"transfer":""}'))}
-        with patch("research_repo_tools.registry_dispatch.run_command_bytes", return_value=subprocess.CompletedProcess([], 0, b"", b"")) as send:
+        with patch(
+            "research_repo_tools.registry_dispatch.run_command_bytes", return_value=subprocess.CompletedProcess([], 0, b'{"workflow_run_id":31}', b"")
+        ) as send:
             with self.assertRaisesRegex(ValueError, "65,535-character"):
                 _dispatch(settings, self.target, "publish.yml", {"transfer": inputs["transfer"] + "x"}, self.journal)
             self.assertFalse(self.journal.exists())

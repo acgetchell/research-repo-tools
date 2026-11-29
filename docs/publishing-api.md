@@ -180,12 +180,22 @@ repository, required checks and attachments in the publishing configuration. Ins
 [Cargo workflow](../src/research_repo_tools/templates/publish-crates.yml) or
 [Python workflow](../src/research_repo_tools/templates/publish-python.yml).
 
+If the package manifest is below the checkout root, set `path-in-vcs` in the native evidence policy.
+For a Cargo crate at `crate/Cargo.toml`, set `path-in-vcs = "crate"`, enable `release_cargo` in the consumer Justfile,
+and pass `--manifest-path crate/Cargo.toml` to the template's Cargo fetch and publish commands. Release metadata uses the selected package alongside
+the repository's root changelog, citation and Git history.
+
 The staged registry workflow requires a signing job and the `cargo-archive` or `python-distributions` guarantee for the configured package.
 For PyPI, obtain evidence that binds the wheel and sdist to `https://pypi.org` before tagging.
+The Python template passes the verified distribution artifact ID and its upload deadline to
+the approved publisher. The deadline uses the original run's maximum age and the evidence
+artifact's expiration. After approval and download, the job checks the clock immediately before
+uploading the same retained bytes. If approval took too long, the job stops before contacting PyPI.
 Standalone verification also supports signed source checks and separately approved Python destinations.
 [Verifying release evidence](VERIFYING_RELEASE_EVIDENCE.md)
 
-Consumers with a signed benchmark acquisition can add a `tooling/release-workflow.toml` file.
+Cargo consumers with a signed benchmark acquisition can configure it in `tooling/release-workflow.toml`.
+The event receipt binds the retained crate digest, and registry verification reproduces that crate alongside the signed benchmark evidence.
 
 ```toml
 schema = 1
@@ -223,7 +233,7 @@ For a publisher that also records a GitHub `release.published` event,
 --attempt 1 --artifact-id ID --artifact-digest sha256:HEX` authenticates the
 original run, its required hosted jobs and steps, and the exact downloaded receipt.
 Configure the producer using the same job/step declarations as native evidence.
-This example shows a published-event producer for a Cargo project.
+This policy matches the packaged Cargo workflow and the benchmark asset configured above.
 
 ```toml
 schema = 1
@@ -233,18 +243,17 @@ workflow-name = "Publish to crates.io"
 display-title = "Verify published release {tag} (release {release_id})"
 artifact-prefix = "published-release"
 receipt-member = "published-release.json"
-benchmark-asset = "{package}-{tag}-cdt-series.tar.gz"
+benchmark-asset = "example-{tag}-benchmarks.tar.gz"
 acceptance-asset = "acceptance.json"
 policy-asset = "policy.json"
 
 [[jobs]]
 name = "published-release"
 steps = [
-    "Verify the published event, source, required checks and crate asset",
-    "Reproduce the signed crate without building or uploading",
-    "Retain the published release identity for registry approval",
+    "Verify published release",
+    "Retain published release receipt",
 ]
-runner-labels = ["ubuntu-latest"]
+runner-labels = ["ubuntu-24.04"]
 ```
 
 The verifier checks the active workflow record's static name, path and ID. It

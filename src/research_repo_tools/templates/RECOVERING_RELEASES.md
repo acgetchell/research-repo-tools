@@ -138,9 +138,9 @@ After restoring its prerequisites, pass that run's numeric ID to the recovery co
 just release-upload "$TAG" "$FAILED_RUN_ID"
 ```
 
-It checks registry absence and prior job history before requesting a new dispatch. If the dispatch response was lost, keep the request journal.
-Use `just release-upload "$TAG"` to locate an existing pending run. If GitHub cannot confirm the outcome, preserve the journal and stop for
-reconciliation before any new dispatch. A matching registry checksum resumes [final verification](RELEASING.md#7-verify-the-published-package).
+It checks registry absence and prior job history before requesting a new dispatch. `just release-upload "$TAG"` prints the pending run's URL only
+when its ID matches GitHub's saved response to the original request. If the response was lost or the IDs differ, preserve the request journal
+and reconcile the run's inputs before approving or dispatching again. A matching registry checksum resumes [final verification](RELEASING.md#7-verify-the-published-package).
 
 ## Recover downstream verification
 

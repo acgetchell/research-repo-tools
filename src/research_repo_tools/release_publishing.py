@@ -202,12 +202,13 @@ def check_metadata(config: Config, tag: str, *, previous_tag: str | None = None)
     from research_repo_tools import changelog, release_metadata
 
     version = _tag(tag)
-    package = release_metadata.read_package_info(config.root)
+    policy = release_metadata.configured_metadata_policy(config)
+    package = release_metadata.read_package_info(config.root / policy.package_path, kind=policy.package_kind)
     if package.version != version:
         raise ValueError(f"tag {tag} does not match package version {package.version!r}")
     if config.publishing is not None and not config.publishing.matches_package(package.name):
         raise ValueError("manifest package differs from publishing.package")
-    if release_metadata.check(config.root, policy=replace(config.release, final_changelog=True), previous_tag=previous_tag):
+    if release_metadata.check(config.root, policy=replace(policy, final_changelog=True), previous_tag=previous_tag):
         raise ValueError("release metadata validation failed")
     changelog.check(config)
     changelog.notes(config, tag)

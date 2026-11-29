@@ -307,8 +307,14 @@ wheel's URL, filename, package, version, non-yanked status and SHA-256.
 It compares sizes whenever the index and lock both supply one. For an installed
 wheel it checks every available size, the hash of the downloaded wheel and its
 installed bytes under the same native byte limits. URI-encoded names such as
-`%2Bcu134` identify the wheel's literal `+cu134` version label. These rules
-support wheel-only index releases. Alternate source distributions, redirects,
+`%2Bcu134` identify the wheel's literal `+cu134` version label.
+
+The installed wheel must match the one source marker active on the target interpreter,
+including when separate indexes publish the same version. For conditional
+sources, run the verifier using the base Python installation recorded by the
+project environment in `pyvenv.cfg` so marker evaluation uses that interpreter.
+The verifier inspects the project environment without running its Python.
+These checks support wheel-only index releases. Alternate source distributions, redirects,
 credentials, HTTP artifact URLs and fallback to other registries are rejected.
 
 Availability proof binds exact PyPI upload URLs, sizes and SHA-256 digests, or

@@ -16,7 +16,7 @@ import tomllib
 import zlib
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
@@ -361,6 +361,24 @@ def create_evidence_manifest(
     return payload
 
 
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_MICROSECOND = timedelta(microseconds=1)
+
+
+def _last_upload_us(created: datetime, expires: datetime, max_age_seconds: int) -> int:
+    """Return the last eligible UTC microsecond, including maximum age and excluding artifact expiry."""
+    return min((created - _EPOCH) // _MICROSECOND + max_age_seconds * 1_000_000, (expires - _EPOCH) // _MICROSECOND - 1)
+
+
+def _verified_upload_deadline(selection: dict[str, Any]) -> int:
+    """Recover the deadline from a Python selection already authenticated by verify_release_evidence."""
+    if selection.get("schema") != SELECTION_SCHEMA or _object(selection.get("policy")).get("guarantee") != "python-distributions":
+        raise ValueError("an upload deadline requires verified Python distribution evidence with a freshness policy")
+    dates = _object(selection["freshness"])
+    age = _positive(_object(selection["policy"]["distributions"])["max_age_seconds"])
+    return _last_upload_us(datetime.fromisoformat(dates["run_created_at"]), datetime.fromisoformat(dates["expires_at"]), age)
+
+
 def _freshness(policy: PythonDistributionPolicy, run: dict[str, Any], artifact: dict[str, Any]) -> dict[str, str]:
     values = {"run_created_at": run.get("created_at"), "artifact_created_at": artifact.get("created_at"), "expires_at": artifact.get("expires_at")}
     dates = {}
@@ -377,9 +395,8 @@ def _freshness(policy: PythonDistributionPolicy, run: dict[str, Any], artifact: 
         validated[key] = value
         dates[key] = parsed
     now = datetime.now(UTC)
-    if (
-        not dates["run_created_at"] <= dates["artifact_created_at"] <= now < dates["expires_at"]
-        or (now - dates["run_created_at"]).total_seconds() > policy.max_age_seconds
+    if not dates["run_created_at"] <= dates["artifact_created_at"] <= now or (now - _EPOCH) // _MICROSECOND > _last_upload_us(
+        dates["run_created_at"], dates["expires_at"], policy.max_age_seconds
     ):
         raise ValueError("Python evidence is stale, expired or has inconsistent timestamps; require a fresh complete push run")
     return validated

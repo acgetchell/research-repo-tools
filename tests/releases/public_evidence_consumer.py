@@ -1784,6 +1784,8 @@ class TestPythonDistributionEvidence(unittest.TestCase):
 
     def test_freshness_accepts_exact_maximum_run_age_and_rechecks_saved_approval(self):
         """A run ages out one microsecond past its limit, even with an unchanged artifact."""
+        from research_repo_tools.release_evidence import _verified_upload_deadline
+
         provider = self.provider()
         assert PYTHON.distributions is not None
         cutoff = self.now - timedelta(seconds=PYTHON.distributions.max_age_seconds)
@@ -1791,6 +1793,7 @@ class TestPythonDistributionEvidence(unittest.TestCase):
         provider.artifact["created_at"] = self.now.isoformat()
         selection = self.verify(provider)
         self.assertEqual(json.loads(selection)["freshness"]["run_created_at"], cutoff.isoformat())
+        self.assertEqual(_verified_upload_deadline(json.loads(selection)), (self.now - datetime(1970, 1, 1, tzinfo=UTC)) // timedelta(microseconds=1))
         provider.commands.clear()
         self.clock.now.return_value = self.now + timedelta(microseconds=1)
         with self.assertRaisesRegex(ValueError, "stale, expired or has inconsistent timestamps"):

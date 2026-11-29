@@ -938,7 +938,12 @@ class TestSourceWorkflows(unittest.TestCase):
                 self.native.assert_called()
 
     def test_conditional_index_sources_bind_versions_markers_and_installed_wheels(self) -> None:
-        version = "2.15.0+cu134"
+        self.assert_installed_index_variant("2.15.0+cu134")
+
+    def test_complementary_indexes_preserve_same_version_wheel_identities(self) -> None:
+        self.assert_installed_index_variant("2.15.0")
+
+    def assert_installed_index_variant(self, version: str) -> None:
         index = "https://download.pytorch.org/whl/cu134"
         cpu_index = "https://download.pytorch.org/whl/cpu"
         host = "download-r2.pytorch.org"
@@ -954,7 +959,7 @@ class TestSourceWorkflows(unittest.TestCase):
         ):
             filename = f"torch-{release}-{tag}.whl"
             url = f"https://{host}/whl/{build}/" + filename.replace("+", "%2B")
-            payload = fixture_wheel("torch", release, tag)
+            payload = fixture_wheel("torch", release, tag, module=f'raise RuntimeError("{build} wheel must remain inert")\r\n'.encode())
             digest = hashlib.sha256(payload).hexdigest()
             artifacts[url] = payload
             self.provider.put(
@@ -989,9 +994,15 @@ class TestSourceWorkflows(unittest.TestCase):
         environment = self.root / ".venv"
         site = environment / ("Lib/site-packages" if os.name == "nt" else "lib/python3.15/site-packages")
         site.mkdir(parents=True)
-        (environment / "pyvenv.cfg").write_bytes(b"include-system-site-packages = false\n")
+        configuration = environment / "pyvenv.cfg"
+        home = Path(getattr(sys, "_base_executable", sys.executable)).resolve().parent
+        configuration.write_bytes(
+            f"include-system-site-packages = false\nhome = {home}\nversion_info = {sys.version_info.major}.{sys.version_info.minor}\n".encode()
+        )
         cuda_url = next(url for url in artifacts if "cu134" in url)
-        with zipfile.ZipFile(io.BytesIO(artifacts[cuda_url])) as archive:
+        active_build = "cpu" if sys.platform == "darwin" else "cu134"
+        active_url = next(url for url in artifacts if f"/whl/{active_build}/" in url)
+        with zipfile.ZipFile(io.BytesIO(artifacts[active_url])) as archive:
             for filename in archive.namelist():
                 path = site / filename
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -1008,7 +1019,24 @@ class TestSourceWorkflows(unittest.TestCase):
                 {("2.15.0", cpu_index), (version, index)},
             )
             self.assertEqual(download.call_count, 1)
-            self.assertEqual(download.call_args.args, (cuda_url,))
+            self.assertEqual(download.call_args.args, (active_url,))
+            active_marker = "sys_platform == 'darwin'" if active_build == "cpu" else "sys_platform != 'darwin'"
+            inactive_marker = "sys_platform != 'darwin'" if active_build == "cpu" else "sys_platform == 'darwin'"
+            originals = {path: path.read_bytes() for path in (policy, manifest, lock)}
+            for old, new, diagnostic in (
+                (inactive_marker, "python_version >= '3'", "multiple index sources are active"),
+                (active_marker, "python_version < '1'", "no index source is active"),
+                (active_marker, "extra == 'cuda'", "interpreter or platform fields"),
+            ):
+                with self.subTest(new_marker=new):
+                    for path, data in originals.items():
+                        self.assertIn(old.encode(), data)
+                        path.write_bytes(data.replace(old.encode(), new.encode()))
+                    with self.assertRaisesRegex(ValueError, diagnostic):
+                        check_dependency_policy(self.root, provider=self.provider)
+                    self.assertEqual(download.call_count, 1)
+                    for path, data in originals.items():
+                        path.write_bytes(data)
             for path in (policy, manifest, lock):
                 with self.subTest(equivalent_url=path.name):
                     original = path.read_bytes()
@@ -1017,7 +1045,14 @@ class TestSourceWorkflows(unittest.TestCase):
                     self.assertEqual(check_dependency_policy(self.root, provider=self.provider), observed)
                     path.write_bytes(original)
             installed = site / "torch/__init__.py"
-            installed.write_bytes(b"changed after installation")
+            original_configuration = configuration.read_bytes()
+            configuration.write_bytes(original_configuration.replace(b"version_info = ", b"version_info = 9."))
+            with self.assertRaisesRegex(ValueError, "target environment's base Python interpreter"):
+                check_dependency_policy(self.root, provider=self.provider)
+            configuration.write_bytes(original_configuration)
+            inactive_url = next(url for url in artifacts if url != active_url)
+            with zipfile.ZipFile(io.BytesIO(artifacts[inactive_url])) as archive:
+                installed.write_bytes(archive.read("torch/__init__.py"))
             with self.assertRaisesRegex(ValueError, "installed or isolated runtime bytes differ"):
                 check_dependency_policy(self.root, provider=self.provider)
         for path, old, new, diagnostic in (

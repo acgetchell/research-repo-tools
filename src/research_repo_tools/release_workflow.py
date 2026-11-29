@@ -10,7 +10,7 @@ lazy from research_repo_tools.evidence import _digest, sha256
 lazy from research_repo_tools.files import _publish_new_file
 lazy from research_repo_tools.process import run_git_command
 lazy from research_repo_tools.release_assets import ReleaseTarget, _read_target, _stable_tag, require_release_checkout, serialize_release_target
-lazy from research_repo_tools.release_metadata import read_package_info
+lazy from research_repo_tools.release_metadata import configured_metadata_policy, read_package_info
 lazy from research_repo_tools.release_policy import relative_path
 lazy from research_repo_tools.release_publishing import _settings, check_reviewed_release, publish_reviewed_release, verify_publication
 lazy from research_repo_tools.release_staging import _read, _reviewed_inventory, receive_release_assets, stage_release_assets
@@ -246,7 +246,8 @@ def run_workflow(settings: Config, args: argparse.Namespace, *, prepared: tuple[
         registry_dispatch.hosted(settings, args)
         return
     publishing = _settings(settings)
-    package = read_package_info(settings.root, kind="cargo" if publishing.registry == "crates-io" else "python")
+    package_root = settings.root / configured_metadata_policy(settings).package_path
+    package = read_package_info(package_root, kind="cargo" if publishing.registry == "crates-io" else "python")
     tag = _stable_tag(args.tag or f"v{package.version}")
     if tag != f"v{package.version}":
         raise ValueError("requested release tag differs from checkout package version")
@@ -299,6 +300,10 @@ def add_commands(release) -> None:
         command = commands.add_parser(action)
         if action in {"check-dispatch", "event-receipt"}:
             command.add_argument("--output", type=Path, required=action == "event-receipt")
+            if action == "check-dispatch":
+                command.add_argument(
+                    "--print-upload-deadline", action="store_true", help="print the final eligible Unix microsecond for the verified Python distributions"
+                )
             command.add_argument("--target-dir", type=Path)
             continue
         command.add_argument("tag", nargs="?" if action in {"stage", "status"} else None)
