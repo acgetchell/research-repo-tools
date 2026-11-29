@@ -194,7 +194,11 @@ def _cargo_workspace(package: Path, *, checkout: Path | None) -> tuple[Path, lis
         if not isinstance(explicit, str) or Path(explicit).is_absolute():
             raise ReleaseCheckError(f"{selected}: package.workspace must be a relative path")
         if limit is None:
-            limit = next((path for path in (package, *package.parents) if (path / ".git").exists()), package)
+            # In an extracted workspace the relative declaration can identify
+            # its enclosing root. Membership is checked against that manifest.
+            declared = Path(os.path.abspath(package / explicit))
+            archive_root = declared if package.is_relative_to(declared) else package
+            limit = next((path for path in (package, *package.parents) if (path / ".git").exists()), archive_root)
         owner = _checked_manifest(package / explicit / "Cargo.toml", limit).parent
     else:
         for owner in (package, *package.parents):

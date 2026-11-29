@@ -665,7 +665,7 @@ class TestSources(unittest.TestCase):
         page = source.url + "/sample-pkg/"
         filename = PYTHON_URL.rsplit("/", 1)[1]
         anchor = f'<a href="{PYTHON_URL}#sha256={DIGEST}">{filename}</a>'
-        upload = {"filename": filename, "url": PYTHON_URL, "hashes": {"sha256": DIGEST}}
+        upload = {"filename": filename, "url": PYTHON_URL, "hashes": {"sha256": DIGEST}, "size": 123}
         for version in (None, "1.4", "2.0", "1.2a1"):
             meta = {} if version is None else {"meta": {"api-version": version}}
             header = "" if version is None else f'<meta name="pypi:repository-version" content="{version}">'
@@ -676,6 +676,35 @@ class TestSources(unittest.TestCase):
                         self.assertEqual(verify_source(source, provider=self.provider).artifacts[0].sha256, DIGEST)
                     else:
                         with self.assertRaisesRegex(ValueError, "unsupported Simple API version"):
+                            verify_source(source, provider=self.provider)
+
+    def test_simple_html_ignores_placeholders_and_rejects_wheels_without_links(self) -> None:
+        source = dependency_sources.IndexedRelease("python", "sample-pkg", "1.2.3", "test", "https://index.example/simple", ("files.pythonhosted.org",))
+        page = source.url + "/sample-pkg/"
+        filename = PYTHON_URL.rsplit("/", 1)[1]
+        wheel = f'<a href="{PYTHON_URL}#sha256={DIGEST}">{filename}</a>'
+        self.provider.responses[page] = ('<a id="top"></a><a id="intro">Introduction</a>' + wheel).encode()
+        (artifact,) = verify_source(source, provider=self.provider).artifacts
+        self.assertEqual((artifact.filename, artifact.sha256, artifact.size), (filename, DIGEST, None))
+        for malformed in (f"<a>{filename}</a>", f'<a href="">{filename}</a>'):
+            with self.subTest(malformed=malformed):
+                self.provider.responses[page] = (malformed + wheel).encode()
+                with self.assertRaisesRegex(ValueError, "Simple artifact link"):
+                    verify_source(source, provider=self.provider)
+
+    def test_simple_json_wheel_size_depends_on_the_declared_version(self) -> None:
+        source = dependency_sources.IndexedRelease("python", "sample-pkg", "1.2.3", "test", "https://index.example/simple", ("files.pythonhosted.org",))
+        upload = {"filename": PYTHON_URL.rsplit("/", 1)[1], "url": PYTHON_URL, "hashes": {"sha256": DIGEST}}
+        for version in ("1.0", "1.1", "1.10"):
+            for fields in ({}, {"size": None}, {"size": False}, {"size": 0}, {"size": 81}):
+                with self.subTest(version=version, fields=fields):
+                    self.provider.put(source.url + "/sample-pkg/", {"name": "sample-pkg", "meta": {"api-version": version}, "files": [upload | fields]})
+                    size = fields.get("size")
+                    if size == 81 or (version == "1.0" and size is None):
+                        (artifact,) = verify_source(source, provider=self.provider).artifacts
+                        self.assertEqual(artifact.size, size)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "size"):
                             verify_source(source, provider=self.provider)
 
     def test_simple_json_hash_fragments_bind_the_selected_download(self) -> None:

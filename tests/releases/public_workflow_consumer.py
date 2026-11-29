@@ -13,6 +13,7 @@ import urllib.error
 from datetime import UTC, datetime, timedelta
 from email.message import Message
 from pathlib import Path
+from unittest.mock import patch
 
 import tomli_w
 
@@ -353,7 +354,6 @@ class RegistryProvider:
 class TestMaintainerWorkflow(unittest.TestCase):
     def check_python_upload(self, deadline, run_id, attempt):
         import runpy
-        from unittest.mock import patch
 
         import yaml
 
@@ -422,9 +422,13 @@ class TestMaintainerWorkflow(unittest.TestCase):
                     self.assertIn(b"evidence is missing or expired", result.stderr)
 
     def exercise(self, work, *, cargo, crate_path=""):
-        from unittest.mock import patch
-
-        self.enterContext(patch.dict(os.environ, {**git_environment(), "UV_CACHE_DIR": str(work / "uv-cache")}, clear=True))
+        environment = {
+            name: value
+            for name, value in git_environment().items()
+            if not name.upper().startswith("UV_INDEX") and name.upper() not in {"UV_DEFAULT_INDEX", "UV_EXTRA_INDEX_URL", "UV_FIND_LINKS", "UV_NO_INDEX"}
+        }
+        environment["UV_CACHE_DIR"] = str(work / "uv-cache")
+        self.enterContext(patch.dict(os.environ, environment, clear=True))
         tool_files = {TOOL_WHEEL: fixture_wheel(TOOL, VERSION, "py3-none-any"), TOOL_SDIST: b"locked source"} if cargo else {}
         root, native, draft_policy = project(work, cargo=cargo, tool_files=tool_files, crate_path=crate_path)
         commit = command(root, "git", "rev-parse", "HEAD")
@@ -672,6 +676,7 @@ class TestMaintainerWorkflow(unittest.TestCase):
             self.exercise(Path(directory).resolve(), cargo=False)
 
     def test_cargo_release_stages_reviews_dispatches_resumes_and_verifies(self):
+        self.enterContext(patch.dict(os.environ, {"UV_DEFAULT_INDEX": "https://mirror.invalid/simple", "UV_INDEX": "https://extra.invalid/simple"}))
         with tempfile.TemporaryDirectory(prefix="cargo release café ") as directory:
             self.exercise(Path(directory).resolve(), cargo=True)
 

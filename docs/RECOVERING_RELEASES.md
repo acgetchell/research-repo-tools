@@ -356,7 +356,7 @@ still requires [current evidence](#artifact-retention-and-recovery-window).
 
 ## Artifact retention and recovery window
 
-The build distributions and signed main evidence are retained for 30 days.
+The main CI workflow requests 30 days of retention for the build distributions and signed main evidence.
 If main evidence is missing, expired or split across attempts, set `MAIN_RUN_ID`
 to the ID of the [original main-push run](#inspect-the-original-runs). Use
 `gh run rerun "$MAIN_RUN_ID"` to rerun **all** jobs of the original main-push run
@@ -410,9 +410,11 @@ gh api "repos/{owner}/{repo}/releases/${RELEASE_ID:?}" --jq '{id,tag_name,draft,
   Release corrections to published contents under a new version. A timeout
   leaves the registry state unknown. For a slow GET, retry the lookup with
   `RRT_REGISTRY_TIMEOUT_SECONDS=180`.
-- **Verification artifact expired.** The distribution handoff from `verify` to `publish` lasts seven days.
-  Check PyPI and the job history. A stopped publisher or expired immutable provenance requires maintainer reconciliation;
-  preserve the original release, signed evidence, checksums and diagnostics.
+- **Verification artifact unavailable.** The workflow requests 31 days of retention for the distributions passed from `verify` to `publish`.
+  Find the numeric artifact ID in the original `verify` job and check its `expired` and `expires_at` values.
+  Repository and organization settings can shorten retention.
+  If the artifact expired or was removed, inspect PyPI and the job history. Preserve the original release, signed evidence,
+  checksums and diagnostics for maintainer reconciliation. [GitHub artifact metadata](https://docs.github.com/en/rest/actions/artifacts#get-an-artifact)
 
 ## Verify PyPI files and a fresh install
 

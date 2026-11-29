@@ -288,6 +288,19 @@ class TestReleaseStaging(unittest.TestCase):
                 benchmarks(settings, self.target, self.root, options)
             self.assertEqual(send.call_count, 1)
 
+    def test_dispatch_can_be_retried_after_restoring_a_missing_github_cli(self):
+        from research_repo_tools.process import ExecutableNotFoundError
+        from research_repo_tools.registry_dispatch import _dispatch
+
+        settings = config.parse({}, root=self.root)
+        response = subprocess.CompletedProcess([], 0, b'{"workflow_run_id":31}', b"")
+        with patch("research_repo_tools.registry_dispatch.run_command_bytes", side_effect=[ExecutableNotFoundError("missing gh"), response]):
+            with self.assertRaisesRegex(ExecutableNotFoundError, "missing gh"):
+                _dispatch(settings, self.target, "publish.yml", {"tag": TAG}, self.journal)
+            self.assertFalse(self.journal.exists())
+            _dispatch(settings, self.target, "publish.yml", {"tag": TAG}, self.journal)
+        self.assertEqual(json.loads(self.journal.with_suffix(".run.json").read_bytes())["run"], 31)
+
     def test_oversize_dispatch_stops_before_claiming_the_journal(self):
         from research_repo_tools.registry_dispatch import _dispatch
 
@@ -369,7 +382,9 @@ class TestReleaseStaging(unittest.TestCase):
         self.server.commit = "d" * 40
         with self.assertRaisesRegex(ValueError, "remote release tag commit"):
             release_staging.verify_published_inventory(self.root, self.target, transfer, transfer_sha256=digest)
-        self.assertTrue(all(call[0] == "api" and "--method" not in call for call in self.server.calls))
+        for call in self.server.calls:
+            self.assertIn(call[:-1], (["api"], ["api", "--paginate", "--slurp"]))
+            self.assertTrue(call[-1].startswith(f"repos/{REPOSITORY}/"))
 
     def test_batch_rejects_nonportable_names_before_opening_files_or_contacting_github(self):
         for name in ("report.", "CON.txt"):

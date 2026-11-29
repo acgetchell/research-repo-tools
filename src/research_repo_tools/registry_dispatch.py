@@ -169,7 +169,11 @@ def _dispatch(settings: Config, target: ReleaseTarget, workflow: str, inputs: di
             input=request,
             cwd=settings.root,
         )
-    except (subprocess.SubprocessError, OSError, ExecutableNotFoundError) as error:
+    except ExecutableNotFoundError:
+        # Executable discovery failed before a child existed or any bytes were sent.
+        journal.unlink()
+        raise
+    except (subprocess.SubprocessError, OSError) as error:
         raise ValueError(f"dispatch outcome is uncertain; inspect the original workflow run before retrying the request at {journal}: {error}") from error
     try:
         document = _object(parse_release_json(response.stdout), "workflow dispatch response")

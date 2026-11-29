@@ -193,10 +193,14 @@ The Python template passes the verified distribution artifact ID, upload deadlin
 run ID and attempt to the approved publisher. The workflow requests 31 days of distribution retention to cover GitHub's
 30-day approval window and the subsequent download. Repository and organization retention limits can shorten availability.
 After approval and download, the publisher uses read-only Actions access to confirm that the release event is still on its
-successful first attempt. It checks the signed deadline immediately before uploading the retained bytes. That deadline is
-the earlier of the original validation run's maximum age and the evidence artifact's expiration.
+successful first attempt. The final verification step compares the runner's clock with the signed deadline, derived from the original
+validation run's maximum age and the evidence artifact's expiration. If that check passes, the next step invokes the pinned PyPI publishing
+action with the retained distributions. That action initiates the registry upload.
 Standalone verification also supports signed source checks and separately approved Python destinations.
 [Verifying release evidence](VERIFYING_RELEASE_EVIDENCE.md)
+
+RRT's own release workflow verifies the separate distribution and signed main evidence artifacts and the tag-promotion attestation.
+After approval, it downloads the verified distributions by ID and rechecks the original published event before invoking the pinned publisher.
 
 Cargo consumers with a signed benchmark acquisition can configure it in `tooling/release-workflow.toml`.
 The event receipt binds the retained crate digest, and registry verification reproduces that crate alongside the signed benchmark evidence.

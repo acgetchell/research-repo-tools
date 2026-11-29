@@ -16,9 +16,10 @@ from research_repo_tools.evidence import _load_json
 _LIMIT = 1024 * 1024
 
 
-def _require_api_version(value: object) -> None:
+def _api_minor_version(value: object) -> int:
     if not isinstance(value, str) or re.fullmatch(r"0*1\.[0-9]+", value) is None:
         raise ValueError("unsupported Simple API version: expected a 1.x repository")
+    return int(value.partition(".")[2])
 
 
 class _SimpleLinks(HTMLParser):
@@ -38,7 +39,7 @@ class _SimpleLinks(HTMLParser):
             metadata = dict(attrs)
             if len(metadata) != len(attrs):
                 raise ValueError("ambiguous Simple API version declaration")
-            _require_api_version(metadata.get("content"))
+            _api_minor_version(metadata.get("content"))
         if tag == "a":
             attributes = dict(attrs)
             if self.anchor is not None or len(attributes) != len(attrs):
@@ -54,10 +55,12 @@ class _SimpleLinks(HTMLParser):
     @override
     def handle_endtag(self, tag: str) -> None:
         if tag == "a" and self.anchor is not None:
-            url, fragment = urldefrag(string(self.anchor.get("href"), "Simple artifact link"))
+            anchor, self.anchor = self.anchor, None
+            if "href" not in anchor and not self.filename.strip().endswith(".whl"):
+                return
+            url, fragment = urldefrag(string(anchor.get("href"), "Simple artifact link"))
             digest = fragment.removeprefix("sha256=") if fragment.startswith("sha256=") else None
-            self.links.append((self.filename, url, {"sha256": digest}, None, "data-yanked" in self.anchor))
-            self.anchor = None
+            self.links.append((self.filename, url, {"sha256": digest}, None, "data-yanked" in anchor))
 
 
 def index_wheels(source: IndexedRelease, provider: SourceProvider | None) -> tuple[Artifact, ...]:
@@ -66,9 +69,10 @@ def index_wheels(source: IndexedRelease, provider: SourceProvider | None) -> tup
     payload = read_custom_index(page, limit=_LIMIT, metadata=False) if provider is None else provider.read(page)
     if not isinstance(payload, bytes) or len(payload) > _LIMIT:
         raise ValueError("Simple index metadata exceeds its byte limit")
+    size_required = False
     if payload.lstrip().startswith(b"{"):
         document = table(_load_json(payload, "Simple metadata"), "Simple metadata")
-        _require_api_version(table(document.get("meta", {}), "Simple metadata version").get("api-version", "1.0"))
+        size_required = _api_minor_version(table(document.get("meta", {}), "Simple metadata version").get("api-version", "1.0")) >= 1
         files = document.get("files")
         if package_name("python", string(document.get("name"), "Simple project")) != source.package or not isinstance(files, list):
             raise ValueError("Simple project identity or file list differs")
@@ -100,7 +104,7 @@ def index_wheels(source: IndexedRelease, provider: SourceProvider | None) -> tup
             continue
         if yanked is not False:
             raise YankedPythonRelease("selected Simple index wheel is yanked or has unknown availability")
-        if size is not None and type(size) is not int:
+        if (size_required or size is not None) and type(size) is not int:
             raise ValueError("Simple index wheel size must be an integer")
         url, fragment = urldefrag(urljoin(page, href))
         if fragment:

@@ -1677,6 +1677,29 @@ class TestPythonDistributionEvidence(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "kind"):
             read_package_info(self.root, kind="unknown")  # ty: ignore[invalid-argument-type]  Exercise untyped callers.
 
+    def test_explicit_inherited_cargo_version_in_an_extracted_workspace(self):
+        workspace = self.root.resolve()
+        member = workspace / "crates" / "app"
+        member.mkdir(parents=True)
+        (member / "Cargo.toml").write_bytes(b'[package]\nname="app"\nversion.workspace=true\nworkspace="../.."\n')
+        owner = workspace / "Cargo.toml"
+        manifest = b'[workspace]\nmembers=["crates/app"]\n[workspace.package]\nversion="1.2.3"\n'
+        owner.write_bytes(manifest)
+        # An installation runner may place its temporary directory inside a Git checkout.
+        outer_markers = {parent / ".git" for parent in workspace.parents}
+        exists = Path.exists
+        self.enterContext(patch.object(Path, "exists", lambda path: path not in outer_markers and exists(path)))
+        self.assertEqual(read_package_info(member, kind="cargo"), PackageInfo("app", "1.2.3"))
+        with self.assertRaisesRegex(ValueError, "repository-contained"):
+            read_package_info(member, kind="cargo", checkout=member.parent)
+        owner.write_bytes(manifest.replace(b'["crates/app"]', b"[]"))
+        with self.assertRaisesRegex(ValueError, "does not include this member"):
+            read_package_info(member, kind="cargo")
+        owner.write_bytes(manifest)
+        (member.parent / ".git").mkdir()
+        with self.assertRaisesRegex(ValueError, "repository-contained"):
+            read_package_info(member, kind="cargo")
+
     def test_selected_package_manifest_stays_inside_the_supplied_checkout(self):
         checkout = self.root / "checkout"
         package = checkout / "package"
