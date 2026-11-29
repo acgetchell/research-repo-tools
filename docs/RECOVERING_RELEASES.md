@@ -115,7 +115,7 @@ git ls-remote origin "refs/tags/$TAG" "refs/tags/$TAG^{}"
 
 If the local tag is absent and GitHub also confirms absence, resume [tag creation](RELEASING.md#2-accept-the-evidence-and-push-the-annotated-tag).
 For a local annotated tag, use `git show --no-patch "$TAG"` to inspect the annotation and peeled commit.
-If the local tag matches the reviewed commit and the remote is absent, resume the
+If the local tag matches the reviewed commit and the remote is absent, rerun `just release-evidence`. After it succeeds, resume the
 [explicit tag push](RELEASING.md#2-accept-the-evidence-and-push-the-annotated-tag).
 When the local and remote tag objects and peeled commits match, [stage the prepared draft](RELEASING.md#3-stage-the-prepared-draft).
 Preserve any conflicting tag for reconciliation.
@@ -395,13 +395,16 @@ Use `gh run rerun "$MAIN_RUN_ID"` to rerun **all** jobs while it is eligible. Wa
 Record the new run attempt, artifact IDs and digests and obtain approval to accept them.
 [GitHub Actions rerun window](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs)
 
+If the annotated tag exists only locally, first confirm it never reached GitHub and preserve its original object with the
+[local-only tag recovery procedure](../src/research_repo_tools/templates/RECOVERING_RELEASES.md#renew-evidence-for-a-local-only-tag).
+Then continue here with the RRT evidence for this commit.
+
 Before accepting the new attempt, move the **entire commit directory** printed by `just release-status` intact to an unused sibling
 such as `<commit>-superseded-attempt-2`. This archives `evidence/`, `target.json`, `draft/target.json`, `package/`, `staging.json`,
 `transfer.json`, `reviewed/`, `reviewed.sha256`, `reviewed-ci.json` and any other records together.
 Leave the run summaries and any legacy `target.json` at the tag root. Preserve independent approvals with their original transfer.
 Run `just release-evidence` on the clean release commit and review the new acceptance. If neither tag exists,
 resume [tagging](RELEASING.md#2-accept-the-evidence-and-push-the-annotated-tag).
-For a local-only tag, [reconcile its annotation and commit](#reconcile-the-tag-push) before pushing.
 
 For a pushed tag, use the original captured ID when reconciling the draft, including when its target is now in the archive.
 Confirm the original tag-push preparation run is eligible for a rerun before
@@ -689,6 +692,8 @@ for the original attempt. Replacing a candidate requires a maintainer-owned
 procedure for that writer, agreed before deleting a draft or moving a remote tag.
 Keep its original journal, attachment, receipts, and workflow history.
 
-For benchmark releases, follow the [benchmark recovery decisions](REUSING_BENCHMARKS.md#release-recovery-decisions).
+For benchmark releases, recover a lost `benchmark-dispatch.run.json` from the original run's
+[retained input receipt](REUSING_BENCHMARKS.md#recover-a-lost-benchmark-dispatch-response).
+Follow the [benchmark recovery decisions](REUSING_BENCHMARKS.md#release-recovery-decisions).
 Revalidate reusable measurements and bind a new acceptance and attachment to the
 corrected commit and draft. Resume under the consumer's own publication policy.

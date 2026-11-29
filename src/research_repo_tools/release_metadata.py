@@ -267,14 +267,17 @@ def configured_metadata_policy(config: Config) -> ReleasePolicy:
     """Use the configured native package location for release metadata; changelogs stay at the Git root."""
     if config.publishing is None:
         return config.release
-    from research_repo_tools.release_interfaces import load_evidence_policy
+    from research_repo_tools.release_interfaces import _native_policy_bytes, _parse_evidence_policy
     from research_repo_tools.release_workflow import _NATIVE, _configuration
 
     options = _configuration(config)
-    path = config.path(options.get("native-policy", _NATIVE))
-    if "native-policy" not in options and not path.exists():
+    try:
+        payload = _native_policy_bytes(config.root, options.get("native-policy", _NATIVE))
+    except FileNotFoundError:
+        if "native-policy" in options:
+            raise
         return config.release
-    native = load_evidence_policy(path)
+    native = _parse_evidence_policy(payload)
     return replace(config.release, package_path="" if native.path_in_vcs == "." else native.path_in_vcs, package_kind=native.package_kind)
 
 
@@ -318,6 +321,20 @@ def _local_cargo_dependencies(manifest: Path, root: Path, workspace_deps: Parsed
             yield Path(os.path.abspath(base / path))
 
 
+def _cargo_member_paths(root: Path, pattern: str) -> list[Path]:
+    """Cargo looks up literal components natively and compares wildcard components case-sensitively."""
+    relative = Path(pattern)
+    if relative.anchor:
+        raise ReleaseCheckError(f"workspace member must use a relative path: {pattern}")
+    matches = [root]
+    for component in relative.parts:
+        if glob.has_magic(component):
+            matches = [path for parent in matches for path in parent.glob(component, case_sensitive=True)]
+        else:
+            matches = [parent / component for parent in matches]
+    return sorted(path for path in matches if path.exists(follow_symlinks=False))
+
+
 def workspace_member_manifests(root: Path, *, checkout: Path | None = None) -> list[Path]:
     """Resolve declared and transitive local workspace members within the release checkout."""
     document = _read_toml(_checked_metadata_file(root / "Cargo.toml", checkout))
@@ -340,11 +357,12 @@ def workspace_member_manifests(root: Path, *, checkout: Path | None = None) -> l
     literal_members = {(root / pattern).resolve() for pattern in patterns if not glob.has_magic(pattern)}
 
     def excluded_member(directory: Path) -> bool:
-        return any(directory.is_relative_to(path) for path in excluded) and not any(directory.is_relative_to(path) for path in literal_members)
+        manifest = directory / "Cargo.toml"
+        return any(manifest.is_relative_to(path) for path in excluded) and not any(manifest.is_relative_to(path) for path in literal_members)
 
     pending = [root / "Cargo.toml"]
     for pattern in patterns:
-        matched = sorted(root.glob(pattern))
+        matched = _cargo_member_paths(root, pattern)
         if not matched:
             raise ReleaseCheckError(f"workspace member not found: {pattern}")
         pending.extend(

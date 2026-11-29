@@ -107,10 +107,32 @@ git ls-remote origin "refs/tags/$TAG" "refs/tags/$TAG^{}"
 
 If the local tag is absent and GitHub also confirms absence, resume [tag creation](RELEASING.md#2-accept-the-evidence-and-push-the-annotated-tag).
 For a local annotated tag, use `git show --no-patch "$TAG"` to inspect the annotation and peeled commit.
-If the local tag matches the reviewed commit and the remote is absent, resume the
-[explicit tag push](RELEASING.md#2-accept-the-evidence-and-push-the-annotated-tag).
+If the local tag matches the reviewed commit and the remote is absent, run `just release-evidence` again.
+After it succeeds, keep the annotated tag and resume the [explicit tag push](RELEASING.md#2-accept-the-evidence-and-push-the-annotated-tag).
 When the local and remote tag objects and peeled commits match, [stage the prepared draft](RELEASING.md#3-stage-the-prepared-draft).
 Preserve any conflicting tag for reconciliation.
+
+### Renew evidence for a local-only tag
+
+If the saved evidence expired before the push, pause other publishers. Confirm from GitHub that the tag was never pushed,
+there is no release or preparation run for it, and the registry version is absent. An unavailable provider or evidence of
+an earlier push requires reconciliation with that provider. With maintainer approval, preserve the original annotated object
+under a local recovery ref and remove only the original local tag. Run this on the clean reviewed commit.
+
+```bash
+(
+  set -eu
+  remote=$(git ls-remote --refs origin "refs/tags/${TAG:?}")
+  test -z "$remote"
+  old=$(git rev-parse --verify "refs/tags/$TAG^{tag}")
+  test "$(git rev-parse "$old^{commit}")" = "$(git rev-parse HEAD)"
+  printf 'create refs/release-recovery/%s/%s %s\ndelete refs/tags/%s %s\n' "$TAG" "$old" "$old" "$TAG" "$old" |
+    git update-ref --stdin
+)
+```
+
+After the transaction succeeds, follow [evidence renewal](#recover-the-original-signed-evidence), retaining the old handoff.
+Run `just tag "$TAG"` with the renewed acceptance, inspect its annotation and peeled commit, and push only after revalidation.
 
 ## Recover staging
 
@@ -119,7 +141,13 @@ a partial upload, rerun `just release-stage` from the same clean checkout and ha
 missing entries. A competing draft, changed asset ID, changed bytes or additional asset requires reconciliation.
 
 Repeat `just release-benchmarks "$TAG"` to print the original run URL from its retained request and verified run ID.
-If GitHub's response was lost, inspect the request journal and workflow history for the tag. Reconcile the run's inputs with the retained transfer before another dispatch.
+If GitHub's dispatch response was lost, preserve `benchmark-dispatch.json` in the commit directory printed by `just release-status`.
+Identify the original attempt from the configured benchmark workflow history at the release tag and commit. For a workflow that retains
+its input receipt, restore the missing `benchmark-dispatch.run.json` with
+`just release-benchmarks "$TAG" --recover-run "$BENCHMARK_RUN_ID"`. This command checks the live run and its original inputs against the journal,
+restores the receipt, and prints the existing run URL. If multiple runs remain indistinguishable or the hosted input receipt is unavailable,
+retain the journal for maintainer reconciliation or restore the original matching receipt from an independent backup.
+[Benchmark workflow receipt format](https://github.com/acgetchell/research-repo-tools/blob/main/docs/REUSING_BENCHMARKS.md#recover-a-lost-benchmark-dispatch-response)
 Once the complete transfer is retained and required checks pass, [review the draft](RELEASING.md#4-review-the-draft).
 
 ## Recover GitHub publication

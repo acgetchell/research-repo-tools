@@ -301,6 +301,28 @@ for Step 2; the old acquisition's policy and approval remain historical evidence
 The older [exact-tag v1 transport](benchmark-reuse-api.md) retains its own identity
 rules; it does not acquire these candidate output exceptions automatically.
 
+### Recover a lost benchmark dispatch response
+
+The first `just release-benchmarks "$TAG"` saves the exact dispatch request as `benchmark-dispatch.json` in the commit directory
+shown by `just release-status`. A successful response also saves the run ID and request digest in `benchmark-dispatch.run.json`.
+If the response was lost, keep the original request. Use the configured workflow's history and the original release commit and tag
+to identify the run. If the evidence does not distinguish it from another dispatch, stop for maintainer reconciliation.
+
+To support recovery, the consumer's benchmark workflow can retain the original workflow-dispatch inputs before measuring anything.
+Write the following JSON from GitHub's event and upload that file with a pinned `actions/upload-artifact` step under the name
+`benchmark-dispatch-${{ github.run_id }}-${{ github.run_attempt }}`. Retain the artifact for the release's recovery window.
+
+```bash
+jq --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
+  '{run: $run, attempt: $attempt, inputs}' "$GITHUB_EVENT_PATH" > "$RUNNER_TEMP/benchmark-dispatch.json"
+```
+
+Run `just release-benchmarks "$TAG" --recover-run "$BENCHMARK_RUN_ID"` with the original numeric ID.
+It checks the repository, workflow path, event, tag, commit and attempt, and verifies the GitHub artifact's ZIP digest.
+The recorded tag, transfer and digest must match the original request. On success it restores the local receipt and prints
+the existing run URL. This recovery command sends no dispatch. If the workflow did not retain its inputs, restore the original
+run receipt from a trusted backup if available. Otherwise preserve the request and reconcile the run before continuing.
+
 ## Interrupted acquisition and limitations
 
 Schema-6 recovery retains a contiguous completed trial prefix and the contiguous

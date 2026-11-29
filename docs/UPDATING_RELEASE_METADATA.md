@@ -23,8 +23,9 @@ default policy file is absent, discovery uses the root Cargo package, Cargo work
 For a selected Cargo workspace member, a literal version belongs to its own manifest. An inherited version belongs to
 `[workspace.package]`. Updating it also updates the local lock entries for every member inheriting that version, including
 implicit members introduced by path dependencies. Use relative paths for workspace members and their in-workspace dependencies so the
-isolated release candidate resolves the same manifests. Cargo expands globs in `workspace.members`. An entry in `workspace.exclude`
-names a directory and its descendants. An exclusion such as `"crates/*"` has no wildcard effect. An explicitly named member and its
+isolated release candidate resolves the same manifests. Cargo matches wildcard components in `workspace.members` case-sensitively.
+Literal components use the filesystem's normal lookup. An entry in `workspace.exclude` names a manifest or a directory and its descendants.
+An exclusion such as `"crates/*"` has no wildcard effect. An explicitly named member and its
 descendant path dependencies take precedence over an exclusion. Both cases use the workspace's `Cargo.lock`. Registry dependencies and
 independently versioned members retain their versions. When a member glob matches only ordinary files, the isolated metadata snapshot
 can omit every match and report an unmatched glob. Use a member list or glob that selects crate directories for release preparation.

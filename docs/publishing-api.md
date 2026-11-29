@@ -157,7 +157,7 @@ retrying the read-only check with the same pins and retaining the original CI
 source and attempt assertions. PyPI requires both wheel and sdist upload evidence.
 Crates.io requires a valid archive checksum.
 
-The root and consumer Justfiles expose `release-benchmarks TAG`, `release-check TAG`,
+The root and consumer Justfiles expose `release-benchmarks TAG [--recover-run RUN_ID]`, `release-check TAG`,
 `release-evidence`, `release-first TAG DATE`, `release-notes TAG`, `release-publish TAG`,
 `release-registry TAG --expect absent|present`, `release-reuse COMMIT ARGS...`,
 `release-review TAG`, `release-stage`, `release-status`, `release-upload TAG [FAILED_RUN]`,
@@ -185,18 +185,23 @@ If you install the workflow under another name, set `event-policy` to a policy t
 
 If the package manifest is below the checkout root, set `path-in-vcs` in the native evidence policy.
 For a Cargo crate at `crate/Cargo.toml`, set `path-in-vcs = "crate"` and enable `release_cargo` in the consumer Justfile.
-The Cargo workflow passes that manifest to each locked fetch. Its dry run, archive reproduction and upload also select
-the exact configured package by name, including when the workspace has other default members.
+The Cargo workflow fetches each Cargo project declared in `dependency-sources.toml` and the selected crate's graph.
+Its dry run, archive reproduction and upload use the selected manifest and package name, including when the workspace has other default members.
 Release metadata uses the selected package alongside the repository's root changelog, citation and Git history.
 
 The staged registry workflow requires a signing job and the `cargo-archive` or `python-distributions` guarantee for the configured package.
 For PyPI, obtain evidence that binds the wheel and sdist to `https://pypi.org` before tagging.
-The Python template passes the verified distribution artifact ID, upload deadline, GitHub release ID and original event
-run ID and attempt to the approved publisher. The workflow requests 31 days of distribution retention to cover GitHub's
+The Python template passes the verified distribution artifact ID, PyPI project, upload deadline, GitHub release ID and
+original event run ID and attempt to the approved publisher. The workflow requests 31 days of distribution retention to cover GitHub's
 30-day approval window and the subsequent download. Repository and organization retention limits can shorten availability.
 After approval and download, the publisher uses read-only Actions and Contents access to confirm that the release event is still on its
 successful first attempt and that the original release ID still identifies a published, immutable, stable release for the dispatch tag.
 GitHub allows maintainers to change prerelease status after publication. [GitHub immutable releases](https://docs.github.com/en/code-security/concepts/supply-chain-security/immutable-releases#what-immutable-releases-protect)
+
+The publisher then queries the exact project and version on PyPI. Only a direct HTTP 404 permits the upload.
+The GitHub and PyPI reads each allow up to three attempts for transient failures. If a version is visible or the
+lookup remains inconclusive, inspect the original deployment and reconcile the registry inventory.
+[PyPI release lookup](https://docs.pypi.org/api/json/#get-a-release) · [Registry recovery](RECOVERING_RELEASES.md#recover-registry-approval-and-upload)
 
 The final verification step compares the runner's clock with the signed deadline, derived from the original
 validation run's maximum age and the evidence artifact's expiration. If that check passes, the next step invokes the pinned PyPI publishing
@@ -205,7 +210,7 @@ Standalone verification also supports signed source checks and separately approv
 [Verifying release evidence](VERIFYING_RELEASE_EVIDENCE.md)
 
 RRT's own release workflow verifies the separate distribution and signed main evidence artifacts and the tag-promotion attestation.
-After approval, it downloads the verified distributions by ID and rechecks both the original event and the live release before invoking the pinned publisher.
+After approval, it downloads the verified distributions by ID and rechecks the original event, the live release and PyPI version absence before invoking the pinned publisher.
 
 Cargo consumers with a signed benchmark acquisition can configure it in `tooling/release-workflow.toml`.
 The event receipt binds the retained crate digest, and registry verification reproduces that crate alongside the signed benchmark evidence.
@@ -221,6 +226,7 @@ policy files. Both `just release-evidence` and the tag guard use `native-policy`
 `tooling/release-evidence.toml`. An explicit policy path passed to `release evidence accept` must identify that configured file.
 The benchmark workflow receives the reviewed tag, staging transfer and digest. For package `example` at `v1.2.3`,
 the sample stages `example-1.2.3-benchmarks.tar.gz`. Use `{tag}` to include the leading `v` in the filename.
+Benchmark workflows can retain their dispatch inputs to [recover the original run receipt](REUSING_BENCHMARKS.md#recover-a-lost-benchmark-dispatch-response).
 
 Run `just release-status` to see the commit-specific handoff directory. It holds the native selection, staging journal,
 completed transfer and reviewed SHA-256. Keep it for retries. To find the default acquisition directory, replace the final
@@ -338,7 +344,7 @@ commit again with `--no-verify`, checks the digest and checks registry absence b
 short-lived token. The upload uses `--no-verify` to keep the build in the earlier job. Cargo packages
 again during upload, so the final check compares crates.io’s checksum with the original attachment.
 
-Each Cargo job fetches the locked graph into the managed Cargo cache before
+Each Cargo job fetches all configured locked graphs into the managed Cargo cache before
 offline metadata verification. The read-only event and dispatch jobs prepare
 any configured Python source builds and authenticate the resulting checkout
 environment with machine-local receipts. The approved job starts from a fresh
@@ -356,7 +362,7 @@ CANDIDATE=$(mktemp -d)
 uv run --locked --no-sync research-repo-tools release cargo-target > "$CANDIDATE/target.json"
 MANIFEST=$(jq -er .manifest "$CANDIDATE/target.json")
 PACKAGE=$(jq -er .package "$CANDIDATE/target.json")
-uv run --locked --no-sync research-repo-tools toolchain run --tool cargo -- cargo fetch --locked --manifest-path "$MANIFEST"
+uv run --locked --no-sync research-repo-tools release cargo-fetch
 uv run --locked --no-sync research-repo-tools toolchain run --tool cargo -- cargo publish --dry-run --locked \
   --target-dir "$CANDIDATE" --registry crates-io --manifest-path "$MANIFEST" --package "$PACKAGE"
 uv run --locked --no-sync research-repo-tools release compare-crate "$TAG" --target-dir "$CANDIDATE"

@@ -376,6 +376,7 @@ class TestMaintainerWorkflow(unittest.TestCase):
         self.assertEqual(verify["outputs"]["published-run-id"], "${{ steps.verify.outputs.published_run_id }}")
         self.assertEqual(verify["outputs"]["published-run-attempt"], "${{ steps.verify.outputs.published_run_attempt }}")
         self.assertEqual(verify["outputs"]["published-release-id"], "${{ steps.verify.outputs.published_release_id }}")
+        self.assertEqual(verify["outputs"]["pypi-project"], "${{ steps.verify.outputs.pypi_project }}")
         verifier = next(step for step in verify["steps"] if step.get("id") == "verify")
         self.assertIn("--print-upload-deadline", verifier["run"])
         self.assertIn('--github-output "$GITHUB_OUTPUT"', verifier["run"])
@@ -391,14 +392,45 @@ class TestMaintainerWorkflow(unittest.TestCase):
         self.assertEqual(event["env"]["PUBLISHED_RUN_ID"], "${{ needs.verify.outputs.published-run-id }}")
         self.assertEqual(event["env"]["PUBLISHED_RUN_ATTEMPT"], "${{ needs.verify.outputs.published-run-attempt }}")
         self.assertEqual(event["env"]["PUBLISHED_RELEASE_ID"], "${{ needs.verify.outputs.published-release-id }}")
+        self.assertEqual(event["env"]["PYPI_PROJECT"], "${{ needs.verify.outputs.pypi-project }}")
         self.assertEqual(event["env"]["GH_TOKEN"], "${{ github.token }}")
         self.assertEqual(event["shell"], "python3 -I -S {0}")
         current = {"id": int(run_id), "run_attempt": 1, "event": "release", "status": "completed", "conclusion": "success"}
         stable = {"id": int(release_id), "tag_name": TAG, "immutable": True, "draft": False, "prerelease": False}
-        selection = {"PUBLISHED_RUN_ID": run_id, "PUBLISHED_RUN_ATTEMPT": attempt, "PUBLISHED_RELEASE_ID": release_id}
-        run_command = ["gh", "api", f"repos/{REPOSITORY}/actions/runs/{run_id}?exclude_pull_requests=true"]
-        release_command = ["gh", "api", f"repos/{REPOSITORY}/releases/{release_id}"]
-        with tempfile.TemporaryDirectory() as work, patch.dict(os.environ, {**selection, "GITHUB_REF": f"refs/tags/{TAG}", "GITHUB_REPOSITORY": REPOSITORY}):
+        selection = {
+            "PUBLISHED_RUN_ID": run_id,
+            "PUBLISHED_RUN_ATTEMPT": attempt,
+            "PUBLISHED_RELEASE_ID": release_id,
+            "PYPI_PROJECT": "sample",
+            "GH_TOKEN": "fixture",
+        }
+        run_url = f"https://api.github.com/repos/{REPOSITORY}/actions/runs/{run_id}?exclude_pull_requests=true"
+        release_url = f"https://api.github.com/repos/{REPOSITORY}/releases/{release_id}"
+        pypi_url = f"https://pypi.org/pypi/sample/{VERSION}/json"
+        responses = {run_url: [(200, current)], release_url: [(200, stable)], pypi_url: [(404, {})]}
+
+        def curl(command, *, input, stdout, timeout):
+            url = command[-1]
+            self.assertEqual(command[:2], ["curl", "--disable"])
+            self.assertNotIn("--location", command)
+            self.assertNotIn("-L", command)
+            self.assertNotIn("fixture", " ".join(command))
+            self.assertEqual(command[command.index("--proto") + 1], "=https")
+            self.assertEqual(command[command.index("--max-time") + 1], "10")
+            self.assertEqual(timeout, 15)
+            self.assertEqual(input, b"" if url == pypi_url else b"Authorization: Bearer fixture\n")
+            sequence = responses[url]
+            code, body = sequence.pop(0) if len(sequence) > 1 else sequence[0]
+            if url != pypi_url:
+                Path(command[command.index("--output") + 1]).write_bytes(deterministic_json(body))
+            return subprocess.CompletedProcess(command, 0, str(code).encode("ascii"))
+
+        with (
+            tempfile.TemporaryDirectory() as work,
+            patch.dict(os.environ, {**selection, "GITHUB_REF": f"refs/tags/{TAG}", "GITHUB_REPOSITORY": REPOSITORY}),
+            patch("subprocess.run", side_effect=curl) as lookup,
+            patch("time.sleep") as delay,
+        ):
             gate = Path(work) / "gate.py"
             gate.write_bytes(event["run"].encode("utf-8"))
             for selected, selected_attempt, update, diagnostic in (
@@ -410,10 +442,11 @@ class TestMaintainerWorkflow(unittest.TestCase):
                 ("1/attempts/1", attempt, {}, "invalid original"),
             ):
                 env = {"PUBLISHED_RUN_ID": selected, "PUBLISHED_RUN_ATTEMPT": selected_attempt}
+                lookup.reset_mock()
                 with (
                     self.subTest(selected=selected, attempt=selected_attempt, update=update),
                     patch.dict(os.environ, env),
-                    patch("subprocess.check_output", side_effect=[deterministic_json({**current, **update}), deterministic_json(stable)]) as lookup,
+                    patch.dict(responses, {run_url: [(200, {**current, **update})]}),
                 ):
                     if diagnostic:
                         with self.assertRaisesRegex(SystemExit, diagnostic):
@@ -423,27 +456,38 @@ class TestMaintainerWorkflow(unittest.TestCase):
                     if diagnostic == "invalid original":
                         lookup.assert_not_called()
                     elif diagnostic:
-                        lookup.assert_called_once_with(run_command, timeout=30)
+                        self.assertEqual([item.args[0][-1] for item in lookup.call_args_list], [run_url])
                     else:
-                        self.assertEqual([item.args[0] for item in lookup.call_args_list], [run_command, release_command])
+                        self.assertEqual([item.args[0][-1] for item in lookup.call_args_list], [run_url, release_url, pypi_url])
             for change in ({"prerelease": True}, {"immutable": False}, {"draft": True}, {"id": int(release_id) + 1}, {"tag_name": "v1.2.4"}):
                 with (
                     self.subTest(release=change),
-                    patch("subprocess.check_output", side_effect=[deterministic_json(current), deterministic_json({**stable, **change})]),
+                    patch.dict(responses, {release_url: [(200, {**stable, **change})]}),
                     self.assertRaisesRegex(SystemExit, "stable, published immutable release"),
                 ):
                     runpy.run_path(str(gate))
-            with (
-                patch(
-                    "subprocess.check_output", side_effect=[deterministic_json(current), subprocess.CalledProcessError(1, release_command, stderr=b"HTTP 404")]
-                ),
-                self.assertRaises(subprocess.CalledProcessError),
-            ):
-                runpy.run_path(str(gate))
-            with patch.dict(os.environ, {"PUBLISHED_RELEASE_ID": "../9"}), patch("subprocess.check_output") as lookup:
+            lookup.reset_mock()
+            with patch.dict(os.environ, {"PUBLISHED_RELEASE_ID": "../9"}):
                 with self.assertRaisesRegex(SystemExit, "invalid original"):
                     runpy.run_path(str(gate))
                 lookup.assert_not_called()
+            for url, success in ((run_url, (200, current)), (release_url, (200, stable)), (pypi_url, (404, {}))):
+                delay.reset_mock()
+                with self.subTest(retry=url), patch.dict(responses, {url: [(503, {}), success]}):
+                    runpy.run_path(str(gate))
+                delay.assert_called_once_with(1)
+                delay.reset_mock()
+                with self.subTest(exhausted=url), patch.dict(responses, {url: [(503, {})]}), self.assertRaisesRegex(SystemExit, "HTTP 503"):
+                    runpy.run_path(str(gate))
+                self.assertEqual([call.args for call in delay.call_args_list], [(1,), (2,)])
+            for url, code in ((release_url, 404), (pypi_url, 200), (pypi_url, 302), (pypi_url, 403)):
+                delay.reset_mock()
+                with self.subTest(url=url, status=code), patch.dict(responses, {url: [(code, {})]}), self.assertRaisesRegex(SystemExit, f"HTTP {code}"):
+                    runpy.run_path(str(gate))
+                delay.assert_not_called()
+            with patch("subprocess.run", side_effect=subprocess.TimeoutExpired(["curl"], 15)) as timed_out, self.assertRaisesRegex(SystemExit, "Timed out"):
+                runpy.run_path(str(gate))
+            self.assertEqual(timed_out.call_count, 3)
         self.assertEqual(freshness["env"]["UPLOAD_DEADLINE_US"], "${{ needs.verify.outputs.upload-deadline-us }}")
         self.assertEqual(freshness["shell"], "python3 -I -S {0}")
         for value, now, expected in ((str(deadline), deadline, 0), (str(deadline), deadline + 1, 1), ("", deadline, 1), ("1e99", deadline, 1)):
@@ -766,6 +810,7 @@ class TestMaintainerWorkflow(unittest.TestCase):
                             "published_run_id": str(selection["run"]),
                             "published_run_attempt": str(selection["attempt"]),
                             "published_release_id": str(target.release_id),
+                            "pypi_project": "sample",
                         },
                     )
                     self.check_python_upload(deadline, outputs["published_run_id"], outputs["published_run_attempt"], outputs["published_release_id"])

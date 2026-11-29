@@ -159,8 +159,8 @@ release-assets +args:
     uv run --locked --group dev research-repo-tools release assets "$@"
 
 # Dispatch verification of the configured benchmark attachment.
-release-benchmarks tag:
-    {{ release_controller }} {{ release_tooling }}release workflow benchmarks "$1"
+release-benchmarks tag *args:
+    {{ release_controller }} {{ release_tooling }}release workflow benchmarks "$@"
 
 # Populate the managed Cargo cache for the exact locked release graph on all targets.
 release-cargo-fetch *args:

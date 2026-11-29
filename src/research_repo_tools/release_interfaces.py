@@ -109,6 +109,19 @@ def load_evidence_policy(path: Path) -> EvidencePolicy:
     return _parse_evidence_policy(path.read_bytes())
 
 
+def _native_policy_bytes(checkout: Path, name: str) -> bytes:
+    """Observe the bounded native policy inside the release checkout."""
+    from research_repo_tools.path_identity import MissingPath, RegularFile, observe_paths
+    from research_repo_tools.release_evidence import MAX_METADATA_BYTES
+
+    value = observe_paths(checkout, (name,), max_file_bytes=MAX_METADATA_BYTES).observations[0].value
+    if isinstance(value, MissingPath):
+        raise FileNotFoundError(f"missing native evidence policy: {name}")
+    if not isinstance(value, RegularFile):
+        raise ValueError(f"native evidence policy must be a regular file: {name}")
+    return value.content
+
+
 def _parse_evidence_policy(payload: bytes) -> EvidencePolicy:
     raw = _document(
         payload,

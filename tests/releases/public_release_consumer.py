@@ -146,6 +146,32 @@ class TestReleaseConsumer(unittest.TestCase):
                 members = {Path(pkg["manifest_path"]).relative_to(root) for pkg in metadata["packages"] if pkg["id"] in metadata["workspace_members"]}
                 self.assertEqual({path for path in plan.discovery.files if path.name == "Cargo.toml"}, members | {manifest.relative_to(root)})
 
+    def test_cargo_workspace_matches_wildcard_case_and_manifest_exclusions(self) -> None:
+        from research_repo_tools.release_metadata import workspace_member_manifests
+
+        root = self.root / "workspace"
+        crate = root / "Crates/app-core"
+        helper = root / "vendor/helper"
+        for directory, name in ((root, "example"), (crate, "app-core"), (helper, "helper")):
+            (directory / "src").mkdir(parents=True)
+            (directory / "src/lib.rs").write_bytes(b"")
+            (directory / "Cargo.toml").write_bytes(f'[package]\nname="{name}"\nversion="1.2.3"\nedition="2021"\n'.encode())
+        (crate.parent / "APP-notes").mkdir()
+        # Cargo uses native filesystem lookup for the literal component.
+        prefix = "crates" if (root / "crates").is_dir() else "Crates"
+        with (root / "Cargo.toml").open("ab") as stream:
+            stream.write(f'[workspace]\nmembers=["{prefix}/app-*","vendor/*"]\nexclude=["vendor/helper/Cargo.toml"]\n'.encode())
+            stream.write(b'[dependencies]\nhelper={path="vendor/helper"}\n')
+        with (helper / "Cargo.toml").open("ab") as stream:
+            stream.write(b"[workspace]\n")
+        cargo = subprocess.run(["cargo", "metadata", "--offline", "--no-deps", "--format-version", "1"], cwd=root, capture_output=True, check=True, timeout=30)
+        metadata = json.loads(cargo.stdout)
+        members = {pkg["name"]: Path(pkg["manifest_path"]) for pkg in metadata["packages"] if pkg["id"] in metadata["workspace_members"]}
+        self.assertEqual(set(members), {"example", "app-core"})
+        selected = workspace_member_manifests(root, checkout=root)
+        self.assertEqual(len(selected), 1)
+        self.assertTrue(selected[0].samefile(members["app-core"]))
+
     def test_implicit_cargo_members_and_packaged_root_python_share_release_metadata(self) -> None:
         (self.root / "Cargo.toml").write_bytes(
             b'[package]\nname="root"\nversion="0.4.0"\nedition="2021"\n'

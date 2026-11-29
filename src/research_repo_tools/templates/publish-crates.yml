@@ -72,10 +72,8 @@ jobs:
         run: uv run --locked --no-sync research-repo-tools release cargo-target --github-env "$GITHUB_ENV"
       - name: Install only pinned Rust and Cargo
         run: uv run --locked --no-sync research-repo-tools toolchain sync --tool cargo
-      - name: Fetch the reviewed dependency graph into the managed Cargo cache
-        run: >-
-          uv run --locked --no-sync research-repo-tools toolchain run --tool cargo -- cargo fetch --locked
-          --manifest-path "$RRT_CARGO_MANIFEST"
+      - name: Fetch all reviewed dependency graphs into the managed Cargo cache
+        run: uv run --locked --no-sync research-repo-tools release cargo-fetch
       - name: Verify published release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -126,10 +124,8 @@ jobs:
         run: uv run --locked --no-sync research-repo-tools release cargo-target --github-env "$GITHUB_ENV"
       - name: Install only pinned Rust and Cargo
         run: uv run --locked --no-sync research-repo-tools toolchain sync --tool cargo
-      - name: Fetch the reviewed dependency graph into the managed Cargo cache
-        run: >-
-          uv run --locked --no-sync research-repo-tools toolchain run --tool cargo -- cargo fetch --locked
-          --manifest-path "$RRT_CARGO_MANIFEST"
+      - name: Fetch all reviewed dependency graphs into the managed Cargo cache
+        run: uv run --locked --no-sync research-repo-tools release cargo-fetch
       - name: Build and verify the native package without publishing credentials
         run: >-
           uv run --locked --no-sync research-repo-tools toolchain run --tool cargo -- cargo publish --dry-run --locked --target-dir "$RUNNER_TEMP/candidate" --registry crates-io
@@ -168,10 +164,8 @@ jobs:
         run: research-repo-tools release cargo-target --github-env "$GITHUB_ENV"
       - name: Install only pinned Rust and Cargo
         run: research-repo-tools toolchain sync --tool cargo
-      - name: Fetch the reviewed dependency graph into the managed Cargo cache
-        run: >-
-          research-repo-tools toolchain run --tool cargo -- cargo fetch --locked
-          --manifest-path "$RRT_CARGO_MANIFEST"
+      - name: Fetch all reviewed dependency graphs into the managed Cargo cache
+        run: research-repo-tools release cargo-fetch
       - name: Reproduce the checked archive without running a verification build
         run: >-
           research-repo-tools toolchain run --tool cargo -- cargo package --no-verify --locked --target-dir "$RUNNER_TEMP/candidate"

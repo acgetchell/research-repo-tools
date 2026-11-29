@@ -10,7 +10,7 @@ from dataclasses import asdict
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any
+from typing import Any, Literal
 
 from research_repo_tools.config import Config
 from research_repo_tools.evidence import _digest, _object, deterministic_json, sha256
@@ -200,8 +200,10 @@ def _dispatch(settings: Config, target: ReleaseTarget, workflow: str, inputs: di
     print(f"Dispatched {workflow} for {target.tag} at https://github.com/{target.repository}/actions/runs/{run}")
 
 
-def benchmarks(settings: Config, target: ReleaseTarget, state: Path, config: dict[str, str]) -> None:
+def benchmarks(settings: Config, target: ReleaseTarget, state: Path, config: dict[str, str], *, recover_run: int | None = None) -> None:
     if "benchmark-workflow" not in config:
+        if recover_run is not None:
+            raise ValueError("no benchmark workflow is configured for receipt recovery")
         print("This release has no benchmark attachment.")
         return
     workflow = config["benchmark-workflow"]
@@ -210,15 +212,23 @@ def benchmarks(settings: Config, target: ReleaseTarget, state: Path, config: dic
     transfer = _read(state / "transfer.json", 1024 * 1024)
     inputs = {"tag": target.tag, "transfer": transfer.decode(), "digest": sha256(transfer)}
     journal = state / "benchmark-dispatch.json"
-    if journal.exists():
+    if recover_run is not None and not journal.is_file():
+        raise ValueError(f"benchmark recovery requires the original request at {journal}")
+    if journal.exists() or recover_run is not None:
         request = _read(journal, 1024 * 1024)
         receipt = journal.with_suffix(".run.json")
-        if not receipt.is_file() or parse_release_json(request) != {"ref": target.tag, "inputs": inputs}:
+        if parse_release_json(request) != {"ref": target.tag, "inputs": inputs}:
             raise ValueError(f"benchmark dispatch outcome is uncertain; reconcile the original run with the request at {journal}")
-        saved = _object(parse_release_json(_read(receipt, 1024)), "benchmark dispatch receipt", {"run", "request_sha256"})
-        identifier = _integer(saved["run"], "original benchmark dispatch ID")
-        if saved["request_sha256"] != sha256(request):
-            raise ValueError("benchmark dispatch receipt differs from the retained request")
+        restore = not receipt.is_file()
+        if restore:
+            if recover_run is None:
+                raise ValueError(f"benchmark dispatch outcome is uncertain; identify the original run for {journal} and use --recover-run RUN_ID")
+            identifier = _integer(recover_run, "original benchmark dispatch ID")
+        else:
+            saved = _object(parse_release_json(_read(receipt, 1024)), "benchmark dispatch receipt", {"run", "request_sha256"})
+            identifier = _integer(saved["run"], "original benchmark dispatch ID")
+            if saved["request_sha256"] != sha256(request) or recover_run not in (None, identifier):
+                raise ValueError("benchmark dispatch receipt differs from the retained request or selected run")
         run = _object(api(f"actions/runs/{identifier}", repository=target.repository), "original benchmark run")
         path = f".github/workflows/{workflow}"
         if (
@@ -231,41 +241,58 @@ def benchmarks(settings: Config, target: ReleaseTarget, state: Path, config: dic
             or _object(run.get("repository"), "benchmark run repository").get("full_name") != target.repository
         ):
             raise ValueError("benchmark workflow run differs from the original dispatch")
+        if restore:
+            _recover_dispatch_receipt(target, run, inputs, kind="benchmark")
+            if _read(journal, 1024 * 1024) != request or _read(state / "transfer.json", 1024 * 1024) != transfer:
+                raise ValueError("benchmark request or transfer changed during receipt recovery")
+            _retain(receipt, deterministic_json({"run": identifier, "request_sha256": sha256(request)}))
         print(f"Inspect the original benchmark run at https://github.com/{target.repository}/actions/runs/{identifier}")
         return
     _dispatch(settings, target, workflow, inputs, journal)
 
 
-def _recover_dispatch_receipt(target: ReleaseTarget, run: dict[str, Any], inputs: dict[str, Any]) -> dict[str, Any]:
+def _recover_dispatch_receipt(
+    target: ReleaseTarget, run: dict[str, Any], inputs: dict[str, Any], *, kind: Literal["registry", "benchmark"] = "registry"
+) -> dict[str, Any]:
     """Match the immutable dispatch receipt and return the original attempt's current state."""
     identifier = run["id"]
     if run["run_attempt"] != 1:
-        raise ValueError("ambiguous registry dispatch; restoring a missing receipt requires the original attempt")
+        raise ValueError(f"ambiguous {kind} dispatch; restoring a missing receipt requires the original attempt")
+    _integer(run.get("workflow_id"), "dispatch workflow ID")
+    repository = _object(run.get("repository"), "dispatch repository")
+    head = _object(run.get("head_repository"), "dispatch head repository")
+    if (
+        _integer(repository.get("id"), "dispatch repository ID") != _integer(head.get("id"), "dispatch head repository ID")
+        or repository.get("full_name") != target.repository
+        or head.get("full_name") != target.repository
+    ):
+        raise ValueError(f"{kind} dispatch repository differs from the target")
     read = partial(api, repository=target.repository)
-    name = f"registry-dispatch-{identifier}-1"
+    name = f"{kind}-dispatch-{identifier}-1"
     artifacts = read_pages(read, f"actions/runs/{identifier}/artifacts", "artifacts")
     matches = [item for item in artifacts if item.get("name") == name]
     if len(matches) > 1 or (not matches and run.get("status") == "completed"):
         raise ValueError(
-            f"ambiguous registry dispatch; run {identifier} has no unique {name} receipt; restore the original run response or reconcile before retrying"
+            f"ambiguous {kind} dispatch; run {identifier} has no unique {name} receipt; restore the original run response or reconcile before retrying"
         )
     if len(matches) != 1:
-        raise ValueError(f"ambiguous registry dispatch; wait for the original verification job's {name} receipt and retry")
+        raise ValueError(f"ambiguous {kind} dispatch; wait for the original verification job's {name} receipt and retry")
     limit = 1024 * 1024
     artifact = artifact_identity(matches[0], run, name, max_bytes=limit)
     with TemporaryDirectory() as temporary:
         output = Path(temporary).resolve() / "receipt"
-        download_artifact(target.repository, artifact, output, ("registry-dispatch.json",), max_bytes=limit)
-        recorded = parse_release_json(_read(output / "registry-dispatch.json", limit))
+        member = f"{kind}-dispatch.json"
+        download_artifact(target.repository, artifact, output, (member,), max_bytes=limit)
+        recorded = parse_release_json(_read(output / member, limit))
     if recorded != {"run": str(identifier), "attempt": "1", "inputs": inputs}:
         raise ValueError("the workflow's dispatch inputs differ from the retained request")
-    current = _object(read(f"actions/runs/{identifier}"), "current registry dispatch")
+    current = _object(read(f"actions/runs/{identifier}"), f"current {kind} dispatch")
     if (
         any(_integer(current.get(key), key) != run[key] for key in ("id", "run_attempt", "workflow_id"))
-        or any(current.get(key) != run[key] for key in ("head_branch", "head_sha", "event", "display_title"))
+        or any(current.get(key) != run.get(key) for key in ("head_branch", "head_sha", "event", "display_title", "path"))
         or any(_object(current.get(repo), repo).get(key) != run[repo][key] for repo in ("repository", "head_repository") for key in ("id", "full_name"))
     ):
-        raise ValueError("registry dispatch identity changed during receipt recovery")
+        raise ValueError(f"{kind} dispatch identity changed during receipt recovery")
     return current
 
 
@@ -499,8 +526,15 @@ def _verify_hosted(settings: Config, args: argparse.Namespace) -> int | None:
         verify_published_inventory(settings.root, target, transfer, transfer_sha256=digest)
         recheck_event()
     if args.github_output is not None:
+        from packaging.utils import canonicalize_name
+
         from research_repo_tools.ci import export_environment
 
-        values = {"published_run_id": str(selection.run), "published_run_attempt": str(selection.attempt), "published_release_id": str(target.release_id)}
+        values = {
+            "published_run_id": str(selection.run),
+            "published_run_attempt": str(selection.attempt),
+            "published_release_id": str(target.release_id),
+            "pypi_project": canonicalize_name(publishing.package),
+        }
         export_environment(args.github_output, tuple(values), environment=values)
     return deadline

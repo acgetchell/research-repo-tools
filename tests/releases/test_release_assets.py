@@ -913,7 +913,7 @@ def test_split_signed_release_workflow_stages_reviews_and_publishes_original_fil
     assert actions_output.read_bytes() == b""
     assert cli.main(arguments) == 0, capsys.readouterr()
     assert {p.name: p.read_bytes() for p in output.iterdir()} == remote["contents"]
-    assert actions_output.read_bytes() == b"published_run_id=101\npublished_run_attempt=1\npublished_release_id=17\n"
+    assert actions_output.read_bytes() == b"published_run_id=101\npublished_run_attempt=1\npublished_release_id=17\npypi_project=research-repo-tools\n"
     for change in ({"signer": {**selection["signer"], "ref": "refs/heads/other"}}, {"run": {**selection["run"], "run_attempt": True}}, {"schema": "other"}):
         with pytest.raises(ValueError, match="original signed Python distribution selection changed"):
             registry_dispatch._native_files(settings, target, immutable, {**selection, **change}, None)
@@ -1581,7 +1581,7 @@ def test_workflows_preserve_native_gates_and_promote_without_rebuilding():
     template = yaml.load((ROOT / "src/research_repo_tools/templates/publish-python.yml").read_bytes(), Loader=yaml.BaseLoader)
     assert recheck == template["jobs"]["publish"]["steps"][1]
     verify = publish["jobs"]["verify"]
-    for key in ("published-release-id", "published-run-id", "published-run-attempt"):
+    for key in ("pypi-project", "published-release-id", "published-run-id", "published-run-attempt"):
         assert verify["outputs"][key] == template["jobs"]["verify"]["outputs"][key]
     assert '--github-output "$GITHUB_OUTPUT"' in next(step["run"] for step in verify["steps"] if step.get("id") == "verify")
     assert int(next(step["with"]["retention-days"] for step in verify["steps"] if step.get("id") == "distributions")) > 30

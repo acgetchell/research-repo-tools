@@ -89,9 +89,13 @@ class SelectedTools:
             assert kwargs["env"]["CARGO_HOME"] == str(self.runtime.manager / "cargo")
             if self.workflow_manifest is not None:
                 manifest = Path(kwargs["cwd"]) / args[args.index("--manifest-path") + 1]
-                assert manifest == self.workflow_manifest
-                assert tomllib.loads(manifest.read_text(encoding="utf-8"))["package"]["name"] == "sample"
-                if args[0] != "fetch":
+                if args[0] == "fetch":
+                    assert manifest.is_file()
+                    with (Path(os.environ["RUNNER_TEMP"]) / "fetched.jsonl").open("ab") as stream:
+                        stream.write((json.dumps(manifest.relative_to(self.root).as_posix()) + "\n").encode())
+                else:
+                    assert manifest == self.workflow_manifest
+                    assert tomllib.loads(manifest.read_text(encoding="utf-8"))["package"]["name"] == "sample"
                     assert args[args.index("--package") + 1] == "sample"
             if args[0] == "fetch":
                 assert "--package" not in args and "CARGO_REGISTRY_TOKEN" not in kwargs["env"]
@@ -435,6 +439,15 @@ def cargo_workflow_project(root, layout):
         (decoy / "Cargo.toml").write_bytes(b'[package]\nname="decoy"\nversion.workspace=true\n')
         version = "version.workspace=true"
     (crate / "Cargo.toml").write_bytes(f'[package]\nname="sample"\n{version}\n'.encode())
+    if layout != "root":
+        project = "." if layout == "workspace" else "crates/selected crate"
+        helper = root / "tools/independent helper"
+        helper.mkdir(parents=True)
+        (helper / "Cargo.toml").write_bytes(b'[package]\nname="helper"\nversion="0.1.0"\n[workspace]\n')
+        (root / "dependency-sources.toml").write_bytes(
+            f'schema=1\n[projects.release]\necosystem="cargo"\ndirectory="{project}"\n'
+            '[projects.helper]\necosystem="cargo"\ndirectory="tools/independent helper"\n'.encode()
+        )
     tooling = root / "tooling"
     tooling.mkdir()
     fixtures = runpy.run_path(str(Path(__file__).resolve().parents[1] / "fixtures/release_evidence.py"))
@@ -469,30 +482,47 @@ class TestCargoWorkflowShell(unittest.TestCase):
 
     @unittest.skipIf(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", "disposable Git mutations disabled")
     def test_exact_checkout_dry_run_archive_matches_immutable_release(self):
+        for layout in ("root", "nested"):
+            with self.subTest(layout=layout):
+                self.check_native_archive(layout)
+
+    def check_native_archive(self, layout):
+        from research_repo_tools.process import get_safe_executable
         from research_repo_tools.release_publishing import _compare_crate
 
         with tempfile.TemporaryDirectory(prefix="Cargo dry run café ") as directory:
             base = Path(directory).resolve()
             source, checkout, index = (base / name for name in ("source", "checkout", "index"))
-            (source / "src").mkdir(parents=True)
+            source.mkdir()
+            manifest = cargo_workflow_project(source, layout)
+            crate = manifest.parent
+            (crate / "src").mkdir()
             (source / ".gitattributes").write_bytes(b"* -text\n")
             index.mkdir()
             (index / "config.json").write_bytes(b'{"dl":"https://fixture.invalid/dl","api":"https://fixture.invalid/api"}')
-            (source / "Cargo.toml").write_bytes(b'[package]\nname="sample"\nversion="1.2.3"\nedition="2021"\n')
-            (source / "src/lib.rs").write_bytes(b"pub fn sample() -> u32 { 42 }\n")
-            (source / "pyproject.toml").write_bytes(
-                b'[tool.research-repo-tools.publishing]\nregistry="crates-io"\npackage="sample"\nrepository="example/package"\n'
-                b'required-checks=[{name="native", app-id=15368}]\n'
-            )
+            manifest.write_bytes(b'[package]\nname="sample"\nversion="1.2.3"\nedition="2021"\n')
+            (crate / "src/lib.rs").write_bytes(b"pub fn sample() -> u32 { 42 }\n")
             support = runpy.run_path(str(Path(__file__).resolve().parents[1] / "fixture_environment.py"))
             env = support["git_environment"](support["cargo_environment"](base / "cache"))
-            env["CARGO_REGISTRIES_FIXTURE_INDEX"] = index.as_uri()
+            # Keep the shipped --registry crates-io argument. Only Git's index transport is redirected.
+            env.update(
+                CARGO_REGISTRIES_CRATES_IO_PROTOCOL="git",
+                CARGO_NET_GIT_FETCH_WITH_CLI="true",
+                GIT_ALLOW_PROTOCOL="file",
+                GIT_CONFIG_COUNT="3",
+                GIT_CONFIG_KEY_2=f"url.{index.as_uri()}.insteadOf",
+                GIT_CONFIG_VALUE_2="https://github.com/rust-lang/crates.io-index",
+                FIXTURE_PYTHON=Path(sys.executable).as_posix(),
+                GITHUB_ENV=(base / "env").as_posix(),
+                RUNNER_TEMP=base.as_posix(),
+                MSYS2_ARG_CONV_EXCL="*",
+            )
             self.enterContext(patch.dict(os.environ, env, clear=True))
 
             def run(cwd, *command):
                 return subprocess.run(command, cwd=cwd, env=env, check=True, capture_output=True, text=True, encoding="utf-8", timeout=120).stdout.strip()
 
-            run(source, "cargo", "generate-lockfile", "--offline")
+            run(crate, "cargo", "generate-lockfile", "--offline")
             for repository in (source, index):
                 run(repository, "git", "init", "-q")
                 run(repository, "git", "add", ".")
@@ -527,10 +557,31 @@ class TestCargoWorkflowShell(unittest.TestCase):
             )
             run(base, "git", "clone", "--no-checkout", str(source), str(checkout))
             run(checkout, "git", "checkout", "--detach", "v1.2.3")
-            outputs = base / "dry-run"
+            outputs = base / "candidate"
             retained = base / "retained"
-            run(source, "cargo", "package", "--locked", "--offline", "--target-dir", str(retained))
-            run(checkout, "cargo", "publish", "--dry-run", "--locked", "--target-dir", str(outputs), "--registry", "fixture")
+            run(crate, "cargo", "package", "--locked", "--offline", "--target-dir", str(retained))
+            steps = yaml.safe_load(changelog.template("publish-crates.yml", owner="example", repository="package"))["jobs"]["verify"]["steps"]
+            commands = [step["run"] for step in steps if "run" in step]
+            # The full workflow fixture checks managed tool selection. Here the installed
+            # verifier and real pinned Cargo run directly, without another tool installation.
+            launcher = """uv() {
+  [ "$1 $2 $3 $4" = "run --locked --no-sync research-repo-tools" ] || return 2
+  shift 4
+  if [ "$1" = "toolchain" ]; then
+    [ "$1 $2 $3 $4 $5 $6" = "toolchain run --tool cargo -- cargo" ] || return 2
+    shift 5
+    "$@"
+  else
+    "$FIXTURE_PYTHON" -I -X utf8 -m research_repo_tools "$@"
+  fi
+}
+"""
+            shell = get_safe_executable("sh")
+            run(checkout, shell, "-eu", "-c", launcher + next(cmd for cmd in commands if "cargo-target" in cmd))
+            selected = dict(line.split("=", 1) for line in (base / "env").read_text(encoding="utf-8").splitlines())
+            self.assertEqual(selected, {"RRT_CARGO_MANIFEST": "./" + manifest.relative_to(source).as_posix(), "RRT_CARGO_PACKAGE": "sample"})
+            env.update(selected)
+            run(checkout, shell, "-eu", "-c", launcher + next(cmd for cmd in commands if "cargo publish --dry-run" in cmd))
             name = "sample-1.2.3.crate"
             archives = [path for path in (outputs / "package").rglob(name) if path.is_file()]
             self.assertTrue(archives, "Cargo must retain its actual dry-run archive")
@@ -693,9 +744,14 @@ class TestCargoWorkflowShell(unittest.TestCase):
                             env[key] = value
                     if upload:
                         self.assertTrue((root / "published").exists())
+                expected_fetches = {"Cargo.toml" if layout == "workspace" else manifest.relative_to(root).as_posix()}
+                if layout != "root":
+                    expected_fetches.add("tools/independent helper/Cargo.toml")
+                fetches = [json.loads(line) for line in (runner / "fetched.jsonl").read_text(encoding="utf-8").splitlines()]
+                self.assertCountEqual(fetches, expected_fetches, name)
             calls = [json.loads(line) for line in (root / "calls.jsonl").read_text(encoding="utf-8").splitlines()]
             cargo_commands = [args[args.index("--") + 2] for args in calls if "--" in args and args[args.index("--") + 1] == "cargo"]
-            self.assertEqual(cargo_commands, ["fetch", "fetch", "publish", "fetch", "package", "publish"])
+            self.assertEqual(cargo_commands, ["publish", "package", "publish"])
             uploads = [args for args in calls if "publish" in args and "--dry-run" not in args]
             self.assertEqual(len(uploads), 1)
             self.assertIn("--no-verify", uploads[0])

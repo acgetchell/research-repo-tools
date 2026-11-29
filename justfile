@@ -141,8 +141,8 @@ release-assets +args:
     uv run --locked research-repo-tools release assets "$@"
 
 # Dispatch verification of the configured benchmark attachment.
-release-benchmarks tag:
-    uv run --locked python scripts/release_handoff.py workflow benchmarks "$1"
+release-benchmarks tag *args:
+    uv run --locked python scripts/release_handoff.py workflow benchmarks "$@"
 
 # Read-only publication preflight; does not create or push a tag.
 release-check tag:

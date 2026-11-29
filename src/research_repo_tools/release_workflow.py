@@ -57,12 +57,13 @@ def _configuration(settings: Config) -> dict[str, str]:
 
 def cargo_target(settings: Config) -> tuple[str, str]:
     """Select the Cargo manifest and package used by the signed registry workflow."""
-    from research_repo_tools.release_interfaces import _registry_evidence_policy, load_evidence_policy
+    from research_repo_tools.release_interfaces import _native_policy_bytes, _parse_evidence_policy, _registry_evidence_policy
     from research_repo_tools.release_metadata import _read_toml, _require_table
 
     if _settings(settings).registry != "crates-io":
         raise ValueError("a Cargo release target requires crates-io publishing")
-    policy = _registry_evidence_policy(settings, load_evidence_policy(settings.path(_configuration(settings).get("native-policy", _NATIVE))))
+    payload = _native_policy_bytes(settings.root, _configuration(settings).get("native-policy", _NATIVE))
+    policy = _registry_evidence_policy(settings, _parse_evidence_policy(payload))
     relative = relative_path((Path(policy.path_in_vcs) / "Cargo.toml").as_posix())
     manifest = settings.root.resolve() / relative
     if not manifest.is_file() or manifest.resolve() != manifest:
@@ -70,6 +71,29 @@ def cargo_target(settings: Config) -> tuple[str, str]:
     if _require_table(_read_toml(manifest), "package", manifest).get("name") != policy.package:
         raise ValueError(f"{relative} must declare the configured Cargo package {policy.package}")
     return f"./{relative}", policy.package
+
+
+def cargo_fetch(settings: Config) -> int:
+    """Populate the managed Cargo cache for the release crate and every declared Cargo graph."""
+    from research_repo_tools import toolchain, toolchain_config
+    from research_repo_tools.dependency_policy import load_policy
+    from research_repo_tools.release_metadata import _cargo_workspace, _checked_metadata_file
+
+    selected, _ = cargo_target(settings)
+    checkout = settings.root.resolve()
+    workspace, _ = _cargo_workspace((checkout / selected).parent, checkout=checkout)
+    roots = {workspace / "Cargo.toml"}
+    policy = load_policy(checkout)
+    if policy is not None:
+        roots.update(
+            _checked_metadata_file(checkout / project.directory / "Cargo.toml", checkout) for project in policy.projects if project.ecosystem == "cargo"
+        )
+    runtime = toolchain.Runtime(toolchain_config.load(settings), tools=("cargo",))
+    for manifest in sorted(roots):
+        result = toolchain.run_command(runtime, ["cargo", "fetch", "--locked", "--manifest-path", str(manifest)])
+        if result:
+            return result
+    return 0
 
 
 def _state(settings: Config, tag: str, commit: str) -> Path:
@@ -313,7 +337,7 @@ def run_workflow(settings: Config, args: argparse.Namespace, *, prepared: tuple[
     if action == "verify":
         _verify(settings, target, state, attempts=args.attempts, interval=args.interval)
     elif action == "benchmarks":
-        registry_dispatch.benchmarks(settings, target, state, _configuration(settings))
+        registry_dispatch.benchmarks(settings, target, state, _configuration(settings), recover_run=args.recover_run)
     elif action == "upload":
         registry_dispatch.upload(settings, target, state, failed_run=args.failed_run)
 
@@ -338,6 +362,8 @@ def add_commands(release) -> None:
             command.add_argument("--target-dir", type=Path)
             continue
         command.add_argument("tag", nargs="?" if action in {"stage", "status"} else None)
+        if action == "benchmarks":
+            command.add_argument("--recover-run", type=int, help="restore a missing local receipt from the original benchmark run's retained input record")
         if action in {"publish", "stage", "upload"}:
             command.add_argument("--approve", action="store_true", required=True)
         if action in {"review", "publish"}:

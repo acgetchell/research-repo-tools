@@ -16,6 +16,9 @@ from typing import Any, override
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
 from research_repo_tools import cli, config, release_assets, release_staging
 from research_repo_tools.release_assets import (
     ReleasePublicationUnknownError,
@@ -29,6 +32,7 @@ from research_repo_tools.release_assets import (
 )
 from research_repo_tools.release_publishing import publish_reviewed_release
 from research_repo_tools.release_staging import stage_release_assets
+from tests.fixtures.receipts import Provider
 
 REPOSITORY = "example/project"
 TAG = "v1.2.3"
@@ -306,6 +310,40 @@ class TestReleaseStaging(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "uncertain"):
                 benchmarks(settings, self.target, self.root, options)
             self.assertEqual(send.call_count, 1)
+
+    def test_lost_benchmark_response_recovers_the_original_inputs_without_redispatch(self):
+        from research_repo_tools.registry_dispatch import benchmarks
+        from research_repo_tools.release_receipts import TagPushPolicy
+
+        settings = config.parse({}, root=self.root)
+        options = {"benchmark-workflow": "benchmark.yml"}
+        provider = Provider(TagPushPolicy(REPOSITORY, ".github/workflows/benchmark.yml", "Benchmark", (("run", ("Measure",)),)), self.target)
+        provider.run["event"] = "workflow_dispatch"
+        provider.artifact["name"] = "benchmark-dispatch-101-1"
+        (self.root / "transfer.json").write_bytes(b'{"selected":"original"}\n')
+        receipt = self.root / "benchmark-dispatch.run.json"
+        with (
+            patch("research_repo_tools.registry_dispatch.run_command_bytes", side_effect=subprocess.TimeoutExpired("gh", 30)) as send,
+            patch("research_repo_tools.registry_dispatch.api", side_effect=lambda endpoint, *, repository: provider.read(endpoint)),
+            patch("research_repo_tools.release_validation._download_zip", side_effect=lambda repository, identifier, limit: provider.zip),
+        ):
+            with self.assertRaisesRegex(ValueError, "requires the original request"):
+                benchmarks(settings, self.target, self.root, options, recover_run=101)
+            send.assert_not_called()
+            with self.assertRaisesRegex(ValueError, "uncertain"):
+                benchmarks(settings, self.target, self.root, options)
+            request = (self.root / "benchmark-dispatch.json").read_bytes()
+            inputs = json.loads(request)["inputs"]
+            record = {"run": "101", "attempt": "1", "inputs": inputs}
+            provider.retain({"benchmark-dispatch.json": json.dumps({**record, "inputs": {**inputs, "digest": "0" * 64}}).encode()})
+            with self.assertRaisesRegex(ValueError, "inputs differ"):
+                benchmarks(settings, self.target, self.root, options, recover_run=101)
+            self.assertFalse(receipt.exists())
+            provider.retain({"benchmark-dispatch.json": json.dumps(record).encode()})
+            benchmarks(settings, self.target, self.root, options, recover_run=101)
+            self.assertEqual(json.loads(receipt.read_bytes()), {"run": 101, "request_sha256": hashlib.sha256(request).hexdigest()})
+            benchmarks(settings, self.target, self.root, options)
+            send.assert_called_once()
 
     def test_dispatch_can_be_retried_after_restoring_a_missing_github_cli(self):
         from research_repo_tools.process import ExecutableNotFoundError

@@ -79,6 +79,7 @@ jobs:
     timeout-minutes: 30
     outputs:
       artifact-id: ${{ steps.distributions.outputs.artifact-id }}
+      pypi-project: ${{ steps.verify.outputs.pypi_project }}
       published-release-id: ${{ steps.verify.outputs.published_release_id }}
       published-run-id: ${{ steps.verify.outputs.published_run_id }}
       published-run-attempt: ${{ steps.verify.outputs.published_run_attempt }}
@@ -139,9 +140,10 @@ jobs:
           artifact-ids: ${{ needs.verify.outputs.artifact-id }}
           path: dist
           merge-multiple: true
-      - name: Recheck the approved release event
+      - name: Recheck the approved release and require PyPI version absence
         env:
           GH_TOKEN: ${{ github.token }}
+          PYPI_PROJECT: ${{ needs.verify.outputs.pypi-project }}
           PUBLISHED_RELEASE_ID: ${{ needs.verify.outputs.published-release-id }}
           PUBLISHED_RUN_ID: ${{ needs.verify.outputs.published-run-id }}
           PUBLISHED_RUN_ATTEMPT: ${{ needs.verify.outputs.published-run-attempt }}
@@ -151,21 +153,57 @@ jobs:
           import os
           import re
           import subprocess
+          import tempfile
+          import time
+          from pathlib import Path
+
+          def get_status(url, output, headers=b""):
+              # Keep redirects disabled. Only GitHub requests receive an authorization header.
+              command = ["curl", "--disable", "--silent", "--show-error", "--proto", "=https", "--max-time", "10",
+                         "--header", "@-", "--output", str(output), "--write-out", "%{http_code}", url]
+              for attempt in range(3):
+                  try:
+                      result = subprocess.run(command, input=headers, stdout=subprocess.PIPE, timeout=15)
+                  except subprocess.TimeoutExpired:
+                      if attempt == 2:
+                          raise SystemExit(f"Timed out verifying {url}. Reconcile before uploading.")
+                  else:
+                      if result.returncode == 0:
+                          status = result.stdout.decode("ascii")
+                          if status not in {"408", "429", "500", "502", "503", "504"} or attempt == 2:
+                              return status
+                      elif result.returncode not in {5, 6, 7, 18, 28, 52, 55, 56} or attempt == 2:
+                          raise SystemExit(f"Could not verify {url} (curl exit {result.returncode}). Reconcile before uploading.")
+                  time.sleep(attempt + 1)
+
+          def github(endpoint):
+              with tempfile.TemporaryDirectory() as directory:
+                  output = Path(directory) / "response.json"
+                  headers = f"Authorization: Bearer {os.environ['GH_TOKEN']}\n".encode("ascii")
+                  status = get_status(f"https://api.github.com/repos/{os.environ['GITHUB_REPOSITORY']}/{endpoint}", output, headers)
+                  if status != "200":
+                      raise SystemExit(f"GitHub returned HTTP {status}. Inspect the original run before resuming publication.")
+                  return json.loads(output.read_bytes())
 
           run_id = os.environ["PUBLISHED_RUN_ID"]
           release_id = os.environ["PUBLISHED_RELEASE_ID"]
           if not all(re.fullmatch(r"[1-9][0-9]{0,18}", value) for value in (release_id, run_id)) or os.environ["PUBLISHED_RUN_ATTEMPT"] != "1":
               raise SystemExit("Missing or invalid original release event selection.")
-          repository = f"repos/{os.environ['GITHUB_REPOSITORY']}"
-          endpoint = f"{repository}/actions/runs/{run_id}?exclude_pull_requests=true"
-          run = json.loads(subprocess.check_output(["gh", "api", endpoint], timeout=30))
+          run = github(f"actions/runs/{run_id}?exclude_pull_requests=true")
           if (type(run["id"]) is not int or run["id"] != int(run_id) or type(run["run_attempt"]) is not int
                   or run["run_attempt"] != 1 or run["event"] != "release" or run["status"] != "completed" or run["conclusion"] != "success"):
               raise SystemExit("The selected release event is no longer the successful original attempt.")
-          release = json.loads(subprocess.check_output(["gh", "api", f"{repository}/releases/{release_id}"], timeout=30))
+          release = github(f"releases/{release_id}")
           if (type(release.get("id")) is not int or release["id"] != int(release_id)
                   or f"refs/tags/{release.get('tag_name')}" != os.environ["GITHUB_REF"]
                   or release.get("draft") is not False or release.get("prerelease") is not False or release.get("immutable") is not True):
               raise SystemExit("The selected release is no longer a stable, published immutable release for this tag.")
+          project = os.environ["PYPI_PROJECT"]
+          version = release["tag_name"][1:]
+          if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", project) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+              raise SystemExit("Invalid verified PyPI package or version.")
+          status = get_status(f"https://pypi.org/pypi/{project}/{version}/json", os.devnull)
+          if status != "404":
+              raise SystemExit(f"PyPI returned HTTP {status} for {project} {version}. Verify or reconcile its inventory before uploading.")
       - name: Publish validated release assets with attestations
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3

@@ -814,6 +814,56 @@ class TestEvidenceInterfaces(unittest.TestCase):
             mkfifo(policy)
             rejected(b"unsupported-kind")
 
+    def test_package_selection_requires_a_policy_inside_the_checkout(self):
+        from research_repo_tools import config
+        from research_repo_tools.release_metadata import configured_metadata_policy
+        from research_repo_tools.release_workflow import cargo_target
+
+        settings = config.parse(
+            {
+                "publishing": {
+                    "registry": "crates-io",
+                    "package": "sample",
+                    "repository": "example/package",
+                    "required-checks": [{"name": "linux", "app-id": 7}],
+                }
+            },
+            root=self.checkout,
+        )
+        tooling = self.checkout / "tooling"
+        tooling.mkdir()
+        self.assertEqual(configured_metadata_policy(settings), settings.release)
+        options = tooling / "release-workflow.toml"
+        options.write_bytes(b'schema=1\nnative-policy="policies/native.toml"\n')
+        with self.assertRaisesRegex(FileNotFoundError, "missing native evidence policy"):
+            configured_metadata_policy(settings)
+        outside = self.root / "outside"
+        outside.mkdir()
+        policy = outside / "native.toml"
+        policy.write_bytes(self.policy.read_bytes())
+        alias = self.checkout / "policies"
+        if os.name == "nt":
+            subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", alias.name, r"..\outside"], cwd=self.checkout, check=True, capture_output=True, timeout=30)
+            self.assertTrue(alias.is_junction())
+        else:
+            alias.mkdir()
+            (alias / policy.name).symlink_to(policy)
+        self.assertTrue((alias / policy.name).samefile(policy))
+        for select in (configured_metadata_policy, cargo_target):
+            with self.subTest(select=select.__name__), self.assertRaisesRegex(ValueError, "regular file|unsupported-kind"):
+                select(settings)
+        options.unlink()
+        tooling.rmdir()
+        alias.rename(tooling)
+        default = tooling / "release-evidence.toml"
+        if os.name != "nt":
+            (tooling / policy.name).rename(default)
+            policy.unlink()
+            self.assertTrue(default.is_symlink())
+        self.assertFalse(default.exists())
+        with self.assertRaisesRegex(ValueError, "regular file|unsupported-kind"):
+            configured_metadata_policy(settings)
+
     def test_built_in_distribution_acceptance_rejects_an_explicit_policy_before_verifying(self):
         from research_repo_tools import config
 
@@ -1746,7 +1796,11 @@ class TestPythonDistributionEvidence(unittest.TestCase):
         # An installation runner may place its temporary directory inside a Git checkout.
         outer_markers = {parent / ".git" for parent in workspace.parents}
         exists = Path.exists
-        self.enterContext(patch.object(Path, "exists", lambda path: path not in outer_markers and exists(path)))
+
+        def exists_in_archive(path, *, follow_symlinks=True):
+            return path not in outer_markers and exists(path, follow_symlinks=follow_symlinks)
+
+        self.enterContext(patch.object(Path, "exists", exists_in_archive))
         self.assertEqual(read_package_info(member, kind="cargo"), PackageInfo("app", "1.2.3"))
         with self.assertRaisesRegex(ValueError, "repository-contained"):
             read_package_info(member, kind="cargo", checkout=member.parent)
