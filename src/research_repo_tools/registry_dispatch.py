@@ -21,7 +21,7 @@ from research_repo_tools.published_event import (
     PublishedEventSelection,
     _event_selection,
     _receive_event,
-    _verified_candidate_event,
+    _verify_published_candidate,
     verify_published_event,
 )
 from research_repo_tools.registry import lookup_version
@@ -83,7 +83,7 @@ def _runs(target: ReleaseTarget, workflow: str, event: str, title: str) -> list[
 def _selection(policy: PublishedEventPolicy, target: ReleaseTarget) -> PublishedEventSelection:
     title = policy.display_title.replace("{tag}", target.tag).replace("{release_id}", str(target.release_id))
     workflow = Path(policy.validation.workflow).name
-    runs = _runs(target, workflow, "release", title)
+    runs = [run for run in _runs(target, workflow, "release", title) if run.get("head_branch") == target.tag]
     if len(runs) != 1:
         raise ValueError("expected one original published-release event; inspect its run before dispatch")
     run = _integer(runs[0].get("id"), "run ID")
@@ -235,6 +235,10 @@ def _recover_dispatch_receipt(target: ReleaseTarget, run: dict[str, Any], inputs
     name = f"registry-dispatch-{identifier}-1"
     artifacts = read_pages(read, f"actions/runs/{identifier}/artifacts", "artifacts")
     matches = [item for item in artifacts if item.get("name") == name]
+    if len(matches) > 1 or (not matches and run.get("status") == "completed"):
+        raise ValueError(
+            f"ambiguous registry dispatch; run {identifier} has no unique {name} receipt; restore the original run response or reconcile before retrying"
+        )
     if len(matches) != 1:
         raise ValueError(f"ambiguous registry dispatch; wait for the original verification job's {name} receipt and retry")
     limit = 1024 * 1024
@@ -416,7 +420,7 @@ def _verify_hosted(settings: Config, args: argparse.Namespace) -> int | None:
         if archive is None:
             raise ValueError("benchmark candidate approval requires reproduced crate bytes")
         native = load_evidence_policy(settings.path(_configuration(settings).get("native-policy", "tooling/release-evidence.toml")))
-        recheck_event = _verified_candidate_event(
+        _, recheck_event = _verify_published_candidate(
             settings,
             policy,
             target,

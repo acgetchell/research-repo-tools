@@ -3308,7 +3308,7 @@ sys.exit(status)
         from research_repo_tools import config, release_workflow
         from tests.fixtures.release_evidence import interface_policy
 
-        _, policy, native, _, accepted, _ = self.candidate_fixture(generated=True)
+        _, policy, native, verifier, accepted, _ = self.candidate_fixture(generated=True)
         tag, commit = policy.tag, policy.commit
         self.assertIsNotNone(commit)
         assert commit is not None
@@ -3361,8 +3361,24 @@ sys.exit(status)
             ):
                 with self.assertRaisesRegex(ValueError, "accept the benchmark acquisition"):
                     release_workflow.accept_benchmarks(settings, tag, commit, selection, require_saved=True)
-                release_workflow.accept_benchmarks(settings, tag, commit, selection, require_saved=False)
-                release_workflow.accept_benchmarks(settings, tag, commit, selection, require_saved=True)
+                different = json.loads(selection)
+                different["run"]["run_attempt"] += 1
+                different["artifact"]["id"] += 1
+                for saved, diagnostic in ((False, "already contains different evidence"), (True, "native selection, acquisition, or archive changed")):
+                    with self.subTest(saved=saved):
+                        verifier.return_value = deterministic_json(different)
+                        with self.assertRaisesRegex(ValueError, diagnostic):
+                            release_workflow.accept_benchmarks(settings, tag, commit, selection, require_saved=saved)
+                        self.assertEqual((state / "evidence/selection.json").read_bytes(), selection)
+                        self.assertFalse((state / "revalidated.json").exists())
+                        if saved:
+                            self.assertEqual((state / "acceptance.json").read_bytes(), accepted)
+                        else:
+                            self.assertFalse((state / "acceptance.json").exists())
+                            self.assertFalse((state / "policy.json").exists())
+                        verifier.return_value = selection
+                        release_workflow.accept_benchmarks(settings, tag, commit, selection, require_saved=saved)
+                self.assertEqual((state / "revalidated.json").read_bytes(), accepted)
                 self.assertEqual((state / "acceptance.json").read_bytes(), accepted)
                 files = release_workflow._benchmark_files(settings, state, "fixture-{tag}.tar.gz", tag)
                 self.assertEqual(set(files), {"policy.json", "acceptance.json", f"fixture-{tag}.tar.gz"})
@@ -3895,6 +3911,8 @@ sys.exit(status)
         provider.assert_called_once()
 
     def test_dispatched_published_candidate_verifies_the_original_acquisition_and_signed_crate(self):
+        from research_repo_tools import config
+        from research_repo_tools.published_event import verify_published_candidate
         from research_repo_tools.registry import RegistryVersion
         from research_repo_tools.release_assets import GitHubRelease, serialize_release_target
         from research_repo_tools.release_evidence import create_evidence_manifest, verify_release_evidence
@@ -4071,22 +4089,42 @@ sys.exit(status)
                 replaced = True
             return data
 
-        def replace_caller_archive_after_native_verification(*args, **kwargs):
+        def restore_policy_files(*args, **kwargs):
             accepted = verify_candidate_release(*args, **kwargs)
-            (owner / crate).write_bytes(b"another packaging run")
             for policy_path, original in policy_files.items():
                 self.assertEqual(policy_path.read_bytes(), b"schema = 99\n")
                 policy_path.write_bytes(original)
             return accepted
 
         with (
-            patch("research_repo_tools.candidate_reuse.verify_candidate_release", side_effect=replace_caller_archive_after_native_verification),
+            patch("research_repo_tools.candidate_reuse.verify_candidate_release", side_effect=restore_policy_files),
             patch("research_repo_tools.release_interfaces._read_candidate_input", side_effect=replace_policies_after_capture),
         ):
             self.assertEqual(main(cmd), 0)
-        self.assertEqual((owner / crate).read_bytes(), b"another packaging run")
-        (owner / crate).write_bytes(payloads[crate])
         self.assertEqual(len(event.downloads), 1)
+
+        def replace_reproduction(*args, **kwargs):
+            accepted = verify_candidate_release(*args, **kwargs)
+            (owner / crate).write_bytes(b"another packaging run")
+            return accepted
+
+        with patch("research_repo_tools.candidate_reuse.verify_candidate_release", side_effect=replace_reproduction):
+            verify_published_candidate(
+                config.load(owner / "pyproject.toml", root=checkout),
+                load_published_event_policy(owner / "event.toml"),
+                target,
+                transfer,
+                proof,
+                native,
+                reproduced_archive=owner / crate,
+                reproduced_tools=tools,
+            )
+            self.assertEqual((owner / crate).read_bytes(), b"another packaging run")
+            (owner / crate).write_bytes(payloads[crate])
+            with patch("sys.stderr", new_callable=io.StringIO) as error:
+                self.assertEqual(main(cmd), 1)
+                self.assertIn("reproduced Cargo archive changed during verification", error.getvalue())
+        (owner / crate).write_bytes(payloads[crate])
         self.assertEqual(self.log.read_bytes(), before)
         dispatch = owner / "dispatch.json"
         dispatch.write_bytes(deterministic_json({"inputs": {"tag": target.tag, "transfer": transfer.decode(), "proof": json.dumps(proof)}}))

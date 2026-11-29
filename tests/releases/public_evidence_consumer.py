@@ -809,15 +809,20 @@ class TestEvidenceInterfaces(unittest.TestCase):
         verify.assert_not_called()
 
     def test_release_recipe_runs_locked_tooling_outside_checkout_with_real_uv(self):
-        # Probe the real Just and uv boundary with a single offline wheel; the
+        # Probe the real Just and uv boundary with offline wheels; the
         # evidence acceptance test exercises the verifier installed from RRT.
         from research_repo_tools.process import resolve_executable
+        from tests.fixtures.wheels import fixture_wheel
 
         root = self.root / "python release café"
         root.mkdir()
         wheel = self.root / "research_repo_tools-1.2.3-py3-none-any.whl"
         info = "research_repo_tools-1.2.3.dist-info"
-        main = "import json, sys\nfrom pathlib import Path\nprint(json.dumps([str(Path(__file__).resolve()), sys.argv[1:], sys.flags.isolated]))\n"
+        main = (
+            "import json, os, sys\nfrom pathlib import Path\n"
+            "Path(os.environ['RRT_VERIFIER_MARKER']).touch()\n"
+            "print(json.dumps([str(Path(__file__).resolve()), sys.argv[1:], sys.flags.isolated]))\n"
+        )
         with zipfile.ZipFile(wheel, "w") as package:
             files = {
                 f"{info}/METADATA": "Metadata-Version: 2.1\nName: research-repo-tools\nVersion: 1.2.3\n",
@@ -828,7 +833,8 @@ class TestEvidenceInterfaces(unittest.TestCase):
             files[f"{info}/RECORD"] = "".join(f"{name},,\n" for name in (*files, f"{info}/RECORD"))
             for name, data in files.items():
                 package.writestr(name, data)
-        (root / "pyproject.toml").write_text(
+        project = root / "pyproject.toml"
+        project.write_text(
             '[project]\nname="release-fixture"\nversion="0.1.0"\nrequires-python=">=3.15"\n[dependency-groups]\ntooling=["research-repo-tools==1.2.3"]\n'
             f'[tool.uv.sources]\nresearch-repo-tools={{path="../{wheel.name}"}}\n',
             encoding="utf-8",
@@ -837,8 +843,9 @@ class TestEvidenceInterfaces(unittest.TestCase):
         (root / "justfile").write_text(template("justfile"), encoding="utf-8", newline="\n")
         # An ordinary interpreter started from this checkout could import it.
         (root / "research_repo_tools.py").write_bytes(b'raise RuntimeError("checkout module was imported")\n')
+        marker = self.root / "verifier-started"
         env = {key: value for key, value in os.environ.items() if not key.upper().startswith("UV_")}
-        env.update(UV_OFFLINE="1", UV_PYTHON=sys.executable, UV_CACHE_DIR=str(root / ".uv-cache"))
+        env.update(UV_OFFLINE="1", UV_PYTHON=sys.executable, UV_CACHE_DIR=str(root / ".uv-cache"), RRT_VERIFIER_MARKER=str(marker))
         uv = resolve_executable("uv", cwd=root)
         just = resolve_executable("just", cwd=root)
         subprocess.run([uv, "lock", "--offline"], cwd=root, env=env, check=True, capture_output=True, timeout=60)
@@ -848,6 +855,25 @@ class TestEvidenceInterfaces(unittest.TestCase):
         self.assertEqual(isolated, 1)
         self.assertFalse(Path(path).is_relative_to(root))
         self.assertFalse((root / ".venv").exists())
+        self.assertTrue(marker.is_file())
+        marker.unlink()
+
+        # The new requirement is satisfiable offline, so an unlocked run could start the verifier.
+        lock = root / "uv.lock"
+        original = lock.read_bytes()
+        helper = self.root / "fixture_helper-1.0.0-py3-none-any.whl"
+        helper.write_bytes(fixture_wheel("fixture-helper", "1.0.0", "py3-none-any"))
+        project.write_bytes(
+            project.read_bytes().replace(b'tooling=["research-repo-tools==1.2.3"]', b'tooling=["research-repo-tools==1.2.3", "fixture-helper==1.0.0"]')
+            + f'fixture-helper={{path="../{helper.name}"}}\n'.encode()
+        )
+        stale = subprocess.run([just, "release-evidence"], cwd=root, env=env, check=False, capture_output=True, timeout=60)
+        self.assertNotEqual(stale.returncode, 0)
+        self.assertIn(b"--locked", stale.stderr)
+        self.assertFalse(marker.exists())
+        self.assertEqual(lock.read_bytes(), original)
+        subprocess.run([uv, "lock", "--offline"], cwd=root, env=env, check=True, capture_output=True, timeout=60)
+        self.assertNotEqual(lock.read_bytes(), original)
 
     def test_cli_wait_uses_exact_main_run_without_setup_or_evidence_effects(self):
         provider = Provider(SOURCE)

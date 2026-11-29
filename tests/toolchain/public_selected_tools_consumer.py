@@ -349,11 +349,11 @@ def cargo_workflow_fixture(arguments):
             (runner / "tooling.txt").as_posix(),
         ]
         assert (runner / "tooling.txt").read_bytes() == b"fixture wheel hashes"
-        (runner / "release-tools/bin/research-repo-tools").touch()
+        launcher = runner / "release-tools/bin/research-repo-tools"
+        launcher.write_bytes(b'#!/bin/sh\nexec "$FIXTURE_PYTHON" -I -X utf8 "$FIXTURE_SCRIPT" --cargo-workflow-fixture direct "$@"\n')
+        launcher.chmod(0o700)
         return
     if arguments[:1] == ["direct"]:
-        assert (runner / "release-tools/bin/research-repo-tools").is_file(), "direct calls require the installed external verifier"
-        assert Path(os.environ["GITHUB_PATH"]).read_text(encoding="utf-8").strip().replace(chr(92), "/") == (runner / "release-tools/bin").as_posix()
         request = arguments[1:]
     else:
         assert arguments[:4] == ["run", "--locked", "--no-sync", "research-repo-tools"]
@@ -597,7 +597,6 @@ class TestCargoWorkflowShell(unittest.TestCase):
                 GITHUB_RUN_ID="301",
                 GITHUB_RUN_ATTEMPT="1",
                 RUNNER_TEMP=(root / "runner").as_posix(),
-                GITHUB_PATH=(root / "github-path").as_posix(),
                 PATH=os.pathsep.join([str(Path(sys.executable).parent), os.environ["PATH"]]),
                 GITHUB_EVENT_PATH=str(event),
                 GITHUB_SHA="a" * 40,
@@ -611,13 +610,20 @@ class TestCargoWorkflowShell(unittest.TestCase):
             env.pop("CARGO_REGISTRY_TOKEN", None)
             original = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
             prefix = 'uv() { "$FIXTURE_PYTHON" -I -X utf8 "$FIXTURE_SCRIPT" --cargo-workflow-fixture "$@"; }\n'
-            prefix += 'research-repo-tools() { "$FIXTURE_PYTHON" -I -X utf8 "$FIXTURE_SCRIPT" --cargo-workflow-fixture direct "$@"; }\n'
+            initial_path = env["PATH"]
             for name, job in document["jobs"].items():
                 # Fresh managed home per job models separate hosted runners.
                 env["RESEARCH_REPO_TOOLS_HOME"] = str(root / f"managed {name}")
                 runner = root / f"runner {name}"
                 runner.mkdir()
                 env["RUNNER_TEMP"] = runner.as_posix()
+                env["PATH"] = initial_path
+                if name == "publish":
+                    # A fresh runner has no verifier until its external install becomes visible to a later step.
+                    fallback = runner / "research-repo-tools"
+                    fallback.write_bytes(b'#!/bin/sh\necho "release verifier used before bootstrap" >&2\nexit 127\n')
+                    fallback.chmod(0o700)
+                    env["PATH"] = os.pathsep.join([str(runner), initial_path])
                 env.pop("RRT_CARGO_MANIFEST", None)
                 env.pop("RRT_CARGO_PACKAGE", None)
                 token = None
@@ -656,7 +662,13 @@ class TestCargoWorkflowShell(unittest.TestCase):
                         continue
                     upload = "cargo publish" in step["run"] and "--dry-run" not in step["run"]
                     command_file = runner / f"env-{index}"
-                    child_env = {**env, "GITHUB_ENV": command_file.as_posix(), **({"FIXTURE_UPLOAD_TIMEOUT": "1"} if upload else {})}
+                    path_file = runner / f"path-{index}"
+                    child_env = {
+                        **env,
+                        "GITHUB_ENV": command_file.as_posix(),
+                        "GITHUB_PATH": path_file.as_posix(),
+                        **({"FIXTURE_UPLOAD_TIMEOUT": "1"} if upload else {}),
+                    }
                     if "CARGO_REGISTRY_TOKEN" in (step.get("env") or {}):
                         self.assertEqual(step["env"]["CARGO_REGISTRY_TOKEN"], "${{ steps.auth.outputs.token }}")
                         assert token is not None, "token output must come from the completed auth step"
@@ -672,6 +684,9 @@ class TestCargoWorkflowShell(unittest.TestCase):
                         timeout=120,
                     )
                     self.assertEqual(result.returncode, 101 if upload else 0, f"{name}: {step['name']}\n{result.stdout}{result.stderr}")
+                    if path_file.exists():
+                        added = path_file.read_text(encoding="utf-8").splitlines()
+                        env["PATH"] = os.pathsep.join([*reversed(added), env["PATH"]])
                     if command_file.exists():
                         for line in command_file.read_text(encoding="utf-8").splitlines():
                             key, value = line.split("=", 1)

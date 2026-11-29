@@ -892,6 +892,10 @@ def test_split_signed_release_workflow_stages_reviews_and_publishes_original_fil
     assert not output.exists()
     assert actions_output.read_bytes() == b""
     protected = True
+    assert cli.main([*arguments, "--print-upload-deadline"]) == 1
+    assert "an upload deadline requires verified Python distribution evidence with a freshness policy" in capsys.readouterr().err
+    assert not output.exists()
+    assert actions_output.read_bytes() == b""
     assert cli.main(arguments) == 0, capsys.readouterr()
     assert {p.name: p.read_bytes() for p in output.iterdir()} == remote["contents"]
     assert actions_output.read_bytes() == b"published_run_id=101\npublished_run_attempt=1\n"

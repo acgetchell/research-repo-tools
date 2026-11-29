@@ -7,7 +7,7 @@ import tomllib
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from packaging.markers import Marker
 from packaging.requirements import Requirement
@@ -530,10 +530,14 @@ def _verify_graph(
             sources[dependency.source] = verified
         if verified.version != dependency.version:
             raise ValueError("verified source version differs from the lock")
-        artifacts = {(a.url, a.sha256): a.size for a in verified.artifacts}
+        artifacts = {(a.url, a.sha256): a for a in verified.artifacts}
         for url, digest, size in dependency.artifacts:
-            if (url, digest) not in artifacts or (size is not None and artifacts[url, digest] not in (size, None)):
+            artifact = artifacts.get((url, digest))
+            if artifact is None or (size is not None and artifact.size not in (size, None)):
                 raise ValueError("locked Python artifact differs from published registry bytes")
+            # uv derives the locked registry wheel filename from its URL.
+            if isinstance(dependency.source, IndexedRelease) and artifact.filename != unquote(urlsplit(url).path.rsplit("/", 1)[-1]):
+                raise ValueError("locked wheel filename differs from the Simple index filename")
         if dependency.checksum is not None and (len(verified.artifacts) != 1 or verified.artifacts[0].sha256 != dependency.checksum):
             raise ValueError("locked Cargo checksum differs from crates.io")
         results.append(verified)

@@ -304,7 +304,10 @@ package/version/index combination. More complex uv resolution forks require
 an explicit reconciliation before release. The verifier reads the package's
 Simple HTML or JSON project page with a 1 MiB limit and checks each locked
 wheel's URL, filename, package, version, non-yanked status and SHA-256.
-It compares sizes whenever the index and lock both supply one. For an installed
+Simple JSON can identify a wheel by its declared filename at an opaque download URL.
+For release verification, uv derives a registry wheel's locked filename from the URL's final path component.
+That filename must match the one published by the index.
+The verifier compares sizes whenever the index and lock both supply one. For an installed
 wheel it checks every available size, the hash of the downloaded wheel and its
 installed bytes under the same native byte limits. URI-encoded names such as
 `%2Bcu134` identify the wheel's literal `+cu134` version label.

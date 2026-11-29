@@ -66,8 +66,8 @@ class TestDraftReceipts(unittest.TestCase):
 
     def test_published_event_confirms_the_original_artifact_and_hosted_steps(self):
         provider, policy, selection, receipt = self.published()
-        with patch("research_repo_tools.release_validation.subprocess.run", side_effect=provider.execute):
-            self.assertEqual(verify_published_event(policy, provider.target, selection, provider.read), receipt)
+        self.enterContext(patch("research_repo_tools.release_validation.subprocess.run", side_effect=provider.execute))
+        self.assertEqual(verify_published_event(policy, provider.target, selection, provider.read), receipt)
         for field, change in (("workflow_id", 17), ("event", "workflow_dispatch"), ("run_attempt", 2), ("display_title", POLICY.workflow_name)):
             with self.subTest(field=field), patch.dict(provider.run, {field: change}), self.assertRaisesRegex(ValueError, "published event run"):
                 verify_published_event(policy, provider.target, selection, provider.read)

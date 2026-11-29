@@ -71,8 +71,10 @@ def index_wheels(source: IndexedRelease, provider: SourceProvider | None) -> tup
     if not isinstance(payload, bytes) or len(payload) > _LIMIT:
         raise ValueError("Simple index metadata exceeds its byte limit")
     size_required = False
-    if payload.lstrip().startswith(b"{"):
+    is_json = payload.lstrip().startswith(b"{")
+    if is_json:
         document = table(_load_json(payload, "Simple metadata"), "Simple metadata")
+        # Simple clients assume 1.0 when a repository omits its version declaration.
         size_required = _api_minor_version(table(document.get("meta", {}), "Simple metadata version").get("api-version", "1.0")) >= 1
         files = document.get("files")
         if package_name("python", string(document.get("name"), "Simple project")) != source.package or not isinstance(files, list):
@@ -112,7 +114,9 @@ def index_wheels(source: IndexedRelease, provider: SourceProvider | None) -> tup
             algorithm, separator, checksum = fragment.partition("=")
             if not separator or not re.fullmatch(r"[a-z0-9_]+", algorithm) or not re.fullmatch(r"[0-9a-f]+", checksum) or hashes.get(algorithm) != checksum:
                 raise ValueError("Simple index URL hash fragment differs from the declared file hashes")
-        if unquote(PurePosixPath(urlsplit(url).path).name) != filename or any(c.isspace() or ord(c) < 32 for c in href):
+        if any(c.isspace() or ord(c) < 32 for c in href):
+            raise ValueError("Simple index artifact URL contains whitespace or control characters")
+        if not is_json and unquote(PurePosixPath(urlsplit(url).path).name) != filename:
             raise ValueError("Simple index filename differs from the artifact URL")
         result.append(Artifact(filename, url, string(hashes.get("sha256"), "Simple wheel SHA-256"), size, source))
     if not result or len({item.filename for item in result}) != len(result) or len({item.url for item in result}) != len(result):

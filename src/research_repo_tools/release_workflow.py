@@ -324,7 +324,9 @@ def add_commands(release) -> None:
             if action == "check-dispatch":
                 command.add_argument("--github-output", type=Path, help="export the authenticated release run ID and attempt for the approved Python upload")
                 command.add_argument(
-                    "--print-upload-deadline", action="store_true", help="print the final eligible Unix microsecond for the verified Python distributions"
+                    "--print-upload-deadline",
+                    action="store_true",
+                    help="print the final eligible Unix microsecond from a verified python-distributions freshness policy",
                 )
             command.add_argument("--target-dir", type=Path)
             continue

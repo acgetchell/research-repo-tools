@@ -191,6 +191,16 @@ def _event_selection(proof: Mapping[str, object]) -> PublishedEventSelection:
     )
 
 
+def _reproduced_bytes(path: Path) -> bytes:
+    from research_repo_tools.path_identity import RegularFile, observe_paths
+    from research_repo_tools.release_evidence import MAX_CRATE_BYTES
+
+    value = observe_paths(path.parent, (path.name,), max_file_bytes=MAX_CRATE_BYTES).observations[0].value
+    if not isinstance(value, RegularFile) or not value.content:
+        raise ValueError("reproduced Cargo archive must be a nonempty regular file")
+    return value.content
+
+
 def verify_published_candidate(
     config: Config,
     event_policy: PublishedEventPolicy,
@@ -202,13 +212,13 @@ def verify_published_candidate(
     reproduced_archive: Path,
     reproduced_tools: Mapping[str, str],
 ) -> None:
-    """Revalidate the immutable release, event receipt, signed crate and original acquisition, without registry effects."""
-    _verified_candidate_event(
+    """Authenticate a private snapshot of the reproduced crate against the release, event and original acquisition."""
+    _verify_published_candidate(
         config, event_policy, target, transfer, proof, native_policy, reproduced_archive=reproduced_archive, reproduced_tools=reproduced_tools
     )
 
 
-def _verified_candidate_event(
+def _verify_published_candidate(
     config: Config,
     event_policy: PublishedEventPolicy,
     target: ReleaseTarget,
@@ -218,10 +228,9 @@ def _verified_candidate_event(
     *,
     reproduced_archive: Path,
     reproduced_tools: Mapping[str, str],
-) -> Callable[[], None]:
-    """Verify the candidate and retain its original event snapshot for the final registry decision."""
+) -> tuple[str, Callable[[], None]]:
+    """Return the authenticated crate digest and event recheck for the caller's final assertions."""
     from research_repo_tools.candidate_reuse import parse_candidate_policy, verify_candidate_archive, verify_candidate_release
-    from research_repo_tools.release_evidence import MAX_CRATE_BYTES, _bounded_file
     from research_repo_tools.release_publishing import _release_assertions, check_release_source
     from research_repo_tools.release_staging import verify_published_inventory
 
@@ -260,7 +269,7 @@ def _verified_candidate_event(
         policy = parse_candidate_policy((work / policy_name).read_bytes())
         evidence = verify_candidate_archive(work / benchmark_name, policy, accepted, target=target)
         binding = _object(_object(parse_release_json(accepted), "candidate acceptance").get("binding"), "candidate binding")
-        archive_bytes = _bounded_file(reproduced_archive, MAX_CRATE_BYTES)
+        archive_bytes = _reproduced_bytes(reproduced_archive)
         snapshot = work / crate
         snapshot.write_bytes(archive_bytes)
         verified = verify_candidate_release(
@@ -277,10 +286,11 @@ def _verified_candidate_event(
             reproduced_tools=reproduced_tools,
             dependencies=config.release.published_dependencies,
         )
-        if verified != accepted or sha256(archive_bytes) != digests[crate]:
+        reproduced_sha256 = sha256(archive_bytes)
+        if verified != accepted or reproduced_sha256 != digests[crate]:
             raise ValueError("reproduced Cargo archive differs from the reviewed published crate")
     check_release_source(config, target.tag, commit=target.commit)
     current = verify_published_inventory(config.root, target, transfer, transfer_sha256=transfer_sha256)
     _release_assertions(config, current, target.tag, draft=False)
     recheck_event()
-    return recheck_event
+    return reproduced_sha256, recheck_event

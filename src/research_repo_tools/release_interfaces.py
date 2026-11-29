@@ -686,7 +686,8 @@ def _present_evidence(
 def _run_published_event(args: argparse.Namespace, settings: Config) -> None:
     from dataclasses import replace
 
-    from research_repo_tools.published_event import PublishedEventSelection, verify_published_candidate, verify_published_event
+    from research_repo_tools.evidence import sha256
+    from research_repo_tools.published_event import PublishedEventSelection, _reproduced_bytes, _verify_published_candidate, verify_published_event
 
     configuration = _path(settings.root, args.configuration)
     paths = (configuration, args.target)
@@ -696,6 +697,7 @@ def _run_published_event(args: argparse.Namespace, settings: Config) -> None:
     inputs = {path: _read_candidate_input(path, limit=1024 * 1024) for path in paths}
     target = parse_release_target(inputs[args.target])
     policy = _parse_published_event_policy(inputs[configuration])
+    crate_digest = None
     if args.operation == "published-event":
         selection = PublishedEventSelection(args.run_id, args.attempt, args.artifact_id, args.artifact_digest)
         verify_published_event(policy, target, selection, partial(api, repository=target.repository))
@@ -704,7 +706,7 @@ def _run_published_event(args: argparse.Namespace, settings: Config) -> None:
         tools = parse_release_json(inputs[args.tools])
         if not isinstance(proof, dict) or not isinstance(tools, dict):
             raise ValueError("published candidate proof and reproduced tool identities must be JSON objects")
-        verify_published_candidate(
+        crate_digest, _ = _verify_published_candidate(
             replace(settings, root=args.checkout.resolve(strict=True)),
             policy,
             target,
@@ -716,6 +718,8 @@ def _run_published_event(args: argparse.Namespace, settings: Config) -> None:
         )
     if any(_read_candidate_input(path, limit=1024 * 1024) != payload for path, payload in inputs.items()):
         raise ValueError("published event policy or selected evidence changed during verification")
+    if crate_digest is not None and sha256(_reproduced_bytes(args.reproduced_archive)) != crate_digest:
+        raise ValueError("reproduced Cargo archive changed during verification")
 
 
 def _add_python_approval_command(commands, operation: str) -> None:

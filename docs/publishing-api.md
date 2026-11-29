@@ -296,8 +296,9 @@ the reviewed handoff. The event receipt adds `acceptance_sha256` and
 `cargo-archive` guarantee and a signing job. The tools JSON contains the
 observed `cargo` and `rustc` strings from reproduction. The verifier composes the
 published inventory check with the signed native selection, original benchmark
-acquisition, publication receipt, reproduced crate and source checks. The
-consumer retains ownership of approval, OIDC, upload and registry verification.
+acquisition, publication receipt, reproduced crate and source checks. The Python API authenticates a private snapshot of the
+reproduced crate. Before reporting success, the CLI also checks that the archive at `--reproduced-archive` still has the verified SHA-256.
+The consumer retains ownership of approval, OIDC, upload and registry verification.
 
 ## Cargo publication policy
 

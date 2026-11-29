@@ -158,6 +158,10 @@ when its ID matches GitHub's saved response to the original request. If the resp
 retain its dispatch inputs, then repeat the same command. It compares every input with the request journal and restores the run ID without
 another dispatch. Preserve conflicting receipts or inputs for reconciliation. A matching registry checksum resumes [final verification](RELEASING.md#7-verify-the-published-package).
 
+If the verification job has finished without retaining its dispatch inputs, restore the original local `.run.json` receipt from a trusted handoff backup.
+A failed or canceled job alone cannot establish which inputs GitHub received. Preserve the journal for reconciliation if both receipts are unavailable.
+The failed-run command requires failed verification and a skipped publisher in every prior attempt.
+
 ### Retry a rejected dispatch
 
 If GitHub explicitly rejected the workflow dispatch before creating a run (for example, HTTP 401 for an expired credential),

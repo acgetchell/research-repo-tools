@@ -226,7 +226,8 @@ class TestReleaseConsumer(unittest.TestCase):
         member = owner / "packages" / "app"
         member.mkdir(parents=True)
         (owner / "pyproject.toml").write_bytes(b'[tool.uv.workspace]\nmembers=["packages/*"]\n')
-        env = {**os.environ, "UV_CACHE_DIR": str(self.root / "cache"), "UV_PYTHON_DOWNLOADS": "never"}
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("UV_")}
+        env.update(UV_CACHE_DIR=str(self.root / "cache"), UV_PYTHON_DOWNLOADS="never")
         for directory, name, version in ((member, "Example.App", "1.2.3"), (owner / "packages" / "other", "other", "0.9.0")):
             directory.mkdir(exist_ok=True)
             (directory / "pyproject.toml").write_bytes(

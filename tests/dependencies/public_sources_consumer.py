@@ -729,6 +729,22 @@ class TestSources(unittest.TestCase):
                     (wheel,) = verify_source(source, provider=self.provider).artifacts
                     self.assertEqual((wheel.url, wheel.sha256), (PYTHON_URL, DIGEST))
 
+    def test_simple_json_filename_is_independent_of_an_authorized_download_path(self) -> None:
+        source = dependency_sources.IndexedRelease("python", "sample-pkg", "1.2.3", "test", "https://index.example/simple", ("files.pythonhosted.org",))
+        page = source.url + "/sample-pkg/"
+        filename = PYTHON_URL.rsplit("/", 1)[1]
+        url = "https://files.pythonhosted.org/download/42"
+        record = {"filename": filename, "url": url, "hashes": {"sha256": DIGEST}}
+        self.provider.put(page, {"meta": {"api-version": "1.0"}, "name": "sample-pkg", "files": [record]})
+        (wheel,) = verify_source(source, provider=self.provider).artifacts
+        self.assertEqual((wheel.filename, wheel.url, wheel.sha256), (filename, url, DIGEST))
+        self.provider.put(page, {"meta": {"api-version": "1.0"}, "name": "sample-pkg", "files": [record | {"url": "https://unlisted.example/download/42"}]})
+        with self.assertRaisesRegex(ValueError, "supported registry URL"):
+            verify_source(source, provider=self.provider)
+        self.provider.responses[page] = f'<a href="{url}#sha256={DIGEST}">{filename}</a>'.encode()
+        with self.assertRaisesRegex(ValueError, "filename differs"):
+            verify_source(source, provider=self.provider)
+
     def test_floating_competing_and_unsupported_selectors_fail_before_lookup(self) -> None:
         baseline = {"ecosystem": "cargo", "package": "sample-crate", "github": "example/upstream", "commit": COMMIT}
         for changes in (
@@ -1114,12 +1130,21 @@ class TestSourceWorkflows(unittest.TestCase):
         policy.write_bytes(original)
         page = index + "/torch/"
         document = json.loads(self.provider.responses[page])
+        opaque = f"https://{host}/download/42"
+        with contextlib.ExitStack() as restore:
+            original_lock = lock.read_bytes()
+            restore.callback(lock.write_bytes, original_lock)
+            lock.write_bytes(original_lock.replace(cuda_url.encode(), opaque.encode()))
+            self.provider.put(page, document | {"files": [document["files"][0] | {"url": opaque}]})
+            with self.assertRaisesRegex(ValueError, "locked wheel filename differs"):
+                check_dependency_policy(self.root, provider=self.provider)
         for changes, diagnostic in (
             ({"files": []}, "no unambiguous wheels"),
             ({"files": [document["files"][0] | {"yanked": "withdrawn"}]}, "yanked"),
             ({"files": [document["files"][0] | {"url": cuda_url.replace(host, "unapproved.example")}]}, "supported registry URL"),
             ({"files": [document["files"][0] | {"filename": "torch-2.15.0+cu130-py3-none-any.whl"}]}, "no unambiguous wheels"),
-            ({"files": [document["files"][0] | {"url": cuda_url.replace("manylinux", "other")}]}, "filename differs"),
+            ({"files": [document["files"][0] | {"url": cuda_url.replace("manylinux", "other")}]}, "locked Python artifact differs"),
+            ({"files": [document["files"][0] | {"filename": document["files"][0]["filename"].replace("manylinux", "other")}]}, "locked wheel filename differs"),
         ):
             self.provider.put(page, document | changes)
             with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, diagnostic):

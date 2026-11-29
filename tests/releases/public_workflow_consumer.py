@@ -290,7 +290,7 @@ class RegistryProvider:
             jobs = self.attempt_jobs[endpoint]
             return {"total_count": len(jobs), "jobs": jobs}
         if "/runs?event=" in endpoint:
-            runs = self.history if "event=workflow_dispatch" in endpoint else [self.event.run]
+            runs = self.history if "event=workflow_dispatch" in endpoint else [dict(self.event.run, id=99, head_branch="v1.2.2"), self.event.run]
             return {"total_count": len(runs), "workflow_runs": runs}
         if endpoint == "actions/runs/301":
             return self.history[0].copy()
@@ -602,6 +602,8 @@ class TestMaintainerWorkflow(unittest.TestCase):
             receipt.unlink()
             with patch.object(registry.recovery, "artifacts", []):
                 self.assertIn("ambiguous registry dispatch", workflow("upload", TAG, "--approve", status=1))
+                with patch.dict(registry.history[0], status="completed", conclusion="failure"):
+                    self.assertIn("restore the original run response", workflow("upload", TAG, "301", "--approve", status=1))
             registry.retain_dispatch_inputs({**registry.requests[0]["inputs"], "proof": "{}"})
             self.assertIn("dispatch inputs differ", workflow("upload", TAG, "--approve", status=1))
             self.assertFalse(receipt.exists())
