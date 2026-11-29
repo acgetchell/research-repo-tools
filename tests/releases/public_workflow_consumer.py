@@ -273,6 +273,7 @@ class RegistryProvider:
         self.files = {}
         self.requests = []
         self.history = []
+        self.dispatch_update = {}
         self.attempt_jobs = {}
         workflow = "publish-crates.yml" if cargo else "publish.yml"
         title = "Publish to crates.io" if cargo else "Publish to PyPI"
@@ -296,7 +297,7 @@ class RegistryProvider:
             runs = self.history if "event=workflow_dispatch" in endpoint else [dict(self.event.run, id=99, head_branch="v1.2.2"), self.event.run]
             return {"total_count": len(runs), "workflow_runs": runs}
         if endpoint == "actions/runs/301":
-            return self.history[0].copy()
+            return {**self.history[0], **self.dispatch_update}
         if endpoint == "actions/runs/301/artifacts?per_page=100&page=1":
             return {"total_count": len(self.recovery.artifacts), "artifacts": self.recovery.artifacts}
         return self.event.read(endpoint)
@@ -362,7 +363,7 @@ class RegistryProvider:
 
 @unittest.skipIf(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", "Git mutations disabled by local policy")
 class TestMaintainerWorkflow(unittest.TestCase):
-    def check_python_upload(self, deadline, run_id, attempt):
+    def check_python_upload(self, deadline, run_id, attempt, release_id):
         import runpy
 
         import yaml
@@ -374,6 +375,7 @@ class TestMaintainerWorkflow(unittest.TestCase):
         self.assertEqual(verify["outputs"]["upload-deadline-us"], "${{ steps.verify.outputs.upload-deadline-us }}")
         self.assertEqual(verify["outputs"]["published-run-id"], "${{ steps.verify.outputs.published_run_id }}")
         self.assertEqual(verify["outputs"]["published-run-attempt"], "${{ steps.verify.outputs.published_run_attempt }}")
+        self.assertEqual(verify["outputs"]["published-release-id"], "${{ steps.verify.outputs.published_release_id }}")
         verifier = next(step for step in verify["steps"] if step.get("id") == "verify")
         self.assertIn("--print-upload-deadline", verifier["run"])
         self.assertIn('--github-output "$GITHUB_OUTPUT"', verifier["run"])
@@ -381,17 +383,22 @@ class TestMaintainerWorkflow(unittest.TestCase):
         self.assertGreater(retained["with"]["retention-days"], 30)
         publish = jobs["publish"]
         self.assertEqual(publish["environment"]["name"], "pypi")
-        self.assertEqual(publish["permissions"], {"actions": "read", "id-token": "write"})
+        self.assertEqual(publish["permissions"], {"actions": "read", "contents": "read", "id-token": "write"})
         download, event, freshness, upload = publish["steps"]
         self.assertEqual(download["with"]["artifact-ids"], "${{ needs.verify.outputs.artifact-id }}")
         self.assertEqual(download["with"]["path"], "dist")
         self.assertTrue(upload["uses"].startswith("pypa/gh-action-pypi-publish@"))
         self.assertEqual(event["env"]["PUBLISHED_RUN_ID"], "${{ needs.verify.outputs.published-run-id }}")
         self.assertEqual(event["env"]["PUBLISHED_RUN_ATTEMPT"], "${{ needs.verify.outputs.published-run-attempt }}")
+        self.assertEqual(event["env"]["PUBLISHED_RELEASE_ID"], "${{ needs.verify.outputs.published-release-id }}")
         self.assertEqual(event["env"]["GH_TOKEN"], "${{ github.token }}")
         self.assertEqual(event["shell"], "python3 -I -S {0}")
         current = {"id": int(run_id), "run_attempt": 1, "event": "release", "status": "completed", "conclusion": "success"}
-        with tempfile.TemporaryDirectory() as work:
+        stable = {"id": int(release_id), "tag_name": TAG, "immutable": True, "draft": False, "prerelease": False}
+        selection = {"PUBLISHED_RUN_ID": run_id, "PUBLISHED_RUN_ATTEMPT": attempt, "PUBLISHED_RELEASE_ID": release_id}
+        run_command = ["gh", "api", f"repos/{REPOSITORY}/actions/runs/{run_id}?exclude_pull_requests=true"]
+        release_command = ["gh", "api", f"repos/{REPOSITORY}/releases/{release_id}"]
+        with tempfile.TemporaryDirectory() as work, patch.dict(os.environ, {**selection, "GITHUB_REF": f"refs/tags/{TAG}", "GITHUB_REPOSITORY": REPOSITORY}):
             gate = Path(work) / "gate.py"
             gate.write_bytes(event["run"].encode("utf-8"))
             for selected, selected_attempt, update, diagnostic in (
@@ -402,11 +409,11 @@ class TestMaintainerWorkflow(unittest.TestCase):
                 (run_id, "2", {}, "invalid original"),
                 ("1/attempts/1", attempt, {}, "invalid original"),
             ):
-                env = {"PUBLISHED_RUN_ID": selected, "PUBLISHED_RUN_ATTEMPT": selected_attempt, "GITHUB_REPOSITORY": REPOSITORY}
+                env = {"PUBLISHED_RUN_ID": selected, "PUBLISHED_RUN_ATTEMPT": selected_attempt}
                 with (
                     self.subTest(selected=selected, attempt=selected_attempt, update=update),
                     patch.dict(os.environ, env),
-                    patch("subprocess.check_output", return_value=deterministic_json({**current, **update})) as lookup,
+                    patch("subprocess.check_output", side_effect=[deterministic_json({**current, **update}), deterministic_json(stable)]) as lookup,
                 ):
                     if diagnostic:
                         with self.assertRaisesRegex(SystemExit, diagnostic):
@@ -415,8 +422,28 @@ class TestMaintainerWorkflow(unittest.TestCase):
                         runpy.run_path(str(gate))
                     if diagnostic == "invalid original":
                         lookup.assert_not_called()
+                    elif diagnostic:
+                        lookup.assert_called_once_with(run_command, timeout=30)
                     else:
-                        lookup.assert_called_once_with(["gh", "api", f"repos/{REPOSITORY}/actions/runs/{run_id}?exclude_pull_requests=true"], timeout=30)
+                        self.assertEqual([item.args[0] for item in lookup.call_args_list], [run_command, release_command])
+            for change in ({"prerelease": True}, {"immutable": False}, {"draft": True}, {"id": int(release_id) + 1}, {"tag_name": "v1.2.4"}):
+                with (
+                    self.subTest(release=change),
+                    patch("subprocess.check_output", side_effect=[deterministic_json(current), deterministic_json({**stable, **change})]),
+                    self.assertRaisesRegex(SystemExit, "stable, published immutable release"),
+                ):
+                    runpy.run_path(str(gate))
+            with (
+                patch(
+                    "subprocess.check_output", side_effect=[deterministic_json(current), subprocess.CalledProcessError(1, release_command, stderr=b"HTTP 404")]
+                ),
+                self.assertRaises(subprocess.CalledProcessError),
+            ):
+                runpy.run_path(str(gate))
+            with patch.dict(os.environ, {"PUBLISHED_RELEASE_ID": "../9"}), patch("subprocess.check_output") as lookup:
+                with self.assertRaisesRegex(SystemExit, "invalid original"):
+                    runpy.run_path(str(gate))
+                lookup.assert_not_called()
         self.assertEqual(freshness["env"]["UPLOAD_DEADLINE_US"], "${{ needs.verify.outputs.upload-deadline-us }}")
         self.assertEqual(freshness["shell"], "python3 -I -S {0}")
         for value, now, expected in ((str(deadline), deadline, 0), (str(deadline), deadline + 1, 1), ("", deadline, 1), ("1e99", deadline, 1)):
@@ -624,7 +651,18 @@ class TestMaintainerWorkflow(unittest.TestCase):
             self.assertIn("dispatch inputs differ", workflow("upload", TAG, "--approve", status=1))
             self.assertFalse(receipt.exists())
             registry.retain_dispatch_inputs(registry.requests[0]["inputs"])
-            self.assertIn("/actions/runs/301", workflow("upload", TAG, "--approve"))
+            with patch.dict(registry.history[0], status="in_progress"):
+                with patch.dict(registry.dispatch_update, run_attempt=2):
+                    self.assertIn("identity changed during receipt recovery", workflow("upload", TAG, "--approve", status=1))
+                    self.assertFalse(receipt.exists())
+                with patch.dict(registry.dispatch_update, status="completed", conclusion="success"):
+                    self.assertIn("inspect the completed registry run", workflow("upload", TAG, "--approve", status=1))
+                    self.assertEqual(receipt.read_bytes(), original_receipt)
+                receipt.unlink()
+                with patch.dict(registry.dispatch_update, status="waiting"):
+                    self.assertIn(
+                        f"Continue the existing registry deployment at https://github.com/{REPOSITORY}/actions/runs/301", workflow("upload", TAG, "--approve")
+                    )
             self.assertEqual(receipt.read_bytes(), original_receipt)
             self.assertEqual(len(registry.requests), 1)
             self.assertEqual(registry.files, {})
@@ -722,8 +760,15 @@ class TestMaintainerWorkflow(unittest.TestCase):
                     self.assertEqual(result.strip(), str(deadline))
                     selection = json.loads(request["inputs"]["proof"])
                     outputs = dict(line.split("=") for line in actions_output.read_bytes().decode("ascii").splitlines())
-                    self.assertEqual(outputs, {"published_run_id": str(selection["run"]), "published_run_attempt": str(selection["attempt"])})
-                    self.check_python_upload(deadline, outputs["published_run_id"], outputs["published_run_attempt"])
+                    self.assertEqual(
+                        outputs,
+                        {
+                            "published_run_id": str(selection["run"]),
+                            "published_run_attempt": str(selection["attempt"]),
+                            "published_release_id": str(target.release_id),
+                        },
+                    )
+                    self.check_python_upload(deadline, outputs["published_run_id"], outputs["published_run_attempt"], outputs["published_release_id"])
             # The protected registry backend now models one approved upload.
             registry.files.update(packages)
             workflow("verify", TAG, "--attempts", "1", "--interval", "0")

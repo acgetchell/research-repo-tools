@@ -327,7 +327,9 @@ def add_commands(release) -> None:
         if action in {"check-dispatch", "event-receipt"}:
             command.add_argument("--output", type=Path, required=action == "event-receipt")
             if action == "check-dispatch":
-                command.add_argument("--github-output", type=Path, help="export the authenticated release run ID and attempt for the approved Python upload")
+                command.add_argument(
+                    "--github-output", type=Path, help="export the authenticated release ID, event run ID and attempt for the approved Python upload"
+                )
                 command.add_argument(
                     "--print-upload-deadline",
                     action="store_true",

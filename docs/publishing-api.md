@@ -191,18 +191,21 @@ Release metadata uses the selected package alongside the repository's root chang
 
 The staged registry workflow requires a signing job and the `cargo-archive` or `python-distributions` guarantee for the configured package.
 For PyPI, obtain evidence that binds the wheel and sdist to `https://pypi.org` before tagging.
-The Python template passes the verified distribution artifact ID, upload deadline and original published-event
+The Python template passes the verified distribution artifact ID, upload deadline, GitHub release ID and original event
 run ID and attempt to the approved publisher. The workflow requests 31 days of distribution retention to cover GitHub's
 30-day approval window and the subsequent download. Repository and organization retention limits can shorten availability.
-After approval and download, the publisher uses read-only Actions access to confirm that the release event is still on its
-successful first attempt. The final verification step compares the runner's clock with the signed deadline, derived from the original
+After approval and download, the publisher uses read-only Actions and Contents access to confirm that the release event is still on its
+successful first attempt and that the original release ID still identifies a published, immutable, stable release for the dispatch tag.
+GitHub allows maintainers to change prerelease status after publication. [GitHub immutable releases](https://docs.github.com/en/code-security/concepts/supply-chain-security/immutable-releases#what-immutable-releases-protect)
+
+The final verification step compares the runner's clock with the signed deadline, derived from the original
 validation run's maximum age and the evidence artifact's expiration. If that check passes, the next step invokes the pinned PyPI publishing
 action with the retained distributions. That action initiates the registry upload.
 Standalone verification also supports signed source checks and separately approved Python destinations.
 [Verifying release evidence](VERIFYING_RELEASE_EVIDENCE.md)
 
 RRT's own release workflow verifies the separate distribution and signed main evidence artifacts and the tag-promotion attestation.
-After approval, it downloads the verified distributions by ID and rechecks the original published event before invoking the pinned publisher.
+After approval, it downloads the verified distributions by ID and rechecks both the original event and the live release before invoking the pinned publisher.
 
 Cargo consumers with a signed benchmark acquisition can configure it in `tooling/release-workflow.toml`.
 The event receipt binds the retained crate digest, and registry verification reproduces that crate alongside the signed benchmark evidence.

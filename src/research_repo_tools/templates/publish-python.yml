@@ -76,6 +76,7 @@ jobs:
     timeout-minutes: 30
     outputs:
       artifact-id: ${{ steps.distributions.outputs.artifact-id }}
+      published-release-id: ${{ steps.verify.outputs.published_release_id }}
       published-run-id: ${{ steps.verify.outputs.published_run_id }}
       published-run-attempt: ${{ steps.verify.outputs.published_run_attempt }}
       upload-deadline-us: ${{ steps.verify.outputs.upload-deadline-us }}
@@ -130,6 +131,7 @@ jobs:
       name: pypi
     permissions:
       actions: read
+      contents: read
       id-token: write # Exchange this job's identity for short-lived PyPI credentials.
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -140,6 +142,7 @@ jobs:
       - name: Recheck the approved release event
         env:
           GH_TOKEN: ${{ github.token }}
+          PUBLISHED_RELEASE_ID: ${{ needs.verify.outputs.published-release-id }}
           PUBLISHED_RUN_ID: ${{ needs.verify.outputs.published-run-id }}
           PUBLISHED_RUN_ATTEMPT: ${{ needs.verify.outputs.published-run-attempt }}
         shell: python3 -I -S {0}
@@ -150,13 +153,20 @@ jobs:
           import subprocess
 
           run_id = os.environ["PUBLISHED_RUN_ID"]
-          if not re.fullmatch(r"[1-9][0-9]{0,18}", run_id) or os.environ["PUBLISHED_RUN_ATTEMPT"] != "1":
+          release_id = os.environ["PUBLISHED_RELEASE_ID"]
+          if not all(re.fullmatch(r"[1-9][0-9]{0,18}", value) for value in (release_id, run_id)) or os.environ["PUBLISHED_RUN_ATTEMPT"] != "1":
               raise SystemExit("Missing or invalid original release event selection.")
-          endpoint = f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{run_id}?exclude_pull_requests=true"
+          repository = f"repos/{os.environ['GITHUB_REPOSITORY']}"
+          endpoint = f"{repository}/actions/runs/{run_id}?exclude_pull_requests=true"
           run = json.loads(subprocess.check_output(["gh", "api", endpoint], timeout=30))
           if (type(run["id"]) is not int or run["id"] != int(run_id) or type(run["run_attempt"]) is not int
                   or run["run_attempt"] != 1 or run["event"] != "release" or run["status"] != "completed" or run["conclusion"] != "success"):
               raise SystemExit("The selected release event is no longer the successful original attempt.")
+          release = json.loads(subprocess.check_output(["gh", "api", f"{repository}/releases/{release_id}"], timeout=30))
+          if (type(release.get("id")) is not int or release["id"] != int(release_id)
+                  or f"refs/tags/{release.get('tag_name')}" != os.environ["GITHUB_REF"]
+                  or release.get("draft") is not False or release.get("prerelease") is not False or release.get("immutable") is not True):
+              raise SystemExit("The selected release is no longer a stable, published immutable release for this tag.")
       - name: Require fresh signed evidence after approval
         env:
           UPLOAD_DEADLINE_US: ${{ needs.verify.outputs.upload-deadline-us }}

@@ -236,8 +236,8 @@ def benchmarks(settings: Config, target: ReleaseTarget, state: Path, config: dic
     _dispatch(settings, target, workflow, inputs, journal)
 
 
-def _recover_dispatch_receipt(target: ReleaseTarget, run: dict[str, Any], inputs: dict[str, Any]) -> None:
-    """Match the exact submitted inputs against the original run's immutable dispatch receipt."""
+def _recover_dispatch_receipt(target: ReleaseTarget, run: dict[str, Any], inputs: dict[str, Any]) -> dict[str, Any]:
+    """Match the immutable dispatch receipt and return the original attempt's current state."""
     identifier = run["id"]
     if run["run_attempt"] != 1:
         raise ValueError("ambiguous registry dispatch; restoring a missing receipt requires the original attempt")
@@ -260,11 +260,13 @@ def _recover_dispatch_receipt(target: ReleaseTarget, run: dict[str, Any], inputs
     if recorded != {"run": str(identifier), "attempt": "1", "inputs": inputs}:
         raise ValueError("the workflow's dispatch inputs differ from the retained request")
     current = _object(read(f"actions/runs/{identifier}"), "current registry dispatch")
-    if any(
-        current.get(key) != run.get(key)
-        for key in ("id", "run_attempt", "head_branch", "head_sha", "workflow_id", "event", "display_title", "status", "conclusion")
-    ) or any(_object(current.get(repo), repo).get(key) != run[repo][key] for repo in ("repository", "head_repository") for key in ("id", "full_name")):
+    if (
+        any(_integer(current.get(key), key) != run[key] for key in ("id", "run_attempt", "workflow_id"))
+        or any(current.get(key) != run[key] for key in ("head_branch", "head_sha", "event", "display_title"))
+        or any(_object(current.get(repo), repo).get(key) != run[repo][key] for repo in ("repository", "head_repository") for key in ("id", "full_name"))
+    ):
         raise ValueError("registry dispatch identity changed during receipt recovery")
+    return current
 
 
 def _registry_inputs(policy: PublishedEventPolicy, tag: str, state: Path, transfer: bytes, selected: PublishedEventSelection) -> dict[str, str]:
@@ -312,7 +314,7 @@ def upload(settings: Config, target: ReleaseTarget, state: Path, *, failed_run: 
         if saved.get("ref") != target.tag or saved_inputs.get("tag") != target.tag or saved_inputs.get("transfer") != transfer.decode():
             raise ValueError("registry run differs from the retained dispatch request or provider run ID")
         if not receipt.exists():
-            _recover_dispatch_receipt(target, history[-1], saved_inputs)
+            history[-1] = _recover_dispatch_receipt(target, history[-1], saved_inputs)
             _retain(receipt, expected)
         if _read(receipt, 1024) != expected:
             raise ValueError("registry run differs from the retained dispatch request or provider run ID")
@@ -321,7 +323,7 @@ def upload(settings: Config, target: ReleaseTarget, state: Path, *, failed_run: 
             url = f"https://github.com/{target.repository}/actions/runs/{latest['id']}"
             if latest["run_attempt"] != 1:
                 raise ValueError(f"registry dispatch was rerun; reconcile the original deployment before approval: {url}")
-            if latest.get("status") not in {"requested", "queued", "pending", "waiting", "in_progress"}:
+            if latest.get("status") not in {"requested", "queued", "pending", "waiting", "in_progress"} or latest.get("conclusion") is not None:
                 raise ValueError(f"inspect the completed registry run and registry before retrying: {url}")
             proof = saved_inputs.get("proof")
             if not isinstance(proof, str):
@@ -477,8 +479,8 @@ def _verify_hosted(settings: Config, args: argparse.Namespace) -> int | None:
     if args.github_output is not None:
         if args.output is None or args.github_output.resolve().is_relative_to(args.output.resolve()) or not args.github_output.is_file():
             raise ValueError("the Actions command file must exist outside the verified Python distributions")
-        if selection.run >= 10**19:
-            raise ValueError("published release run ID exceeds the Actions output limit")
+        if max(selection.run, target.release_id) >= 10**19:
+            raise ValueError("published release or run ID exceeds the Actions output limit")
     deadline = None
     if args.print_upload_deadline:
         from research_repo_tools.release_evidence import _verified_upload_deadline
@@ -499,6 +501,6 @@ def _verify_hosted(settings: Config, args: argparse.Namespace) -> int | None:
     if args.github_output is not None:
         from research_repo_tools.ci import export_environment
 
-        values = {"published_run_id": str(selection.run), "published_run_attempt": str(selection.attempt)}
+        values = {"published_run_id": str(selection.run), "published_run_attempt": str(selection.attempt), "published_release_id": str(target.release_id)}
         export_environment(args.github_output, tuple(values), environment=values)
     return deadline

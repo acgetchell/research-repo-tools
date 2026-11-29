@@ -68,7 +68,7 @@ class _SimpleLinks(HTMLParser):
     def handle_endtag(self, tag: str) -> None:
         if tag == "a" and self.anchor is not None:
             anchor, self.anchor = self.anchor, None
-            if "href" not in anchor and not self.filename.strip().endswith(".whl"):
+            if not self.filename.strip().endswith(".whl"):
                 return
             href = string(anchor.get("href"), "Simple artifact link")
             self.links.append((self.filename, href, {}, None, "data-yanked" in anchor))

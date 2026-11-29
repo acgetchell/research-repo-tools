@@ -683,7 +683,7 @@ class TestSources(unittest.TestCase):
         page = source.url + "/sample-pkg/"
         filename = PYTHON_URL.rsplit("/", 1)[1]
         wheel = f'<a href="{PYTHON_URL}#sha256={DIGEST.upper()}">{filename}</a>'
-        self.provider.responses[page] = ('<a id="top"></a><a id="intro">Introduction</a>' + wheel).encode()
+        self.provider.responses[page] = ('<a id="top"></a><a id="intro">Introduction</a><a href="">Back to top</a>' + wheel).encode()
         (artifact,) = verify_source(source, provider=self.provider).artifacts
         self.assertEqual((artifact.filename, artifact.sha256, artifact.size), (filename, DIGEST, None))
         for malformed in (f"<a>{filename}</a>", f'<a href="">{filename}</a>'):
@@ -1665,16 +1665,20 @@ class TestSourceWorkflows(unittest.TestCase):
         environment.mkdir()
         (environment / "pyvenv.cfg").write_bytes(b"original")
         caches = [Path(".uv-cache"), Path("tooling/semgrep/.uv-cache"), Path(".research-repo-tools")]
-        for relative in caches:
-            cache = self.root / relative
-            cache.mkdir(parents=True)
-            link = cache / "linked-environment"
+        cache_links = [self.root / relative / "linked-environment" for relative in caches]
+        for link in cache_links:
+            link.parent.mkdir(parents=True)
             if os.name == "nt":
                 subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(environment)], check=True, capture_output=True, timeout=30)
-                self.assertTrue(link.is_junction())
             else:
                 link.symlink_to(environment, target_is_directory=True)
-                self.assertTrue(link.is_symlink())
+
+        def assert_cache_links() -> None:
+            for link in cache_links:
+                self.assertTrue(link.is_junction() if os.name == "nt" else link.is_symlink(), link)
+                self.assertTrue(link.samefile(environment), link)
+
+        assert_cache_links()
         before = self.snapshot()
         arguments = ["--root", str(self.root), "deps", "update-python", "--all-projects", "--adopt-supplier", "tooling"]
 
@@ -1737,6 +1741,7 @@ class TestSourceWorkflows(unittest.TestCase):
             self.assertIn("installed bytes differ", errors.getvalue())
             self.assertEqual(self.provider.calls.count(narrowed_api), 1)
             self.assertEqual(self.snapshot(), before)
+            assert_cache_links()
             installed.side_effect = original_install
             with (
                 patch.object(registry, "_json", side_effect=lambda url: json.loads(self.provider.read(url))),
