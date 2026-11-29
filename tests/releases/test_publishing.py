@@ -296,8 +296,32 @@ def test_registry_cli_blocks_existing_versions_and_unavailable_evidence(consumer
         cli.run(args, settings)
 
 
+def test_registry_verification_excludes_the_rendered_benchmark_from_python_distributions(consumer, monkeypatch):
+    from unittest.mock import Mock
+
+    from research_repo_tools import registry, release_workflow
+
+    settings, _, _ = consumer
+    tooling = settings.root / "tooling"
+    tooling.mkdir()
+    (tooling / "release-workflow.toml").write_bytes(
+        b'schema=1\nbenchmark-asset="{package}-{version}-benchmarks.tar.gz"\nbenchmark-workflow="release-benchmarks.yml"\n'
+    )
+    target = assets.ReleaseTarget("example/project", "v1.2.3", 9, SHA)
+    distributions = {"sample-1.2.3.tar.gz": "a" * 64, "sample-1.2.3-py3-none-any.whl": "b" * 64}
+    inventory = {**distributions, "sample-1.2.3-benchmarks.tar.gz": "c" * 64}
+    monkeypatch.setattr(release_workflow, "_published", lambda *_: inventory)
+    monkeypatch.setattr(release_workflow, "verify_publication", lambda *args, **kwargs: None)
+    verify = Mock()
+    monkeypatch.setattr(registry, "verify_published_distributions", verify)
+    release_workflow._verify(settings, target, settings.root, attempts=1, interval=0)
+    verify.assert_called_once_with("sample", "1.2.3", distributions)
+
+
 def test_workflow_template_keeps_authentication_and_native_upload_in_approved_job():
     import yaml
+
+    from research_repo_tools.published_event import _render_asset_name
 
     data = yaml.safe_load(changelog.template("publish-crates.yml", owner="example", repository="project"))
     assert data[True]["release"] == {"types": ["published"]}
@@ -313,6 +337,7 @@ def test_workflow_template_keeps_authentication_and_native_upload_in_approved_jo
     event_policy = next(example for example in examples if "display-title" in example)
     benchmark = next(example for example in examples if "benchmark-workflow" in example)
     assert event_policy["benchmark-asset"] == benchmark["benchmark-asset"]
+    assert _render_asset_name(benchmark["benchmark-asset"], "example", "v1.2.3") == "example-1.2.3-benchmarks.tar.gz"
     job = event_policy["jobs"][0]
     assert job["name"] == "published-release" and job["runner-labels"] == [receipt["runs-on"]]
     assert set(job["steps"]) <= {step.get("name") for step in receipt["steps"]}

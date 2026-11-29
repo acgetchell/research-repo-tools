@@ -14,6 +14,7 @@ from research_repo_tools.dependency_sources import Artifact, IndexedRelease, Sou
 from research_repo_tools.evidence import _load_json
 
 _LIMIT = 1024 * 1024
+_SIMPLE_ACCEPT = "application/vnd.pypi.simple.v1+json, application/vnd.pypi.simple.v1+html;q=0.9, text/html;q=0.8"
 
 
 def _api_minor_version(value: object) -> int:
@@ -66,7 +67,7 @@ class _SimpleLinks(HTMLParser):
 def index_wheels(source: IndexedRelease, provider: SourceProvider | None) -> tuple[Artifact, ...]:
     """Authenticate wheel names, origins and hashes on the selected project's Simple page."""
     page = f"{source.url}/{source.package}/"
-    payload = read_custom_index(page, limit=_LIMIT, metadata=False) if provider is None else provider.read(page)
+    payload = read_custom_index(page, limit=_LIMIT, metadata=True, metadata_accept=_SIMPLE_ACCEPT) if provider is None else provider.read(page)
     if not isinstance(payload, bytes) or len(payload) > _LIMIT:
         raise ValueError("Simple index metadata exceeds its byte limit")
     size_required = False

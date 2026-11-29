@@ -207,19 +207,23 @@ The event receipt binds the retained crate digest, and registry verification rep
 
 ```toml
 schema = 1
-benchmark-asset = "example-{tag}-benchmarks.tar.gz"
+benchmark-asset = "{package}-{version}-benchmarks.tar.gz"
 benchmark-workflow = "release-benchmarks.yml"
 ```
 
 The optional keys `native-policy`, `draft-receipt-policy` and `event-policy` select repository-relative
 policy files. Both `just release-evidence` and the tag guard use `native-policy`, which defaults to
 `tooling/release-evidence.toml`. An explicit policy path passed to `release evidence accept` must identify that configured file.
-The benchmark workflow receives the reviewed tag, staging transfer and digest. Set
-`RRT_RELEASE_ACQUISITION` to the absolute directory holding the original `run.json`, `evidence.json`,
-`policy.json`, `publication.json`, `acquisition.sha256` and `publication.sha256`. The default
-is `../release-handoffs/OWNER/REPOSITORY/TAG/acquisition`. Run `just release-status` to see the exact
-commit-specific directory, including its portable spelling for Windows-reserved names. The handoff contains the
-native selection, staging journal, completed transfer and reviewed SHA-256. Keep that directory for retries.
+The benchmark workflow receives the reviewed tag, staging transfer and digest. For package `example` at `v1.2.3`,
+the sample stages `example-1.2.3-benchmarks.tar.gz`. Use `{tag}` to include the leading `v` in the filename.
+
+Run `just release-status` to see the commit-specific handoff directory. It holds the native selection, staging journal,
+completed transfer and reviewed SHA-256. Keep it for retries. To find the default acquisition directory, replace the final
+commit component in the printed path with `acquisition`, preserving the displayed owner and repository spelling.
+For example, a handoff under `../release-handoffs/example/library/v1.2.3/COMMIT` reads its original acquisition from
+`../release-handoffs/example/library/v1.2.3/acquisition`. To override this location, set `RRT_RELEASE_ACQUISITION`
+to the absolute directory holding the original `run.json`, `evidence.json`, `policy.json`, `publication.json`,
+`acquisition.sha256` and `publication.sha256`.
 
 Registry and benchmark dispatches send the transfer and its verification data as workflow inputs. If the
 serialized inputs exceed GitHub's 65,535-character limit, the command stops before recording
@@ -253,7 +257,7 @@ workflow-name = "Publish to crates.io"
 display-title = "Verify published release {tag} (release {release_id})"
 artifact-prefix = "published-release"
 receipt-member = "published-release.json"
-benchmark-asset = "example-{tag}-benchmarks.tar.gz"
+benchmark-asset = "{package}-{version}-benchmarks.tar.gz"
 acceptance-asset = "acceptance.json"
 policy-asset = "policy.json"
 

@@ -270,6 +270,7 @@ class RegistryProvider:
         self.files = {}
         self.requests = []
         self.history = []
+        self.attempt_jobs = {}
         workflow = "publish-crates.yml" if cargo else "publish.yml"
         title = "Publish to crates.io" if cargo else "Publish to PyPI"
         self.event = ReceiptProvider(
@@ -285,6 +286,9 @@ class RegistryProvider:
 
     def workflow(self, endpoint, *, repository):
         assert repository == REPOSITORY
+        if endpoint in self.attempt_jobs:
+            jobs = self.attempt_jobs[endpoint]
+            return {"total_count": len(jobs), "jobs": jobs}
         if "/runs?event=" in endpoint:
             runs = self.history if "event=workflow_dispatch" in endpoint else [self.event.run]
             return {"total_count": len(runs), "workflow_runs": runs}
@@ -307,22 +311,25 @@ class RegistryProvider:
         ]
         request = json.loads(input)
         assert request["ref"] == self.target.tag and request["inputs"]["tag"] == self.target.tag
+        run_id = 301 + len(self.requests)
         self.requests.append(request)
-        self.retain_dispatch_inputs(request["inputs"])
+        self.retain_dispatch_inputs(request["inputs"], run_id)
         self.history.append(
             dict(
                 self.event.run,
-                id=301,
+                id=run_id,
                 status="waiting",
                 conclusion=None,
                 event="workflow_dispatch",
                 display_title=f"Publish {TAG} to {'crates.io' if self.cargo else 'PyPI'}",
             )
         )
-        return subprocess.CompletedProcess(arguments, 0, b'{"workflow_run_id":301}', b"")
+        return subprocess.CompletedProcess(arguments, 0, deterministic_json({"workflow_run_id": run_id}), b"")
 
-    def retain_dispatch_inputs(self, inputs):
-        self.recovery.retain({"registry-dispatch.json": deterministic_json({"inputs": inputs, "run": "301", "attempt": "1"})})
+    def retain_dispatch_inputs(self, inputs, run_id=301):
+        self.recovery.artifact["name"] = f"registry-dispatch-{run_id}-1"
+        self.recovery.artifact["workflow_run"]["id"] = run_id
+        self.recovery.retain({"registry-dispatch.json": deterministic_json({"inputs": inputs, "run": str(run_id), "attempt": "1"})})
 
     def registry(self, url, *, limit):
         if self.tool_files:
@@ -579,6 +586,12 @@ class TestMaintainerWorkflow(unittest.TestCase):
             with patch.dict(os.environ, env):
                 workflow("event-receipt", "--output", str(event_receipt))
             registry.event.retain({"published-release.json": event_receipt.read_bytes()})
+            if not cargo:
+                incomplete = {key: value for key, value in registry.event.artifact.items() if key != "digest"}
+                with patch.object(registry.event, "artifacts", [incomplete]):
+                    self.assertIn("invalid published event artifact SHA-256", workflow("upload", TAG, "--approve", status=1))
+                self.assertFalse((state / "dispatch.json").exists())
+                self.assertEqual(registry.requests, [])
             workflow("upload", TAG, "--approve")
             self.assertEqual(len(registry.requests), 1)
             self.assertIn("/actions/runs/301", workflow("upload", TAG, "--approve"))
@@ -597,11 +610,43 @@ class TestMaintainerWorkflow(unittest.TestCase):
             self.assertEqual(receipt.read_bytes(), original_receipt)
             self.assertEqual(len(registry.requests), 1)
             self.assertEqual(registry.files, {})
-            request = registry.requests[0]
+            if not cargo:
+                registry.history[0].update(run_attempt=2, status="completed", conclusion="failure")
+                for attempt in (1, 2):
+                    endpoint = f"actions/runs/301/attempts/{attempt}/jobs?per_page=100&page=1"
+                    registry.attempt_jobs[endpoint] = [
+                        {"name": "verify", "run_id": 301, "run_attempt": attempt, "status": "completed", "conclusion": "failure"},
+                        {"name": "publish", "run_id": 301, "run_attempt": attempt, "status": "completed", "conclusion": "skipped"},
+                    ]
+                for attempt, index in ((1, 0), (2, 1)):
+                    job = registry.attempt_jobs[f"actions/runs/301/attempts/{attempt}/jobs?per_page=100&page=1"][index]
+                    required = job.pop("conclusion")
+                    with self.subTest(attempt=attempt, job=job["name"]):
+                        self.assertIn(
+                            f"{job['name']} job with conclusion {required} in run 301 attempt {attempt}",
+                            workflow("upload", TAG, "301", "--approve", status=1),
+                        )
+                        self.assertEqual(len(registry.requests), 1)
+                        self.assertFalse((state / "dispatch-after-301.json").exists())
+                    job["conclusion"] = required
+                first_job = registry.attempt_jobs["actions/runs/301/attempts/1/jobs?per_page=100&page=1"][0]
+                with patch.dict(first_job, run_attempt=True):
+                    self.assertIn("job attempt must be a positive integer", workflow("upload", TAG, "301", "--approve", status=1))
+                    self.assertFalse((state / "dispatch-after-301.json").exists())
+                self.assertIn("/actions/runs/302", workflow("upload", TAG, "301", "--approve"))
+                self.assertEqual(registry.requests[1], registry.requests[0])
+                self.assertEqual(json.loads((state / "dispatch-after-301.run.json").read_bytes())["run"], 302)
+            request = registry.requests[-1]
             self.assertEqual(request["inputs"]["transfer"].encode(), transfer)
             dispatch_file = work / "dispatch.json"
             dispatch_file.write_bytes(deterministic_json({"inputs": request["inputs"]}))
-            with patch.dict(os.environ, {**env, "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_EVENT_PATH": str(dispatch_file), "GITHUB_RUN_ID": "301"}):
+            dispatch_env = {
+                **env,
+                "GITHUB_EVENT_NAME": "workflow_dispatch",
+                "GITHUB_EVENT_PATH": str(dispatch_file),
+                "GITHUB_RUN_ID": str(registry.history[-1]["id"]),
+            }
+            with patch.dict(os.environ, dispatch_env):
                 actions_output = work / "actions-output"
                 actions_output.write_bytes(b"")
                 options = (
@@ -665,7 +710,7 @@ class TestMaintainerWorkflow(unittest.TestCase):
             registry.files.update(packages)
             workflow("verify", TAG, "--attempts", "1", "--interval", "0")
             self.assertIn("Verified the published", workflow("upload", TAG, "--approve"))
-            self.assertEqual(len(registry.requests), 1)
+            self.assertEqual(len(registry.requests), 1 if cargo else 2)
             name = next(iter(packages))
             registry.files[name] += b"changed bytes"
             self.assertIn("differ" if not cargo else "SHA-256", workflow("verify", TAG, "--attempts", "1", "--interval", "0", status=1))

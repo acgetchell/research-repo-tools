@@ -301,6 +301,17 @@ class TestReleaseStaging(unittest.TestCase):
             _dispatch(settings, self.target, "publish.yml", {"tag": TAG}, self.journal)
         self.assertEqual(json.loads(self.journal.with_suffix(".run.json").read_bytes())["run"], 31)
 
+    def test_rejected_dispatch_preserves_the_response_status_and_request_for_reconciliation(self):
+        from research_repo_tools.registry_dispatch import _dispatch
+
+        settings = config.parse({}, root=self.root)
+        rejection = subprocess.CalledProcessError(1, ["gh", "api"], stderr=b"gh: Bad credentials (HTTP 401)")
+        with patch("research_repo_tools.registry_dispatch.run_command_bytes", side_effect=rejection):
+            with self.assertRaisesRegex(ValueError, "HTTP 401"):
+                _dispatch(settings, self.target, "publish.yml", {"tag": TAG}, self.journal)
+        self.assertEqual(json.loads(self.journal.read_bytes()), {"ref": TAG, "inputs": {"tag": TAG}})
+        self.assertFalse(self.journal.with_suffix(".run.json").exists())
+
     def test_oversize_dispatch_stops_before_claiming_the_journal(self):
         from research_repo_tools.registry_dispatch import _dispatch
 

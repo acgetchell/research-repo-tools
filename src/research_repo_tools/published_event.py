@@ -84,7 +84,7 @@ class PublishedEventPolicy:
             raise ValueError("invalid published-event display title")
         for name in (self.acceptance_asset, self.policy_asset, self.benchmark_asset):
             if name is not None:
-                _asset(name, "package", "v1.0.0")
+                _render_asset_name(name, "package", "v1.0.0")
 
 
 def _filename(name: str) -> str:
@@ -93,7 +93,7 @@ def _filename(name: str) -> str:
     return relative_path(name)
 
 
-def _asset(template: str, package: str, tag: str) -> str:
+def _render_asset_name(template: str, package: str, tag: str) -> str:
     return _filename(template.replace("{package}", package).replace("{tag}", tag).replace("{version}", tag.removeprefix("v")))
 
 
@@ -244,7 +244,7 @@ def _verified_candidate_event(
     receipt, recheck_event = _receive_event(event_policy, target, selection, read)
     crate = f"{package}-{target.tag.removeprefix('v')}.crate"
     accepted_name, policy_name, benchmark_name = (
-        _asset(name, package, target.tag) for name in (event_policy.acceptance_asset, event_policy.policy_asset, event_policy.benchmark_asset)
+        _render_asset_name(name, package, target.tag) for name in (event_policy.acceptance_asset, event_policy.policy_asset, event_policy.benchmark_asset)
     )
     digests = {name: digest for name, _, _, digest in release.assets}
     names = {crate, accepted_name, policy_name, benchmark_name}

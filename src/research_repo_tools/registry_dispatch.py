@@ -94,7 +94,7 @@ def _selection(policy: PublishedEventPolicy, target: ReleaseTarget) -> Published
     if len(matches) != 1:
         raise ValueError("expected one original published-event receipt artifact")
     artifact = matches[0]
-    selected = PublishedEventSelection(run, attempt, _integer(artifact.get("id"), "artifact ID"), artifact["digest"])
+    selected = _event_selection({"run": run, "attempt": attempt, "artifact": artifact.get("id"), "digest": artifact.get("digest")})
     verify_published_event(policy, target, selected, read)
     return selected
 
@@ -133,12 +133,15 @@ def _retryable(target: ReleaseTarget, history: list[dict[str, Any]], failed_run:
             raise ValueError("inspect the existing registry run before attempting another dispatch")
         for attempt in range(1, run["run_attempt"] + 1):
             jobs = read_pages(read, f"actions/runs/{run['id']}/attempts/{attempt}/jobs", "jobs")
-            if any((job.get("run_id"), job.get("run_attempt"), job.get("status")) != (run["id"], attempt, "completed") for job in jobs):
+            if any(
+                (_integer(job.get("run_id"), "job run ID"), _integer(job.get("run_attempt"), "job attempt"), job.get("status"))
+                != (run["id"], attempt, "completed")
+                for job in jobs
+            ):
                 raise ValueError("incomplete registry dispatch job history")
-            if [j["conclusion"] for j in jobs if j.get("name") == "verify"] != ["failure"] or [j["conclusion"] for j in jobs if j.get("name") == "publish"] != [
-                "skipped"
-            ]:
-                raise ValueError("registry recovery requires failed verification and a skipped publisher")
+            for name, required in (("verify", "failure"), ("publish", "skipped")):
+                if [job.get("conclusion") for job in jobs if job.get("name") == name] != [required]:
+                    raise ValueError(f"registry recovery requires exactly one {name} job with conclusion {required} in run {run['id']} attempt {attempt}")
 
 
 def _dispatch(settings: Config, target: ReleaseTarget, workflow: str, inputs: dict[str, str], journal: Path) -> None:
@@ -174,7 +177,10 @@ def _dispatch(settings: Config, target: ReleaseTarget, workflow: str, inputs: di
         journal.unlink()
         raise
     except (subprocess.SubprocessError, OSError) as error:
-        raise ValueError(f"dispatch outcome is uncertain; inspect the original workflow run before retrying the request at {journal}: {error}") from error
+        from research_repo_tools._diagnostics import format_exception_diagnostics, workflow_diagnostic
+
+        diagnostic = workflow_diagnostic(format_exception_diagnostics(error), single_line=True)
+        raise ValueError(f"dispatch outcome is uncertain; inspect the original workflow run before retrying the request at {journal}: {diagnostic}") from error
     try:
         document = _object(parse_release_json(response.stdout), "workflow dispatch response")
         run = _integer(document.get("workflow_run_id"), "dispatched workflow run ID")

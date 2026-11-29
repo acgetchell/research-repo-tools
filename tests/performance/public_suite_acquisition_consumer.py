@@ -3367,6 +3367,11 @@ sys.exit(status)
                 files = release_workflow._benchmark_files(settings, state, "fixture-{tag}.tar.gz", tag)
                 self.assertEqual(set(files), {"policy.json", "acceptance.json", f"fixture-{tag}.tar.gz"})
                 self.assertEqual(hashlib.sha256(files[f"fixture-{tag}.tar.gz"]).hexdigest(), json.loads(accepted)["archive_sha256"])
+                configured = "{package}-{version}-benchmarks.tar.gz"
+                rendered = f"{native.package}-{tag.removeprefix('v')}-benchmarks.tar.gz"
+                versioned_files = release_workflow._benchmark_files(settings, state, configured, tag)
+                self.assertEqual(set(versioned_files), {"policy.json", "acceptance.json", rendered})
+                self.assertEqual(versioned_files[rendered], files[f"fixture-{tag}.tar.gz"])
                 reviewed_digest = state / "reviewed.sha256"
                 reviewed_digest.write_bytes(b"original transfer digest\n")
                 renamed = release_workflow._benchmark_files(settings, state, reviewed_digest.name, tag)

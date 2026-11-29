@@ -9,6 +9,7 @@ lazy from research_repo_tools.config import Config
 lazy from research_repo_tools.evidence import _digest, sha256
 lazy from research_repo_tools.files import _publish_new_file
 lazy from research_repo_tools.process import run_git_command
+lazy from research_repo_tools.published_event import _render_asset_name
 lazy from research_repo_tools.release_assets import ReleaseTarget, _read_target, _stable_tag, require_release_checkout, serialize_release_target
 lazy from research_repo_tools.release_metadata import configured_metadata_policy, read_package_info
 lazy from research_repo_tools.release_policy import relative_path
@@ -142,8 +143,8 @@ def _benchmark_files(settings: Config, state: Path, name: str, tag: str) -> dict
     from research_repo_tools.publication import publish_publication
 
     owner = _owner(state)
-    name = relative_path(name.replace("{tag}", tag))
-    if "/" in name or name.casefold() in {"policy.json", "acceptance.json", "run.json", "evidence.json"}:
+    name = _render_asset_name(name, _settings(settings).package, tag)
+    if name.casefold() in {"policy.json", "acceptance.json", "run.json", "evidence.json"}:
         raise ValueError("benchmark asset must be a distinct filename")
     for source in ("run.json", "evidence.json"):
         _retain(state / source, _read(owner / source, 256 << 20))
@@ -251,7 +252,8 @@ def _verify(settings: Config, target: ReleaseTarget, state: Path, *, attempts: i
     hashes = _published(settings, target, state)
     verify_publication(settings, target.tag, target=target, require_crate_asset=publishing.registry == "crates-io", attempts=attempts, interval=interval)
     if publishing.registry == "pypi":
-        benchmark = _configuration(settings).get("benchmark-asset", "").replace("{tag}", target.tag)
+        template = _configuration(settings).get("benchmark-asset")
+        benchmark = _render_asset_name(template, publishing.package, target.tag) if template is not None else None
         distributions = {name: digest for name, digest in hashes.items() if name.endswith((".whl", ".tar.gz")) and name != benchmark}
         verify_published_distributions(publishing.package, target.tag[1:], distributions)
 

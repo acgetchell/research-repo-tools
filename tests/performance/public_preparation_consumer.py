@@ -157,13 +157,20 @@ class TestPreparation(unittest.TestCase):
             )
             metadata = f'<a href="{url}#sha256={digest}">{filename}</a>'.encode()
             environment = {key: value for key, value in os.environ.items() if not key.upper().startswith("UV_")}
-            with (
-                patch.dict(os.environ, environment, clear=True),
-                patch("research_repo_tools.dependency_indexes.read_custom_index", return_value=metadata) as lookup,
-            ):
+            with patch.dict(os.environ, environment, clear=True), patch("research_repo_tools._registry_requests._OPENER.open") as lookup:
+                page = index + "/torch/"
+                response = lookup.return_value.__enter__.return_value
+                response.status, response.url = 200, page
+                response.read.return_value = metadata
                 self.assertEqual(main(["--root", str(root), "performance", "prepare", "release.toml", "--release-intent"]), 0)
                 self.assertEqual(load_preparation(root, settings).current_revision, CURRENT)
-                lookup.assert_called_once_with(index + "/torch/", limit=1024 * 1024, metadata=False)
+                lookup.assert_called_once()
+                (request,) = lookup.call_args.args
+                self.assertEqual((request.get_method(), request.full_url), ("GET", page))
+                self.assertEqual(
+                    request.get_header("Accept"), "application/vnd.pypi.simple.v1+json, application/vnd.pypi.simple.v1+html;q=0.9, text/html;q=0.8"
+                )
+                response.read.assert_called_once_with(1024 * 1024 + 1)
 
     def test_suite_selection_enforces_active_floors_with_availability_boundaries(self):
         with tempfile.TemporaryDirectory() as temporary:

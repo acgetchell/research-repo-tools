@@ -152,6 +152,24 @@ when its ID matches GitHub's saved response to the original request. If the resp
 retain its dispatch inputs, then repeat the same command. It compares every input with the request journal and restores the run ID without
 another dispatch. Preserve conflicting receipts or inputs for reconciliation. A matching registry checksum resumes [final verification](RELEASING.md#7-verify-the-published-package).
 
+### Retry a rejected dispatch
+
+If GitHub explicitly rejected the workflow dispatch before creating a run (for example, HTTP 401 for an expired credential),
+save the response, correct its cause, and recheck the workflow history for the exact tag and commit. For a registry dispatch, also confirm the
+version is absent. Coordinate with other publishers before moving the request. Keep the claim in place for timeouts, lost responses, an existing
+run receipt, or any uncertainty about whether GitHub accepted the request.
+
+For a confirmed rejection with no new run or receipt, set `REQUEST` to the original journal path printed by the failed command.
+Archive that single request in a new directory beside it. Keep the reviewed transfer and all earlier run receipts in place.
+
+```bash
+test -f "$REQUEST" && test ! -e "${REQUEST%.json}.run.json" && \
+  REJECTED=$(mktemp -d "$(dirname "$REQUEST")/rejected-dispatch.XXXXXX") && \
+  mv "$REQUEST" "$REJECTED/"
+```
+
+After the move succeeds, repeat the same dispatch command with its original arguments. The archived request and saved response document the rejected attempt.
+
 ## Recover downstream verification
 
 Check the immutable release, registry version and each package checksum with `just release-verify "$TAG"`.
