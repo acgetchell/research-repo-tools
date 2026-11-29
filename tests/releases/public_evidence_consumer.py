@@ -708,6 +708,15 @@ class TestEvidenceInterfaces(unittest.TestCase):
             override_policy.write_bytes(original_policy)
             accept = cli.parser().parse_args(["release", "evidence", "accept", "tooling/custom.toml"])
 
+            def reserve_destination(endpoint, **kwargs):
+                directory.mkdir(exist_ok=True)
+                return provider.read(endpoint)
+
+            with patch("research_repo_tools.release_validation.api", side_effect=reserve_destination), self.assertRaisesRegex(ValueError, "selection.json"):
+                cli.run(accept, settings)
+            self.assertEqual(list(directory.iterdir()), [])
+            directory.rmdir()
+
             def competing_rename(candidate, destination):
                 self.assertEqual(destination, directory)
                 shutil.copytree(candidate, destination, ignore=omitted)
@@ -1703,7 +1712,14 @@ class TestPythonDistributionEvidence(unittest.TestCase):
             self.assertEqual((directory / "42.zip").read_bytes(), provider.payload)
 
     def test_explicit_python_identity_preserves_cargo_and_virtual_workspace_defaults(self):
+        from research_repo_tools.release_metadata import package_version_reference
+
         (self.root / "pyproject.toml").write_bytes(b'[project]\nname="Example.App"\nversion="1.2.3"\n')
+        info = read_package_info(self.root)
+        self.assertEqual(package_version_reference(self.root, info), (self.root / "pyproject.toml", 3))
+        with self.assertRaises(FileNotFoundError) as missing:
+            package_version_reference(self.root, info, kind="cargo")
+        self.assertEqual(Path(missing.exception.filename), self.root / "Cargo.toml")
         for cargo, expected in (
             (b'[workspace]\nmembers=[]\n[workspace.package]\nversion="9.8.7"\n', PackageInfo(None, "9.8.7")),
             (b'[package]\nname="rust-package"\nversion="9.8.7"\n', PackageInfo("rust-package", "9.8.7")),
@@ -1761,10 +1777,11 @@ class TestPythonDistributionEvidence(unittest.TestCase):
                 read_package_info(package, kind=kind, checkout=self.root)
 
     def test_selected_package_manifest_stays_inside_the_supplied_checkout(self):
-        checkout = self.root / "checkout"
+        fixture = self.root / "literal %SystemRoot%"
+        checkout = fixture / "checkout"
         package = checkout / "package"
-        outside = self.root / "outside"
-        spelling = self.root / "checkout-alias"
+        outside = fixture / "outside"
+        spelling = fixture / "checkout-alias"
         package.mkdir(parents=True)
         outside.mkdir()
         for source in (package, outside):
@@ -1772,11 +1789,19 @@ class TestPythonDistributionEvidence(unittest.TestCase):
             (source / "pyproject.toml").write_bytes(b'[project]\nname="example"\nversion="1.2.3"\n')
         for link, target in ((spelling, checkout), (checkout / "escaped", outside)):
             if os.name == "nt":
-                subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(target)], check=True, capture_output=True, timeout=30)
+                # Only the fixture's fixed relative names pass through cmd.exe.
+                subprocess.run(
+                    ["cmd.exe", "/d", "/c", "mklink", "/J", link.name, os.path.relpath(target, link.parent)],
+                    cwd=link.parent,
+                    check=True,
+                    capture_output=True,
+                    timeout=30,
+                )
+                self.assertTrue(link.is_junction())
             else:
                 link.symlink_to(target, target_is_directory=True)
             self.assertTrue(link.samefile(target))
-        with contextlib.chdir(self.root):
+        with contextlib.chdir(fixture):
             for kind in ("cargo", "python"):
                 with self.subTest(kind=kind):
                     self.assertEqual(

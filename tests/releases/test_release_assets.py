@@ -572,13 +572,23 @@ def test_before_tag_backup_requires_both_original_signed_zips(checkout, release_
         with pytest.raises(InterruptedError, match="interrupted backup"):
             release_handoff._inspect_release(root)
     assert not directory.exists()
-    assert release_handoff._inspect_release(root)["commit"] == commit
+    rename = Path.rename
+
+    def interrupt_after_rename(source, destination):
+        rename(source, destination)
+        raise KeyboardInterrupt("interrupted after acceptance")
+
+    with monkeypatch.context() as interrupt:
+        interrupt.setattr(Path, "rename", interrupt_after_rename)
+        with pytest.raises(KeyboardInterrupt, match="interrupted after acceptance"):
+            release_handoff._inspect_release(root)
     before = {path.name: path.read_bytes() for path in directory.iterdir()}
     assert {name for name in before if name.endswith(".zip")} == {"31.zip", "32.zip"}
     assert all(before[f"{identifier}.zip"] == data for identifier, data in remote["zip"].items())
     acceptance = json.loads(before["acceptance.json"])
     assert acceptance["selection_sha256"] == hashlib.sha256(before["selection.json"]).hexdigest()
     remote["calls"].clear()
+    assert release_handoff._inspect_release(root)["commit"] == commit
     assert accept_distribution_evidence(root, require_saved=True) == (directory, before["selection.json"])
     assert not any(isinstance(call, tuple) and str(call[-1]).endswith("/zip") for call in remote["calls"])
     assert any(isinstance(call, tuple) and call[:2] == ("attestation", "verify") for call in remote["calls"])

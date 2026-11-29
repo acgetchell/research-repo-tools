@@ -94,10 +94,14 @@ gh pr list --head "release/$TAG" --base main --state all --json number,state,url
 
 Inspect the original push to `main` at the exact PR merge commit. Wait for all required jobs and signing to finish successfully in the same attempt.
 Return to [accept the evidence](RELEASING.md#2-accept-the-evidence-and-push-the-annotated-tag) when it is ready.
-The external `evidence/` directory must contain both records and every original artifact ZIP. An interrupted initial backup publishes no acceptance.
-Repeat `just release-evidence` on the same clean commit; it revalidates an existing selection using its saved ZIPs and live identities.
+After an interrupted initial acceptance, inspect the external commit directory printed by `just release-status`. Before the
+final rename, `evidence/` is absent. After the rename, it contains `selection.json`, `acceptance.json` and every original artifact ZIP, even if
+the command stopped before reporting success. In either case, rerun `just release-evidence` on the same clean commit.
+It completes a missing acceptance or revalidates the saved selection and ZIPs against the live identities.
 
-For damaged or incomplete saved files, restore the **whole original directory** from an independent backup and revalidate.
+For damaged or incomplete saved files, wait for all release commands using this handoff to finish. Prepare the **whole original
+directory** from an independent backup in a sibling location, move the damaged directory aside, then rename the complete restoration
+to `evidence/`. Resume with `just release-evidence` after the restoration is in place.
 A changed or expired artifact, signer, or attempt needs a separate maintainer decision.
 Follow the [evidence renewal procedure](#artifact-retention-and-recovery-window) to preserve the old handoff.
 

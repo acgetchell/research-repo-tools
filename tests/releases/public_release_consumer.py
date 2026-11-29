@@ -98,7 +98,7 @@ class TestReleaseConsumer(unittest.TestCase):
                 owner.mkdir()
                 manifest = owner / "Cargo.toml"
                 manifest.write_bytes(
-                    b'[workspace]\nmembers=["crates/*", "crates/independent"]\nexclude=["crates/*", "crates/independent"]\n'
+                    b'[workspace]\nmembers=["crates/*", "crates/independent", "crates/peer/Cargo.toml"]\nexclude=["crates/*", "crates/independent"]\n'
                     b'resolver="2"\n[workspace.package]\nversion="1.2.3"\n'
                 )
                 (root / "CHANGELOG.md").write_bytes(b"# Changelog\n\n## [1.2.3] - 2026-09-01\n\n- Ready.\n")

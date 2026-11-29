@@ -70,9 +70,8 @@ class _SimpleLinks(HTMLParser):
             anchor, self.anchor = self.anchor, None
             if "href" not in anchor and not self.filename.strip().endswith(".whl"):
                 return
-            url, fragment = urldefrag(string(anchor.get("href"), "Simple artifact link"))
-            digest = fragment.removeprefix("sha256=") if fragment.startswith("sha256=") else None
-            self.links.append((self.filename, url, {"sha256": digest}, None, "data-yanked" in anchor))
+            href = string(anchor.get("href"), "Simple artifact link")
+            self.links.append((self.filename, href, {}, None, "data-yanked" in anchor))
 
 
 def index_wheels(source: IndexedRelease, provider: SourceProvider | None) -> tuple[Artifact, ...]:
@@ -120,16 +119,18 @@ def index_wheels(source: IndexedRelease, provider: SourceProvider | None) -> tup
             raise YankedPythonRelease("selected Simple index wheel is yanked or has unknown availability")
         if (size_required or size is not None) and type(size) is not int:
             raise ValueError("Simple index wheel size must be an integer")
+        if any(c.isspace() or ord(c) < 32 for c in href):
+            raise ValueError("Simple index artifact URL contains whitespace or control characters")
         url, fragment = urldefrag(urljoin(page, href))
-        if fragment:
+        if not is_json:
+            if unquote(PurePosixPath(urlsplit(url).path).name) != filename:
+                raise ValueError("Simple index filename differs from the artifact URL")
+            hashes = {"sha256": fragment.removeprefix("sha256=")} if fragment.startswith("sha256=") else {}
+        elif fragment:
             algorithm, separator, checksum = fragment.partition("=")
             digest = _digest_bytes(checksum)
             if not separator or not re.fullmatch(r"[a-z0-9_]+", algorithm) or digest is None or digest != _digest_bytes(hashes.get(algorithm)):
                 raise ValueError("Simple index URL hash fragment differs from the declared file hashes")
-        if any(c.isspace() or ord(c) < 32 for c in href):
-            raise ValueError("Simple index artifact URL contains whitespace or control characters")
-        if not is_json and unquote(PurePosixPath(urlsplit(url).path).name) != filename:
-            raise ValueError("Simple index filename differs from the artifact URL")
         sha256 = _digest_bytes(hashes.get("sha256"))
         if sha256 is None or len(sha256) != 32:
             raise ValueError("Simple wheel SHA-256 must contain 64 hexadecimal digits")

@@ -316,17 +316,28 @@ def upload(settings: Config, target: ReleaseTarget, state: Path, *, failed_run: 
             _retain(receipt, expected)
         if _read(receipt, 1024) != expected:
             raise ValueError("registry run differs from the retained dispatch request or provider run ID")
-    if failed_run is not None:
-        _retryable(target, history, failed_run)
-    elif history:
-        latest = history[-1]
-        url = f"https://github.com/{target.repository}/actions/runs/{latest['id']}"
-        if latest["run_attempt"] != 1:
-            raise ValueError(f"registry dispatch was rerun; reconcile the original deployment before approval: {url}")
-        if latest.get("status") in {"requested", "queued", "pending", "waiting", "in_progress"}:
+        if failed_run is None:
+            latest = history[-1]
+            url = f"https://github.com/{target.repository}/actions/runs/{latest['id']}"
+            if latest["run_attempt"] != 1:
+                raise ValueError(f"registry dispatch was rerun; reconcile the original deployment before approval: {url}")
+            if latest.get("status") not in {"requested", "queued", "pending", "waiting", "in_progress"}:
+                raise ValueError(f"inspect the completed registry run and registry before retrying: {url}")
+            proof = saved_inputs.get("proof")
+            if not isinstance(proof, str):
+                raise ValueError("missing published-event proof in the original dispatch request")
+            selected = _event_selection(_object(parse_release_json(proof), "original published-event proof"))
+            event = _object(api(f"actions/runs/{selected.run}", repository=target.repository), "original published event")
+            if (
+                _integer(event.get("id"), "published run ID") != selected.run
+                or _integer(event.get("run_attempt"), "published run attempt") != selected.attempt
+                or (event.get("event"), event.get("status"), event.get("conclusion")) != ("release", "completed", "success")
+            ):
+                raise ValueError(f"reconcile the original published event run {selected.run} before approving {url}")
             print(f"Continue the existing registry deployment at {url}")
             return
-        raise ValueError(f"inspect the completed registry run and registry before retrying: {url}")
+    if failed_run is not None:
+        _retryable(target, history, failed_run)
     selected = _selection(policy, target)
     inputs = _registry_inputs(policy, target.tag, state, transfer, selected)
     _retain(state / "published-event.json", deterministic_json(asdict(selected)))

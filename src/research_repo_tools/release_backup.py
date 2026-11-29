@@ -92,6 +92,10 @@ def _accept(
         if _directory_target(directory) != directory:
             raise ValueError("pre-tag evidence destination changed")
         try:
+            # POSIX rename can replace an empty directory. Replay any generation
+            # already visible here. Manual restoration must serialize with acceptance.
+            if directory.exists():
+                raise FileExistsError(f"pre-tag evidence destination appeared during verification: {directory}")
             candidate.rename(directory)
         except OSError as rename_error:
             # Concurrent acceptance may win the rename. Only identical verified

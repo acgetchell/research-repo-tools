@@ -608,6 +608,9 @@ class TestMaintainerWorkflow(unittest.TestCase):
             workflow("upload", TAG, "--approve")
             self.assertEqual(len(registry.requests), 1)
             self.assertIn("/actions/runs/301", workflow("upload", TAG, "--approve"))
+            with patch.dict(registry.event.run, run_attempt=2):
+                self.assertIn("published event", workflow("upload", TAG, "--approve", status=1))
+                self.assertEqual(len(registry.requests), 1)
             with patch.dict(registry.history[0], id=302):
                 self.assertIn("differs from the retained dispatch", workflow("upload", TAG, "--approve", status=1))
             receipt = state / "dispatch.run.json"

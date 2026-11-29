@@ -167,7 +167,11 @@ def _transaction_temporary_paths(staged_writes: Sequence[_StagedWrite]) -> list[
 
 @contextmanager
 def _staged_new_file(path: Path, payload: bytes) -> Iterator[Callable[[], None]]:
-    """Stage beside an absent target. Undo our publication if the surrounding transaction fails."""
+    """Exclusively create the target and roll it back on failure.
+
+    Creators may compete for an absent target. Once published, the entry must
+    remain under the winning caller's control until the transaction exits.
+    """
     if os.path.lexists(path):
         raise FileExistsError(f"output already exists: {path}")
     staged = _stage_bytes(path, payload, preserve_mode=False)
@@ -183,8 +187,8 @@ def _staged_new_file(path: Path, payload: bytes) -> Iterator[Callable[[], None]]
         try:
             yield publish
         except BaseException as error:
-            # A signal can arrive after link/rename succeeds. Only remove the
-            # directory entry if it still identifies our original staged file.
+            # A signal can arrive after link/rename succeeds. Distinguish our
+            # publication from a competing creator that claimed the path first.
             try:
                 current = path.lstat()
             except FileNotFoundError:

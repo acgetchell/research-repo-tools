@@ -692,6 +692,19 @@ class TestSources(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "Simple artifact link"):
                     verify_source(source, provider=self.provider)
 
+    def test_simple_wheel_urls_reject_whitespace_before_url_parsing(self) -> None:
+        source = dependency_sources.IndexedRelease("python", "sample-pkg", "1.2.3", "test", "https://index.example/simple", ("files.pythonhosted.org",))
+        page = source.url + "/sample-pkg/"
+        filename = PYTHON_URL.rsplit("/", 1)[1]
+        for url in (" " + PYTHON_URL, PYTHON_URL.replace("files.", "files.\t"), PYTHON_URL.replace(filename, "\n" + filename)):
+            href = f"{url}#sha256={DIGEST}"
+            upload = {"filename": filename, "url": href, "hashes": {"sha256": DIGEST}}
+            for payload in (f'<a href="{href}">{filename}</a>'.encode(), json.dumps({"name": "sample-pkg", "files": [upload]}).encode()):
+                with self.subTest(url=url, format=payload[:1]):
+                    self.provider.responses[page] = payload
+                    with self.assertRaisesRegex(ValueError, "whitespace or control characters"):
+                        verify_source(source, provider=self.provider)
+
     def test_simple_json_wheel_size_depends_on_the_declared_version(self) -> None:
         source = dependency_sources.IndexedRelease("python", "sample-pkg", "1.2.3", "test", "https://index.example/simple", ("files.pythonhosted.org",))
         upload = {"filename": PYTHON_URL.rsplit("/", 1)[1], "url": PYTHON_URL, "hashes": {"sha256": DIGEST}}
