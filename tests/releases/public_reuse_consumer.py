@@ -17,9 +17,10 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
-from research_repo_tools import cli, config
+from research_repo_tools import cli, config, release_workflow
 from research_repo_tools.process import run_git_bytes
-from research_repo_tools.release_assets import GitHubRelease
+from research_repo_tools.release_assets import GitHubRelease, ReleaseTarget, serialize_release_target
+from research_repo_tools.release_backup import evidence_directory
 from research_repo_tools.release_publishing import PublishingSettings, RequiredCheck, check_reviewed_release, publish_reviewed_release
 from research_repo_tools.release_reuse import ReusePolicy, create_reuse_manifest, parse_reuse_policy, verify_ci_reuse
 from research_repo_tools.release_validation import ValidationPolicy
@@ -490,10 +491,35 @@ class TestReuseConsumer(unittest.TestCase):
         def read(root, repository, endpoint, **kwargs):
             if endpoint == f"commits/{RELEASE}/check-runs?filter=latest&per_page=100":
                 return [{"total_count": len(exact), "check_runs": exact}]
+            if endpoint == "immutable-releases":
+                return {"enabled": True}
             return provider.read(endpoint)
 
         with tempfile.TemporaryDirectory(prefix="reuse gate café ") as temporary:
-            settings = self.settings(Path(temporary))
+            checkout = Path(temporary).resolve() / "checkout"
+            checkout.mkdir()
+            settings = self.settings(checkout)
+            target = ReleaseTarget(release.repository, release.tag, release.identifier, RELEASE)
+            state = evidence_directory(checkout, target.repository, target.tag, target.commit).parent
+            state.mkdir(parents=True)
+            (state / "reviewed-ci.json").write_bytes(saved)
+            payload = b"staged package bytes"
+            asset_name = release.assets[0][0]
+            asset = {"size": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
+            transfer = encode(
+                {
+                    "schema": "research-repo-tools/release-asset-batch/v1",
+                    "state": "complete",
+                    "target": json.loads(serialize_release_target(target)),
+                    "inputs": {asset_name: asset},
+                    "assets": {asset_name: {"id": 2, **asset}},
+                    "dependencies_sha256": hashlib.sha256(b"").hexdigest(),
+                }
+            )
+            (state / "transfer.json").write_bytes(transfer)
+            (state / "reviewed.sha256").write_bytes(hashlib.sha256(transfer).hexdigest().encode("ascii") + b"\n")
+            args = cli.parser().parse_args(["release", "workflow", "publish", target.tag, "--approve"])
+            prepared = (target, {asset_name: payload})
             with (
                 patch(
                     "research_repo_tools.release_publishing.run_git_command",
@@ -505,6 +531,8 @@ class TestReuseConsumer(unittest.TestCase):
                 ),
                 patch("research_repo_tools.release_publishing._remote_commit", return_value=RELEASE),
                 patch("research_repo_tools.release_publishing._api", read),
+                patch("research_repo_tools.release_workflow.run_git_command", return_value=subprocess.CompletedProcess([], 0, RELEASE)),
+                patch("research_repo_tools.release_workflow.publish_reviewed_release") as publish,
                 patch("research_repo_tools.release_publishing.lookup_release", return_value=release) as lookup,
                 patch("research_repo_tools.release_validation.subprocess.run", provider.execute),
                 patch("research_repo_tools.release_publishing.verify_ci_reuse", side_effect=lambda *args, **kwargs: verify_ci_reuse(*args, now=NOW, **kwargs)),
@@ -513,6 +541,9 @@ class TestReuseConsumer(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "linux.*missing"):
                     check_reviewed_release(settings, "v1.2.3")
                 self.assertEqual(check_reviewed_release(settings, "v1.2.3", reuse_evidence=saved), release)
+                with self.assertRaisesRegex(ValueError, "linux.*missing"):
+                    release_workflow.run_workflow(settings, args, prepared=prepared)
+                publish.assert_not_called()
                 exact.append({**exact[0], "id": 801, "name": "linux", "conclusion": "failure"})
                 with self.assertRaisesRegex(ValueError, "linux.*unsuccessful"):
                     check_reviewed_release(settings, "v1.2.3", reuse_evidence=saved)
@@ -528,6 +559,9 @@ class TestReuseConsumer(unittest.TestCase):
                 lookup.return_value = release
                 exact.extend({**exact[0], "id": 801 + i, "name": name} for i, name in enumerate(("linux", "macos", "windows")))
                 self.assertEqual(check_reviewed_release(settings, "v1.2.3"), release)
+                release_workflow.run_workflow(settings, args, prepared=prepared)
+                publish.assert_called_once()
+                self.assertEqual(publish.call_args.kwargs["reuse_evidence"], saved)
 
     def test_publication_rechecks_the_same_selection_before_any_mutation(self):
         provider = self.provider()

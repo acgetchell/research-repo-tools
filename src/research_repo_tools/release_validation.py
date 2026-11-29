@@ -39,7 +39,7 @@ if __package__:
     from research_repo_tools._diagnostics import format_exception_diagnostics
     from research_repo_tools._diagnostics import redact_credentials as redact_release_diagnostic
     from research_repo_tools._git_checkout import READ_ONLY_OPTIONS, git_context, require_checkout
-    from research_repo_tools.files import _publish_new_file, replace_many
+    from research_repo_tools.files import _publish_new_file, _staged_new_file, replace_many
     from research_repo_tools.release_summary import render_distribution_summary
 else:
     # The install-free runner loads reviewed sibling source, never site packages.
@@ -56,6 +56,7 @@ else:
     git_context = _checkout_helpers["git_context"]
     _file_helpers = runpy.run_path(str(Path(__file__).with_name("files.py")))
     replace_many, _publish_new_file = _file_helpers["replace_many"], _file_helpers["_publish_new_file"]
+    _staged_new_file = _file_helpers["_staged_new_file"]
     render_distribution_summary = runpy.run_path(str(Path(__file__).with_name("release_summary.py")))["render_distribution_summary"]
 
 __all__ = [
@@ -554,7 +555,9 @@ def _available_artifact(identifier: object) -> dict[str, Any]:
         ) from error
 
 
-def _publish_distributions(destination: Path, contents: dict[str, bytes], *, evidence: tuple[Path, bytes] | None = None) -> None:
+def _publish_distributions(
+    destination: Path, contents: dict[str, bytes], *, evidence: tuple[Path, bytes] | None = None, before_publish: Callable[[], None] | None = None
+) -> None:
     """Publish a new distribution directory and its optional proof with rollback."""
     if destination.exists() or destination.is_symlink() or destination.is_junction():
         raise FileExistsError(f"distribution destination already exists: {destination}")
@@ -564,7 +567,7 @@ def _publish_distributions(destination: Path, contents: dict[str, bytes], *, evi
         if path in updates:
             raise ValueError("evidence must be separate from the distributions")
         updates[path] = payload
-    replace_many(updates)
+    replace_many(updates, verify=before_publish)
 
 
 @dataclass(frozen=True, slots=True)
@@ -657,10 +660,11 @@ def download_artifact(
         if any(member.file_size <= 0 for member in members) or sum(member.file_size for member in members) > expanded_limit:
             raise ValueError("artifact expanded size exceeds the release bound")
         contents = {member.filename: archive.read(member) for member in members}
-    _publish_distributions(destination, contents)
     if backup is not None and not backup.replay:
-        with (backup.directory / f"{identifier}.zip").open("xb") as output:
-            output.write(payload)
+        with _staged_new_file(backup.directory / f"{identifier}.zip", payload) as record:
+            _publish_distributions(destination, contents, before_publish=record)
+    else:
+        _publish_distributions(destination, contents)
 
 
 def _distribution_member(name: str, paths: ArchivePaths, *, directory: bool) -> None:

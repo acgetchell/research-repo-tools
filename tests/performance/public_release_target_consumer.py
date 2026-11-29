@@ -249,6 +249,24 @@ class TestReleaseStaging(unittest.TestCase):
                 _dispatch(settings, self.target, "publish.yml", {"tag": TAG}, self.journal)
             self.assertEqual(send.call_count, 1)
 
+    def test_accepted_dispatch_reports_run_when_the_local_receipt_cannot_be_saved(self):
+        from research_repo_tools.registry_dispatch import _dispatch
+
+        settings = config.parse({}, root=self.root)
+        response = subprocess.CompletedProcess(["gh"], 0, b'{"workflow_run_id":31}')
+        # Preserve a conflicting receipt so the operator can reconcile both run IDs.
+        receipt = self.journal.with_suffix(".run.json")
+        receipt.write_bytes(b'{"run":30}')
+        with patch("research_repo_tools.registry_dispatch.run_command_bytes", return_value=response) as send:
+            with self.assertRaisesRegex(ValueError, "GitHub accepted workflow run 31") as raised:
+                _dispatch(settings, self.target, "publish.yml", {"tag": TAG}, self.journal)
+            self.assertIn(str(self.journal), str(raised.exception))
+            self.assertEqual(json.loads(self.journal.read_bytes()), {"ref": TAG, "inputs": {"tag": TAG}})
+            self.assertEqual(receipt.read_bytes(), b'{"run":30}')
+            with self.assertRaisesRegex(ValueError, "dispatch outcome is uncertain"):
+                _dispatch(settings, self.target, "publish.yml", {"tag": TAG}, self.journal)
+            send.assert_called_once()
+
     def test_benchmark_retry_identifies_the_original_run_and_sends_one_request(self):
         from research_repo_tools.registry_dispatch import benchmarks
 

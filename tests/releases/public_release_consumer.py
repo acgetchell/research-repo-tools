@@ -255,6 +255,53 @@ class TestReleaseConsumer(unittest.TestCase):
         self.assertEqual((self.root / "uv.lock").read_bytes(), unrelated)
         subprocess.run([*lock_cmd, "--check"], cwd=member, env=env, capture_output=True, check=True, timeout=60)
 
+    def test_workspace_locks_reject_external_and_dangling_links(self) -> None:
+        from research_repo_tools.release_metadata import find_version_mismatches
+
+        owner = self.root / "workspace"
+        package = owner / "member"
+        package.mkdir(parents=True)
+        (owner / "Cargo.toml").write_bytes(b'[workspace]\nmembers=["member"]\n')
+        (owner / "pyproject.toml").write_bytes(b'[tool.uv.workspace]\nmembers=["member"]\n')
+        (package / "Cargo.toml").write_bytes(b'[package]\nname="app"\nversion="1.2.3"\n')
+        (package / "pyproject.toml").write_bytes(b'[project]\nname="app"\nversion="1.2.3"\n')
+        policy = ReleasePolicy(package_path="workspace/member", package_kind="cargo")
+        plan = plan_release(self.root, "v1.2.4", policy=policy, previous_tag="v1.2.3")
+        for name in ("Cargo.lock", "uv.lock"):
+            lock = owner / name
+            target = self.root.parent / name
+            contents = b'[[package]]\nname="app"\nversion="1.2.3"\n' + (b'source={editable="member"}\n' if name == "uv.lock" else b"")
+            target.write_bytes(contents)
+            with self.subTest(name=name), contextlib.ExitStack() as stack:
+                try:
+                    lock.symlink_to(target)
+                    self.assertTrue(lock.is_symlink())
+                    self.assertTrue(lock.samefile(target))
+                except OSError as error:
+                    if getattr(error, "winerror", None) != 1314:
+                        raise
+                    # Model the same file lookup on Windows without file-symlink privileges.
+                    lock.write_bytes(contents)
+                    resolve = Path.resolve
+                    stack.enter_context(patch.object(Path, "resolve", lambda path, *args, **kwargs: target if path == lock else resolve(path, *args, **kwargs)))
+                for present in (True, False):
+                    if not present:
+                        target.unlink()
+                        if not lock.is_symlink():
+                            lock.unlink()
+                    self.assertEqual(lock.is_file(), present)
+                    self.assertEqual(lock.resolve(), target)
+                    with self.assertRaisesRegex(ValueError, "repository-contained"):
+                        find_version_mismatches(self.root, policy=policy)
+                    with self.assertRaises(StaleReleasePlanError):
+                        apply_release(plan)
+                    if present:
+                        self.assertEqual(target.read_bytes(), contents)
+                    else:
+                        self.assertFalse(target.exists())
+            lock.unlink(missing_ok=True)
+        self.assertTrue(check_release(self.root, policy=policy).ok)
+
     def test_release_package_path_requires_a_string(self) -> None:
         for invalid in (None, False, 0, []):
             with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "repository-relative path"):

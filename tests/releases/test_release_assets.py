@@ -857,6 +857,11 @@ def test_split_signed_release_workflow_stages_reviews_and_publishes_original_fil
     monkeypatch.setattr(release_handoff, "api", lambda endpoint: {"total_count": 1, "workflow_runs": [preparation_run(head_sha=commit)]})
     monkeypatch.setenv("RRT_RELEASE_CHECKOUT", str(root))
     for action in ("stage", "review", "publish"):
+        if action == "publish":
+            monkeypatch.setattr(release_handoff.sys, "argv", ["release_handoff.py", "workflow", action, "", "--approve"])
+            assert release_handoff.main() == 1
+            assert "requested tag differs from the retained release evidence" in capsys.readouterr().err
+            assert current["draft"]
         monkeypatch.setattr(release_handoff.sys, "argv", ["release_handoff.py", "workflow", action, TAG, *(["--approve"] if action != "review" else [])])
         assert release_handoff.main() == 0, capsys.readouterr()
         assert current["draft"] is (action != "publish")

@@ -194,14 +194,14 @@ def _inventory(root: Path, policy: ReleasePolicy, inputs: tuple[str, ...]) -> tu
     if policy.package_kind != "python" and (package_root / "Cargo.toml").is_file():
         owner, members = metadata._cargo_workspace(package_root, checkout=root)
         paths.add(owner / "Cargo.toml")
-        if (owner / "Cargo.lock").exists():
-            paths.add(owner / "Cargo.lock")
+        if (lock := metadata._optional_metadata_file(owner / "Cargo.lock", root)) is not None:
+            paths.add(lock)
         paths.update(members)
     if package_root != root and (package_root / "pyproject.toml").is_file():
         owner, manifests = metadata._uv_workspace(package_root, root)
         paths.update(manifests)
-        if (owner / "uv.lock").is_file():
-            paths.add(owner / "uv.lock")
+        if (lock := metadata._optional_metadata_file(owner / "uv.lock", root)) is not None:
+            paths.add(lock)
     for path in paths:
         _safe_file(root, path)
     return tuple(sorted((path.relative_to(root) for path in paths), key=lambda path: path.as_posix()))

@@ -1726,6 +1726,24 @@ class TestPythonDistributionEvidence(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "repository-contained"):
             read_package_info(member, kind="cargo")
 
+    def test_explicit_metadata_requires_regular_manifests_before_open(self):
+        package = self.root / "package"
+        package.mkdir()
+        for kind, name in (("cargo", "Cargo.toml"), ("python", "pyproject.toml")):
+            manifest = package / name
+            if hasattr(os, "mkfifo"):
+                os.mkfifo(manifest)
+                self.assertTrue(manifest.is_fifo())
+            else:
+                manifest.mkdir()
+                self.assertTrue(manifest.is_dir())
+            with (
+                self.subTest(kind=kind),
+                patch.object(Path, "open", side_effect=AssertionError("nonregular manifest reached the parser")),
+                self.assertRaisesRegex(ValueError, "regular file"),
+            ):
+                read_package_info(package, kind=kind, checkout=self.root)
+
     def test_selected_package_manifest_stays_inside_the_supplied_checkout(self):
         checkout = self.root / "checkout"
         package = checkout / "package"

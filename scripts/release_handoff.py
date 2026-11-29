@@ -251,7 +251,7 @@ def _workflow(root: Path, args: argparse.Namespace) -> None:
     if args.operation in {"stage", "review", "publish"}:
         _, original = accept_distribution_evidence(root, require_saved=True)
         selected = release_validation.parse_release_json(original)
-        tag = args.tag or selected["tag"]
+        tag = selected["tag"] if args.tag is None else args.tag
         if selected["tag"] != tag:
             raise ValueError("requested tag differs from the retained release evidence")
         target = release_assets._read_target(capture_draft(root, tag))

@@ -186,7 +186,10 @@ def _dispatch(settings: Config, target: ReleaseTarget, workflow: str, inputs: di
         run = _integer(document.get("workflow_run_id"), "dispatched workflow run ID")
     except ValueError as error:
         raise ValueError(f"dispatch outcome is uncertain; no valid run ID was returned for the request at {journal}") from error
-    _retain(journal.with_suffix(".run.json"), deterministic_json({"run": run, "request_sha256": sha256(request)}))
+    try:
+        _retain(journal.with_suffix(".run.json"), deterministic_json({"run": run, "request_sha256": sha256(request)}))
+    except (OSError, ValueError) as error:
+        raise ValueError(f"GitHub accepted workflow run {run}, but its receipt could not be saved for {journal}: {error}") from error
     print(f"Dispatched {workflow} for {target.tag} at https://github.com/{target.repository}/actions/runs/{run}")
 
 

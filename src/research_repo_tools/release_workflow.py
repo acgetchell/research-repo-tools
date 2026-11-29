@@ -269,7 +269,7 @@ def run_workflow(settings: Config, args: argparse.Namespace, *, prepared: tuple[
     publishing = _settings(settings)
     package_root = settings.root / configured_metadata_policy(settings).package_path
     package = read_package_info(package_root, kind="cargo" if publishing.registry == "crates-io" else "python", checkout=settings.root)
-    tag = _stable_tag(args.tag or f"v{package.version}")
+    tag = _stable_tag(f"v{package.version}" if args.tag is None else args.tag)
     if tag != f"v{package.version}":
         raise ValueError("requested release tag differs from checkout package version")
     commit = _sha(run_git_command(["--no-pager", "rev-parse", "HEAD"], cwd=settings.root).stdout.strip())
@@ -296,8 +296,11 @@ def run_workflow(settings: Config, args: argparse.Namespace, *, prepared: tuple[
                 raise ValueError("original reviewed transfer and current verified candidate differ")
             from dataclasses import replace
 
-            from research_repo_tools.release_publishing import _require_immutable_releases
+            from research_repo_tools.release_publishing import _require_immutable_releases, check_release_source
 
+            if reuse is not None:
+                # The packaged release-event and dispatch jobs require every check on the release commit.
+                check_release_source(settings, tag, commit=target.commit)
             _require_immutable_releases(settings.root, target.repository)
             staged_settings = replace(settings, publishing=replace(publishing, require_immutable=True))
             publish_reviewed_release(staged_settings, tag, target=target, expected_assets=assets, reuse_evidence=reuse)

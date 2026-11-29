@@ -166,10 +166,12 @@ The root and consumer Justfiles expose `release-benchmarks TAG`, `release-check 
 Registry verification defaults to seven attempts at ten-second intervals. The release
 guide describes the command order and the protected approval step.
 
-The packaged registry workflows require the configured checks on the release commit. Consumers with a
-CI reuse policy and a deployment workflow that verifies the same selection can set
-`RRT_RELEASE_REUSE_EVIDENCE` to the original approval file before draft review. Review retains the
-decision in `reviewed-ci.json` and publication revalidates it. [Reusing CI evidence](REUSING_CI.md)
+The packaged registry workflows require the configured checks on the release commit. With an optional
+CI reuse policy, set `RRT_RELEASE_REUSE_EVIDENCE` to the original approval file before draft review.
+Review retains the decision in `reviewed-ci.json`. The common `release-publish` recipe checks the
+exact release commit before publishing and revalidates that decision. Custom deployment workflows
+that accept equivalent source CI can use the lower-level `release publish` command and carry the
+same decision through approval. [Reusing CI evidence](REUSING_CI.md)
 
 ### Configuring a consumer release
 
@@ -358,10 +360,11 @@ just release-registry "$TAG" --expect present
 
 If the registry lookup finds the version, run `just release-verify "$TAG"` to confirm the checksum.
 If the lookup confirms absence, inspect the original dispatch and its approval state before resuming
-with `just release-upload "$TAG"`. A failed verification with a skipped publisher can be retried with
-`just release-upload "$TAG" "$FAILED_RUN_ID"` after correcting the cause. An ambiguous dispatch leaves
-its serialized request in the commit-scoped handoff. Inspect the workflow history for that tag and
-commit before making another request.
+with `just release-upload "$TAG"`. If every attempt failed verification and skipped publication,
+correct the cause and use `just release-upload "$TAG" "$FAILED_RUN_ID"`. The retry requires the
+original serialized request and either its saved run receipt or the matching input receipt from
+the hosted verification job. If both receipts are unavailable, reconcile the original run and
+request before retrying. [Recovery procedures](RECOVERING_RELEASES.md)
 
 The bounded alternative review included the upstream command and registry
 interfaces, [cargo-release's publication configuration](https://github.com/crate-ci/cargo-release/blob/main/docs/reference.md),

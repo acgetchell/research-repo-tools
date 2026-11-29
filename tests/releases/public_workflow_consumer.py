@@ -550,6 +550,8 @@ class TestMaintainerWorkflow(unittest.TestCase):
             workflow("review", TAG)
             transfer = (state / "transfer.json").read_bytes()
             self.assertEqual((state / "reviewed.sha256").read_text().strip(), hashlib.sha256(transfer).hexdigest())
+            self.assertIn("release tag must use stable", workflow("publish", "", "--approve", status=1))
+            self.assertTrue(server.release["draft"])
             # GitHub responds with 404 when the setting is disabled or hidden.
             # A malformed response likewise cannot establish publication policy.
             if not cargo:

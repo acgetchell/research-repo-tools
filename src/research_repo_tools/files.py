@@ -165,22 +165,50 @@ def _transaction_temporary_paths(staged_writes: Sequence[_StagedWrite]) -> list[
     return [path for item in staged_writes for path in (item.staged, item.backup) if path is not None]
 
 
-def _publish_new_file(path: Path, payload: bytes, *, verify: Callable[[], None] | None = None) -> None:
-    """Publish complete bytes at an absent path, preserving a competing directory entry."""
+@contextmanager
+def _staged_new_file(path: Path, payload: bytes) -> Iterator[Callable[[], None]]:
+    """Stage beside an absent target. Undo our publication if the surrounding transaction fails."""
     if os.path.lexists(path):
         raise FileExistsError(f"output already exists: {path}")
-    created = _ensure_parent_directory(path.parent)
+    staged = _stage_bytes(path, payload, preserve_mode=False)
     try:
-        staged = _stage_bytes(path, payload, preserve_mode=False)
-        try:
-            if verify is not None:
-                verify()
+        identity = staged.stat()
+
+        def publish() -> None:
             if os.name == "nt":
                 os.rename(staged, path)  # Windows rename fails if the destination exists.
             else:
                 os.link(staged, path)
-        finally:
-            _cleanup_temporary_paths((staged,))
+
+        try:
+            yield publish
+        except BaseException as error:
+            # A signal can arrive after link/rename succeeds. Only remove the
+            # directory entry if it still identifies our original staged file.
+            try:
+                current = path.lstat()
+            except FileNotFoundError:
+                pass
+            except OSError as recovery:
+                raise BaseExceptionGroup("Could not check newly published file during rollback", [error, RecoveryError(path, None, recovery)]) from None
+            else:
+                if os.path.samestat(identity, current):
+                    errors, preserved = _restore_backups([(path, None)])
+                    if errors:
+                        _raise_incomplete_rollback(error, errors, [(path, None)], preserved)
+            raise
+    finally:
+        _cleanup_temporary_paths((staged,))
+
+
+def _publish_new_file(path: Path, payload: bytes, *, verify: Callable[[], None] | None = None) -> None:
+    """Publish complete bytes at an absent path, preserving a competing directory entry."""
+    created = _ensure_parent_directory(path.parent)
+    try:
+        with _staged_new_file(path, payload) as publish:
+            if verify is not None:
+                verify()
+            publish()
     except BaseException:
         _remove_created_directories(created)
         raise
