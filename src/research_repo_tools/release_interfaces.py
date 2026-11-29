@@ -259,7 +259,7 @@ def _checkout(
     if _in_checkout(Path(__file__), checkout.resolve()):
         raise ValueError("release verification requires a trusted installed runtime outside the observed checkout")
     require_release_checkout(checkout, commit)
-    observed = read_package_info(checkout / path_in_vcs, kind=package_kind)
+    observed = read_package_info(checkout / path_in_vcs, kind=package_kind, checkout=checkout)
     name = canonicalize_name(observed.name) if package_kind == "python" and observed.name is not None else observed.name
     expected = canonicalize_name(package) if package_kind == "python" else package
     if (name, observed.version) != (expected, version):
@@ -363,7 +363,7 @@ def add_evidence_commands(release) -> None:
         dest="operation", required=True
     )
     accept = commands.add_parser("accept", help="retain signed evidence ZIPs and the approved selection for this clean release commit")
-    accept.add_argument("configuration", nargs="?", type=Path, help="native release policy; defaults to the repository workflow policy")
+    accept.add_argument("configuration", nargs="?", type=Path, help="consumer native release policy; omit for RRT's built-in distribution policy")
     _add_python_approval_command(commands, "approve-python")
     archive = commands.add_parser("archive", help="derive or verify the exact archive frozen by candidate acceptance").add_subparsers(
         dest="archive_operation", required=True
@@ -517,6 +517,8 @@ def run_evidence(args: argparse.Namespace, settings: Config) -> None:
         from research_repo_tools.release_validation import REPOSITORY
 
         if settings.publishing is not None and settings.publishing.repository == REPOSITORY:
+            if args.configuration is not None:
+                raise ValueError("omit the policy path for RRT's built-in distribution evidence")
             directory, payload = accept_distribution_evidence(settings.root)
             from research_repo_tools.release_summary import render_distribution_summary
 

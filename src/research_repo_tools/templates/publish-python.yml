@@ -78,6 +78,17 @@ jobs:
       artifact-id: ${{ steps.distributions.outputs.artifact-id }}
       upload-deadline-us: ${{ steps.verify.outputs.upload-deadline-us }}
     steps:
+      - name: Record original dispatch inputs
+        run: |
+          jq --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
+            '{run: $run, attempt: $attempt, inputs}' "$GITHUB_EVENT_PATH" > "$RUNNER_TEMP/registry-dispatch.json"
+      - name: Retain original dispatch inputs for recovery
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: registry-dispatch-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/registry-dispatch.json
+          if-no-files-found: error
+          retention-days: 30
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0

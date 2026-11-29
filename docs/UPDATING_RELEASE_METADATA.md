@@ -16,8 +16,10 @@ just release-version-check
 For metadata inspection before generating final release notes, the underlying
 `research-repo-tools release check` command omits the final-changelog requirement.
 
-The owning version comes from a root Cargo package, Cargo workspace package, or
-Python project. Declared Python package versions follow that version. A Python
+The owning version comes from the package selected by the native evidence policy. Without that policy, discovery uses the root Cargo package,
+Cargo workspace, or Python project in that order. For a selected Cargo workspace member, a literal version belongs to its own manifest.
+An inherited version belongs to `[workspace.package]`; updating it also updates the lock entries for other members inheriting that version.
+Both cases use the workspace's `Cargo.lock`. Declared Python package versions follow the selected version. A Python
 dependency environment beside Cargo with `[tool.uv] package=false` is excluded
 from version synchronization because it is not another releasable package. Existing
 local Cargo and uv lock entries are synchronized; a lockfile is not required.

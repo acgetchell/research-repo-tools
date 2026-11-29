@@ -247,7 +247,7 @@ def run_workflow(settings: Config, args: argparse.Namespace, *, prepared: tuple[
         return
     publishing = _settings(settings)
     package_root = settings.root / configured_metadata_policy(settings).package_path
-    package = read_package_info(package_root, kind="cargo" if publishing.registry == "crates-io" else "python")
+    package = read_package_info(package_root, kind="cargo" if publishing.registry == "crates-io" else "python", checkout=settings.root)
     tag = _stable_tag(args.tag or f"v{package.version}")
     if tag != f"v{package.version}":
         raise ValueError("requested release tag differs from checkout package version")

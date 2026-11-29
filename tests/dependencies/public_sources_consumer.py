@@ -1028,22 +1028,21 @@ class TestSourceWorkflows(unittest.TestCase):
                 (active_marker, "python_version < '1'", "no index source is active"),
                 (active_marker, "extra == 'cuda'", "interpreter or platform fields"),
             ):
-                with self.subTest(new_marker=new):
+                with self.subTest(new_marker=new), contextlib.ExitStack() as restore:
                     for path, data in originals.items():
                         self.assertIn(old.encode(), data)
+                        restore.callback(path.write_bytes, data)
                         path.write_bytes(data.replace(old.encode(), new.encode()))
                     with self.assertRaisesRegex(ValueError, diagnostic):
                         check_dependency_policy(self.root, provider=self.provider)
                     self.assertEqual(download.call_count, 1)
-                    for path, data in originals.items():
-                        path.write_bytes(data)
             for path in (policy, manifest, lock):
-                with self.subTest(equivalent_url=path.name):
+                with self.subTest(equivalent_url=path.name), contextlib.ExitStack() as restore:
                     original = path.read_bytes()
                     alternate = index.replace("download.pytorch.org", "DOWNLOAD.PYTORCH.ORG:443") + "/"
+                    restore.callback(path.write_bytes, original)
                     path.write_bytes(original.replace(index.encode(), alternate.encode()))
                     self.assertEqual(check_dependency_policy(self.root, provider=self.provider), observed)
-                    path.write_bytes(original)
             installed = site / "torch/__init__.py"
             original_configuration = configuration.read_bytes()
             configuration.write_bytes(original_configuration.replace(b"version_info = ", b"version_info = 9."))
@@ -1051,10 +1050,12 @@ class TestSourceWorkflows(unittest.TestCase):
                 check_dependency_policy(self.root, provider=self.provider)
             configuration.write_bytes(original_configuration)
             inactive_url = next(url for url in artifacts if url != active_url)
-            with zipfile.ZipFile(io.BytesIO(artifacts[inactive_url])) as archive:
+            with contextlib.ExitStack() as restore, zipfile.ZipFile(io.BytesIO(artifacts[inactive_url])) as archive:
+                restore.callback(installed.write_bytes, installed.read_bytes())
                 installed.write_bytes(archive.read("torch/__init__.py"))
-            with self.assertRaisesRegex(ValueError, "installed or isolated runtime bytes differ"):
-                check_dependency_policy(self.root, provider=self.provider)
+                with self.assertRaisesRegex(ValueError, "installed or isolated runtime bytes differ"):
+                    check_dependency_policy(self.root, provider=self.provider)
+        cuda_package = next(package for package in packages if f'source={{registry="{index}"}}' in package)
         for path, old, new, diagnostic in (
             (policy, host, "unapproved.example", "supported registry URL"),
             (manifest, index, "https://example.test/whl/cu134", "explicit release index policy"),
@@ -1064,7 +1065,7 @@ class TestSourceWorkflows(unittest.TestCase):
             (manifest, 'index="pytorch-cu134"', 'git="https://example.test/torch"', "permits only an index"),
             (manifest, "[tool.uv.sources]", '[tool.uv.sources]\nother={index="pytorch-cu134"}', "workspace packages only"),
             (lock, index, "https://pypi.org/simple", "authorized release index pin"),
-            (lock, version, "2.15.0+cu130", "authorized release index pin"),
+            (lock, cuda_package, cuda_package.replace(f'\nversion="{version}"\n', '\nversion="2.15.0+cu130"\n'), "authorized release index pin"),
             (lock, "sys_platform != 'darwin'", "sys_platform == 'darwin'", "authorized source marker"),
             (lock, hashlib.sha256(artifacts[cuda_url]).hexdigest(), "d" * 64, "differs from published registry bytes"),
             (lock, hashlib.sha256(artifacts[cuda_url]).hexdigest(), "invalid", rf"pytorch-cu134.*{re.escape(host)}.*SHA-256.*size if present"),

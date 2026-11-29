@@ -5,13 +5,12 @@ import tempfile
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import partial
-from hashlib import file_digest
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 from yaml.nodes import ScalarNode, SequenceNode
 
-from research_repo_tools.evidence import _digest, _object, deterministic_json
+from research_repo_tools.evidence import _digest, _object, deterministic_json, sha256
 from research_repo_tools.release_assets import ReleaseTarget, download_release_asset
 from research_repo_tools.release_policy import relative_path
 from research_repo_tools.release_receipts import _workflow_definition
@@ -142,6 +141,9 @@ def _event_snapshot(
     )
     if (artifact["id"], artifact["digest"]) != (selection.artifact, selection.digest):
         raise ValueError("published event receipt artifact differs from the selected ID or digest")
+    current = _object(read(f"actions/runs/{selection.run}"), "current published event run")
+    if _integer(current.get("id"), "published run ID") != selection.run or _integer(current.get("run_attempt"), "published run attempt") != selection.attempt:
+        raise ValueError("published event run differs from the original run or attempt")
     return blob, workflow_id, repository_id, required, artifact
 
 
@@ -210,6 +212,7 @@ def _verified_candidate_event(
 ) -> Callable[[], None]:
     """Verify the candidate and retain its original event snapshot for the final registry decision."""
     from research_repo_tools.candidate_reuse import parse_candidate_policy, verify_candidate_archive, verify_candidate_release
+    from research_repo_tools.release_evidence import MAX_CRATE_BYTES, _bounded_file
     from research_repo_tools.release_publishing import _release_assertions, check_release_source
     from research_repo_tools.release_staging import verify_published_inventory
 
@@ -251,6 +254,9 @@ def _verified_candidate_event(
         policy = parse_candidate_policy((work / policy_name).read_bytes())
         evidence = verify_candidate_archive(work / benchmark_name, policy, accepted, target=target)
         binding = _object(_object(parse_release_json(accepted), "candidate acceptance").get("binding"), "candidate binding")
+        archive_bytes = _bounded_file(reproduced_archive, MAX_CRATE_BYTES)
+        snapshot = work / crate
+        snapshot.write_bytes(archive_bytes)
         verified = verify_candidate_release(
             config.root,
             evidence,
@@ -261,13 +267,12 @@ def _verified_candidate_event(
             publication_receipt=deterministic_json(binding.get("publication")),
             publication_sha256=publication,
             expected=accepted,
-            reproduced_archive=reproduced_archive,
+            reproduced_archive=snapshot,
             reproduced_tools=reproduced_tools,
             dependencies=config.release.published_dependencies,
         )
-        with reproduced_archive.open("rb") as stream:
-            if verified != accepted or file_digest(stream, "sha256").hexdigest() != digests[crate]:
-                raise ValueError("reproduced Cargo archive differs from the reviewed published crate")
+        if verified != accepted or sha256(archive_bytes) != digests[crate]:
+            raise ValueError("reproduced Cargo archive differs from the reviewed published crate")
     check_release_source(config, target.tag, commit=target.commit)
     current = verify_published_inventory(config.root, target, transfer, transfer_sha256=transfer_sha256)
     _release_assertions(config, current, target.tag, draft=False)

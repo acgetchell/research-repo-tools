@@ -270,9 +270,17 @@ the original acquisition contract before its raw data can be reused.
 | Preparation wait, rendering, capture, promotion, or upload failed; selected inputs and commit are unchanged | Preserve the original raw data and owner receipts. Retry the owning recovery/derivation operation. | Verify final acceptance and live native evidence before publication. Retain the captured target for an upload retry. |
 | New commit changes only exact predeclared, eligible output paths or matches the frozen publisher receipt | Reuse only after whole-tree and original-policy verification succeeds. | Require complete native CI for the new commit and a newly reviewed Step 2 acceptance outside the checkout. |
 | Source, dependency, lockfile, harness, workflow, script, command, tool, plan, fixture, or another nonexempt path changed | Finish those changes, then perform a new Step 1 acquisition under a newly frozen policy. | Generate/review outputs and obtain final-commit native evidence and Step 2 acceptance. |
-| Native artifacts expired or the selected run/attempt changed; acquisition inputs remain valid | Existing raw data may still qualify. CI evidence recovery does not itself measure again. | Obtain a complete trusted producer/validation attempt and explicitly review a new selection into a new acceptance file. |
+| Native artifacts expired or the selected run/attempt changed; acquisition inputs remain valid | Existing raw data may still qualify. CI evidence recovery does not itself measure again. | Obtain a complete trusted producer/validation attempt. Preserve the superseded handoff and review a new acceptance using the procedure below. |
 | Independent acquisition digest, owner evidence, or required publication receipt is missing or corrupt | Recover the authentic original handoff. If it cannot be recovered, reacquire with a new trusted handoff. | Never manufacture an independent digest from the candidate being checked. |
 | Draft replaced for an otherwise accepted candidate | Preserve raw evidence if its reuse contract still passes. | Capture the new draft target and derive/reverify its attachment. Old target and upload receipts belong to the old draft. |
+
+For consumers using `just release-evidence`, the native selection can already be saved when benchmark acceptance fails.
+If the native attempt is unchanged, restore the original acquisition inputs and retry.
+For a renewed native attempt on the same **untagged** commit, obtain maintainer approval and move the entire commit directory printed by
+`just release-status` to a previously unused sibling. Keep the original acquisition directory and its independent digests available.
+Run `just release-evidence` and review the renewed native and benchmark acceptances before tagging. After a tag push, the original draft receipt
+also binds its native selection. Follow the [consumer recovery guide](../src/research_repo_tools/templates/RECOVERING_RELEASES.md#recover-the-original-signed-evidence)
+to reconcile that receipt and draft before proceeding.
 
 The original policy compares the **whole tree**, including file names, bytes,
 and executable bits. Its output exceptions must already name exact eligible

@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import subprocess
 import sys
 from contextlib import nullcontext, redirect_stdout
 from dataclasses import asdict
@@ -14,7 +15,7 @@ from typing import Any
 from research_repo_tools.config import Config
 from research_repo_tools.evidence import _digest, _object, deterministic_json, sha256
 from research_repo_tools.files import _publish_new_file, publish_directory
-from research_repo_tools.process import run_command_bytes, run_safe_command
+from research_repo_tools.process import ExecutableNotFoundError, run_command_bytes, run_safe_command
 from research_repo_tools.published_event import (
     PublishedEventPolicy,
     PublishedEventSelection,
@@ -26,7 +27,16 @@ from research_repo_tools.registry import lookup_version
 from research_repo_tools.release_assets import GitHubRelease, ReleaseTarget, parse_release_target
 from research_repo_tools.release_publishing import _compare_crate, _settings, check_reviewed_release, validate_event
 from research_repo_tools.release_staging import _read, verify_published_inventory
-from research_repo_tools.release_validation import ValidationPolicy, _integer, _workflow_identity, api, parse_release_json, read_pages
+from research_repo_tools.release_validation import (
+    ValidationPolicy,
+    _integer,
+    _workflow_identity,
+    api,
+    artifact_identity,
+    download_artifact,
+    parse_release_json,
+    read_pages,
+)
 from research_repo_tools.release_workflow import _configuration, _digest_file, _owner, _retain, _verify
 
 __all__: list[str] = []
@@ -94,12 +104,16 @@ def _history(policy: PublishedEventPolicy, target: ReleaseTarget, title: str) ->
     workflow_id = _workflow_identity(validation.workflow, validation.workflow_name, api(f"actions/workflows/{workflow}", repository=target.repository))
     history = _runs(target, workflow, "workflow_dispatch", title)
     for run in history:
+        repo = _object(run.get("repository"), "dispatch repository")
+        head_repo = _object(run.get("head_repository"), "dispatch head repository")
         if (
             run.get("event") != "workflow_dispatch"
             or run.get("head_branch") != target.tag
             or run.get("head_sha") != target.commit
             or run.get("workflow_id") != workflow_id
-            or run.get("repository", {}).get("full_name") != target.repository
+            or repo.get("full_name") != target.repository
+            or head_repo.get("full_name") != target.repository
+            or _integer(head_repo.get("id"), "dispatch head repository ID") != _integer(repo.get("id"), "dispatch repository ID")
         ):
             raise ValueError("registry dispatch history conflicts with the reviewed release")
         _integer(run.get("id"), "dispatch ID")
@@ -138,21 +152,24 @@ def _dispatch(settings: Config, target: ReleaseTarget, workflow: str, inputs: di
         _publish_new_file(journal, request)
     except FileExistsError:
         raise ValueError(f"dispatch outcome is uncertain; inspect workflow history and the original request at {journal}") from None
-    response = run_command_bytes(
-        "gh",
-        [
-            "api",
-            "--method",
-            "POST",
-            "-H",
-            "X-GitHub-Api-Version: 2026-03-10",
-            f"repos/{target.repository}/actions/workflows/{workflow}/dispatches",
-            "--input",
-            "-",
-        ],
-        input=request,
-        cwd=settings.root,
-    )
+    try:
+        response = run_command_bytes(
+            "gh",
+            [
+                "api",
+                "--method",
+                "POST",
+                "-H",
+                "X-GitHub-Api-Version: 2026-03-10",
+                f"repos/{target.repository}/actions/workflows/{workflow}/dispatches",
+                "--input",
+                "-",
+            ],
+            input=request,
+            cwd=settings.root,
+        )
+    except (subprocess.SubprocessError, OSError, ExecutableNotFoundError) as error:
+        raise ValueError(f"dispatch outcome is uncertain; inspect the original workflow run before retrying the request at {journal}: {error}") from error
     try:
         document = _object(parse_release_json(response.stdout), "workflow dispatch response")
         run = _integer(document.get("workflow_run_id"), "dispatched workflow run ID")
@@ -173,6 +190,33 @@ def benchmarks(settings: Config, target: ReleaseTarget, state: Path, config: dic
     _dispatch(settings, target, workflow, {"tag": target.tag, "transfer": transfer.decode(), "digest": sha256(transfer)}, state / "benchmark-dispatch.json")
 
 
+def _recover_dispatch_receipt(target: ReleaseTarget, run: dict[str, Any], inputs: dict[str, Any]) -> None:
+    """Match the exact submitted inputs against the original run's immutable dispatch receipt."""
+    identifier = run["id"]
+    if run["run_attempt"] != 1:
+        raise ValueError("ambiguous registry dispatch; restoring a missing receipt requires the original attempt")
+    read = partial(api, repository=target.repository)
+    name = f"registry-dispatch-{identifier}-1"
+    artifacts = read_pages(read, f"actions/runs/{identifier}/artifacts", "artifacts")
+    matches = [item for item in artifacts if item.get("name") == name]
+    if len(matches) != 1:
+        raise ValueError(f"ambiguous registry dispatch; wait for the original verification job's {name} receipt and retry")
+    limit = 1024 * 1024
+    artifact = artifact_identity(matches[0], run, name, max_bytes=limit)
+    with TemporaryDirectory() as temporary:
+        output = Path(temporary).resolve() / "receipt"
+        download_artifact(target.repository, artifact, output, ("registry-dispatch.json",), max_bytes=limit)
+        recorded = parse_release_json(_read(output / "registry-dispatch.json", limit))
+    if recorded != {"run": str(identifier), "attempt": "1", "inputs": inputs}:
+        raise ValueError("the workflow's dispatch inputs differ from the retained request")
+    current = _object(read(f"actions/runs/{identifier}"), "current registry dispatch")
+    if any(
+        current.get(key) != run.get(key)
+        for key in ("id", "run_attempt", "head_branch", "head_sha", "workflow_id", "event", "display_title", "status", "conclusion")
+    ) or any(_object(current.get(repo), repo).get(key) != run[repo][key] for repo in ("repository", "head_repository") for key in ("id", "full_name")):
+        raise ValueError("registry dispatch identity changed during receipt recovery")
+
+
 def upload(settings: Config, target: ReleaseTarget, state: Path, *, failed_run: int | None = None) -> None:
     publishing = _settings(settings)
     transfer = _read(state / "transfer.json", 1024 * 1024)
@@ -188,13 +232,18 @@ def upload(settings: Config, target: ReleaseTarget, state: Path, *, failed_run: 
     if history:
         journal = state / (f"dispatch-after-{history[-2]['id']}.json" if len(history) > 1 else "dispatch.json")
         receipt = journal.with_suffix(".run.json")
-        if not journal.is_file() or not receipt.is_file():
+        if not journal.is_file():
             raise ValueError("ambiguous registry dispatch; reconcile the original request and provider run ID before approval")
         request = _read(journal, 1024 * 1024)
         expected = deterministic_json({"run": history[-1]["id"], "request_sha256": sha256(request)})
         saved = _object(parse_release_json(request), "original dispatch request")
         saved_inputs = _object(saved.get("inputs"), "original dispatch inputs")
-        if _read(receipt, 1024) != expected or saved.get("ref") != target.tag or saved_inputs.get("transfer") != transfer.decode():
+        if saved.get("ref") != target.tag or saved_inputs.get("tag") != target.tag or saved_inputs.get("transfer") != transfer.decode():
+            raise ValueError("registry run differs from the retained dispatch request or provider run ID")
+        if not receipt.exists():
+            _recover_dispatch_receipt(target, history[-1], saved_inputs)
+            _retain(receipt, expected)
+        if _read(receipt, 1024) != expected:
             raise ValueError("registry run differs from the retained dispatch request or provider run ID")
     if failed_run is not None:
         _retryable(target, history, failed_run)

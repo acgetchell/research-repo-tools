@@ -234,6 +234,21 @@ class TestReleaseStaging(unittest.TestCase):
             self.assertIn("trusted transfer", error.getvalue())
             self.assertEqual(publish.call_count, 1)
 
+    def test_uncertain_dispatch_retains_the_request_and_reports_its_path(self):
+        from research_repo_tools.registry_dispatch import _dispatch
+
+        settings = config.parse({}, root=self.root)
+        failure = subprocess.TimeoutExpired("gh", 30)
+        with patch("research_repo_tools.registry_dispatch.run_command_bytes", side_effect=failure) as send:
+            with self.assertRaisesRegex(ValueError, "inspect the original workflow run") as raised:
+                _dispatch(settings, self.target, "publish.yml", {"tag": TAG}, self.journal)
+            self.assertIn(str(self.journal), str(raised.exception))
+            self.assertIs(raised.exception.__cause__, failure)
+            self.assertEqual(json.loads(self.journal.read_bytes()), {"ref": TAG, "inputs": {"tag": TAG}})
+            with self.assertRaisesRegex(ValueError, "dispatch outcome is uncertain"):
+                _dispatch(settings, self.target, "publish.yml", {"tag": TAG}, self.journal)
+            self.assertEqual(send.call_count, 1)
+
     def test_oversize_dispatch_stops_before_claiming_the_journal(self):
         from research_repo_tools.registry_dispatch import _dispatch
 

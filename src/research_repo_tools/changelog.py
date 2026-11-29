@@ -410,7 +410,7 @@ def tag(config: Config, version: str, *, commit: str | None = None, force: bool 
     from research_repo_tools.release_metadata import configured_metadata_policy, read_package_info
 
     policy = configured_metadata_policy(config)
-    package = read_package_info(config.root / policy.package_path, kind=policy.package_kind)
+    package = read_package_info(config.root / policy.package_path, kind=policy.package_kind, checkout=config.root)
     if version.removeprefix("v") != package.version:
         raise ValueError(f"tag {version} does not match package version {package.version!r}")
     body, source, heading = notes(config, version)

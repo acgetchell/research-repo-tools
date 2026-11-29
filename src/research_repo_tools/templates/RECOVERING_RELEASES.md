@@ -75,8 +75,15 @@ Repeat `just release-evidence` on the same clean commit; it revalidates an exist
 
 For damaged or incomplete saved files, restore the **whole original directory** from an independent backup and revalidate.
 A changed or expired artifact, signer, or attempt needs a separate maintainer decision to renew evidence.
-Preserve the old selection and ZIPs for audit. Resume [tagging](RELEASING.md#2-accept-the-evidence-and-push-the-annotated-tag)
-only after the accepted evidence matches the intended commit.
+
+**Before tagging**, confirm that neither the local nor remote tag exists using the [tag checks below](#reconcile-the-tag-push).
+Obtain a complete signed main attempt for the same clean commit and review its run, attempt and artifact identities.
+After the maintainer approves renewal, move the entire commit directory printed by `just release-status` to a previously unused
+sibling, such as `<commit>-superseded-attempt-2`. Keep its native ZIPs, selection, benchmark acceptance and any other records together.
+For benchmark-backed releases, keep the original acquisition directory and independent digests at their selected location.
+Run `just release-evidence` to create the new commit directory and verify the native evidence and configured benchmark acceptance.
+If benchmark acceptance alone failed and the native attempt is still current, restore its original acquisition inputs and retry in place.
+Review the new acceptance before resuming [tagging](RELEASING.md#2-accept-the-evidence-and-push-the-annotated-tag).
 
 For an unpublished tag whose draft already exists, check its original tag-push receipt against the renewed selection.
 If that attempt-one receipt identifies the old evidence or is unavailable, keep the draft, receipts and transfer for maintainer reconciliation.
@@ -139,8 +146,9 @@ just release-upload "$TAG" "$FAILED_RUN_ID"
 ```
 
 It checks registry absence and prior job history before requesting a new dispatch. `just release-upload "$TAG"` prints the pending run's URL only
-when its ID matches GitHub's saved response to the original request. If the response was lost or the IDs differ, preserve the request journal
-and reconcile the run's inputs before approving or dispatching again. A matching registry checksum resumes [final verification](RELEASING.md#7-verify-the-published-package).
+when its ID matches GitHub's saved response to the original request. If the response was lost, wait for the original verification job to
+retain its dispatch inputs, then repeat the same command. It compares every input with the request journal and restores the run ID without
+another dispatch. Preserve conflicting receipts or inputs for reconciliation. A matching registry checksum resumes [final verification](RELEASING.md#7-verify-the-published-package).
 
 ## Recover downstream verification
 

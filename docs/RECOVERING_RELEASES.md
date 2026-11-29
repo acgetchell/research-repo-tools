@@ -154,8 +154,9 @@ just release-upload "$TAG" "$FAILED_RUN_ID"
 ```
 
 It checks registry absence and prior job history before requesting a new dispatch. `just release-upload "$TAG"` prints the pending run's URL only
-when its ID matches GitHub's saved response to the original request. If the response was lost or the IDs differ, preserve the request journal
-and reconcile the run's inputs before approving or dispatching again. A matching registry checksum resumes [final verification](RELEASING.md#7-verify-the-published-package).
+when its ID matches GitHub's saved response to the original request. If the response was lost, wait for the original verification job to
+retain its dispatch inputs, then repeat the same command. It compares every input with the request journal and restores the run ID without
+another dispatch. Preserve conflicting receipts or inputs for reconciliation. A matching registry checksum resumes [final verification](RELEASING.md#7-verify-the-published-package).
 
 ## Recover downstream verification
 

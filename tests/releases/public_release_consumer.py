@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import tempfile
+import tomllib
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -87,6 +88,52 @@ class TestReleaseConsumer(unittest.TestCase):
 
     def snapshot(self) -> dict[str, bytes]:
         return {path.relative_to(self.root).as_posix(): path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
+
+    def test_selected_cargo_member_updates_its_version_source_and_shared_lock(self) -> None:
+        for inherited in (False, True):
+            with self.subTest(inherited=inherited), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                owner = root / "rust"
+                owner.mkdir()
+                manifest = owner / "Cargo.toml"
+                manifest.write_bytes(b'[workspace]\nmembers=["crates/*"]\nresolver="2"\n[workspace.package]\nversion="1.2.3"\n')
+                (root / "CHANGELOG.md").write_bytes(b"# Changelog\n\n## [1.2.3] - 2026-09-01\n\n- Ready.\n")
+                selected = owner / "crates" / "example" / "Cargo.toml"
+                for name, version in (
+                    ("example", "version.workspace=true" if inherited else 'version="1.2.3"'),
+                    ("peer", "version.workspace=true"),
+                    ("independent", 'version="0.9.0"'),
+                ):
+                    crate = owner / "crates" / name
+                    (crate / "src").mkdir(parents=True)
+                    (crate / "src/lib.rs").write_bytes(b"")
+                    (crate / "Cargo.toml").write_bytes(f'[package]\nname="{name}"\n{version}\nedition="2021"\n'.encode())
+                subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=owner, capture_output=True, check=True, timeout=30)
+                lock = owner / "Cargo.lock"
+                original = lock.read_bytes()
+                self.assertFalse((selected.parent / "Cargo.lock").exists())
+                policy = ReleasePolicy(package_path="rust/crates/example", package_kind="cargo")
+                self.assertTrue(check_release(root, policy=policy).ok)
+                lock.write_bytes(original.replace(b'name = "example"\nversion = "1.2.3"', b'name = "example"\nversion = "0.1.0"'))
+                self.assertFalse(check_release(root, policy=policy).ok)
+                lock.write_bytes(original)
+                plan = plan_release(root, "v1.2.4", policy=policy, previous_tag="v1.2.3")
+                self.assertEqual(plan.discovery.package.name, "example")
+                edits = {edit.path for edit in plan.edits}
+                self.assertIn(lock.relative_to(root), edits)
+                self.assertIn((manifest if inherited else selected).relative_to(root), edits)
+                self.assertNotIn((selected if inherited else manifest).relative_to(root), edits)
+                apply_release(plan)
+                versions = {entry["name"]: entry["version"] for entry in tomllib.loads(lock.read_text(encoding="utf-8"))["package"]}
+                self.assertEqual(versions, {"example": "1.2.4", "peer": "1.2.4" if inherited else "1.2.3", "independent": "0.9.0"})
+                subprocess.run(
+                    ["cargo", "metadata", "--locked", "--offline", "--format-version", "1"], cwd=selected.parent, capture_output=True, check=True, timeout=30
+                )
+
+    def test_release_package_path_requires_a_string(self) -> None:
+        for invalid in (None, False, 0, []):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "repository-relative path"):
+                ReleasePolicy(package_path=cast(Any, invalid))
 
     def test_quoted_citation_doi_keys_cannot_bypass_metadata_consistency(self) -> None:
         citation = self.root / "CITATION.cff"

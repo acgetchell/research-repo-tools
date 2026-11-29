@@ -193,7 +193,11 @@ def _inventory(root: Path, policy: ReleasePolicy, inputs: tuple[str, ...]) -> tu
     for path in paths:
         _safe_file(root, path)
     if policy.package_kind != "python" and (package_root / "Cargo.toml").is_file():
-        paths.update(Path(os.path.abspath(path)) for path in metadata.workspace_member_manifests(package_root))
+        owner = metadata._cargo_workspace_root(package_root, checkout=root)
+        paths.add(owner / "Cargo.toml")
+        if (owner / "Cargo.lock").exists():
+            paths.add(owner / "Cargo.lock")
+        paths.update(Path(os.path.abspath(path)) for path in metadata.workspace_member_manifests(owner))
     for path in paths:
         _safe_file(root, path)
     return tuple(sorted((path.relative_to(root) for path in paths), key=lambda path: path.as_posix()))
@@ -206,7 +210,7 @@ def discover_release(
     root = root.resolve()
     policy = load(root=root).release if policy is None else policy
     paths = _inventory(root, policy, adapter.input_files if adapter is not None else ())
-    package = metadata.read_package_info(root / policy.package_path, kind=policy.package_kind)
+    package = metadata.read_package_info(root / policy.package_path, kind=policy.package_kind, checkout=root)
     references = tuple(metadata._version_references(root, package, policy, allow_unreleased=allow_unreleased))
     captures: dict[str, list[tuple[int, int]]] = {}
     for rule in policy.rules:

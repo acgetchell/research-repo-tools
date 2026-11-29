@@ -688,8 +688,10 @@ class TestEvidenceInterfaces(unittest.TestCase):
             interface_policy(tooling, policy).replace(tooling / "release-evidence.toml")
             with self.assertRaisesRegex(ValueError, "missing accepted pre-tag"):
                 require_tag_evidence(settings, tag, COMMIT)
+            override_policy = (tooling / "release-evidence.toml").rename(tooling / "custom.toml")
             with contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(cli.run(cli.parser().parse_args(["release", "evidence", "accept"]), settings), 0)
+                self.assertEqual(cli.run(cli.parser().parse_args(["release", "evidence", "accept", str(override_policy)]), settings), 0)
+            override_policy.rename(tooling / "release-evidence.toml")
             enrolled = {path.name: path.read_bytes() for path in directory.iterdir()}
             self.assertEqual(enrolled["42.zip"], provider.payload)
             record = json.loads(enrolled["selection.json"])
@@ -719,6 +721,45 @@ class TestEvidenceInterfaces(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "size or SHA-256"):
                 require_tag_evidence(settings, tag, COMMIT)
             self.assertEqual((directory / "42.zip").read_bytes(), b"damaged")
+            (directory / "42.zip").write_bytes(enrolled["42.zip"])
+
+            # A maintainer can archive the complete untagged handoff before accepting a newly reviewed attempt.
+            provider.run["run_attempt"] = 3
+            for job in provider.jobs:
+                job["run_attempt"] = 3
+            provider.certificate["runInvocationURI"] = "https://github.com/example/package/actions/runs/123/attempts/3"
+            provider.artifact.update(id=44, name=f"{policy.artifact_prefix}-123-3")
+            provider.retain(create_evidence_manifest(policy, "1.2.3", COMMIT, 123, 3, provider.read, archive=archive, tools=TOOLS), archive.read_bytes())
+            with self.assertRaisesRegex(ValueError, "attempt changed"):
+                accept_native_evidence(settings)
+            archived = directory.parent.with_name(f"{COMMIT}-attempt-2")
+            directory.parent.rename(archived)
+            with self.assertRaisesRegex(ValueError, "missing accepted pre-tag"):
+                require_tag_evidence(settings, tag, COMMIT)
+            path, renewed = accept_native_evidence(settings)
+            self.assertEqual(path, directory)
+            self.assertEqual(json.loads(renewed)["run"]["run_attempt"], 3)
+            self.assertEqual(require_tag_evidence(settings, tag, COMMIT), COMMIT)
+            self.assertEqual({path.name: path.read_bytes() for path in (archived / "evidence").iterdir()}, enrolled)
+
+    def test_built_in_distribution_acceptance_rejects_an_explicit_policy_before_verifying(self):
+        from research_repo_tools import config
+
+        settings = config.parse(
+            {
+                "publishing": {
+                    "registry": "pypi",
+                    "package": "research-repo-tools",
+                    "repository": release_validation.REPOSITORY,
+                    "required-checks": [{"name": "linux", "app-id": 7}],
+                }
+            },
+            root=self.checkout,
+        )
+        args = cli.parser().parse_args(["release", "evidence", "accept", "typo.toml"])
+        with patch("research_repo_tools.release_backup.accept_distribution_evidence") as verify, self.assertRaisesRegex(ValueError, "omit the policy path"):
+            cli.run(args, settings)
+        verify.assert_not_called()
 
     def test_release_recipe_runs_locked_tooling_outside_checkout_with_real_uv(self):
         # Probe the real Just and uv boundary with a single offline wheel; the
@@ -1525,7 +1566,11 @@ class TestPythonDistributionEvidence(unittest.TestCase):
         checkout = self.root.resolve() / "checkout"
         tooling = checkout / "tooling"
         tooling.mkdir(parents=True)
-        (checkout / "pyproject.toml").write_bytes(b'[project]\nname="example_app"\nversion="1.2.3"\n')
+        (checkout / "pyproject.toml").write_bytes(b'[project]\nname="example_app"\nversion="1.2.3"\n[tool.uv]\npackage=false\n')
+        lock = checkout / "uv.lock"
+        lock.write_bytes(b'[[package]]\nname="example-app"\nversion="1.2.3"\nsource={virtual="."}\n')
+        (checkout / "Cargo.toml").write_bytes(b'[package]\nname="other"\nversion="9.8.7"\n')
+        (checkout / "CHANGELOG.md").write_bytes(b"# Changelog\n\n## [1.2.3] - 2026-09-01\n\n- Ready.\n")
         assert PYTHON.distributions is not None
         policy = replace(PYTHON, signing_job=SOURCE.signing_job, distributions=replace(PYTHON.distributions, index_url="https://pypi.org"))
         provider = self.provider(policy)
@@ -1553,6 +1598,15 @@ class TestPythonDistributionEvidence(unittest.TestCase):
                     accept_native_evidence(settings)
             self.assertFalse((checkout.parent / "release-handoffs").exists())
             interface_policy(tooling, policy).replace(tooling / "release-evidence.toml")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.run(cli.parser().parse_args(["release", "check", "v1.2.3"]), settings), 0)
+            original_lock = lock.read_bytes()
+            lock.write_bytes(original_lock.replace(b"1.2.3", b"0.1.0"))
+            try:
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaisesRegex(ValueError, "metadata validation failed"):
+                    cli.run(cli.parser().parse_args(["release", "check", "v1.2.3"]), settings)
+            finally:
+                lock.write_bytes(original_lock)
             directory, original = accept_native_evidence(settings)
             files = {}
             self.assertEqual(accept_native_evidence(settings, require_saved=True, collect_files=files), (directory, original))

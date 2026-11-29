@@ -278,12 +278,19 @@ class RegistryProvider:
             target,
         )
         self.event.retain_published()
+        self.recovery = ReceiptProvider(self.event.policy, target)
+        self.recovery.artifact.update(id=302, name="registry-dispatch-301-1")
+        self.recovery.artifact["workflow_run"]["id"] = 301
 
     def workflow(self, endpoint, *, repository):
         assert repository == REPOSITORY
         if "/runs?event=" in endpoint:
             runs = self.history if "event=workflow_dispatch" in endpoint else [self.event.run]
             return {"total_count": len(runs), "workflow_runs": runs}
+        if endpoint == "actions/runs/301":
+            return self.history[0].copy()
+        if endpoint == "actions/runs/301/artifacts?per_page=100&page=1":
+            return {"total_count": len(self.recovery.artifacts), "artifacts": self.recovery.artifacts}
         return self.event.read(endpoint)
 
     def dispatch(self, program, arguments, *, input, cwd):
@@ -300,6 +307,7 @@ class RegistryProvider:
         request = json.loads(input)
         assert request["ref"] == self.target.tag and request["inputs"]["tag"] == self.target.tag
         self.requests.append(request)
+        self.retain_dispatch_inputs(request["inputs"])
         self.history.append(
             dict(
                 self.event.run,
@@ -311,6 +319,9 @@ class RegistryProvider:
             )
         )
         return subprocess.CompletedProcess(arguments, 0, b'{"workflow_run_id":301}', b"")
+
+    def retain_dispatch_inputs(self, inputs):
+        self.recovery.retain({"registry-dispatch.json": deterministic_json({"inputs": inputs, "run": "301", "attempt": "1"})})
 
     def registry(self, url, *, limit):
         if self.tool_files:
@@ -428,6 +439,9 @@ class TestMaintainerWorkflow(unittest.TestCase):
                 normalized = ["gh", *args[1:]]
                 if normalized[-1].endswith("/201/zip"):
                     return (registry.event if server.published else draft).execute(normalized, **kwargs)
+                if normalized[-1] == f"repos/{REPOSITORY}/actions/artifacts/302/zip":
+                    kwargs["stdout"].write(registry.recovery.zip)
+                    return subprocess.CompletedProcess(args, 0)
                 return producer.execute(normalized, **kwargs)
             return original(args, **kwargs)
 
@@ -530,8 +544,14 @@ class TestMaintainerWorkflow(unittest.TestCase):
             receipt = state / "dispatch.run.json"
             original_receipt = receipt.read_bytes()
             receipt.unlink()
-            self.assertIn("ambiguous registry dispatch", workflow("upload", TAG, "--approve", status=1))
-            receipt.write_bytes(original_receipt)
+            with patch.object(registry.recovery, "artifacts", []):
+                self.assertIn("ambiguous registry dispatch", workflow("upload", TAG, "--approve", status=1))
+            registry.retain_dispatch_inputs({**registry.requests[0]["inputs"], "proof": "{}"})
+            self.assertIn("dispatch inputs differ", workflow("upload", TAG, "--approve", status=1))
+            self.assertFalse(receipt.exists())
+            registry.retain_dispatch_inputs(registry.requests[0]["inputs"])
+            self.assertIn("/actions/runs/301", workflow("upload", TAG, "--approve"))
+            self.assertEqual(receipt.read_bytes(), original_receipt)
             self.assertEqual(len(registry.requests), 1)
             self.assertEqual(registry.files, {})
             request = registry.requests[0]

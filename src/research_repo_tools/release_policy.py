@@ -145,7 +145,7 @@ class ReleasePolicy:
     package_kind: Literal["auto", "cargo", "python"] = "auto"
 
     def __post_init__(self) -> None:
-        if self.package_path:
+        if self.package_path != "":
             relative_path(self.package_path)
         if self.package_kind not in ("auto", "cargo", "python"):
             raise ValueError("release package kind must be auto, cargo or python")

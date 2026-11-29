@@ -151,7 +151,7 @@ def accept_native_evidence(
     path = settings.path(str(configuration) if configuration is not None else _configuration(settings).get("native-policy", "tooling/release-evidence.toml"))
     original = path.read_bytes()
     policy = _load_registry_evidence_policy(settings, path)
-    version = read_package_info(settings.root / policy.path_in_vcs, kind=policy.package_kind).version
+    version = read_package_info(settings.root / policy.path_in_vcs, kind=policy.package_kind, checkout=settings.root).version
     commit = resolve_revision(settings.root, "HEAD")
     tag = f"v{version}"
     directory = evidence_directory(settings.root, policy.validation.repository, tag, commit)

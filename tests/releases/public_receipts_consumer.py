@@ -115,6 +115,22 @@ class TestDraftReceipts(unittest.TestCase):
             ):
                 verify_published_event(policy, provider.target, selection, provider.read)
 
+    def test_published_event_rejects_rerun_during_final_artifact_read(self):
+        provider, policy, selection, _ = self.published()
+
+        def read(endpoint):
+            result = provider.read(endpoint)
+            if provider.downloads and endpoint == f"actions/artifacts/{selection.artifact}":
+                provider.run["run_attempt"] = 2
+            return result
+
+        with (
+            patch("research_repo_tools.release_validation.subprocess.run", side_effect=provider.execute),
+            self.assertRaisesRegex(ValueError, "published event run"),
+        ):
+            verify_published_event(policy, provider.target, selection, read)
+        self.assertEqual(len(provider.downloads), 1)
+
     def test_branch_tag_collisions_require_source_workflow_with_tag_only_push(self):
         for trigger in ("on: push", "on: [push]", "on: {push: {}}", 'on: {push: {branches: ["v1.2.3"]}}', 'on: {push: {tags: ["v*"], branches: ["*"]}}'):
             with self.subTest(trigger=trigger):

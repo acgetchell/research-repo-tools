@@ -4049,7 +4049,16 @@ sys.exit(status)
             "tools.json",
         ]
         before = self.log.read_bytes()
-        self.assertEqual(main(cmd), 0)
+
+        def replace_caller_archive_after_native_verification(*args, **kwargs):
+            accepted = verify_candidate_release(*args, **kwargs)
+            (owner / crate).write_bytes(b"another packaging run")
+            return accepted
+
+        with patch("research_repo_tools.candidate_reuse.verify_candidate_release", side_effect=replace_caller_archive_after_native_verification):
+            self.assertEqual(main(cmd), 0)
+        self.assertEqual((owner / crate).read_bytes(), b"another packaging run")
+        (owner / crate).write_bytes(payloads[crate])
         self.assertEqual(len(event.downloads), 1)
         self.assertEqual(self.log.read_bytes(), before)
         dispatch = owner / "dispatch.json"
