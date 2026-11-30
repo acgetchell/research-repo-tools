@@ -1,6 +1,7 @@
 """Release tag syntax, GitHub URLs, and Markdown anchors."""
 
 import re
+import unicodedata
 
 _GITHUB_TAG_ANNOTATION_LIMIT = 125000
 _GITHUB_REPO_COMPONENT_RE = re.compile("^[A-Za-z0-9_.-]+$")
@@ -46,9 +47,9 @@ def _github_repo_url(path: str) -> str:
 
 def _heading_to_anchor(heading_line: str) -> str:
     """Convert a markdown heading line to a GitHub-compatible anchor slug."""
+    from markdown_it import MarkdownIt
+
     heading = heading_line.removeprefix("## ").strip()
-    heading = re.sub("\\[([^\\]]+)\\]\\([^)]+\\)", "\\1", heading)
-    heading = re.sub("\\[([^\\]]+)\\]", "\\1", heading)
-    heading = heading.lower()
-    heading = re.sub("[^a-z0-9\\s-]", "", heading)
-    return re.sub("\\s+", "-", heading)
+    inline = MarkdownIt("commonmark").parseInline(heading)[0]
+    text = "".join(token.content for token in inline.children or () if token.type in {"text", "code_inline"})
+    return "".join(char for char in text.strip().lower().replace(" ", "-") if char in "-_" or char.isalnum() or unicodedata.category(char).startswith("M"))

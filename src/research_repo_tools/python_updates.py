@@ -9,6 +9,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from research_repo_tools import config, dependencies, files, python_baseline, python_locks, python_resolution, python_tools, toolchain, toolchain_config
+from research_repo_tools._venv_config import environment_site_packages
 from research_repo_tools.dependency_policy import project_manifests
 from research_repo_tools.process import run_command_live
 from research_repo_tools.release_policy import relative_path
@@ -53,7 +54,7 @@ def _projects(settings: config.Config, *, adopt_supplier: bool) -> tuple[tuple[P
             dependencies._python_constraints(dependencies._required_table(data, "project"))
             tool = config._table(data.get("tool", {}), "tool")
             uv = config._table(tool.get("uv", {}), "tool.uv")
-            if adopt_supplier and project == main.parent and "workspace" in uv:
+            if (adopt_supplier or settings.toolchain.inherit_rust) and project == main.parent and "workspace" in uv:
                 workspace = project_manifests(project, "python")
             else:
                 python_resolution.policy(text, project)
@@ -122,6 +123,12 @@ def update(settings: config.Config, *, adopt_supplier: str | None = None, promot
     targets = tuple(project / name for project in active_projects for name in ("pyproject.toml", "uv.lock"))
     planned = dict(promotion.writes) if promotion is not None else {}
     targets = tuple(dict.fromkeys((*targets, *workspace, *planned)))
+    rust_pin = settings.root / "rust-toolchain.toml"
+    inherit_rust = settings.toolchain.inherit_rust and promote is None
+    if inherit_rust:
+        if rust_pin.is_symlink() or rust_pin.is_junction() or not rust_pin.is_file():
+            raise ValueError("inherit-rust requires a regular rust-toolchain.toml")
+        targets += (rust_pin,)
     had_environment = {project: (project / ".venv").exists() for project in active_projects}
     attempted_sync: list[Path] = []
     originals: Mapping[Path, bytes | None] = dict[Path, bytes | None]()
@@ -130,6 +137,10 @@ def update(settings: config.Config, *, adopt_supplier: str | None = None, promot
         project_env = env | {"UV_PROJECT_ENVIRONMENT": str(project / ".venv")}
         target = ["--directory", str(project), "--project", str(project)]
         groups = ["--group", "dev"] if project == projects[0] else []
+        if inherit_rust and project == projects[0]:
+            declarations = tomllib.loads((project / "pyproject.toml").read_text(encoding="utf-8"))
+            if "tooling" in declarations.get("dependency-groups", {}):
+                groups.extend(["--group", "tooling"])
         run_command_live(uv, ["sync", "--locked", "--no-active", "--managed-python", *groups, *target], cwd=project, env=project_env, timeout=600)
 
     try:
@@ -175,6 +186,19 @@ def update(settings: config.Config, *, adopt_supplier: str | None = None, promot
                     from research_repo_tools.python_adoption import _check_tools
 
                     _check_tools(promotion_root, settings.toolchain.inherit_python_tools)
+            if inherit_rust:
+                package = environment_site_packages(projects[0] / ".venv") / "research_repo_tools"
+                channel = toolchain_config.shared_rust_channel(package)
+                original = originals[rust_pin]
+                if original is None or runtime.plan.rust is None:
+                    raise ValueError("inherit-rust requires a checked-in rust-toolchain.toml")
+                updated = toolchain_config.adopted_rust_pin(original, channel)
+                if updated != original:
+                    # Cargo tools are keyed by compiler version. Install the new selection
+                    # while the original declarations and environment can still be restored.
+                    next_plan = replace(runtime.plan, rust=replace(runtime.plan.rust, channel=channel))
+                    toolchain.Runtime(next_plan).sync()
+                    files.replace_many({rust_pin: updated}, expected={rust_pin: original})
             for manifest in workspace:
                 if manifest.read_bytes() != planned.get(manifest, originals[manifest]):
                     raise ValueError(f"workspace manifest changed during supplier update: {manifest}")

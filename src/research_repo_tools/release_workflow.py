@@ -2,9 +2,14 @@
 
 import argparse
 import os
+import re
+import sys
 import tomllib
+from dataclasses import replace
+from difflib import unified_diff
 from pathlib import Path
 
+lazy from research_repo_tools._console import console_text
 lazy from research_repo_tools.config import Config
 lazy from research_repo_tools.evidence import _digest, sha256
 lazy from research_repo_tools.files import _publish_new_file
@@ -13,8 +18,8 @@ lazy from research_repo_tools.published_event import _render_asset_name
 lazy from research_repo_tools.release_assets import ReleaseTarget, _read_target, _stable_tag, require_release_checkout, serialize_release_target
 lazy from research_repo_tools.release_metadata import configured_metadata_policy, read_package_info
 lazy from research_repo_tools.release_policy import relative_path
-lazy from research_repo_tools.release_publishing import _settings, check_reviewed_release, publish_reviewed_release, verify_publication
-lazy from research_repo_tools.release_staging import _read, _reviewed_inventory, receive_release_assets, stage_release_assets
+lazy from research_repo_tools.release_publishing import _settings, check_reviewed_release, publish_reviewed_transfer, verify_publication
+lazy from research_repo_tools.release_staging import _read, _reviewed_inventory, receive_release_assets, review_digest, stage_release_assets
 
 __all__: list[str] = []
 
@@ -47,12 +52,15 @@ def _configuration(settings: Config) -> dict[str, str]:
     if (
         type(schema) is not int
         or schema != 1
-        or raw.keys() - {"native-policy", "draft-receipt-policy", "benchmark-asset", "benchmark-workflow", "event-policy"}
+        or raw.keys() - {"native-policy", "draft-receipt-policy", "benchmark-asset", "benchmark-workflow", "event-policy", "registry-workflow"}
     ):
         raise ValueError("unsupported release workflow configuration")
     if ("benchmark-asset" in raw) != ("benchmark-workflow" in raw):
         raise ValueError("configure benchmark-asset and benchmark-workflow together")
-    return {key: relative_path(value) for key, value in raw.items()}
+    options = {key: relative_path(value) for key, value in raw.items()}
+    if "registry-workflow" in options and not re.fullmatch(r"\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml", options["registry-workflow"]):
+        raise ValueError("registry-workflow must identify a YAML file directly under .github/workflows")
+    return options
 
 
 def cargo_target(settings: Config) -> tuple[str, str]:
@@ -60,10 +68,12 @@ def cargo_target(settings: Config) -> tuple[str, str]:
     from research_repo_tools.release_interfaces import _native_policy_bytes, _parse_evidence_policy, _registry_evidence_policy
     from research_repo_tools.release_metadata import _read_toml, _require_table
 
-    if _settings(settings).registry != "crates-io":
+    if _settings(settings).registry not in (None, "crates-io"):
         raise ValueError("a Cargo release target requires crates-io publishing")
     payload = _native_policy_bytes(settings.root, _configuration(settings).get("native-policy", _NATIVE))
     policy = _registry_evidence_policy(settings, _parse_evidence_policy(payload))
+    if policy.guarantee != "cargo-archive":
+        raise ValueError("a Cargo release target requires a Cargo archive evidence policy")
     relative = relative_path((Path(policy.path_in_vcs) / "Cargo.toml").as_posix())
     manifest = settings.root.resolve() / relative
     if not manifest.is_file() or manifest.resolve() != manifest:
@@ -178,12 +188,26 @@ def _benchmark_files(settings: Config, state: Path, name: str, tag: str) -> dict
     return {name: _read(state / archive, 256 << 20), **{item: _read(state / item, 256 << 20) for item in ("policy.json", "acceptance.json")}}
 
 
-def _collect(settings: Config, tag: str, commit: str, state: Path) -> tuple[ReleaseTarget, dict[str, bytes]]:
+def _verified_files(settings: Config, tag: str, state: Path) -> tuple[bytes, dict[str, bytes]]:
+    """Revalidate the accepted native and benchmark files for this exact handoff."""
     from research_repo_tools.release_backup import accept_native_evidence
 
     config = _configuration(settings)
     files: dict[str, bytes] = {}
-    _, selection = accept_native_evidence(settings, Path(config.get("native-policy", _NATIVE)), require_saved=True, collect_files=files)
+    directory, selection = accept_native_evidence(settings, Path(config.get("native-policy", _NATIVE)), require_saved=True, collect_files=files)
+    if directory != state / "evidence":
+        raise ValueError("accepted native evidence belongs to a different release handoff")
+    if "benchmark-asset" in config:
+        extra = _benchmark_files(settings, state, config["benchmark-asset"], tag)
+        if extra.keys() & files.keys():
+            raise ValueError("benchmark filename conflicts with a native release file")
+        files.update(extra)
+    return selection, files
+
+
+def _collect(settings: Config, tag: str, commit: str, state: Path) -> tuple[ReleaseTarget, dict[str, bytes]]:
+    config = _configuration(settings)
+    selection, files = _verified_files(settings, tag, state)
     _run(
         settings,
         "assets",
@@ -199,11 +223,6 @@ def _collect(settings: Config, tag: str, commit: str, state: Path) -> tuple[Rele
         str(state / "draft"),
     )
     target = _read_target(state / "draft" / "target.json")
-    if "benchmark-asset" in config:
-        extra = _benchmark_files(settings, state, config["benchmark-asset"], tag)
-        if extra.keys() & files.keys():
-            raise ValueError("benchmark filename conflicts with a native release file")
-        files.update(extra)
     return target, files
 
 
@@ -222,6 +241,58 @@ def _reviewed_ci(settings: Config, state: Path, args: argparse.Namespace) -> byt
     return original
 
 
+def _review_text(value: str, *, multiline: bool = False) -> str:
+    """Keep release text readable without allowing control characters to alter terminal output."""
+    if multiline:
+        value = value.replace("\r\n", "\n")
+    visible = "".join(c if c.isprintable() or (multiline and c in "\n\t") else ascii(c)[1:-1] for c in value)
+    return console_text(visible, sys.stdout)
+
+
+def _inspect(settings: Config, state: Path, target: ReleaseTarget) -> None:
+    """Compare the captured draft with its staged assets, wording and changelog without recording approval."""
+    from research_repo_tools.changelog import notes
+    from research_repo_tools.release_assets import _observe_release_target
+
+    transfer = _read(state / "transfer.json", 1024 * 1024)
+    digest = sha256(transfer)
+    expected = {name: (identifier, size, hashed) for name, identifier, size, hashed in _reviewed_inventory(target, transfer, digest)}
+    # Keep the captured ID, tag and commit checks. A title change should be visible in the report.
+    release = _observe_release_target(settings.root, replace(target, expected_title=None), checkout=settings.root)
+    print(f"{target.repository} draft {target.release_id}  {target.tag} at {target.commit}  draft={release.draft}")
+    if release.html_url is None:
+        raise ValueError("GitHub did not return a URL for the captured draft")
+    body = release.body or ""
+    print(f"{release.html_url}\nTitle: {_review_text(release.title or '')}\nRelease notes:\n{_review_text(body, multiline=True)}")
+    entry, path, _ = notes(settings, target.tag)
+    print(f"Changelog ({_review_text(path.name)}):\n{_review_text(entry, multiline=True)}")
+    diff = "\n".join(unified_diff(entry.splitlines(), body.splitlines(), fromfile="changelog", tofile="draft", lineterm=""))
+    if diff:
+        print(_review_text(diff, multiline=True))
+    elif entry != body:
+        print("The changelog and draft differ only in line endings or their final newline.")
+    observed = {name: (identifier, size, hashed) for name, identifier, size, hashed in release.assets}
+    states = dict(release.asset_states)
+    issues = []
+    for name in sorted(expected.keys() | observed.keys()):
+        wanted, actual = expected.get(name), observed.get(name)
+        if actual is None:
+            status = "missing"
+        elif wanted is None:
+            status = "extra"
+        elif wanted != actual or states.get(actual[0]) != "uploaded":
+            status = "changed"
+        else:
+            status = "matched"
+        print(f"{status} {_review_text(name)}  expected (ID, bytes, SHA-256) {wanted}  live {actual}")
+        if status != "matched":
+            issues.append(_review_text(name))
+    if issues:
+        raise ValueError(f"draft inventory differs for {', '.join(issues)}")
+    if review_digest(release, digest) != _digest_file(state / "staged-content.sha256"):
+        raise ValueError("draft title or notes changed after staging")
+
+
 def _stage_or_review(settings: Config, action: str, state: Path, target: ReleaseTarget, files: dict[str, bytes], *, reuse: bytes | None = None) -> None:
     transfer = state / "transfer.json"
     if action == "stage":
@@ -232,7 +303,7 @@ def _stage_or_review(settings: Config, action: str, state: Path, target: Release
             path = state / "package" / name
             _retain(path, payload)
             paths.append(path)
-        stage_release_assets(
+        transfer_bytes = stage_release_assets(
             settings.root,
             target,
             paths,
@@ -242,6 +313,15 @@ def _stage_or_review(settings: Config, action: str, state: Path, target: Release
             destination=transfer,
             approve=True,
         )
+        from research_repo_tools.release_assets import _observe_release_target, _require_reviewed_inventory
+
+        release = _observe_release_target(settings.root, target, checkout=settings.root)
+        digest = sha256(transfer_bytes)
+        _require_reviewed_inventory(release, _reviewed_inventory(target, transfer_bytes, digest))
+        if release.html_url is None:
+            raise ValueError("GitHub did not return a URL for the captured draft; rerun just release-stage")
+        _retain(state / "staged-content.sha256", (review_digest(release, digest) + "\n").encode("ascii"))
+        print(f"Draft {target.release_id}: {release.html_url}\nInspect with just release-inspect {target.tag}")
         return
     payload = _read(transfer, 1024 * 1024)
     digest = sha256(payload)
@@ -252,8 +332,12 @@ def _stage_or_review(settings: Config, action: str, state: Path, target: Release
     from research_repo_tools.release_assets import _require_reviewed_inventory
 
     _require_reviewed_inventory(release, expected)
+    wording = review_digest(release, digest)
+    if wording != _digest_file(state / "staged-content.sha256"):
+        raise ValueError("draft title or notes changed after staging")
     receive_release_assets(settings.root, target, payload, transfer_sha256=digest, output=state / "reviewed")
     _retain(state / "reviewed-ci.json", reuse if reuse is not None else b"null\n")
+    _retain(state / "reviewed-content.sha256", (wording + "\n").encode("ascii"))
     _retain(state / "reviewed.sha256", (digest + "\n").encode("ascii"))
     print(f"Reviewed release {target.release_id}, transfer SHA-256 {digest}")
     for name, identifier, size, hashed in sorted(expected):
@@ -291,8 +375,9 @@ def run_workflow(settings: Config, args: argparse.Namespace, *, prepared: tuple[
         registry_dispatch.hosted(settings, args)
         return
     publishing = _settings(settings)
-    package_root = settings.root / configured_metadata_policy(settings).package_path
-    package = read_package_info(package_root, kind="cargo" if publishing.registry == "crates-io" else "python", checkout=settings.root)
+    metadata = configured_metadata_policy(settings)
+    kind = metadata.package_kind if publishing.registry is None else "cargo" if publishing.registry == "crates-io" else "python"
+    package = read_package_info(settings.root / metadata.package_path, kind=kind, checkout=settings.root)
     tag = _stable_tag(f"v{package.version}" if args.tag is None else args.tag)
     if tag != f"v{package.version}":
         raise ValueError("requested release tag differs from checkout package version")
@@ -301,10 +386,51 @@ def run_workflow(settings: Config, args: argparse.Namespace, *, prepared: tuple[
     action = args.operation
     if action == "status":
         print(f"{tag} at {commit}\n{state}")
-        for entry in ("evidence/acceptance.json", "draft/target.json", "staging.json", "transfer.json", "reviewed.sha256", "dispatch.json"):
+        for entry in (
+            "evidence/acceptance.json",
+            "draft/target.json",
+            "staging.json",
+            "transfer.json",
+            "staged-content.sha256",
+            "reviewed-ci.json",
+            "reviewed-content.sha256",
+            "reviewed.sha256",
+            "dispatch.json",
+        ):
             print(f"{'retained' if (state / entry).is_file() else 'missing '}  {entry}")
         return
     require_release_checkout(settings.root, commit)
+    if action != "stage":
+        required = ["draft/target.json", "transfer.json"]
+        if action in {"benchmarks", "review", "inspect"}:
+            required.append("staged-content.sha256")
+        if action in {"publish", "upload", "verify"}:
+            required.append("reviewed.sha256")
+        if action == "publish" or (action == "verify" and publishing.registry is None):
+            required.append("reviewed-content.sha256")
+        for name in required:
+            if not (state / name).exists():
+                resume = (
+                    "Staging is incomplete. Rerun just release-stage from the same checkout and handoff."
+                    if not name.startswith("reviewed")
+                    else f"Rerun just release-review {tag} after inspecting the draft."
+                )
+                raise ValueError(f"{tag}: missing {name}. {resume} See RECOVERING_RELEASES.md#recover-staging")
+    if action == "publish" and publishing.registry is None:
+        # The authenticated receipt was retained during review. Reuse that target
+        # even when a lost PATCH response has already made the draft immutable.
+        saved = _read_target(state / "draft/target.json")
+        if (saved.repository, saved.tag, saved.commit) != (publishing.repository, tag, commit):
+            raise ValueError("retained target differs from this release checkout")
+        publish_reviewed_transfer(
+            settings,
+            saved,
+            _read(state / "transfer.json", 1024 * 1024),
+            transfer_sha256=_digest_file(state / "reviewed.sha256"),
+            review_sha256=_digest_file(state / "reviewed-content.sha256"),
+            reuse_evidence=_reviewed_ci(settings, state, args),
+        )
+        return
     if action in ("stage", "review", "publish"):
         target, files = prepared if prepared is not None else _collect(settings, tag, commit, state)
         if (target.repository, target.tag, target.commit) != (publishing.repository, tag, commit):
@@ -319,22 +445,31 @@ def run_workflow(settings: Config, args: argparse.Namespace, *, prepared: tuple[
             assets = _reviewed_inventory(target, transfer, digest)
             if {(name, len(data), sha256(data)) for name, data in files.items()} != {(name, size, hashed) for name, _, size, hashed in assets}:
                 raise ValueError("original reviewed transfer and current verified candidate differ")
-            from dataclasses import replace
-
-            from research_repo_tools.release_publishing import _require_immutable_releases, check_release_source
+            from research_repo_tools.release_publishing import check_release_source
 
             if reuse is not None:
                 # The packaged release-event and dispatch jobs require every check on the release commit.
                 check_release_source(settings, tag, commit=target.commit)
             registry_dispatch.check_upload_capacity(settings, tag, state, transfer)
-            _require_immutable_releases(settings.root, target.repository)
-            staged_settings = replace(settings, publishing=replace(publishing, require_immutable=True))
-            publish_reviewed_release(staged_settings, tag, target=target, expected_assets=assets, reuse_evidence=reuse)
+            publish_reviewed_transfer(
+                settings, target, transfer, transfer_sha256=digest, review_sha256=_digest_file(state / "reviewed-content.sha256"), reuse_evidence=reuse
+            )
         return
     target = _read_target(state / "draft" / "target.json")
     if (target.repository, target.tag, target.commit) != (publishing.repository, tag, commit):
         raise ValueError("retained target differs from this release checkout")
-    if action == "verify":
+    if action == "inspect":
+        _inspect(settings, state, target)
+    elif action == "verify" and publishing.registry is None:
+        from research_repo_tools.release_staging import verify_published_inventory
+
+        transfer = _read(state / "transfer.json", 1024 * 1024)
+        digest = _digest_file(state / "reviewed.sha256")
+        published = verify_published_inventory(settings.root, target, transfer, transfer_sha256=digest)
+        if review_digest(published, digest) != _digest_file(state / "reviewed-content.sha256"):
+            raise ValueError("published title or notes differ from the original review")
+        print(f"Verified immutable GitHub release {target.tag} ({target.release_id})")
+    elif action == "verify":
         _verify(settings, target, state, attempts=args.attempts, interval=args.interval)
     elif action == "benchmarks":
         registry_dispatch.benchmarks(settings, target, state, _configuration(settings), recover_run=args.recover_run)
@@ -346,7 +481,7 @@ def add_commands(release) -> None:
     commands = release.add_parser("workflow", help="stage, review and promote the retained exact-commit release").add_subparsers(
         dest="operation", required=True
     )
-    for action in ("benchmarks", "check-dispatch", "event-receipt", "publish", "review", "stage", "status", "upload", "verify"):
+    for action in ("benchmarks", "check-dispatch", "event-receipt", "inspect", "publish", "review", "stage", "status", "upload", "verify"):
         command = commands.add_parser(action)
         if action in {"check-dispatch", "event-receipt"}:
             command.add_argument("--output", type=Path, required=action == "event-receipt")

@@ -27,7 +27,7 @@ jobs:
             ".github/workflows/audit.yml", ".github/workflows/ci.yml",
             ".github/workflows/codecov.yml", ".github/workflows/codeql.yml",
             ".github/workflows/dependabot-approve.yml", ".github/workflows/dependabot-auto-merge.yml",
-            ".github/workflows/prepare-release.yml", ".github/workflows/publish.yml",
+            ".github/workflows/prepare-release.yml", ".github/workflows/publish.yml", ".github/workflows/verify-release.yml",
             ".github/workflows/zizmor.yml"
           ]
         }, "uv": {

@@ -113,12 +113,19 @@ def _reviewed_inventory(
     return frozenset(expected)
 
 
+def review_digest(release: GitHubRelease, transfer_sha256: str) -> str:
+    """Bind the exact wording to the transfer, which includes the complete release target and inventory."""
+    return sha256(deterministic_json({"title": release.title, "notes": release.body, "transfer_sha256": _digest(transfer_sha256, "transfer digest")}))
+
+
 def verify_published_inventory(root: Path, target: ReleaseTarget, transfer: bytes, *, transfer_sha256: str) -> GitHubRelease:
     """Match every immutable published asset and the remote tag to the independently selected staging batch."""
     expected = _reviewed_inventory(target, transfer, transfer_sha256)
     release = _observe_release_target(root, target, checkout=None, allow_published=True)
     if release.draft or release.prerelease or not release.immutable:
-        raise ValueError("expected an immutable published stable release")
+        raise ValueError(
+            f"expected an immutable published stable release for {target.tag}; finish GitHub publication and verification in Step 2.5 before registry upload"
+        )
     _require_reviewed_inventory(release, expected)
     return release
 

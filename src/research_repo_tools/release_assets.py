@@ -69,6 +69,12 @@ def _gh(root: Path, args: list[str]) -> bytes:
     return run_command_bytes("gh", args, cwd=root, timeout=600).stdout
 
 
+def _github_read(root: Path, args: list[str]) -> bytes:
+    from research_repo_tools.release_validation import retry_github_read
+
+    return retry_github_read(" ".join(args), lambda: _gh(root, args))
+
+
 def _stable_tag(value: object) -> str:
     if not isinstance(value, str) or normalize_tag(value) != value:
         raise ValueError("publication requires a canonical stable vX.Y.Z tag")
@@ -151,7 +157,7 @@ def _read_target(path: Path) -> ReleaseTarget:
 
 def _remote_commit(root: Path, repository: str, tag: str) -> str:
     """Resolve only refs/tags, with bounded annotated-tag peeling and no checkout."""
-    return _resolve_tag_commit(tag, lambda endpoint: _load_json(_gh(root, ["api", f"repos/{repository}/{endpoint}"]), "GitHub tag"))
+    return _resolve_tag_commit(tag, lambda endpoint: _load_json(_github_read(root, ["api", f"repos/{repository}/{endpoint}"]), "GitHub tag"))
 
 
 def _resolve_tag_commit(tag: str, read: Callable[[str], object]) -> str:
@@ -194,6 +200,7 @@ class GitHubRelease:
     title: str | None = None
     asset_states: tuple[tuple[int, str], ...] = ()
     body: str | None = None
+    html_url: str | None = None
 
 
 def lookup_release(root: Path, repository: str, tag: str) -> GitHubRelease:
@@ -202,7 +209,8 @@ def lookup_release(root: Path, repository: str, tag: str) -> GitHubRelease:
     # The REST tag endpoint finds published releases only. gh's release lookup
     # also resolves pending draft tags before we fetch the authoritative ID.
     identity = _object(
-        _load_json(_gh(root, ["release", "view", tag, "--repo", repository, "--json", "databaseId,tagName"]), "GitHub release identity"), "release identity"
+        _load_json(_github_read(root, ["release", "view", tag, "--repo", repository, "--json", "databaseId,tagName"]), "GitHub release identity"),
+        "release identity",
     )
     identifier = identity.get("databaseId")
     if identity.get("tagName") != tag or type(identifier) is not int or identifier <= 0:
@@ -254,6 +262,12 @@ def _parse_release(data: dict[str, object], repository: str, tag: str, expected_
         states.append((identifier, state))
     if len({name for name, *_ in assets}) != len(assets) or len({identifier for _, identifier, *_ in assets}) != len(assets):
         raise ValueError("duplicate release asset name or identity")
+    link = data.get("html_url")
+    if link is not None and (
+        not isinstance(link, str)
+        or re.fullmatch(rf"(?i:https://github\.com/{re.escape(repository)})/releases/tag/(?:{re.escape(tag)}|untagged-[a-zA-Z0-9_-]+)", link) is None
+    ):
+        raise ValueError("GitHub release URL differs from the captured repository or tag")
     return GitHubRelease(
         repository,
         tag,
@@ -265,15 +279,16 @@ def _parse_release(data: dict[str, object], repository: str, tag: str, expected_
         data["name"],
         tuple(states),
         body,
+        link,
     )
 
 
 def _release_by_id(root: Path, repository: str, tag: str, identifier: int) -> GitHubRelease:
     endpoint = f"repos/{repository}/releases/{identifier}"
-    data = _object(_load_json(_gh(root, ["api", endpoint]), "GitHub release"), "release")
+    data = _object(_load_json(_github_read(root, ["api", endpoint]), "GitHub release"), "release")
     # Validate the ID response before requesting its complete paginated inventory.
     _parse_release(data, repository, tag, identifier)
-    pages = _load_json(_gh(root, ["api", "--paginate", "--slurp", f"{endpoint}/assets?per_page=100"]), "GitHub asset pages")
+    pages = _load_json(_github_read(root, ["api", "--paginate", "--slurp", f"{endpoint}/assets?per_page=100"]), "GitHub asset pages")
     if not isinstance(pages, list) or not pages or any(not isinstance(page, list) for page in pages):
         raise ValueError("GitHub assets require paginated arrays")
     data["assets"] = [asset for page in pages for asset in page]
@@ -308,7 +323,7 @@ def require_release_checkout(checkout: Path, commit: str, *, offline: bool = Fal
 
 def _release_matches(root: Path, repository: str, tag: str) -> list[dict[str, object]]:
     # gh must successfully finish all provider pages. Errors are never absence.
-    pages = _load_json(_gh(root, ["api", "--paginate", "--slurp", f"repos/{repository}/releases?per_page=100"]), "GitHub release pages")
+    pages = _load_json(_github_read(root, ["api", "--paginate", "--slurp", f"repos/{repository}/releases?per_page=100"]), "GitHub release pages")
     if not isinstance(pages, list) or not pages or any(not isinstance(page, list) for page in pages):
         raise ValueError("GitHub releases require paginated arrays")
     releases = [_object(item, "release") for page in pages for item in page]
@@ -406,6 +421,12 @@ def require_draft(release: GitHubRelease) -> None:
 
 
 def _download(root: Path, repository: str, identifier: int, limit: int, *, timeout: float = 600, environment: dict[str, str] | None = None) -> bytes:
+    from research_repo_tools.release_validation import retry_github_read
+
+    return retry_github_read(f"{repository}/releases/assets/{identifier}", lambda: _download_once(root, repository, identifier, limit, timeout, environment))
+
+
+def _download_once(root: Path, repository: str, identifier: int, limit: int, timeout: float, environment: dict[str, str] | None) -> bytes:
     """Bound gh's byte output and deadline without decoding asset bytes."""
     command = [
         str(resolve_executable("gh", cwd=root, env=environment)),

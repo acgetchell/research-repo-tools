@@ -147,6 +147,15 @@ class TestDependencyProvenance(unittest.TestCase):
             self.assertEqual(cli.main(["--root", str(self.root), "release", "dependencies"]), 0)
         self.assertIn("Verified 1 published", output.getvalue())
 
+    def test_equivalent_python_pins_retain_one_locked_identity(self):
+        manifest = self.manifest.replace("==0.2.6", "==0.2.6.0.0").replace("[tool.uv]", 'tools=["research-repo-tools==0.2.6"]\n[tool.uv]')
+        (self.root / "pyproject.toml").write_bytes(manifest.encode())
+        (self.root / "uv.lock").write_bytes(self.lock.replace('version="0.2.6"', 'version="0.2.6.0"').encode())
+        before = self.snapshot()
+        (identity,) = check_release_dependencies(self.root)
+        self.assertEqual((identity.name, identity.version, identity.source), (PACKAGE, "0.2.6.0", dependency_provenance.INDEX))
+        self.assertEqual(self.snapshot(), before)
+
     def test_exact_git_pin_preserves_baseline_and_tools_without_claiming_publication(self):
         self.git()
         before = self.snapshot()

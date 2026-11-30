@@ -311,6 +311,30 @@ POLICY = ValidationPolicy(
 )
 
 
+def retry_github_read[T](description: str, read: Callable[[], T]) -> T:
+    """Retry only an explicitly read-only transport call, before parsing its evidence."""
+    for attempt in range(3):
+        try:
+            return read()
+        except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as error:
+            if isinstance(error, subprocess.CalledProcessError):
+                diagnostic = error.stderr or ""
+                if isinstance(diagnostic, bytes):
+                    diagnostic = diagnostic.decode("utf-8", "replace")
+                status = re.search(r"\bHTTP (\d{3})\b", diagnostic)
+                if status:
+                    transient = status[1] in {"408", "429", "500", "502", "503", "504"}
+                else:
+                    transient = any(message in diagnostic.lower() for message in ("tls handshake timeout", "connection reset by peer", "i/o timeout"))
+                if not transient:
+                    raise
+            if attempt == 2:
+                error.add_note(f"GitHub read {description} failed after 3 attempts. Resume the same step from the original checkout and handoff.")
+                raise
+            time.sleep(2**attempt)
+    raise AssertionError("unreachable GitHub retry state")
+
+
 def gh(*args: str, cwd: Path | None = None) -> str:
     """Run the selected GitHub CLI executable and capture UTF-8 stdout within two minutes."""
     executable = _GH_EXECUTABLE.get()
@@ -320,7 +344,15 @@ def gh(*args: str, cwd: Path | None = None) -> str:
         if selected is None:
             raise FileNotFoundError(f"GitHub CLI executable not found: {executable}")
         executable = str(Path(selected).absolute())
-    return subprocess.run([executable, *args], cwd=cwd, check=True, capture_output=True, text=True, encoding="utf-8", timeout=120).stdout
+
+    def invoke() -> str:
+        return subprocess.run([executable, *args], cwd=cwd, check=True, capture_output=True, text=True, encoding="utf-8", timeout=120).stdout
+
+    if args[:2] in (("repo", "view"), ("attestation", "verify")) or (
+        args[:1] == ("api",) and all(arg in ("--paginate", "--slurp") or not arg.startswith("-") for arg in args)
+    ):
+        return retry_github_read(" ".join(args[:2]) if args[0] != "api" else args[-1], invoke)
+    return invoke()
 
 
 def api(endpoint: str, *, repository: str = REPOSITORY) -> Any:
@@ -579,29 +611,17 @@ class ArtifactBackup:
 
 
 def _download_zip(repository: str, identifier: int, expected_size: int) -> bytes:
+    endpoint = f"repos/{repository}/actions/artifacts/{identifier}/zip"
     with tempfile.TemporaryFile() as stream:
-        for attempt in range(3):
-            # A failed transfer may have written a partial or longer response.
+
+        def download() -> bytes:
             stream.seek(0)
             stream.truncate()
-            try:
-                subprocess.run(
-                    [_GH_EXECUTABLE.get(), "api", f"repos/{repository}/actions/artifacts/{identifier}/zip"],
-                    stdout=stream,
-                    stderr=subprocess.PIPE,
-                    check=True,
-                    timeout=120,
-                )
-                break
-            except subprocess.CalledProcessError as error:
-                diagnostic = error.stderr or b""
-                if isinstance(diagnostic, str):
-                    diagnostic = diagnostic.encode("utf-8")
-                if attempt == 2 or re.search(rb"\bHTTP (?:500|502|503|504)\b", diagnostic) is None:
-                    raise
-                time.sleep(2**attempt)
-        stream.seek(0)
-        return stream.read(expected_size + 1)
+            subprocess.run([_GH_EXECUTABLE.get(), "api", endpoint], stdout=stream, stderr=subprocess.PIPE, check=True, timeout=120)
+            stream.seek(0)
+            return stream.read(expected_size + 1)
+
+        return retry_github_read(endpoint, download)
 
 
 def download_artifact(
@@ -1236,14 +1256,21 @@ def _verify_release_assets(
         bundle = Path(temporary) / BUNDLE
         for asset in assets:
             target = bundle if asset["name"] == BUNDLE else candidate / asset["name"]
+            endpoint = f"repos/{REPOSITORY}/releases/assets/{asset['id']}"
             with target.open("xb") as stream:
-                subprocess.run(
-                    [_GH_EXECUTABLE.get(), "api", f"repos/{REPOSITORY}/releases/assets/{asset['id']}", "-H", "Accept: application/octet-stream"],
-                    stdout=stream,
-                    stderr=subprocess.PIPE,
-                    check=True,
-                    timeout=120,
-                )
+
+                def download() -> None:
+                    stream.seek(0)
+                    stream.truncate()
+                    subprocess.run(
+                        [_GH_EXECUTABLE.get(), "api", endpoint, "-H", "Accept: application/octet-stream"],
+                        stdout=stream,
+                        stderr=subprocess.PIPE,
+                        check=True,
+                        timeout=120,
+                    )
+
+                retry_github_read(endpoint, download)
             if target.stat().st_size != asset["size"] or f"sha256:{_sha(target.read_bytes())}" != asset["digest"]:
                 raise ValueError("downloaded release asset differs from its authoritative digest")
         envelope = _object(_json(bundle.read_bytes()), "promotion envelope")

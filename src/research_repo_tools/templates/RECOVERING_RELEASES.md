@@ -2,6 +2,24 @@
 
 Restore the original checkout, tag variable and external handoff before resuming. Run `just release-status` to find the commit-scoped records for this checkout.
 
+## Contents
+
+- [Recover the release environment](#recover-the-release-environment)
+- [Recover after an unintended update](#recover-after-an-unintended-update)
+- [Recover metadata and notes](#recover-metadata-and-notes)
+- [Recover the release checks and candidate commit](#recover-the-release-checks-and-candidate-commit)
+- [Recover the push gates](#recover-the-push-gates)
+- [Recover the release PR](#recover-the-release-pr)
+- [Recover the original signed evidence](#recover-the-original-signed-evidence)
+- [Reconcile the tag push](#reconcile-the-tag-push)
+- [Recover staging](#recover-staging)
+- [Recover GitHub publication](#recover-github-publication)
+- [Recover registry approval and upload](#recover-registry-approval-and-upload)
+- [Recover downstream verification](#recover-downstream-verification)
+- [Check out the release commit](#check-out-the-release-commit)
+
+A TLS handshake timeout or a missing `draft/target.json` during staging points to [staging recovery](#recover-staging).
+
 ## Recover the release environment
 
 Inspect `git status --short --branch`, the reviewed `uv --version` and `gh auth status`.
@@ -136,6 +154,16 @@ Run `just tag "$TAG"` with the renewed acceptance, inspect its annotation and pe
 
 ## Recover staging
 
+Read-only GitHub requests retry transient transport errors with backoff. If all attempts fail, keep the current tag and handoff.
+For a timeout or missing staging record, resume at [stage the prepared draft](RELEASING.md#3-stage-the-prepared-draft).
+If a draft was staged before the handoff included `staged-content.sha256`, rerun staging to capture its current title and notes, then inspect and review it.
+
+```bash
+just release-stage && just release-benchmarks "$TAG"
+```
+
+When staging succeeds, use its draft URL or [inspect the retained draft](RELEASING.md#4-review-the-draft).
+
 Compare the original draft receipt and target ID with the mutable draft. Keep the staging journal, asset inputs, target and transfer together. On
 a partial upload, rerun `just release-stage` from the same clean checkout and handoff directory. It confirms already uploaded assets and resumes
 missing entries. A competing draft, changed asset ID, changed bytes or additional asset requires reconciliation.
@@ -152,6 +180,10 @@ Once the complete transfer is retained and required checks pass, [review the dra
 
 ## Recover GitHub publication
 
+For a GitHub-only release with an interrupted publish response, restore exclusive writer control and use the same
+`just release-publish "$TAG"` and handoff. It rechecks the original target, wording and complete transfer and recognizes
+an exact immutable release. Resume at [GitHub publication](RELEASING.md#5-publish-the-github-release).
+
 Use the captured numeric release ID from `target.json` to inspect its current lifecycle and complete asset inventory on GitHub.
 If the original mutable draft still matches the transfer, [complete the review and publish](RELEASING.md#5-publish-the-github-release).
 If the same immutable release is published with all reviewed asset IDs and bytes, [check the original event receipt](#recover-registry-approval-and-upload).
@@ -159,7 +191,7 @@ Hold the operation if the ID, tag or assets differ.
 
 ## Recover registry approval and upload
 
-Inspect attempt 1 of the original `release.published` run for the immutable release ID, tag and commit.
+Inspect attempt 1 of the original **Verify published GitHub release** (`release.published`) run for the immutable release ID, tag and commit.
 Wait for the `published-release` job and its receipt artifact. If the job failed, the artifact is missing or expired, or its identity cannot be verified,
 stop before registry dispatch. Preserve the immutable release, event run ID and logs, asset IDs and reviewed transfer for maintainer reconciliation.
 A rerun produces a later attempt. Failed-dispatch recovery requires a verified attempt-one event receipt and an actual registry dispatch.

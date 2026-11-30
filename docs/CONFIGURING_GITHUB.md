@@ -83,13 +83,12 @@ uploads because its GitHub token cannot request OIDC credentials.
 
 Enable `research-repo-tools` in the existing
 [Codecov account](https://app.codecov.io/gh/acgetchell/research-repo-tools), and
-ensure the Codecov GitHub App has access to this repository for PR checks. The
+ensure the Codecov GitHub App has access to this repository for PR checks and coverage comments. The
 selected-Actions allowlist includes `codecov/codecov-action@*`; full SHA pinning
 remains required. Apply the allowlist command above when reconciling settings.
 
-The checked-in `.codecov.yml` makes project and patch statuses advisory and
-disables bot comments. Coverage is visible without a coverage-threshold merge
-gate. Review the measured baseline before changing that policy. The upload job
+Codecov posts its default coverage summary on pull requests. The checked-in
+`.codecov.yml` makes project and patch statuses advisory. The upload job
 reports upload failures, while coverage thresholds are not part of the checked-in
 branch ruleset. Reports remain available as Actions artifacts
 even when the service cannot accept an upload.

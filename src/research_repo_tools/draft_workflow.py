@@ -61,7 +61,11 @@ def plan_release_draft(config: Config, evidence_policy: Path, source: TagSource,
     settings = _settings(config)
     original = _read(evidence_policy)
     policy = load_evidence_policy(evidence_policy)
-    if policy.validation.repository != settings.repository or not settings.matches_package(policy.package) or policy.signing_job is None:
+    if (
+        policy.validation.repository != settings.repository
+        or not settings.matches_package(policy.package, kind=policy.package_kind)
+        or (settings.registry is not None and policy.signing_job is None)
+    ):
         raise ValueError("draft planning requires matching repository/package and signed evidence policy")
     pinned = None if expected is None else _object(parse_release_json(expected), "original draft handoff")
     selection = None if pinned is None else deterministic_json(pinned.get("selection"))
@@ -73,6 +77,7 @@ def plan_release_draft(config: Config, evidence_policy: Path, source: TagSource,
     result = deterministic_json(
         {
             "schema": SCHEMA,
+            **({"github_only": True} if settings.registry is None else {}),
             "repository": settings.repository,
             "source": asdict(source),
             "event": event,
@@ -196,10 +201,13 @@ def prepare_authenticated_draft(
         downloaded = Path(temporary) / "downloaded"
         download_artifact(policy.repository, observed["artifact"], downloaded, ("handoff.json",), max_bytes=LIMIT, max_expanded_bytes=LIMIT)
         payload = _read(downloaded / "handoff.json")
+        raw = _object(parse_release_json(payload), "draft handoff")
+        github_only = raw.get("github_only") is True
         record = _object(
-            parse_release_json(payload),
+            raw,
             "draft handoff",
-            {"schema", "repository", "source", "event", "title", "notes", "evidence_policy", "selection", "checks"},
+            {"schema", "repository", "source", "event", "title", "notes", "evidence_policy", "selection", "checks"}
+            | ({"github_only"} if github_only else set()),
         )
         if (
             record["schema"] != SCHEMA
@@ -264,6 +272,7 @@ def prepare_authenticated_draft(
             recover_release_id=recover_release_id,
             source_checks=tuple(checks),
             verify_inputs=unchanged,
+            require_signed=not github_only,
             reserve_receipt=reserve_receipt if fresh else None,
         )
         target_bytes = serialize_release_target(target)

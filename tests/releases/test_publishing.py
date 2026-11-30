@@ -2,6 +2,7 @@
 
 import copy
 import json
+import re
 import subprocess
 import sys
 import tomllib
@@ -324,8 +325,11 @@ def test_workflow_template_keeps_authentication_and_native_upload_in_approved_jo
     from research_repo_tools.published_event import _render_asset_name
 
     data = yaml.safe_load(changelog.template("publish-crates.yml", owner="example", repository="project"))
-    assert data[True]["release"] == {"types": ["published"]}
-    receipt = data["jobs"]["published-release"]
+    verifier = yaml.safe_load(changelog.template("verify-release-crates.yml", owner="example", repository="project"))
+    assert verifier[True] == {"release": {"types": ["published"]}}
+    assert set(verifier["jobs"]) == {"published-release"}
+    assert set(data[True]) == {"workflow_dispatch"}
+    receipt = verifier["jobs"]["published-release"]
     assert receipt["if"].split(" && ") == [
         "github.repository == 'example/project'",
         "github.event_name == 'release'",
@@ -381,6 +385,7 @@ def test_common_release_recipes_and_guides_share_argument_contracts(tmp_path):
     for recipe, arguments, expected in [
         ("release-check", ["v1.2.3"], "release check"),
         ("release-first", ["v1.2.3", "2026-09-01"], "--first-release"),
+        ("release-inspect", ["v1.2.3"], 'workflow inspect "$1"'),
         ("release-notes", ["v1.2.3"], "changelog notes"),
         ("release-publish", ["v1.2.3"], "--approve"),
         ("release-publish", ["v1.2.3", "--reuse-evidence", "saved approval.json"], '"$@" --approve'),
@@ -432,6 +437,34 @@ def test_common_release_recipes_and_guides_share_argument_contracts(tmp_path):
     assert [command for command in shared if not command.startswith("just release-notes ")] == [
         command for command in common if not command.startswith("just release-notes ")
     ]
+
+
+def test_release_guides_link_each_step_and_chain_staging(tmp_path):
+    from research_repo_tools.process import get_safe_executable
+    from research_repo_tools.release_tags import _heading_to_anchor
+
+    root = Path(__file__).resolve().parents[2]
+    chain = 'just release-stage && just release-benchmarks "$TAG"'
+    for directory in (root / "docs", root / "src/research_repo_tools/templates"):
+        guides = {name: (directory / name).read_text(encoding="utf-8") for name in ("RELEASING.md", "RECOVERING_RELEASES.md")}
+        for name, guide in guides.items():
+            prose = re.sub(r"^```[^\n]*\n.*?^```", "", guide, flags=re.MULTILINE | re.DOTALL)
+            for target, fragment in re.findall(r"\]\((RELEASING\.md|RECOVERING_RELEASES\.md|)#([^)]+)\)", prose):
+                headings = re.findall(r"^#{1,6} (.+)$", guides[target or name], re.MULTILINE)
+                assert fragment in {_heading_to_anchor(heading) for heading in headings}, (name, target, fragment)
+        assert chain in guides["RELEASING.md"] and chain in guides["RECOVERING_RELEASES.md"]
+
+    shell = get_safe_executable("sh")
+    for status, expected in ((1, ["release-stage"]), (0, ["release-stage", "release-benchmarks v1.2.3"])):
+        result = subprocess.run(
+            [shell, "-c", f'just() {{ echo "$*"; return {status}; }}\nTAG=v1.2.3\n{chain}'],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        assert result.returncode == status and result.stdout.splitlines() == expected
 
 
 def test_cli_release_gate_reads_current_event_and_rejects_wrong_tag(consumer, monkeypatch):

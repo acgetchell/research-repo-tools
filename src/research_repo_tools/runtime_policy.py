@@ -26,7 +26,7 @@ from packaging.utils import canonicalize_name, parse_wheel_filename
 from packaging.version import Version
 
 from research_repo_tools._dependency_probe import MAX_NATIVE_BYTES, distribution_inventory, inspect_distribution
-from research_repo_tools._venv_config import isolated_configuration, matches_running_python
+from research_repo_tools._venv_config import environment_site_packages, isolated_configuration, matches_running_python
 from research_repo_tools.dependency_build_receipts import read_regular
 from research_repo_tools.dependency_provenance import verify_wheel_payload
 from research_repo_tools.evidence import _digest, _load_json, sha256, verify_sha256
@@ -161,16 +161,15 @@ def _layout(environment: Path) -> Path:
     fields = isolated_configuration(configuration)
     if not matches_running_python(fields):
         raise ValueError("runtime pyvenv.cfg Python version differs from the selected policy context")
-    sites: list[Path] = [environment / "Lib/site-packages"] if os.name == "nt" else list((environment / "lib").glob("python*/site-packages"))
-    sites = [site for site in sites if site.is_dir()]
-    if len(sites) != 1 or not sites[0].resolve().is_relative_to(environment.resolve()):
+    site = environment_site_packages(environment)
+    if not site.resolve().is_relative_to(environment.resolve()):
         raise ValueError("runtime requires one contained native site-packages directory")
-    for parent in (sites[0], *sites[0].parents):
+    for parent in (site, *site.parents):
         if parent == environment:
             break
         if parent.is_symlink() or parent.is_junction():
             raise ValueError("runtime site-packages must not traverse links")
-    return sites[0]
+    return site
 
 
 def _inventory(environment: Path) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:

@@ -224,6 +224,17 @@ class TestSelectedTools(unittest.TestCase):
                     self.assertTrue(Path(status["path"]).is_absolute())
                     self.assertTrue(Path(status["path"]).is_file())
 
+    def test_inherited_channel_drift_is_reported_only_for_rust_selections(self):
+        with (self.root / "pyproject.toml").open("ab") as manifest:
+            manifest.write(b"\n[tool.research-repo-tools.toolchain]\ninherit-rust=true\n")
+        for name, status in (("gitleaks", 0), ("cargo", 1)):
+            with self.subTest(name=name), patch.object(toolchain_config, "shared_rust_channel", return_value="1.98.1"):
+                self.assertEqual(self.invoke("sync", [name]), 0)
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(cli.main(["--root", str(self.root), "toolchain", "check", "--tool", name, "--json"]), status)
+                failed = [(row["name"], row["required"], row["actual"]) for row in json.loads(out.getvalue()) if not row["ok"]]
+                self.assertEqual(failed, [("rust-toolchain.toml", "1.98.1", "1.98.0")] if name == "cargo" else [])
+
     def test_api_selection_and_run_preserve_native_environment_exit_and_credentials(self):
         runtime = toolchain.Runtime(self.tools.plan, tools=["cargo"])
         runtime.sync()
@@ -644,7 +655,8 @@ class TestCargoWorkflowShell(unittest.TestCase):
                 self.run_cargo_workflow(layout)
 
     def run_cargo_workflow(self, layout):
-        document = yaml.safe_load(changelog.template("publish-crates.yml", owner="example", repository="package"))
+        verifier = yaml.safe_load(changelog.template("verify-release-crates.yml", owner="example", repository="package"))
+        publisher = yaml.safe_load(changelog.template("publish-crates.yml", owner="example", repository="package"))
         shell = shutil.which("bash")
         if os.name == "nt":
             # Resolve Git for Windows Bash, excluding the WSL launcher.
@@ -688,7 +700,7 @@ class TestCargoWorkflowShell(unittest.TestCase):
             original = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
             prefix = 'uv() { "$FIXTURE_PYTHON" -I -X utf8 "$FIXTURE_SCRIPT" --cargo-workflow-fixture "$@"; }\n'
             initial_path = env["PATH"]
-            for name, job in document["jobs"].items():
+            for name, job in (verifier["jobs"] | publisher["jobs"]).items():
                 # Fresh managed home per job models separate hosted runners.
                 env["RESEARCH_REPO_TOOLS_HOME"] = str(root / f"managed {name}")
                 runner = root / f"runner {name}"

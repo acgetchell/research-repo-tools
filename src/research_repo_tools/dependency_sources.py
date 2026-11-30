@@ -311,6 +311,16 @@ def _source_bytes(provider: SourceProvider, url: str) -> bytes:
     return payload
 
 
+def matches_pypi_version(observed: object, requested: str) -> bool:
+    """Compare a Python distribution's observed version with an exact selection under PEP 440."""
+    if not isinstance(observed, str):
+        return False
+    try:
+        return Version(observed) == Version(requested)
+    except InvalidVersion:
+        return False
+
+
 def _observe_pypi_release(source: RegistryRelease, provider: SourceProvider) -> tuple[VerifiedSource, tuple[dict[str, object], ...]]:
     """Verify artifact identities and return the uploads from that same exact-version response."""
     data = table(
@@ -319,7 +329,7 @@ def _observe_pypi_release(source: RegistryRelease, provider: SourceProvider) -> 
     artifacts = []
     yanked = False
     info = table(data.get("info"), "PyPI package")
-    if canonicalize_name(string(info.get("name"), "PyPI name")) != source.package or info.get("version") != source.version:
+    if canonicalize_name(string(info.get("name"), "PyPI name")) != source.package or not matches_pypi_version(info.get("version"), source.version):
         raise ValueError("published Python package identity differs")
     uploads = data.get("urls")
     if not isinstance(uploads, list) or not uploads:

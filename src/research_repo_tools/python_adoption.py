@@ -217,6 +217,14 @@ def plan_python_adoption(settings: config.Config) -> PythonAdoptionPlan:
     originals = tuple((name, (root / name).read_bytes() if (root / name).exists() else None) for name in sorted(set(tracked) | {".python-version", "uv.lock"}))
     newline = b"\r\n" if selector.exists() and b"\r\n" in selector.read_bytes() else b"\n"
     replacements = {"pyproject.toml": text.encode("utf-8")}
+    if settings.toolchain.inherit_rust:
+        pin = "rust-toolchain.toml"
+        source = dict(originals).get(pin)
+        if source is None:
+            raise ValueError("inherit-rust requires a tracked rust-toolchain.toml")
+        updated = toolchain_config.adopted_rust_pin(source, toolchain_config.shared_rust_channel())
+        if updated != source:
+            replacements[pin] = updated
     selected = _development_selector(old_selector, document["project"]["requires-python"], authority, inherit_python=settings.toolchain.inherit_python)
     replacements[".python-version"] = selected.encode("ascii") + newline
     uv = get_safe_executable("uv")

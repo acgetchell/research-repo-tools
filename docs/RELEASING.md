@@ -4,6 +4,24 @@ Land library and tool updates in a separate maintenance PR **before release prep
 lockfiles and pinned `uv` from preparation through registry verification.
 [Recover after an unintended update or mid-release uv change](RECOVERING_RELEASES.md#recover-after-an-unintended-update).
 
+## Contents
+
+- [Step 1: Prepare the release PR](#step-1-prepare-the-release-pr)
+  - [1. Prepare the environment](#1-prepare-the-environment)
+  - [2. Prepare metadata and notes](#2-prepare-metadata-and-notes)
+  - [3. Run the release checks and commit](#3-run-the-release-checks-and-commit)
+  - [4. Validate the candidate](#4-validate-the-candidate)
+  - [5. Open and merge the release PR](#5-open-and-merge-the-release-pr)
+- [Step 2: Publish after the PR is merged](#step-2-publish-after-the-pr-is-merged)
+  - [1. Synchronize main and wait for CI](#1-synchronize-main-and-wait-for-ci)
+  - [2. Accept the evidence and push the annotated tag](#2-accept-the-evidence-and-push-the-annotated-tag)
+  - [3. Stage the prepared draft](#3-stage-the-prepared-draft)
+  - [4. Review the draft](#4-review-the-draft)
+  - [5. Publish the GitHub Release](#5-publish-the-github-release)
+  - [6. Open the run and approve publishing](#6-open-the-run-and-approve-publishing)
+  - [7. Verify the published package](#7-verify-the-published-package)
+- [Reusable CI evidence](#reusable-ci-evidence)
+
 ## Step 1: Prepare the release PR
 
 ### 1. Prepare the environment
@@ -23,8 +41,8 @@ Check the prepared version in `pyproject.toml`, `uv.lock` and `CITATION.cff`. Re
 ### 2. Prepare metadata and notes
 
 ```bash
-git switch -c "release/$TAG"
-just update-version "$TAG"
+git switch -c "release/$TAG" &&
+just update-version "$TAG" &&
 just changelog-release "$TAG"
 ```
 
@@ -34,8 +52,8 @@ notes and changelog archives. [Recover metadata and notes](RECOVERING_RELEASES.m
 ### 3. Run the release checks and commit
 
 ```bash
-just release-dependency-builds
-just release-dependencies
+just release-dependency-builds &&
+just release-dependencies &&
 just release-version-check
 ```
 
@@ -54,8 +72,8 @@ git commit -m "chore(release): prepare $TAG"
 ### 4. Validate the candidate
 
 ```bash
-just security
-just ci
+just security &&
+just ci &&
 just review origin/main
 ```
 
@@ -76,7 +94,7 @@ gh pr create --base main --head "release/$TAG" --title "chore(release): release 
 
 #### Wait for hosted checks and merge
 
-Record the local gate results and release tracker in the PR. Wait for all required hosted checks and reviews before merging. Keep its merge commit.
+Record the local gate results and release tracker in the PR. Opening or updating the PR starts the pull request checks. Wait for all required hosted checks and reviews before merging. Keep its merge commit.
 [Recover the release PR](RECOVERING_RELEASES.md#recover-the-release-pr).
 
 ## Step 2: Publish after the PR is merged
@@ -89,7 +107,7 @@ git switch main && git pull --ff-only origin main
 
 #### Inspect CI at the merge commit
 
-Open the CI run for the push to `main` at the release PR's merge commit. Wait for the complete successful attempt, including signing, native
+Open **Package checks** for the push to `main` at the release PR's merge commit. Wait for the complete successful attempt, including signing, native
 platforms and required security results. Verify its full SHA against `git rev-parse HEAD`.
 [Check out the release commit](RECOVERING_RELEASES.md#check-out-the-release-commit).
 
@@ -108,7 +126,7 @@ recipe also saves a summary and mirrors it to a matching open release tracker wh
 just tag "$TAG"
 ```
 
-Inspect the printed SHA and annotation, then explicitly push the reviewed tag.
+The tag command creates the annotated tag locally. Inspect its SHA and annotation, then push it to start **Prepare GitHub release draft**.
 
 ```bash
 git push origin "refs/tags/$TAG"
@@ -118,30 +136,47 @@ git push origin "refs/tags/$TAG"
 
 ### 3. Stage the prepared draft
 
-Wait for the original tag-push preparation run to succeed. The original **Prepare GitHub release** run stages the verified distributions and their
+Wait for the original tag-push preparation run to succeed. The original **Prepare GitHub release draft** run stages the verified distributions and their
 promotion attestation. The stage command captures the reviewed draft and its complete transfer.
 
 ```bash
-just release-stage
-just release-benchmarks "$TAG"
+just release-stage && just release-benchmarks "$TAG"
 ```
 
-Wait for any configured benchmark verification to pass. Keep the captured draft ID, transfer and the original handoff directory.
+If a benchmark workflow is configured, the benchmark command dispatches or resumes it. Wait for its verification job to pass. Keep the captured draft ID, transfer and the original handoff directory.
 [Recover staging](RECOVERING_RELEASES.md#recover-staging).
 
 ### 4. Review the draft
 
-Open the draft by its captured ID. Read the title, notes and changelog as users will see them. Compare the complete uploaded inventory,
+Open the draft URL printed by staging. Return to the same draft from the retained handoff with this read-only command.
+
+```bash
+just release-inspect "$TAG"
+```
+
+Check the reported draft ID, tag and commit. Read the title, notes and changelog as users will see them. Compare the complete uploaded inventory,
 including provider IDs, sizes and SHA-256 digests. Match the wheel, source distribution and `release-attestation.json` to the signed evidence.
 [Inspect the draft and resolve conflicts](RECOVERING_RELEASES.md#recover-staging).
 
-### 5. Publish the GitHub Release
+Before recording approval, wait for all draft-writing jobs to finish. Coordinate with other maintainers so only your GitHub CLI session
+can edit the draft or its assets until verification finishes. GitHub accepts the publish request without an asset-inventory precondition.
 
 ```bash
-just release-review "$TAG" release-publish "$TAG"
+just release-review "$TAG"
 ```
 
-Use a human GitHub CLI session. Keep exclusive control of the draft until publication confirms the reviewed inventory on the immutable release.
+Compare the reviewed release ID, asset IDs, sizes and digests with the draft you inspected.
+
+### 5. Publish the GitHub Release
+
+When you accept the reviewed inventory, publish from the same session.
+
+```bash
+just release-publish "$TAG"
+```
+
+The publish command makes the reviewed draft public. The `release.published` event starts
+**Verify published GitHub release**. Wait for the verifier to succeed and retain its receipt.
 [Recover GitHub publication](RECOVERING_RELEASES.md#recover-github-publication).
 
 ### 6. Open the run and approve publishing
@@ -150,7 +185,8 @@ Use a human GitHub CLI session. Keep exclusive control of the draft until public
 just release-upload "$TAG"
 ```
 
-Open the indicated registry run for the immutable release. After verification succeeds, click **Review deployments**, select the **pypi**
+This command dispatches **Publish to PyPI** for the reviewed transfer and verifier receipt, or returns the existing run
+if deployment is already pending. Open that run. After verification succeeds, click **Review deployments**, select the **pypi**
 environment on **Publish to PyPI**,
 then **Approve and deploy**. Wait for the upload to finish. [Recover registry approval and upload](RECOVERING_RELEASES.md#recover-registry-approval-and-upload).
 

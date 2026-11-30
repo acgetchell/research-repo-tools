@@ -395,6 +395,26 @@ class TestValidationConsumer(unittest.TestCase):
             self.assertEqual(attempts, 3)
             self.assertEqual([call.args for call in sleep.call_args_list], [(1,), (2,)])
 
+    def test_run_metadata_retries_tls_reads_and_preserves_permanent_failures(self):
+        from research_repo_tools.release_validation import api
+
+        endpoint = "actions/runs/42"
+        timeout = subprocess.CalledProcessError(1, "gh", stderr="net/http: TLS handshake timeout")
+        forbidden = subprocess.CalledProcessError(1, "gh", stderr="gh: HTTP 403")
+        with patch("research_repo_tools.release_validation.subprocess.run") as run, patch("research_repo_tools.release_validation.time.sleep") as sleep:
+            run.side_effect = [timeout, subprocess.CompletedProcess([], 0, '{"id":42}')]
+            self.assertEqual(api(endpoint), {"id": 42})
+            sleep.assert_called_once_with(1)
+            run.side_effect = timeout
+            with self.assertRaises(subprocess.CalledProcessError) as exhausted:
+                api(endpoint)
+            self.assertIn(endpoint, exhausted.exception.__notes__[-1])
+            self.assertEqual(run.call_count, 5)
+            run.side_effect = forbidden
+            with self.assertRaises(subprocess.CalledProcessError):
+                api(endpoint)
+            self.assertEqual(run.call_count, 6)
+
     def test_download_retry_exhaustion_and_permanent_errors_never_publish(self):
         artifact = {"id": 42, "digest": f"sha256:{'0' * 64}", "size_in_bytes": 100}
         for diagnostic, attempts in ((b"gh: HTTP 503\n", 3), ("gh: HTTP 502\n", 3), (b"gh: HTTP 404\n", 1), (b"gh: HTTP 401\n", 1)):

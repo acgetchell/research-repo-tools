@@ -164,13 +164,15 @@ def _parse_evidence_policy(payload: bytes) -> EvidencePolicy:
 
 
 def _registry_evidence_policy(settings: Config, policy: EvidencePolicy) -> EvidencePolicy:
-    """Require the signed artifacts and registry destination used by the staged publication workflow."""
+    """Bind evidence to the publishing identity and enforce any registry-specific guarantees."""
     from research_repo_tools.registry import pypi_destination
     from research_repo_tools.release_publishing import _settings
 
     publishing = _settings(settings)
-    if policy.validation.repository != publishing.repository or not publishing.matches_package(policy.package):
+    if policy.validation.repository != publishing.repository or not publishing.matches_package(policy.package, kind=policy.package_kind):
         raise ValueError("native evidence policy differs from the configured publishing identity")
+    if publishing.registry is None:
+        return policy
     required = "cargo-archive" if publishing.registry == "crates-io" else "python-distributions"
     if policy.signing_job is None or policy.guarantee != required:
         raise ValueError(f"staged {publishing.registry} publication requires signed {required} evidence")

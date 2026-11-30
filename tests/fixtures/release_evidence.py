@@ -411,7 +411,7 @@ def workflow_fixture(arguments):
     provider = WorkflowProvider()
     guide = (root / "guide.yml").read_bytes()
     provider.workflow_text = guide
-    provider.tag_workflow.update(path=".github/workflows/prepare-draft.yml", name="Prepare consumer draft")
+    provider.tag_workflow.update(path=".github/workflows/prepare-draft.yml", name="Prepare GitHub release draft")
     provider.tag_run.update(path=provider.tag_workflow["path"], name=provider.tag_workflow["name"])
     provider.tag_jobs[0]["steps"] = [{"name": "Assert source and verify original signed evidence", "status": "completed", "conclusion": "success"}]
     provider.tag_jobs[0]["labels"] = ["ubuntu-24.04"]

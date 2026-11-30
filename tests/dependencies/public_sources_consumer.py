@@ -42,6 +42,7 @@ from research_repo_tools import (
     dependency_artifacts,
     dependency_graphs,
     dependency_policy,
+    dependency_provenance,
     dependency_sources,
     dependency_workflows,
     files,
@@ -1003,6 +1004,38 @@ class TestSourceWorkflows(unittest.TestCase):
                 self.assertEqual(self.snapshot(), before)
                 self.native.assert_called()
 
+    def test_equivalent_pypi_version_retains_locked_cuda_wheel_identity(self) -> None:
+        version = "13.4.1.0"
+        filename = f"cuda_toolkit-{version}-py2.py3-none-any.whl"
+        url = f"https://files.pythonhosted.org/packages/fixture/{filename}"
+        api = f"https://pypi.org/pypi/cuda-toolkit/{version}/json"
+        digest = "433c6197ebb482ad0c00ab6e1aa0d2ba5d3e817a25cb9943418d5363aaca6464"
+        self.python()
+        for name in ("pyproject.toml", "uv.lock", "dependency-sources.toml"):
+            path = self.root / name
+            text = path.read_bytes().decode().replace(PYTHON_URL, url).replace(DIGEST, digest)
+            path.write_bytes(text.replace("sample-pkg", "cuda-toolkit").replace("1.2.3", version).encode())
+        upload = {"filename": filename, "url": url, "size": 12, "digests": {"sha256": digest}, "yanked": False, "packagetype": "bdist_wheel"}
+        for observed in ("13.4.1", "13.4.2", "invalid", None):
+            response = {"info": {"name": "cuda-toolkit", "version": observed}, "urls": [upload]}
+            self.provider.put(api, response)
+            with (
+                self.subTest(observed=observed),
+                patch.object(dependency_sources, "HttpSourceProvider", return_value=self.provider),
+                patch.object(registry, "_json", return_value=response),
+            ):
+                if observed == "13.4.1":
+                    (identity,) = check_release_dependencies(self.root)
+                    self.assertEqual((identity.name, identity.version), ("cuda-toolkit", version))
+                    proof = verify_source(RegistryRelease("python", "cuda-toolkit", version), provider=self.provider, release=True)
+                    self.assertEqual(proof.artifacts, (dependency_sources.Artifact(filename, url, digest, 12),))
+                    self.assertEqual(dependency_provenance._pypi_inventory("cuda-toolkit", version), {url: (filename, digest, 12)})
+                else:
+                    with self.assertRaises(ValueError):
+                        check_release_dependencies(self.root)
+                    with self.assertRaises(ValueError):
+                        dependency_provenance._pypi_inventory("cuda-toolkit", version)
+
     def test_conditional_index_sources_bind_versions_markers_and_installed_wheels(self) -> None:
         self.assert_installed_index_variant("2.15.0+cu134")
 
@@ -1584,13 +1617,13 @@ class TestSourceWorkflows(unittest.TestCase):
 
     def _exercise_registry_adoption(self, *, workspace: bool) -> None:
         """Exercise selection, installation failure, recovery, and repeated adoption via the CLI."""
-        from research_repo_tools import cli, python_promotion, python_updates, toolchain, tooling_runtime
+        from research_repo_tools import cli, python_promotion, python_updates, toolchain, toolchain_config, tooling_runtime
 
         name = "research-repo-tools"
         manifest, lock, policy = (self.root / filename for filename in ("pyproject.toml", "uv.lock", "dependency-sources.toml"))
         manifest.write_bytes(
             b'[project]\nname="consumer"\nversion="0.1.0"\nrequires-python=">=3.15"\n'
-            b'[dependency-groups]\ntooling=["research-repo-tools[python-tools]==1.2.3.0"]\ndev=[{include-group="tooling"}]\n'
+            b'[dependency-groups]\ntooling=["research-repo-tools[python-tools]==1.2.3.0"]\ndev=[]\n'
             b"[tool.uv]\npackage=false\ndefault-groups=[]\n"
             b'[tool.uv.dependency-groups.tooling]\nrequires-python=">=3.15.1"\n'
         )
@@ -1620,7 +1653,12 @@ class TestSourceWorkflows(unittest.TestCase):
             "2.3.1": [{"yanked": False, "requires_python": ">=3.15.1"}],
         }
         self.provider.put(project_api, {"info": {"name": name}, "releases": versions})
-        wheel_payload = fixture_wheel(name, "1.3.0", "py3-none-any")
+        rust = self.root / "rust-toolchain.toml"
+        original_rust = b"[toolchain]\r\nchannel = '1.98.0' # keep\r\nprofile = 'minimal'\r\n"
+        rust.write_bytes(original_rust)
+        if not workspace:
+            manifest.write_bytes(manifest.read_bytes() + b"[tool.research-repo-tools.toolchain]\ninherit-rust=true\n")
+        wheel_payload = fixture_wheel(name, "1.3.0", "py3-none-any", resources={"rust-toolchain.toml": b'[toolchain]\nchannel="1.98.1"\n'})
         wheel_digest = hashlib.sha256(wheel_payload).hexdigest()
 
         def uploads(version: str) -> list[dict[str, object]]:
@@ -1690,6 +1728,8 @@ class TestSourceWorkflows(unittest.TestCase):
 
         def sync(_uv, args, **_kwargs) -> None:
             if args[0] == "sync":
+                if b"inherit-rust=true" in manifest.read_bytes():
+                    self.assertIn("tooling", [value for option, value in zip(args, args[1:], strict=False) if option == "--group"])
                 environment.mkdir(exist_ok=True)
                 (environment / "pyvenv.cfg").write_bytes(b"candidate")
                 site = environment / ("Lib/site-packages" if os.name == "nt" else "lib/python3.15/site-packages")
@@ -1705,6 +1745,10 @@ class TestSourceWorkflows(unittest.TestCase):
         select = python_promotion._selection
         read = self.provider.read
         original_install = python_promotion.check_promoted_installation
+
+        def load_tools(settings):
+            channel = tomllib.loads(rust.read_bytes().decode())["toolchain"]["channel"]
+            return toolchain_config.Toolchain(settings.root, "0.12.19", "3.15", toolchain_config.RustToolchain(channel, (), (), "minimal"), ())
 
         def select_before_edit(checkout: Path, source_name: str):
             selected = select(checkout, source_name)
@@ -1725,7 +1769,8 @@ class TestSourceWorkflows(unittest.TestCase):
             patch.object(dependency_workflows, "_resolve_candidate", side_effect=resolve) as resolver,
             patch.object(toolchain.Runtime, "inspect", return_value=[]),
             patch.object(toolchain.Runtime, "project_environment", return_value={}),
-            patch.object(python_updates.toolchain_config, "load"),
+            patch.object(python_updates.toolchain_config, "load", side_effect=load_tools),
+            patch.object(toolchain.Runtime, "sync", autospec=True) as sync_tools,
             patch.object(python_updates, "run_command_live", side_effect=sync),
             patch.object(python_promotion, "check_promoted_installation", side_effect=ValueError("installed bytes differ")) as installed,
             contextlib.redirect_stderr(io.StringIO()) as errors,
@@ -1747,10 +1792,36 @@ class TestSourceWorkflows(unittest.TestCase):
                 patch.object(registry, "_json", side_effect=lambda url: json.loads(self.provider.read(url))),
                 patch.object(_registry_requests, "read_registry", return_value=wheel_payload),
             ):
+                if not workspace:
+                    sync_tools.side_effect = RuntimeError("new compiler unavailable")
+                    self.assertEqual(cli.main(arguments), 1, errors.getvalue())
+                    self.assertIn("new compiler unavailable", errors.getvalue())
+                    self.assertEqual(self.snapshot(), before)
+                    self.assertEqual(rust.read_bytes(), original_rust)
+                    sync_tools.side_effect = None
                 self.assertEqual(cli.main(arguments), 0, errors.getvalue())
+                expected = original_rust if workspace else original_rust.replace(b"1.98.0", b"1.98.1")
+                self.assertEqual(rust.read_bytes(), expected)
+                if not workspace:
+                    # First opt-in against an already pinned supplier, both with and without discovery.
+                    for options in (arguments, arguments[:-2]):
+                        rust.write_bytes(original_rust)
+                        self.assertEqual(cli.main(options), 0, errors.getvalue())
+                        self.assertEqual(rust.read_bytes(), expected)
+                timestamp = rust.stat().st_mtime_ns
+                installs = sync_tools.call_count
                 self.assertEqual(cli.main(arguments), 0, errors.getvalue())
-            self.assertEqual(resolver.call_count, 2)
-            self.assertEqual(installed.call_count, 2)
+                self.assertEqual(rust.stat().st_mtime_ns, timestamp)
+                self.assertEqual(sync_tools.call_count, installs)
+                self.assertEqual([call.args[0].plan.rust.channel for call in sync_tools.call_args_list], [] if workspace else ["1.98.1"] * 4)
+            self.assertEqual(resolver.call_count, 2 if workspace else 3)
+            self.assertEqual(installed.call_count, 2 if workspace else 3)
+            if workspace:
+                member_bytes = member.read_bytes()
+                manifest.write_bytes(manifest.read_bytes() + b"\n[tool.research-repo-tools.toolchain]\ninherit-rust=true\n")
+                self.assertEqual(cli.main(arguments[:-2]), 0, errors.getvalue())
+                self.assertEqual(member.read_bytes(), member_bytes)
+                self.assertEqual(rust.read_bytes(), original_rust.replace(b"1.98.0", b"1.98.1"))
         self.assertEqual(tomllib.loads(manifest.read_text(encoding="utf-8"))["dependency-groups"]["tooling"], [f"{name}[python-tools]==1.3.0"])
         self.assertEqual(tomllib.loads(lock.read_text(encoding="utf-8"))["package"][1]["version"], "1.3.0")
         if workspace:

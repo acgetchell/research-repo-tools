@@ -74,6 +74,12 @@ def test_scans_source_with_a_python_encoding_declaration(checker, tmp_path, monk
     assert f"{path}:{source.count(b'\n')}:1: implicit-newline:" in capsys.readouterr().err
 
 
+def test_diagnostics_count_characters_in_the_declared_source_encoding(checker):
+    writer = CASES[CASES.index("builtin write") + 1]
+    source = ('# coding: latin-1\r\n"é"; ' + writer).encode("latin-1")
+    assert checker.violations(source, "consumer.py")[0].startswith("consumer.py:2:6:")
+
+
 def test_partial_inventory_reports_unreadable_directory_and_checks_stubs(checker, tmp_path, monkeypatch, capsys):
     """A failed directory scan must remain visible alongside other source violations."""
     import os

@@ -503,6 +503,9 @@ class TestReuseConsumer(unittest.TestCase):
             state = evidence_directory(checkout, target.repository, target.tag, target.commit).parent
             (state / "evidence").mkdir(parents=True)
             (state / "evidence" / "selection.json").write_bytes(b"{}\n")
+            (state / "draft").mkdir()
+            (state / "draft/target.json").write_bytes(serialize_release_target(target))
+            (state / "reviewed-content.sha256").write_bytes(b"1" * 64 + b"\n")
             (state / "reviewed-ci.json").write_bytes(saved)
             payload = b"staged package bytes"
             asset_name = release.assets[0][0]
@@ -535,7 +538,7 @@ class TestReuseConsumer(unittest.TestCase):
                 patch("research_repo_tools.release_publishing._remote_commit", return_value=RELEASE),
                 patch("research_repo_tools.release_publishing._api", read),
                 patch("research_repo_tools.release_workflow.run_git_command", return_value=subprocess.CompletedProcess([], 0, RELEASE)),
-                patch("research_repo_tools.release_workflow.publish_reviewed_release") as publish,
+                patch("research_repo_tools.release_workflow.publish_reviewed_transfer") as publish,
                 patch("research_repo_tools.release_publishing.lookup_release", return_value=release) as lookup,
                 patch("research_repo_tools.release_validation.subprocess.run", provider.execute),
                 patch("research_repo_tools.release_publishing.verify_ci_reuse", side_effect=lambda *args, **kwargs: verify_ci_reuse(*args, now=NOW, **kwargs)),

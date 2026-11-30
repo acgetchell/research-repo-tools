@@ -5,6 +5,35 @@
 For a new research-repo-tools release, start with the [release checklist](RELEASING.md).
 If you use the shared tools in another repository, see [consumer workflows](#consumer-workflows).
 
+## Contents
+
+- [Choose the recovery path](#choose-the-recovery-path)
+- [Recover the release environment](#recover-the-release-environment)
+- [Recover after an unintended update](#recover-after-an-unintended-update)
+- [Recover metadata and notes](#recover-metadata-and-notes)
+- [Recover the release checks and candidate commit](#recover-the-release-checks-and-candidate-commit)
+- [Recover the push gates](#recover-the-push-gates)
+- [Recover the release PR](#recover-the-release-pr)
+- [Recover the original signed evidence](#recover-the-original-signed-evidence)
+- [Reconcile the tag push](#reconcile-the-tag-push)
+- [Recover staging](#recover-staging)
+- [Recover GitHub publication](#recover-github-publication)
+- [Recover registry approval and upload](#recover-registry-approval-and-upload)
+- [Recover downstream verification](#recover-downstream-verification)
+- [Preparation corrections](#preparation-corrections)
+- [Check out the release commit](#check-out-the-release-commit)
+- [Inspect the original runs](#inspect-the-original-runs)
+- [Preparation timed out waiting for main CI](#preparation-timed-out-waiting-for-main-ci)
+- [Inspect a draft from the command line](#inspect-a-draft-from-the-command-line)
+- [Draft creation or upload failed](#draft-creation-or-upload-failed)
+- [Artifact retention and recovery window](#artifact-retention-and-recovery-window)
+- [Recover GitHub publication or PyPI upload](#recover-github-publication-or-pypi-upload)
+- [Verify PyPI files and a fresh install](#verify-pypi-files-and-a-fresh-install)
+- [Replace an unpublished candidate](#replace-an-unpublished-candidate)
+- [Consumer workflows](#consumer-workflows)
+
+A TLS handshake timeout or a missing `draft/target.json` during staging points to [staging recovery](#recover-staging).
+
 ## Choose the recovery path
 
 In a fresh shell, set `TAG` again. Keep the original checkout, tag, draft and
@@ -122,6 +151,16 @@ Preserve any conflicting tag for reconciliation.
 
 ## Recover staging
 
+Read-only GitHub requests retry transient transport errors with backoff. If all attempts fail, keep the current tag and handoff.
+For a timeout or missing staging record, resume at [stage the prepared draft](RELEASING.md#3-stage-the-prepared-draft).
+If a draft was staged before the handoff included `staged-content.sha256`, rerun staging to capture its current title and notes, then inspect and review it.
+
+```bash
+just release-stage && just release-benchmarks "$TAG"
+```
+
+When staging succeeds, use its draft URL or [inspect the retained draft](RELEASING.md#4-review-the-draft).
+
 Check the original tag-push run, draft ID and every asset. If preparation failed or an upload outcome is uncertain,
 [reconcile the original draft](#draft-creation-or-upload-failed) before retrying. Once preparation succeeded, rerun `just release-stage` with the
 same handoff. Confirm all three assets match the original signed files.
@@ -136,7 +175,7 @@ Hold the operation if the ID, tag or assets differ.
 
 ## Recover registry approval and upload
 
-Inspect attempt 1 of the original `release.published` run for the immutable release ID, tag and commit.
+Inspect attempt 1 of the original **Verify published GitHub release** (`release.published`) run for the immutable release ID, tag and commit.
 Wait for the `published-release` job and its receipt artifact. If the job failed, the artifact is missing or expired, or its identity cannot be verified,
 stop before registry dispatch. Preserve the immutable release, event run ID and logs, asset IDs and reviewed transfer for maintainer reconciliation.
 A rerun produces a later attempt. Failed-dispatch recovery requires a verified attempt-one event receipt and an actual registry dispatch.
@@ -238,6 +277,8 @@ Keep that commit checked out and skip main synchronization. Resume at [inspect C
 
 ## Inspect the original runs
 
+Resume at [stage the prepared draft](RELEASING.md#3-stage-the-prepared-draft) after confirming the original tag-push run.
+
 From the clean checkout of the merged release or corrective PR, inspect the remote tag
 and list the runs for that commit. If your checkout has moved, [select the release commit first](#check-out-the-release-commit).
 
@@ -245,7 +286,7 @@ and list the runs for that commit. If your checkout has moved, [select the relea
 git ls-remote origin "refs/tags/$TAG" "refs/tags/$TAG^{}"
 gh run list --workflow ci.yml --event push --branch main --commit "$(git rev-parse HEAD)"
 gh run list --workflow prepare-release.yml --event push --branch "$TAG" --commit "$(git rev-parse HEAD)"
-gh run list --all --workflow publish.yml --event release --branch "$TAG" --commit "$(git rev-parse HEAD)"
+gh run list --all --workflow verify-release.yml --event release --branch "$TAG" --commit "$(git rev-parse HEAD)"
 gh run list --all --workflow publish.yml --event workflow_dispatch --branch "$TAG" --commit "$(git rev-parse HEAD)"
 ```
 
@@ -275,10 +316,12 @@ gh run rerun "$PREPARATION_RUN_ID" --failed
 ```
 
 From the tagged checkout, run `just release-evidence`. In Actions, check the new
-attempt of **Prepare GitHub release**. Once it shows **Success**, run `just release-draft "$TAG"`, then
+attempt of **Prepare GitHub release draft**. Once it shows **Success**, run `just release-draft "$TAG"`, then
 [stage its transfer](RELEASING.md#3-stage-the-prepared-draft) before [draft review](RELEASING.md#4-review-the-draft).
 
 ## Inspect a draft from the command line
+
+Use [draft inspection](RELEASING.md#4-review-the-draft) for the complete staged inventory and wording.
 
 These commands display the draft notes and each attachment's upload state, size and SHA-256 digest.
 
@@ -656,7 +699,7 @@ just release-recover push "$TAG"
 ```
 
 The recipe checks the saved tag objects and requires the old draft to be gone.
-The push starts **Prepare GitHub release**, which creates the new draft. Once
+The push starts **Prepare GitHub release draft**, which creates the new draft. Once
 the recipe confirms the push, you can resume automatic tag fetching.
 
 If a push was interrupted, repeat the recipe. It recognizes the recorded
@@ -670,7 +713,7 @@ Keep publication frozen. Recheck the original signed main evidence accepted befo
 just release-evidence
 ```
 
-Open **Prepare GitHub release** in Actions. Select the run for the replacement
+Open **Prepare GitHub release draft** in Actions. Select the run for the replacement
 tag push and corrected commit. Once it shows **Success**, capture the new draft.
 
 ```bash

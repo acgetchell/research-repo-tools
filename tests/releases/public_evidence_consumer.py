@@ -2275,9 +2275,12 @@ class TestPythonDistributionEvidence(unittest.TestCase):
         return patch("research_repo_tools._registry_requests._OPENER.open", open_url)
 
     def test_published_bytes_are_distinct_from_version_presence(self):
-        with self.registry_transport(self.registry()):
-            self.assertTrue(lookup_version("pypi", PYTHON.package, "1.2.3", index_url="https://test.pypi.org").present)
-            self.assertEqual(verify_published_distributions(PYTHON.package, "1.2.3", self.hashes, index_url="https://test.pypi.org"), self.hashes)
+        for version in ("1.2.3", "1.2.3.0"):
+            document = self.registry()
+            document["info"]["version"] = version
+            with self.subTest(version=version), self.registry_transport(document):
+                self.assertTrue(lookup_version("pypi", PYTHON.package, "1.2.3", index_url="https://test.pypi.org").present)
+                self.assertEqual(verify_published_distributions(PYTHON.package, "1.2.3", self.hashes, index_url="https://test.pypi.org"), self.hashes)
         for damage in ("missing", "duplicate", "extra", "yanked", "metadata", "digest", "bytes", "size", "http"):
             with self.subTest(damage=damage):
                 document = self.registry()

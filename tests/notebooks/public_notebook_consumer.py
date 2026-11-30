@@ -445,7 +445,7 @@ class TestAdvice(Consumer):
 
     def test_timeout_advice_is_opt_in_and_distinguishes_explicit_bounds(self):
         original = self.write(
-            [code('import subprocess\nsubprocess.run(["tool"])\nsubprocess.check_output(["tool"], timeout=None)\nsubprocess.run(["tool"], timeout=10)\n')]
+            [code('import subprocess\nsubprocess.run(["tool"])\n"Δ"; subprocess.check_output(["tool"], timeout=None)\nsubprocess.run(["tool"], timeout=10)\n')]
         )
         self.assertEqual(self.run_cli("advise")[2], "")
         self.configure("subprocess-timeout=true\n")
@@ -453,7 +453,7 @@ class TestAdvice(Consumer):
         self.assertEqual(status, 1)
         self.assertEqual(err.count("WARNING"), 2)
         self.assertIn("(calculate-value):2:1", err)
-        self.assertIn("(calculate-value):3:1", err)
+        self.assertIn("(calculate-value):3:6", err)
         self.assertEqual(self.path.read_bytes(), original)
 
     def test_timeout_advice_suppresses_parser_warnings_without_skipping_valid_cells(self):

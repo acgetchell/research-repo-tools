@@ -12,6 +12,25 @@ from research_repo_tools import markdown_lines as check_markdown_lines
 CHECKER = Path(check_markdown_lines.__file__)
 
 
+def test_table_exemption_uses_the_same_read_as_the_length_check(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "document.md"
+    path.write_bytes(b"p" * 170)
+    original = Path.open
+    reads = 0
+
+    def open_file(self, *args, **kwargs):
+        nonlocal reads
+        if self == path:
+            reads += 1
+            if reads > 1:
+                raise AssertionError("table exemption reread the file")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_file)
+    assert check_markdown_lines.main([str(path)]) == 1
+    assert "line length 170" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize(
     ("content", "diagnostic"),
     [

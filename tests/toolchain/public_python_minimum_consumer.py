@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 from packaging.specifiers import SpecifierSet
 
-from research_repo_tools import cli, python_adoption
+from research_repo_tools import cli, python_adoption, toolchain, toolchain_config
 from research_repo_tools.changelog import template
 from research_repo_tools.python_baseline import baseline
 
@@ -47,18 +47,31 @@ class TestPythonMinimumConsumer(unittest.TestCase):
                 '[dependency-groups]\ntooling=["research-repo-tools==0.0.0"]\ndev=[{include-group="tooling"}]\n'
                 f'[tool.uv]\nrequired-version="=={uv_version}"\nfind-links=[{json.dumps(registry)}]\n'
             ).encode()
+            original += b"[tool.research-repo-tools.toolchain]\ninherit-rust=true\n"
+            rust = root / "rust-toolchain.toml"
+            old = b'[toolchain]\r\nchannel = "1.80.0" # compiler\r\ncomponents=["clippy"]\r\ntargets=["wasm32-wasip1"]\r\nprofile="minimal"\r\n'
+            rust.write_bytes(old)
+            cargo = root / "Cargo.toml"
+            minimum = b'[package]\nname="pin_consumer"\nversion="1.0.0"\nrust-version="1.78"\n'
+            cargo.write_bytes(minimum)
             manifest.write_bytes(original)
             (root / ".python-version").write_bytes(authority.selected.encode() + b"\n")
             command = ["--root", str(root), "toolchain", "adopt"]
-            inventory = (".python-version", "pin_consumer/__init__.py", "pyproject.toml")
-            with patch.object(
-                python_adoption, "select_files", side_effect=lambda *_args, **_kwargs: (*inventory, "uv.lock") if (root / "uv.lock").exists() else inventory
+            inventory = (".python-version", "Cargo.toml", "pin_consumer/__init__.py", "pyproject.toml", rust.name)
+            with (
+                patch.object(toolchain.Runtime, "sync"),
+                patch.object(
+                    python_adoption, "select_files", side_effect=lambda *_args, **_kwargs: (*inventory, "uv.lock") if (root / "uv.lock").exists() else inventory
+                ),
             ):
                 self.assertEqual(cli.main([*command, "--dry-run"]), 0)
+                self.assertEqual(rust.read_bytes(), old)
                 self.assertEqual(manifest.read_bytes(), original)
                 self.assertFalse((root / "uv.lock").exists())
                 self.assertFalse((root / ".venv").exists())
                 self.assertEqual(cli.main([*command, "--apply"]), 0)
+                self.assertEqual(rust.read_bytes(), old.replace(b"1.80.0", toolchain_config.shared_rust_channel().encode("ascii")))
+                self.assertEqual(cargo.read_bytes(), minimum)
             document = tomllib.loads(manifest.read_bytes().decode())
             pin = f"research-repo-tools=={authority.package_version}"
             self.assertEqual(document["project"]["dependencies"], [pin])

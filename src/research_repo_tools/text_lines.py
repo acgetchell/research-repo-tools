@@ -1,6 +1,6 @@
 """Read-only raw UTF-8 line limits, without renderer-specific exemptions."""
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path
@@ -14,6 +14,11 @@ __all__ = ["LineCheck", "LineViolation", "check_lines", "inspect_lines"]
 def _physical_lines(text: str) -> list[str]:
     """Strip CR, LF and CRLF endings while preserving Unicode separators inside lines."""
     return [line.removesuffix("\n") for line in StringIO(text, newline=None)]
+
+
+def _source_column(line: str, byte_offset: int) -> int:
+    """Convert a Python AST's zero-based UTF-8 offset to a one-based character column."""
+    return len(line.encode("utf-8")[:byte_offset].decode("utf-8")) + 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,18 +50,21 @@ def inspect_lines(path: Path, *, limit: int, label: str | None = None) -> tuple[
     Universal newline reading recognizes LF, CRLF and CR, without treating
     Unicode separators as newlines. Decode/read failures raise, never pass.
     """
+    return tuple(violation for _, violation in _overlong_lines(path, limit=limit, label=label))
+
+
+def _overlong_lines(path: Path, *, limit: int, label: str | None = None) -> Iterator[tuple[str, LineViolation]]:
+    """Yield each violation with the exact text measured in the same read."""
     if type(limit) is not int or limit <= 0:
         raise ValueError("raw line limit must be a positive integer")
-    failures = []
     try:
         with path.open(encoding="utf-8", newline=None) as source:
             for number, line in enumerate(source, 1):
                 length = len(line.removesuffix("\n"))
                 if length > limit:
-                    failures.append(LineViolation(label or str(path), number, length, limit))
+                    yield line, LineViolation(label or str(path), number, length, limit)
     except (OSError, UnicodeError) as error:
         raise ValueError(f"{label or path}: failed to read UTF-8 text: {error}") from error
-    return tuple(failures)
 
 
 def check_lines(root: Path, *, limit: int, include: Sequence[str] = (), exclude: Sequence[str] = ()) -> LineCheck:
