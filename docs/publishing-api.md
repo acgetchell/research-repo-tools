@@ -183,7 +183,8 @@ verifier at `.github/workflows/verify-release.yml`. Install the packaged `verify
 Install the registry dispatcher at `.github/workflows/publish-crates.yml` for Cargo or `.github/workflows/publish.yml` for Python.
 If you rename the verifier, set `event-policy` in `tooling/release-workflow.toml` to a policy that names that verifier.
 For a registry publisher already registered under a different filename, set `registry-workflow` in the same file to its exact path, such as
-`.github/workflows/release-pypi.yml`. Keep the registry workflow's display name and protected environment.
+`.github/workflows/release-pypi.yml`. The dispatcher checks GitHub's workflow identity against the path and `name` in the release checkout.
+Keep the template's `run-name` and the protected environment registered with the publisher.
 [Cargo template](../src/research_repo_tools/templates/publish-crates.yml) · [Python template](../src/research_repo_tools/templates/publish-python.yml)
 
 If the package manifest is below the checkout root, set `path-in-vcs` in the native evidence policy.

@@ -16,6 +16,7 @@ _STRING = re.compile(
     r"|'[^'\r\n]*'"
 )
 _INVALID_LITERAL = re.compile(r"['\x00-\x08\x0a-\x1f\x7f]")
+_FIELD_TOKEN = re.compile(rf"#[^\n]*|{_KEY.pattern}[ \t]*|{_STRING.pattern}")
 
 
 def inherits_workspace(value: object) -> bool:
@@ -130,6 +131,26 @@ def replace_string(text: str, table: str, key: str, value: str) -> str:
     result = text[:start] + quoted + text[match.end() :]
     tomllib.loads(result)
     return result
+
+
+def replace_flat_table_string(text: str, table: str, key: str, value: str) -> str:
+    """Edit a string in a single flat TOML table, including inline and dotted declarations."""
+    expected = tomllib.loads(text)
+    if expected.keys() != {table} or not isinstance(expected[table], dict) or not isinstance(expected[table].get(key), str):
+        raise ValueError(f"expected a string at [{table}].{key}")
+    expected[table][key] = value
+    for field in _FIELD_TOKEN.finditer(text):
+        # Consume comments and whole string literals so their contents cannot look like keys.
+        raw = field.group("key")
+        if raw is None or _key_path(tomllib.loads(raw + " = 0")) not in ((key,), (table, key)):
+            continue
+        literal = _STRING.match(text, field.end())
+        if literal is not None:
+            quoted = string_literal(value, prefer_literal=literal.group().startswith("'"))
+            result = text[: literal.start()] + quoted + text[literal.end() :]
+            if tomllib.loads(result) == expected:
+                return result
+    raise ValueError(f"could not locate string assignment [{table}].{key}")
 
 
 def set_value(text: str, table: str, key: str, value: str) -> str:

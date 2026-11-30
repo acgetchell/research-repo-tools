@@ -217,10 +217,12 @@ def check_metadata(config: Config, tag: str, *, previous_tag: str | None = None)
 
     version = _tag(tag)
     policy = release_metadata.configured_metadata_policy(config)
-    package = release_metadata.read_package_info(config.root / policy.package_path, kind=policy.package_kind, checkout=config.root)
+    root = config.root / policy.package_path
+    kind = release_metadata._resolve_package_kind(root, policy.package_kind)
+    package = release_metadata.read_package_info(root, kind=kind, checkout=config.root)
     if package.version != version:
         raise ValueError(f"tag {tag} does not match package version {package.version!r}")
-    if config.publishing is not None and not config.publishing.matches_package(package.name, kind=policy.package_kind):
+    if config.publishing is not None and not config.publishing.matches_package(package.name, kind=kind):
         raise ValueError("manifest package differs from publishing.package")
     if release_metadata.check(config.root, policy=replace(policy, final_changelog=True), previous_tag=previous_tag):
         raise ValueError("release metadata validation failed")

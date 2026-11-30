@@ -28,6 +28,13 @@ git_environment = runpy.run_path(str(_SUPPORT))["git_environment"]
 
 
 class TestPythonMinimumConsumer(unittest.TestCase):
+    def test_rust_adoption_preserves_inline_table_fields_comments_and_crlf(self):
+        from research_repo_tools.toolchain_config import adopted_rust_pin
+
+        source = b'# channel="1.80.0"\r\n"toolchain" = { components = ["clippy"], \'channel\' = \'1.80.0\', profile = "minimal" } # pin\r\n'
+        self.assertEqual(adopted_rust_pin(source, "1.80.0"), source)
+        self.assertEqual(adopted_rust_pin(source, "1.100.1"), source.replace(b"'1.80.0'", b"'1.100.1'"))
+
     def test_adopt_repins_runtime_extras_and_groups_in_one_resolution(self):
         authority = baseline()
         registry = os.environ["RRT_TEST_REGISTRY"]

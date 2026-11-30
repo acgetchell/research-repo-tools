@@ -108,10 +108,17 @@ def _selection(policy: PublishedEventPolicy, target: ReleaseTarget) -> Published
 
 
 def _history(settings: Config, target: ReleaseTarget, title: str) -> list[dict[str, Any]]:
+    from yaml.nodes import ScalarNode
+
+    from research_repo_tools.workflow_uses import _document
+
     workflow = _registry_workflow(settings)
-    workflow_id = _workflow_identity(
-        f".github/workflows/{workflow}", f"Publish to {_name(settings)}", api(f"actions/workflows/{workflow}", repository=target.repository)
-    )
+    relative = f".github/workflows/{workflow}"
+    path = settings.path(relative)
+    name = _document(path, _read(path, 1024 * 1024).decode("utf-8")).get("name")
+    if not isinstance(name, ScalarNode) or name.tag != "tag:yaml.org,2002:str" or not name.value.strip():
+        raise ValueError(f"{relative} must declare a registry workflow display name")
+    workflow_id = _workflow_identity(relative, name.value, api(f"actions/workflows/{workflow}", repository=target.repository))
     history = _runs(target, workflow, "workflow_dispatch", title)
     for run in history:
         repo = _object(run.get("repository"), "dispatch repository")

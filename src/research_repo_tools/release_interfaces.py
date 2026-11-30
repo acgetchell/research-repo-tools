@@ -41,7 +41,7 @@ lazy from research_repo_tools.release_assets import (
     serialize_release_target,
 )
 lazy from research_repo_tools.release_evidence import EvidencePolicy, PythonDistributionPolicy, create_evidence_manifest, verify_release_evidence
-lazy from research_repo_tools.release_metadata import read_package_info
+lazy from research_repo_tools.release_metadata import _resolve_package_kind, read_package_info
 lazy from research_repo_tools.release_receipts import TagPushPolicy
 lazy from research_repo_tools.release_validation import ValidationPolicy, api, parse_release_json, redact_release_diagnostic, select_main_run
 
@@ -169,7 +169,8 @@ def _registry_evidence_policy(settings: Config, policy: EvidencePolicy) -> Evide
     from research_repo_tools.release_publishing import _settings
 
     publishing = _settings(settings)
-    if policy.validation.repository != publishing.repository or not publishing.matches_package(policy.package, kind=policy.package_kind):
+    kind = _resolve_package_kind(settings.root / policy.path_in_vcs, policy.package_kind)
+    if policy.validation.repository != publishing.repository or not publishing.matches_package(policy.package, kind=kind):
         raise ValueError("native evidence policy differs from the configured publishing identity")
     if publishing.registry is None:
         return policy
@@ -281,9 +282,11 @@ def _checkout(
     if _in_checkout(Path(__file__), checkout.resolve()):
         raise ValueError("release verification requires a trusted installed runtime outside the observed checkout")
     require_release_checkout(checkout, commit)
-    observed = read_package_info(checkout / path_in_vcs, kind=package_kind, checkout=checkout)
-    name = canonicalize_name(observed.name) if package_kind == "python" and observed.name is not None else observed.name
-    expected = canonicalize_name(package) if package_kind == "python" else package
+    root = checkout / path_in_vcs
+    kind = _resolve_package_kind(root, package_kind)
+    observed = read_package_info(root, kind=kind, checkout=checkout)
+    name = canonicalize_name(observed.name) if kind == "python" and observed.name is not None else observed.name
+    expected = canonicalize_name(package) if kind == "python" else package
     if (name, observed.version) != (expected, version):
         raise ValueError("observed checkout package/version differs from release assertions")
 

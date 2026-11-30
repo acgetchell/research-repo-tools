@@ -240,10 +240,10 @@ def _cargo_version_source(root: Path, data: ParsedObject, *, checkout: Path | No
     return manifest, "workspace.package", _require_table(_require_table(data, "workspace", manifest), "package", manifest)
 
 
-def _uses_cargo(cargo: Path, kind: str) -> bool:
+def _resolve_package_kind(root: Path, kind: str) -> Literal["cargo", "python"]:
     if kind not in ("auto", "cargo", "python"):
         raise ValueError("package kind must be auto, cargo or python")
-    return kind == "cargo" or (kind == "auto" and cargo.is_file())
+    return "cargo" if kind == "cargo" or (kind == "auto" and (root / "Cargo.toml").is_file()) else "python"
 
 
 def read_package_info(root: Path, *, kind: Literal["auto", "cargo", "python"] = "auto", checkout: Path | None = None) -> PackageInfo:
@@ -253,7 +253,7 @@ def read_package_info(root: Path, *, kind: Literal["auto", "cargo", "python"] = 
     Cargo workspace. It never executes a backend to resolve dynamic metadata.
     """
     cargo = root / "Cargo.toml"
-    if _uses_cargo(cargo, kind):
+    if _resolve_package_kind(root, kind) == "cargo":
         cargo = _checked_metadata_file(cargo, checkout)
         data = _read_toml(cargo)
         name = _require_string(_require_table(data, "package", cargo), "name", str(cargo)) if "package" in data else None
@@ -286,7 +286,7 @@ def package_version_reference(
 ) -> tuple[Path, int]:
     """Locate the version declaration and its physical line in the relevant package manifest."""
     cargo = root / "Cargo.toml"
-    if _uses_cargo(cargo, kind):
+    if _resolve_package_kind(root, kind) == "cargo":
         cargo = _checked_metadata_file(cargo, checkout)
         manifest, table, _ = _cargo_version_source(cargo.parent, _read_toml(cargo), checkout=checkout)
         return manifest, _toml_table_key_line(manifest, table, "version")

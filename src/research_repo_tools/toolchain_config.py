@@ -113,7 +113,7 @@ def shared_rust_channel(package: Path | None = None) -> str:
 
 def adopted_rust_pin(original: bytes, channel: str) -> bytes:
     """Update only the consumer channel, retaining matching files byte for byte."""
-    from research_repo_tools.toml_source import replace_string
+    from research_repo_tools.toml_source import replace_flat_table_string
 
     text = original.decode("utf-8")
     table = tomllib.loads(text).get("toolchain")
@@ -121,7 +121,7 @@ def adopted_rust_pin(original: bytes, channel: str) -> bytes:
         raise ValueError("inherit-rust requires a checked-in rust-toolchain.toml with a channel")
     if table["channel"] == channel:
         return original
-    return replace_string(text, "toolchain", "channel", channel).encode("utf-8")
+    return replace_flat_table_string(text, "toolchain", "channel", channel).encode("utf-8")
 
 
 def load(settings: Config) -> Toolchain:

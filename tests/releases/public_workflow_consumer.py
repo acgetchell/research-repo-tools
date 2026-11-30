@@ -209,6 +209,15 @@ def project(work, *, cargo, tool_files, crate_path="", oversized_dispatch=False,
     (root / "CHANGELOG.md").write_bytes(b"# Changelog\n\n## [1.2.3] - 2026-11-29\n\n- Release the consumer.\n")
     directory = root / "tooling"
     directory.mkdir()
+    if not github_only:
+        workflows = root / ".github/workflows"
+        workflows.mkdir(parents=True)
+        definition = template("publish-crates.yml" if cargo else "publish-python.yml")
+        workflow = "publish-crates.yml" if cargo else "publish.yml"
+        if crate_path:
+            workflow = "registered-cargo.yml"
+            definition = definition.replace("name: Publish to crates.io\n", "name: Release the crate\n")
+        (workflows / workflow).write_bytes(definition.encode("utf-8"))
     if crate_path:
         (directory / "release-workflow.toml").write_bytes(b'schema=1\nregistry-workflow=".github/workflows/registered-cargo.yml"\n')
     jobs = (("build", ("Verify the package",)),)
@@ -288,7 +297,7 @@ class RegistryProvider:
         self.dispatch_update = {}
         self.attempt_jobs = {}
         workflow = workflow or ("publish-crates.yml" if cargo else "publish.yml")
-        title = "Publish to crates.io" if cargo else "Publish to PyPI"
+        title = "Release the crate" if workflow == "registered-cargo.yml" else "Publish to crates.io" if cargo else "Publish to PyPI"
         self.registry_workflow = workflow
         self.publisher = {"id": 8, "path": f".github/workflows/{workflow}", "name": title, "state": "active"}
         self.event = ReceiptProvider(
@@ -797,6 +806,10 @@ class TestMaintainerWorkflow(unittest.TestCase):
                     self.assertFalse(event_receipt.exists())
                 workflow("event-receipt", "--output", str(event_receipt))
             registry.event.retain({"published-release.json": event_receipt.read_bytes()})
+            if crate_path:
+                with patch.dict(registry.publisher, name="Different publisher"):
+                    self.assertIn("active workflow identity", workflow("upload", TAG, "--approve", status=1))
+                self.assertEqual(registry.requests, [])
             if not cargo:
                 incomplete = {key: value for key, value in registry.event.artifact.items() if key != "digest"}
                 with patch.object(registry.event, "artifacts", [incomplete]):

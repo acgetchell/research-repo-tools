@@ -55,21 +55,23 @@ def plan_release_draft(config: Config, evidence_policy: Path, source: TagSource,
     operation. It pins the original native run instead of selecting a new one.
     """
     from research_repo_tools.release_interfaces import _checkout, load_evidence_policy
+    from research_repo_tools.release_metadata import _resolve_package_kind
 
     if event != "push":
         raise ValueError("draft planning requires an independently asserted tag-push event")
     settings = _settings(config)
     original = _read(evidence_policy)
     policy = load_evidence_policy(evidence_policy)
+    kind = _resolve_package_kind(config.root / policy.path_in_vcs, policy.package_kind)
     if (
         policy.validation.repository != settings.repository
-        or not settings.matches_package(policy.package, kind=policy.package_kind)
+        or not settings.matches_package(policy.package, kind=kind)
         or (settings.registry is not None and policy.signing_job is None)
     ):
         raise ValueError("draft planning requires matching repository/package and signed evidence policy")
     pinned = None if expected is None else _object(parse_release_json(expected), "original draft handoff")
     selection = None if pinned is None else deterministic_json(pinned.get("selection"))
-    _checkout(config.root, policy.package, source.tag[1:], source.commit, path_in_vcs=policy.path_in_vcs, package_kind=policy.package_kind)
+    _checkout(config.root, policy.package, source.tag[1:], source.commit, path_in_vcs=policy.path_in_vcs, package_kind=kind)
     check_release_source(config, source.tag, commit=source.commit)
     generated = notes(config, source.tag)[0]
     verified = verify_release_evidence(policy, source.tag[1:], source.commit, partial(api, repository=settings.repository), expected=selection)
