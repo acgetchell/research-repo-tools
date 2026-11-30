@@ -1620,12 +1620,16 @@ class TestSourceWorkflows(unittest.TestCase):
         from research_repo_tools import cli, python_promotion, python_updates, toolchain, toolchain_config, tooling_runtime
 
         name = "research-repo-tools"
+        supplier_group = "tooling" if workspace else "Tools_With.Alias"
         manifest, lock, policy = (self.root / filename for filename in ("pyproject.toml", "uv.lock", "dependency-sources.toml"))
         manifest.write_bytes(
-            b'[project]\nname="consumer"\nversion="0.1.0"\nrequires-python=">=3.15"\n'
-            b'[dependency-groups]\ntooling=["research-repo-tools[python-tools]==1.2.3.0"]\ndev=[]\n'
-            b"[tool.uv]\npackage=false\ndefault-groups=[]\n"
-            b'[tool.uv.dependency-groups.tooling]\nrequires-python=">=3.15.1"\n'
+            (
+                '[project]\nname="consumer"\nversion="0.1.0"\nrequires-python=">=3.15"\n'
+                f'[dependency-groups]\n"{supplier_group}"=["research-repo-tools[python-tools]==1.2.3.0"]\ndev=[]\n'
+                + ("" if workspace else "tooling=[]\n")
+                + "[tool.uv]\npackage=false\ndefault-groups=[]\n"
+                f'[tool.uv.dependency-groups."{supplier_group}"]\nrequires-python=">=3.15.1"\n'
+            ).encode()
         )
         policy.write_bytes(
             b'schema=1\n[projects.main]\necosystem="python"\n[sources.tooling]\nproject="main"\npackage="research-repo-tools"\nversion="1.2.3"\n'
@@ -1729,7 +1733,9 @@ class TestSourceWorkflows(unittest.TestCase):
         def sync(_uv, args, **_kwargs) -> None:
             if args[0] == "sync":
                 if b"inherit-rust=true" in manifest.read_bytes():
-                    self.assertIn("tooling", [value for option, value in zip(args, args[1:], strict=False) if option == "--group"])
+                    self.assertCountEqual(
+                        [value for option, value in zip(args, args[1:], strict=False) if option == "--group"], {"dev", "tooling", supplier_group}
+                    )
                 environment.mkdir(exist_ok=True)
                 (environment / "pyvenv.cfg").write_bytes(b"candidate")
                 site = environment / ("Lib/site-packages" if os.name == "nt" else "lib/python3.15/site-packages")
@@ -1822,7 +1828,7 @@ class TestSourceWorkflows(unittest.TestCase):
                 self.assertEqual(cli.main(arguments[:-2]), 0, errors.getvalue())
                 self.assertEqual(member.read_bytes(), member_bytes)
                 self.assertEqual(rust.read_bytes(), original_rust.replace(b"1.98.0", b"1.98.1"))
-        self.assertEqual(tomllib.loads(manifest.read_text(encoding="utf-8"))["dependency-groups"]["tooling"], [f"{name}[python-tools]==1.3.0"])
+        self.assertEqual(tomllib.loads(manifest.read_text(encoding="utf-8"))["dependency-groups"][supplier_group], [f"{name}[python-tools]==1.3.0"])
         self.assertEqual(tomllib.loads(lock.read_text(encoding="utf-8"))["package"][1]["version"], "1.3.0")
         if workspace:
             self.assertEqual(tomllib.loads(member.read_bytes().decode())["project"]["dependencies"], [f"{name}==1.3.0"])

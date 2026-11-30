@@ -33,6 +33,7 @@ from research_repo_tools.release_assets import (
 )
 from research_repo_tools.release_reuse import ReusePolicy, parse_reuse_policy, verify_ci_reuse
 lazy from research_repo_tools.config import Config
+lazy from research_repo_tools.dependency_sources import package_name
 
 __all__ = [
     "PublishingSettings",
@@ -81,9 +82,11 @@ class PublishingSettings:
 
     def __post_init__(self) -> None:
         if self.registry is None:
-            from research_repo_tools.dependency_sources import package_name
-
-            package_name("python", self.package)
+            # Standalone settings have no checkout. The selected manifest binds the ecosystem in matches_package.
+            try:
+                package_name("cargo", self.package)
+            except ValueError:
+                package_name("python", self.package)
         else:
             identity(self.registry, self.package, "0.0.0")
         _repository(self.repository)
@@ -118,7 +121,9 @@ class PublishingSettings:
 
     def matches_package(self, name: str | None, *, kind: Literal["auto", "python", "cargo"] = "auto") -> bool:
         """Compare Python distribution names canonically and Cargo package names exactly."""
-        if name is not None and (self.registry == "pypi" or (self.registry is None and kind == "python")):
+        if self.registry is None and kind != "auto":
+            return name is not None and package_name(kind, self.package) == package_name(kind, name)
+        if name is not None and self.registry == "pypi":
             return canonicalize_name(self.package) == canonicalize_name(name)
         return self.package == name
 

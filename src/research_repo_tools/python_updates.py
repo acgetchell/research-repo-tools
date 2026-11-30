@@ -136,12 +136,15 @@ def update(settings: config.Config, *, adopt_supplier: str | None = None, promot
     def sync(project: Path) -> None:
         project_env = env | {"UV_PROJECT_ENVIRONMENT": str(project / ".venv")}
         target = ["--directory", str(project), "--project", str(project)]
-        groups = ["--group", "dev"] if project == projects[0] else []
+        groups = {"dev"} if project == projects[0] else set()
         if inherit_rust and project == projects[0]:
             declarations = tomllib.loads((project / "pyproject.toml").read_text(encoding="utf-8"))
-            if "tooling" in declarations.get("dependency-groups", {}):
-                groups.extend(["--group", "tooling"])
-        run_command_live(uv, ["sync", "--locked", "--no-active", "--managed-python", *groups, *target], cwd=project, env=project_env, timeout=600)
+            groups.update(python_baseline.declaring_groups(declarations))
+            declared = python_resolution.group_names(declarations.get("dependency-groups", {}))
+            if "tooling" in declared:
+                groups.add(declared["tooling"])
+        group_args = [arg for name in sorted(groups) for arg in ("--group", name)]
+        run_command_live(uv, ["sync", "--locked", "--no-active", "--managed-python", *group_args, *target], cwd=project, env=project_env, timeout=600)
 
     try:
         with files.preserve_files(targets) as originals, ExitStack() as environments:

@@ -130,8 +130,8 @@ def baseline() -> PythonBaseline:
     return PythonBaseline(requires, DEVELOPMENT_PYTHON, version(PACKAGE))
 
 
-def package_groups(document: dict[str, Any]) -> dict[str, list[Requirement]]:
-    """Find groups that pin the shared package and validate its declared source."""
+def declaring_groups(document: dict[str, Any]) -> dict[str, list[Requirement]]:
+    """Find the dependency groups that directly declare the shared package."""
     result = {}
     groups = _table(document.get("dependency-groups", {}), "dependency-groups")
     for group, requirements in groups.items():
@@ -143,13 +143,21 @@ def package_groups(document: dict[str, Any]) -> dict[str, list[Requirement]]:
                 continue
             item = Requirement(value)
             if canonicalize_name(item.name) == PACKAGE:
-                if item.url or item.marker or len(item.specifier) != 1 or next(iter(item.specifier)).operator != "==" or "*" in str(item.specifier):
-                    raise ValueError("shared Python inheritance requires unmarked exact package pins in dependency groups")
                 selected.append(item)
         if selected:
             result[group] = selected
+    return result
+
+
+def package_groups(document: dict[str, Any]) -> dict[str, list[Requirement]]:
+    """Find groups that pin the shared package and validate its declared source."""
+    result = declaring_groups(document)
     if not result:
         raise ValueError("shared Python inheritance requires an exact research-repo-tools pin in a dependency group")
+    for requirements in result.values():
+        for item in requirements:
+            if item.url or item.marker or len(item.specifier) != 1 or next(iter(item.specifier)).operator != "==" or "*" in str(item.specifier):
+                raise ValueError("shared Python inheritance requires unmarked exact package pins in dependency groups")
     from research_repo_tools.dependency_provenance import validate_development_source
 
     validate_development_source(document)

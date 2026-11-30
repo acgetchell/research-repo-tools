@@ -676,6 +676,18 @@ class TestPublishingConsumer(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "manifest package differs"):
             check_metadata(settings, "v1.2.3")
 
+    def test_github_only_trailing_underscore_is_valid_only_for_a_cargo_package(self):
+        publishing = {"package": "sample_", "repository": "example/project", "required-checks": [{"name": "native", "app-id": 15368}]}
+        (self.root / "CHANGELOG.md").write_bytes(b"# Changelog\n\n## [1.2.3] - 2026-09-01\n\n- Reviewed.\n")
+        cargo = self.root / "Cargo.toml"
+        cargo.write_bytes(b'[package]\nname="sample_"\nversion="1.2.3"\n')
+        settings = config.parse({"publishing": publishing}, root=self.root)
+        check_metadata(settings, "v1.2.3")
+        cargo.unlink()
+        (self.root / "pyproject.toml").write_bytes(b'[project]\nname="sample_"\nversion="1.2.3"\n')
+        with self.assertRaisesRegex(ValueError, "invalid"):
+            check_metadata(settings, "v1.2.3")
+
     def test_release_event_and_paginated_exact_commit_evidence(self):
         sha = "a" * 40
         event = {
