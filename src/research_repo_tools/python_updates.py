@@ -11,7 +11,7 @@ from pathlib import Path
 from research_repo_tools import config, dependencies, files, python_baseline, python_locks, python_resolution, python_tools, toolchain, toolchain_config
 from research_repo_tools._venv_config import environment_site_packages
 from research_repo_tools.dependency_policy import project_manifests
-from research_repo_tools.process import run_command_live
+from research_repo_tools.process import run_command_live, run_safe_command
 from research_repo_tools.release_policy import relative_path
 
 
@@ -70,6 +70,38 @@ def _projects(settings: config.Config, *, adopt_supplier: bool) -> tuple[tuple[P
     dependencies._conventional_manifest(main)
     dependencies.parse_project(main.read_text(encoding="utf-8"), toolchain=settings.toolchain)
     return tuple(projects), workspace
+
+
+def _workspace_dev_pins(settings: config.Config, manifest: Path, uv: str, env: Mapping[str, str]) -> dict[str, tuple[str, str]]:
+    """Resolve ordinary root dev pins in the actual shared workspace, inside the update transaction."""
+    original = manifest.read_bytes()
+    text = original.decode("utf-8")
+    sources = tomllib.loads(text).get("tool", {}).get("uv", {}).get("sources", {})
+    preserve = frozenset(
+        name
+        for name, entries in sources.items()
+        if any(
+            isinstance(entry, dict) and entry.keys() & {"git", "path", "url", "workspace"} for entry in (entries if isinstance(entries, list) else [entries])
+        )
+    )
+    _, pins = dependencies.parse_project(text, toolchain=settings.toolchain, preserve=preserve)
+    if not pins:
+        return {}
+    root = manifest.parent
+    target = ["--directory", str(root), "--project", str(root)]
+    # uv resolves the lower bounds with every member, source mapping, and marker branch still in scope.
+    run_safe_command(uv, ["add", "--dev", "--no-sync", "--upgrade", *(f"{pin.name}>={pin.version}" for pin in pins), *target], cwd=root, env=env, timeout=300)
+    candidate = manifest.read_bytes()
+    resolved = run_safe_command(
+        uv,
+        ["export", "--frozen", "--only-group", "dev", "--format", "requirements-txt", "--no-hashes", "--no-annotate", "--no-header", *target],
+        cwd=root,
+        env=env,
+        timeout=300,
+    )
+    latest = dependencies.parse_resolution(resolved.stdout, pins)
+    files.replace_many({manifest: original}, expected={manifest: candidate})
+    return dependencies._apply_dev_pins(manifest, pins, latest, uv=uv, env=env, toolchain=settings.toolchain, preserve=preserve)
 
 
 def update(settings: config.Config, *, adopt_supplier: str | None = None, promote: str | None = None, versions: str = "", prereleases: bool = False) -> int:
@@ -151,8 +183,12 @@ def update(settings: config.Config, *, adopt_supplier: str | None = None, promot
             if promotion is not None:
                 files.replace_many(dict(promotion.writes), verify=promotion.snapshot.verify)
             changes = {}
-            # The isolated script resolver cannot model a shared workspace lock.
-            # Native uv refreshes it below, retaining exact non-supplier pins.
+            # Workspace supplier adoption owns only supplier declarations. An ordinary update also owns the root dev pins.
+            if workspace and adopt_supplier is None and promote is None:
+                manifest = projects[0] / "pyproject.toml"
+                changes = _workspace_dev_pins(settings, manifest, uv, env)
+                if changes:
+                    planned[manifest] = manifest.read_bytes()
             if promote is None and not workspace:
                 options = {}
                 pin_toolchain = settings.toolchain

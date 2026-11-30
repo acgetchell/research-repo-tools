@@ -397,6 +397,19 @@ def update_dev_pins(
     if not current:
         return {}
     latest = resolve_latest_pins(current, requires_python, manifest.parent, uv=uv, env=env)
+    return _apply_dev_pins(manifest, current, latest, uv=uv, env=env, toolchain=toolchain, preserve=preserve)
+
+
+def _apply_dev_pins(
+    manifest: Path,
+    current: list[DevPin],
+    latest: list[DevPin],
+    *,
+    uv: str,
+    env: Mapping[str, str] | None,
+    toolchain: config.ToolchainSettings | None,
+    preserve: frozenset[str],
+) -> dict[str, tuple[str, str]]:
     for old, new in zip(current, latest, strict=True):
         if canonicalize_name(old.name) != canonicalize_name(new.name) or Version(new.version) < Version(old.version):
             raise ValueError(f"refusing invalid upgrade selection for {old.name}: {old.version} -> {new.version}")
@@ -404,6 +417,7 @@ def update_dev_pins(
     if not changes:
         return changes
 
+    uv_lock = manifest.parent / "uv.lock"
     with preserve_files((manifest, uv_lock)) as snapshots:
         run_safe_command(
             uv,

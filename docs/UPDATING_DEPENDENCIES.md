@@ -178,6 +178,10 @@ checked managed tools so native Python builds can find Rust. Included groups
 retain their declared constraints by default. To advance the shared package pin
 in `tooling`, opt in to [automatic supplier adoption](#automatically-adopting-a-published-supplier).
 
+For a uv workspace with `inherit-rust = true` and supplier discovery disabled, the ordinary update
+resolves root `dev` pins against the shared lock and every member's constraints. Workspace members keep their
+declared requirements. The installed shared package supplies the Rust channel.
+
 Candidate resolution retains named uv indexes, marker-split
 package source mappings, explicit-index isolation, overrides, constraints, build
 constraints and supported native resolver/build/authentication settings. Current
