@@ -130,6 +130,13 @@ def baseline() -> PythonBaseline:
     return PythonBaseline(requires, DEVELOPMENT_PYTHON, version(PACKAGE))
 
 
+def package_requirements(entries: object) -> list[Requirement]:
+    """Read direct shared-package requirements from a PEP 508 list or dependency group."""
+    if not isinstance(entries, list):
+        raise ValueError("Python dependency declarations must be arrays")
+    return [item for raw in entries if isinstance(raw, str) and canonicalize_name((item := Requirement(raw)).name) == PACKAGE]
+
+
 def declaring_groups(document: dict[str, Any]) -> dict[str, list[Requirement]]:
     """Find the dependency groups that directly declare the shared package."""
     result = {}
@@ -137,13 +144,7 @@ def declaring_groups(document: dict[str, Any]) -> dict[str, list[Requirement]]:
     for group, requirements in groups.items():
         if not isinstance(requirements, list):
             raise ValueError(f"dependency-groups.{group} must be an array")
-        selected = []
-        for value in requirements:
-            if not isinstance(value, str):
-                continue
-            item = Requirement(value)
-            if canonicalize_name(item.name) == PACKAGE:
-                selected.append(item)
+        selected = package_requirements(requirements)
         if selected:
             result[group] = selected
     return result

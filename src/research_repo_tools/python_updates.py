@@ -3,7 +3,7 @@
 import shutil
 import sys
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
@@ -104,6 +104,34 @@ def _workspace_dev_pins(settings: config.Config, manifest: Path, uv: str, env: M
     return dependencies._apply_dev_pins(manifest, pins, latest, uv=uv, env=env, toolchain=settings.toolchain, preserve=preserve)
 
 
+def _rust_sync_scopes(project: Path, workspace: tuple[Path, ...]) -> Iterator[list[str]]:
+    """Try the root environment first, then only workspace scopes declaring the supplier."""
+    root = project / "pyproject.toml"
+    document = tomllib.loads(root.read_text(encoding="utf-8"))
+    groups = {"dev", *python_baseline.declaring_groups(document)}
+    declared = python_resolution.group_names(document.get("dependency-groups", {}))
+    if "tooling" in declared:
+        groups.add(declared["tooling"])
+    root_args = [arg for name in sorted(groups) for arg in ("--group", name)]
+    yield root_args
+
+    for manifest in (root, *(member for member in workspace if member != root)):
+        member = document if manifest == root else tomllib.loads(manifest.read_text(encoding="utf-8"))
+        metadata = member["project"]
+        args = root_args
+        if manifest != root:
+            member_groups = python_baseline.declaring_groups(member)
+            root_name = config._string(document["project"].get("name"), "root project.name")
+            member_name = config._string(metadata.get("name"), "workspace member project.name")
+            args = [*root_args, "--package", root_name, "--package", member_name]
+            args.extend(arg for name in sorted(member_groups.keys() - groups) for arg in ("--group", name))
+            if member_groups or python_baseline.package_requirements(metadata.get("dependencies", [])):
+                yield args
+        for name, requirements in metadata.get("optional-dependencies", {}).items():
+            if python_baseline.package_requirements(requirements):
+                yield [*args, "--extra", name]
+
+
 def update(settings: config.Config, *, adopt_supplier: str | None = None, promote: str | None = None, versions: str = "", prereleases: bool = False) -> int:
     """Validate all new locks, then sync; restore original declarations on failure."""
     from research_repo_tools.python_promotion import NoSupplyingRelease, check_promoted_installation, check_promoted_lock, plan_promotion, plan_supplier
@@ -168,15 +196,13 @@ def update(settings: config.Config, *, adopt_supplier: str | None = None, promot
     def sync(project: Path) -> None:
         project_env = env | {"UV_PROJECT_ENVIRONMENT": str(project / ".venv")}
         target = ["--directory", str(project), "--project", str(project)]
-        groups = {"dev"} if project == projects[0] else set()
-        if inherit_rust and project == projects[0]:
-            declarations = tomllib.loads((project / "pyproject.toml").read_text(encoding="utf-8"))
-            groups.update(python_baseline.declaring_groups(declarations))
-            declared = python_resolution.group_names(declarations.get("dependency-groups", {}))
-            if "tooling" in declared:
-                groups.add(declared["tooling"])
-        group_args = [arg for name in sorted(groups) for arg in ("--group", name)]
-        run_command_live(uv, ["sync", "--locked", "--no-active", "--managed-python", *group_args, *target], cwd=project, env=project_env, timeout=600)
+        rust_project = inherit_rust and project == projects[0]
+        default_scope = ["--group", "dev"] if project == projects[0] else []
+        scopes = _rust_sync_scopes(project, workspace) if rust_project else (default_scope,)
+        for scope in scopes:
+            run_command_live(uv, ["sync", "--locked", "--no-active", "--managed-python", *scope, *target], cwd=project, env=project_env, timeout=600)
+            if not rust_project or (environment_site_packages(project / ".venv") / "research_repo_tools").is_dir():
+                break
 
     try:
         with files.preserve_files(targets) as originals, ExitStack() as environments:

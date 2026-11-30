@@ -180,7 +180,9 @@ in `tooling`, opt in to [automatic supplier adoption](#automatically-adopting-a-
 
 For a uv workspace with `inherit-rust = true` and supplier discovery disabled, the ordinary update
 resolves root `dev` pins against the shared lock and every member's constraints. Workspace members keep their
-declared requirements. The installed shared package supplies the Rust channel.
+declared requirements. The installed shared package supplies the Rust channel. If the root environment
+does not include it, the updater synchronizes the root with a member that declares the supplier as a
+dependency, in a dependency group, or in an extra. Unrelated workspace members stay outside that sync.
 
 Candidate resolution retains named uv indexes, marker-split
 package source mappings, explicit-index isolation, overrides, constraints, build

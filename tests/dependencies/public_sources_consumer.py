@@ -1615,68 +1615,6 @@ class TestSourceWorkflows(unittest.TestCase):
     def test_workspace_supplier_adopts_and_rolls_back_member_declarations(self) -> None:
         self._exercise_registry_adoption(workspace=True)
 
-    def test_plain_workspace_rust_update_advances_dev_pins_with_member_constraints(self) -> None:
-        from research_repo_tools import cli
-
-        root = self.root
-        wheels = root / "wheels"
-        wheels.mkdir()
-        for version in ("1.0", "2.0", "3.0"):
-            (wheels / f"sample_tool-{version}-py3-none-any.whl").write_bytes(fixture_wheel("sample-tool", version, "py3-none-any"))
-        pin = b'[toolchain]\nchannel="1.98.1"\n'
-        (wheels / "research_repo_tools-1.2.3-py3-none-any.whl").write_bytes(
-            fixture_wheel("research-repo-tools", "1.2.3", "py3-none-any", resources={"rust-toolchain.toml": pin})
-        )
-        member = root / "member/pyproject.toml"
-        member.parent.mkdir()
-        member_bytes = b'[project]\nname="member"\nversion="0.1"\nrequires-python=">=3.15"\ndependencies=["sample-tool<3"]\n[tool.uv]\npackage=false\n'
-        member.write_bytes(member_bytes)
-        uv = shutil.which("uv")
-        assert uv is not None
-        version = subprocess.run([uv, "--version"], check=True, capture_output=True, text=True, timeout=30).stdout.split()[1]
-        manifest = root / "pyproject.toml"
-        manifest.write_bytes(
-            (
-                '[project]\nname="consumer"\nversion="0.1"\nrequires-python=">=3.15"\n'
-                '[dependency-groups]\ndev=["sample-tool==1.0"]\ntooling=["research-repo-tools==1.2.3"]\n'
-                f'[tool.uv]\npackage=false\nrequired-version="=={version}"\n[tool.uv.workspace]\nmembers=["member"]\n'
-                "[tool.research-repo-tools.toolchain]\ninherit-rust=true\n"
-            ).encode()
-        )
-        (root / ".python-version").write_bytes(b"3.15\n")
-        rust = root / "rust-toolchain.toml"
-        rust.write_bytes(pin.replace(b"1.98.1", b"1.98.0"))
-        env = dict(os.environ, UV_OFFLINE="true", UV_NO_INDEX="true", UV_FIND_LINKS=str(wheels), UV_CACHE_DIR=str(root / "cache"))
-        subprocess.run([uv, "lock", "--python", sys.executable], cwd=root, env=env, check=True, capture_output=True, timeout=60)
-        subprocess.run([uv, "venv", "--python", sys.executable, ".venv"], cwd=root, env=env, check=True, capture_output=True, timeout=60)
-        lock = root / "uv.lock"
-        original = {path: path.read_bytes() for path in (manifest, member, lock, rust)}
-        command = ["--root", str(root), "deps", "update-python", "--all-projects"]
-
-        def interrupted(_output, _pins):
-            self.assertEqual(tomllib.loads(manifest.read_text(encoding="utf-8"))["dependency-groups"]["dev"], ["sample-tool>=1.0"])
-            self.assertNotEqual(lock.read_bytes(), original[lock])
-            raise ValueError("interrupted workspace selection")
-
-        with (
-            patch.object(toolchain.Runtime, "inspect", return_value=()),
-            patch.object(toolchain.Runtime, "sync"),
-            patch.object(toolchain.Runtime, "project_environment", return_value=env),
-        ):
-            with patch.object(python_updates.dependencies, "parse_resolution", side_effect=interrupted), contextlib.redirect_stderr(io.StringIO()) as errors:
-                self.assertEqual(cli.main(command), 1)
-                self.assertIn("interrupted workspace selection", errors.getvalue())
-            self.assertEqual({path: path.read_bytes() for path in original}, original)
-            self.assertEqual(cli.main(command), 0)
-            updated = {path: path.read_bytes() for path in original}
-            self.assertEqual(cli.main(command), 0)
-            self.assertEqual({path: path.read_bytes() for path in original}, updated)
-        self.assertEqual(tomllib.loads(manifest.read_text(encoding="utf-8"))["dependency-groups"]["dev"], ["sample-tool==2.0"])
-        locked = tomllib.loads(lock.read_text(encoding="utf-8"))["package"]
-        self.assertEqual([pkg["version"] for pkg in locked if pkg["name"] == "sample-tool"], ["2.0"])
-        self.assertEqual(rust.read_bytes(), pin)
-        self.assertEqual(member.read_bytes(), member_bytes)
-
     def _exercise_registry_adoption(self, *, workspace: bool) -> None:
         """Exercise selection, installation failure, recovery, and repeated adoption via the CLI."""
         from research_repo_tools import cli, python_promotion, python_updates, toolchain, toolchain_config, tooling_runtime

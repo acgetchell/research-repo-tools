@@ -21,6 +21,7 @@ from research_repo_tools import cli, dependencies, python_updates
 from research_repo_tools.changelog import template
 from research_repo_tools.process import run_command_live
 from tests.fixture_environment import justfile_with_uv_launcher
+from tests.fixtures.wheels import fixture_wheel
 
 
 def wheel(directory: Path, name: str, version: str, requires: tuple[str, ...] = (), *, requires_python: str = ">=3.15", extras: tuple[str, ...] = ()) -> Path:
@@ -451,6 +452,98 @@ class TestPythonUpdates(unittest.TestCase):
             timeout=30,
         )
         return result.stdout.strip()
+
+    def rust_supplier_wheel(self) -> bytes:
+        pin = b'[toolchain]\nchannel="1.98.1"\n'
+        (self.wheels / "research_repo_tools-1.2.3-py3-none-any.whl").write_bytes(
+            fixture_wheel("research-repo-tools", "1.2.3", "py3-none-any", resources={"rust-toolchain.toml": pin})
+        )
+        return pin
+
+    def test_member_only_rust_supplier_syncs_with_root_dev_dependencies(self) -> None:
+        pin = self.rust_supplier_wheel()
+        rust = self.project / "rust-toolchain.toml"
+        self.manifest.write_bytes(
+            self.manifest.read_bytes() + b'[tool.uv.workspace]\nmembers=["members/*"]\n[tool.research-repo-tools.toolchain]\ninherit-rust=true\n'
+        )
+        member = self.project / "members/supplier/pyproject.toml"
+        member.parent.mkdir(parents=True)
+        other = self.project / "members/other/pyproject.toml"
+        other.parent.mkdir()
+        wheel(self.wheels, "unrelated", "1.0")
+        other.write_bytes(b'[project]\nname="other"\nversion="0.1"\nrequires-python=">=3.15"\ndependencies=["unrelated==1.0"]\n')
+        for declaration in (
+            b'dependencies=["research-repo-tools==1.2.3"]',
+            b'[dependency-groups]\ncompiler=["research-repo-tools==1.2.3"]',
+            b'[project.optional-dependencies]\ncompiler=["research-repo-tools==1.2.3"]',
+        ):
+            with self.subTest(declaration=declaration):
+                member.write_bytes(b'[project]\nname="supplier"\nversion="0.1"\nrequires-python=">=3.15"\n' + declaration + b"\n")
+                rust.write_bytes(pin.replace(b"1.98.1", b"1.98.0"))
+                self.uv("lock")
+                with patch.object(python_updates.toolchain.Runtime, "sync"):
+                    result, errors = self.all_projects()
+                self.assertEqual(result, 0, errors)
+                self.assertEqual(rust.read_bytes(), pin)
+                installed = json.loads(self.uv("pip", "list", "--python", str(self.project / ".venv"), "--format", "json").stdout)
+                versions = {package["name"]: package["version"] for package in installed}
+                self.assertEqual(versions["research-repo-tools"], "1.2.3")
+                self.assertEqual(versions["fixture-tool"], "1.0")
+                self.assertNotIn("unrelated", versions)
+
+    def test_plain_workspace_rust_update_advances_dev_pins_with_member_constraints(self) -> None:
+        root = self.project
+        for version in ("1.0", "2.0", "3.0"):
+            wheel(self.wheels, "sample-tool", version)
+        pin = self.rust_supplier_wheel()
+        member = root / "member/pyproject.toml"
+        member.parent.mkdir()
+        member_bytes = b'[project]\nname="member"\nversion="0.1"\nrequires-python=">=3.15"\ndependencies=["sample-tool<3"]\n[tool.uv]\npackage=false\n'
+        member.write_bytes(member_bytes)
+        version = self.uv("--version").stdout.split()[1]
+        manifest = root / "pyproject.toml"
+        manifest.write_bytes(
+            (
+                '[project]\nname="consumer"\nversion="0.1"\nrequires-python=">=3.15"\n'
+                '[dependency-groups]\ndev=["sample-tool==1.0"]\ntooling=["research-repo-tools==1.2.3"]\n'
+                f'[tool.uv]\npackage=false\nno-index=true\nfind-links=["../wheels"]\nrequired-version="=={version}"\n[tool.uv.workspace]\nmembers=["member"]\n'
+                "[tool.research-repo-tools.toolchain]\ninherit-rust=true\n"
+            ).encode()
+        )
+        rust = root / "rust-toolchain.toml"
+        rust.write_bytes(pin.replace(b"1.98.1", b"1.98.0"))
+        self.uv("lock")
+        self.uv("venv", ".venv")
+        lock = root / "uv.lock"
+        original = {path: path.read_bytes() for path in (manifest, member, lock, rust)}
+        command = ["--root", str(root), "deps", "update-python", "--all-projects"]
+
+        def interrupted(_output, _pins):
+            self.assertEqual(tomllib.loads(manifest.read_text(encoding="utf-8"))["dependency-groups"]["dev"], ["sample-tool>=1.0"])
+            self.assertNotEqual(lock.read_bytes(), original[lock])
+            raise ValueError("interrupted workspace selection")
+
+        with (
+            patch.object(python_updates.toolchain.Runtime, "inspect", return_value=()),
+            patch.object(python_updates.toolchain.Runtime, "sync"),
+            patch.object(python_updates.toolchain.Runtime, "project_environment", return_value=self.env),
+        ):
+            with patch.object(python_updates.dependencies, "parse_resolution", side_effect=interrupted), redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(cli.main(command), 1)
+                self.assertIn("interrupted workspace selection", errors.getvalue())
+            self.assertEqual({path: path.read_bytes() for path in original}, original)
+            with redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(cli.main(command), 0, errors.getvalue())
+            updated = {path: path.read_bytes() for path in original}
+            self.assertEqual(cli.main(command), 0)
+            self.assertEqual({path: path.read_bytes() for path in original}, updated)
+        self.assertEqual(tomllib.loads(manifest.read_text(encoding="utf-8"))["dependency-groups"]["dev"], ["sample-tool==2.0"])
+        locked = tomllib.loads(lock.read_text(encoding="utf-8"))["package"]
+        self.assertEqual([pkg["version"] for pkg in locked if pkg["name"] == "sample-tool"], ["2.0"])
+        self.assertEqual(self.installed_version(root, "sample-tool"), "2.0")
+        self.assertEqual(self.installed_version(root, "research-repo-tools"), "1.2.3")
+        self.assertEqual(rust.read_bytes(), pin)
+        self.assertEqual(member.read_bytes(), member_bytes)
 
     def test_all_projects_upgrade_keeps_independent_requirements_and_environments(self):
         scanner = self.independent_project()
