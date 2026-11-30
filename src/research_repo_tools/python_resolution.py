@@ -50,6 +50,19 @@ def _literal(value: object) -> str:
     raise ValueError("unsupported uv resolution metadata value")
 
 
+def validate_git_sources(document: dict[str, object]) -> None:
+    """Reject moving or ambiguous Git sources before any project or workspace update."""
+    from research_repo_tools.dependency_provenance import validate_development_source
+
+    uv = _table(_table(document.get("tool", {}), "tool").get("uv", {}), "tool.uv")
+    for name, entries in _table(uv.get("sources", {}), "tool.uv.sources").items():
+        if any(isinstance(entry, dict) and "git" in entry for entry in (entries if isinstance(entries, list) else [entries])):
+            try:
+                validate_development_source(document, canonicalize_name(name))
+            except ValueError as error:
+                raise ValueError(f"unsupported tool.uv.sources.{name}: {error}") from error
+
+
 def policy(text: str, root: Path) -> dict[str, object]:
     """Validate sources before writes; retain index and fixed-source identity."""
     data = tomllib.loads(text)
@@ -63,17 +76,10 @@ def policy(text: str, root: Path) -> dict[str, object]:
         raise ValueError("project.dynamic must be an array")
     if "dependencies" in dynamic:
         raise ValueError("Python pin updates require static project dependencies")
+    validate_git_sources(data)
     sources = _table(uv.get("sources", {}), "tool.uv.sources")
     for name, entries in sources.items():
-        if any(isinstance(entry, dict) and "git" in entry for entry in (entries if isinstance(entries, list) else [entries])):
-            from research_repo_tools.dependency_provenance import validate_development_source
-
-            # Use the adoption contract unchanged: a single uncredentialed HTTPS
-            # repository and full lowercase commit, without conditional scopes.
-            try:
-                validate_development_source(data, canonicalize_name(name))
-            except ValueError as error:
-                raise ValueError(f"unsupported tool.uv.sources.{name}: {error}") from error
+        if isinstance(entries, dict) and "git" in entries:
             continue
         for entry in entries if isinstance(entries, list) else [entries]:
             if isinstance(entry, dict) and isinstance(entry.get("path"), str) and not set(entry) - {"path", "marker"}:

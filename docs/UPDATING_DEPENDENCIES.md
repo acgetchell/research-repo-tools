@@ -183,6 +183,9 @@ resolves root `dev` pins against the shared lock and every member's constraints.
 declared requirements. The installed shared package supplies the Rust channel. If the root environment
 does not include it, the updater synchronizes the root with a member that declares the supplier as a
 dependency, in a dependency group, or in an extra. Unrelated workspace members stay outside that sync.
+When groups conflict, uv checks which supplier scope can be installed alongside `dev`. For an editable
+workspace supplier the updater reads the compiler from that member's `rust-toolchain.toml`.
+Git sources in root and member manifests must select an exact commit.
 
 Candidate resolution retains named uv indexes, marker-split
 package source mappings, explicit-index isolation, overrides, constraints, build

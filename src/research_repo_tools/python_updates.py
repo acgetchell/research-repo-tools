@@ -6,7 +6,10 @@ import tomllib
 from collections.abc import Iterator, Mapping
 from contextlib import ExitStack
 from dataclasses import replace
+from importlib.metadata import Distribution
 from pathlib import Path
+
+from packaging.utils import canonicalize_name
 
 from research_repo_tools import config, dependencies, files, python_baseline, python_locks, python_resolution, python_tools, toolchain, toolchain_config
 from research_repo_tools._venv_config import environment_site_packages
@@ -56,6 +59,8 @@ def _projects(settings: config.Config, *, adopt_supplier: bool) -> tuple[tuple[P
             uv = config._table(tool.get("uv", {}), "tool.uv")
             if (adopt_supplier or settings.toolchain.inherit_rust) and project == main.parent and "workspace" in uv:
                 workspace = project_manifests(project, "python")
+                for member in workspace:
+                    python_resolution.validate_git_sources(data if member == manifest else tomllib.loads(member.read_text(encoding="utf-8")))
             else:
                 python_resolution.policy(text, project)
             lock = project / "uv.lock"
@@ -104,32 +109,55 @@ def _workspace_dev_pins(settings: config.Config, manifest: Path, uv: str, env: M
     return dependencies._apply_dev_pins(manifest, pins, latest, uv=uv, env=env, toolchain=settings.toolchain, preserve=preserve)
 
 
-def _rust_sync_scopes(project: Path, workspace: tuple[Path, ...]) -> Iterator[list[str]]:
-    """Try the root environment first, then only workspace scopes declaring the supplier."""
+def _rust_sync_scopes(project: Path, workspace: tuple[Path, ...]) -> Iterator[tuple[list[str], bool]]:
+    """Yield root and supplier scopes, marking alternatives that uv must check for conflicts."""
     root = project / "pyproject.toml"
     document = tomllib.loads(root.read_text(encoding="utf-8"))
-    groups = {"dev", *python_baseline.declaring_groups(document)}
-    declared = python_resolution.group_names(document.get("dependency-groups", {}))
-    if "tooling" in declared:
-        groups.add(declared["tooling"])
+    conflicts = bool(document.get("tool", {}).get("uv", {}).get("conflicts"))
+    groups = {"dev"}
+    if not conflicts:
+        groups.update(python_baseline.declaring_groups(document))
+        declared = python_resolution.group_names(document.get("dependency-groups", {}))
+        if "tooling" in declared:
+            groups.add(declared["tooling"])
     root_args = [arg for name in sorted(groups) for arg in ("--group", name)]
-    yield root_args
+    yield root_args, False
 
     for manifest in (root, *(member for member in workspace if member != root)):
         member = document if manifest == root else tomllib.loads(manifest.read_text(encoding="utf-8"))
         metadata = member["project"]
+        member_groups = python_baseline.declaring_groups(member).keys()
         args = root_args
         if manifest != root:
-            member_groups = python_baseline.declaring_groups(member)
             root_name = config._string(document["project"].get("name"), "root project.name")
             member_name = config._string(metadata.get("name"), "workspace member project.name")
             args = [*root_args, "--package", root_name, "--package", member_name]
-            args.extend(arg for name in sorted(member_groups.keys() - groups) for arg in ("--group", name))
-            if member_groups or python_baseline.package_requirements(metadata.get("dependencies", [])):
-                yield args
+            if member_groups & groups or python_baseline.package_requirements(metadata.get("dependencies", [])):
+                yield args, conflicts
+        for group in sorted(member_groups - groups):
+            yield [*args, "--group", group], conflicts
         for name, requirements in metadata.get("optional-dependencies", {}).items():
             if python_baseline.package_requirements(requirements):
-                yield [*args, "--extra", name]
+                yield [*args, "--extra", name], conflicts
+
+
+def _installed_rust_supplier(project: Path, workspace: tuple[Path, ...]) -> Path | None:
+    """Locate the installed package or its declared editable workspace source without importing it."""
+    site = environment_site_packages(project / ".venv")
+    package = site / "research_repo_tools"
+    if (package / "rust-toolchain.toml").is_file():
+        return package
+    for distribution in Distribution.discover(name=python_baseline.PACKAGE, path=[str(site)]):
+        origin = distribution.origin
+        if origin is not None and getattr(getattr(origin, "dir_info", None), "editable", False) is True:
+            directory = Path.from_uri(origin.url)
+            manifest = directory / "pyproject.toml"
+            if manifest in workspace:
+                metadata = tomllib.loads(manifest.read_text(encoding="utf-8"))
+                if canonicalize_name(metadata["project"]["name"]) == python_baseline.PACKAGE:
+                    return directory
+    # Preserve the missing-resource diagnostic for an installed wheel without a compiler pin.
+    return package if package.is_dir() else None
 
 
 def update(settings: config.Config, *, adopt_supplier: str | None = None, promote: str | None = None, versions: str = "", prereleases: bool = False) -> int:
@@ -193,16 +221,30 @@ def update(settings: config.Config, *, adopt_supplier: str | None = None, promot
     attempted_sync: list[Path] = []
     originals: Mapping[Path, bytes | None] = dict[Path, bytes | None]()
 
-    def sync(project: Path) -> None:
+    def sync(project: Path, *, restoring: bool = False) -> Path | None:
         project_env = env | {"UV_PROJECT_ENVIRONMENT": str(project / ".venv")}
         target = ["--directory", str(project), "--project", str(project)]
         rust_project = inherit_rust and project == projects[0]
         default_scope = ["--group", "dev"] if project == projects[0] else []
-        scopes = _rust_sync_scopes(project, workspace) if rust_project else (default_scope,)
-        for scope in scopes:
-            run_command_live(uv, ["sync", "--locked", "--no-active", "--managed-python", *scope, *target], cwd=project, env=project_env, timeout=600)
-            if not rust_project or (environment_site_packages(project / ".venv") / "research_repo_tools").is_dir():
-                break
+        scopes = _rust_sync_scopes(project, workspace) if rust_project else ((default_scope, False),)
+        diagnostics = []
+        for scope, check_conflicts in scopes:
+            args = ["sync", "--locked", "--no-active", "--managed-python", *scope, *target]
+            if check_conflicts:
+                preview = run_safe_command(uv, [*args, "--dry-run"], cwd=project, env=project_env, timeout=600, check=False)
+                if preview.returncode:
+                    diagnostics.append(preview.stderr.strip())
+                    continue
+            run_command_live(uv, args, cwd=project, env=project_env, timeout=600)
+            if not rust_project:
+                return None
+            supplier = _installed_rust_supplier(project, workspace)
+            if supplier is not None:
+                return supplier
+        if not restoring:
+            message = "inherit-rust requires an installed research-repo-tools supplier compatible with the main project's dev group"
+            raise ValueError("\n".join((message, *diagnostics)))
+        return None
 
     try:
         with files.preserve_files(targets) as originals, ExitStack() as environments:
@@ -237,6 +279,7 @@ def update(settings: config.Config, *, adopt_supplier: str | None = None, promot
                 python_locks.require_no_downgrades(originals[project / "uv.lock"], project / "uv.lock")
             if promotion is not None and promotion_root is not None:
                 check_promoted_lock(promotion, promotion_root)
+            rust_package = None
             for project in active_projects:
                 if project == promotion_root:
                     from research_repo_tools.python_adoption import _rebuild_environment
@@ -244,16 +287,17 @@ def update(settings: config.Config, *, adopt_supplier: str | None = None, promot
                     environments.enter_context(_rebuild_environment(project / ".venv"))
                 else:
                     attempted_sync.append(project)
-                sync(project)
+                supplier = sync(project)
+                if supplier is not None:
+                    rust_package = supplier
             if promotion is not None and promotion_root is not None:
                 check_promoted_installation(promotion, promotion_root)
                 if adopt_supplier is not None:
                     from research_repo_tools.python_adoption import _check_tools
 
                     _check_tools(promotion_root, settings.toolchain.inherit_python_tools)
-            if inherit_rust:
-                package = environment_site_packages(projects[0] / ".venv") / "research_repo_tools"
-                channel = toolchain_config.shared_rust_channel(package)
+            if rust_package is not None:
+                channel = toolchain_config.shared_rust_channel(rust_package)
                 original = originals[rust_pin]
                 if original is None or runtime.plan.rust is None:
                     raise ValueError("inherit-rust requires a checked-in rust-toolchain.toml")
@@ -276,7 +320,7 @@ def update(settings: config.Config, *, adopt_supplier: str | None = None, promot
                 if any((path.read_bytes() if path.exists() else None) != originals[path] for path in targets):
                     raise RuntimeError("original declarations could not be restored; recover retained backups before synchronizing environments")
                 if had_environment[project]:
-                    sync(project)
+                    sync(project, restoring=True)
                 elif (project / ".venv").exists():
                     shutil.rmtree(project / ".venv")
             except BaseException as recovery:

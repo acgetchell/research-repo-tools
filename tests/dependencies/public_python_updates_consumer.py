@@ -460,6 +460,87 @@ class TestPythonUpdates(unittest.TestCase):
         )
         return pin
 
+    def test_workspace_rejects_moving_git_sources_before_resolution(self) -> None:
+        member = self.project / "member/pyproject.toml"
+        member.parent.mkdir()
+        member.write_bytes(b'[project]\nname="member"\nversion="1.0"\nrequires-python=">=3.15"\n')
+        self.manifest.write_bytes(
+            self.manifest.read_bytes() + b'[tool.uv.workspace]\nmembers=["member"]\n[tool.research-repo-tools.toolchain]\ninherit-rust=true\n'
+        )
+        for target in (self.manifest, member):
+            with self.subTest(target=target):
+                original = target.read_bytes()
+                candidate = original + b'[tool.uv.sources]\nfixture-tool={git="https://example.invalid/fixed.git",rev="main"}\n'
+                target.write_bytes(candidate)
+                with patch.object(python_updates, "run_command_live", side_effect=AssertionError("started uv")):
+                    result, errors = self.all_projects()
+                self.assertEqual(result, 1)
+                self.assertIn("full lowercase 40-character commit", errors)
+                self.assertEqual(target.read_bytes(), candidate)
+                self.assertFalse((self.project / "uv.lock").exists())
+                self.assertFalse((self.project / ".venv").exists())
+                target.write_bytes(original)
+
+    def test_workspace_dev_supplier_with_conflicting_tooling_group(self) -> None:
+        pin = self.rust_supplier_wheel()
+        original = self.manifest.read_bytes().replace(b'{include-group="tooling"}', b'"research-repo-tools==1.2.3"')
+        self.manifest.write_bytes(
+            original
+            + b'conflicts=[[{group="dev"},{group="tooling"}]]\n[tool.uv.workspace]\nmembers=[]\n[tool.research-repo-tools.toolchain]\ninherit-rust=true\n'
+        )
+        rust = self.project / "rust-toolchain.toml"
+        rust.write_bytes(pin.replace(b"1.98.1", b"1.98.0"))
+        with patch.object(python_updates.toolchain.Runtime, "sync"):
+            result, errors = self.all_projects()
+        self.assertEqual(result, 0, errors)
+        self.assertEqual(rust.read_bytes(), pin)
+        self.assertEqual(self.installed_version(self.project, "fixture-tool"), "1.0")
+        # Both optional groups supply the channel, but only z-compiler is compatible with dev.
+        alternative = (
+            self.manifest.read_bytes()
+            .replace(b', "research-repo-tools==1.2.3"', b"")
+            .replace(b'tooling=["fixture-tool<3"]', b'tooling=["research-repo-tools==1.2.3"]\nz-compiler=["research-repo-tools==1.2.3"]')
+        )
+        self.manifest.write_bytes(alternative)
+        self.assertEqual(tomllib.loads(alternative.decode())["dependency-groups"]["dev"], ["fixture-tool==1.0"])
+        rust.write_bytes(pin.replace(b"1.98.1", b"1.98.0"))
+        with patch.object(python_updates.toolchain.Runtime, "sync"):
+            result, errors = self.all_projects()
+        self.assertEqual(result, 0, errors)
+        self.assertEqual(rust.read_bytes(), pin)
+
+    def test_workspace_editable_supplier_uses_its_own_channel(self) -> None:
+        supplier = self.project / "editable supplier"
+        source = supplier / "src/research_repo_tools"
+        source.mkdir(parents=True)
+        (source / "__init__.py").write_bytes(b'raise AssertionError("supplier must not be imported")\n')
+        pin = b'[toolchain]\nchannel="1.98.1"\n'
+        (supplier / "rust-toolchain.toml").write_bytes(pin)
+        (supplier / "pyproject.toml").write_bytes(
+            b'[project]\nname="research-repo-tools"\nversion="1.2.3"\nrequires-python=">=3.15"\n'
+            b'[build-system]\nrequires=[]\nbuild-backend="backend"\nbackend-path=["."]\n'
+        )
+        payload = wheel(supplier, "research-repo-tools", "1.2.3")
+        with zipfile.ZipFile(payload, "a") as archive:
+            archive.writestr("supplier.pth", str(source.parent) + "\n")
+        (supplier / "backend.py").write_bytes(
+            b"from pathlib import Path\nfrom shutil import copyfile\n"
+            b"def build_editable(wheel_directory, config_settings=None, metadata_directory=None):\n"
+            b'    wheel = next(Path(__file__).parent.glob("*.whl"))\n    copyfile(wheel, Path(wheel_directory) / wheel.name)\n    return wheel.name\n'
+        )
+        self.manifest.write_bytes(
+            self.manifest.read_bytes().replace(b'tooling=["fixture-tool<3"]', b'tooling=["research-repo-tools==1.2.3"]')
+            + b'[tool.uv.workspace]\nmembers=["editable supplier"]\n[tool.uv.sources]\nresearch-repo-tools={workspace=true}\n'
+            b"[tool.research-repo-tools.toolchain]\ninherit-rust=true\n"
+        )
+        rust = self.project / "rust-toolchain.toml"
+        rust.write_bytes(pin.replace(b"1.98.1", b"1.98.0"))
+        with patch.object(python_updates.toolchain.Runtime, "sync"):
+            result, errors = self.all_projects()
+        self.assertEqual(result, 0, errors)
+        self.assertEqual(rust.read_bytes(), pin)
+        self.assertEqual(self.installed_version(self.project, "research-repo-tools"), "1.2.3")
+
     def test_member_only_rust_supplier_syncs_with_root_dev_dependencies(self) -> None:
         pin = self.rust_supplier_wheel()
         rust = self.project / "rust-toolchain.toml"
@@ -475,6 +556,7 @@ class TestPythonUpdates(unittest.TestCase):
         for declaration in (
             b'dependencies=["research-repo-tools==1.2.3"]',
             b'[dependency-groups]\ncompiler=["research-repo-tools==1.2.3"]',
+            b'[dependency-groups]\ndev=["research-repo-tools==1.2.3"]',
             b'[project.optional-dependencies]\ncompiler=["research-repo-tools==1.2.3"]',
         ):
             with self.subTest(declaration=declaration):
