@@ -16,6 +16,7 @@ from research_repo_tools import _registry_requests
 from research_repo_tools._registry_requests import RegistryHTTPSHandler as RegistryHTTPSHandler
 from research_repo_tools._registry_requests import RegistryLookupError as RegistryLookupError
 from research_repo_tools._registry_requests import TransientRegistryError as TransientRegistryError
+from research_repo_tools.dependency_sources import matches_pypi_version
 from research_repo_tools.evidence import _load_json
 from research_repo_tools.release_validation import MAX_BYTES, distribution_names
 
@@ -71,7 +72,7 @@ def verify_published_distributions(package: str, version: str, files: Mapping[st
         not isinstance(info, dict)
         or not isinstance(info.get("name"), str)
         or canonicalize_name(info["name"]) != canonicalize_name(package)
-        or info.get("version") != version
+        or not matches_pypi_version(info.get("version"), version)
         or not isinstance(uploads, list)
         or len(uploads) != len(names)
         or any(not isinstance(upload, dict) or not isinstance(upload.get("filename"), str) for upload in uploads)
@@ -186,7 +187,7 @@ def lookup_version(registry: Literal["pypi", "crates-io"], package: str, version
         info, uploads = data.get("info"), data.get("urls")
         if not isinstance(info, dict) or not isinstance(info.get("name"), str) or not isinstance(uploads, list) or not uploads:
             raise RegistryLookupError("PyPI response lacks package identity or uploaded files")
-        if canonicalize_name(info["name"]) != canonicalize_name(package) or info.get("version") != version:
+        if canonicalize_name(info["name"]) != canonicalize_name(package) or not matches_pypi_version(info.get("version"), version):
             raise RegistryLookupError("PyPI package identity differs from the requested version")
         kinds = set()
         for upload in uploads:

@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -157,9 +158,12 @@ def bootstrap_verifier(root, work, tool_files):
     return Path(command(root, str(python), "-I", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"))
 
 
-def project(work, *, cargo, tool_files, crate_path="", oversized_dispatch=False):
+def project(work, *, cargo, tool_files, crate_path="", oversized_dispatch=False, github_only=False):
     root = work / "release checkout"
     root.mkdir()
+    from research_repo_tools.changelog import template
+
+    (root / "justfile").write_bytes(template("justfile").encode("utf-8"))
     remote = work / "remote.git"
     command(work, "git", "init", "--bare", str(remote))
     command(root, "git", "init", "-b", "main")
@@ -177,6 +181,8 @@ def project(work, *, cargo, tool_files, crate_path="", oversized_dispatch=False)
         "required-assets": [CRATE] if cargo else [WHEEL, SDIST],
         "expected-title": "tag",
     }
+    if github_only:
+        del release["registry"]
     pyproject = {"tool": {"research-repo-tools": {"release": {"date-policy": "declared"}, "publishing": release}}}
     package_root = root / crate_path
     src = package_root / "src"
@@ -203,6 +209,17 @@ def project(work, *, cargo, tool_files, crate_path="", oversized_dispatch=False)
     (root / "CHANGELOG.md").write_bytes(b"# Changelog\n\n## [1.2.3] - 2026-11-29\n\n- Release the consumer.\n")
     directory = root / "tooling"
     directory.mkdir()
+    if not github_only:
+        workflows = root / ".github/workflows"
+        workflows.mkdir(parents=True)
+        definition = template("publish-crates.yml" if cargo else "publish-python.yml")
+        workflow = "publish-crates.yml" if cargo else "publish.yml"
+        if crate_path:
+            workflow = "registered-cargo.yml"
+            definition = definition.replace("name: Publish to crates.io\n", "name: Release the crate\n")
+        (workflows / workflow).write_bytes(definition.encode("utf-8"))
+    if crate_path:
+        (directory / "release-workflow.toml").write_bytes(b'schema=1\nregistry-workflow=".github/workflows/registered-cargo.yml"\n')
     jobs = (("build", ("Verify the package",)),)
     if oversized_dispatch:
         steps = tuple(f"Verify the installed distribution and native dependencies in environment {i}" for i in range(10))
@@ -213,10 +230,14 @@ def project(work, *, cargo, tool_files, crate_path="", oversized_dispatch=False)
         "sample",
         "native",
         "cargo-archive" if cargo else "python-distributions",
-        ("sign", ("Sign",)),
+        None if github_only and cargo else ("sign", ("Sign",)),
         package_kind="cargo" if cargo else "python",
         path_in_vcs=crate_path,
-        distributions=None if cargo else PythonDistributionPolicy(tuple(name.replace(VERSION, "{version}") for name in (WHEEL, SDIST))),
+        distributions=None
+        if cargo
+        else PythonDistributionPolicy(
+            tuple(name.replace(VERSION, "{version}") for name in (WHEEL, SDIST)), index_url=None if github_only else "https://pypi.org"
+        ),
     )
     interface_policy(directory, policy).rename(directory / "release-evidence.toml")
     draft = TagPushPolicy(REPOSITORY, ".github/workflows/prepare.yml", "Prepare", (("stage", ("Retain",)),))
@@ -265,7 +286,7 @@ def package(root, work, native, target):
 
 
 class RegistryProvider:
-    def __init__(self, target, cargo, packages, tool_files):
+    def __init__(self, target, cargo, packages, tool_files, *, workflow=None):
         self.target = target
         self.cargo = cargo
         self.packages = packages
@@ -275,11 +296,16 @@ class RegistryProvider:
         self.history = []
         self.dispatch_update = {}
         self.attempt_jobs = {}
-        workflow = "publish-crates.yml" if cargo else "publish.yml"
-        title = "Publish to crates.io" if cargo else "Publish to PyPI"
+        workflow = workflow or ("publish-crates.yml" if cargo else "publish.yml")
+        title = "Release the crate" if workflow == "registered-cargo.yml" else "Publish to crates.io" if cargo else "Publish to PyPI"
+        self.registry_workflow = workflow
+        self.publisher = {"id": 8, "path": f".github/workflows/{workflow}", "name": title, "state": "active"}
         self.event = ReceiptProvider(
             TagPushPolicy(
-                REPOSITORY, f".github/workflows/{workflow}", title, (("published-release", ("Verify published release", "Retain published release receipt")),)
+                REPOSITORY,
+                ".github/workflows/verify-release.yml",
+                "Verify published GitHub release",
+                (("published-release", ("Verify published release", "Retain published release receipt")),),
             ),
             target,
         )
@@ -293,7 +319,11 @@ class RegistryProvider:
         if endpoint in self.attempt_jobs:
             jobs = self.attempt_jobs[endpoint]
             return {"total_count": len(jobs), "jobs": jobs}
+        if endpoint == f"actions/workflows/{self.registry_workflow}":
+            return self.publisher
         if "/runs?event=" in endpoint:
+            expected = self.registry_workflow if "event=workflow_dispatch" in endpoint else Path(self.event.policy.workflow).name
+            assert endpoint.startswith(f"actions/workflows/{Path(expected).name}/runs?")
             runs = self.history if "event=workflow_dispatch" in endpoint else [dict(self.event.run, id=99, head_branch="v1.2.2"), self.event.run]
             return {"total_count": len(runs), "workflow_runs": runs}
         for run in self.history:
@@ -310,7 +340,7 @@ class RegistryProvider:
             "POST",
             "-H",
             "X-GitHub-Api-Version: 2026-03-10",
-            f"repos/{REPOSITORY}/actions/workflows/{Path(self.event.policy.workflow).name}/dispatches",
+            f"repos/{REPOSITORY}/actions/workflows/{self.registry_workflow}/dispatches",
             "--input",
             "-",
         ]
@@ -323,6 +353,7 @@ class RegistryProvider:
             dict(
                 self.event.run,
                 id=run_id,
+                workflow_id=self.publisher["id"],
                 status="waiting",
                 conclusion=None,
                 event="workflow_dispatch",
@@ -511,7 +542,7 @@ class TestMaintainerWorkflow(unittest.TestCase):
                 if expected:
                     self.assertIn(b"evidence is missing or expired", result.stderr)
 
-    def exercise(self, work, *, cargo, crate_path="", oversized_dispatch=False, publisher_only_retry=False):
+    def exercise(self, work, *, cargo, crate_path="", oversized_dispatch=False, publisher_only_retry=False, github_only=False):
         environment = {
             name: value
             for name, value in git_environment().items()
@@ -520,15 +551,19 @@ class TestMaintainerWorkflow(unittest.TestCase):
         environment["UV_CACHE_DIR"] = str(work / "uv-cache")
         self.enterContext(patch.dict(os.environ, environment, clear=True))
         tool_files = {TOOL_WHEEL: fixture_wheel(TOOL, VERSION, "py3-none-any"), TOOL_SDIST: b"locked source"} if cargo else {}
-        root, native, draft_policy = project(work, cargo=cargo, tool_files=tool_files, crate_path=crate_path, oversized_dispatch=oversized_dispatch)
+        root, native, draft_policy = project(
+            work, cargo=cargo, tool_files=tool_files, crate_path=crate_path, oversized_dispatch=oversized_dispatch, github_only=github_only
+        )
         commit = command(root, "git", "rev-parse", "HEAD")
         target = ReleaseTarget(REPOSITORY, TAG, 9, commit, TAG)
         producer, packages = package(root, work, native, target)
         draft = ReceiptProvider(draft_policy, target)
         server = BatchGitHubFixture()
+        server.release["html_url"] = f"https://github.com/{REPOSITORY}/releases/tag/untagged-1234"
         server.commit = commit
         server.fail_after_upload = 1
-        registry = RegistryProvider(target, cargo, packages, tool_files)
+        registry = RegistryProvider(target, cargo, packages, tool_files, workflow="registered-cargo.yml" if crate_path else None)
+        interrupt_publication = False
 
         from research_repo_tools.process import run_command_bytes
 
@@ -537,7 +572,10 @@ class TestMaintainerWorkflow(unittest.TestCase):
                 return run_command_bytes(program, arguments, **kwargs)
             if "PATCH" in arguments:
                 server.release["immutable"] = True
-            return server.run(program, arguments, **kwargs)
+            result = server.run(program, arguments, **kwargs)
+            if interrupt_publication and "PATCH" in arguments:
+                raise subprocess.TimeoutExpired(arguments, 30)
+            return result
 
         immutability: object = None
 
@@ -567,9 +605,26 @@ class TestMaintainerWorkflow(unittest.TestCase):
                 return producer.read(endpoint)
             return registry.workflow(endpoint, repository=repository)
 
+        # Route one actual gh API read through the shared transport, including a
+        # transient TLS failure. All other provider data comes from the same draft.
+        from research_repo_tools.release_validation import api as read_metadata
+
+        timeouts = []
+
+        def draft_read(endpoint, *, repository):
+            if endpoint == "actions/runs/101":
+                return read_metadata(endpoint, repository=repository)
+            return draft.read(endpoint)
+
         def execute(original, args, **kwargs):
             if Path(args[0]).stem == "gh":
                 normalized = ["gh", *args[1:]]
+                if normalized == ["gh", "api", f"repos/{REPOSITORY}/actions/runs/101"]:
+                    if not timeouts:
+                        timeouts.append(True)
+                        raise subprocess.CalledProcessError(1, args, stderr="net/http: TLS handshake timeout")
+                    return subprocess.CompletedProcess(args, 0, json.dumps(draft.read("actions/runs/101")))
+
                 if normalized[-1].endswith("/201/zip"):
                     return (registry.event if server.published else draft).execute(normalized, **kwargs)
                 if normalized[-1] == f"repos/{REPOSITORY}/actions/artifacts/302/zip":
@@ -582,9 +637,22 @@ class TestMaintainerWorkflow(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()) as err, contextlib.redirect_stdout(io.StringIO()) as out:
                 result = cli.main(["--root", str(root), *arguments])
             self.assertEqual(result, status, f"{arguments}\n{err.getvalue()}\n{out.getvalue()}")
-            return err.getvalue() if status else out.getvalue()
+            return out.getvalue() + err.getvalue() if status else out.getvalue()
 
         def workflow(*arguments, status=0):
+            if arguments[0] in {"stage", "inspect", "benchmarks"}:
+                # Capture exactly what Just hands the isolated controller, then run
+                # that installed command against the fixture's GitHub transport.
+                launcher = shlex.join([Path(sys.executable).as_posix(), "-I", "-c", "import json,sys; print(json.dumps(sys.argv[1:]))"])
+                invocation = command(
+                    root, "just", "--set", "release_controller", launcher, f"release-{arguments[0]}", *[arg for arg in arguments[1:] if arg != "--approve"]
+                )
+                actual = json.loads(invocation)
+                if cargo and not crate_path:
+                    self.assertEqual(actual[:6], ["toolchain", "run", "--tool", "cargo", "--", "research-repo-tools"])
+                    actual = actual[6:]
+                self.assertEqual(actual, ["release", "workflow", *arguments])
+                return cli_command(*actual, status=status)
             return cli_command("release", "workflow", *arguments, status=status)
 
         run = subprocess.run
@@ -595,7 +663,7 @@ class TestMaintainerWorkflow(unittest.TestCase):
                 stack.enter_context(patch.object(sys, "path", [str(site), *sys.path]))
             bindings = {
                 "research_repo_tools.release_validation.api": lambda endpoint, *, repository: producer.read(endpoint),
-                "research_repo_tools.release_interfaces.api": lambda endpoint, *, repository: draft.read(endpoint),
+                "research_repo_tools.release_interfaces.api": draft_read,
                 "research_repo_tools.release_assets.run_command_bytes": github,
                 "research_repo_tools.release_assets._download": server.download,
                 "research_repo_tools.release_staging._download": server.download,
@@ -624,10 +692,47 @@ class TestMaintainerWorkflow(unittest.TestCase):
             self.assertIn(commit, command(root, "git", "ls-remote", "origin", f"refs/tags/{TAG}^{{}}"))
             draft.receipt["selection_sha256"] = hashlib.sha256(selection).hexdigest()
             draft.retain()
+            premature = workflow("benchmarks", TAG, status=1)
+            self.assertIn(f"{TAG}: missing draft/target.json", premature)
+            self.assertIn("Rerun just release-stage", premature)
+            self.assertEqual(registry.requests, [])
             self.assertIn("connection lost", workflow("stage", "--approve", status=1))
             journal = (state / "staging.json").read_bytes()
             self.assertEqual(json.loads(journal)["target"], json.loads((state / "draft" / "target.json").read_bytes()))
-            workflow("stage", "--approve")
+            with patch.dict(server.release, html_url=None):
+                self.assertIn("URL", workflow("stage", "--approve", status=1))
+            self.assertTrue((state / "transfer.json").is_file())
+            self.assertIn("missing staged-content.sha256", workflow("benchmarks", TAG, status=1))
+            self.assertIn(server.release["html_url"], workflow("stage", "--approve"))
+            inspected = workflow("inspect", TAG)
+            for name in packages:
+                self.assertIn(f"matched {name}", inspected)
+            self.assertIn("Release the consumer.", inspected)
+            self.assertFalse((state / "reviewed.sha256").exists())
+            with patch.dict(server.release, body="Edited after staging"):
+                self.assertIn("notes changed", workflow("inspect", TAG, status=1))
+            with patch.dict(server.release, name="Changed draft title"):
+                self.assertIn("Title: Changed draft title", workflow("inspect", TAG, status=1))
+            with patch.dict(server.release, body="Notes\r\nwith a literal\x1b control"):
+                report = workflow("inspect", TAG, status=1)
+                self.assertIn(r"literal\x1b control", report)
+                self.assertNotIn("\x1b", report)
+            with patch.dict(server.release, html_url=f"https://github.com/{REPOSITORY}/releases/tag/v9.9.9"):
+                self.assertIn("release URL", workflow("inspect", TAG, status=1))
+            with patch.dict(server.release, html_url=None):
+                self.assertIn("URL", workflow("inspect", TAG, status=1))
+            with patch.dict(server.release["assets"][0], size=1):
+                self.assertIn("draft inventory differs", workflow("inspect", TAG, status=1))
+            with patch.dict(server.release, assets=[]):
+                self.assertIn("draft inventory differs", workflow("inspect", TAG, status=1))
+            assets = server.release["assets"]
+            extra = {**assets[0], "id": max(asset["id"] for asset in assets) + 1, "name": "extra.txt"}
+            with patch.dict(server.release, assets=[*assets, extra]):
+                self.assertIn("extra extra.txt", workflow("inspect", TAG, status=1))
+            self.assertFalse((state / "reviewed.sha256").exists())
+            self.assertEqual(server.published, 0)
+            self.assertEqual(registry.requests, [])
+            self.assertEqual(timeouts, [True])
             self.assertCountEqual(server.uploaded, list(packages.values()))
             self.assertIn("no benchmark", workflow("benchmarks", TAG))
             workflow("review", TAG)
@@ -659,10 +764,29 @@ class TestMaintainerWorkflow(unittest.TestCase):
                 with patch.multiple(server, release=server.release.copy(), published=0, publication_response=response):
                     self.assertIn("publication outcome unknown", workflow("publish", TAG, "--approve", status=1))
                     self.assertEqual(server.published, 1)
-            workflow("publish", TAG, "--approve")
+            with patch.dict(server.release, body="edited after approval"):
+                self.assertIn("notes differ", workflow("publish", TAG, "--approve", status=1))
+                self.assertEqual(server.published, 0)
+            if github_only:
+                interrupt_publication = True
+                self.assertIn("publication outcome unknown", workflow("publish", TAG, "--approve", status=1))
+                interrupt_publication = False
+            else:
+                workflow("publish", TAG, "--approve")
             self.assertTrue(server.release["immutable"])
             self.assertEqual(server.published, 1)
             self.assertEqual(registry.requests, [])
+
+            if github_only:
+                workflow("publish", TAG, "--approve")
+                self.assertEqual(server.published, 1)
+                self.assertIn("Verified immutable GitHub release", workflow("verify", TAG))
+                self.assertIn("registry dispatch requires a configured registry", workflow("check-dispatch", status=1))
+                with patch.dict(server.release, body="unexpected"):
+                    self.assertIn("notes differ", workflow("publish", TAG, "--approve", status=1))
+                self.assertEqual(server.published, 1)
+                self.assertEqual(registry.requests, [])
+                return
 
             event_file = work / "release.json"
             event_file.write_bytes(deterministic_json({"action": "published", "repository": {"full_name": REPOSITORY}, "release": server.release}))
@@ -682,6 +806,10 @@ class TestMaintainerWorkflow(unittest.TestCase):
                     self.assertFalse(event_receipt.exists())
                 workflow("event-receipt", "--output", str(event_receipt))
             registry.event.retain({"published-release.json": event_receipt.read_bytes()})
+            if crate_path:
+                with patch.dict(registry.publisher, name="Different publisher"):
+                    self.assertIn("active workflow identity", workflow("upload", TAG, "--approve", status=1))
+                self.assertEqual(registry.requests, [])
             if not cargo:
                 incomplete = {key: value for key, value in registry.event.artifact.items() if key != "digest"}
                 with patch.object(registry.event, "artifacts", [incomplete]):
@@ -889,6 +1017,11 @@ class TestMaintainerWorkflow(unittest.TestCase):
             registry.files[name] += b"changed bytes"
             self.assertIn("differ" if not cargo else "SHA-256", workflow("verify", TAG, "--attempts", "1", "--interval", "0", status=1))
             self.assertEqual(command(root, "git", "status", "--porcelain"), "")
+
+    def test_github_only_publication_reconciles_the_original_python_and_cargo_release(self):
+        for cargo in (False, True):
+            with self.subTest(cargo=cargo), tempfile.TemporaryDirectory() as work:
+                self.exercise(Path(work).resolve(), cargo=cargo, github_only=True)
 
     def test_python_release_stages_reviews_dispatches_resumes_and_verifies(self):
         with tempfile.TemporaryDirectory(prefix="python release café ") as directory:

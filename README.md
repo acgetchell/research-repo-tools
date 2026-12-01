@@ -106,6 +106,12 @@ locked environment. Run `just help` to see the recipes in your project's Justfil
 | `just tools-check` | Verify the installed tools against their declared versions. |
 | `just update` | Upgrade declared tools and dependencies, then audit the updated locks. |
 
+### Inherit the shared Rust compiler
+
+Set `inherit-rust = true` under `[tool.research-repo-tools.toolchain]` to adopt the compiler shipped by the selected RRT release.
+Run `just update` to install the new managed compiler and its declared tools and update the channel in the checked-in `rust-toolchain.toml`. Use `toolchain adopt --dry-run` and
+`--apply` for explicit adoption. Components, targets, profile and the crate's independent `rust-version` stay consumer-owned.
+
 ### Pin Actions from the same release
 
 Use `just actions-check` to catch different commits or version comments for
@@ -172,16 +178,17 @@ just templates RELEASING.md
 just templates RECOVERING_RELEASES.md
 ```
 
-Configure the signed native evidence and original draft receipt policies for your repository.
-Install the matching publisher template as `.github/workflows/publish.yml` for PyPI or
+Configure the native evidence and original draft receipt policies for your repository. Registry publication requires signed native evidence.
+Install the matching `verify-release-python.yml` or `verify-release-crates.yml` template as `.github/workflows/verify-release.yml`.
+For registry publication, install the matching publisher template as `.github/workflows/publish.yml` for PyPI or
 `.github/workflows/publish-crates.yml` for crates.io. Configure its protected deployment
 environment and registry trusted publisher before preparing a release.
 
 After the release PR merges, `just release-evidence` saves the verified original CI artifacts
 before tagging. After the explicit tag push, `just release-stage` records the draft and its
-assets. Review the draft, run `just release-review "$TAG" release-publish "$TAG"`, then
-`just release-upload "$TAG"` to request the registry deployment. After approval and upload,
-`just release-verify "$TAG"` checks the published files against the reviewed bytes.
+assets. Inspect the draft with `just release-inspect "$TAG"`, then run `just release-review "$TAG"` and check the reported inventory.
+Publish the approved draft with `just release-publish "$TAG"`. For a registry release, run `just release-upload "$TAG"` and approve the deployment.
+Run `just release-verify "$TAG"` to check the published files against the reviewed bytes.
 The [consumer release guide][consumer-release-guide] includes the full sequence and recovery commands.
 
 ## Release availability

@@ -708,7 +708,13 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
             return toolchain.run_command(runtime, args.command)
         if args.action == "sync" and not args.dry_run:
             runtime.sync()
-        ok = toolchain.report(runtime.inspect(), json_output=getattr(args, "json", False))
+        statuses = runtime.inspect()
+        if args.action == "check" and settings.toolchain.inherit_rust and (selected_tools is None or runtime.plan.rust is not None):
+            expected = toolchain_config.shared_rust_channel()
+            actual = plan.rust.channel if plan.rust is not None else "missing"
+            if actual != expected:
+                statuses.append(toolchain.Status("rust-toolchain.toml", expected, actual, str(settings.root / "rust-toolchain.toml"), False))
+        ok = toolchain.report(statuses, json_output=getattr(args, "json", False))
         if args.action == "sync" and args.dry_run and not ok:
             print("Dry run: FAIL entries need installation or prerequisite repair; no changes made.")
             return 0
@@ -1020,7 +1026,7 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
             from research_repo_tools.registry import lookup_version
 
             publishing = release_publishing._settings(settings)
-            result = lookup_version(publishing.registry, publishing.package, release_publishing._tag(args.tag))
+            result = lookup_version(publishing.registry_destination, publishing.package, release_publishing._tag(args.tag))
             if result.present != (args.expect == "present"):
                 raise ValueError(f"registry version is {'already present; inspect before retrying uploads' if result.present else 'not yet visible'}")
             return 0

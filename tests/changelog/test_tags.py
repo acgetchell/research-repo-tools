@@ -25,3 +25,4 @@ def test_invalid_repository_components_fail(path):
 def test_repository_url_and_release_anchor():
     assert _github_repo_url("owner/repo.git") == "https://github.com/owner/repo"
     assert _heading_to_anchor("## [1.2.3](https://example.invalid/release) - 2026-09-07") == "123---2026-09-07"
+    assert _heading_to_anchor("## [1.2.3]  — _Résumé_ de `tool_name` Θ") == "123---résumé-de-tool_name-θ"

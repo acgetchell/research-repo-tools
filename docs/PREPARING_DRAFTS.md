@@ -59,7 +59,7 @@ that handoff has its own exact main-push run/attempt, signer and artifact, which
 the preparation API revalidates live.
 
 ```yaml
-name: Prepare consumer draft
+name: Prepare GitHub release draft
 on:
   push:
     tags: ["v*"]
@@ -67,7 +67,7 @@ permissions:
   contents: read
   actions: read
 concurrency:
-  group: draft-${{ github.repository }}-${{ github.ref }}
+  group: release-writer-${{ github.ref }}
   cancel-in-progress: false
 jobs:
   verify:
@@ -141,7 +141,7 @@ jobs:
           schema = 1
           repository = "OWNER/REPO"
           workflow = ".github/workflows/prepare-draft.yml"
-          workflow-name = "Prepare consumer draft"
+          workflow-name = "Prepare GitHub release draft"
           artifact-prefix = "draft-handoff"
           [[jobs]]
           name = "verify"
@@ -269,7 +269,7 @@ repository and workflow filename. For the workflow above:
 schema = 1
 repository = "OWNER/REPO"
 workflow = ".github/workflows/prepare-draft.yml"
-workflow-name = "Prepare consumer draft"
+workflow-name = "Prepare GitHub release draft"
 artifact-prefix = "draft-receipt"
 
 [[jobs]]

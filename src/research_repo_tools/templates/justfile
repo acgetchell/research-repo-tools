@@ -190,6 +190,10 @@ release-evidence *args:
 release-first tag date:
     uv run --locked --group dev research-repo-tools release update "$1" --first-release --date "$2"
 
+# Compare the captured GitHub draft and changelog with the staged transfer.
+release-inspect tag:
+    {{ release_controller }} {{ release_tooling }}release workflow inspect "$1"
+
 # Print release notes from the root changelog or an archive.
 release-notes tag:
     uv run --locked --group dev research-repo-tools changelog notes {{ quote(tag) }}

@@ -664,6 +664,30 @@ class TestPublishingConsumer(unittest.TestCase):
                 self.assertEqual(manifest.read_bytes(), before)
                 manifest.unlink()
 
+    def test_github_only_automatic_package_names_follow_the_selected_manifest(self):
+        settings = config.parse(
+            {"publishing": {"package": "my-tool", "repository": "example/project", "required-checks": [{"name": "native", "app-id": 15368}]}},
+            root=self.root,
+        )
+        (self.root / "CHANGELOG.md").write_bytes(b"# Changelog\n\n## [1.2.3] - 2026-09-01\n\n- Reviewed.\n")
+        (self.root / "pyproject.toml").write_bytes(b'[project]\nname="my_tool"\nversion="1.2.3"\n')
+        check_metadata(settings, "v1.2.3")
+        (self.root / "Cargo.toml").write_bytes(b'[package]\nname="my_tool"\nversion="1.2.3"\n')
+        with self.assertRaisesRegex(ValueError, "manifest package differs"):
+            check_metadata(settings, "v1.2.3")
+
+    def test_github_only_trailing_underscore_is_valid_only_for_a_cargo_package(self):
+        publishing = {"package": "sample_", "repository": "example/project", "required-checks": [{"name": "native", "app-id": 15368}]}
+        (self.root / "CHANGELOG.md").write_bytes(b"# Changelog\n\n## [1.2.3] - 2026-09-01\n\n- Reviewed.\n")
+        cargo = self.root / "Cargo.toml"
+        cargo.write_bytes(b'[package]\nname="sample_"\nversion="1.2.3"\n')
+        settings = config.parse({"publishing": publishing}, root=self.root)
+        check_metadata(settings, "v1.2.3")
+        cargo.unlink()
+        (self.root / "pyproject.toml").write_bytes(b'[project]\nname="sample_"\nversion="1.2.3"\n')
+        with self.assertRaisesRegex(ValueError, "invalid"):
+            check_metadata(settings, "v1.2.3")
+
     def test_release_event_and_paginated_exact_commit_evidence(self):
         sha = "a" * 40
         event = {

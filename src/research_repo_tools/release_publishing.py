@@ -33,6 +33,7 @@ from research_repo_tools.release_assets import (
 )
 from research_repo_tools.release_reuse import ReusePolicy, parse_reuse_policy, verify_ci_reuse
 lazy from research_repo_tools.config import Config
+lazy from research_repo_tools.dependency_sources import package_name
 
 __all__ = [
     "PublishingSettings",
@@ -43,6 +44,7 @@ __all__ = [
     "check_reviewed_release",
     "parse_publishing",
     "publish_reviewed_release",
+    "publish_reviewed_transfer",
     "require_checks",
     "validate_event",
     "verify_publication",
@@ -68,7 +70,7 @@ class RequiredCheck:
 class PublishingSettings:
     """Consumer requirements for the release repository, registry destination, checks, and assets."""
 
-    registry: Literal["pypi", "crates-io"]
+    registry: Literal["pypi", "crates-io"] | None
     package: str
     repository: str
     required_checks: tuple[RequiredCheck, ...]
@@ -79,7 +81,14 @@ class PublishingSettings:
     require_immutable: bool = False
 
     def __post_init__(self) -> None:
-        identity(self.registry, self.package, "0.0.0")
+        if self.registry is None:
+            # Standalone settings have no checkout. The selected manifest binds the ecosystem in matches_package.
+            try:
+                package_name("cargo", self.package)
+            except ValueError:
+                package_name("python", self.package)
+        else:
+            identity(self.registry, self.package, "0.0.0")
         _repository(self.repository)
         if self.expected_title not in (None, "tag"):
             raise ValueError("publishing.expected-title must be 'tag'")
@@ -103,9 +112,18 @@ class PublishingSettings:
             if self.reuse.validation.repository != self.repository or not reused < set(self.required_checks):
                 raise ValueError("reuse must cover a strict subset of required checks in this repository; retain exact-commit package checks")
 
-    def matches_package(self, name: str | None) -> bool:
-        """Compare package names using the destination registry's identity rules."""
-        if self.registry == "pypi" and name is not None:
+    @property
+    def registry_destination(self) -> Literal["pypi", "crates-io"]:
+        """Require an explicitly configured registry for registry-only operations."""
+        if self.registry is None:
+            raise ValueError("GitHub-only publication has no configured registry")
+        return self.registry
+
+    def matches_package(self, name: str | None, *, kind: Literal["auto", "python", "cargo"] = "auto") -> bool:
+        """Compare Python distribution names canonically and Cargo package names exactly."""
+        if self.registry is None and kind != "auto":
+            return name is not None and package_name(kind, self.package) == package_name(kind, name)
+        if name is not None and self.registry == "pypi":
             return canonicalize_name(self.package) == canonicalize_name(name)
         return self.package == name
 
@@ -124,9 +142,11 @@ def parse_publishing(data: dict[str, object]) -> PublishingSettings:
         "require-immutable",
     }:
         raise ValueError("unknown publishing field")
-    values = [data.get(name) for name in ("registry", "package", "repository")]
-    if any(not isinstance(value, str) or not value for value in values):
-        raise ValueError("publishing requires registry, package, and repository strings")
+    package, repository, registry = data.get("package"), data.get("repository"), data.get("registry")
+    if not isinstance(package, str) or not package or not isinstance(repository, str) or not repository:
+        raise ValueError("publishing requires package and repository strings")
+    if "registry" in data and registry not in ("pypi", "crates-io"):
+        raise ValueError("publishing.registry must be pypi or crates-io when specified")
     checks = data.get("required-checks")
     if not isinstance(checks, list):
         raise ValueError("publishing.required-checks must be an array of name/app-id tables")
@@ -138,11 +158,10 @@ def parse_publishing(data: dict[str, object]) -> PublishingSettings:
     assets = data.get("required-assets", [])
     if not isinstance(assets, list) or any(not isinstance(asset, str) for asset in assets):
         raise ValueError("publishing.required-assets must be an array of filenames")
-    repository = cast(str, values[2])
     reuse = parse_reuse_policy(cast(dict[str, object], data["reuse"]), repository) if "reuse" in data else None
     return PublishingSettings(
-        cast(Literal["pypi", "crates-io"], values[0]),
-        cast(str, values[1]),
+        cast(Literal["pypi", "crates-io"] | None, registry),
+        package,
         repository,
         tuple(parsed),
         tuple(assets),
@@ -203,10 +222,12 @@ def check_metadata(config: Config, tag: str, *, previous_tag: str | None = None)
 
     version = _tag(tag)
     policy = release_metadata.configured_metadata_policy(config)
-    package = release_metadata.read_package_info(config.root / policy.package_path, kind=policy.package_kind, checkout=config.root)
+    root = config.root / policy.package_path
+    kind = release_metadata._resolve_package_kind(root, policy.package_kind)
+    package = release_metadata.read_package_info(root, kind=kind, checkout=config.root)
     if package.version != version:
         raise ValueError(f"tag {tag} does not match package version {package.version!r}")
-    if config.publishing is not None and not config.publishing.matches_package(package.name):
+    if config.publishing is not None and not config.publishing.matches_package(package.name, kind=kind):
         raise ValueError("manifest package differs from publishing.package")
     if release_metadata.check(config.root, policy=replace(policy, final_changelog=True), previous_tag=previous_tag):
         raise ValueError("release metadata validation failed")
@@ -216,7 +237,9 @@ def check_metadata(config: Config, tag: str, *, previous_tag: str | None = None)
 
 def _api(root: Path, repository: str, endpoint: str, *, paginate: bool = False) -> object:
     args = ["api", *(["--paginate", "--slurp"] if paginate else []), f"repos/{repository}" + (f"/{endpoint}" if endpoint else "")]
-    payload = run_safe_command("gh", args, cwd=root, timeout=120).stdout
+    from research_repo_tools.release_validation import retry_github_read
+
+    payload = retry_github_read(args[-1], lambda: run_safe_command("gh", args, cwd=root, timeout=120).stdout)
     return _load_json(payload.encode("utf-8"), "GitHub release evidence")
 
 
@@ -327,7 +350,7 @@ def _compare_crate(config: Config, tag: str, target_dir: Path) -> Path:
     require_release_checkout(config.root, commit)
     release = lookup_release(config.root, settings.repository, tag)
     _release_assertions(config, release, tag, draft=False)
-    expected = _retained_crate_sha256(release, settings.registry, settings.package, version)
+    expected = _retained_crate_sha256(release, settings.registry_destination, settings.package, version)
     filename = f"{settings.package}-{version}.crate"
     directory = target_dir / "package"
     # Current Cargo keeps publish --dry-run outputs in its temporary package
@@ -450,7 +473,7 @@ def _check_reviewed_target(
     _require_identity(release, target)
     _release_assertions(config, release, tag, draft=draft)
     if require_crate_asset:
-        _retained_crate_sha256(release, settings.registry, settings.package, _tag(tag))
+        _retained_crate_sha256(release, settings.registry_destination, settings.package, _tag(tag))
     return release
 
 
@@ -470,12 +493,28 @@ def publish_reviewed_release(
     until the publication response is confirmed. GitHub's draft transition has
     no asset inventory precondition. Inspect an uncertain result before retry.
     """
+    if _settings(config).registry is None:
+        raise ValueError("GitHub-only publication requires the original reviewed transfer")
+    _publish_checked_draft(config, tag, target=target, expected_assets=expected_assets, reuse_evidence=reuse_evidence)
+
+
+def _publish_checked_draft(
+    config: Config,
+    tag: str,
+    *,
+    target: ReleaseTarget | None,
+    expected_assets: frozenset[tuple[str, int, int, str]] | None,
+    reuse_evidence: bytes | None,
+    verify_review: Callable[[GitHubRelease], None] | None = None,
+) -> None:
     if expected_assets is not None and target is None:
         raise ValueError("reviewed asset publication requires its original draft target")
 
     def check_inventory(observed: GitHubRelease) -> None:
         if expected_assets is not None:
             _require_reviewed_inventory(observed, expected_assets)
+        if verify_review is not None:
+            verify_review(observed)
 
     print("Running initial checks on release metadata, CI results, and the GitHub draft.", flush=True)
     head = _sha(run_git_command(["--no-pager", "rev-parse", "HEAD"], cwd=config.root).stdout.strip())
@@ -506,6 +545,50 @@ def publish_reviewed_release(
         ) from error
 
 
+def publish_reviewed_transfer(
+    config: Config, target: ReleaseTarget, transfer: bytes, *, transfer_sha256: str, review_sha256: str, reuse_evidence: bytes | None = None
+) -> None:
+    """Publish or reconcile the exact reviewed transfer under exclusive GitHub writer control."""
+    from research_repo_tools.evidence import _digest
+    from research_repo_tools.release_assets import _observe_release_target
+    from research_repo_tools.release_staging import _reviewed_inventory, review_digest, verify_published_inventory
+
+    expected = _reviewed_inventory(target, transfer, transfer_sha256)
+    approved = _digest(review_sha256, "reviewed release digest")
+    publishing = _settings(config)
+    if target.repository != publishing.repository:
+        raise ValueError("reviewed release repository differs from publishing policy")
+    if publishing.registry is None:
+        from research_repo_tools.evidence import sha256
+        from research_repo_tools.release_workflow import _state, _verified_files
+
+        state = _state(config, target.tag, target.commit)
+        _, files = _verified_files(config, target.tag, state)
+        if {(name, len(data), sha256(data)) for name, data in files.items()} != {(name, size, digest) for name, _, size, digest in expected}:
+            raise ValueError("original reviewed transfer differs from the configured native evidence")
+    settings = replace(config, publishing=replace(publishing, require_immutable=True))
+
+    def verify_review(release: GitHubRelease) -> None:
+        if review_digest(release, transfer_sha256) != approved:
+            raise ValueError("release title or notes differ from the original review")
+
+    observed = _observe_release_target(config.root, target, checkout=config.root, allow_published=True)
+    verify_review(observed)
+    if observed.draft:
+        _require_immutable_releases(config.root, target.repository)
+        _publish_checked_draft(settings, target.tag, target=target, expected_assets=expected, verify_review=verify_review, reuse_evidence=reuse_evidence)
+    else:
+        check_reviewed_release(settings, target.tag, target=target, reuse_evidence=reuse_evidence)
+    try:
+        verify_review(verify_published_inventory(config.root, target, transfer, transfer_sha256=transfer_sha256))
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        if not observed.draft:
+            raise
+        raise ReleasePublicationUnknownError(
+            f"publication outcome unknown for {target.repository} release {target.release_id}: {error}. Reconcile the same release and reviewed transfer."
+        ) from error
+
+
 def verify_publication(
     config: Config, tag: str, *, attempts: int = 1, interval: int = 10, target: ReleaseTarget | None = None, require_crate_asset: bool = False
 ) -> None:
@@ -524,7 +607,7 @@ def _verify_configured_publication(config: Config, tag: str, *, attempts: int, i
         settings.repository,
         tag,
         partial(_release_assertions, config, tag=tag, draft=False),
-        registry=settings.registry,
+        registry=settings.registry_destination,
         package=settings.package,
         attempts=attempts,
         interval=interval,

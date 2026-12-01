@@ -56,6 +56,8 @@ TEMPLATES = (
     "rumdl.toml",
     "semgrep-constraints.txt",
     "suite-measurement.toml",
+    "verify-release-crates.yml",
+    "verify-release-python.yml",
     "zizmor.yml",
 )
 _COMPONENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")

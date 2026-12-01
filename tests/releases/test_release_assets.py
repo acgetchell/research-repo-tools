@@ -792,6 +792,29 @@ def promoted_release(remote, tmp_path, commit=COMMIT):
     return {"action": "published", "repository": {"full_name": release.REPOSITORY}, "release": remote["release"]}
 
 
+def test_maintainer_handoff_retries_listing_and_reports_uncertain_publication(release_handoff, tmp_path, monkeypatch, capsys):
+    attempts = []
+
+    def listing(*args, **kwargs):
+        attempts.append(args)
+        if len(attempts) == 1:
+            raise subprocess.CalledProcessError(1, args, stderr=b"net/http: TLS handshake timeout")
+        return subprocess.CompletedProcess(args, 0, stdout=b'[[{"number":17}]]')
+
+    monkeypatch.setattr(release_handoff, "run_command_bytes", listing)
+    monkeypatch.setattr(release_handoff.release_validation.time, "sleep", lambda _: None)
+    assert release_handoff._listing(tmp_path, "pulls", "pull request") == [{"number": 17}]
+    assert len(attempts) == 2
+
+    def uncertain(*_args):
+        raise release_handoff.release_assets.ReleasePublicationUnknownError("publication outcome unknown for release 17")
+
+    monkeypatch.setattr(release_handoff, "_workflow", uncertain)
+    monkeypatch.setattr(release_handoff.sys, "argv", ["release_handoff.py", "workflow", "publish", TAG, "--approve"])
+    assert release_handoff.main() == 1
+    assert "publication outcome unknown for release 17" in capsys.readouterr().err
+
+
 def test_split_signed_release_workflow_stages_reviews_and_publishes_original_files(checkout, release_handoff, tmp_path, monkeypatch, capsys):
     from research_repo_tools import cli, registry_dispatch, release_assets, release_publishing, release_staging
     from research_repo_tools.registry import RegistryVersion
@@ -815,7 +838,13 @@ def test_split_signed_release_workflow_stages_reviews_and_publishes_original_fil
     git("tag", "-a", TAG, "-m", TAG)
     promoted_release(remote, tmp_path, commit)
     current = remote["release"]
-    current.update(url=f"https://api.github.com/repos/{release.REPOSITORY}/releases/17", name=TAG, draft=True, immutable=False)
+    current.update(
+        url=f"https://api.github.com/repos/{release.REPOSITORY}/releases/17",
+        html_url=f"https://github.com/{release.REPOSITORY}/releases/tag/untagged-17",
+        name=TAG,
+        draft=True,
+        immutable=False,
+    )
 
     def github(directory, args):
         assert directory == root
@@ -1566,7 +1595,10 @@ def test_workflows_preserve_native_gates_and_promote_without_rebuilding():
     assert recovery["uses"].startswith("actions/upload-artifact@")
     assert recovery["with"]["path"] == release.BUNDLE and recovery["with"]["name"] == "draft-recovery-${{ github.run_attempt }}"
     assert recovery["if"] == "${{ failure() && steps.draft.outcome == 'failure' && hashFiles('release-attestation.json') != '' }}"
-    for job in [*prepare["jobs"].values(), *publish["jobs"].values()]:
+    verifier = yaml.load((ROOT / ".github/workflows/verify-release.yml").read_bytes(), Loader=yaml.BaseLoader)
+    assert verifier["on"] == {"release": {"types": ["published"]}} and set(verifier["jobs"]) == {"published-release"}
+    assert set(publish["on"]) == {"workflow_dispatch"}
+    for job in [*prepare["jobs"].values(), *verifier["jobs"].values(), *publish["jobs"].values()]:
         assert job.get("continue-on-error", "false") == "false"
         for step in job.get("steps", []):
             assert step.get("continue-on-error", "false") == "false"

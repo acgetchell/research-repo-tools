@@ -7,11 +7,15 @@ method aliases, computed source, and computed newline values need code review.
 
 import argparse
 import ast
+import io
 import stat
 import sys
 import textwrap
+import tokenize
 import warnings
 from pathlib import Path
+
+from research_repo_tools.text_lines import _physical_lines, _source_column
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -65,6 +69,9 @@ def newline_position(call: ast.Call, imports: dict[str, str]) -> int | None:
 def violations(source: str | bytes, filename: str, *, embedded: bool = False) -> list[str]:
     """Find Python text writers that omit explicit newline behavior, including embedded source where selected."""
     try:
+        if isinstance(source, bytes):
+            encoding, _ = tokenize.detect_encoding(io.BytesIO(source).readline)
+            source = source.decode(encoding)
         with warnings.catch_warnings():
             # Regexes and other data strings can look like Python expressions.
             # Only real source diagnostics should escape this embedded scan.
@@ -82,6 +89,7 @@ def violations(source: str | bytes, filename: str, *, embedded: bool = False) ->
         elif isinstance(node, ast.ImportFrom) and node.module:
             imports.update({alias.asname or alias.name: f"{node.module}.{alias.name}" for alias in node.names})
     result: list[str] = []
+    lines = _physical_lines(source)
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
             position = newline_position(node, imports)
@@ -89,7 +97,7 @@ def violations(source: str | bytes, filename: str, *, embedded: bool = False) ->
                 newline = argument(node, "newline", position)
                 if newline is None or isinstance(newline, ast.Constant) and newline.value is None:
                     result.append(
-                        f"{filename}:{node.lineno}:{node.col_offset + 1}: implicit-newline: "
+                        f"{filename}:{node.lineno}:{_source_column(lines[node.lineno - 1], node.col_offset)}: implicit-newline: "
                         'specify newline="\\n" for portable text, an intentional newline policy, or write bytes'
                     )
         elif isinstance(node, ast.Constant) and isinstance(node.value, str):

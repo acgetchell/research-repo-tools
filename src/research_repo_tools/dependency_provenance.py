@@ -30,9 +30,16 @@ from research_repo_tools._archive_paths import ArchivePaths
 from research_repo_tools._dependency_observation import retain_guard
 from research_repo_tools._dependency_probe import MAX_NATIVE_BYTES, inspect_installation
 from research_repo_tools._git_checkout import _in_checkout
-from research_repo_tools._venv_config import isolated_configuration
+from research_repo_tools._venv_config import environment_site_packages, isolated_configuration
 from research_repo_tools.dependency_progress import DependencyProgress, report, reporting
-from research_repo_tools.dependency_sources import IndexedRelease, RegistryRelease, VerifiedSource, locked_artifact_requirements, locked_index_url
+from research_repo_tools.dependency_sources import (
+    IndexedRelease,
+    RegistryRelease,
+    VerifiedSource,
+    locked_artifact_requirements,
+    locked_index_url,
+    matches_pypi_version,
+)
 from research_repo_tools.evidence import _load_json, deterministic_json, sha256
 from research_repo_tools.release_policy import dependency_names
 
@@ -130,7 +137,7 @@ def _requirements(document: dict[str, Any], name: str) -> tuple[Requirement, ...
                 if item.url or item.marker or len(specs) != 1 or specs[0].operator != "==" or "*" in specs[0].version:
                     raise ValueError(f"{name}: requires unmarked exact ==version declarations")
                 selected.append(item)
-    if not selected or len({str(item.specifier) for item in selected}) != 1:
+    if not selected or len({item.specifier for item in selected}) != 1:
         raise ValueError(f"{name}: missing or inconsistent exact dependency declarations")
     for key in ("constraint-dependencies", "override-dependencies", "build-constraint-dependencies"):
         entries = _uv(document).get(key, [])
@@ -147,7 +154,7 @@ def _locked(root: Path, name: str, version: str) -> dict[str, Any]:
     if not isinstance(packages, list) or any(not isinstance(item, dict) or not isinstance(item.get("name"), str) for item in packages):
         raise ValueError("uv.lock must contain named package tables")
     selected = [item for item in packages if canonicalize_name(item["name"]) == name]
-    if len(selected) != 1 or selected[0].get("version") != version:
+    if len(selected) != 1 or not matches_pypi_version(selected[0].get("version"), version):
         raise ValueError(f"{name}: uv.lock has missing, ambiguous or stale identity")
     return selected[0]
 
@@ -196,16 +203,12 @@ def _installations(root: Path, name: str) -> tuple[dict[str, Any], ...]:
             # and even -S cannot make a checkout-owned executable trustworthy.
             configuration = (environment / "pyvenv.cfg").read_text(encoding="utf-8")
             isolated_configuration(configuration)
-            candidates = [environment / "Lib/site-packages"] if sys.platform == "win32" else list((environment / "lib").glob("python*/site-packages"))
-            sites = [site for site in candidates if site.is_dir()]
-            if len(sites) != 1:
-                raise ValueError("normal environment requires exactly one native site-packages directory")
-            results.append(inspect_installation(name, paths=tuple(sites)))
+            results.append(inspect_installation(name, paths=(environment_site_packages(environment),)))
     return tuple(results)
 
 
 def _check_installation(observed: dict[str, Any], name: str, version: str) -> None:
-    if observed.get("name") != name or observed.get("version") != version:
+    if observed.get("name") != name or not matches_pypi_version(observed.get("version"), version):
         raise ValueError(f"{name}: installed or isolated runtime version differs from its declared and locked pin")
 
 
@@ -292,7 +295,7 @@ def check_development_dependency(root: Path, name: str = PACKAGE, *, document: d
             or set(vcs) != {"vcs", "commit_id", "requested_revision"}
         ):
             raise ValueError(f"{name}: installed or isolated Git provenance differs from the exact declaration and lock")
-    return DependencyIdentity(name, version, url, revision)
+    return DependencyIdentity(name, locked["version"], url, revision)
 
 
 def _pypi_inventory(name: str, version: str) -> dict[str, tuple[object, object, int]]:
@@ -301,7 +304,7 @@ def _pypi_inventory(name: str, version: str) -> dict[str, tuple[object, object, 
     data = registry._json(f"https://pypi.org/pypi/{name}/{version}/json")
     data = _table(data, "PyPI exact-version response")
     info = _table(data.get("info"), "PyPI identity")
-    if not isinstance(info.get("name"), str) or canonicalize_name(info["name"]) != name or info.get("version") != version:
+    if not isinstance(info.get("name"), str) or canonicalize_name(info["name"]) != name or not matches_pypi_version(info.get("version"), version):
         raise ValueError(f"{name}: published identity differs")
     uploads = data.get("urls")
     if not isinstance(uploads, list) or not uploads or any(not isinstance(item, dict) for item in uploads):
@@ -513,7 +516,7 @@ def _check_release_dependencies(root: Path, *, packages: tuple[str, ...] | None)
                 _check_installation(observed, name, version)
                 if observed.get("direct_url") is not None:
                     raise ValueError(f"{name}: installed or isolated runtime has direct_url.json; release requires a registry installation")
-            pending.append((name, version, locked, installed))
+            pending.append((name, locked["version"], locked, installed))
         # Offline freshness validates the effective entire uv project, including
         # group edges and index configuration. It cannot resolve or rewrite.
         _check_lock(root)

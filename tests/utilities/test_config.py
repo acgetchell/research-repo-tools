@@ -99,7 +99,8 @@ def test_loaded_settings_preserve_defaults_and_explicit_values(tmp_path):
         ({"release": {"final-changelog": "false"}}, "boolean"),
         ({"changelog": {"dependency-bodies": "deps-dev"}}, "concise or preserve"),
         ({"changelog": {"cliff-config": "cliff.toml", "dependency-bodies": "preserve"}}, "remove cliff-config"),
-        ({"publishing": {}}, "requires registry"),
+        ({"publishing": {}}, "requires package and repository"),
+        ({"publishing": {"package": "example", "repository": "owner/example", "registry": "invalid"}}, "registry must be pypi or crates-io"),
         ({"publishing": {"unknown": True}}, "unknown"),
     ],
 )

@@ -1,11 +1,21 @@
 """Parse unambiguous pyvenv.cfg fields without executing the interpreter."""
 
 import io
+import os
 import platform
 import sys
 from pathlib import Path
 
 from packaging.version import Version
+
+
+def environment_site_packages(environment: Path) -> Path:
+    """Locate the single native package directory without running the project's interpreter."""
+    candidates = [environment / "Lib/site-packages"] if os.name == "nt" else (environment / "lib").glob("python*/site-packages")
+    sites = [site for site in candidates if site.is_dir()]
+    if len(sites) != 1:
+        raise ValueError(f"expected one native site-packages directory at {environment}; recreate the environment from its declared lock")
+    return sites[0]
 
 
 def configuration_fields(configuration: str) -> dict[str, str]:

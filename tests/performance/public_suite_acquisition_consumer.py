@@ -16,7 +16,7 @@ import unittest
 from contextlib import ExitStack, chdir, contextmanager
 from dataclasses import replace
 from pathlib import Path, PureWindowsPath
-from threading import Event
+from threading import TIMEOUT_MAX, Event
 from typing import Any, cast, get_type_hints, override
 from unittest.mock import patch
 
@@ -4377,6 +4377,23 @@ sys.exit(status)
 
 
 class TestProgress(unittest.TestCase):
+    def test_long_finite_cadence_keeps_stage_events(self) -> None:
+        events = []
+        waiting = Event()
+
+        class ObservedStop(Event):
+            @override
+            def wait(self, timeout=None):
+                waiting.set()
+                if timeout is not None and timeout > TIMEOUT_MAX:
+                    raise OverflowError("heartbeat timeout exceeds the native wait limit")
+                return super().wait(timeout)
+
+        reporter = ProgressReporter(mode="none", cadence=sys.float_info.max, observer=events.append)
+        with patch("research_repo_tools.performance_progress.Event", ObservedStop), reporter.stage("preparation"):
+            self.assertTrue(waiting.wait(5))
+        self.assertEqual([event["event"] for event in events], ["started", "finished"])
+
     def test_invalid_inventory_or_duration_preserves_the_previous_budget(self):
         events = []
         reporter = ProgressReporter(mode="none", observer=events.append)

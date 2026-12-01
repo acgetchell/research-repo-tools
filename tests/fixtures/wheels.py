@@ -6,7 +6,14 @@ import io
 import zipfile
 
 
-def fixture_wheel(name: str, version: str, tag: str, *, module: bytes = b'raise RuntimeError("consumer input must remain inert")\r\n') -> bytes:
+def fixture_wheel(
+    name: str,
+    version: str,
+    tag: str,
+    *,
+    module: bytes = b'raise RuntimeError("consumer input must remain inert")\r\n',
+    resources: dict[str, bytes] | None = None,
+) -> bytes:
     package = name.replace("-", "_")
     dist = f"{package}-{version}.dist-info"
     members = {
@@ -14,6 +21,7 @@ def fixture_wheel(name: str, version: str, tag: str, *, module: bytes = b'raise 
         f"{dist}/METADATA": f"Metadata-Version: 2.4\nName: {name}\nVersion: {version}\n".encode(),
         f"{dist}/WHEEL": f"Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: {tag}\n".encode(),
     }
+    members.update({f"{package}/{path}": payload for path, payload in (resources or {}).items()})
     record = []
     for path, payload in members.items():
         digest = base64.urlsafe_b64encode(hashlib.sha256(payload).digest()).rstrip(b"=").decode("ascii")

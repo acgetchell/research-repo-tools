@@ -97,6 +97,33 @@ def _names(value: object, field: str) -> tuple[str, ...]:
     return cast(tuple[str, ...], tuple(value))
 
 
+def shared_rust_channel(package: Path | None = None) -> str:
+    """Read the compiler pin shipped with the selected RRT distribution."""
+    directory = Path(__file__).resolve().parent if package is None else package
+    pin = directory / "rust-toolchain.toml"
+    if package is None and not pin.exists() and directory.parent.name == "src":
+        # Editable installs read the same input that Hatch includes in wheels.
+        pin = directory.parents[1] / "rust-toolchain.toml"
+    table = tomllib.loads(pin.read_bytes().decode("utf-8")).get("toolchain")
+    channel = table.get("channel") if isinstance(table, dict) else None
+    if not isinstance(channel, str) or not STABLE.fullmatch(channel):
+        raise ValueError("the selected RRT release must supply a stable Rust X.Y.Z channel")
+    return channel
+
+
+def adopted_rust_pin(original: bytes, channel: str) -> bytes:
+    """Update only the consumer channel, retaining matching files byte for byte."""
+    from research_repo_tools.toml_source import replace_flat_table_string
+
+    text = original.decode("utf-8")
+    table = tomllib.loads(text).get("toolchain")
+    if not isinstance(table, dict) or not isinstance(table.get("channel"), str):
+        raise ValueError("inherit-rust requires a checked-in rust-toolchain.toml with a channel")
+    if table["channel"] == channel:
+        return original
+    return replace_flat_table_string(text, "toolchain", "channel", channel).encode("utf-8")
+
+
 def load(settings: Config) -> Toolchain:
     """Require exact pins; floating toolchain updates belong to an explicit upgrade."""
     root = settings.root

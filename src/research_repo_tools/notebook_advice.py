@@ -9,6 +9,7 @@ from warnings import catch_warnings
 
 from research_repo_tools.config import Config
 from research_repo_tools.notebook_lint import RUFF_COMMON, Diagnostic, DiagnosticKind, _run, python_notebooks, require_checkers
+from research_repo_tools.text_lines import _physical_lines, _source_column
 
 GENERATED_ID = re.compile(r"(?:[0-9a-f]{8,64}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})", re.IGNORECASE)
 POSITIONAL_ID = re.compile(r"(?:\d+|(?:cell|code|markdown|raw)[-_]?\d+)", re.IGNORECASE)
@@ -23,6 +24,7 @@ def _timeouts(source: str, number: int) -> tuple[list[Diagnostic], list[Diagnost
         # No text-based removal of magics: that can corrupt multiline strings.
         # Native Ruff/ty remain responsible for notebook syntax validation.
         return [], [Diagnostic("plain-AST timeout advice skipped: cell is not plain Python; use notebooks lint for native syntax checks", number)]
+    lines = _physical_lines(source)
     warnings = []
     for node in ast.walk(tree):
         if not (
@@ -36,7 +38,12 @@ def _timeouts(source: str, number: int) -> tuple[list[Diagnostic], list[Diagnost
         timeout = next((keyword.value for keyword in node.keywords if keyword.arg == "timeout"), None)
         if timeout is None or isinstance(timeout, ast.Constant) and timeout.value is None:
             warnings.append(
-                Diagnostic("subprocess-timeout: supply an explicit non-None timeout to this subprocess call", number, node.lineno, node.col_offset + 1)
+                Diagnostic(
+                    "subprocess-timeout: supply an explicit non-None timeout to this subprocess call",
+                    number,
+                    node.lineno,
+                    _source_column(lines[node.lineno - 1], node.col_offset),
+                )
             )
     return warnings, []
 

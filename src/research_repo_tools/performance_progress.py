@@ -6,7 +6,7 @@ import sys
 import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from threading import Event, Thread
+from threading import TIMEOUT_MAX, Event, Thread
 from typing import TextIO
 
 __all__ = ["ProgressReporter"]
@@ -201,7 +201,7 @@ class ProgressReporter:
 
         def heartbeat() -> None:
             try:
-                while not stopped.wait(self.cadence):
+                while not stopped.wait(min(self.cadence, TIMEOUT_MAX)):
                     self.emit("heartbeat")
             except BaseException as error:
                 reporting_errors.append(error)

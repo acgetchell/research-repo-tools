@@ -1,4 +1,4 @@
-name: Prepare GitHub release
+name: Prepare GitHub release draft
 
 on:
   push:
@@ -9,7 +9,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: prepare-release-${{ github.ref }}
+  group: release-writer-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:

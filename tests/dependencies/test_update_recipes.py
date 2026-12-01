@@ -188,6 +188,8 @@ def maintainer_checks(justfile):
             "actionlint",
             "src/research_repo_tools/templates/publish-crates.yml",
             "src/research_repo_tools/templates/publish-python.yml",
+            "src/research_repo_tools/templates/verify-release-crates.yml",
+            "src/research_repo_tools/templates/verify-release-python.yml",
             "src/research_repo_tools/templates/zizmor.yml",
         ],
         [
@@ -199,6 +201,8 @@ def maintainer_checks(justfile):
             ".github",
             "src/research_repo_tools/templates/publish-crates.yml",
             "src/research_repo_tools/templates/publish-python.yml",
+            "src/research_repo_tools/templates/verify-release-crates.yml",
+            "src/research_repo_tools/templates/verify-release-python.yml",
             "src/research_repo_tools/templates/zizmor.yml",
         ],
     ]

@@ -158,7 +158,7 @@ source and attempt assertions. PyPI requires both wheel and sdist upload evidenc
 Crates.io requires a valid archive checksum.
 
 The root and consumer Justfiles expose `release-benchmarks TAG [--recover-run RUN_ID]`, `release-check TAG`,
-`release-evidence`, `release-first TAG DATE`, `release-notes TAG`, `release-publish TAG`,
+`release-evidence`, `release-first TAG DATE`, `release-inspect TAG`, `release-notes TAG`, `release-publish TAG`,
 `release-registry TAG --expect absent|present`, `release-reuse COMMIT ARGS...`,
 `release-review TAG`, `release-stage`, `release-status`, `release-upload TAG [FAILED_RUN]`,
 `release-verify TAG [ARGS...]`, `release-version-check`, `tag TAG [--commit SHA] [--force]`,
@@ -179,8 +179,12 @@ Point the signed native policy `tooling/release-evidence.toml` at the CI jobs th
 Cargo archive or Python distributions. Configure `tooling/draft-receipt.toml` for the original tag-push
 draft preparation workflow and its receipt artifact. Enable immutable GitHub releases. Set the package,
 repository, required checks and attachments in the publishing configuration. The default event policy looks for the
-Cargo template at `.github/workflows/publish-crates.yml` and the Python template at `.github/workflows/publish.yml`.
-If you install the workflow under another name, set `event-policy` to a policy that names the installed workflow.
+verifier at `.github/workflows/verify-release.yml`. Install the packaged `verify-release-crates.yml` or `verify-release-python.yml` there.
+Install the registry dispatcher at `.github/workflows/publish-crates.yml` for Cargo or `.github/workflows/publish.yml` for Python.
+If you rename the verifier, set `event-policy` in `tooling/release-workflow.toml` to a policy that names that verifier.
+For a registry publisher already registered under a different filename, set `registry-workflow` in the same file to its exact path, such as
+`.github/workflows/release-pypi.yml`. The dispatcher checks GitHub's workflow identity against the path and `name` in the release checkout.
+Keep the template's `run-name` and the protected environment registered with the publisher.
 [Cargo template](../src/research_repo_tools/templates/publish-crates.yml) · [Python template](../src/research_repo_tools/templates/publish-python.yml)
 
 If the package manifest is below the checkout root, set `path-in-vcs` in the native evidence policy.
@@ -267,8 +271,8 @@ This policy matches the packaged Cargo workflow and the benchmark asset configur
 ```toml
 schema = 1
 repository = "example/library"
-workflow = ".github/workflows/publish-crates.yml"
-workflow-name = "Publish to crates.io"
+workflow = ".github/workflows/verify-release.yml"
+workflow-name = "Verify published GitHub release"
 display-title = "Verify published release {tag} (release {release_id})"
 artifact-prefix = "published-release"
 receipt-member = "published-release.json"
@@ -531,3 +535,14 @@ Declare required files, fixed metadata, and selected active references in
 needs consumer-owned evidence rules. See the
 [worked MCMC-style migration](release-policy-migration.md)
 and [typed API contract](api.md). Historical evidence stays excluded from updates.
+
+
+## Reviewed GitHub-only transfers
+
+Omit `registry` in the publishing configuration. Declare the repository, package, required checks, required assets and native
+evidence policy. For Python, select the wheel and source distribution in that policy. For Cargo, select the retained crate archive.
+The staged workflow verifies each guarantee selected by the policy before review and publication.
+
+`release_publishing.publish_reviewed_transfer(config, target, transfer, *, transfer_sha256, review_sha256)` consumes the original
+review digest that binds the title and full notes to the exact transfer. Its post-publication read verifies the immutable release
+and complete asset inventory. After an uncertain response, retry using that same review under exclusive writer control.

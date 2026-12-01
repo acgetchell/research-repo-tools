@@ -77,7 +77,8 @@ def _evidence_result(proof: dict[str, Any]) -> dict[str, Any]:
 
 def _listing(root: Path, endpoint: str, label: str) -> list[dict[str, Any]]:
     """Read every page before deciding that a release handoff record is absent."""
-    response = run_command_bytes("gh", ["api", "--paginate", "--slurp", f"repos/{REPOSITORY}/{endpoint}"], cwd=root)
+    address = f"repos/{REPOSITORY}/{endpoint}"
+    response = release_validation.retry_github_read(address, lambda: run_command_bytes("gh", ["api", "--paginate", "--slurp", address], cwd=root))
     pages = release_validation.parse_release_json(response.stdout)
     if not isinstance(pages, list) or not pages or any(not isinstance(page, list) for page in pages):
         raise ValueError(f"malformed {label} listing")
@@ -294,7 +295,7 @@ def main() -> int:
         else:
             output = record_evidence(root, args.issue)
         write_stdout(f"{output}\n".encode("utf-8"))
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
+    except (OSError, ValueError, subprocess.SubprocessError, release_assets.ReleasePublicationUnknownError) as error:
         print(console_text(redact_release_diagnostic(format_exception_diagnostics(error)), sys.stderr), file=sys.stderr)
         return 1
     return 0

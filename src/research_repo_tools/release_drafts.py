@@ -239,6 +239,7 @@ def _prepare_release_draft(
     source_checks: tuple[RequiredCheck, ...] = (),
     verify_inputs: Callable[[], None] | None = None,
     reserve_receipt: Callable[[bytes], None] | None = None,
+    require_signed: bool = True,
 ) -> ReleaseTarget:
     """Create once or retain a matching stable draft; return its captured target.
 
@@ -257,7 +258,7 @@ def _prepare_release_draft(
     assertions = _Assertions(repository, tag, commit, title, notes, expected)
     if approve is not True:
         raise ValueError("draft preparation requires explicit approve=True")
-    if not isinstance(policy, EvidencePolicy) or policy.validation.repository != repository or policy.signing_job is None:
+    if not isinstance(policy, EvidencePolicy) or policy.validation.repository != repository or (require_signed and policy.signing_job is None):
         raise ValueError("draft preparation requires a matching signed release evidence policy")
     if recover_release_id is not None:
         assertions.target(recover_release_id)  # Reject booleans and invalid IDs before effects.

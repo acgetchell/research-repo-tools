@@ -58,16 +58,20 @@ def _policy(settings: Config) -> PublishedEventPolicy:
         ):
             raise ValueError("published event policy differs from the repository and assets staged by this workflow")
         return policy
-    cargo = publishing.registry == "crates-io"
-    workflow = "publish-crates.yml" if cargo else "publish.yml"
     validation = ValidationPolicy(
         publishing.repository,
-        f".github/workflows/{workflow}",
-        "Publish to crates.io" if cargo else "Publish to PyPI",
+        ".github/workflows/verify-release.yml",
+        "Verify published GitHub release",
         (("published-release", ("Verify published release", "Retain published release receipt")),),
         runner_labels=(("published-release", ("ubuntu-24.04",)),),
     )
     return PublishedEventPolicy(validation, benchmark_asset=config.get("benchmark-asset"))
+
+
+def _registry_workflow(settings: Config) -> str:
+    """Return the filename registered by the consumer's trusted publisher."""
+    default = "publish-crates.yml" if _settings(settings).registry_destination == "crates-io" else "publish.yml"
+    return Path(_configuration(settings).get("registry-workflow", default)).name
 
 
 def _name(settings: Config) -> str:
@@ -85,24 +89,36 @@ def _selection(policy: PublishedEventPolicy, target: ReleaseTarget) -> Published
     workflow = Path(policy.validation.workflow).name
     runs = [run for run in _runs(target, workflow, "release", title) if run.get("head_branch") == target.tag]
     if len(runs) != 1:
-        raise ValueError("expected one original published-release event; inspect its run before dispatch")
+        raise ValueError(
+            f"expected one original published-release event; wait for {policy.validation.workflow_name} in Step 2.5, then rerun just release-upload"
+        )
     run = _integer(runs[0].get("id"), "run ID")
     attempt = _integer(runs[0].get("run_attempt"), "attempt")
     read = partial(api, repository=target.repository)
     assets = read_pages(read, f"actions/runs/{run}/artifacts", "artifacts")
     matches = [a for a in assets if a.get("name") == f"{policy.artifact_prefix}-{run}-{attempt}"]
     if len(matches) != 1:
-        raise ValueError("expected one original published-event receipt artifact")
+        raise ValueError(
+            f"expected one original published-event receipt artifact; wait for {policy.validation.workflow_name} in Step 2.5, then rerun just release-upload"
+        )
     artifact = matches[0]
     selected = _event_selection({"run": run, "attempt": attempt, "artifact": artifact.get("id"), "digest": artifact.get("digest")})
     verify_published_event(policy, target, selected, read)
     return selected
 
 
-def _history(policy: PublishedEventPolicy, target: ReleaseTarget, title: str) -> list[dict[str, Any]]:
-    validation = policy.validation
-    workflow = Path(validation.workflow).name
-    workflow_id = _workflow_identity(validation.workflow, validation.workflow_name, api(f"actions/workflows/{workflow}", repository=target.repository))
+def _history(settings: Config, target: ReleaseTarget, title: str) -> list[dict[str, Any]]:
+    from yaml.nodes import ScalarNode
+
+    from research_repo_tools.workflow_uses import _document
+
+    workflow = _registry_workflow(settings)
+    relative = f".github/workflows/{workflow}"
+    path = settings.path(relative)
+    name = _document(path, _read(path, 1024 * 1024).decode("utf-8")).get("name")
+    if not isinstance(name, ScalarNode) or name.tag != "tag:yaml.org,2002:str" or not name.value.strip():
+        raise ValueError(f"{relative} must declare a registry workflow display name")
+    workflow_id = _workflow_identity(relative, name.value, api(f"actions/workflows/{workflow}", repository=target.repository))
     history = _runs(target, workflow, "workflow_dispatch", title)
     for run in history:
         repo = _object(run.get("repository"), "dispatch repository")
@@ -374,16 +390,17 @@ def check_upload_capacity(settings: Config, tag: str, state: Path, transfer: byt
 
 def upload(settings: Config, target: ReleaseTarget, state: Path, *, failed_run: int | None = None) -> None:
     publishing = _settings(settings)
+    registry = publishing.registry_destination
     transfer = _read(state / "transfer.json", 1024 * 1024)
     digest = _digest_file(state / "reviewed.sha256")
     verify_published_inventory(settings.root, target, transfer, transfer_sha256=digest)
-    present = lookup_version(publishing.registry, publishing.package, target.tag[1:]).present
+    present = lookup_version(registry, publishing.package, target.tag[1:]).present
     if present:
         _verify(settings, target, state, attempts=1, interval=0)
         print(f"Verified the published {_name(settings)} version {target.tag[1:]}.")
         return
     policy = _policy(settings)
-    history = _history(policy, target, f"Publish {target.tag} to {_name(settings)}")
+    history = _history(settings, target, f"Publish {target.tag} to {_name(settings)}")
     if history:
         journal = state / (f"dispatch-after-{history[-2]['id']}.json" if len(history) > 1 else "dispatch.json")
         receipt = journal.with_suffix(".run.json")
@@ -425,7 +442,7 @@ def upload(settings: Config, target: ReleaseTarget, state: Path, *, failed_run: 
     selected = _selection(policy, target)
     inputs = _registry_inputs(policy, target.tag, state, transfer, selected)
     _retain(state / "published-event.json", deterministic_json(asdict(selected)))
-    _dispatch(settings, target, Path(policy.validation.workflow).name, inputs, state / (f"dispatch-after-{failed_run}.json" if failed_run else "dispatch.json"))
+    _dispatch(settings, target, _registry_workflow(settings), inputs, state / (f"dispatch-after-{failed_run}.json" if failed_run else "dispatch.json"))
 
 
 def _tools(root: Path) -> dict[str, str]:
@@ -484,6 +501,8 @@ def hosted(settings: Config, args: argparse.Namespace) -> None:
 
 def _verify_hosted(settings: Config, args: argparse.Namespace) -> int | None:
     publishing = _settings(settings)
+    if args.operation == "check-dispatch" and publishing.registry is None:
+        raise ValueError("registry dispatch requires a configured registry")
     policy = _policy(settings)
     if os.environ.get("GITHUB_REPOSITORY") != publishing.repository:
         raise ValueError("unexpected workflow repository")
@@ -573,9 +592,9 @@ def _verify_hosted(settings: Config, args: argparse.Namespace) -> int | None:
         deadline = _verified_upload_deadline(_object(proof.get("native"), "reviewed native selection"))
     if attempt > 1:
         # Actions preserves the original event inputs on a rerun of the same run ID.
-        history = _history(policy, target, f"Publish {target.tag} to {_name(settings)}")
+        history = _history(settings, target, f"Publish {target.tag} to {_name(settings)}")
         _require_registry_rerun(target, history, _runner_number("GITHUB_RUN_ID"), attempt)
-    if lookup_version(publishing.registry, publishing.package, target.tag[1:]).present:
+    if lookup_version(publishing.registry_destination, publishing.package, target.tag[1:]).present:
         raise ValueError("registry version already exists; verify its checksum before recovery")
     with publish_directory(args.output) if args.output is not None else nullcontext() as stage:
         if stage is not None:

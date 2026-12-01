@@ -171,6 +171,10 @@ release-evidence *args:
 release-first tag date:
     uv run --locked research-repo-tools release update "$1" --first-release --date "$2"
 
+# Compare the captured GitHub draft and changelog with the staged transfer.
+release-inspect tag:
+    uv run --locked python scripts/release_handoff.py workflow inspect "$1"
+
 # Print release notes from the root changelog or an archive.
 release-notes tag:
     uv run --locked research-repo-tools changelog notes "$1"
@@ -306,5 +310,5 @@ update-version tag *args:
 # Run actionlint and zizmor with authenticated online audits when available.
 workflow-check:
     uv run --locked actionlint
-    uv run --locked actionlint src/research_repo_tools/templates/publish-crates.yml src/research_repo_tools/templates/publish-python.yml src/research_repo_tools/templates/zizmor.yml
-    uv run --locked research-repo-tools zizmor check .github src/research_repo_tools/templates/publish-crates.yml src/research_repo_tools/templates/publish-python.yml src/research_repo_tools/templates/zizmor.yml
+    uv run --locked actionlint src/research_repo_tools/templates/publish-crates.yml src/research_repo_tools/templates/publish-python.yml src/research_repo_tools/templates/verify-release-crates.yml src/research_repo_tools/templates/verify-release-python.yml src/research_repo_tools/templates/zizmor.yml
+    uv run --locked research-repo-tools zizmor check .github src/research_repo_tools/templates/publish-crates.yml src/research_repo_tools/templates/publish-python.yml src/research_repo_tools/templates/verify-release-crates.yml src/research_repo_tools/templates/verify-release-python.yml src/research_repo_tools/templates/zizmor.yml

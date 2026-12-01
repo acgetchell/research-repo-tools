@@ -10,7 +10,7 @@ from packaging.markers import Marker, UndefinedEnvironmentName
 
 from research_repo_tools._archive_paths import ArchivePaths
 from research_repo_tools._dependency_observation import retain_guard
-from research_repo_tools._venv_config import isolated_configuration, matches_running_python
+from research_repo_tools._venv_config import environment_site_packages, isolated_configuration, matches_running_python
 from research_repo_tools.dependency_policy import MAX_SNAPSHOT_FILE_BYTES, MAX_SNAPSHOT_FILES, InputSnapshot, _read_input
 from research_repo_tools.dependency_progress import report
 from research_repo_tools.dependency_sources import (
@@ -154,13 +154,7 @@ def python_environment_layout(graph: DependencyGraph) -> tuple[Path, tuple[Path,
         raise ValueError(f"dependency environment lacks {configuration_path}; recreate this environment from its declared lock")
     configuration = configuration_path.read_text(encoding="utf-8")
     isolated_configuration(configuration)
-    candidates: list[Path] = [environment / "Lib/site-packages"] if os.name == "nt" else list((environment / "lib").glob("python*/site-packages"))
-    sites = tuple(site for site in candidates if site.is_dir())
-    if len(sites) != 1:
-        raise ValueError(
-            f"dependency environment requires one native site-packages directory at {environment}; recreate this environment from its declared lock"
-        )
-    return environment, sites
+    return environment, (environment_site_packages(environment),)
 
 
 def _active_indexes(pins: tuple[IndexedRelease, ...]) -> dict[str, IndexedRelease]:

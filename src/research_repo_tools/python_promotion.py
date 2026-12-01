@@ -29,6 +29,7 @@ from research_repo_tools.dependency_sources import (
     VerifiedSource,
     YankedPythonRelease,
     _observe_pypi_release,
+    matches_pypi_version,
     table,
     verify_source,
 )
@@ -471,13 +472,10 @@ def check_promoted_lock(plan: SourcePlan, root: Path) -> None:
 def check_promoted_installation(plan: SourcePlan, root: Path) -> None:
     """Verify the normal environment without starting its interpreter."""
     from research_repo_tools._dependency_probe import inspect_installation
+    from research_repo_tools._venv_config import environment_site_packages
 
     name, version = plan.selection.source.package, plan.verified.version
-    environment = root / ".venv"
-    sites = [environment / "Lib/site-packages"] if os.name == "nt" else list((environment / "lib").glob("python*/site-packages"))
-    if len(sites) != 1 or not sites[0].is_dir():
-        raise ValueError("promoted package requires an unambiguous project environment")
-    installed = inspect_installation(name, paths=tuple(sites))
-    if installed.get("version") != version or installed.get("direct_url") is not None:
+    installed = inspect_installation(name, paths=(environment_site_packages(root / ".venv"),))
+    if not matches_pypi_version(installed.get("version"), version) or installed.get("direct_url") is not None:
         raise ValueError("promoted installation differs from the verified registry identity")
     _published_wheel(name, version, _locked(root, name, version), (installed,))
