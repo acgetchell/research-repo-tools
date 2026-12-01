@@ -549,6 +549,10 @@ class TestPythonUpdates(unittest.TestCase):
         )
         member = self.project / "members/supplier/pyproject.toml"
         member.parent.mkdir(parents=True)
+        unmanaged = self.project / "members/ignored/pyproject.toml"
+        unmanaged.parent.mkdir()
+        unmanaged_bytes = b"[tool.uv]\nmanaged=false\n"
+        unmanaged.write_bytes(unmanaged_bytes)
         other = self.project / "members/other/pyproject.toml"
         other.parent.mkdir()
         wheel(self.wheels, "unrelated", "1.0")
@@ -572,6 +576,7 @@ class TestPythonUpdates(unittest.TestCase):
                 self.assertEqual(versions["research-repo-tools"], "1.2.3")
                 self.assertEqual(versions["fixture-tool"], "1.0")
                 self.assertNotIn("unrelated", versions)
+                self.assertEqual(unmanaged.read_bytes(), unmanaged_bytes)
 
     def test_plain_workspace_rust_update_advances_dev_pins_with_member_constraints(self) -> None:
         root = self.project

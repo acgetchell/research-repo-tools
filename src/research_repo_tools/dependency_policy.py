@@ -180,6 +180,10 @@ def inside(root: Path, relative: str) -> Path:
     return path
 
 
+def _uv_settings(document: dict[str, object]) -> dict[str, object]:
+    return table(table(document.get("tool", {}), "tool").get("uv", {}), "tool.uv")
+
+
 def project_manifests(root: Path, ecosystem: Ecosystem) -> tuple[Path, ...]:
     """Enumerate declared workspace membership without executing consumer code."""
     name = "pyproject.toml" if ecosystem == "python" else "Cargo.toml"
@@ -187,11 +191,8 @@ def project_manifests(root: Path, ecosystem: Ecosystem) -> tuple[Path, ...]:
     if manifest.is_symlink():
         raise ValueError("workspace manifest must be a regular file, not a symlink")
     document = tomllib.loads(manifest.read_text(encoding="utf-8"))
-    workspace = (
-        table(table(table(document.get("tool", {}), "tool").get("uv", {}), "uv").get("workspace", {}), "workspace")
-        if ecosystem == "python"
-        else table(document.get("workspace", {}), "workspace")
-    )
+    owner = _uv_settings(document) if ecosystem == "python" else document
+    workspace = table(owner.get("workspace", {}), "workspace")
     members, excludes = workspace.get("members", []), workspace.get("exclude", [])
     if not isinstance(members, list) or not isinstance(excludes, list) or any(not isinstance(item, str) for item in (*members, *excludes)):
         raise ValueError("workspace members/exclude must be path patterns")
@@ -206,7 +207,11 @@ def project_manifests(root: Path, ecosystem: Ecosystem) -> tuple[Path, ...]:
                     raise ValueError("workspace members must stay inside the project")
                 if candidate.is_file():
                     destination.add(candidate.resolve())
-    return tuple(sorted({manifest.resolve()} | (paths - omitted), key=str))
+    root_manifest = manifest.resolve()
+    member_manifests = paths - omitted - {root_manifest}
+    if ecosystem == "python":
+        member_manifests = {path for path in member_manifests if _uv_settings(tomllib.loads(path.read_text(encoding="utf-8"))).get("managed") is not False}
+    return tuple(sorted({root_manifest, *member_manifests}, key=str))
 
 
 def configuration_paths(root: Path, ecosystem: Ecosystem) -> tuple[Path, ...]:
