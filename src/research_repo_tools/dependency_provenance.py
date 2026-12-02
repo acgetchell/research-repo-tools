@@ -30,7 +30,7 @@ from packaging.version import Version
 
 from research_repo_tools._archive_paths import ArchivePaths
 from research_repo_tools._dependency_observation import retain_guard
-from research_repo_tools._dependency_probe import MAX_NATIVE_BYTES, inspect_installation
+from research_repo_tools._dependency_probe import MAX_INSTALLED_BYTES, MAX_NATIVE_BYTES, inspect_installation
 from research_repo_tools._git_checkout import _in_checkout
 from research_repo_tools._venv_config import environment_site_packages, isolated_configuration
 from research_repo_tools.dependency_progress import DependencyProgress, report, reporting
@@ -163,8 +163,8 @@ def _locked(root: Path, name: str, version: str) -> dict[str, Any]:
     return selected[0]
 
 
-def _installations(root: Path, name: str) -> tuple[dict[str, Any], ...]:
-    results = [inspect_installation(name)]
+def _installations(root: Path, name: str, *, limit: int = MAX_INSTALLED_BYTES) -> tuple[dict[str, Any], ...]:
+    results = [inspect_installation(name, limit=limit)]
     if name == PACKAGE:
         location = results[0].get("location")
         if not isinstance(location, str) or not Path(__file__).samefile(Path(location) / "research_repo_tools" / "dependency_provenance.py"):
@@ -179,7 +179,7 @@ def _installations(root: Path, name: str) -> tuple[dict[str, Any], ...]:
             # and even -S cannot make a checkout-owned executable trustworthy.
             configuration = (environment / "pyvenv.cfg").read_text(encoding="utf-8")
             isolated_configuration(configuration)
-            results.append(inspect_installation(name, paths=(environment_site_packages(environment),)))
+            results.append(inspect_installation(name, paths=(environment_site_packages(environment),), limit=limit))
     return tuple(results)
 
 
@@ -448,7 +448,7 @@ def _policy_identities(root: Path) -> tuple[DependencyIdentity, ...]:
 
 def _check_build_installations(root: Path, name: str, version: str, locked: dict[str, Any], installed: tuple[dict[str, Any], ...]) -> Callable[[], None] | None:
     """Verify a separately bootstrapped controller and retain live checks on source-built installations."""
-    from research_repo_tools.dependency_build_receipts import verify_build_receipt
+    from research_repo_tools.dependency_build_receipts import MAX_WHEEL_BYTES, verify_build_receipt
     from research_repo_tools.dependency_builds import locked_source_archive
 
     normal = root / os.environ.get("UV_PROJECT_ENVIRONMENT", ".venv")
@@ -470,7 +470,7 @@ def _check_build_installations(root: Path, name: str, version: str, locked: dict
         try:
             receipt = verify_build_receipt(root, name, version, source)
             for observed, directory in builds:
-                verify_wheel_payload(name, receipt.payload, observed, scripts=directory)
+                verify_wheel_payload(name, receipt.payload, observed, scripts=directory, limit=MAX_WHEEL_BYTES)
         except (OSError, ValueError) as error:
             raise ValueError(f"{name}: sdist build receipt or installed wheel verification failed: {error}") from error
 
@@ -493,6 +493,7 @@ def check_release_dependencies(
 
 def _check_release_dependencies(root: Path, *, packages: tuple[str, ...] | None) -> tuple[DependencyIdentity, ...]:
     """Verify selected upstream dependencies against the effective lock, installed bytes, and published artifacts."""
+    from research_repo_tools.dependency_build_receipts import MAX_WHEEL_BYTES
     from research_repo_tools.dependency_policy import observe_policy
     from research_repo_tools.registry import TransientRegistryError
 
@@ -524,6 +525,10 @@ def _check_release_dependencies(root: Path, *, packages: tuple[str, ...] | None)
         )
         receipt_checks = []
         pending = []
+
+        def observe_installations(name: str) -> tuple[dict[str, Any], ...]:
+            return _installations(root, name, limit=MAX_WHEEL_BYTES if name in build_packages else MAX_INSTALLED_BYTES)
+
         for name in sorted(names):
             if canonicalize_name(project_name) == name:
                 raise ValueError(f"{name}: published-dependencies selects the package being released; select upstream tooling only")
@@ -535,7 +540,7 @@ def _check_release_dependencies(root: Path, *, packages: tuple[str, ...] | None)
             if locked.get("source") != {"registry": INDEX}:
                 raise ValueError(f"{name}: release requires uv.lock provenance from {INDEX}")
             locked_python_artifacts(locked)
-            installed = _installations(root, name)
+            installed = observe_installations(name)
             for observed in installed:
                 _check_installation(observed, name, version)
                 if observed.get("direct_url") is not None:
@@ -559,7 +564,7 @@ def _check_release_dependencies(root: Path, *, packages: tuple[str, ...] | None)
             if manifest.read_bytes() != original or (root / "uv.lock").read_bytes() != original_lock:
                 raise ValueError("dependency declarations or lock changed during verification")
             for name, _, _, installed in pending:
-                if _installations(root, name) != installed:
+                if observe_installations(name) != installed:
                     raise ValueError(f"{name}: runtime changed during verification")
             for check in receipt_checks:
                 check()

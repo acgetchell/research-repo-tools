@@ -65,6 +65,18 @@ def _python_constraints(project: dict[str, object]) -> SpecifierSet:
     return constraints
 
 
+def _upgradeable_pin(requirement: Requirement) -> DevPin | None:
+    """Return the exact registry pin when its version can serve as an upgrade floor."""
+    specifiers = list(requirement.specifier)
+    if requirement.extras or requirement.marker is not None or requirement.url is not None or len(specifiers) != 1:
+        return None
+    specifier = specifiers[0]
+    # A local version selects a particular build and cannot become an ordered floor.
+    if specifier.operator != "==" or "*" in specifier.version or Version(specifier.version).local is not None:
+        return None
+    return DevPin(requirement.name, specifier.version)
+
+
 def _group_pins(groups: dict[str, object], group: str) -> dict[str, DevPin]:
     """Index exact direct requirements by their original TOML string."""
     _group_requirements(groups, group)  # Validate included groups before any resolver call.
@@ -86,15 +98,9 @@ def _group_pins(groups: dict[str, object], group: str) -> dict[str, DevPin]:
         except InvalidRequirement as error:
             msg = f"dependency-groups.{group} contains an invalid requirement: {raw_requirement!r}"
             raise ValueError(msg) from error
-        specifiers = list(requirement.specifier)
-        if requirement.extras or requirement.marker is not None or requirement.url is not None or len(specifiers) != 1:
+        pin = _upgradeable_pin(requirement)
+        if pin is None:
             continue
-        specifier = specifiers[0]
-        # A local version selects a particular build. PEP 440 allows it in
-        # equality constraints, but it cannot become an ordered upgrade floor.
-        if specifier.operator != "==" or "*" in specifier.version or Version(specifier.version).local is not None:
-            continue
-        pin = DevPin(requirement.name, specifier.version)
         normalized = canonicalize_name(pin.name)
         if normalized in normalized_names:
             msg = f"duplicate exact development-tool requirement: {pin.name}"
@@ -444,6 +450,7 @@ def update_project_groups(
     run_safe_command(uv, ["lock", "--upgrade", *target], cwd=root, env=env, timeout=UV_RESOLVE_TIMEOUT_SECONDS)
     changes = {}
     updated = text
+    build_upgrades: dict[tuple[str, Version], str] = {}
     for group, pins in selected.items():
         result = run_safe_command(
             uv,
@@ -459,8 +466,18 @@ def update_project_groups(
                 replacements[raw] = f"{old.name}=={new.version}"
                 label = old.name if group == "dev" else f"{group}.{old.name}"
                 changes[label] = (old.version, new.version)
+                if canonicalize_name(group) == "build":
+                    build_upgrades[canonicalize_name(old.name), Version(old.version)] = new.version
         if replacements:
             updated = replace_array_strings(updated, "dependency-groups", group, replacements)
+    if build_upgrades:
+        backend_replacements = {}
+        for raw in document.get("build-system", {}).get("requires", []):
+            pin = _upgradeable_pin(Requirement(raw))
+            if pin and (version := build_upgrades.get((canonicalize_name(pin.name), Version(pin.version)))):
+                backend_replacements[raw] = f"{pin.name}=={version}"
+        if backend_replacements:
+            updated = replace_array_strings(updated, "build-system", "requires", backend_replacements)
     replace_if_unchanged(manifest, floors, updated.encode("utf-8"))
     return changes
 

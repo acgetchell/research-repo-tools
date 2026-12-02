@@ -642,6 +642,7 @@ class TestPythonUpdates(unittest.TestCase):
         before = (
             self.manifest.read_text(encoding="utf-8")
             .replace('dev=["fixture-tool==1.0", {include-group="tooling"}]\ntooling=["fixture-tool<3"]\n', declarations)
+            .replace("[tool.uv]\n", '[build-system]\nrequires=["SemVer==3.1.1", "Fixture_Tool<3"] # backend inputs\n[tool.uv]\npackage=false\n')
             .replace("\n", "\r\n")
             .encode()
         )
@@ -656,6 +657,7 @@ class TestPythonUpdates(unittest.TestCase):
             wheel(self.wheels, "semver", version)
             self.assertEqual(self.all_projects(), (0, ""))
             expected = before.replace(b"semver==3.1.1", f"semver=={version}".encode()).replace(b"fixture-tool==1.0", b"fixture-tool==2.0")
+            expected = expected.replace(b"SemVer==3.1.1", f"SemVer=={version}".encode())
             self.assertEqual(self.manifest.read_bytes(), expected)
             self.assertEqual(self.installed_version(self.project, "semver"), version)
             locked = tomllib.loads((self.project / "uv.lock").read_bytes().decode())["package"]

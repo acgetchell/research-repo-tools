@@ -50,10 +50,10 @@ inherited project-directory selectors cannot redirect the check. Separate uv
 configuration overrides fail closed.
 
 The published artifact proof uses PyPI and `files.pythonhosted.org`, with
-32 MiB compressed/uncompressed wheel bounds for individually selected tooling
+32 MiB compressed/uncompressed wheel bounds for individually selected published wheels
 and 512 MiB compressed/uncompressed bounds per package for the complete native
 development environment, which may include large engines such as Semgrep.
-Retained source-built wheels are bounded at 256 MiB. All checks retain a
+Receipt-backed source-built wheels and their installed payloads are bounded at 256 MiB. All checks retain a
 10,000 member/file limit.
 Individually selected tooling uses PyPI. For a package declared under `source-builds`,
 the normal project environment requires a current authenticated receipt linking its locked

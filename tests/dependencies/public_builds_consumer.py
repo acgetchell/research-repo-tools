@@ -12,6 +12,7 @@ import unittest
 import zipfile
 from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import FrozenInstanceError
+from functools import partial
 from importlib.metadata import PathDistribution
 from pathlib import Path
 from types import SimpleNamespace
@@ -90,7 +91,9 @@ class TestSourceBuilds(unittest.TestCase):
         (self.root / "dependency-sources.toml").write_bytes(
             b'schema=1\n[projects.python]\necosystem="python"\n[source-builds]\npackages=["sample-pkg"]\ngroup="build"\n'
         )
-        wheel = wheel_bytes()
+        self.configure_source(wheel_bytes())
+
+    def configure_source(self, wheel: bytes) -> None:
         self.wheel = wheel
         backend = (
             "from pathlib import Path\n"
@@ -240,6 +243,10 @@ class TestSourceBuilds(unittest.TestCase):
         from research_repo_tools import cli, dependency_sources
         from research_repo_tools._venv_config import environment_site_packages
 
+        stream = io.BytesIO(self.wheel)
+        with zipfile.ZipFile(stream, "a") as archive:
+            archive.writestr("sample_pkg_data/model.bin", bytes(33 * 1024 * 1024), compress_type=zipfile.ZIP_DEFLATED)
+        self.configure_source(stream.getvalue())
         manifest = self.root / "pyproject.toml"
         manifest.write_bytes(manifest.read_bytes() + b'\n[tool.research-repo-tools.release]\npublished-dependencies=["sample-pkg"]\n')
         lock = self.root / "uv.lock"
@@ -250,9 +257,7 @@ class TestSourceBuilds(unittest.TestCase):
         scripts = environment / ("Scripts" if os.name == "nt" else "bin")
         with (
             patch.object(dependency_sources, "HttpSourceProvider", return_value=self.provider),
-            patch.object(
-                dependency_provenance, "inspect_installation", side_effect=lambda name, **kw: inspect_installation(name, paths=kw.get("paths", (site,)))
-            ),
+            patch.object(dependency_provenance, "inspect_installation", side_effect=partial(inspect_installation, paths=(site,))),
             patch.object(dependency_provenance.sysconfig, "get_path", return_value=str(scripts)),
             patch.object(dependency_provenance, "_check_lock"),
             redirect_stdout(io.StringIO()) as output,
