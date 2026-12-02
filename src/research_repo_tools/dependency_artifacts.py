@@ -3,6 +3,7 @@
 import hashlib
 import io
 import os
+import stat
 import tarfile
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlsplit
@@ -36,6 +37,10 @@ CARGO_MAX_COMPRESSED_BYTES = 32 * 1024 * 1024
 CARGO_MAX_EXPANDED_BYTES = 64 * 1024 * 1024
 
 
+def _open_archive(path: str, flags: int) -> int:
+    return os.open(path, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+
+
 def verify_locked_archive(root: Path, package: str, version: str, path: Path) -> str:
     """Authenticate one retained archive against its native lock and public registry."""
     from research_repo_tools.dependency_graphs import CRATES_IO, PYPI
@@ -49,7 +54,11 @@ def verify_locked_archive(root: Path, package: str, version: str, path: Path) ->
     else:
         raise ValueError(f"{package}: expected a wheel, sdist or .crate filename")
     try:
-        if not path.is_file() or path.is_symlink():
+        try:
+            selected_file = path.lstat()
+        except FileNotFoundError as error:
+            raise ValueError("selected archive must be a regular file") from error
+        if not stat.S_ISREG(selected_file.st_mode):
             raise ValueError("selected archive must be a regular file")
         source = RegistryRelease("cargo" if kind == "crate" else "python", package, version)
         lock = root / ("Cargo.lock" if kind == "crate" else "uv.lock")
@@ -76,8 +85,11 @@ def verify_locked_archive(root: Path, package: str, version: str, path: Path) ->
             artifact = published_archive(source, path.name)
             if not artifact.matches_lock(record["url"], record["hash"][7:], record.get("size")):
                 raise ValueError("uv.lock URL, SHA-256 or size differs from PyPI")
-        with path.open("rb") as stream:
-            if os.fstat(stream.fileno()).st_size != artifact.size:
+        with open(path, "rb", opener=_open_archive) as stream:
+            opened = os.fstat(stream.fileno())
+            if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(selected_file, opened) or not os.path.samestat(path.lstat(), opened):
+                raise ValueError("selected archive changed before verification")
+            if opened.st_size != artifact.size:
                 raise ValueError("archive byte size differs from the registry")
             if hashlib.file_digest(stream, "sha256").hexdigest() != artifact.sha256:
                 raise ValueError("archive SHA-256 differs from the registry")

@@ -163,6 +163,28 @@ class TestDependencyProvenance(unittest.TestCase):
         self.inventory["urls"] = [sdist]
         self.assertIn("sdist build receipt", self.run_cli("release", "dependencies", expected=1))
 
+    def test_source_build_controller_checks_relocated_published_wheel_script(self):
+        policy = self.root / "dependency-sources.toml"
+        with policy.open("ab") as stream:
+            stream.write(f'\n[source-builds]\npackages=["{PACKAGE}"]\ngroup="build"\n'.encode())
+        scripts = self.root / "controller" / ("Scripts" if os.name == "nt" else "bin")
+        scripts.mkdir(parents=True)
+        script = scripts / "tool"
+        script.write_bytes(b"controller script\r\n")
+        payload = io.BytesIO(self.wheel)
+        with zipfile.ZipFile(payload, "a") as archive:
+            archive.writestr(f"{DIST.removesuffix('.dist-info')}.data/scripts/tool", script.read_bytes())
+        self.wheel = payload.getvalue()
+        digest = hashlib.sha256(self.wheel).hexdigest()
+        upload = self.inventory["urls"][0]
+        lock = self.lock.replace(self.digest, digest).replace(f"size={upload['size']}}}", f"size={len(self.wheel)}}}")
+        (self.root / "uv.lock").write_bytes(lock.encode())
+        upload.update(size=len(self.wheel), digests={"sha256": digest})
+        with patch.object(dependency_provenance.sysconfig, "get_path", return_value=str(scripts)):
+            self.assertIn("Verified 1 published", self.run_cli("release", "dependencies"))
+            script.write_bytes(b"controller script\n")
+            self.assertIn("installed script differs", self.run_cli("release", "dependencies", expected=1))
+
     def test_incompatible_installed_wheel_tags_cannot_select_a_foreign_wheel(self):
         foreign = "cp39-cp39-unknown_platform"
         filename = WHEEL.replace("py3-none-any", foreign)
@@ -180,6 +202,20 @@ class TestDependencyProvenance(unittest.TestCase):
         self.inventory["urls"][0].update(filename=filename, url=FILE_URL + filename, digests={"sha256": digest}, size=size)
         self.assertIn(digest, self.run_cli("deps", "verify-artifact", PACKAGE, VERSION, filename))
         self.assertIn("incompatible", self.run_cli("release", "dependencies", expected=1))
+
+    def test_selected_archive_replaced_during_registry_lookup_is_rejected(self):
+        archive = self.root / WHEEL
+        replacement = self.root / "replacement"
+        archive.write_bytes(self.wheel)
+        replacement.write_bytes(self.wheel)
+        self.assertFalse(archive.samefile(replacement))
+
+        def registry_lookup(_url):
+            replacement.replace(archive)
+            return json.dumps(self.inventory).encode()
+
+        self.source_lookup.side_effect = registry_lookup
+        self.assertIn("selected archive changed", self.run_cli("deps", "verify-artifact", PACKAGE, VERSION, WHEEL, expected=1))
 
     def test_selected_archives_authenticate_bytes_and_require_unique_evidence(self):
         archive = io.BytesIO()

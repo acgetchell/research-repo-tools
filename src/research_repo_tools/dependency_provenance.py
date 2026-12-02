@@ -452,10 +452,11 @@ def _check_build_installations(root: Path, name: str, version: str, locked: dict
     from research_repo_tools.dependency_builds import locked_source_archive
 
     normal = root / os.environ.get("UV_PROJECT_ENVIRONMENT", ".venv")
-    builds = [(installed[0], Path(sysconfig.get_path("scripts")))]
+    controller_scripts = Path(sysconfig.get_path("scripts"))
+    builds = [(installed[0], controller_scripts)]
     if locked.get("wheels") and not (normal.exists() and normal.samefile(sys.prefix)):
         try:
-            _published_wheel(name, version, locked, installed[:1])
+            _published_wheel(name, version, locked, installed[:1], scripts=controller_scripts)
         except _NoMatchingWheel:
             pass  # A locked sdist may also supply the isolated runtime on this platform.
         else:
