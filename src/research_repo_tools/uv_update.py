@@ -10,10 +10,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from packaging.version import Version
+
 from research_repo_tools._venv_config import configuration_fields
 from research_repo_tools.files import replace_if_unchanged
 from research_repo_tools.process import run_safe_command
-from research_repo_tools.tool_pins import STABLE, check_uv
+from research_repo_tools.tool_pins import STABLE, check_uv, parse_tool_version
 
 
 def _standalone_installation(executable: Path) -> bool:
@@ -136,23 +138,17 @@ def _uv_tool_installation(executable: Path) -> _ToolInstallation | None:
     return _ToolInstallation(receipt, tool, tuple(sorted(interpreter.items())))
 
 
-def update(root: Path, *, uv: str = "uv", dry_run: bool = False) -> str:
-    """Upgrade uv explicitly, then publish the verified project pin."""
-    manifest = root / "pyproject.toml"
-    if manifest.is_symlink() or not manifest.is_file():
-        raise ValueError("uv update requires a regular pyproject.toml, not a symlink")
-    original = manifest.read_bytes()
-    text = original.decode("utf-8")
-    updated_manifest(text, "0.12.10")  # Validate the pin before changing the installation.
-    executable = shutil.which(uv)
-    if executable is None:
-        raise ValueError("uv must be installed before updating it")
-    current = check_uv(executable=executable)
-    if tuple(map(int, current.split("."))) < (0, 12, 10):
-        raise ValueError("uv update requires a stable installed version >=0.12.10; no update attempted")
+def _update_installation(executable: str, pinned: str, *, dry_run: bool) -> str:
+    """Return the installed version to pin, upgrading through its owner when needed."""
     output = run_safe_command(executable, ["--version"], timeout=30).stdout
+    current = parse_tool_version(output, "uv")
+    if Version(current) < Version("0.12.10"):
+        raise ValueError("uv update requires a stable installed version >=0.12.10; no update attempted")
     tool_receipt = None
     if "Homebrew" in output:
+        if Version(current) > Version(pinned):
+            print(f"Homebrew uv {current} is already newer than project pin {pinned}.")
+            return current
         reported_prefix = Path(run_safe_command("brew", ["--prefix", "uv"], timeout=30).stdout.strip())
         if not reported_prefix.is_absolute():
             raise ValueError("Homebrew uv prefix must be absolute")
@@ -160,7 +156,7 @@ def update(root: Path, *, uv: str = "uv", dry_run: bool = False) -> str:
         if not Path(executable).resolve().is_relative_to(prefix):
             raise ValueError("active uv does not belong to the detected Homebrew installation")
         inventory = run_safe_command("brew", ["list", "--versions", "uv"], timeout=30).stdout.split()
-        if len(inventory) != 2 or inventory[0] != "uv" or inventory[1].split("_", 1)[0] != current:
+        if inventory[:1] != ["uv"] or current not in {version.split("_", 1)[0] for version in inventory[1:]}:
             raise ValueError("active uv disagrees with the Homebrew installation inventory; no upgrade attempted")
         owner, command, arguments = "homebrew", "brew", ["upgrade", "uv"]
     elif _standalone_installation(Path(executable)):
@@ -168,11 +164,10 @@ def update(root: Path, *, uv: str = "uv", dry_run: bool = False) -> str:
     else:
         tool_receipt = _uv_tool_installation(Path(executable))
         if tool_receipt is None:
-            raise ValueError(
-                f"No matching uv installation receipt for {executable}; automatic upgrades support standalone, Homebrew, and uv tool installations. "
-                "For pip, pipx, WinGet, Scoop, MacPorts, Cargo, or another owner, upgrade uv with its original package manager and reconcile "
-                "[tool.uv].required-version with uv --version. Alternatively, use the official standalone installer. No upgrade was attempted."
-            )
+            if Version(current) < Version(pinned):
+                raise ValueError(f"Installed uv {current} is older than project pin {pinned}. Upgrade uv with its original package manager and rerun.")
+            print(f"Using externally managed uv {current} at {executable} for project pin {pinned}.")
+            return current
         owner, command, arguments = "uv-tool", executable, ["tool", "upgrade", "uv", "--no-config", "--prerelease", "disallow", "--no-python-downloads"]
     print(f"uv owner: {owner}; operation: {command} {' '.join(arguments)}; current stable version: {current}", flush=True)
     if dry_run:
@@ -189,8 +184,8 @@ def update(root: Path, *, uv: str = "uv", dry_run: bool = False) -> str:
         raise RuntimeError(
             f"uv {owner} operation completed, but verification failed; installation may have changed, project pin unchanged; inspect and retry: {error}"
         ) from error
-    if tuple(map(int, new.split("."))) < tuple(map(int, current.split("."))):
-        raise ValueError("uv owner returned an older version; installation changed, project pin unchanged; inspect and retry")
+    if Version(new) < max(Version(current), Version(pinned)):
+        raise ValueError(f"uv owner returned {new}; expected at least installed {current} and project pin {pinned}. Inspect the installation and retry.")
     if tool_receipt is not None:
         try:
             after = _uv_tool_installation(Path(executable))
@@ -206,11 +201,29 @@ def update(root: Path, *, uv: str = "uv", dry_run: bool = False) -> str:
             or any(after.constraints.get(key) != tool_receipt.constraints.get(key) for key in retained)
         ):
             raise ValueError("uv tool ownership or interpreter/requirement constraints changed; installation changed, project pin unchanged; inspect and retry")
+    return new
+
+
+def update(root: Path, *, uv: str = "uv", dry_run: bool = False) -> str:
+    """Reconcile the project pin with the selected stable uv installation."""
+    manifest = root / "pyproject.toml"
+    if manifest.is_symlink() or not manifest.is_file():
+        raise ValueError("uv update requires a regular pyproject.toml, not a symlink")
+    original = manifest.read_bytes()
+    text = original.decode("utf-8")
+    updated_manifest(text, "0.12.10")  # Validate the pin before changing the installation.
+    pinned = tomllib.loads(text)["tool"]["uv"]["required-version"][2:]
+    executable = shutil.which(uv)
+    if executable is None:
+        raise ValueError("uv must be installed before updating it")
+    new = _update_installation(executable, pinned, dry_run=dry_run)
+    if dry_run:
+        return new
     payload = updated_manifest(text, new).encode("utf-8")
     if payload != original:
         try:
             replace_if_unchanged(manifest, original, payload)
         except (OSError, ValueError) as error:
             raise RuntimeError(f"uv {new} installed, but project pin publication failed; preserve local edits, repair the cause, and rerun: {error}") from error
-    print(f"uv {current} -> {new}; {'unchanged' if payload == original else 'project pin reconciled'}")
+    print(f"Project uv pin =={pinned} -> =={new}." if payload != original else f"Project uv pin already matches {new}.")
     return new

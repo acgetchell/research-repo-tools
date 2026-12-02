@@ -26,8 +26,8 @@ from research_repo_tools.dependency_sources import (
     VerifiedSource,
     exact_version,
     index_url,
-    locked_artifact_requirements,
     locked_index_url,
+    locked_python_artifacts,
     package_name,
     string,
     table,
@@ -320,25 +320,8 @@ def inspect_project(checkout: Path, project: DependencyProject, *, release: bool
                     raise ValueError("uv lock contains an external path or separately published workspace package")
                 continue
             if origin == {"registry": PYPI} or indexed is not None:
-                artifacts = []
-                raw_artifacts = list(_records(item.get("wheels", []), "locked wheels"))
-                if indexed is not None and (not raw_artifacts or "sdist" in item):
-                    raise ValueError("alternate index release proof requires locked wheels only")
-                if "sdist" in item:
-                    raw_artifacts.append(table(item["sdist"], "locked sdist"))
-                for artifact in raw_artifacts:
-                    url, digest, size = artifact.get("url"), artifact.get("hash"), artifact.get("size")
-                    if (
-                        not isinstance(url, str)
-                        or not isinstance(digest, str)
-                        or re.fullmatch(r"sha256:[0-9a-f]{64}", digest) is None
-                        or ((indexed is None or "size" in artifact) and (type(size) is not int or size <= 0))
-                    ):
-                        raise ValueError(locked_artifact_requirements(indexed))
-                    artifacts.append((url, digest[7:], size if isinstance(size, int) else None))
-                if not artifacts or len(set(artifacts)) != len(artifacts) or len({a[0] for a in artifacts}) != len(artifacts):
-                    raise ValueError("uv locked artifacts are missing or ambiguous")
-                dependencies.append(LockedDependency(indexed or RegistryRelease("python", name, version), version, tuple(artifacts)))
+                artifacts = tuple((a["url"], a["hash"][7:], a.get("size")) for a in locked_python_artifacts(item, index=indexed))
+                dependencies.append(LockedDependency(indexed or RegistryRelease("python", name, version), version, artifacts))
             elif not release and set(origin) == {"git"}:
                 dependencies.append(LockedDependency(_git_source("python", name, string(origin["git"], "git source")), version))
             else:
@@ -530,11 +513,11 @@ def _verify_graph(
             sources[dependency.source] = verified
         if verified.version != dependency.version:
             raise ValueError("verified source version differs from the lock")
-        artifacts = {(a.url, a.sha256): a for a in verified.artifacts}
+        artifacts = {a.url: a for a in verified.artifacts}
         for url, digest, size in dependency.artifacts:
-            artifact = artifacts.get((url, digest))
-            if artifact is None or (size is not None and artifact.size not in (size, None)):
-                raise ValueError("locked Python artifact differs from published registry bytes")
+            artifact = artifacts.get(url)
+            if artifact is None or not artifact.matches_lock(url, digest, size):
+                raise ValueError(f"{dependency.source.package}: locked Python artifact differs from published registry bytes")
             # uv derives the locked registry wheel filename from its URL.
             if isinstance(dependency.source, IndexedRelease) and artifact.filename != unquote(urlsplit(url).path.rsplit("/", 1)[-1]):
                 raise ValueError("locked wheel filename differs from the Simple index filename")

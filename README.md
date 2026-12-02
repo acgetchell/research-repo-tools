@@ -106,6 +106,12 @@ locked environment. Run `just help` to see the recipes in your project's Justfil
 | `just tools-check` | Verify the installed tools against their declared versions. |
 | `just update` | Upgrade declared tools and dependencies, then audit the updated locks. |
 
+To check a downloaded dependency archive, run
+`research-repo-tools deps verify-artifact PACKAGE VERSION FILE` from the directory containing its lockfile.
+For example, `research-repo-tools deps verify-artifact PyYAML 6.0.3 dist/pyyaml-6.0.3.tar.gz`
+checks the file's SHA-256 against `uv.lock` and PyPI without running a build.
+The same command accepts a wheel for any platform or a Rust `.crate` with its `Cargo.lock`.
+
 ### Inherit the shared Rust compiler
 
 Set `inherit-rust = true` under `[tool.research-repo-tools.toolchain]` to adopt the compiler shipped by the selected RRT release.

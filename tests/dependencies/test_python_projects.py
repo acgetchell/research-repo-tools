@@ -41,7 +41,7 @@ def test_invalid_inventory_fails_before_any_update(tmp_path, monkeypatch, capsys
     path = manifest(tmp_path, projects=projects)
     manifest(tmp_path / "scanner")
     original = path.read_bytes()
-    monkeypatch.setattr(python_updates.dependencies, "update_dev_pins", lambda *args, **kwargs: pytest.fail("updated before preflight"))
+    monkeypatch.setattr(python_updates.dependencies, "update_project_groups", lambda *args, **kwargs: pytest.fail("updated before preflight"))
     assert cli.main(["--root", str(tmp_path), "deps", "update-python", "--all-projects"]) == 1
     assert diagnostic in capsys.readouterr().err
     assert path.read_bytes() == original
@@ -73,7 +73,7 @@ def test_invalid_independent_manifest_identifies_project_before_update(tmp_path,
     scanner = manifest(tmp_path / "tooling/scanner")
     scanner.write_text(source, encoding="utf-8", newline="\n")
     original = main.read_bytes()
-    monkeypatch.setattr(python_updates.dependencies, "update_dev_pins", lambda *args, **kwargs: pytest.fail("updated before preflight"))
+    monkeypatch.setattr(python_updates.dependencies, "update_project_groups", lambda *args, **kwargs: pytest.fail("updated before preflight"))
     assert cli.main(["--root", str(tmp_path), "deps", "update-python", "--all-projects"]) == 1
     error = capsys.readouterr().err
     assert "tooling/scanner:" in error
@@ -135,7 +135,7 @@ def test_update_isolates_environments_and_stops_on_failure(tmp_path, monkeypatch
         if label == failure:
             raise subprocess.CalledProcessError(23, [command, *args])
 
-    monkeypatch.setattr(python_updates.dependencies, "update_dev_pins", pins)
+    monkeypatch.setattr(python_updates.dependencies, "update_project_groups", pins)
     monkeypatch.setattr(python_updates, "run_command_live", run)
     assert cli.main(["--root", str(tmp_path), "deps", "update-python", "--all-projects"]) == (0 if failure is None else 1)
     expected = ["pins", "root-lock", "scanner-lock", "later-lock", "root-sync", "scanner-sync", "later-sync"]
@@ -154,7 +154,7 @@ def test_sync_failure_cleans_new_environment_or_reports_failed_recovery(tmp_path
         (environment / "pyvenv.cfg").write_bytes(b"original environment\n")
     monkeypatch.setattr(python_updates.toolchain.Runtime, "inspect", lambda self: [])
     monkeypatch.setattr(python_updates.toolchain.Runtime, "project_environment", lambda self: {})
-    monkeypatch.setattr(python_updates.dependencies, "update_dev_pins", lambda *args, **kwargs: {})
+    monkeypatch.setattr(python_updates.dependencies, "update_project_groups", lambda *args, **kwargs: {})
     syncs = []
 
     def run(command, args, **kwargs):

@@ -12,7 +12,6 @@ import sys
 import tarfile
 import tempfile
 import time
-import tomllib
 import urllib.request
 import zipfile
 from dataclasses import asdict
@@ -25,7 +24,16 @@ from research_repo_tools.dependency_build_policy import ExternalBuildInput, Sour
 from research_repo_tools.dependency_build_receipts import MAX_WHEEL_BYTES, VerifiedBuild, _publish_build_receipt, canonical, context, digest, read_regular
 from research_repo_tools.dependency_graphs import DependencyGraph, inspect_project, verify_graph
 from research_repo_tools.dependency_policy import load_policy
-from research_repo_tools.dependency_sources import HttpSourceProvider, SourceProvider, string, table
+from research_repo_tools.dependency_sources import (
+    HttpSourceProvider,
+    RegistryRelease,
+    SourceProvider,
+    VerifiedSource,
+    locked_packages,
+    string,
+    table,
+    verify_source,
+)
 from research_repo_tools.process import get_safe_executable, run_safe_command
 
 
@@ -62,20 +70,31 @@ def _external(input: ExternalBuildInput) -> tuple[dict[str, object], bytes]:
     return {**asdict(input), "payload_sha256": digest(data)}, data
 
 
-def locked_sdist(graph: DependencyGraph, package: str) -> tuple[str, dict[str, object]]:
+def locked_sdist(graph: DependencyGraph, package: str, *, sources: tuple[VerifiedSource, ...] = ()) -> tuple[str, dict[str, object]]:
     """Select the sole locked PyPI version and its source archive identity for a package."""
-    lock = tomllib.loads((graph.root / "uv.lock").read_text(encoding="utf-8"))
-    matches = [item for item in lock["package"] if item["name"] == package]
+    matches = [item for item in locked_packages(graph.root / "uv.lock") if item["name"] == package]
     if len(matches) != 1:
         raise ValueError(f"{package}: source build requires one locked version")
     entry = matches[0]
+    return string(entry.get("version"), "locked version"), locked_source_archive(entry, sources=sources)
+
+
+def locked_source_archive(entry: dict[str, object], *, sources: tuple[VerifiedSource, ...] = ()) -> dict[str, object]:
+    """Return the PyPI sdist identity authenticated by the build receipt."""
     if entry.get("source") != {"registry": "https://pypi.org/simple"}:
         raise ValueError("source builds require a locked PyPI source")
-    source = dict(table(entry.get("sdist"), "locked source archive"))
+    source = dict(table(entry.get("sdist"), f"{entry.get('name')}: locked sdist for source build"))
     source.pop("upload-time", None)
+    if "size" not in source:
+        selected = RegistryRelease("python", string(entry.get("name"), "locked name"), string(entry.get("version"), "locked version"))
+        proof = next((item for item in sources if item.source == selected), None) or verify_source(selected)
+        matches = [item for item in proof.artifacts if item.url == source.get("url") and "sha256:" + item.sha256 == source.get("hash")]
+        if len(matches) != 1 or matches[0].size is None:
+            raise ValueError(f"{selected.package}: locked source archive differs from PyPI")
+        source["size"] = matches[0].size
     if set(source) != {"url", "hash", "size"}:
         raise ValueError("source build requires a locked source archive URL, size and SHA-256")
-    return string(entry.get("version"), "locked version"), source
+    return source
 
 
 def _build_environment(root: Path, temporary: Path, policy: SourceBuildPolicy, uv: Path) -> tuple[Path, dict[str, str], dict[str, object]]:
@@ -184,7 +203,7 @@ def prepare_dependency_builds(root: Path, *, directory: Path | None = None, prov
     uv = Path(get_safe_executable("uv")).resolve()
     started = time.perf_counter()
     print("Verifying locked dependency graph", file=sys.stderr, flush=True)
-    verify_graph(graph, provider=provider)
+    sources = verify_graph(graph, provider=provider)
     print(f"Verified locked dependency graph in {time.perf_counter() - started:.2f}s", file=sys.stderr, flush=True)
     source_provider = HttpSourceProvider() if provider is None else provider
     completed: list[tuple[str, str, dict[str, object], Path, bytes]] = []
@@ -197,7 +216,7 @@ def prepare_dependency_builds(root: Path, *, directory: Path | None = None, prov
         for package in build_policy.packages:
             started = time.perf_counter()
             print(f"Preparing verified source: {package}", file=sys.stderr, flush=True)
-            version, source = locked_sdist(graph, package)
+            version, source = locked_sdist(graph, package, sources=sources)
             url, size, expected = source["url"], source["size"], source["hash"]
             if not isinstance(url, str) or type(size) is not int or not isinstance(expected, str):
                 raise ValueError("malformed locked source archive")
@@ -296,5 +315,5 @@ def prepare_dependency_builds(root: Path, *, directory: Path | None = None, prov
         print(f"Authenticated and installed built wheels in {time.perf_counter() - started:.2f}s", file=sys.stderr, flush=True)
     from research_repo_tools.dependency_artifacts import verify_python_environment
 
-    verify_python_environment(graph, build_directory=directory)
+    verify_python_environment(graph, build_directory=directory, sources=sources)
     return tuple(item.wheel for item in verified)

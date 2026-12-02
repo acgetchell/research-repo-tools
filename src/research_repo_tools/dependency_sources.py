@@ -11,9 +11,9 @@ import re
 import tomllib
 import urllib.error
 from dataclasses import InitVar, asdict, dataclass
-from pathlib import PurePosixPath
-from typing import Literal, Protocol, TypeIs, override
-from urllib.parse import quote, urlsplit
+from pathlib import Path, PurePosixPath
+from typing import Any, Literal, Protocol, TypeIs, override
+from urllib.parse import quote, unquote, urlsplit
 
 from packaging.markers import Marker
 from packaging.utils import canonicalize_name, parse_sdist_filename, parse_wheel_filename
@@ -143,11 +143,60 @@ class IndexedRelease(RegistryRelease):
             object.__setattr__(self, "marker", str(Marker(string(self.marker, "source marker"))))
 
 
+def locked_packages(path: Path) -> list[dict[str, Any]]:
+    """Read the named package entries common to native uv and Cargo locks."""
+    document = tomllib.loads(path.read_text(encoding="utf-8"))
+    packages = document.get("package")
+    if not isinstance(packages, list) or any(not isinstance(item, dict) or not isinstance(item.get("name"), str) for item in packages):
+        raise ValueError(f"{path.name} must contain named package tables")
+    return packages
+
+
 def locked_artifact_requirements(index: IndexedRelease | None) -> str:
     """Describe the selected registry's lockfile requirements on a validation error."""
     if index is None:
-        return "locked artifact requires a unique PyPI URL, SHA-256 and positive byte size"
+        return "locked artifact requires a unique PyPI URL, SHA-256 and positive byte size if present"
     return f"locked artifact from index {index.index} requires a unique HTTPS URL on {', '.join(index.artifact_hosts)}, SHA-256 and a positive byte size if present"
+
+
+def locked_python_artifacts(locked: dict[str, Any], *, index: IndexedRelease | None = None) -> tuple[dict[str, Any], ...]:
+    """Read the available lock records without requiring a sibling distribution."""
+    wheels = locked.get("wheels", [])
+    if not isinstance(wheels, list) or ("sdist" in locked and not isinstance(locked["sdist"], dict)):
+        raise ValueError(f"{locked.get('name')}: expected a wheels array and an sdist table when present")
+    artifacts = (*((locked["sdist"],) if "sdist" in locked else ()), *wheels)
+    if not artifacts:
+        raise ValueError(f"{locked.get('name')}: no locked wheel or sdist artifacts")
+    if index is not None and "sdist" in locked:
+        raise ValueError("alternate index release proof requires locked wheels only")
+    seen = set()
+    for artifact in artifacts:
+        if not isinstance(artifact, dict):
+            raise ValueError("locked artifact must be a table")
+        url, digest, size = artifact.get("url"), artifact.get("hash"), artifact.get("size")
+        if not isinstance(url, str):
+            raise ValueError(f"{locked.get('name')}: {locked_artifact_requirements(index)}")
+        parsed = urlsplit(url)
+        if parsed.scheme != "https" or parsed.netloc not in (("files.pythonhosted.org",) if index is None else index.artifact_hosts):
+            raise ValueError(f"{locked.get('name')}: locked artifact requires a supported registry URL. {locked_artifact_requirements(index)}")
+        if (
+            "?" in url
+            or "#" in url
+            or "\\" in url
+            or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in url)
+            or url in seen
+            or not isinstance(digest, str)
+            or re.fullmatch(r"sha256:[0-9a-f]{64}", digest) is None
+            or ("size" in artifact and (type(size) is not int or size <= 0))
+        ):
+            raise ValueError(f"{locked.get('name')}: {locked_artifact_requirements(index)}")
+        filename = unquote(parsed.path.rsplit("/", 1)[-1])
+        if artifact.get("filename", filename) != filename:
+            raise ValueError(f"{locked.get('name')}: locked artifact filename differs from its URL")
+        if index is None and not filename.endswith((".tar.gz", ".zip") if artifact is locked.get("sdist") else ".whl"):
+            raise ValueError(f"{locked.get('name')}: locked artifact filename has the wrong wheel or sdist extension")
+        seen.add(url)
+    return artifacts
 
 
 @dataclass(frozen=True, slots=True)
@@ -249,6 +298,10 @@ class Artifact:
     size: int | None
     index_source: InitVar[IndexedRelease | None] = None
 
+    def matches_lock(self, url: str, digest: str, size: int | None) -> bool:
+        """Match the URL, digest and any byte counts supplied by both sources."""
+        return self.url == url and self.sha256 == digest and (size is None or self.size in (size, None))
+
     def __post_init__(self, index_source: IndexedRelease | None) -> None:
         if "/" in relative_path(self.filename):
             raise ValueError("artifact requires a plain filename")
@@ -321,43 +374,65 @@ def matches_pypi_version(observed: object, requested: str) -> bool:
         return False
 
 
-def _observe_pypi_release(source: RegistryRelease, provider: SourceProvider) -> tuple[VerifiedSource, tuple[dict[str, object], ...]]:
-    """Verify artifact identities and return the uploads from that same exact-version response."""
+def _pypi_uploads(source: RegistryRelease, provider: SourceProvider) -> tuple[dict[str, object], ...]:
     data = table(
         _load_json(_source_bytes(provider, f"https://pypi.org/pypi/{source.package}/{source.version}/json"), "dependency source metadata"), "source metadata"
     )
-    artifacts = []
-    yanked = False
     info = table(data.get("info"), "PyPI package")
     if canonicalize_name(string(info.get("name"), "PyPI name")) != source.package or not matches_pypi_version(info.get("version"), source.version):
         raise ValueError("published Python package identity differs")
     uploads = data.get("urls")
     if not isinstance(uploads, list) or not uploads:
         raise ValueError("published Python release has no artifacts")
-    records = tuple(table(raw, "PyPI artifact") for raw in uploads)
-    for upload in records:
-        filename = string(upload.get("filename"), "artifact filename")
-        kind = upload.get("packagetype")
-        availability = upload.get("yanked")
-        if type(availability) is not bool or kind not in ("bdist_wheel", "sdist"):
-            raise ValueError("published Python artifact has invalid availability or an unsupported type")
-        yanked |= availability
-        parsed = parse_wheel_filename(filename) if kind == "bdist_wheel" else parse_sdist_filename(filename)
-        if parsed[0] != source.package or parsed[1] != Version(source.version):
-            raise ValueError("artifact filename identifies a different package/version")
-        size = upload.get("size")
-        if type(size) is not int:
-            raise ValueError("artifact size must be an integer")
-        artifacts.append(
-            Artifact(filename, string(upload.get("url"), "artifact URL"), string(table(upload.get("digests"), "digests").get("sha256"), "digest"), size)
-        )
-        if urlsplit(artifacts[-1].url).netloc != "files.pythonhosted.org":
-            raise ValueError("Python artifact must come from PyPI")
+    return tuple(table(raw, "PyPI artifact") for raw in uploads)
+
+
+def _pypi_artifact(source: RegistryRelease, upload: dict[str, object]) -> Artifact:
+    filename = string(upload.get("filename"), "artifact filename")
+    kind = upload.get("packagetype")
+    if type(upload.get("yanked")) is not bool or kind not in ("bdist_wheel", "sdist"):
+        raise ValueError("published Python artifact has invalid availability or an unsupported type")
+    parsed = parse_wheel_filename(filename) if kind == "bdist_wheel" else parse_sdist_filename(filename)
+    if parsed[0] != source.package or parsed[1] != Version(source.version):
+        raise ValueError("artifact filename identifies a different package/version")
+    size = upload.get("size")
+    if type(size) is not int:
+        raise ValueError("artifact size must be an integer")
+    artifact = Artifact(filename, string(upload.get("url"), "artifact URL"), string(table(upload.get("digests"), "digests").get("sha256"), "digest"), size)
+    parsed_url = urlsplit(artifact.url)
+    if parsed_url.netloc != "files.pythonhosted.org" or unquote(parsed_url.path.rsplit("/", 1)[-1]) != filename:
+        raise ValueError("Python artifact must come from PyPI with the published filename")
+    return artifact
+
+
+def _observe_pypi_release(source: RegistryRelease, provider: SourceProvider) -> tuple[VerifiedSource, tuple[dict[str, object], ...]]:
+    """Verify artifact identities and return the uploads from that same exact-version response."""
+    records = _pypi_uploads(source, provider)
+    artifacts = tuple(_pypi_artifact(source, upload) for upload in records)
     if len({item.url for item in artifacts}) != len(artifacts) or len({item.filename for item in artifacts}) != len(artifacts):
         raise ValueError("published artifacts contain duplicate identities")
-    if yanked:
+    if any(upload["yanked"] for upload in records):
         raise YankedPythonRelease("published Python artifact is yanked")
-    return _verified(source, source.version, tuple(artifacts)), records
+    return _verified(source, source.version, artifacts), records
+
+
+def published_archive(source: RegistryRelease, filename: str) -> Artifact:
+    """Observe the exact non-yanked registry file selected for a local archive check."""
+    provider = HttpSourceProvider()
+    if source.ecosystem == "cargo":
+        (artifact,) = verify_source(source, provider=provider).artifacts
+        if artifact.filename != filename:
+            raise ValueError(f"expected crates.io filename {artifact.filename}")
+        return artifact
+    records = _pypi_uploads(source, provider)
+    matches = [upload for upload in records if upload.get("filename") == filename]
+    if len(matches) != 1:
+        raise ValueError("selected filename is missing or ambiguous on PyPI")
+    upload = matches[0]
+    artifact = _pypi_artifact(source, upload)
+    if upload["yanked"] or sum(record.get("url") == artifact.url for record in records) != 1:
+        raise ValueError("selected PyPI upload is yanked or its URL is ambiguous")
+    return artifact
 
 
 def verify_source(source: Source, *, provider: SourceProvider | None = None, release: bool = False) -> VerifiedSource:

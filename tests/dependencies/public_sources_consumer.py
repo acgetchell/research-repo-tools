@@ -30,6 +30,7 @@ from unittest.mock import MagicMock, patch
 from urllib.parse import urlsplit
 
 from packaging.specifiers import SpecifierSet
+from packaging.tags import sys_tags
 from packaging.version import Version
 
 if not __package__:
@@ -1046,7 +1047,8 @@ class TestSourceWorkflows(unittest.TestCase):
         index = "https://download.pytorch.org/whl/cu134"
         cpu_index = "https://download.pytorch.org/whl/cpu"
         host = "download-r2.pytorch.org"
-        tag = "cp315-cp315-manylinux_2_28_x86_64"
+        # This fixture installs the active variant into the native interpreter.
+        tag = next(sys_tags())
         artifacts = {}
         manifest_sources = []
         indexes = []
@@ -1058,7 +1060,7 @@ class TestSourceWorkflows(unittest.TestCase):
         ):
             filename = f"torch-{release}-{tag}.whl"
             url = f"https://{host}/whl/{build}/" + filename.replace("+", "%2B")
-            payload = fixture_wheel("torch", release, tag, module=f'raise RuntimeError("{build} wheel must remain inert")\r\n'.encode())
+            payload = fixture_wheel("torch", release, str(tag), module=f'raise RuntimeError("{build} wheel must remain inert")\r\n'.encode())
             digest = hashlib.sha256(payload).hexdigest()
             artifacts[url] = payload
             self.provider.put(
@@ -1199,8 +1201,11 @@ class TestSourceWorkflows(unittest.TestCase):
             ({"files": [document["files"][0] | {"yanked": "withdrawn"}]}, "yanked"),
             ({"files": [document["files"][0] | {"url": cuda_url.replace(host, "unapproved.example")}]}, "supported registry URL"),
             ({"files": [document["files"][0] | {"filename": "torch-2.15.0+cu130-py3-none-any.whl"}]}, "no unambiguous wheels"),
-            ({"files": [document["files"][0] | {"url": cuda_url.replace("manylinux", "other")}]}, "locked Python artifact differs"),
-            ({"files": [document["files"][0] | {"filename": document["files"][0]["filename"].replace("manylinux", "other")}]}, "locked wheel filename differs"),
+            ({"files": [document["files"][0] | {"url": cuda_url.replace(tag.platform, "other")}]}, "locked Python artifact differs"),
+            (
+                {"files": [document["files"][0] | {"filename": document["files"][0]["filename"].replace(tag.platform, "other")}]},
+                "locked wheel filename differs",
+            ),
         ):
             self.provider.put(page, document | changes)
             with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, diagnostic):

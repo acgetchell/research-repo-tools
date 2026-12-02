@@ -29,6 +29,7 @@ from research_repo_tools.dependency_sources import (
     VerifiedSource,
     YankedPythonRelease,
     _observe_pypi_release,
+    locked_python_artifacts,
     matches_pypi_version,
     table,
     verify_source,
@@ -458,15 +459,15 @@ def _plan_promotion(
 
 def check_promoted_lock(plan: SourcePlan, root: Path) -> None:
     """Verify the final updater resolution still uses the attested PyPI bytes."""
-    from research_repo_tools.dependency_provenance import _artifacts
-
     name, version = plan.selection.source.package, plan.verified.version
     locked = _locked(root, name, version)
     if locked.get("source") != {"registry": INDEX}:
         raise ValueError("promoted package did not resolve to PyPI")
-    expected = {(item.url, item.sha256, item.size) for item in plan.verified.artifacts}
-    if any((item["url"], item["hash"][7:], item["size"]) not in expected for item in _artifacts(locked)):
-        raise ValueError("updated lock contains artifacts outside the verified promotion")
+    expected = {item.url: item for item in plan.verified.artifacts}
+    for item in locked_python_artifacts(locked):
+        artifact = expected.get(item["url"])
+        if artifact is None or not artifact.matches_lock(item["url"], item["hash"][7:], item.get("size")):
+            raise ValueError("updated lock contains artifacts outside the verified promotion")
 
 
 def check_promoted_installation(plan: SourcePlan, root: Path) -> None:

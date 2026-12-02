@@ -171,15 +171,17 @@ unchanged. Run setup first when adopting or changing tool declarations.
 Update launchers synchronize only `tooling` and retain installed consumer
 dependencies, so they can start before a native consumer is ready to rebuild.
 
-`just update-python-dependencies` advances exact direct `dev` pins, upgrades the
-entire lock resolution within the resulting manifest constraints, and explicitly
-synchronizes `dev`, even with `default-groups = []`. The final sync runs with
-checked managed tools so native Python builds can find Rust. Included groups
-retain their declared constraints by default. To advance the shared package pin
+`just update-python-dependencies` advances simple exact registry pins in every
+dependency group of the main project, including `build`, `audit`, and groups
+included by `dev`. It resolves them together, writes each pin back to its declaring
+group, and synchronizes `dev`, even with `default-groups = []`. When an exact pin in
+`build-system.requires` matches the package and version in the `build` group,
+the update advances both declarations together. The final sync runs
+with checked managed tools so native Python builds can find Rust. To advance the shared package pin
 in `tooling`, opt in to [automatic supplier adoption](#automatically-adopting-a-published-supplier).
 
 For a uv workspace with `inherit-rust = true` and supplier discovery disabled, the ordinary update
-resolves root `dev` pins against the shared lock and every member's constraints. Workspace members keep their
+resolves root group pins against the shared lock and every member's constraints. Workspace members keep their
 declared requirements. The installed shared package supplies the Rust channel. If the root environment
 does not include it, the updater synchronizes the root with a member that declares the supplier as a
 dependency, in a dependency group, or in an extra. Unrelated workspace members stay outside that sync.
@@ -191,7 +193,7 @@ Candidate resolution retains named uv indexes, marker-split
 package source mappings, explicit-index isolation, overrides, constraints, build
 constraints and supported native resolver/build/authentication settings. Current
 managed versions are lower bounds, including when an override selects a version.
-Runtime pins and included-group pins remain consumer-owned. Named-index
+Runtime pins and group inclusion relationships remain consumer-owned. Named-index
 credentials continue to use uv's environment/keyring configuration; they are not
 converted into requirements or printed by the updater. Relative local index
 URLs and `find-links` remain relative to the consumer project.
@@ -404,14 +406,18 @@ for superseded policies and consumer integration requirements.
 
 ### Upgrading uv and managed tools
 
-`just update-tools` upgrades uv first. `just update-uv --dry-run` shows which
-installation owns the selected executable and how the project pin would change.
-Standalone uv needs a matching receipt for self-update. Homebrew and `uv tool`
-installations upgrade through their owner. For a `uv tool` installation, the updater
-verifies the receipt, entrypoint and interpreter and retains its requirement
-constraints. Unknown owners require a manual upgrade and pin reconciliation.
+`just update` reconciles the uv pin before running the dependency recipes.
+If Homebrew has already upgraded uv, it records the installed stable version
+in `[tool.uv].required-version` and proceeds. For other external package managers
+such as WinGet, pipx, or MacPorts, upgrade uv with that manager and run
+`just update`. A matching pin needs no edit. An older external uv must reach
+the pinned version before the update can continue.
 
-An externally updated uv can run `just update` with a stale project pin.
+`just update-uv --dry-run` previews the change. When Homebrew uv matches or
+trails the project pin, the recipe runs `brew upgrade uv` after verifying ownership.
+A matching standalone or `uv tool` receipt selects the native upgrade command.
+For `uv tool`, the updater verifies the entrypoint, interpreter and retained
+requirement constraints before publishing the resulting pin.
 Other checkouts sharing that uv may also need their pins reconciled. If writing
 the pin fails after a successful upgrade, fix the cause and rerun the update.
 
@@ -455,7 +461,7 @@ update-cargo-tools:
     cargo install-update --all --locked
     uv run --locked --only-group tooling --inexact research-repo-tools deps update-tools
 
-# Advance main dev pins, then upgrade and sync all declared Python projects.
+# Advance main dependency-group pins, then upgrade and sync all declared Python projects.
 update-python-dependencies:
     uv run --locked --only-group tooling --inexact research-repo-tools deps update-python --all-projects
 ```
@@ -470,8 +476,9 @@ It does not install tools; `--dry-run` previews the pin changes.
 
 `deps check-uv` validates stable version syntax; it does not install uv or assert
 equality with a Just pin. Python pin updates preserve intentional ranges, markers,
-extras, and included-group pins. A universal resolution requiring multiple
-versions for one direct exact pin fails before changing the manifest or lock.
+extras, group includes, and exact local builds such as `engine==1.0+cpu`.
+If a group resolves multiple versions of one managed
+pin, the updater reports the ambiguity and restores the original manifest and lock.
 Even when no direct pin changes, the recipe still upgrades the full lock and
 synchronizes `dev`.
 
@@ -535,7 +542,7 @@ and previews project-pin reconciliation without upgrading or writing. The native
 owner determines the available upgrade within its retained constraints;
 `toolchain upgrade --dry-run` previews exact managed Cargo/prebuilt targets, and
 `deps update-tools --dry-run` previews verified user-tool pin reconciliation.
-Unknown ownership and missing tools fail. After a package-manager failure,
+Missing tools and externally managed uv versions below the project pin fail. After a package-manager failure,
 completed installations remain; dependent recipes stop. Repair the reported cause
 and retry. There is no transaction across managers.
 

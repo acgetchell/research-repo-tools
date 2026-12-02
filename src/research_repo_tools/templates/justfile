@@ -356,7 +356,7 @@ update-cargo-tools:
 # Update dependencies without upgrading tools, then audit every selected final lock.
 update-dependencies: update-cargo-dependencies update-python-dependencies audit
 
-# Update main dev pins, then upgrade and sync all declared Python projects.
+# Update main dependency-group pins, then upgrade and sync all declared Python projects.
 update-python-dependencies:
     if [ -n {{ quote(supplier_update) }} ]; then uv run --isolated --locked --only-group tooling research-repo-tools deps update-python --all-projects --adopt-supplier {{ quote(supplier_update) }}; else uv run --locked --only-group tooling --inexact research-repo-tools deps update-python --all-projects; fi
 

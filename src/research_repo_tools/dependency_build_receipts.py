@@ -7,16 +7,21 @@ do not establish hermeticity, reproducibility, or upstream code correctness.
 
 import hashlib
 import hmac
+import io
 import json
 import os
 import platform
 import re
 import secrets
 import sys
+import zipfile
 from dataclasses import dataclass
+from email.parser import Parser
 from pathlib import Path
 
+from packaging.tags import parse_tag, sys_tags
 from packaging.utils import parse_wheel_filename
+from packaging.version import Version
 
 from research_repo_tools._git_checkout import _in_checkout
 from research_repo_tools.dependency_build_policy import member_name, native_platform
@@ -117,6 +122,22 @@ class VerifiedBuild:
         raise TypeError("use verify_build_receipt")
 
 
+def _check_built_wheel(filename: str, data: bytes, package: str, version: str) -> None:
+    """Bind the filename and embedded wheel tags to the requested build target."""
+    name, parsed_version, _, tags = parse_wheel_filename(filename)
+    if name != package or parsed_version != Version(version):
+        raise ValueError("built wheel identity differs from the requested source")
+    if not tags.intersection(sys_tags()):
+        raise ValueError(f"{package}: source-built wheel is incompatible with the verifying Python/platform")
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        metadata = [item for item in archive.infolist() if item.filename.count("/") == 1 and item.filename.endswith(".dist-info/WHEEL")]
+        if len(metadata) != 1 or metadata[0].file_size > MAX_WHEEL_BYTES:
+            raise ValueError(f"{package}: missing, ambiguous or oversized WHEEL metadata")
+        wheel = Parser().parsestr(archive.read(metadata[0]).decode("utf-8"))
+    if tags != {tag for value in wheel.get_all("Tag", []) for tag in parse_tag(value)}:
+        raise ValueError(f"{package}: WHEEL tags differ from the source-built wheel filename")
+
+
 def _publish_build_receipt(
     root: Path, package: str, version: str, payload: dict[str, object], wheel: Path, *, build_log: bytes, directory: Path | None = None
 ) -> VerifiedBuild:
@@ -127,9 +148,7 @@ def _publish_build_receipt(
     if len(build_log) > 4 * 1024 * 1024 or digest(build_log) != payload["build_log_sha256"]:
         raise ValueError("build log differs from the receipt or exceeds its byte limit")
     data = read_regular(wheel, MAX_WHEEL_BYTES)
-    name, parsed_version, _, _ = parse_wheel_filename(wheel.name)
-    if name != package or str(parsed_version) != version:
-        raise ValueError("built wheel identity differs from the requested source")
+    _check_built_wheel(wheel.name, data, package, version)
     record = {
         "schema": SCHEMA,
         "context": context(root),
@@ -184,9 +203,6 @@ def verify_build_receipt(root: Path, package: str, version: str, source: dict[st
     filename = member_name(wheel["filename"])
     if "/" in filename:
         raise ValueError("built wheel requires a plain filename")
-    name, parsed_version, _, _ = parse_wheel_filename(filename)
-    if name != package or str(parsed_version) != version:
-        raise ValueError("built wheel identity differs from receipt")
     expected = _sha(wheel["sha256"])
     wheel_path = store / expected / filename
     if wheel_path.parent.is_symlink() or wheel_path.parent.is_junction():
@@ -194,6 +210,7 @@ def verify_build_receipt(root: Path, package: str, version: str, source: dict[st
     data = read_regular(wheel_path, MAX_WHEEL_BYTES)
     if digest(data) != expected:
         raise ValueError("retained source-build wheel differs from authenticated receipt")
+    _check_built_wheel(filename, data, package, version)
     result = object.__new__(VerifiedBuild)
     object.__setattr__(result, "wheel", wheel_path)
     object.__setattr__(result, "payload", data)
