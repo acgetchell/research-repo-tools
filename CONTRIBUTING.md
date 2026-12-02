@@ -116,9 +116,9 @@ including changelog and release recipes.
 | `just tooling-run ARGS...` | Exercise the shared exact-release/GitHub-commit wrapper |
 | `just update` | Upgrade tools and Python dependencies, synchronize dev, then audit final locks |
 | `just update-dependencies` | Run the Python dependency workflow, then audit the final lock |
-| `just update-python-dependencies` | Update direct dev pins, upgrade the full lock, and synchronize dev |
+| `just update-python-dependencies` | Update exact pins across dependency groups, upgrade the full lock, and synchronize dev |
 | `just update-tools` | Upgrade uv without repeating shell/bootstrap configuration |
-| `just update-uv [ARGS...]` | Upgrade uv through its verified owner; use `--dry-run` to preview |
+| `just update-uv [ARGS...]` | Reconcile a package-manager upgrade or upgrade uv through its verified owner. Use `--dry-run` to preview. |
 | `just update-version TAG [ARGS...]` | Synchronize release metadata before generating notes |
 | `just workflow-check` | Run actionlint and shared zizmor audits with reported authentication policy |
 
@@ -288,8 +288,8 @@ distributions. No global lazy-import mode or filter is enabled. Application bund
 must still discover the statically declared dependencies and validate their bundle;
 CPython's frozen-module checks do not prove third-party bundler support.
 
-Run `just update` to upgrade uv through its owner, reconcile its manifest pin,
-then advance exact development-tool pins through
+Run `just update` to reconcile a package-manager uv upgrade or upgrade uv through its owner,
+then advance the main project's exact dependency-group pins through
 this package's `deps update-python --all-projects` command, refresh `uv.lock` within the resulting manifest
 constraints, and sync the development environment. Both `just update` and
 `just update-dependencies` then run `just audit` against the final lock. Findings

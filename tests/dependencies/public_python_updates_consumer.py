@@ -632,6 +632,47 @@ class TestPythonUpdates(unittest.TestCase):
         self.assertEqual(rust.read_bytes(), pin)
         self.assertEqual(member.read_bytes(), member_bytes)
 
+    def test_aggregate_advances_build_and_audit_pins_on_successive_updates(self):
+        declarations = (
+            'dev=[{include-group="audit"}]\n'
+            'audit=["fixture-tool<3", "semver==3.1.1"]\n'
+            "build=['semver==3.1.1', \"fixture-tool==1.0\"] # keep\n"
+            'custom=["semver<4"]\n'
+        )
+        before = (
+            self.manifest.read_text(encoding="utf-8")
+            .replace('dev=["fixture-tool==1.0", {include-group="tooling"}]\ntooling=["fixture-tool<3"]\n', declarations)
+            .replace("\n", "\r\n")
+            .encode()
+        )
+        self.assertIn(b"'semver==3.1.1'", before)
+        self.manifest.write_bytes(before)
+        wheel(self.wheels, "semver", "3.1.1")
+        self.uv("lock")
+        wheel(self.wheels, "fixture-tool", "2.0")
+        wheel(self.wheels, "fixture-tool", "3.0")
+        wheel(self.wheels, "semver", "4.0")
+        for version in ("3.1.2", "3.1.3"):
+            wheel(self.wheels, "semver", version)
+            self.assertEqual(self.all_projects(), (0, ""))
+            expected = before.replace(b"semver==3.1.1", f"semver=={version}".encode()).replace(b"fixture-tool==1.0", b"fixture-tool==2.0")
+            self.assertEqual(self.manifest.read_bytes(), expected)
+            self.assertEqual(self.installed_version(self.project, "semver"), version)
+            locked = tomllib.loads((self.project / "uv.lock").read_bytes().decode())["package"]
+            self.assertEqual([pkg["version"] for pkg in locked if pkg["name"] == "semver"], [version])
+        self.uv("lock", "--check")
+
+    def test_aggregate_retains_explicit_local_build_while_upgrading_other_pins(self):
+        original = self.manifest.read_bytes().replace(b'tooling=["fixture-tool<3"]', b'tooling=["fixture-tool<3", "engine==1.0+cpu"]')
+        self.manifest.write_bytes(original)
+        wheel(self.wheels, "engine", "1.0+cpu")
+        wheel(self.wheels, "engine", "2.0+gpu")
+        wheel(self.wheels, "fixture-tool", "2.0")
+        self.assertEqual(self.all_projects(), (0, ""))
+        self.assertEqual(self.manifest.read_bytes(), original.replace(b"fixture-tool==1.0", b"fixture-tool==2.0"))
+        self.assertEqual(self.installed_version(self.project, "engine"), "1.0+cpu")
+        self.uv("lock", "--check")
+
     def test_all_projects_upgrade_keeps_independent_requirements_and_environments(self):
         scanner = self.independent_project()
         original = (scanner / "pyproject.toml").read_bytes()

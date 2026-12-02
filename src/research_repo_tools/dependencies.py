@@ -17,8 +17,9 @@ from packaging.version import InvalidVersion, Version
 
 from research_repo_tools import config, python_locks, python_resolution
 from research_repo_tools._diagnostics import workflow_diagnostic
-from research_repo_tools.files import preserve_files
+from research_repo_tools.files import preserve_files, replace_if_unchanged
 from research_repo_tools.process import ExecutableNotFoundError, format_exception_diagnostics, run_safe_command
+from research_repo_tools.toml_source import replace_array_strings
 
 RESOLVED_REQUIREMENT = re.compile(
     r"^(?P<name>[A-Za-z0-9][A-Za-z0-9._-]*)==(?P<version>[^;\s]+)(?:\s*;\s*.+)?$",
@@ -64,32 +65,34 @@ def _python_constraints(project: dict[str, object]) -> SpecifierSet:
     return constraints
 
 
-def _dev_pins(groups: dict[str, object]) -> list[DevPin]:
-    """Return exact simple pins while leaving every other dev requirement alone."""
-    _group_requirements(groups, "dev")  # Validate included groups before any resolver call.
-    dev = groups.get("dev")
-    if not isinstance(dev, list):
-        msg = "dependency-groups.dev must be an array"
+def _group_pins(groups: dict[str, object], group: str) -> dict[str, DevPin]:
+    """Index exact direct requirements by their original TOML string."""
+    _group_requirements(groups, group)  # Validate included groups before any resolver call.
+    entries = groups.get(group)
+    if not isinstance(entries, list):
+        msg = f"dependency-groups.{group} must be an array"
         raise TypeError(msg)
 
-    pins: list[DevPin] = []
+    pins: dict[str, DevPin] = {}
     normalized_names: set[str] = set()
-    for raw_requirement in dev:
+    for raw_requirement in entries:
         if isinstance(raw_requirement, dict):
-            continue  # Included groups retain their pins and are resolved as constraints.
+            continue  # Each declaration belongs to its own group.
         if not isinstance(raw_requirement, str):
-            msg = "dependency-groups.dev entries must be strings"
+            msg = f"dependency-groups.{group} entries must be strings"
             raise TypeError(msg)
         try:
             requirement = Requirement(raw_requirement)
         except InvalidRequirement as error:
-            msg = f"dependency-groups.dev contains an invalid requirement: {raw_requirement!r}"
+            msg = f"dependency-groups.{group} contains an invalid requirement: {raw_requirement!r}"
             raise ValueError(msg) from error
         specifiers = list(requirement.specifier)
         if requirement.extras or requirement.marker is not None or requirement.url is not None or len(specifiers) != 1:
             continue
         specifier = specifiers[0]
-        if specifier.operator != "==" or "*" in specifier.version:
+        # A local version selects a particular build. PEP 440 allows it in
+        # equality constraints, but it cannot become an ordered upgrade floor.
+        if specifier.operator != "==" or "*" in specifier.version or Version(specifier.version).local is not None:
             continue
         pin = DevPin(requirement.name, specifier.version)
         normalized = canonicalize_name(pin.name)
@@ -97,7 +100,7 @@ def _dev_pins(groups: dict[str, object]) -> list[DevPin]:
             msg = f"duplicate exact development-tool requirement: {pin.name}"
             raise ValueError(msg)
         normalized_names.add(normalized)
-        pins.append(pin)
+        pins[raw_requirement] = pin
     return pins
 
 
@@ -135,7 +138,7 @@ def parse_project(text: str, *, toolchain: config.ToolchainSettings | None = Non
     from research_repo_tools import python_baseline, python_tools
 
     project = _required_table(data, "project")
-    pins = _dev_pins(_required_table(data, "dependency-groups"))
+    pins = list(_group_pins(_required_table(data, "dependency-groups"), "dev").values())
     fixed_sources = python_resolution.fixed_source_names(text) | {canonicalize_name(name) for name in preserve}
     pins = [pin for pin in pins if canonicalize_name(pin.name) not in fixed_sources]
     if toolchain is None:
@@ -398,6 +401,68 @@ def update_dev_pins(
         return {}
     latest = resolve_latest_pins(current, requires_python, manifest.parent, uv=uv, env=env)
     return _apply_dev_pins(manifest, current, latest, uv=uv, env=env, toolchain=toolchain, preserve=preserve)
+
+
+def update_project_groups(
+    manifest: Path, *, uv: str, env: Mapping[str, str], toolchain: config.ToolchainSettings, preserve: frozenset[str] = frozenset()
+) -> dict[str, tuple[str, str]]:
+    """Advance root group pins together within the enclosing project update transaction."""
+    from research_repo_tools import python_tools
+
+    original = manifest.read_bytes()
+    text = original.decode("utf-8")
+    document = tomllib.loads(text)
+    groups = _required_table(document, "dependency-groups")
+    sources = document.get("tool", {}).get("uv", {}).get("sources", {})
+    fixed = {canonicalize_name(name) for name in preserve}
+    for name, entries in sources.items():
+        if any(
+            isinstance(entry, dict) and entry.keys() & {"git", "path", "url", "workspace"} for entry in (entries if isinstance(entries, list) else [entries])
+        ):
+            fixed.add(canonicalize_name(name))
+    if toolchain.inherit_python_tools:
+        fixed.update(python_tools.TOOLS)
+    if toolchain.inherit_python or toolchain.inherit_python_tools:
+        fixed.add(python_tools.PACKAGE)
+
+    selected = {}
+    candidate = text
+    for normalized, group in python_resolution.group_names(groups).items():
+        # The shared supplier in auxiliary groups has its own verified adoption workflow.
+        excluded = fixed if normalized == "dev" else fixed | {python_tools.PACKAGE}
+        pins = {raw: pin for raw, pin in _group_pins(groups, group).items() if canonicalize_name(pin.name) not in excluded}
+        if pins:
+            selected[group] = pins
+            candidate = replace_array_strings(candidate, "dependency-groups", group, {raw: f"{pin.name}>={pin.version}" for raw, pin in pins.items()})
+    if not selected:
+        return {}
+
+    root = manifest.parent
+    target = ["--directory", str(root), "--project", str(root)]
+    floors = candidate.encode("utf-8")
+    replace_if_unchanged(manifest, original, floors)
+    run_safe_command(uv, ["lock", "--upgrade", *target], cwd=root, env=env, timeout=UV_RESOLVE_TIMEOUT_SECONDS)
+    changes = {}
+    updated = text
+    for group, pins in selected.items():
+        result = run_safe_command(
+            uv,
+            ["export", "--frozen", "--only-group", group, "--format", "requirements-txt", "--no-hashes", "--no-annotate", "--no-header", *target],
+            cwd=root,
+            env=env,
+            timeout=UV_RESOLVE_TIMEOUT_SECONDS,
+        )
+        latest = parse_resolution(result.stdout, list(pins.values()))
+        replacements = {}
+        for (raw, old), new in zip(pins.items(), latest, strict=True):
+            if old.version != new.version:
+                replacements[raw] = f"{old.name}=={new.version}"
+                label = old.name if group == "dev" else f"{group}.{old.name}"
+                changes[label] = (old.version, new.version)
+        if replacements:
+            updated = replace_array_strings(updated, "dependency-groups", group, replacements)
+    replace_if_unchanged(manifest, floors, updated.encode("utf-8"))
+    return changes
 
 
 def _apply_dev_pins(

@@ -12,17 +12,19 @@ import os
 import re
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import tomllib
 import zipfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from email.parser import Parser
 from pathlib import Path, PurePosixPath
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from packaging.requirements import Requirement
-from packaging.tags import parse_tag
+from packaging.tags import parse_tag, sys_tags
 from packaging.utils import canonicalize_name, parse_wheel_filename
 from packaging.version import Version
 
@@ -36,8 +38,9 @@ from research_repo_tools.dependency_sources import (
     IndexedRelease,
     RegistryRelease,
     VerifiedSource,
-    locked_artifact_requirements,
     locked_index_url,
+    locked_packages,
+    locked_python_artifacts,
     matches_pypi_version,
 )
 from research_repo_tools.evidence import _load_json, deterministic_json, sha256
@@ -62,6 +65,10 @@ class DependencyIdentity:
     version: str
     source: str
     revision: str | None = None
+
+
+class _NoMatchingWheel(ValueError):
+    """The lock has no published wheel with the installed tags."""
 
 
 class _TruncatedWheel(ValueError):
@@ -149,42 +156,11 @@ def _requirements(document: dict[str, Any], name: str) -> tuple[Requirement, ...
 
 
 def _locked(root: Path, name: str, version: str) -> dict[str, Any]:
-    document = tomllib.loads((root / "uv.lock").read_text(encoding="utf-8"))
-    packages = document.get("package")
-    if not isinstance(packages, list) or any(not isinstance(item, dict) or not isinstance(item.get("name"), str) for item in packages):
-        raise ValueError("uv.lock must contain named package tables")
+    packages = locked_packages(root / "uv.lock")
     selected = [item for item in packages if canonicalize_name(item["name"]) == name]
     if len(selected) != 1 or not matches_pypi_version(selected[0].get("version"), version):
         raise ValueError(f"{name}: uv.lock has missing, ambiguous or stale identity")
     return selected[0]
-
-
-def _artifacts(locked: dict[str, Any], *, require_sdist: bool = True, index: IndexedRelease | None = None) -> tuple[dict[str, Any], ...]:
-    wheels, sdist = locked.get("wheels"), locked.get("sdist")
-    if not isinstance(wheels, list) or not wheels or (require_sdist or sdist is not None) and not isinstance(sdist, dict):
-        raise ValueError("published dependency proof requires locked wheel and sdist artifacts")
-    artifacts = (*((sdist,) if sdist is not None else ()), *wheels)
-    seen = set()
-    for artifact in artifacts:
-        if not isinstance(artifact, dict):
-            raise ValueError("locked artifact must be a table")
-        url, digest, size = artifact.get("url"), artifact.get("hash"), artifact.get("size")
-        if (
-            not isinstance(url, str)
-            or urlsplit(url).scheme != "https"
-            or urlsplit(url).netloc not in (("files.pythonhosted.org",) if index is None else index.artifact_hosts)
-            or urlsplit(url).username is not None
-            or urlsplit(url).password is not None
-            or urlsplit(url).query
-            or urlsplit(url).fragment
-            or url in seen
-            or not isinstance(digest, str)
-            or re.fullmatch(r"sha256:[0-9a-f]{64}", digest) is None
-            or ((index is None or "size" in artifact) and (type(size) is not int or size <= 0))
-        ):
-            raise ValueError(locked_artifact_requirements(index))
-        seen.add(url)
-    return artifacts
 
 
 def _installations(root: Path, name: str) -> tuple[dict[str, Any], ...]:
@@ -328,7 +304,6 @@ def _published_wheel(
     locked: dict[str, Any],
     installed: tuple[dict[str, Any], ...],
     *,
-    require_sdist: bool = True,
     limit: int = 32 * 1024 * 1024,
     scripts: Path | None = None,
     verified: VerifiedSource | None = None,
@@ -339,7 +314,7 @@ def _published_wheel(
     index = verified.source if verified is not None and isinstance(verified.source, IndexedRelease) else None
     if index is not None and locked_index_url(locked.get("source")) != index.url:
         raise ValueError(f"{name}: verified index source differs from the lock")
-    artifacts = _artifacts(locked, require_sdist=require_sdist, index=index)
+    artifacts = locked_python_artifacts(locked, index=index)
     if verified is None:
         by_url = _pypi_inventory(name, version)
     else:
@@ -350,7 +325,12 @@ def _published_wheel(
         by_url = {artifact.url: (artifact.filename, artifact.sha256, artifact.size) for artifact in verified.artifacts}
     for artifact in artifacts:
         upload = by_url.get(artifact["url"])
-        if upload is None or upload[1] != artifact["hash"][7:] or (artifact.get("size") is not None and upload[2] not in (None, artifact["size"])):
+        if (
+            upload is None
+            or upload[0] != unquote(urlsplit(artifact["url"]).path.rsplit("/", 1)[-1])
+            or upload[1] != artifact["hash"][7:]
+            or (artifact.get("size") is not None and upload[2] not in (None, artifact["size"]))
+        ):
             registry_name = index.index if index is not None else "PyPI"
             raise ValueError(f"{name}: locked artifact is missing, yanked or differs from {registry_name}")
     payloads: dict[str, bytes] = {}
@@ -359,6 +339,8 @@ def _published_wheel(
         if not isinstance(wheel, str):
             raise ValueError(f"{name}: installed WHEEL provenance is missing")
         tags = {tag for raw in Parser().parsestr(wheel).get_all("Tag", []) for tag in parse_tag(raw)}
+        if not tags.intersection(sys_tags()):
+            raise ValueError(f"{name}: installed wheel tags are incompatible with the verifying Python/platform")
         candidates = []
         for artifact in locked.get("wheels", []):
             filename = by_url[artifact["url"]][0]
@@ -367,8 +349,10 @@ def _published_wheel(
             parsed_name, parsed_version, _, parsed_tags = parse_wheel_filename(filename)
             if parsed_name == name and parsed_version == Version(version) and parsed_tags == tags:
                 candidates.append(artifact)
-        if len(candidates) != 1:
-            raise ValueError(f"{name}: installed wheel needs exactly one matching locked published artifact")
+        if not candidates:
+            raise _NoMatchingWheel(f"{name}: installed wheel needs exactly one matching locked published artifact or a configured sdist build receipt")
+        if len(candidates) > 1:
+            raise ValueError(f"{name}: expected exactly one matching locked published wheel, found {len(candidates)}")
         artifact = candidates[0]
         size = artifact.get("size", by_url[artifact["url"]][2])
         if size is not None and size > limit:
@@ -383,7 +367,7 @@ def _published_wheel(
                 raise _TruncatedWheel(name, error) from error
         payload = payloads[url]
         if len(payload) > limit or (size is not None and len(payload) != size) or hashlib.sha256(payload).hexdigest() != artifact["hash"][7:]:
-            raise ValueError("published dependency wheel bytes differ from the lock")
+            raise ValueError(f"{name}: published dependency wheel bytes differ from the lock (size or SHA-256)")
         verify_wheel_payload(name, payload, observed, scripts=scripts, limit=limit)
 
 
@@ -462,6 +446,38 @@ def _policy_identities(root: Path) -> tuple[DependencyIdentity, ...]:
     )
 
 
+def _check_build_installations(root: Path, name: str, version: str, locked: dict[str, Any], installed: tuple[dict[str, Any], ...]) -> Callable[[], None] | None:
+    """Verify a separately bootstrapped controller and retain live checks on source-built installations."""
+    from research_repo_tools.dependency_build_receipts import verify_build_receipt
+    from research_repo_tools.dependency_builds import locked_source_archive
+
+    normal = root / os.environ.get("UV_PROJECT_ENVIRONMENT", ".venv")
+    builds = [(installed[0], Path(sysconfig.get_path("scripts")))]
+    if locked.get("wheels") and not (normal.exists() and normal.samefile(sys.prefix)):
+        try:
+            _published_wheel(name, version, locked, installed[:1])
+        except _NoMatchingWheel:
+            pass  # A locked sdist may also supply the isolated runtime on this platform.
+        else:
+            builds.clear()
+    if len(installed) == 2:
+        builds.append((installed[1], normal / ("Scripts" if os.name == "nt" else "bin")))
+    if not builds:
+        return None
+    source = locked_source_archive(locked)
+
+    def check_receipt() -> None:
+        try:
+            receipt = verify_build_receipt(root, name, version, source)
+            for observed, directory in builds:
+                verify_wheel_payload(name, receipt.payload, observed, scripts=directory)
+        except (OSError, ValueError) as error:
+            raise ValueError(f"{name}: sdist build receipt or installed wheel verification failed: {error}") from error
+
+    check_receipt()
+    return check_receipt
+
+
 def check_release_dependencies(
     root: Path, *, packages: tuple[str, ...] | None = None, progress: DependencyProgress | None = None
 ) -> tuple[DependencyIdentity, ...]:
@@ -477,6 +493,7 @@ def check_release_dependencies(
 
 def _check_release_dependencies(root: Path, *, packages: tuple[str, ...] | None) -> tuple[DependencyIdentity, ...]:
     """Verify selected upstream dependencies against the effective lock, installed bytes, and published artifacts."""
+    from research_repo_tools.dependency_policy import observe_policy
     from research_repo_tools.registry import TransientRegistryError
 
     try:
@@ -499,6 +516,13 @@ def _check_release_dependencies(root: Path, *, packages: tuple[str, ...] | None)
         if not isinstance(project_name, str):
             raise ValueError("project.name must be a package name")
         original_lock = (root / "uv.lock").read_bytes()
+        policy, policy_snapshot = observe_policy(root)
+        build_packages = (
+            policy.source_builds.packages
+            if policy and policy.source_builds and any(project.ecosystem == "python" and project.directory == "." for project in policy.projects)
+            else ()
+        )
+        receipt_checks = []
         pending = []
         for name in sorted(names):
             if canonicalize_name(project_name) == name:
@@ -510,7 +534,7 @@ def _check_release_dependencies(root: Path, *, packages: tuple[str, ...] | None)
             locked = _locked(root, name, version)
             if locked.get("source") != {"registry": INDEX}:
                 raise ValueError(f"{name}: release requires uv.lock provenance from {INDEX}")
-            _artifacts(locked)
+            locked_python_artifacts(locked)
             installed = _installations(root, name)
             for observed in installed:
                 _check_installation(observed, name, version)
@@ -522,15 +546,23 @@ def _check_release_dependencies(root: Path, *, packages: tuple[str, ...] | None)
         _check_lock(root)
         for index, (name, version, locked, installed) in enumerate(pending):
             report("started", "selected runtime", checked=index, total=len(pending), detail=name)
-            _published_wheel(name, version, locked, installed)
+            if name in build_packages:
+                check_receipt = _check_build_installations(root, name, version, locked, installed)
+                if check_receipt is not None:
+                    receipt_checks.append(check_receipt)
+            else:
+                _published_wheel(name, version, locked, installed)
             report("verified", "selected runtime", checked=index + 1, total=len(pending), detail=name)
 
         def unchanged() -> None:
+            policy_snapshot.verify()
             if manifest.read_bytes() != original or (root / "uv.lock").read_bytes() != original_lock:
                 raise ValueError("dependency declarations or lock changed during verification")
             for name, _, _, installed in pending:
                 if _installations(root, name) != installed:
                     raise ValueError(f"{name}: runtime changed during verification")
+            for check in receipt_checks:
+                check()
 
         unchanged()
         retain_guard(unchanged, sha256(deterministic_json({"manifest": sha256(original), "lock": sha256(original_lock), "runtime": pending})))

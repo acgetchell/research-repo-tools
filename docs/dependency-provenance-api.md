@@ -19,14 +19,14 @@ requirements in project dependencies, extras or dependency groups. Competing
 uv constraints/overrides, conditional or multiple resolutions, direct requirements,
 and all `tool.uv.sources` overrides are rejected at release boundaries. The
 root's `uv.lock` must contain exactly one selected package from
-`https://pypi.org/simple`, with hashed wheel and sdist artifacts. Separate
+`https://pypi.org/simple`, with at least one hashed wheel or sdist. Separate
 `uv.toml` configuration is unsupported. An offline lock check verifies freshness
 without resolution, sync, downloads, or lock writes.
 
 Release proof then checks PyPI's exact-version JSON inventory and the locked
 artifact URLs, SHA-256 hashes, sizes and non-yanked status. For each executing
 or normal installation it downloads the unique locked wheel matching the
-installed WHEEL tags, verifies its size/hash, and compares each payload member
+installed WHEEL tags and compatible with the verifying interpreter, verifies its size/hash, and compares each payload member
 with the installed bytes. Missing or ambiguous distribution metadata fails.
 Any `direct_url.json` rejects a release installation, including a direct wheel
 whose version or bytes match PyPI. Absence of that file alone is insufficient.
@@ -55,8 +55,12 @@ and 512 MiB compressed/uncompressed bounds per package for the complete native
 development environment, which may include large engines such as Semgrep.
 Retained source-built wheels are bounded at 256 MiB. All checks retain a
 10,000 member/file limit.
-For individually selected tooling, custom indexes, missing wheel artifacts, or ambiguous installed wheel tags fail
-closed. Package directories are inventoried for added code, including files
+Individually selected tooling uses PyPI. For a package declared under `source-builds`,
+the normal project environment requires a current authenticated receipt linking its locked
+sdist to the installed wheel bytes. A separately bootstrapped release controller verifies its
+own matching published wheel, or uses the build receipt if the lock has no matching wheel.
+Other selected tools require a unique matching published wheel.
+Package directories are inventoried for added code, including files
 omitted from RECORD. In complete-environment checks, shared namespace files are
 verified against their owning distributions; unrecorded files still fail.
 Windows RECORD entries may use forward or backward slashes. Package directory
@@ -145,7 +149,13 @@ installed-byte release gate; it does not replace it or assert scientific validit
 The action `.github/actions/run-tooling` and exported `python-bootstrap.py` use
 this single module. See [wrapper usage](UPDATING_DEPENDENCIES.md#development-pins-and-release-dependencies).
 
-The CLI `release dependencies` exposes the release check independently.
+The CLI `deps verify-artifact PACKAGE VERSION FILE` verifies one local archive against
+its exact registry filename, non-yanked status, lock entry, size and SHA-256.
+It reads `uv.lock` for a PyPI wheel or sdist and `Cargo.lock` for a crates.io archive.
+Wheel tags may identify any platform for this archive-only operation. The verifier hashes the file
+without extracting it or running package code. Release workflows enforce their configured asset and attestation requirements.
+
+The CLI `release dependencies` exposes the installed-runtime release check independently.
 Configured checks run at pre-tag `release evidence` creation/verification,
 candidate acceptance and approval revalidation, asset preflight/revalidation/upload,
 and reviewed release gate/publication/verification. Checkout-taking APIs inspect

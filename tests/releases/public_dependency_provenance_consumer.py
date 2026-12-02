@@ -9,6 +9,7 @@ import os
 import socket
 import subprocess
 import sys
+import tarfile
 import tempfile
 import tomllib
 import unittest
@@ -146,6 +147,115 @@ class TestDependencyProvenance(unittest.TestCase):
         with contextlib.redirect_stdout(output):
             self.assertEqual(cli.main(["--root", str(self.root), "release", "dependencies"]), 0)
         self.assertIn("Verified 1 published", output.getvalue())
+
+    def run_cli(self, *arguments, expected=0):
+        with contextlib.redirect_stdout(io.StringIO()) as output, contextlib.redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(cli.main(["--root", str(self.root), *arguments]), expected, errors.getvalue())
+        return (output if expected == 0 else errors).getvalue()
+
+    def test_wheel_only_installed_runtime_and_sdist_only_without_receipt(self):
+        wheel, sdist = self.inventory["urls"]
+        lock = self.root / "uv.lock"
+        lock.write_bytes(self.lock.replace(next(line for line in self.lock.splitlines() if line.startswith("sdist=")), "").encode())
+        self.inventory["urls"] = [wheel]
+        self.assertIn("Verified 1 published", self.run_cli("release", "dependencies"))
+        lock.write_bytes(self.lock.split("wheels=")[0].encode())
+        self.inventory["urls"] = [sdist]
+        self.assertIn("sdist build receipt", self.run_cli("release", "dependencies", expected=1))
+
+    def test_incompatible_installed_wheel_tags_cannot_select_a_foreign_wheel(self):
+        foreign = "cp39-cp39-unknown_platform"
+        filename = WHEEL.replace("py3-none-any", foreign)
+        wheel = self.installed / DIST / "WHEEL"
+        self.contents[f"{DIST}/WHEEL"] = wheel.read_bytes().replace(b"py3-none-any", foreign.encode())
+        wheel.write_bytes(self.contents[f"{DIST}/WHEEL"])
+        path = self.root / filename
+        with zipfile.ZipFile(path, "w") as archive:
+            for name, data in self.contents.items():
+                archive.writestr(name, data)
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        size = path.stat().st_size
+        lock = self.lock.replace(WHEEL, filename).replace(self.digest, digest).replace(f"size={len(self.wheel)}", f"size={size}")
+        (self.root / "uv.lock").write_bytes(lock.encode())
+        self.inventory["urls"][0].update(filename=filename, url=FILE_URL + filename, digests={"sha256": digest}, size=size)
+        self.assertIn(digest, self.run_cli("deps", "verify-artifact", PACKAGE, VERSION, filename))
+        self.assertIn("incompatible", self.run_cli("release", "dependencies", expected=1))
+
+    def test_selected_archives_authenticate_bytes_and_require_unique_evidence(self):
+        archive = io.BytesIO()
+        with tarfile.open(fileobj=archive, mode="w:gz") as tar:
+            contents = b'raise RuntimeError("archive verification must never run setup.py")\n'
+            member = tarfile.TarInfo(f"{PACKAGE}-{VERSION}/setup.py")
+            member.size = len(contents)
+            tar.addfile(member, io.BytesIO(contents))
+        sdist = self.inventory["urls"][1]["filename"]
+        self.assertIn("regular file", self.run_cli("deps", "verify-artifact", PACKAGE, VERSION, sdist, expected=1))
+        self.source_lookup.assert_not_called()
+        for kind, filename, payload in (
+            ("wheel", WHEEL, self.wheel),
+            ("sdist", sdist, archive.getvalue()),
+            ("crate", f"{PACKAGE}-{VERSION}.crate", archive.getvalue()),
+        ):
+            with self.subTest(kind=kind):
+                path = self.root / filename
+                path.write_bytes(payload)
+                digest = hashlib.sha256(payload).hexdigest()
+                release: dict[str, Any]
+                if kind == "crate":
+                    api = f"https://crates.io/api/v1/crates/{PACKAGE}/{VERSION}"
+                    release = {"version": {"crate": PACKAGE, "num": VERSION, "crate_size": len(payload), "checksum": digest, "yanked": False}}
+                    lock = self.root / "Cargo.lock"
+                    entry = f'[[package]]\nname="{PACKAGE}"\nversion="{VERSION}"\nsource="registry+https://github.com/rust-lang/crates.io-index"\nchecksum="{digest}"\n'
+                else:
+                    api = f"https://pypi.org/pypi/{PACKAGE}/{VERSION}/json"
+                    upload = dict(self.inventory["urls"][0 if kind == "wheel" else 1], size=len(payload), digests={"sha256": digest})
+                    release = {"info": self.inventory["info"], "urls": [upload]}
+                    lock = self.root / "uv.lock"
+                    record = f'{{url="{FILE_URL}{filename}",hash="sha256:{digest}"}}'
+                    entry = self.lock.split("sdist=")[0] + (f"wheels=[{record}]\n" if kind == "wheel" else f"sdist={record}\nwheels=[]\n")
+                lock.write_bytes(entry.encode())
+                self.source_lookup.side_effect = lambda url: json.dumps(release).encode() if url == api else self.fail(f"unexpected GET {url}")
+                args = ("deps", "verify-artifact", PACKAGE, VERSION, filename)
+                self.assertIn(digest, self.run_cli(*args))
+                if kind != "crate":
+                    upload = release["urls"][0]
+                    sibling = self.inventory["urls"][1 if kind == "wheel" else 0]
+                    release["urls"].append(sibling | {"yanked": True})
+                    both = self.lock
+                    if kind == "sdist":
+                        both = both.replace("b" * 64, digest).replace("size=10}", f"size={len(payload)}}}")
+                    lock.write_bytes(both.encode())
+                    self.assertIn(digest, self.run_cli(*args))
+                    release["urls"].append(upload)
+                    self.assertIn("ambiguous", self.run_cli(*args, expected=1))
+                    release["urls"].pop()
+                    upload["yanked"] = True
+                    self.assertIn("yanked", self.run_cli(*args, expected=1))
+                    upload["yanked"] = False
+                registry_host = "github.com/rust-lang/crates.io-index" if kind == "crate" else "pypi.org/simple"
+                lock.write_bytes(entry.replace(registry_host, "example.invalid").encode())
+                self.assertIn("registry", self.run_cli(*args, expected=1))
+                lock.write_bytes(entry.encode())
+                path.write_bytes(bytes([payload[0] ^ 1]) + payload[1:])
+                failure = self.run_cli(*args, expected=1)
+                self.assertIn(f"{PACKAGE} {VERSION} {kind} {filename}", failure)
+                self.assertIn("archive SHA-256", failure)
+                path.write_bytes(payload[:-1])
+                self.assertIn("byte size", self.run_cli(*args, expected=1))
+                path.write_bytes(payload)
+                duplicate = entry + entry[entry.index("[[package]]") :]
+                for broken in (entry.replace(PACKAGE, "another"), entry.replace(VERSION, "1.0.0"), duplicate):
+                    lock.write_bytes(broken.encode())
+                    self.assertIn("missing or ambiguous", self.run_cli(*args, expected=1))
+                lock.write_bytes(entry.replace(digest, "0" * 64).encode())
+                self.assertIn("SHA-256", self.run_cli(*args, expected=1))
+                lock.write_bytes(entry.encode())
+                if kind == "crate":
+                    release["version"]["crate"] = "different"
+                else:
+                    release["info"] = {"name": "different", "version": VERSION}
+                self.assertIn("identity differs", self.run_cli(*args, expected=1))
+                self.command.assert_not_called()
 
     def test_equivalent_python_pins_retain_one_locked_identity(self):
         manifest = self.manifest.replace("==0.2.6", "==0.2.6.0.0").replace("[tool.uv]", 'tools=["research-repo-tools==0.2.6"]\n[tool.uv]')
