@@ -289,14 +289,14 @@ must still discover the statically declared dependencies and validate their bund
 CPython's frozen-module checks do not prove third-party bundler support.
 
 Run `just update` to reconcile a package-manager uv upgrade or upgrade uv through its owner,
-then advance the main project's exact dependency-group pins through
+then advance the main project's exact dependency-group pins, including build and audit tools, through
 this package's `deps update-python --all-projects` command, refresh `uv.lock` within the resulting manifest
 constraints, and sync the development environment. Both `just update` and
 `just update-dependencies` then run `just audit` against the final lock. Findings
 or scanner errors make the update command fail; the audit leaves the updated
 manifest and lock available for review. Review those changes, then validate them
-with `just ci`. Exact runtime, build,
-and audit pins remain unchanged by this recipe. Ruff, ty, and pytest are pinned
+with `just ci`. The recipe preserves exact runtime pins in `project.dependencies`.
+Ruff, ty, and pytest are pinned
 once in the published `python-tools` extra; the maintainer dev group selects that
 extra through a self dependency. Advance those three pins deliberately together
 for a tested shared release, refresh the lock, and validate with `just ci`.
