@@ -54,7 +54,8 @@ to identify the workload in `inputs`. For each arm the tool appends the case ID
 and a JSON array containing the benchmark command to the control command. The
 consumer's control must exercise that workload, verify the expected scientific
 result, and write its stable nonempty result to stdout. A nonzero exit or
-different output invalidates the session.
+different output invalidates the session. Keep subprocesses in their inherited
+process group or Windows job so a timeout stops the entire workload before retry.
 
 ## Acquire and score
 

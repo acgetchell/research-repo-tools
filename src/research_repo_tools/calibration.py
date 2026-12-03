@@ -13,6 +13,7 @@ from pathlib import Path
 
 from packaging.utils import canonicalize_name
 
+from research_repo_tools._calibration_process import capture
 from research_repo_tools.calibration_analysis import references_verified, report, results
 from research_repo_tools.calibration_plan import Study, parse
 from research_repo_tools.command_timing import _file
@@ -22,7 +23,7 @@ from research_repo_tools.dependency_sources import locked_packages
 from research_repo_tools.evidence import _load_json, _object, deterministic_json, sha256
 from research_repo_tools.host_metadata import capture_host, serialize_host
 from research_repo_tools.measurement_checkpoints import open_checkpoint
-from research_repo_tools.process import resolve_executable, run_command_bytes
+from research_repo_tools.process import resolve_executable
 from research_repo_tools.publication import _path
 
 SCHEMA = "research-repo-tools/criterion-calibration/v1"
@@ -58,14 +59,10 @@ def _inputs(root: Path, study: Study, env: dict[str, str]) -> dict[str, object]:
     return {"executables": executables, "inputs": {name: _file(_path(root, name)) for name in study.inputs}}
 
 
-def _run(root: Path, argv: tuple[str, ...], env: dict[str, str], timeout: float) -> bytes:
-    return run_command_bytes(argv[0], argv[1:], cwd=root, env=env, timeout=timeout, input=b"").stdout
-
-
 def _controls(root: Path, study: Study, env: dict[str, str]) -> dict[str, str]:
     proofs = {}
     for case in study.cases:
-        outputs = [_run(root, (*study.control, case.id, json.dumps(command)), env, study.timeout) for command in (case.baseline, case.slowdown)]
+        outputs = [capture(root, (*study.control, case.id, json.dumps(command)), env, study.timeout) for command in (case.baseline, case.slowdown)]
         if not outputs[0].strip() or outputs[0] != outputs[1]:
             raise ValueError(f"calibration control did not preserve the result for {case.id}")
         proofs[case.id] = base64.b64encode(outputs[0]).decode("ascii")
@@ -80,7 +77,7 @@ def _collect(root: Path, study: Study, session: str, env: dict[str, str]) -> lis
             with tempfile.TemporaryDirectory(prefix="criterion-calibration-") as temporary:
                 started = datetime.now(UTC).isoformat()
                 start = time.perf_counter_ns()
-                _run(root, argv, env | {"CRITERION_HOME": temporary}, study.timeout)
+                capture(root, argv, env | {"CRITERION_HOME": temporary}, study.timeout)
                 elapsed = time.perf_counter_ns() - start
                 sample = collect_complete_sample(Path(temporary), "new", study.policy(pair.case))
             observations.append(
@@ -120,7 +117,7 @@ def calibrate(root: Path, configuration: str, checkpoint: str, *, session: str |
             raise ValueError("calibration plan or supplier differs from checkpoint")
     else:
         inputs = _inputs(root, study, env)
-        version = _run(root, study.toolchain, env, study.timeout)
+        version = capture(root, study.toolchain, env, study.timeout)
         if not version.strip():
             raise ValueError("toolchain probe must identify the effective toolchain")
         identity = (

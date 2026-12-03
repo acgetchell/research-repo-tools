@@ -3,10 +3,12 @@
 import hashlib
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from typing import Any, override
 
@@ -140,6 +142,31 @@ class TestCalibration(unittest.TestCase):
         self.study("--report", error="command or order differs")
         path.unlink()
         self.study("--report", error="missing earlier independent calibration session")
+
+    def test_timed_out_control_releases_its_descendant_workload(self):
+        (self.root / "worker.py").write_bytes(b"""import sqlite3, time
+from pathlib import Path
+from contextlib import closing
+with closing(sqlite3.connect("workload.db")) as owner:
+    owner.execute("BEGIN EXCLUSIVE")
+    Path("ready").touch()
+    while not Path("stop").exists():
+        time.sleep(0.02)
+""")
+        (self.root / "control.py").write_bytes(b"""import subprocess, sys
+with subprocess.Popen([sys.executable, "-I", "worker.py"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as worker:
+    worker.wait()
+""")
+        self.plan.update({"control": [sys.executable, "-I", "control.py"], "timeout": 2})
+        self.declare()
+        try:
+            self.study("--session", "reference-1", error="timed out")
+            self.assertTrue((self.root / "ready").is_file(), "workload must have acquired the database lock")
+            with closing(sqlite3.connect(self.root / "workload.db", timeout=2)) as probe:
+                probe.execute("BEGIN EXCLUSIVE")
+            self.assertFalse((self.root / "sessions/unit-reference-1.json").exists())
+        finally:
+            (self.root / "stop").touch()
 
     def test_standalone_consumer_and_undeclared_git_lock(self):
         (self.root / "pyproject.toml").unlink()
