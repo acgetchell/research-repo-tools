@@ -298,6 +298,8 @@ class TestReleaseStaging(unittest.TestCase):
                 benchmarks(settings, self.target, self.root, options)
             self.assertIn("/actions/runs/31", output.getvalue())
             read.assert_called_once_with("actions/runs/31", repository=self.target.repository)
+            with self.assertRaisesRegex(ValueError, "differs from the selected run"):
+                benchmarks(settings, self.target, self.root, options, recover_run=32)
             with patch.dict(run, run_attempt=2), self.assertRaisesRegex(ValueError, "differs from the original"):
                 benchmarks(settings, self.target, self.root, options)
             with self.assertRaisesRegex(ValueError, "differs from the original"):
@@ -305,8 +307,12 @@ class TestReleaseStaging(unittest.TestCase):
             transfer.write_bytes(b'{"selected":"different"}\n')
             with self.assertRaisesRegex(ValueError, "uncertain"):
                 benchmarks(settings, self.target, self.root, options)
-            (self.root / "benchmark-dispatch.run.json").unlink()
+            receipt = self.root / "benchmark-dispatch.run.json"
             transfer.write_bytes(b'{"selected":"original"}\n')
+            receipt.write_bytes(json.dumps({"run": 31, "request_sha256": "0" * 64}).encode())
+            with self.assertRaisesRegex(ValueError, "differs from the retained request"):
+                benchmarks(settings, self.target, self.root, options)
+            receipt.unlink()
             with self.assertRaisesRegex(ValueError, "uncertain"):
                 benchmarks(settings, self.target, self.root, options)
             self.assertEqual(send.call_count, 1)
@@ -343,6 +349,19 @@ class TestReleaseStaging(unittest.TestCase):
             with patch.object(provider, "history", [provider.run, {**provider.run, "id": 102}]), self.assertRaisesRegex(ValueError, "ambiguous original"):
                 benchmarks(settings, self.target, self.root, options, recover_run=101)
             self.assertFalse(receipt.exists())
+            journal = self.root / "benchmark-dispatch.json"
+
+            def change_request_during_download(*args):
+                journal.write_bytes(request + b"\n")
+                return provider.zip
+
+            with (
+                patch("research_repo_tools.release_validation._download_zip", side_effect=change_request_during_download),
+                self.assertRaisesRegex(ValueError, "request or transfer changed"),
+            ):
+                benchmarks(settings, self.target, self.root, options, recover_run=101)
+            self.assertFalse(receipt.exists())
+            journal.write_bytes(request)
             benchmarks(settings, self.target, self.root, options, recover_run=101)
             self.assertEqual(json.loads(receipt.read_bytes()), {"run": 101, "request_sha256": hashlib.sha256(request).hexdigest()})
             benchmarks(settings, self.target, self.root, options)
@@ -462,6 +481,18 @@ with (
         provider.retain({"benchmark-dispatch.json": json.dumps(record).encode()})
         workflow("review")
         workflow("review")
+
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "requires the original reviewed transfer"):
+            publish_reviewed_release(config.load(None, checkout), TAG)
+        self.assertEqual(self.server.published, 0)
+
+        def cancel_during_download(*args):
+            provider.run["conclusion"] = "cancelled"
+            return provider.zip
+
+        with patch("research_repo_tools.release_validation._download_zip", side_effect=cancel_during_download):
+            workflow("publish", "--approve", error="benchmark run is no longer successful")
+        provider.run["conclusion"] = "success"
 
         # The verifier can change after publication has checked the final draft inventory.
         def invalidate_verifier(*args, **kwargs):

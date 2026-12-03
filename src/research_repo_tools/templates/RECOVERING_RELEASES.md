@@ -178,8 +178,10 @@ If GitHub's dispatch response was lost, preserve `benchmark-dispatch.json` in th
 Identify the original attempt from the configured benchmark workflow history at the release tag and commit.
 Restore the missing `benchmark-dispatch.run.json` with
 `just release-benchmarks "$TAG" --recover-run "$BENCHMARK_RUN_ID"`. This command checks the live run and its original inputs against the journal,
-restores the receipt, and prints the existing run URL. If multiple runs match the workflow, tag and commit,
-restore the original matching run response from an independent backup. Review and publication require the hosted input receipt and a successful verifier.
+restores the receipt, and prints the existing run URL. If multiple runs match the workflow, tag and commit, restore
+`benchmark-dispatch.run.json` from an independent backup. Its `run` field is the integer ID returned by the original dispatch.
+Its `request_sha256` field is the SHA-256 hex digest of the exact bytes of the local `benchmark-dispatch.json`.
+Review and publication check the live run, its hosted input receipt and the successful verifier.
 [Benchmark workflow receipt format](https://github.com/acgetchell/research-repo-tools/blob/main/docs/REUSING_BENCHMARKS.md#recover-a-lost-benchmark-dispatch-response)
 Once the complete transfer is retained and required checks pass, [review the draft](RELEASING.md#4-review-the-draft).
 

@@ -333,9 +333,11 @@ jq --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
 Run `just release-benchmarks "$TAG" --recover-run "$BENCHMARK_RUN_ID"` with the original numeric ID.
 It checks the repository, workflow path, event, tag, commit and attempt, and verifies the GitHub artifact's ZIP digest.
 The recorded tag, transfer and digest must match the original request. On success it restores the local receipt and prints
-the existing run URL. This recovery command sends no dispatch. If multiple runs match the workflow, tag and commit,
-restore the original run response from a trusted backup. Review and publication still require the hosted input artifact
-and the successful verifier from the original attempt.
+the existing run URL. If multiple runs match the workflow, tag and commit, restore `benchmark-dispatch.run.json` from a trusted backup.
+The receipt has two fields. `run` is the integer run ID from GitHub's original dispatch response. `request_sha256` is the lowercase
+SHA-256 hex digest of the exact bytes of the local `benchmark-dispatch.json`. If you retained the original response separately,
+you can reconstruct the receipt from that ID and the saved request. If the original ID is unknown, preserve the handoff for reconciliation.
+Review and publication authenticate the live run, hosted input artifact and successful verifier for that original attempt.
 
 ## Interrupted acquisition and limitations
 

@@ -297,6 +297,26 @@ def test_registry_cli_blocks_existing_versions_and_unavailable_evidence(consumer
         cli.run(args, settings)
 
 
+@pytest.mark.parametrize(
+    ("declaration", "diagnostic"),
+    [
+        ('benchmark-job="verify"', "benchmark-job must be a display name for a configured benchmark workflow"),
+        ('benchmark-asset="archive.tgz"\nbenchmark-workflow="verify.yml"\nbenchmark-step=""', "benchmark-step must be a display name"),
+        ('benchmark-asset="archive.tgz"\nbenchmark-workflow="subdir/verify.yml"', "benchmark workflow must be a workflow filename"),
+    ],
+)
+def test_invalid_benchmark_verifier_policy_stops_the_release_workflow(consumer, declaration, diagnostic):
+    from research_repo_tools.release_workflow import run_workflow
+
+    settings, _, _ = consumer
+    tooling = settings.root / "tooling"
+    tooling.mkdir()
+    (tooling / "release-workflow.toml").write_text(f"schema=1\n{declaration}\n", encoding="utf-8", newline="\n")
+    args = cli.parser().parse_args(["release", "workflow", "review", "v1.2.3"])
+    with pytest.raises(ValueError, match=diagnostic):
+        run_workflow(settings, args)
+
+
 def test_registry_verification_excludes_the_rendered_benchmark_from_python_distributions(consumer, monkeypatch):
     from unittest.mock import Mock
 
