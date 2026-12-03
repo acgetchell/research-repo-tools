@@ -564,10 +564,10 @@ def publish_reviewed_transfer(
         raise ValueError("reviewed release repository differs from publishing policy")
     if publishing.registry is None:
         from research_repo_tools.evidence import sha256
-        from research_repo_tools.release_workflow import _state, _verified_files
+        from research_repo_tools.release_workflow import _configuration, _state, _verified_files
 
         state = _state(config, target.tag, target.commit)
-        _, files = _verified_files(config, target.tag, state)
+        _, files = _verified_files(config, target.tag, state, _configuration(config, commit=target.commit))
         if {(name, len(data), sha256(data)) for name, data in files.items()} != {(name, size, digest) for name, _, size, digest in expected}:
             raise ValueError("original reviewed transfer differs from the configured native evidence")
     settings = replace(config, publishing=replace(publishing, require_immutable=True))

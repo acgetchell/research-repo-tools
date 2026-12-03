@@ -393,6 +393,8 @@ class TestReleaseStaging(unittest.TestCase):
         from research_repo_tools.release_backup import evidence_directory
         from research_repo_tools.release_receipts import TagPushPolicy
 
+        if os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1":
+            self.skipTest("disposable Git mutations disabled")
         checkout = self.root / "checkout"
         (checkout / "tooling").mkdir(parents=True)
         (checkout / "pyproject.toml").write_bytes(
@@ -508,12 +510,12 @@ with (
         workflow("review", error="inputs differ")
         self.assertFalse((state / "reviewed.sha256").exists())
         self.assertFalse((state / "reviewed-benchmark.json").exists())
+        policy.unlink()  # Recovery and review still use the policy in the released commit.
+        workflow("benchmarks", "--recover-run", "101")
         provider.retain({"benchmark-dispatch.json": json.dumps(record).encode()})
         workflow("review")
         workflow("review")
 
-        # The released commit still requires verification if the working policy disappears.
-        policy.unlink()
         with patch.dict(provider.run, conclusion="failure"):
             workflow("review", error="has not succeeded")
             workflow("publish", "--approve", error="has not succeeded")

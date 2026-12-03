@@ -142,7 +142,7 @@ def _digest_file(path: Path) -> str:
 
 def accept_benchmarks(settings: Config, tag: str, commit: str, selection: bytes, *, require_saved: bool) -> None:
     """Bind the configured original acquisition to the same selected native run."""
-    config = _configuration(settings)
+    config = _configuration(settings, commit=commit)
     if "benchmark-asset" not in config:
         return
     state = _state(settings, tag, commit)
@@ -208,11 +208,10 @@ def _benchmark_files(settings: Config, state: Path, name: str, tag: str) -> dict
     return {name: _read(state / archive, 256 << 20), **{item: _read(state / item, 256 << 20) for item in ("policy.json", "acceptance.json")}}
 
 
-def _verified_files(settings: Config, tag: str, state: Path) -> tuple[bytes, dict[str, bytes]]:
+def _verified_files(settings: Config, tag: str, state: Path, config: dict[str, str]) -> tuple[bytes, dict[str, bytes]]:
     """Revalidate the accepted native and benchmark files for this exact handoff."""
     from research_repo_tools.release_backup import accept_native_evidence
 
-    config = _configuration(settings)
     files: dict[str, bytes] = {}
     directory, selection = accept_native_evidence(settings, Path(config.get("native-policy", _NATIVE)), require_saved=True, collect_files=files)
     if directory != state / "evidence":
@@ -226,8 +225,8 @@ def _verified_files(settings: Config, tag: str, state: Path) -> tuple[bytes, dic
 
 
 def _collect(settings: Config, tag: str, commit: str, state: Path) -> tuple[ReleaseTarget, dict[str, bytes]]:
-    config = _configuration(settings)
-    selection, files = _verified_files(settings, tag, state)
+    config = _configuration(settings, commit=commit)
+    selection, files = _verified_files(settings, tag, state, config)
     _run(
         settings,
         "assets",
@@ -383,7 +382,7 @@ def _verify(settings: Config, target: ReleaseTarget, state: Path, *, attempts: i
     hashes = _published(settings, target, state)
     verify_publication(settings, target.tag, target=target, require_crate_asset=publishing.registry == "crates-io", attempts=attempts, interval=interval)
     if publishing.registry == "pypi":
-        template = _configuration(settings).get("benchmark-asset")
+        template = _configuration(settings, commit=target.commit).get("benchmark-asset")
         benchmark = _render_asset_name(template, publishing.package, target.tag) if template is not None else None
         distributions = {name: digest for name, digest in hashes.items() if name.endswith((".whl", ".tar.gz")) and name != benchmark}
         verify_published_distributions(publishing.package, target.tag[1:], distributions)
@@ -495,7 +494,7 @@ def run_workflow(settings: Config, args: argparse.Namespace, *, prepared: tuple[
     elif action == "verify":
         _verify(settings, target, state, attempts=args.attempts, interval=args.interval)
     elif action == "benchmarks":
-        registry_dispatch.benchmarks(settings, target, state, _configuration(settings), recover_run=args.recover_run)
+        registry_dispatch.benchmarks(settings, target, state, _configuration(settings, commit=target.commit), recover_run=args.recover_run)
     elif action == "upload":
         registry_dispatch.upload(settings, target, state, failed_run=args.failed_run)
 

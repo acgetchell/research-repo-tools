@@ -3381,6 +3381,7 @@ sys.exit(status)
             )
             with (
                 patch.dict(os.environ, {"RRT_RELEASE_ACQUISITION": str(owner)}),
+                patch("research_repo_tools.release_workflow._released_workflow_policy", return_value=(tooling / "release-workflow.toml").read_bytes()),
                 patch("research_repo_tools.release_interfaces.require_release_checkout"),
                 patch(
                     "research_repo_tools.release_publishing._api",

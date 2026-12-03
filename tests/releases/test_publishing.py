@@ -333,17 +333,35 @@ def test_released_workflow_policy_rejects_links_and_oversized_blobs_before_readi
     listing.assert_called_once()
 
 
+def test_staging_uses_the_released_asset_policy_with_a_local_only_benchmark(consumer, monkeypatch):
+    from research_repo_tools import release_workflow
+
+    settings, _, _ = consumer
+    tooling = settings.root / "tooling"
+    tooling.mkdir()
+    (tooling / "release-workflow.toml").write_bytes(b'schema=1\nbenchmark-asset="local.tgz"\nbenchmark-workflow="local.yml"\n')
+    state = settings.root / "handoff"
+    target = assets.ReleaseTarget("example/project", "v1.2.3", 9, SHA)
+
+    def native_evidence(settings, path, *, require_saved, collect_files):
+        collect_files["archive.whl"] = b"native artifact"
+        return state / "evidence", b"selection"
+
+    monkeypatch.setattr(release_workflow, "_released_workflow_policy", lambda root, commit: None)
+    monkeypatch.setattr("research_repo_tools.release_backup.accept_native_evidence", native_evidence)
+    monkeypatch.setattr(release_workflow, "_run", lambda *args: None)
+    monkeypatch.setattr(release_workflow, "_read_target", lambda path: target)
+    assert release_workflow._collect(settings, target.tag, target.commit, state) == (target, {"archive.whl": b"native artifact"})
+
+
 def test_registry_verification_excludes_the_rendered_benchmark_from_python_distributions(consumer, monkeypatch):
     from unittest.mock import Mock
 
     from research_repo_tools import registry, release_workflow
 
     settings, _, _ = consumer
-    tooling = settings.root / "tooling"
-    tooling.mkdir()
-    (tooling / "release-workflow.toml").write_bytes(
-        b'schema=1\nbenchmark-asset="{package}-{version}-benchmarks.tar.gz"\nbenchmark-workflow="release-benchmarks.yml"\n'
-    )
+    policy = b'schema=1\nbenchmark-asset="{package}-{version}-benchmarks.tar.gz"\nbenchmark-workflow="release-benchmarks.yml"\n'
+    monkeypatch.setattr(release_workflow, "_released_workflow_policy", lambda root, commit: policy)
     target = assets.ReleaseTarget("example/project", "v1.2.3", 9, SHA)
     distributions = {"sample-1.2.3.tar.gz": "a" * 64, "sample-1.2.3-py3-none-any.whl": "b" * 64}
     inventory = {**distributions, "sample-1.2.3-benchmarks.tar.gz": "c" * 64}
