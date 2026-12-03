@@ -139,6 +139,11 @@ class Provider:
             }
         elif endpoint == "actions/runs/101":
             value = self.run
+        elif endpoint == (
+            f"actions/workflows/{Path(self.policy.workflow).name}/runs?event=workflow_dispatch&branch={self.target.tag}&head_sha={self.target.commit}"
+            "&per_page=100&page=1"
+        ):
+            value = {"total_count": len(self.history), "workflow_runs": self.history}
         elif endpoint.startswith("actions/workflows/7/runs?"):
             assert endpoint.startswith("actions/workflows/7/runs?per_page=100&page=")
             page = int(endpoint.rsplit("=", 1)[1])

@@ -340,10 +340,164 @@ class TestReleaseStaging(unittest.TestCase):
                 benchmarks(settings, self.target, self.root, options, recover_run=101)
             self.assertFalse(receipt.exists())
             provider.retain({"benchmark-dispatch.json": json.dumps(record).encode()})
+            with patch.object(provider, "history", [provider.run, {**provider.run, "id": 102}]), self.assertRaisesRegex(ValueError, "ambiguous original"):
+                benchmarks(settings, self.target, self.root, options, recover_run=101)
+            self.assertFalse(receipt.exists())
             benchmarks(settings, self.target, self.root, options, recover_run=101)
             self.assertEqual(json.loads(receipt.read_bytes()), {"run": 101, "request_sha256": hashlib.sha256(request).hexdigest()})
             benchmarks(settings, self.target, self.root, options)
             send.assert_called_once()
+
+    def test_review_and_publish_require_the_original_successful_benchmark(self):
+        from research_repo_tools.release_backup import evidence_directory
+        from research_repo_tools.release_receipts import TagPushPolicy
+
+        checkout = self.root / "checkout"
+        (checkout / "tooling").mkdir(parents=True)
+        (checkout / "pyproject.toml").write_bytes(
+            b'[project]\nname="sample"\nversion="1.2.3"\n[tool.research-repo-tools.publishing]\n'
+            b'registry="pypi"\npackage="sample"\nrepository="example/project"\nrequired-checks=[{name="ci",app-id=7}]\n'
+        )
+        (checkout / "tooling/release-workflow.toml").write_bytes(
+            b'schema=1\nbenchmark-asset="payload.tar.gz"\nbenchmark-workflow="benchmark.yml"\nbenchmark-job="archive"\nbenchmark-step="Check transfer"\n'
+        )
+        state = evidence_directory(checkout, REPOSITORY, TAG, SHA).parent
+        provider = Provider(TagPushPolicy(REPOSITORY, ".github/workflows/benchmark.yml", "Benchmarks", (("archive", ("Check transfer",)),)), self.target)
+        provider.run["event"] = "workflow_dispatch"
+        provider.artifact["name"] = "benchmark-dispatch-101-1"
+        self.server.release["html_url"] = f"https://github.com/{REPOSITORY}/releases/tag/untagged-test"
+        with tarfile.open(self.assets[-1], "w:gz") as archive:
+            member = tarfile.TarInfo("evidence/run.json")
+            member.size = len(PAYLOAD)
+            archive.addfile(member, io.BytesIO(PAYLOAD))
+        files = {path.name: path.read_bytes() for path in self.assets}
+        self.enterContext(patch("research_repo_tools.release_workflow._collect", return_value=(self.target, files)))
+        self.enterContext(patch("research_repo_tools.release_workflow.require_release_checkout"))
+        self.enterContext(patch("research_repo_tools.release_assets.require_release_checkout"))
+        self.enterContext(patch("research_repo_tools.release_publishing._check_release_source", return_value=SHA))
+        head = subprocess.CompletedProcess([], 0, SHA)
+        self.enterContext(patch("research_repo_tools.release_workflow.run_git_command", return_value=head))
+        self.enterContext(patch("research_repo_tools.release_publishing.run_git_command", return_value=head))
+        self.enterContext(patch("research_repo_tools.release_publishing._api", return_value={"enabled": True}))
+        self.enterContext(patch("research_repo_tools.registry_dispatch.check_upload_capacity"))
+        self.enterContext(patch("research_repo_tools.release_staging._download", side_effect=self.server.download))
+        self.enterContext(patch("research_repo_tools.registry_dispatch.api", side_effect=lambda endpoint, *, repository: provider.read(endpoint)))
+        self.enterContext(patch("research_repo_tools.release_validation._download_zip", side_effect=lambda *args: provider.zip))
+        self.enterContext(patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("unexpected benchmark acquisition")))
+        dispatch = self.enterContext(patch("research_repo_tools.registry_dispatch.run_command_bytes", side_effect=AssertionError("unexpected redispatch")))
+
+        def workflow(operation, *arguments, error=None):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as stderr:
+                status = cli.main(["--root", str(checkout), "release", "workflow", operation, TAG, *arguments])
+            self.assertEqual(status, int(error is not None), stderr.getvalue())
+            if error is not None:
+                self.assertIn(error, stderr.getvalue())
+                self.assertTrue(self.server.release["draft"])
+                self.assertEqual(self.server.published, 0)
+
+        workflow("stage", "--approve")
+        self.assertCountEqual(self.server.payloads.values(), files.values())
+        workflow("review", error="missing benchmark dispatch request")
+        # End the dispatching process with a lost response. The recovery process
+        # receives only the checkout and its on-disk handoff.
+        interrupted = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-X",
+                "utf8",
+                "-c",
+                """
+import subprocess, sys
+from unittest.mock import patch
+from research_repo_tools import cli
+with (
+    patch("research_repo_tools.release_workflow.require_release_checkout"),
+    patch("research_repo_tools.release_workflow.run_git_command", return_value=subprocess.CompletedProcess([], 0, sys.argv[2])),
+    patch("research_repo_tools.registry_dispatch.run_command_bytes", side_effect=subprocess.TimeoutExpired("gh", 30)) as send,
+):
+    status = cli.main(["--root", sys.argv[1], "release", "workflow", "benchmarks", sys.argv[3]])
+    send.assert_called_once()
+    sys.exit(status)
+""",
+                str(checkout),
+                SHA,
+                TAG,
+            ],
+            cwd=checkout,
+            capture_output=True,
+            encoding="utf-8",
+            timeout=30,
+        )
+        self.assertEqual(interrupted.returncode, 1, interrupted.stderr)
+        self.assertIn("dispatch outcome is uncertain", interrupted.stderr)
+        workflow("review", error="uncertain")
+        request = json.loads((state / "benchmark-dispatch.json").read_bytes())
+        record = {"run": "101", "attempt": "1", "inputs": request["inputs"]}
+        provider.retain({"benchmark-dispatch.json": json.dumps(record).encode()})
+        workflow("benchmarks", "--recover-run", "101")
+        workflow("benchmarks")
+        for status, conclusion in (("queued", None), ("in_progress", None), ("completed", "cancelled"), ("completed", "failure")):
+            with self.subTest(status=status, conclusion=conclusion), patch.dict(provider.run, status=status, conclusion=conclusion):
+                workflow("review", error="has not succeeded")
+        with patch.object(provider, "jobs", [*provider.jobs, *provider.jobs]):
+            workflow("review", error="ambiguous archive")
+        with patch.dict(provider.jobs[0]["steps"][0], conclusion="skipped"):
+            workflow("review", error="did not validate required step")
+        with patch.dict(provider.run, workflow_id=34):
+            workflow("review", error="configured workflow ID")
+        with patch.dict(provider.run["head_repository"], full_name="example/other"):
+            workflow("review", error="repository differs from the target")
+        with patch.object(provider, "artifacts", []):
+            workflow("review", error="no unique benchmark-dispatch")
+        # The other transfer has exactly the same archive and checksums, on a different draft.
+        other = json.loads(request["inputs"]["transfer"])
+        other["target"]["release_id"] += 1
+        serialized = json.dumps(other)
+        other_record = {**record, "inputs": {**request["inputs"], "transfer": serialized, "digest": hashlib.sha256(serialized.encode()).hexdigest()}}
+        provider.retain({"benchmark-dispatch.json": json.dumps(other_record).encode()})
+        workflow("review", error="inputs differ")
+        self.assertFalse((state / "reviewed.sha256").exists())
+        self.assertFalse((state / "reviewed-benchmark.json").exists())
+        provider.retain({"benchmark-dispatch.json": json.dumps(record).encode()})
+        workflow("review")
+        workflow("review")
+
+        # The verifier can change after publication has checked the final draft inventory.
+        def invalidate_verifier(*args, **kwargs):
+            release = revalidate_release_target(*args, **kwargs)
+            provider.run["conclusion"] = "failure"
+            return release
+
+        with patch("research_repo_tools.release_publishing.revalidate_release_target", side_effect=invalidate_verifier):
+            workflow("publish", "--approve", error="has not succeeded")
+        provider.run["conclusion"] = "success"
+        with patch.dict(provider.run, run_attempt=2):
+            workflow("publish", "--approve", error="differs from the original")
+        with patch.dict(provider.jobs[0], id=500):
+            workflow("publish", "--approve", error="differs from the original draft review")
+        original_zip, original_artifact = provider.zip, provider.artifact.copy()
+        provider.retain({"benchmark-dispatch.json": json.dumps(other_record).encode()})
+        workflow("publish", "--approve", error="inputs differ")
+        provider.zip = original_zip
+        provider.artifact.update(original_artifact)
+
+        reviewed = state / "reviewed-benchmark.json"
+        reviewed.unlink()  # A handoff approved before benchmark verification became mandatory.
+        workflow("publish", "--approve", error="original draft review")
+        workflow("review")
+
+        def publish(program, arguments, **kwargs):
+            if "PATCH" in arguments:
+                self.server.release["immutable"] = True
+            return self.server.run(program, arguments, **kwargs)
+
+        with patch("research_repo_tools.release_assets.run_command_bytes", side_effect=publish):
+            workflow("publish", "--approve")
+        self.assertEqual(self.server.published, 1)
+        self.assertTrue(self.server.release["immutable"])
+        dispatch.assert_not_called()
+        self.assertCountEqual(self.server.uploaded, files.values())
 
     def test_dispatch_can_be_retried_after_restoring_a_missing_github_cli(self):
         from research_repo_tools.process import ExecutableNotFoundError

@@ -49,15 +49,20 @@ def _configuration(settings: Config) -> dict[str, str]:
         return {}
     raw = tomllib.loads(_read(path, 65536).decode("utf-8"))
     schema = raw.pop("schema", None)
-    if (
-        type(schema) is not int
-        or schema != 1
-        or raw.keys() - {"native-policy", "draft-receipt-policy", "benchmark-asset", "benchmark-workflow", "event-policy", "registry-workflow"}
-    ):
+    labels = {"benchmark-job", "benchmark-step"}
+    paths = {"native-policy", "draft-receipt-policy", "benchmark-asset", "benchmark-workflow", "event-policy", "registry-workflow"}
+    if type(schema) is not int or schema != 1 or raw.keys() - paths - labels:
         raise ValueError("unsupported release workflow configuration")
     if ("benchmark-asset" in raw) != ("benchmark-workflow" in raw):
         raise ValueError("configure benchmark-asset and benchmark-workflow together")
-    options = {key: relative_path(value) for key, value in raw.items()}
+    options = {key: relative_path(raw[key]) for key in paths & raw.keys()}
+    for key in labels & raw.keys():
+        value = raw[key]
+        if "benchmark-workflow" not in raw or not isinstance(value, str) or not value.strip() or not value.isprintable():
+            raise ValueError(f"{key} must be a display name for a configured benchmark workflow")
+        options[key] = value
+    if "benchmark-workflow" in options and not re.fullmatch(r"[A-Za-z0-9_.-]+\.ya?ml", options["benchmark-workflow"]):
+        raise ValueError("benchmark workflow must be a workflow filename")
     if "registry-workflow" in options and not re.fullmatch(r"\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml", options["registry-workflow"]):
         raise ValueError("registry-workflow must identify a YAML file directly under .github/workflows")
     return options
@@ -332,6 +337,9 @@ def _stage_or_review(settings: Config, action: str, state: Path, target: Release
     if wording != _digest_file(state / "staged-content.sha256"):
         raise ValueError("draft title or notes changed after staging")
     receive_release_assets(settings.root, target, payload, transfer_sha256=digest, output=state / "reviewed")
+    from research_repo_tools.registry_dispatch import verify_benchmark
+
+    verify_benchmark(settings, target, payload, record_review=True)
     _retain(state / "reviewed-ci.json", reuse if reuse is not None else b"null\n")
     _retain(state / "reviewed-content.sha256", (wording + "\n").encode("ascii"))
     _retain(state / "reviewed.sha256", (digest + "\n").encode("ascii"))

@@ -321,9 +321,9 @@ shown by `just release-status`. A successful response also saves the run ID and 
 If the response was lost, keep the original request. Use the configured workflow's history and the original release commit and tag
 to identify the run. If the evidence does not distinguish it from another dispatch, stop for maintainer reconciliation.
 
-To support recovery, the consumer's benchmark workflow can retain the original workflow-dispatch inputs before measuring anything.
+The consumer's benchmark workflow must retain the original workflow-dispatch inputs for draft review, publication and recovery.
 Write the following JSON from GitHub's event and upload that file with a pinned `actions/upload-artifact` step under the name
-`benchmark-dispatch-${{ github.run_id }}-${{ github.run_attempt }}`. Retain the artifact for the release's recovery window.
+`benchmark-dispatch-${{ github.run_id }}-${{ github.run_attempt }}`. Keep the artifact available through publication and the release's recovery window.
 
 ```bash
 jq --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
@@ -333,8 +333,9 @@ jq --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
 Run `just release-benchmarks "$TAG" --recover-run "$BENCHMARK_RUN_ID"` with the original numeric ID.
 It checks the repository, workflow path, event, tag, commit and attempt, and verifies the GitHub artifact's ZIP digest.
 The recorded tag, transfer and digest must match the original request. On success it restores the local receipt and prints
-the existing run URL. This recovery command sends no dispatch. If the workflow did not retain its inputs, restore the original
-run receipt from a trusted backup if available. Otherwise preserve the request and reconcile the run before continuing.
+the existing run URL. This recovery command sends no dispatch. If multiple runs match the workflow, tag and commit,
+restore the original run response from a trusted backup. Review and publication still require the hosted input artifact
+and the successful verifier from the original attempt.
 
 ## Interrupted acquisition and limitations
 

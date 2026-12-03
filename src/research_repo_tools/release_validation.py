@@ -397,9 +397,9 @@ def _workflow_id(policy: ValidationPolicy, workflow: dict[str, Any]) -> int:
     return _workflow_identity(policy.workflow, policy.workflow_name, workflow)
 
 
-def _workflow_identity(path: str, name: str, workflow: dict[str, Any]) -> int:
+def _workflow_identity(path: str, name: str | None, workflow: dict[str, Any]) -> int:
     identifier = _integer(workflow.get("id"), "workflow ID")
-    if workflow.get("path") != path or workflow.get("name") != name or workflow.get("state") != "active":
+    if workflow.get("path") != path or (name is not None and workflow.get("name") != name) or workflow.get("state") != "active":
         raise ValueError("expected active workflow identity matching the validation policy")
     return identifier
 

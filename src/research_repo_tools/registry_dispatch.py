@@ -32,6 +32,7 @@ from research_repo_tools.release_staging import _read, verify_published_inventor
 from research_repo_tools.release_validation import (
     ValidationPolicy,
     _integer,
+    _validate_jobs,
     _workflow_identity,
     api,
     artifact_identity,
@@ -264,6 +265,40 @@ def _dispatch(settings: Config, target: ReleaseTarget, workflow: str, inputs: di
     print(f"Dispatched {workflow} for {target.tag} at https://github.com/{target.repository}/actions/runs/{run}")
 
 
+def _benchmark_inputs(target: ReleaseTarget, transfer: bytes) -> dict[str, str]:
+    return {"tag": target.tag, "transfer": transfer.decode("utf-8"), "digest": sha256(transfer)}
+
+
+def _benchmark_run(target: ReleaseTarget, workflow: str, identifier: int) -> dict[str, Any]:
+    run = _object(api(f"actions/runs/{identifier}", repository=target.repository), "original benchmark run")
+    path = f".github/workflows/{workflow}"
+    if (
+        _integer(run.get("id"), "benchmark run ID") != identifier
+        or _integer(run.get("run_attempt"), "benchmark run attempt") != 1
+        or run.get("event") != "workflow_dispatch"
+        or run.get("head_sha") != target.commit
+        or run.get("head_branch") != target.tag
+        or run.get("path") not in (path, f"{path}@{target.tag}", f"{path}@refs/tags/{target.tag}")
+        or _object(run.get("repository"), "benchmark run repository").get("full_name") != target.repository
+    ):
+        raise ValueError("benchmark workflow run differs from the original dispatch")
+    return run
+
+
+def _benchmark_request(journal: Path, target: ReleaseTarget, inputs: dict[str, str]) -> bytes:
+    request = _read(journal, 1024 * 1024)
+    if parse_release_json(request) != {"ref": target.tag, "inputs": inputs}:
+        raise ValueError(f"benchmark dispatch outcome is uncertain; reconcile the original run with the request at {journal}")
+    return request
+
+
+def _benchmark_run_id(receipt: Path, request: bytes) -> int:
+    saved = _object(parse_release_json(_read(receipt, 1024)), "benchmark dispatch receipt", {"run", "request_sha256"})
+    if saved["request_sha256"] != sha256(request):
+        raise ValueError("benchmark dispatch receipt differs from the retained request")
+    return _integer(saved["run"], "original benchmark dispatch ID")
+
+
 def benchmarks(settings: Config, target: ReleaseTarget, state: Path, config: dict[str, str], *, recover_run: int | None = None) -> None:
     if "benchmark-workflow" not in config:
         if recover_run is not None:
@@ -271,54 +306,108 @@ def benchmarks(settings: Config, target: ReleaseTarget, state: Path, config: dic
         print("This release has no benchmark attachment.")
         return
     workflow = config["benchmark-workflow"]
-    if Path(workflow).name != workflow:
-        raise ValueError("benchmark workflow must be a workflow filename")
     transfer = _read(state / "transfer.json", 1024 * 1024)
-    inputs = {"tag": target.tag, "transfer": transfer.decode(), "digest": sha256(transfer)}
+    inputs = _benchmark_inputs(target, transfer)
     journal = state / "benchmark-dispatch.json"
-    if recover_run is not None and not journal.is_file():
-        raise ValueError(f"benchmark recovery requires the original request at {journal}")
-    if journal.exists() or recover_run is not None:
-        request = _read(journal, 1024 * 1024)
-        receipt = journal.with_suffix(".run.json")
-        if parse_release_json(request) != {"ref": target.tag, "inputs": inputs}:
-            raise ValueError(f"benchmark dispatch outcome is uncertain; reconcile the original run with the request at {journal}")
-        restore = not receipt.is_file()
-        if restore:
-            if recover_run is None:
-                raise ValueError(f"benchmark dispatch outcome is uncertain; identify the original run for {journal} and use --recover-run RUN_ID")
-            identifier = _integer(recover_run, "original benchmark dispatch ID")
-        else:
-            saved = _object(parse_release_json(_read(receipt, 1024)), "benchmark dispatch receipt", {"run", "request_sha256"})
-            identifier = _integer(saved["run"], "original benchmark dispatch ID")
-            if saved["request_sha256"] != sha256(request) or recover_run not in (None, identifier):
-                raise ValueError("benchmark dispatch receipt differs from the retained request or selected run")
-        run = _object(api(f"actions/runs/{identifier}", repository=target.repository), "original benchmark run")
-        path = f".github/workflows/{workflow}"
-        if (
-            _integer(run.get("id"), "benchmark run ID") != identifier
-            or _integer(run.get("run_attempt"), "benchmark run attempt") != 1
-            or run.get("event") != "workflow_dispatch"
-            or run.get("head_sha") != target.commit
-            or run.get("head_branch") != target.tag
-            or run.get("path") not in (path, f"{path}@{target.tag}", f"{path}@refs/tags/{target.tag}")
-            or _object(run.get("repository"), "benchmark run repository").get("full_name") != target.repository
-        ):
-            raise ValueError("benchmark workflow run differs from the original dispatch")
-        if restore:
-            _recover_dispatch_receipt(target, run, inputs, kind="benchmark")
-            if _read(journal, 1024 * 1024) != request or _read(state / "transfer.json", 1024 * 1024) != transfer:
-                raise ValueError("benchmark request or transfer changed during receipt recovery")
-            _retain(receipt, deterministic_json({"run": identifier, "request_sha256": sha256(request)}))
-        print(f"Inspect the original benchmark run at https://github.com/{target.repository}/actions/runs/{identifier}")
+    receipt = journal.with_suffix(".run.json")
+    if not journal.exists():
+        if recover_run is not None or receipt.exists():
+            raise ValueError(f"benchmark recovery requires the original request at {journal}")
+        _dispatch(settings, target, workflow, inputs, journal)
         return
-    _dispatch(settings, target, workflow, inputs, journal)
+    request = _benchmark_request(journal, target, inputs)
+    if receipt.is_file():
+        identifier = _benchmark_run_id(receipt, request)
+        if recover_run not in (None, identifier):
+            raise ValueError("benchmark dispatch receipt differs from the selected run")
+        _benchmark_run(target, workflow, identifier)
+    else:
+        if recover_run is None:
+            raise ValueError(f"benchmark dispatch outcome is uncertain; identify the original run for {journal} and use --recover-run RUN_ID")
+        identifier = _integer(recover_run, "original benchmark dispatch ID")
+        run = _benchmark_run(target, workflow, identifier)
+        history = read_pages(
+            partial(api, repository=target.repository),
+            f"actions/workflows/{workflow}/runs?event=workflow_dispatch&branch={target.tag}&head_sha={target.commit}",
+            "workflow_runs",
+        )
+        if [_integer(candidate.get("id"), "benchmark run ID") for candidate in history] != [identifier]:
+            raise ValueError("ambiguous original benchmark dispatch; reconcile the workflow history or restore the original response")
+        _recover_dispatch_receipt(target, run, inputs, kind="benchmark")
+        if _read(journal, 1024 * 1024) != request or _read(state / "transfer.json", 1024 * 1024) != transfer:
+            raise ValueError("benchmark request or transfer changed during receipt recovery")
+        _retain(receipt, deterministic_json({"run": identifier, "request_sha256": sha256(request)}))
+    print(f"Inspect the original benchmark run at https://github.com/{target.repository}/actions/runs/{identifier}")
+
+
+def verify_benchmark(settings: Config, target: ReleaseTarget, transfer: bytes | None, *, record_review: bool) -> None:
+    """Bind draft approval to the original verifier and reauthenticate it before publication."""
+    from research_repo_tools.release_workflow import _state
+
+    config = _configuration(settings)
+    workflow = config.get("benchmark-workflow")
+    if workflow is None:
+        return
+    if transfer is None:
+        raise ValueError("benchmark publication requires the original reviewed transfer; use release workflow publish")
+    state = _state(settings, target.tag, target.commit)
+    inputs = _benchmark_inputs(target, transfer)
+    journal = state / "benchmark-dispatch.json"
+    if not journal.is_file():
+        raise ValueError("missing benchmark dispatch request; run just release-benchmarks for the staged transfer")
+    request = _benchmark_request(journal, target, inputs)
+    receipt = journal.with_suffix(".run.json")
+    if not receipt.is_file():
+        raise ValueError("benchmark dispatch outcome is uncertain; recover the original run with just release-benchmarks TAG --recover-run RUN_ID")
+    identifier = _benchmark_run_id(receipt, request)
+    run = _benchmark_run(target, workflow, identifier)
+    read = partial(api, repository=target.repository)
+    definition = _object(read(f"actions/workflows/{workflow}"), "configured benchmark workflow")
+    workflow_id = _workflow_identity(f".github/workflows/{workflow}", None, definition)
+    if _integer(run.get("workflow_id"), "benchmark workflow ID") != workflow_id:
+        raise ValueError("benchmark run differs from the configured workflow ID")
+    if (run.get("status"), run.get("conclusion")) != ("completed", "success"):
+        raise ValueError(f"benchmark run {identifier} attempt 1 has not succeeded ({run.get('status')}, {run.get('conclusion')})")
+    job = config.get("benchmark-job", "verify")
+    step = config.get("benchmark-step", "Verify original acquisition and full frozen acceptance")
+    jobs = read_pages(read, f"actions/runs/{identifier}/attempts/1/jobs", "jobs")
+    verified = _validate_jobs(((job, (step,)),), (), run, jobs, recovery="inspect the original benchmark verifier")
+    artifact = _dispatch_input_artifact(target, run, inputs, kind="benchmark")
+    current = _current_dispatch(target, run, "benchmark run identity changed during verification")
+    if (current.get("status"), current.get("conclusion")) != ("completed", "success"):
+        raise ValueError("benchmark run is no longer successful")
+    selection = deterministic_json(
+        {
+            "repository": target.repository,
+            "tag": target.tag,
+            "commit": target.commit,
+            "release_id": target.release_id,
+            "workflow": workflow,
+            "workflow_id": workflow_id,
+            "run": identifier,
+            "attempt": 1,
+            "job": verified[job],
+            "receipt": artifact,
+            "transfer_sha256": inputs["digest"],
+        }
+    )
+    reviewed = state / "reviewed-benchmark.json"
+    if record_review:
+        _retain(reviewed, selection)
+        print(f"Verified benchmark run {identifier} attempt 1, job {verified[job]}, for transfer {inputs['digest']}")
+    elif not reviewed.is_file() or _read(reviewed, 4096) != selection:
+        raise ValueError("benchmark verification differs from the original draft review; check the handoff and run just release-review")
 
 
 def _recover_dispatch_receipt(
     target: ReleaseTarget, run: dict[str, Any], inputs: dict[str, Any], *, kind: Literal["registry", "benchmark"] = "registry"
 ) -> dict[str, Any]:
     """Match the immutable dispatch receipt and return the original attempt's current state."""
+    _dispatch_input_artifact(target, run, inputs, kind=kind)
+    return _current_dispatch(target, run, f"{kind} dispatch identity changed during receipt recovery")
+
+
+def _dispatch_input_artifact(target: ReleaseTarget, run: dict[str, Any], inputs: dict[str, Any], *, kind: Literal["registry", "benchmark"]) -> dict[str, Any]:
     identifier = run["id"]
     if run["run_attempt"] != 1:
         raise ValueError(f"ambiguous {kind} dispatch; restoring a missing receipt requires the original attempt")
@@ -350,7 +439,7 @@ def _recover_dispatch_receipt(
         recorded = parse_release_json(_read(output / member, limit))
     if recorded != {"run": str(identifier), "attempt": "1", "inputs": inputs}:
         raise ValueError("the workflow's dispatch inputs differ from the retained request")
-    return _current_dispatch(target, run, f"{kind} dispatch identity changed during receipt recovery")
+    return artifact
 
 
 def _current_dispatch(target: ReleaseTarget, run: dict[str, Any], mismatch: str) -> dict[str, Any]:
