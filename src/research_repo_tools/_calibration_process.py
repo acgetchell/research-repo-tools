@@ -58,12 +58,24 @@ def capture(root: Path, command: tuple[str, ...], env: dict[str, str], timeout: 
 
 
 def _posix_launcher(output_fd: int, argv: list[str]) -> None:
+    from threading import Thread
+
+    def stop_on_disconnect() -> None:
+        try:
+            os.read(0, 1)
+        finally:
+            os.killpg(os.getpgrp(), signal.SIGKILL)
+
+    # EOF on stdin also covers a supervisor lost while the workload is running.
+    supervisor = Thread(target=stop_on_disconnect, daemon=True)
+    supervisor.start()
     code = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=output_fd, check=False).returncode
-    # One atomic status record. Workload stdout and stderr use separate files.
-    os.write(1, f"{code}\n".encode("ascii"))
-    sys.stdin.buffer.read(1)
-    # If the supervisor disappeared after the command exited, perform its cleanup.
-    os.killpg(os.getpgrp(), signal.SIGKILL)
+    try:
+        os.write(1, f"{code}\n".encode("ascii"))
+        supervisor.join()
+    finally:
+        # The status pipe can lose its reader before the write completes.
+        os.killpg(os.getpgrp(), signal.SIGKILL)
 
 
 def _windows_launcher(argv: list[str]) -> int:
