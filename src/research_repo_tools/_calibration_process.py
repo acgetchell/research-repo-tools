@@ -49,20 +49,7 @@ def capture(root: Path, command: tuple[str, ...], env: dict[str, str], timeout: 
                 except ProcessLookupError:
                     pass
                 launcher_code = leader.wait()
-                # The launcher can exit before its descendants release their
-                # resources. Only probe the group after reaping its leader.
-                deadline = time.monotonic() + 5
-                while True:
-                    try:
-                        os.killpg(leader.pid, 0)
-                    except ProcessLookupError:
-                        break
-                    except PermissionError:
-                        # Darwin can still see the group while only zombies remain.
-                        pass
-                    if time.monotonic() >= deadline:
-                        raise RuntimeError("calibration workload cleanup did not finish within five seconds")
-                    time.sleep(0.01)
+                _wait_for_posix_group(leader.pid)
         code = int(status) if status else launcher_code or 1
         stdout.seek(0)
         output = stdout.read()
@@ -70,6 +57,53 @@ def capture(root: Path, command: tuple[str, ...], env: dict[str, str], timeout: 
             stderr.seek(0)
             raise subprocess.CalledProcessError(code, argv, output, stderr.read())
         return output
+
+
+def _wait_for_posix_group(group: int) -> None:
+    """Wait for live members to exit, independently of who reaps their zombies."""
+    if sys.platform == "win32":
+        raise OSError("process group checks require POSIX")
+    deadline = time.monotonic() + 5
+    linux = sys.platform == "linux"
+    columns = ["-o", "pgid=", "-o", "stat="]
+    if linux:
+        columns.extend(["-o", "nlwp="])
+    while True:
+        # Only probe after reaping the leader. Never signal a recycled group.
+        try:
+            os.killpg(group, 0)
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            # Darwin can still see the group when its last member is a zombie.
+            pass
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError("calibration workload cleanup did not finish within five seconds")
+        try:
+            listing = subprocess.run(
+                ["ps", "-A", *columns],
+                env={"PATH": os.defpath, "LC_ALL": "C"},
+                capture_output=True,
+                check=True,
+                timeout=remaining,
+            )
+        except OSError, subprocess.SubprocessError:
+            # The group can still disappear before the next kernel probe.
+            pass
+        else:
+            if _only_exited_members(listing.stdout, group, linux=linux):
+                return
+        time.sleep(0.05)
+
+
+def _only_exited_members(listing: bytes, group: int, *, linux: bool) -> bool:
+    group_field = str(group).encode("ascii")
+    rows = (line.split() for line in listing.splitlines())
+    members = [row[1:] for row in rows if row[:1] == [group_field]]
+    # A Linux thread-group leader can be a zombie while another thread still
+    # owns file descriptors. Require the zombie to be the only thread.
+    return bool(members) and all(len(row) == (2 if linux else 1) and row[0].startswith(b"Z") and (not linux or row[1] == b"1") for row in members)
 
 
 def _posix_launcher(output_fd: int, argv: list[str]) -> None:

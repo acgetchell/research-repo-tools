@@ -239,6 +239,27 @@ worker.wait()
         (self.root / "uv.lock").write_bytes(b'[[package]]\nname="research-repo-tools"\nsource={git="https://github.com/example/tool"}\n')
         self.study("--report", error="exact declared, locked and installed Git supplier")
 
+    def test_posix_cleanup_accepts_an_exited_worker_before_its_parent_reaps_it(self):
+        if sys.platform == "win32":
+            self.skipTest("POSIX process group lifecycle")
+        from research_repo_tools._calibration_process import _wait_for_posix_group
+
+        with subprocess.Popen([sys.executable, "-I", "-S", "-c", "pass"], start_new_session=True) as worker:
+            exited = os.waitid(os.P_PID, worker.pid, os.WEXITED | os.WNOWAIT)
+            assert exited is not None
+            self.assertEqual(exited.si_pid, worker.pid)
+            _wait_for_posix_group(worker.pid)
+
+    def test_linux_zombie_leader_with_live_threads_keeps_group_active(self):
+        from research_repo_tools._calibration_process import _only_exited_members
+
+        other = b"123 R 3\n"
+        exited = b"456 Zs 1\n"
+        self.assertTrue(_only_exited_members(other + exited, 456, linux=True))
+        self.assertFalse(_only_exited_members(other, 456, linux=True))
+        self.assertFalse(_only_exited_members(exited + b"456 Zl 2\n", 456, linux=True))
+        self.assertFalse(_only_exited_members(exited + b"456 S 1\n", 456, linux=True))
+
     def test_family_decision_counts_sessions_and_requires_stability(self):
         from dataclasses import replace
 
