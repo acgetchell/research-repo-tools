@@ -538,6 +538,7 @@ class TestReuseConsumer(unittest.TestCase):
                 patch("research_repo_tools.release_publishing._remote_commit", return_value=RELEASE),
                 patch("research_repo_tools.release_publishing._api", read),
                 patch("research_repo_tools.release_workflow.run_git_command", return_value=subprocess.CompletedProcess([], 0, RELEASE)),
+                patch("research_repo_tools.release_workflow._released_workflow_policy", return_value=None),
                 patch("research_repo_tools.release_workflow.publish_reviewed_transfer") as publish,
                 patch("research_repo_tools.release_publishing.lookup_release", return_value=release) as lookup,
                 patch("research_repo_tools.release_validation.subprocess.run", provider.execute),
