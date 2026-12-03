@@ -747,7 +747,7 @@ def test_setup_prepares_declared_semgrep_after_sync_and_reports_failure(runtime,
         assert fake.calls[-1][1] == ["sync", "--locked", "--managed-python", "--group", "dev"]
         if failure:
             raise RuntimeError("scanner provisioning unavailable")
-        return semgrep_tool.VerifiedScanner(root / "managed-semgrep", "1.183.0")
+        return semgrep_tool.VerifiedScanner(root / "managed-semgrep", "1.188.0")
 
     monkeypatch.setattr(semgrep_tool, "verify", provision)
     assert cli.main(["--root", str(instance.plan.root), "setup"]) == int(failure)
@@ -757,7 +757,7 @@ def test_setup_prepares_declared_semgrep_after_sync_and_reports_failure(runtime,
         assert "scanner provisioning unavailable" in captured.err
         assert "Setup complete" not in captured.out
     else:
-        assert "Semgrep 1.183.0" in captured.out
+        assert "Semgrep 1.188.0" in captured.out
         assert "Setup complete" in captured.out
 
 

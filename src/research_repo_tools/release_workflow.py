@@ -25,6 +25,8 @@ __all__: list[str] = []
 
 _NATIVE = "tooling/release-evidence.toml"
 _RECEIPT = "tooling/draft-receipt.toml"
+_WORKFLOW = "tooling/release-workflow.toml"
+_WORKFLOW_LIMIT = 65536
 
 
 def _run(settings: Config, *arguments: str) -> None:
@@ -43,21 +45,43 @@ def _retain(path: Path, payload: bytes) -> None:
             raise ValueError(f"original release handoff differs at {path}") from None
 
 
-def _configuration(settings: Config) -> dict[str, str]:
-    path = settings.root / "tooling/release-workflow.toml"
-    if not path.exists():
+def _released_workflow_policy(root: Path, commit: str) -> bytes | None:
+    from research_repo_tools.source_exports import _git
+
+    # An empty successful listing proves absence. A missing commit or blob is an error.
+    entry = _git(root, "ls-tree", "--full-tree", "--format=%(objectmode) %(objecttype) %(objectsize) %(objectname)", commit, "--", _WORKFLOW)
+    if not entry:
+        return None
+    match = re.fullmatch(rb"100(?:644|755) blob ([0-9]+) ([0-9a-f]{40})\n", entry)
+    if match is None or int(match[1]) > _WORKFLOW_LIMIT:
+        raise ValueError("released workflow policy must be a regular file of at most 65536 bytes")
+    return _git(root, "cat-file", "blob", match[2].decode("ascii"))
+
+
+def _configuration(settings: Config, *, commit: str | None = None) -> dict[str, str]:
+    if commit is None:
+        path = settings.root / _WORKFLOW
+        payload = _read(path, _WORKFLOW_LIMIT) if path.exists() else None
+    else:
+        payload = _released_workflow_policy(settings.root, commit)
+    if payload is None:
         return {}
-    raw = tomllib.loads(_read(path, 65536).decode("utf-8"))
+    raw = tomllib.loads(payload.decode("utf-8"))
     schema = raw.pop("schema", None)
-    if (
-        type(schema) is not int
-        or schema != 1
-        or raw.keys() - {"native-policy", "draft-receipt-policy", "benchmark-asset", "benchmark-workflow", "event-policy", "registry-workflow"}
-    ):
+    labels = {"benchmark-job", "benchmark-step"}
+    paths = {"native-policy", "draft-receipt-policy", "benchmark-asset", "benchmark-workflow", "event-policy", "registry-workflow"}
+    if type(schema) is not int or schema != 1 or raw.keys() - paths - labels:
         raise ValueError("unsupported release workflow configuration")
     if ("benchmark-asset" in raw) != ("benchmark-workflow" in raw):
         raise ValueError("configure benchmark-asset and benchmark-workflow together")
-    options = {key: relative_path(value) for key, value in raw.items()}
+    options = {key: relative_path(raw[key]) for key in paths & raw.keys()}
+    for key in labels & raw.keys():
+        value = raw[key]
+        if "benchmark-workflow" not in raw or not isinstance(value, str) or not value.strip() or not value.isprintable():
+            raise ValueError(f"{key} must be a display name for a configured benchmark workflow")
+        options[key] = value
+    if "benchmark-workflow" in options and not re.fullmatch(r"[A-Za-z0-9_.-]+\.ya?ml", options["benchmark-workflow"]):
+        raise ValueError("benchmark workflow must be a workflow filename")
     if "registry-workflow" in options and not re.fullmatch(r"\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml", options["registry-workflow"]):
         raise ValueError("registry-workflow must identify a YAML file directly under .github/workflows")
     return options
@@ -118,7 +142,7 @@ def _digest_file(path: Path) -> str:
 
 def accept_benchmarks(settings: Config, tag: str, commit: str, selection: bytes, *, require_saved: bool) -> None:
     """Bind the configured original acquisition to the same selected native run."""
-    config = _configuration(settings)
+    config = _configuration(settings, commit=commit)
     if "benchmark-asset" not in config:
         return
     state = _state(settings, tag, commit)
@@ -184,11 +208,10 @@ def _benchmark_files(settings: Config, state: Path, name: str, tag: str) -> dict
     return {name: _read(state / archive, 256 << 20), **{item: _read(state / item, 256 << 20) for item in ("policy.json", "acceptance.json")}}
 
 
-def _verified_files(settings: Config, tag: str, state: Path) -> tuple[bytes, dict[str, bytes]]:
+def _verified_files(settings: Config, tag: str, state: Path, config: dict[str, str]) -> tuple[bytes, dict[str, bytes]]:
     """Revalidate the accepted native and benchmark files for this exact handoff."""
     from research_repo_tools.release_backup import accept_native_evidence
 
-    config = _configuration(settings)
     files: dict[str, bytes] = {}
     directory, selection = accept_native_evidence(settings, Path(config.get("native-policy", _NATIVE)), require_saved=True, collect_files=files)
     if directory != state / "evidence":
@@ -202,8 +225,8 @@ def _verified_files(settings: Config, tag: str, state: Path) -> tuple[bytes, dic
 
 
 def _collect(settings: Config, tag: str, commit: str, state: Path) -> tuple[ReleaseTarget, dict[str, bytes]]:
-    config = _configuration(settings)
-    selection, files = _verified_files(settings, tag, state)
+    config = _configuration(settings, commit=commit)
+    selection, files = _verified_files(settings, tag, state, config)
     _run(
         settings,
         "assets",
@@ -332,6 +355,9 @@ def _stage_or_review(settings: Config, action: str, state: Path, target: Release
     if wording != _digest_file(state / "staged-content.sha256"):
         raise ValueError("draft title or notes changed after staging")
     receive_release_assets(settings.root, target, payload, transfer_sha256=digest, output=state / "reviewed")
+    from research_repo_tools.registry_dispatch import verify_benchmark
+
+    verify_benchmark(settings, target, payload, record_review=True)
     _retain(state / "reviewed-ci.json", reuse if reuse is not None else b"null\n")
     _retain(state / "reviewed-content.sha256", (wording + "\n").encode("ascii"))
     _retain(state / "reviewed.sha256", (digest + "\n").encode("ascii"))
@@ -356,7 +382,7 @@ def _verify(settings: Config, target: ReleaseTarget, state: Path, *, attempts: i
     hashes = _published(settings, target, state)
     verify_publication(settings, target.tag, target=target, require_crate_asset=publishing.registry == "crates-io", attempts=attempts, interval=interval)
     if publishing.registry == "pypi":
-        template = _configuration(settings).get("benchmark-asset")
+        template = _configuration(settings, commit=target.commit).get("benchmark-asset")
         benchmark = _render_asset_name(template, publishing.package, target.tag) if template is not None else None
         distributions = {name: digest for name, digest in hashes.items() if name.endswith((".whl", ".tar.gz")) and name != benchmark}
         verify_published_distributions(publishing.package, target.tag[1:], distributions)
@@ -446,7 +472,7 @@ def run_workflow(settings: Config, args: argparse.Namespace, *, prepared: tuple[
             if reuse is not None:
                 # The packaged release-event and dispatch jobs require every check on the release commit.
                 check_release_source(settings, tag, commit=target.commit)
-            registry_dispatch.check_upload_capacity(settings, tag, state, transfer)
+            registry_dispatch.check_upload_capacity(settings, target, state, transfer)
             publish_reviewed_transfer(
                 settings, target, transfer, transfer_sha256=digest, review_sha256=_digest_file(state / "reviewed-content.sha256"), reuse_evidence=reuse
             )
@@ -468,7 +494,7 @@ def run_workflow(settings: Config, args: argparse.Namespace, *, prepared: tuple[
     elif action == "verify":
         _verify(settings, target, state, attempts=args.attempts, interval=args.interval)
     elif action == "benchmarks":
-        registry_dispatch.benchmarks(settings, target, state, _configuration(settings), recover_run=args.recover_run)
+        registry_dispatch.benchmarks(settings, target, state, _configuration(settings, commit=target.commit), recover_run=args.recover_run)
     elif action == "upload":
         registry_dispatch.upload(settings, target, state, failed_run=args.failed_run)
 

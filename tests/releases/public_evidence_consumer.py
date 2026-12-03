@@ -652,6 +652,7 @@ class TestEvidenceInterfaces(unittest.TestCase):
         from research_repo_tools import config
         from research_repo_tools.release_backup import accept_native_evidence, evidence_directory, require_tag_evidence
 
+        self.enterContext(patch("research_repo_tools.release_workflow._released_workflow_policy", return_value=None))
         policy = replace(CARGO, signing_job=SOURCE.signing_job)
         tooling = self.checkout / "tooling"
         tooling.mkdir()
@@ -1711,6 +1712,7 @@ class TestPythonDistributionEvidence(unittest.TestCase):
         from research_repo_tools import config
         from research_repo_tools.release_backup import accept_native_evidence
 
+        self.enterContext(patch("research_repo_tools.release_workflow._released_workflow_policy", return_value=None))
         checkout = self.root.resolve() / "checkout"
         tooling = checkout / "tooling"
         tooling.mkdir(parents=True)

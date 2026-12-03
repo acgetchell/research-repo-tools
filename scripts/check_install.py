@@ -274,11 +274,12 @@ def check_semgrep_update(consumer: Path, artifact: Path, version: str, uv: str, 
     consumer.mkdir()
     uv_version = run([uv, "--version"], cwd=consumer, env=env).split()[1]
     manifest = consumer / "pyproject.toml"
-    expected = "1.183.0"
+    previous, expected = "1.187.0", "1.188.0"
+    legacy_scanner = f"semgrep>={previous},<2"
     policy = (
         '[project]\nname="scanner-consumer"\nversion="0.1.0"\nrequires-python=">=3.15"\n'
         f'[dependency-groups]\ntooling=["research-repo-tools=={version}"]\n'
-        f'dev=[{{include-group="tooling"}}, "research-repo-tools[semgrep]=={version}"]\n'
+        f'dev=[{{include-group="tooling"}}, "{legacy_scanner}"]\n'
         f'[tool.uv]\npackage=false\nrequired-version="=={uv_version}"\n'
         f"override-dependencies={json.dumps(constraints)}\n"
         f'constraint-dependencies=["semgrep<={expected}"]\n'
@@ -287,20 +288,25 @@ def check_semgrep_update(consumer: Path, artifact: Path, version: str, uv: str, 
     )
     manifest.write_text(policy, encoding="utf-8", newline="\n")
     (consumer / ".python-version").write_bytes(b"3.15\n")
-    run([uv, "lock", "--upgrade-package", "semgrep==1.182.1", "--managed-python"], cwd=consumer, env=env)
+    # A direct scanner requirement can represent a lock older than the new extra allows.
+    run([uv, "lock", "--upgrade-package", f"semgrep=={previous}", "--managed-python"], cwd=consumer, env=env)
     run([uv, "sync", "--locked", "--managed-python", "--group", "dev"], cwd=consumer, env=env)
     cli = [uv, "run", "--locked", "--no-sync", "research-repo-tools"]
-    assert "Semgrep 1.182.1" in run([*cli, "semgrep", "setup"], cwd=consumer, env=env)
+    scripts = consumer / ".venv" / ("Scripts" if os.name == "nt" else "bin")
+    python = scripts / ("python.exe" if os.name == "nt" else "python")
+    assert run_isolated(python, ["-c", "from importlib.metadata import version; print(version('semgrep'))"], cwd=consumer, env=env).strip() == previous
     run([*cli, "templates", "justfile", "--output", "justfile"], cwd=consumer, env=env)
     run([uv, "run", "--locked", "--no-sync", "just", "update-python-dependencies"], cwd=consumer, env=env, capture_output=False)
     assert manifest.read_bytes() == policy.encode()
     lock = consumer / "uv.lock"
-    original_lock = lock.read_bytes()
-    locked = {package["version"] for package in tomllib.loads(original_lock.decode())["package"] if package["name"] == "semgrep"}
+    locked = {package["version"] for package in tomllib.loads(lock.read_text(encoding="utf-8"))["package"] if package["name"] == "semgrep"}
     assert locked == {expected}, locked
     assert f"Semgrep {expected}" in run([*cli, "semgrep", "setup"], cwd=consumer, env=env)
-    scripts = consumer / ".venv" / ("Scripts" if os.name == "nt" else "bin")
-    python = scripts / ("python.exe" if os.name == "nt" else "python")
+    manifest.write_text(policy.replace(legacy_scanner, f"research-repo-tools[semgrep]=={version}"), encoding="utf-8", newline="\n")
+    run([uv, "lock", "--managed-python"], cwd=consumer, env=env)
+    run([uv, "sync", "--locked", "--managed-python", "--group", "dev"], cwd=consumer, env=env)
+    assert f"Semgrep {expected}" in run([*cli, "semgrep", "setup"], cwd=consumer, env=env)
+    original_lock = lock.read_bytes()
     suite = consumer / "public_native_semgrep_consumer.py"
     suite.write_bytes((ROOT / "tests/semgrep/public_native_semgrep_consumer.py").read_bytes())
     # Semgrep can delegate to pysemgrep by name. Keep that child in this

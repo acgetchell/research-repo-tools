@@ -225,6 +225,8 @@ The event receipt binds the retained crate digest, and registry verification rep
 schema = 1
 benchmark-asset = "{package}-{version}-benchmarks.tar.gz"
 benchmark-workflow = "release-benchmarks.yml"
+benchmark-job = "verify"
+benchmark-step = "Verify original acquisition and full frozen acceptance"
 ```
 
 The optional keys `native-policy`, `draft-receipt-policy` and `event-policy` select repository-relative
@@ -232,7 +234,17 @@ policy files. Both `just release-evidence` and the tag guard use `native-policy`
 `tooling/release-evidence.toml`. An explicit policy path passed to `release evidence accept` must identify that configured file.
 The benchmark workflow receives the reviewed tag, staging transfer and digest. For package `example` at `v1.2.3`,
 the sample stages `example-1.2.3-benchmarks.tar.gz`. Use `{tag}` to include the leading `v` in the filename.
-Benchmark workflows can retain their dispatch inputs to [recover the original run receipt](REUSING_BENCHMARKS.md#recover-a-lost-benchmark-dispatch-response).
+The example shows the default verifier job and step display names. Set them to the names used by the released workflow if they differ.
+The job must verify the staged archive for the dispatched tag and transfer. The workflow must also
+[retain its original dispatch inputs](REUSING_BENCHMARKS.md#recover-a-lost-benchmark-dispatch-response).
+
+For configured benchmark releases, use `just release-review TAG` and `just release-publish TAG`.
+Review checks that the original run, job and verification step succeeded on attempt 1 and authenticates the retained inputs against the exact transfer.
+It saves the run, job and receipt artifact identities in `reviewed-benchmark.json` in the handoff directory.
+Staging, dispatch, review and publication read the benchmark policy from the released commit. Publication rechecks the live evidence against the saved selection
+immediately before publishing the draft. For a handoff reviewed by an older controller, repeat review if the original attempt succeeded and its
+hosted dispatch-input artifact is still available. Otherwise, preserve the draft and handoff for maintainer reconciliation. Rerunning the workflow
+creates a later attempt that cannot authenticate the original dispatch.
 
 Run `just release-status` to see the commit-specific handoff directory. It holds the native selection, staging journal,
 completed transfer and reviewed SHA-256. Keep it for retries. To find the default acquisition directory, replace the final

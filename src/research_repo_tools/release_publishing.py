@@ -506,7 +506,10 @@ def _publish_checked_draft(
     expected_assets: frozenset[tuple[str, int, int, str]] | None,
     reuse_evidence: bytes | None,
     verify_review: Callable[[GitHubRelease], None] | None = None,
+    transfer: bytes | None = None,
 ) -> None:
+    from research_repo_tools.registry_dispatch import verify_benchmark
+
     if expected_assets is not None and target is None:
         raise ValueError("reviewed asset publication requires its original draft target")
 
@@ -535,6 +538,7 @@ def _publish_checked_draft(
     final = revalidate_release_target(config.root, target, dependencies=config.release.published_dependencies)
     _release_assertions(config, final, tag, draft=True)
     check_inventory(final)
+    verify_benchmark(config, target, transfer, record_review=False)
     published = _publish_release(config.root, target)
     try:
         _release_assertions(config, published, tag, draft=False)
@@ -560,10 +564,10 @@ def publish_reviewed_transfer(
         raise ValueError("reviewed release repository differs from publishing policy")
     if publishing.registry is None:
         from research_repo_tools.evidence import sha256
-        from research_repo_tools.release_workflow import _state, _verified_files
+        from research_repo_tools.release_workflow import _configuration, _state, _verified_files
 
         state = _state(config, target.tag, target.commit)
-        _, files = _verified_files(config, target.tag, state)
+        _, files = _verified_files(config, target.tag, state, _configuration(config, commit=target.commit))
         if {(name, len(data), sha256(data)) for name, data in files.items()} != {(name, size, digest) for name, _, size, digest in expected}:
             raise ValueError("original reviewed transfer differs from the configured native evidence")
     settings = replace(config, publishing=replace(publishing, require_immutable=True))
@@ -576,7 +580,9 @@ def publish_reviewed_transfer(
     verify_review(observed)
     if observed.draft:
         _require_immutable_releases(config.root, target.repository)
-        _publish_checked_draft(settings, target.tag, target=target, expected_assets=expected, verify_review=verify_review, reuse_evidence=reuse_evidence)
+        _publish_checked_draft(
+            settings, target.tag, target=target, expected_assets=expected, verify_review=verify_review, reuse_evidence=reuse_evidence, transfer=transfer
+        )
     else:
         check_reviewed_release(settings, target.tag, target=target, reuse_evidence=reuse_evidence)
     try:

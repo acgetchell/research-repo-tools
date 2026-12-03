@@ -143,7 +143,8 @@ promotion attestation. The stage command captures the reviewed draft and its com
 just release-stage && just release-benchmarks "$TAG"
 ```
 
-If a benchmark workflow is configured, the benchmark command dispatches or resumes it. Wait for its verification job to pass. Keep the captured draft ID, transfer and the original handoff directory.
+If a benchmark workflow is configured, wait for its original verification job to succeed. Keep the handoff directory.
+Review and publication check that run and its retained dispatch inputs against the staged transfer.
 [Recover staging](RECOVERING_RELEASES.md#recover-staging).
 
 ### 4. Review the draft

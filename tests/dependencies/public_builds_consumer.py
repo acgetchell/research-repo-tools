@@ -5,9 +5,11 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 import unittest
 import zipfile
 from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
@@ -19,6 +21,11 @@ from types import SimpleNamespace
 from typing import override
 from unittest.mock import Mock, patch
 
+import tomli_w
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
 from research_repo_tools import _dependency_probe, dependency_build_receipts, dependency_builds, dependency_graphs, dependency_provenance, dependency_sources
 from research_repo_tools._dependency_probe import DistributionSnapshot, distribution_inventory, inspect_distribution, inspect_installation
 from research_repo_tools.dependency_artifacts import verify_python_environment
@@ -28,6 +35,7 @@ from research_repo_tools.dependency_builds import prepare_dependency_builds
 from research_repo_tools.dependency_policy import DependencyProject, load_policy, parse_policy
 from research_repo_tools.dependency_provenance import verify_wheel_payload
 from research_repo_tools.process import run_safe_command
+from tests.fixtures.wheels import fixture_wheel
 
 SOURCE_URL = "https://files.pythonhosted.org/packages/fixture/sample_pkg-1.2.3.tar.gz"
 API_URL = "https://pypi.org/pypi/sample-pkg/1.2.3/json"
@@ -52,8 +60,11 @@ def wheel_bytes(tag: str = "py3-none-any") -> bytes:
 class Provider:
     def __init__(self, source: bytes) -> None:
         self.source = source
+        self.metadata: dict[str, object] = {}
 
     def read(self, url: str) -> bytes:
+        if url in self.metadata:
+            return json.dumps(self.metadata[url]).encode("utf-8")
         if url == SOURCE_URL:
             return self.source
         if url != API_URL:
@@ -139,6 +150,97 @@ class TestSourceBuilds(unittest.TestCase):
 
         with patch.object(dependency_builds, "_build_environment", side_effect=isolated):
             return prepare_dependency_builds(self.root, provider=self.provider)
+
+    def test_source_build_with_a_verified_runtime_index_installs_only_locked_build_wheels(self) -> None:
+        index = "https://index.example/simple"
+        host = "files.example"
+        manifest = self.root / "pyproject.toml"
+        manifest.write_bytes(
+            manifest.read_bytes().replace(b'"sample-pkg==1.2.3"', b'"sample-pkg==1.2.3","accelerator==1.0"').replace(b"build=[]", b'build=["build-tool==1.0"]')
+            + f'[tool.uv.sources]\naccelerator={{index="runtime"}}\n[[tool.uv.index]]\nname="runtime"\nurl="{index}"\nexplicit=true\n'.encode()
+        )
+        policy = self.root / "dependency-sources.toml"
+        policy.write_bytes(
+            policy.read_bytes()
+            + (f'[[projects.python.index-sources]]\npackage="accelerator"\nversion="1.0"\nindex="runtime"\nurl="{index}"\nartifact-hosts=["{host}"]\n').encode()
+        )
+
+        tool_filename = "build_tool-1.0-py3-none-any.whl"
+        tool = fixture_wheel("build-tool", "1.0", "py3-none-any")
+        tool_hash = hashlib.sha256(tool).hexdigest()
+        tool_url = "https://files.pythonhosted.org/packages/fixture/" + tool_filename
+        runtime_filename = "accelerator-1.0-py3-none-any.whl"
+        runtime_url = f"https://{host}/{runtime_filename}"
+        runtime_hash = hashlib.sha256(b"runtime wheel outside the build group").hexdigest()
+        lock = self.root / "uv.lock"
+        locked = tomllib.loads(lock.read_text(encoding="utf-8"))
+        locked["revision"] = 5
+        project = locked["package"][0]
+        project.update(
+            dependencies=[{"name": "accelerator"}, {"name": "sample-pkg"}],
+            metadata={
+                "requires-dist": [{"name": "accelerator", "specifier": "==1.0", "index": index}, {"name": "sample-pkg", "specifier": "==1.2.3"}],
+                "requires-dev": {"build": [{"name": "build-tool", "specifier": "==1.0"}]},
+            },
+        )
+        project["dev-dependencies"] = {"build": [{"name": "build-tool"}]}
+        for name, registry, url, digest in (("accelerator", index, runtime_url, runtime_hash), ("build-tool", "https://pypi.org/simple", tool_url, tool_hash)):
+            locked["package"].append({"name": name, "version": "1.0", "source": {"registry": registry}, "wheels": [{"url": url, "hash": f"sha256:{digest}"}]})
+        original_lock = tomli_w.dumps(locked).encode("utf-8")
+        lock.write_bytes(original_lock)
+        self.provider.metadata = {
+            f"{index}/accelerator/": {
+                "meta": {"api-version": "1.0"},
+                "name": "accelerator",
+                "files": [{"filename": runtime_filename, "url": runtime_url, "hashes": {"sha256": runtime_hash}, "yanked": False}],
+            },
+            "https://pypi.org/pypi/build-tool/1.0/json": {
+                "info": {"name": "build-tool", "version": "1.0"},
+                "urls": [
+                    {
+                        "filename": tool_filename,
+                        "url": tool_url,
+                        "size": len(tool),
+                        "digests": {"sha256": tool_hash},
+                        "yanked": False,
+                        "packagetype": "bdist_wheel",
+                    }
+                ],
+            },
+        }
+        wheelhouse = self.root.parent / "fixture wheels"
+        wheelhouse.mkdir()
+        artifact = wheelhouse / tool_filename
+        run_safe_command("uv", ["venv", "--no-config", "--no-python-downloads", "--python", sys.executable, str(self.root / ".venv")])
+
+        def local_registry(command, args, **kwargs):
+            if args[:2] == ["pip", "install"] and "--index-url" in args:
+                index_option = args.index("--index-url")
+                self.assertEqual(args[index_option + 1], "https://pypi.org/simple")
+                # Substitute only registry transport. uv handles export, wheel selection and hash validation.
+                args = [*args[:index_option], "--no-index", "--find-links", str(wheelhouse), *args[index_option + 2 :]]
+            return run_safe_command(command, args, **kwargs)
+
+        with patch.object(dependency_builds, "run_safe_command", side_effect=local_registry):
+            original_manifest = manifest.read_bytes()
+            manifest.write_bytes(original_manifest.replace(b"[tool.uv.sources]\n", b'[tool.uv.sources]\nbuild-tool={path="../unapproved"}\n'))
+            with self.assertRaisesRegex(ValueError, "release source overrides"):
+                prepare_dependency_builds(self.root, provider=self.provider)
+            self.assertFalse(self.store.exists())
+            manifest.write_bytes(original_manifest)
+            artifact.write_bytes(fixture_wheel("build-tool", "1.0", "py3-none-any", module=b"DIFFERENT = True\n"))
+            with self.assertRaises(subprocess.CalledProcessError) as failure:
+                prepare_dependency_builds(self.root, provider=self.provider)
+            self.assertIn("hash", failure.exception.stderr.lower())
+            self.assertIn(tool_hash, failure.exception.stderr)
+            self.assertFalse(self.store.exists())
+            artifact.write_bytes(tool)
+            wheels = prepare_dependency_builds(self.root, provider=self.provider)
+        self.assertEqual([wheel.read_bytes() for wheel in wheels], [self.wheel])
+        self.assertEqual(verify_build_receipt(self.root, "sample-pkg", "1.2.3", self.source).payload, self.wheel)
+        receipt = json.loads(next(self.store.glob("*.json")).read_bytes())["payload"]
+        self.assertEqual(set(receipt["tools"]["installed"]), {"build-tool"})
+        self.assertEqual(lock.read_bytes(), original_lock)
 
     def test_two_python_projects_use_independent_locks_environments_and_receipts(self) -> None:
         from research_repo_tools.cli import main

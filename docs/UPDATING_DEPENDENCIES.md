@@ -350,7 +350,16 @@ For Semgrep adoption, request the shared package's `semgrep` extra in the root
 locked dev environment and adopt its shared compatibility overrides before
 locking. Both scanner and wrapper use the common Python 3.15 baseline. The
 shared extra declares compatible stable versions and the consumer lock selects
-the exact version. Run `just update-python-dependencies` followed by the
+the exact version.
+
+When adopting RRT v0.3.6, the shared extra requires Semgrep 1.188.0 or later
+in the 1.x series. In the consumer's adoption PR, remove the former shared
+overrides for the OpenTelemetry API, SDK, OTLP HTTP exporter, and requests and
+threading instrumentation from `tool.uv.override-dependencies`. Review any
+independent constraints needed by the consumer's own telemetry code.
+Keep the manifest and refreshed lock together in the adoption PR.
+
+Run `just update-python-dependencies` followed by the
 consumer's fixture and production scan recipes to verify a scanner update. Replace
 nested `tooling/semgrep` launches with direct wrapper calls, remove redundant
 scanner projects only when they have no other consumers, and update lockfile
@@ -912,12 +921,15 @@ group = "build"
 
 Run `just release-dependency-builds` before `just release-dependencies`. The
 builder checks the published sdist against the lock, installs hash-locked build
-tools from wheels into a fresh environment, builds with automatic build dependency
+tools from PyPI wheels into a fresh environment, builds with automatic build dependency
 resolution disabled, and installs the resulting wheel. It never certifies an
 existing local installation without rebuilding it. The release gate compares
 installed files with that authenticated wheel, including supported `purelib`,
 `platlib`, environment-relative `data`, and unchanged native `scripts` relocation. Other wheel relocation
 schemes or rewritten script shebangs remain unsupported.
+
+The locked build-group export preserves the project's verified source mappings. Dependencies
+outside that group can use authorized explicit indexes, such as separate CPU and GPU runtime indexes.
 
 Backends that package downloaded executables must declare each platform's input
 under `[[source-builds.external]]`: `package`, `platform`, exact GitHub release

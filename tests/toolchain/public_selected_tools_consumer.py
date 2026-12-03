@@ -416,6 +416,9 @@ def cargo_workflow_fixture(arguments):
         # consumer suite; this fixture owns shell composition and tool selection.
         stack.enter_context(patch("research_repo_tools.dependency_provenance.check_release_dependencies", side_effect=check_dependencies))
         stack.enter_context(patch("research_repo_tools.release_publishing.run_git_command", return_value=subprocess.CompletedProcess([], 0, sha, "")))
+        workflow_file = root / "tooling/release-workflow.toml"
+        policy = workflow_file.read_bytes() if workflow_file.is_file() else None
+        stack.enter_context(patch("research_repo_tools.release_workflow._released_workflow_policy", return_value=policy))
         stack.enter_context(patch("research_repo_tools.release_publishing.require_release_checkout"))
         stack.enter_context(patch("research_repo_tools.release_publishing._remote_commit", return_value=sha))
         stack.enter_context(patch("research_repo_tools.release_publishing._api", side_effect=lambda root, repo, endpoint, **kw: remote[endpoint]))

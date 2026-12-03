@@ -218,6 +218,7 @@ def test_gate_rejects_checkout_event_lifecycle_and_package_mismatches(consumer, 
 
 def test_explicit_draft_publication_rechecks_before_one_lifecycle_mutation(consumer, monkeypatch, capsys):
     settings, _, release = consumer
+    monkeypatch.setattr("research_repo_tools.release_workflow._released_workflow_policy", lambda root, commit: None)
     monkeypatch.setattr(publishing, "lookup_release", lambda *args: replace(release, draft=True))
     commands = []
     monkeypatch.setattr(assets, "_release_by_id", lambda *args: replace(release, draft=True))
@@ -297,17 +298,70 @@ def test_registry_cli_blocks_existing_versions_and_unavailable_evidence(consumer
         cli.run(args, settings)
 
 
+@pytest.mark.parametrize(
+    ("declaration", "diagnostic"),
+    [
+        ('unknown="field"', "unsupported release workflow configuration"),
+        ('benchmark-job="verify"', "benchmark-job must be a display name for a configured benchmark workflow"),
+        ('benchmark-asset="archive.tgz"\nbenchmark-workflow="verify.yml"\nbenchmark-step=""', "benchmark-step must be a display name"),
+        ('benchmark-asset="archive.tgz"\nbenchmark-workflow="subdir/verify.yml"', "benchmark workflow must be a workflow filename"),
+    ],
+)
+def test_invalid_benchmark_verifier_policy_stops_the_release_workflow(consumer, declaration, diagnostic):
+    from research_repo_tools.release_workflow import run_workflow
+
+    settings, _, _ = consumer
+    tooling = settings.root / "tooling"
+    tooling.mkdir()
+    (tooling / "release-workflow.toml").write_text(f"schema=1\n{declaration}\n", encoding="utf-8", newline="\n")
+    args = cli.parser().parse_args(["release", "workflow", "review", "v1.2.3"])
+    with pytest.raises(ValueError, match=diagnostic):
+        run_workflow(settings, args)
+
+
+@pytest.mark.parametrize("mode,size", [(b"120000", 5), (b"100644", 65537)])
+def test_released_workflow_policy_rejects_links_and_oversized_blobs_before_reading(consumer, monkeypatch, mode, size):
+    from unittest.mock import Mock
+
+    from research_repo_tools.release_workflow import _configuration
+
+    settings, _, _ = consumer
+    listing = Mock(return_value=b" ".join([mode, b"blob", str(size).encode(), b"a" * 40]) + b"\n")
+    monkeypatch.setattr("research_repo_tools.source_exports._git", listing)
+    with pytest.raises(ValueError, match="released workflow policy must be a regular file"):
+        _configuration(settings, commit=SHA)
+    listing.assert_called_once()
+
+
+def test_staging_uses_the_released_asset_policy_with_a_local_only_benchmark(consumer, monkeypatch):
+    from research_repo_tools import release_workflow
+
+    settings, _, _ = consumer
+    tooling = settings.root / "tooling"
+    tooling.mkdir()
+    (tooling / "release-workflow.toml").write_bytes(b'schema=1\nbenchmark-asset="local.tgz"\nbenchmark-workflow="local.yml"\n')
+    state = settings.root / "handoff"
+    target = assets.ReleaseTarget("example/project", "v1.2.3", 9, SHA)
+
+    def native_evidence(settings, path, *, require_saved, collect_files):
+        collect_files["archive.whl"] = b"native artifact"
+        return state / "evidence", b"selection"
+
+    monkeypatch.setattr(release_workflow, "_released_workflow_policy", lambda root, commit: None)
+    monkeypatch.setattr("research_repo_tools.release_backup.accept_native_evidence", native_evidence)
+    monkeypatch.setattr(release_workflow, "_run", lambda *args: None)
+    monkeypatch.setattr(release_workflow, "_read_target", lambda path: target)
+    assert release_workflow._collect(settings, target.tag, target.commit, state) == (target, {"archive.whl": b"native artifact"})
+
+
 def test_registry_verification_excludes_the_rendered_benchmark_from_python_distributions(consumer, monkeypatch):
     from unittest.mock import Mock
 
     from research_repo_tools import registry, release_workflow
 
     settings, _, _ = consumer
-    tooling = settings.root / "tooling"
-    tooling.mkdir()
-    (tooling / "release-workflow.toml").write_bytes(
-        b'schema=1\nbenchmark-asset="{package}-{version}-benchmarks.tar.gz"\nbenchmark-workflow="release-benchmarks.yml"\n'
-    )
+    policy = b'schema=1\nbenchmark-asset="{package}-{version}-benchmarks.tar.gz"\nbenchmark-workflow="release-benchmarks.yml"\n'
+    monkeypatch.setattr(release_workflow, "_released_workflow_policy", lambda root, commit: policy)
     target = assets.ReleaseTarget("example/project", "v1.2.3", 9, SHA)
     distributions = {"sample-1.2.3.tar.gz": "a" * 64, "sample-1.2.3-py3-none-any.whl": "b" * 64}
     inventory = {**distributions, "sample-1.2.3-benchmarks.tar.gz": "c" * 64}
