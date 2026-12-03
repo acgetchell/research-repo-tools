@@ -182,7 +182,7 @@ class TestCalibration(unittest.TestCase):
         (self.root / "fixed-window").unlink()
         self.assertEqual(self.study("--resume", "--session", "reference-1")["completed_sessions"], ["reference-1"])
 
-    def test_timed_out_control_releases_its_descendant_workload(self):
+    def test_control_exit_and_timeout_release_descendant_workloads(self):
         (self.root / "worker.py").write_bytes(b"""import sqlite3, time
 from pathlib import Path
 from contextlib import closing
@@ -192,18 +192,34 @@ with closing(sqlite3.connect("workload.db")) as owner:
     while not Path("stop").exists():
         time.sleep(0.02)
 """)
-        (self.root / "control.py").write_bytes(b"""import subprocess, sys
-with subprocess.Popen([sys.executable, "-I", "worker.py"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as worker:
-    worker.wait()
+        (self.root / "control.py").write_bytes(b"""import os, signal, subprocess, sys, time
+from pathlib import Path
+worker = subprocess.Popen([sys.executable, "-I", "worker.py"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+while not Path("ready").is_file():
+    time.sleep(0.01)
+if Path("exit-early").exists():
+    os._exit(5)
+if Path("interrupt-launcher").exists():
+    assert os.getppid() == os.getpgrp()
+    os.kill(os.getppid(), signal.SIGKILL)
+worker.wait()
 """)
         self.plan.update({"control": [sys.executable, "-I", "control.py"], "timeout": 2})
         self.declare()
+        modes = [("timeout", "timed out"), ("exit-early", "exit status 5")]
+        if os.name == "posix":
+            modes.append(("interrupt-launcher", "exit status -9"))
         try:
-            self.study("--session", "reference-1", error="timed out")
-            self.assertTrue((self.root / "ready").is_file(), "workload must have acquired the database lock")
-            with closing(sqlite3.connect(self.root / "workload.db", timeout=2)) as probe:
-                probe.execute("BEGIN EXCLUSIVE")
-            self.assertFalse((self.root / "sessions/unit-reference-1.json").exists())
+            for mode, diagnostic in modes:
+                with self.subTest(mode=mode):
+                    (self.root / mode).touch()
+                    self.cli("performance", "calibrate", "study.toml", "--checkpoint", "journal-" + mode, "--session", "reference-1", error=diagnostic)
+                    self.assertTrue((self.root / "ready").is_file(), "workload must have acquired the database lock")
+                    with closing(sqlite3.connect(self.root / "workload.db", timeout=2)) as probe:
+                        probe.execute("BEGIN EXCLUSIVE")
+                    self.assertFalse((self.root / ("journal-" + mode) / "unit-reference-1.json").exists())
+                    (self.root / "ready").unlink()
+                    (self.root / mode).unlink()
         finally:
             (self.root / "stop").touch()
 

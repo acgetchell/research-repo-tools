@@ -3,10 +3,11 @@
 import io
 import os
 import platform
+import re
 import sys
 from pathlib import Path
 
-from packaging.version import Version
+from packaging.version import InvalidVersion, Version
 
 
 def environment_site_packages(environment: Path) -> Path:
@@ -41,6 +42,19 @@ def isolated_configuration(configuration: str) -> dict[str, str]:
     return fields
 
 
+def configuration_version(value: str) -> Version:
+    """Parse PEP 440 versions and virtualenv's dotted sys.version_info tuple."""
+    if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+\.(alpha|beta|candidate|final)\.[0-9]+", value):
+        release, level, serial = value.rsplit(".", 2)
+        if level == "final" and serial != "0":
+            raise ValueError("invalid final Python version in pyvenv.cfg")
+        value = release if level == "final" else release + {"alpha": "a", "beta": "b", "candidate": "rc"}[level] + serial
+    try:
+        return Version(value)
+    except InvalidVersion as error:
+        raise ValueError("invalid Python version in pyvenv.cfg") from error
+
+
 def matches_running_python(fields: dict[str, str], *, require_base: bool = False) -> bool:
     """Compare static venv fields with the trusted interpreter without running project code."""
     base_home = Path(getattr(sys, "_base_executable", sys.executable)).resolve().parent
@@ -51,5 +65,6 @@ def matches_running_python(fields: dict[str, str], *, require_base: bool = False
     versions = [fields[key] for key in ("version_info", "version") if key in fields]
     # uv can record major.minor even when the managed interpreter has a patch release.
     return bool(versions) and all(
-        Version(value) == Version(platform.python_version()) or shared and value == f"{sys.version_info.major}.{sys.version_info.minor}" for value in versions
+        configuration_version(value) == Version(platform.python_version()) or shared and value == f"{sys.version_info.major}.{sys.version_info.minor}"
+        for value in versions
     )

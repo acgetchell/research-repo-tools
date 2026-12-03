@@ -13,7 +13,7 @@ from packaging.tags import Tag, parse_tag
 from packaging.version import Version
 
 from research_repo_tools._git_checkout import _in_checkout
-from research_repo_tools._venv_config import isolated_configuration
+from research_repo_tools._venv_config import configuration_version, isolated_configuration
 from research_repo_tools.dependency_graphs import DependencyGraph
 from research_repo_tools.process import resolve_executable, run_command
 
@@ -29,10 +29,11 @@ def project_interpreter(graph: DependencyGraph) -> tuple[str, frozenset[Tag] | N
     env_root = graph.root / os.environ.get("UV_PROJECT_ENVIRONMENT", ".venv")
     configuration = env_root / "pyvenv.cfg"
     fields = isolated_configuration(configuration.read_text(encoding="utf-8")) if configuration.is_file() else {}
-    version = fields.get("version_info") or fields.get("version")
     current = Version(platform.python_version())
-    if version:
-        target = Version(version)
+    for key in ("version_info", "version"):
+        if key not in fields:
+            continue
+        target = configuration_version(fields[key])
         if len(target.release) < 2:
             raise ValueError(f"{graph.root}: expected the Python major and minor in pyvenv.cfg")
         support &= SpecifierSet(f"=={target}.*" if len(target.release) == 2 else f"=={target}")

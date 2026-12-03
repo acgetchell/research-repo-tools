@@ -2,9 +2,11 @@
 
 import ctypes
 import os
+import selectors
 import signal
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 
@@ -22,20 +24,46 @@ def capture(root: Path, command: tuple[str, ...], env: dict[str, str], timeout: 
             raise subprocess.CalledProcessError(result.returncode, argv, result.stdout, result.stderr)
         return result.stdout
 
-    with subprocess.Popen(argv, cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True) as child:
-        try:
-            stdout, stderr = child.communicate(timeout=timeout)
-        except BaseException:
-            # Kill the group even when only a grandchild still holds a pipe.
+    # Keep the session leader alive until cleanup. Once a direct command
+    # exits its PID can be reused, even while we are reading captured output.
+    with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+        launch = [sys.executable, "-I", "-S", __file__, str(stdout.fileno()), *argv]
+        with (
+            subprocess.Popen(
+                launch, cwd=root, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, pass_fds=(stdout.fileno(),), start_new_session=True
+            ) as leader,
+            selectors.DefaultSelector() as ready,
+        ):
+            assert leader.stdout is not None
             try:
-                os.killpg(child.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            child.wait()
-            raise
-        if child.returncode:
-            raise subprocess.CalledProcessError(child.returncode, argv, stdout, stderr)
-        return stdout
+                ready.register(leader.stdout, selectors.EVENT_READ)
+                if not ready.select(timeout):
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                status = leader.stdout.readline(32)
+            finally:
+                # Signal before reaping, even if the launcher died before it
+                # sent a status. Its PID still identifies the workload group.
+                try:
+                    os.killpg(leader.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                launcher_code = leader.wait()
+        code = int(status) if status else launcher_code or 1
+        stdout.seek(0)
+        output = stdout.read()
+        if code:
+            stderr.seek(0)
+            raise subprocess.CalledProcessError(code, argv, output, stderr.read())
+        return output
+
+
+def _posix_launcher(output_fd: int, argv: list[str]) -> None:
+    code = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=output_fd, check=False).returncode
+    # One atomic status record. Workload stdout and stderr use separate files.
+    os.write(1, f"{code}\n".encode("ascii"))
+    sys.stdin.buffer.read(1)
+    # If the supervisor disappeared after the command exited, perform its cleanup.
+    os.killpg(os.getpgrp(), signal.SIGKILL)
 
 
 def _windows_launcher(argv: list[str]) -> int:
@@ -83,4 +111,6 @@ def _windows_launcher(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(_windows_launcher(sys.argv[1:]))
+    if sys.platform == "win32":
+        raise SystemExit(_windows_launcher(sys.argv[1:]))
+    _posix_launcher(int(sys.argv[1]), sys.argv[2:])

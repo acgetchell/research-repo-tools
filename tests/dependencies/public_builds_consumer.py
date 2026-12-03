@@ -170,12 +170,23 @@ class TestSourceBuilds(unittest.TestCase):
         with redirect_stdout(io.StringIO()), redirect_stderr(errors := io.StringIO()):
             self.assertEqual(main(command), 0, errors.getvalue())
 
+        config = ui / ".venv/pyvenv.cfg"
+        original = config.read_bytes()
+        python = ui / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        version = run_safe_command(str(python), ["-I", "-S", "-c", "import sys; print('.'.join(map(str, sys.version_info)))"]).stdout.strip()
+        fields = [line for line in original.splitlines() if line.partition(b"=")[0].strip() != b"version_info"]
+        config.write_bytes(b"\n".join([*fields, f"version_info = {version}".encode(), b""]))
+        try:
+            with redirect_stdout(io.StringIO()), redirect_stderr(errors := io.StringIO()):
+                self.assertEqual(main(command), 0, errors.getvalue())
+        finally:
+            config.write_bytes(original)
+
         # Put the same source-only package in the second lock and environment.
         # Even an identical nested policy cannot authorize the root's receipt.
         (ui / "dependency-sources.toml").write_bytes(policy.read_bytes())
         manifest.write_bytes((self.root / "pyproject.toml").read_bytes().replace(b">=3.15", support.encode()))
         (ui / "uv.lock").write_bytes(root_lock.read_bytes().replace(b">=3.15", support.encode()))
-        python = ui / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
         run_safe_command("uv", ["pip", "install", "--python", str(python), "--no-index", "--find-links", str(wheel.parent), "sample-pkg==1.2.3"], cwd=ui)
         with redirect_stdout(io.StringIO()), redirect_stderr(errors := io.StringIO()):
             self.assertNotEqual(main(command), 0)
