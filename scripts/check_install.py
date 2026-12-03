@@ -342,6 +342,51 @@ def check_update_bootstrap(consumer: Path, uv: str, just: Path, env: dict[str, s
     assert "intentionally_missing_native_backend" in result.stderr, result.stderr
 
 
+def check_git_calibration(consumer: Path, sdist: Path, suite: Path, uv: str, python: Path, env: dict[str, str], version: str) -> None:
+    """Install the tested source from an exact Git commit through uv's normal consumer path."""
+    supplier = consumer / "git supplier"
+    with tarfile.open(sdist) as archive:
+        archive.extractall(supplier, filter="data")
+    (source,) = supplier.iterdir()
+    for args in (
+        ["init", "--quiet", "--template="],
+        ["-c", "core.autocrlf=false", "add", "."],
+        ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "calibration fixture"],
+    ):
+        run(["git", *args], cwd=source, env=env)
+    commit = run(["git", "--no-pager", "rev-parse", "HEAD"], cwd=source, env=env).strip()
+    project = consumer / "Git pinned study"
+    project.mkdir()
+    url = "https://github.com/example/calibration-fixture.git"
+    (project / "pyproject.toml").write_bytes(
+        (
+            '[project]\nname="study"\nversion="1"\nrequires-python=">=3.15"\n'
+            f'[dependency-groups]\ntooling=["research-repo-tools=={version}"]\n[tool.uv.sources]\nresearch-repo-tools={{git="{url}", rev="{commit}"}}\n'
+            '[tool.research-repo-tools.release]\npublished-dependencies=["research-repo-tools"]\n'
+        ).encode()
+    )
+    git_env = dict(env)
+    index = int(git_env.get("GIT_CONFIG_COUNT", "0"))
+    git_env.update(
+        {
+            f"GIT_CONFIG_KEY_{index}": f"url.{source.resolve().as_uri()}.insteadOf",
+            f"GIT_CONFIG_VALUE_{index}": url,
+            "GIT_CONFIG_COUNT": str(index + 1),
+            "GIT_ALLOW_PROTOCOL": "file",
+            "GIT_TERMINAL_PROMPT": "0",
+        }
+    )
+    run([uv, "lock", "--python", str(python)], cwd=project, env=git_env)
+    run([uv, "sync", "--locked", "--only-group", "tooling", "--python", str(python)], cwd=project, env=git_env)
+    installed = project / ".venv" / python.parent.name / python.name
+    run_consumer_suite(
+        installed,
+        [str(suite), "TestCalibration.test_trials_resume_and_offline_report"],
+        cwd=project,
+        env=env | {"RRT_TEST_CALIBRATION_PROJECT": str(project), "RRT_TEST_CALIBRATION_COMMIT": commit},
+    )
+
+
 def check(dist: Path, *, changelog_only: bool = False) -> None:
     """Install wheel and sdist into separate environments and verify the installed consumer commands."""
     if not __debug__:
@@ -441,6 +486,8 @@ def check(dist: Path, *, changelog_only: bool = False) -> None:
             smoke = consumer / "import smoke"
             smoke.mkdir()
             run_isolated(python, ["-c", BASE_SMOKE, str(ROOT)], cwd=smoke, env=local_env)
+            if artifact == sdist and env.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") != "1":
+                check_git_calibration(consumer, sdist, copy_suite("performance/public_calibration_consumer.py"), uv, python, env, version)
             import_suite = copy_suite("validation/public_import_consumer.py")
             run_consumer_suite(python, [str(import_suite)], cwd=consumer, env=local_env)
             notebook_suite = copy_suite("notebooks/public_notebook_consumer.py")
@@ -453,6 +500,7 @@ def check(dist: Path, *, changelog_only: bool = False) -> None:
                 "utilities/public_git_inspection_consumer.py",
                 "cargo_examples/public_cargo_examples_consumer.py",
                 "cargo_docs/public_cargo_docs_consumer.py",
+                "performance/public_calibration_consumer.py",
                 "performance/public_command_timing_consumer.py",
                 "dependencies/public_actions_consumer.py",
                 "dependencies/public_python_updates_consumer.py",
@@ -675,7 +723,17 @@ def check(dist: Path, *, changelog_only: bool = False) -> None:
             assert "must be installed and available on PATH" in result.stderr, result.stderr
             assert not (setup_consumer / "scripts").exists()
             check_update_bootstrap(setup_consumer, uv, just, setup_env)
-            check_python_update(consumer / "update consumer", artifact, registry / wheel.name, version, uv, just, env)
+            update_consumer = consumer / "update consumer"
+            check_python_update(update_consumer, artifact, registry / wheel.name, version, uv, just, env)
+            run_consumer_suite(
+                python,
+                [
+                    str(copy_suite("dependencies/public_builds_consumer.py")),
+                    "TestSourceBuilds.test_two_python_projects_use_independent_locks_environments_and_receipts",
+                ],
+                cwd=consumer,
+                env=local_env | {"RRT_TEST_NESTED_PYTHON_STORE": str(update_consumer / "managed Python")},
+            )
             print(f"PASS: installed {name} outside checkout; bundled just")
 
         check_artifacts((wheel, sdist), check_artifact, temporary, env)

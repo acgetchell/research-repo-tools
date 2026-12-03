@@ -1,0 +1,194 @@
+"""Exercise Criterion calibration through the installed command in a disposable study."""
+
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any, override
+
+import tomli_w
+
+HARNESS = """
+import json, os, sys
+from pathlib import Path
+mode, *args = sys.argv[1:]
+if mode == "check":
+    case, command = args
+    # Result oracle outside the timing loop, using the selected workload.
+    import subprocess
+    result = subprocess.check_output([*json.loads(command), "--answer", case])
+    assert result.strip() == b"42"
+    sys.stdout.buffer.write(result)
+elif "--answer" in args:
+    print(41 if mode == "incorrect" else 42)
+else:
+    assert args[0:2] == ["--bench", "--noplot"] and args[-3:-1] == ["--exact", "--"]
+    case = args[-1]
+    count = int(args[args.index("--sample-size") + 1])
+    window = float(args[args.index("--measurement-time") + 1])
+    assert float(args[args.index("--warm-up-time") + 1]) > 0 and args[args.index("--nresamples") + 1] == "1000"
+    with Path("calls").open("a", encoding="utf-8", newline="\\n") as log:
+        print(case, mode, window, file=log)
+    if Path("interrupt").exists():
+        sys.exit(5)
+    cost = 105 if mode == "slow" else 100
+    out = Path(os.environ["CRITERION_HOME"], "safe-storage", "new")
+    out.mkdir(parents=True)
+    for name, data in {
+        "benchmark": {"full_id": case},
+        "sample": {"iters": [2] * count, "times": [2 * cost] * count},
+        "estimates": {"median": {"point_estimate": cost, "confidence_interval": {
+            "confidence_level": float(args[args.index("--confidence-level") + 1]), "lower_bound": cost, "upper_bound": cost}}},
+    }.items():
+        (out / (name + ".json")).write_bytes(json.dumps(data).encode())
+"""
+
+
+class TestCalibration(unittest.TestCase):
+    @override
+    def setUp(self):
+        temporary = self.enterContext(tempfile.TemporaryDirectory(prefix="criterion study café "))
+        self.root = Path(temporary).resolve()
+        self.git_project = os.environ.get("RRT_TEST_CALIBRATION_PROJECT")
+        if self.git_project:
+            self.root = Path(self.git_project).resolve()
+        else:
+            (self.root / "pyproject.toml").write_bytes(b'[project]\nname="fixture"\nversion="1"\n')
+        (self.root / "harness.py").write_bytes(HARNESS.encode())
+        command = [sys.executable, "-I", "harness.py"]
+        self.plan: dict[str, Any] = {
+            "schema": 1,
+            "seed": 52,
+            "reference-sessions": 2,
+            "trial-sessions": 2,
+            "sample-size": 10,
+            "resamples": 1000,
+            "confidence": 0.95,
+            "target-slowdown": 0.05,
+            "reference-tolerance": 0.01,
+            "decision-threshold": 0.03,
+            "max-drift": 0.02,
+            "max-false-alarm": 0.05,
+            "min-detection": 0.9,
+            "timeout": 15,
+            "inputs": ["harness.py"],
+            "toolchain": [sys.executable, "--version"],
+            "control": [*command, "check"],
+            "protocols": {"current": {"warmup": 3, "measurement": 5}, "short": {"warmup": 1, "measurement": 3}},
+            "reference": {"warmup": 4, "measurement": 8},
+            "cases": [{"id": name, "family": "solve", "baseline": [*command, "base"], "slowdown": [*command, "slow"]} for name in ("solver/a", "solver/b")],
+        }
+        self.declare()
+
+    def declare(self):
+        (self.root / "study.toml").write_bytes(tomli_w.dumps(self.plan).encode())
+
+    def cli(self, *args, error=""):
+        result = subprocess.run(
+            [sys.executable, "-I", "-X", "utf8", "-m", "research_repo_tools", "--root", str(self.root), *args], capture_output=True, timeout=90
+        )
+        if error:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(error, result.stderr.decode())
+            return {}
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        return json.loads(result.stdout)
+
+    def study(self, *args, error=""):
+        return self.cli("performance", "calibrate", "study.toml", "--checkpoint", "sessions", *args, error=error)
+
+    def test_trials_resume_and_offline_report(self):
+        first = self.study("--session", "reference-1")
+        self.assertFalse(first["reference_verified"])
+        self.assertEqual(first["completed_sessions"], ["reference-1"])
+        if self.git_project:
+            self.assertEqual(first["identity"]["supplier"]["revision"], os.environ["RRT_TEST_CALIBRATION_COMMIT"])
+            self.cli("performance", "release", "absent.toml", "--release-intent", error="published registry dependency")
+            self.cli("release", "dependencies", error="published registry dependency")
+        self.study("--resume", "--session", "trial-1", error="next independent session is reference-2")
+        (self.root / "interrupt").touch()
+        self.study("--resume", "--session", "reference-2", error="exit status 5")
+        (self.root / "interrupt").unlink()
+        self.assertEqual(self.study("--report"), first)
+        self.assertTrue(self.study("--resume", "--session", "reference-2")["reference_verified"])
+        for session in ("trial-1", "trial-2"):
+            last = self.study("--resume", "--session", session)
+        for row in last["estimates"]:
+            control, slowdown = row["rates"]["control"], row["rates"]["slowdown"]
+            self.assertEqual((control["count"], slowdown["count"], control["sessions"], slowdown["sessions"]), (0, 2, 2, 2))
+            self.assertAlmostEqual(control["upper"], 0.6576197725)
+            self.assertAlmostEqual(slowdown["lower"], 0.3423802275)
+            self.assertEqual(row["decision"], "inconclusive")
+            self.assertGreater(control["wall_ns"], 0)
+        before = (self.root / "calls").read_bytes()
+        self.assertEqual(self.study("--resume", "--session", "trial-2"), last)
+        (self.root / "harness.py").unlink()
+        self.assertEqual(self.study("--report"), last)
+        self.assertEqual((self.root / "calls").read_bytes(), before)
+        self.assertEqual(len(before.splitlines()), 2 * 2 * 2 + 1 + 2 * 2 * 2 * 2 * 2)
+        path = self.root / "sessions/unit-trial-1.json"
+        record = json.loads(path.read_bytes())
+        record["unit"]["observations"][0]["argv"][4] = "mixed"
+        from research_repo_tools.evidence import deterministic_json
+
+        record["sha256"] = hashlib.sha256(deterministic_json(record["unit"])).hexdigest()
+        path.write_bytes(deterministic_json(record))
+        self.study("--report", error="command or order differs")
+        path.unlink()
+        self.study("--report", error="missing earlier independent calibration session")
+
+    def test_standalone_consumer_and_undeclared_git_lock(self):
+        (self.root / "pyproject.toml").unlink()
+        self.study("--session", "reference-1")
+        (self.root / "uv.lock").write_bytes(b'[[package]]\nname="research-repo-tools"\nsource={git="https://github.com/example/tool"}\n')
+        self.study("--report", error="exact declared, locked and installed Git supplier")
+
+    def test_family_decision_counts_sessions_and_requires_stability(self):
+        from dataclasses import replace
+
+        from research_repo_tools.calibration_analysis import Result, report
+        from research_repo_tools.calibration_plan import parse
+
+        self.plan.update({"max-false-alarm": 0.7, "min-detection": 0.3})
+        study = parse(tomli_w.dumps(self.plan).encode())
+        rows = [
+            Result(session, pair.protocol, pair.case.family, pair.case.id, pair.kind, 1.05 if pair.kind == "slowdown" else 1.0, 0.0, 3)
+            for session in study.sessions
+            for pair in study.schedule(session)
+        ]
+
+        def score(observations):
+            estimates = report(study, observations, list(study.sessions))["estimates"]
+            assert isinstance(estimates, list)
+            return estimates[0]
+
+        self.assertEqual(score(rows)["decision"], "meets-targets")
+        mixed = [replace(row, ratio=1.05 if row.kind == "control" else 1.0) if row.case == "solver/a" and row.session == "trial-2" else row for row in rows]
+        result = score(mixed)
+        self.assertEqual(result["decision"], "inconclusive")
+        self.assertEqual([(rate["count"], rate["sessions"]) for rate in result["rates"].values()], [(1, 2), (1, 2)])
+        self.assertEqual(score([replace(row, drift=0.04) if row.session == "trial-1" else row for row in rows])["decision"], "inconclusive")
+
+    def test_result_and_reference_controls(self):
+        slow = self.plan["cases"][0]["slowdown"]
+        slow[-1] = "incorrect"
+        self.declare()
+        self.study("--session", "reference-1", error="exit status")
+        self.assertFalse((self.root / "calls").exists())
+        slow[-1] = "base"
+        self.declare()
+        self.study("--resume", "--session", "reference-1", error="checkpoint identity changed")
+        args = ["performance", "calibrate", "study.toml", "--checkpoint", "invalid"]
+        self.cli(*args, "--session", "reference-1")
+        result = self.cli(*args, "--resume", "--session", "reference-2")
+        self.assertFalse(result["reference_verified"])
+        self.cli(*args, "--resume", "--session", "trial-1", error="did not verify")
+        self.assertEqual((self.root / "calls").read_text(encoding="utf-8").count("\n"), 8)
+
+
+if __name__ == "__main__":
+    unittest.main()

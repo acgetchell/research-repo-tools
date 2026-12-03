@@ -9,6 +9,7 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlsplit
 
 from packaging.markers import Marker, UndefinedEnvironmentName
+from packaging.tags import Tag
 
 from research_repo_tools._archive_paths import ArchivePaths
 from research_repo_tools._dependency_observation import retain_guard
@@ -250,7 +251,9 @@ def _active_indexes(pins: tuple[IndexedRelease, ...]) -> dict[str, IndexedReleas
     return active
 
 
-def verify_python_environment(graph: DependencyGraph, *, build_directory: Path | None = None, sources: tuple[VerifiedSource, ...] = ()) -> None:
+def verify_python_environment(
+    graph: DependencyGraph, *, build_directory: Path | None = None, sources: tuple[VerifiedSource, ...] = (), target_tags: frozenset[Tag] | None = None
+) -> None:
     """Inspect existing site-packages statically; never import consumer packages.
 
     Universal locks prove all target/extra variants. For distributions actually
@@ -262,7 +265,7 @@ def verify_python_environment(graph: DependencyGraph, *, build_directory: Path |
     from research_repo_tools.dependency_build_receipts import MAX_WHEEL_BYTES, verify_build_receipt
     from research_repo_tools.dependency_builds import locked_sdist
     from research_repo_tools.dependency_policy import load_policy
-    from research_repo_tools.dependency_provenance import _check_installation, _published_wheel, verify_wheel_payload
+    from research_repo_tools.dependency_provenance import _check_installation, _NoMatchingWheel, _published_wheel, verify_wheel_payload
 
     environment, sites = python_environment_layout(graph)
     environment_snapshot = InputSnapshot.capture((environment / "pyvenv.cfg",))
@@ -307,7 +310,7 @@ def verify_python_environment(graph: DependencyGraph, *, build_directory: Path |
     import tomllib
 
     locked = tomllib.loads((graph.root / "uv.lock").read_text(encoding="utf-8"))["package"]
-    policy = load_policy(graph.root)
+    policy = load_policy(graph.checkout) if graph.root == graph.checkout else None
     builds = policy.source_builds if policy is not None else None
     # The locked Linux Semgrep wheel expands to 286,642,049 bytes (>256 MiB).
     # Keep a finite package bound without changing selected-tool verification defaults.
@@ -342,16 +345,20 @@ def verify_python_environment(graph: DependencyGraph, *, build_directory: Path |
             proof = verified_sources.get(selected or RegistryRelease("python", name, version))
             if selected is not None and proof is None:
                 proof = verify_source(selected, release=True)
-            _published_wheel(
-                name,
-                version,
-                table(matches[0], "locked package"),
-                (observed,),
-                limit=native_limit,
-                scripts=scripts,
-                verified=proof,
-                relocated_checks=relocated_checks,
-            )
+            try:
+                _published_wheel(
+                    name,
+                    version,
+                    table(matches[0], "locked package"),
+                    (observed,),
+                    limit=native_limit,
+                    scripts=scripts,
+                    verified=proof,
+                    relocated_checks=relocated_checks,
+                    target_tags=target_tags,
+                )
+            except _NoMatchingWheel as error:
+                raise ValueError(f"{scope}: {error}") from error
         observations.append((name, observed))
         report("verified", "installed bytes", graph=scope, checked=index + 1, total=len(installed - owned), detail=name)
     # Discover identities again; a retained inventory must not hide additions,

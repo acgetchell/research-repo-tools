@@ -1,12 +1,15 @@
 """Verified source transitions and published-only dependency release checks."""
 
+import hashlib
 import os
+import stat
 import sys
 import tempfile
 import tomllib
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import BinaryIO
 
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
@@ -39,10 +42,25 @@ class SourcePlan:
     selection: SourceSelection
     verified: VerifiedSource
     snapshot: InputSnapshot
+    streamed: tuple[tuple[Path, str], ...]
+    inventory: tuple[Path, ...]
     writes: tuple[tuple[Path, bytes], ...]
 
     def __init__(self) -> None:
         raise TypeError("use plan_source to obtain a SourcePlan")
+
+    def verify_inputs(self) -> None:
+        """Recheck declarations and every byte streamed to the resolver."""
+        self.snapshot.verify()
+        for path, digest in self.streamed:
+            if _stream_input(self.root, path) != digest:
+                raise ValueError(f"dependency inputs changed: {path}")
+
+    def verify_inventory(self) -> None:
+        """Check the source inventory before creating transaction backups."""
+        manifests = project_manifests(inside(self.root, self.selection.project.directory), self.selection.project.ecosystem)
+        if _source_files(self.root, manifests) != self.inventory:
+            raise ValueError("source inventory changed; preview the transition again")
 
     def diff(self) -> str:
         """Preview planned text changes against the captured files without reading the live checkout."""
@@ -231,6 +249,28 @@ def _source_files(root: Path, manifests: tuple[Path, ...]) -> tuple[Path, ...]:
     return tuple(sorted(paths, key=str))
 
 
+def _stream_input(root: Path, path: Path, target: BinaryIO | None = None) -> str:
+    """Hash the same chunks copied to the candidate, bounding resident memory."""
+    if any(parent.is_symlink() or parent.is_junction() for parent in path.parents if parent.is_relative_to(root)):
+        raise ValueError(f"source transitions require an unlinked candidate checkout: {path}")
+    before = path.lstat()
+    if not stat.S_ISREG(before.st_mode):
+        raise ValueError(f"source transitions require regular files: {path}")
+    digest = hashlib.sha256()
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        if not os.path.samestat(before, os.fstat(stream.fileno())):
+            raise ValueError(f"dependency inputs changed: {path}")
+        while chunk := stream.read(1024 * 1024):
+            digest.update(chunk)
+            if target is not None:
+                target.write(chunk)
+    after = path.lstat()
+    if not os.path.samestat(before, after) or (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+        raise ValueError(f"dependency inputs changed: {path}")
+    return digest.hexdigest()
+
+
 def _resolve_candidate(root: Path, verified: VerifiedSource, *, checkout: Path, candidate_checkout: Path, allow_python_builds: bool = False) -> None:
     """Run the external resolver against the candidate checkout to reconcile its lockfile with the selected source."""
     from research_repo_tools.process import resolve_executable, run_command
@@ -330,7 +370,8 @@ def _plan_verified_source(
     # resolved against a different workspace or silently preserve old evidence.
     manifests = project_manifests(project_root, selection.project.ecosystem)
     files = _source_files(root, manifests)
-    snapshot = InputSnapshot.capture((*files, *configuration_paths(project_root, selection.project.ecosystem)))
+    lock = project_root / ("uv.lock" if selection.project.ecosystem == "python" else "Cargo.lock")
+    snapshot = InputSnapshot.capture((*manifests, lock, *(path for path, _ in observed.files), *configuration_paths(project_root, selection.project.ecosystem)))
     originals = dict(snapshot.files)
     if observed.environment != snapshot.environment or any(path not in originals or originals[path] != payload for path, payload in observed.files):
         raise ValueError("dependency inputs changed during source lookup; prepare a new plan")
@@ -364,19 +405,23 @@ def _plan_verified_source(
         candidate = toml_source.set_value(text, "patch.crates-io", verified.source.package, _literal(value)).encode("utf-8")
         if candidate != original:
             changes[manifest] = candidate
-    lock = project_root / ("uv.lock" if selection.project.ecosystem == "python" else "Cargo.lock")
     original_lock = originals.get(lock)
     if original_lock is None:
         raise ValueError("source transition requires an existing native lock")
     with tempfile.TemporaryDirectory(prefix="dependency-candidate-") as directory:
         candidate_root = Path(directory) / "checkout"
-        source_files = set(files)
-        for path, original in snapshot.files:
-            if path not in source_files or original is None:
-                continue
+        streamed = []
+        for path in files:
             target = candidate_root / path.relative_to(root)
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(original)
+            if path in originals:
+                content = originals[path]
+                if content is None:
+                    raise ValueError(f"dependency inputs changed: {path}")
+                target.write_bytes(content)
+            else:
+                with target.open("xb") as output:
+                    streamed.append((path, _stream_input(root, path, output)))
         for path, content in changes.items():
             (candidate_root / path.relative_to(root)).write_bytes(content)
         build_policy = {"allow_python_builds": True} if transition_policy is not None else {}
@@ -397,12 +442,19 @@ def _plan_verified_source(
         content = (candidate_root / lock.relative_to(root)).read_bytes()
         if content != original_lock:
             changes[lock] = content
-    snapshot.verify()
-    if files != _source_files(root, manifests):
-        raise ValueError("source inventory changed during dependency planning")
     result = object.__new__(SourcePlan)
-    for key, value in (("root", root), ("selection", selection), ("verified", verified), ("snapshot", snapshot), ("writes", tuple(changes.items()))):
+    for key, value in (
+        ("root", root),
+        ("selection", selection),
+        ("verified", verified),
+        ("snapshot", snapshot),
+        ("streamed", tuple(streamed)),
+        ("inventory", files),
+        ("writes", tuple(changes.items())),
+    ):
         object.__setattr__(result, key, value)
+    result.verify_inventory()
+    result.verify_inputs()
     return result
 
 
@@ -415,17 +467,13 @@ def apply_source(plan: SourcePlan, *, provider: SourceProvider | None = None) ->
     """
     if not isinstance(plan, SourcePlan):
         raise TypeError("apply_source requires a SourcePlan")
-    plan.snapshot.verify()
+    plan.verify_inputs()
     if verify_source(plan.selection.source, provider=provider) != plan.verified:
         raise ValueError("upstream source evidence changed; preview the transition again")
-    expected = tuple(sorted((path for path, content in plan.snapshot.files if path.is_relative_to(plan.root) and content is not None), key=str))
-
-    manifests = project_manifests(inside(plan.root, plan.selection.project.directory), plan.selection.project.ecosystem)
-    if _source_files(plan.root, manifests) != expected:
-        raise ValueError("source inventory changed; preview the transition again")
+    plan.verify_inventory()
     # File publication creates its own temporary siblings while staging. Check
     # the source inventory before staging and exact original inputs afterwards.
-    replace_many(dict(plan.writes), verify=plan.snapshot.verify)
+    replace_many(dict(plan.writes), verify=plan.verify_inputs)
 
 
 def check_dependency_policy(root: Path, *, provider: SourceProvider | None = None) -> tuple[VerifiedSource, ...]:

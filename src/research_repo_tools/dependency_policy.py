@@ -154,8 +154,9 @@ def parse_policy(value: object) -> DependencyPolicy:
     if len({(s.project, s.source.package) for s in selections}) != len(selections):
         raise ValueError("a package cannot have competing source selections")
     builds = parse_build_policy(data.get("source-builds"))
-    if builds is not None and sum(project.ecosystem == "python" for project in projects.values()) != 1:
-        raise ValueError("source builds require exactly one declared Python project")
+    python_projects = [project for project in projects.values() if project.ecosystem == "python"]
+    if builds is not None and len(python_projects) != 1 and not any(project.directory == "." for project in python_projects):
+        raise ValueError("source builds in a multi-project policy require a declared root Python project")
     return DependencyPolicy(tuple(projects.values()), tuple(selections), builds)
 
 

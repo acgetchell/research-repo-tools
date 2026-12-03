@@ -396,12 +396,14 @@ def check_native_graph(graph: DependencyGraph, *, sources: tuple[VerifiedSource,
     report("started", "native graph", graph=f"{graph.project.ecosystem}:{graph.project.directory}")
     graph.snapshot.verify()
     if graph.project.ecosystem == "python":
+        from research_repo_tools.dependency_artifacts import verify_python_environment
+        from research_repo_tools.dependency_interpreter import project_interpreter
         from research_repo_tools.dependency_provenance import _check_lock
 
-        _check_lock(graph.root)
-        from research_repo_tools.dependency_artifacts import verify_python_environment
+        interpreter, tags = project_interpreter(graph)
+        _check_lock(graph.root, python=interpreter, checkout=graph.checkout)
 
-        verify_python_environment(graph, sources=sources)
+        verify_python_environment(graph, sources=sources, target_tags=tags)
     else:
         from subprocess import CalledProcessError
 

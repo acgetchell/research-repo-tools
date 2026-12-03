@@ -311,6 +311,38 @@ class TestPreparation(unittest.TestCase):
             patch("research_repo_tools.performance_release.published_releases", return_value=(PublishedRelease("v1.0.0", datetime(2024, 1, 1, tzinfo=UTC)),))
         )
 
+    def test_release_preparation_guards_retained_inputs_before_fetch_and_discovery(self):
+        from research_repo_tools.release_backup import acquisition_directory
+
+        self.models()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve() / "release checkout"
+            root.mkdir()
+            settings = fixture(root)
+            prepare_performance(root, settings)
+            preparation = root / settings.preparation
+            original = preparation.read_bytes()
+            owner = acquisition_directory(root, settings.repository, "v1.1.0")
+            checkpoint = root / "scratch/checkpoint"
+            for path in (checkpoint, owner, root / settings.payload, root / settings.manifest):
+                with self.subTest(path=path):
+                    if path in (checkpoint, owner):
+                        path.mkdir(parents=True)
+                    else:
+                        path.write_bytes(b"original retained evidence")
+                    with patch(
+                        "research_repo_tools.performance_release.select_measurement_pair", side_effect=AssertionError("rediscovered existing acquisition")
+                    ):
+                        self.calls.clear()
+                        with self.assertRaisesRegex(ValueError, "existing acquisition"):
+                            prepare_performance(root, settings, release_intent=True, checkpoint="scratch/checkpoint", fetch_tags=True, allow_git_mutations=True)
+                        self.assertEqual(self.calls, [])
+                        self.assertEqual(preparation.read_bytes(), original)
+                    if path.is_dir():
+                        path.rmdir()
+                    else:
+                        path.unlink()
+
     def test_prepare_measure_readme_and_retries_preserve_measurement_bytes(self):
         self.models()
         with tempfile.TemporaryDirectory(prefix="préparation ") as temporary:

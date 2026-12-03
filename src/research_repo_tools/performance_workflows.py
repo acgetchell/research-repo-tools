@@ -53,7 +53,7 @@ def add_command(commands, name: str) -> None:
         command.add_argument("configuration")
     if name == "capture":
         command.add_argument("--hosted", action="store_true", help="record the original GitHub Actions producer from its environment")
-        command.add_argument("--owner", required=True, help="trusted owner directory outside the source checkout")
+        command.add_argument("--owner", help="trusted owner directory outside the source checkout")
         command.add_argument("--promote", action="store_true", help="promote the exact planned report after retaining the owner record")
     if name == "first-release":
         command.add_argument("--manifest", required=True, help="original evidence envelope in root-relative scratch storage")
@@ -64,16 +64,17 @@ def add_command(commands, name: str) -> None:
         command.add_argument("--retained", action="store_true", help="retry capture and promotion from the original scratch pair without measurement")
     if name in {"prepare", "release"}:
         command.add_argument("--allow-git-mutations", action="store_true", help="authorize only requested tag fetching or configured temporary worktrees")
-    if name in {"measure", "prepare", "release"}:
+    if name in {"capture", "measure", "prepare", "release"}:
         command.add_argument("--release-intent", action="store_true", help="require published upstream tooling before acquisition effects")
     if name in {"first-release", "measure", "release"}:
         command.add_argument("--checkpoint", help="ignored root-relative checkpoint directory for suite measurements")
         command.add_argument("--progress", choices=("human", "json", "none"), default="human", help="advisory status on stderr")
         command.add_argument("--progress-cadence", type=float, default=300.0, help="heartbeat interval in seconds (default: 300, at least 1)")
         command.add_argument("--resume", action="store_true", help="validate and reuse completed units from --checkpoint")
-    if name == "release":
+    if name in {"prepare", "release"}:
         command.add_argument("--owner", help="new external owner directory for the original candidate handoff")
     if name == "prepare":
+        command.add_argument("--checkpoint", help="checkpoint selected for the subsequent acquisition")
         command.add_argument("--fetch-tags", action="store_true", help="fetch repository tags before selection; also requires --allow-git-mutations")
     if name == "readme":
         for phase in ("baseline", "current"):
@@ -183,7 +184,7 @@ def _asset_pair(args: argparse.Namespace, settings: Config) -> evidence.Evidence
 def run(args: argparse.Namespace, settings: Config) -> int:
     """Execute the selected acquisition, reporting, or release-publication workflow."""
     root = settings.root
-    if getattr(args, "release_intent", False) and not (args.action == "release" and args.owner is not None):
+    if getattr(args, "release_intent", False) and args.action not in {"prepare", "release"}:
         from research_repo_tools.dependency_provenance import check_release_dependencies
 
         check_release_dependencies(root, packages=settings.release.published_dependencies)
@@ -195,27 +196,41 @@ def run(args: argparse.Namespace, settings: Config) -> int:
         from research_repo_tools.performance_release import load_performance_release, load_readme_plan, measure_release, prepare_performance
         from research_repo_tools.publication import preview_publication, publish_publication
 
-        workflow = load_performance_release(root, args.configuration)
         if args.action == "capture":
+            workflow = load_performance_release(root, args.configuration)
             import os
 
             from research_repo_tools.candidate_handoff import capture_candidate_handoff
             from research_repo_tools.candidate_hosted import _actions_producer
             from research_repo_tools.evidence import deterministic_json
+            from research_repo_tools.performance_release import _acquisition_owner
 
-            owner = settings.path(args.owner)
+            if args.owner is None and not args.release_intent:
+                raise ValueError("capture requires --release-intent or an explicit --owner")
+            owner = settings.path(args.owner) if args.owner is not None else _acquisition_owner(root, workflow, None)
             plan, acquisition, publication = capture_candidate_handoff(root, workflow, owner, producer=_actions_producer(os.environ) if args.hosted else None)
             if args.promote:
                 publish_publication(plan)
             _write_stdout(deterministic_json({"owner_directory": str(owner.resolve()), "acquisition_sha256": acquisition, "publication_sha256": publication}))
         elif args.action == "prepare":
-            record = prepare_performance(root, workflow, fetch_tags=args.fetch_tags, allow_git_mutations=args.allow_git_mutations)
+            record = prepare_performance(
+                root,
+                args.configuration,
+                fetch_tags=args.fetch_tags,
+                allow_git_mutations=args.allow_git_mutations,
+                release_intent=args.release_intent,
+                dependencies=settings.release.published_dependencies,
+                owner=settings.path(args.owner) if args.owner is not None else None,
+                checkpoint=args.checkpoint,
+            )
+            workflow = load_performance_release(root, args.configuration)
             phases = "".join(f"{phase.title()}: {tag} {revision}\n" for phase, (tag, revision) in record.identities.items())
             _write_stdout(f"{phases}Saved preparation: {workflow.preparation}\n".encode("utf-8"))
         elif args.action == "release":
             measure_release(
                 root,
-                workflow,
+                args.configuration,
+                release_intent=args.release_intent,
                 allow_git_mutations=args.allow_git_mutations,
                 checkpoint=args.checkpoint,
                 resume=args.resume,
@@ -225,6 +240,7 @@ def run(args: argparse.Namespace, settings: Config) -> int:
             )
             print("Retained measurement and report. README publication is a separate step.")
         else:
+            workflow = load_performance_release(root, args.configuration)
             plan = load_readme_plan(root, workflow, identities=_phase_identities(args) or None)
             if args.preview:
                 _write_stdout(preview_publication(plan).encode("utf-8"))

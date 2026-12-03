@@ -24,7 +24,7 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from packaging.requirements import Requirement
-from packaging.tags import parse_tag, sys_tags
+from packaging.tags import Tag, parse_tag, sys_tags
 from packaging.utils import canonicalize_name, parse_wheel_filename
 from packaging.version import Version
 
@@ -189,19 +189,20 @@ def _check_installation(observed: dict[str, Any], name: str, version: str) -> No
         raise ValueError(f"{name}: installed or isolated runtime version differs from its declared and locked pin")
 
 
-def _check_lock(root: Path) -> None:
+def _check_lock(root: Path, *, python: str = sys.executable, checkout: Path | None = None) -> None:
     """Check uv lock freshness offline using an external executable and a separate project environment."""
     from research_repo_tools.process import ExecutableNotFoundError, resolve_executable, run_command
 
     if os.environ.get("UV_CONFIG_FILE") or os.environ.get("UV_NO_CONFIG", "").lower() not in {"", "0", "false"}:
         raise ValueError("published dependency proof requires the observed project's uv configuration")
+    checkout = (checkout or root).resolve()
     environment = {key: value for key, value in os.environ.items() if key.upper() not in {"PATH", "UV_FROZEN"}}
-    environment["PATH"] = os.pathsep.join(entry for entry in os.get_exec_path() if Path(entry).is_absolute() and not _in_checkout(Path(entry), root.resolve()))
+    environment["PATH"] = os.pathsep.join(entry for entry in os.get_exec_path() if Path(entry).is_absolute() and not _in_checkout(Path(entry), checkout))
     try:
         uv = resolve_executable("uv", cwd=root, env=environment)
     except ExecutableNotFoundError as error:
         raise ValueError("release dependency verification requires uv outside the observed checkout") from error
-    if _in_checkout(uv, root.resolve()):
+    if _in_checkout(uv, checkout):
         raise ValueError("release dependency verification requires uv outside the observed checkout")
     with tempfile.TemporaryDirectory(prefix="release-dependency-lock-") as directory:
         # uv inspects an existing project interpreter even with --python. Never
@@ -217,7 +218,7 @@ def _check_lock(root: Path) -> None:
                 "--no-python-downloads",
                 "--no-build",
                 "--python",
-                sys.executable,
+                python,
                 "--directory",
                 str(root.resolve()),
                 "--project",
@@ -308,6 +309,7 @@ def _published_wheel(
     limit: int = 32 * 1024 * 1024,
     scripts: Path | None = None,
     verified: VerifiedSource | None = None,
+    target_tags: frozenset[Tag] | None = None,
     relocated_checks: list[Callable[[], None]] | None = None,
 ) -> None:
     """Match installed files to a locked and verified registry wheel for the package."""
@@ -341,7 +343,7 @@ def _published_wheel(
         if not isinstance(wheel, str):
             raise ValueError(f"{name}: installed WHEEL provenance is missing")
         tags = {tag for raw in Parser().parsestr(wheel).get_all("Tag", []) for tag in parse_tag(raw)}
-        if not tags.intersection(sys_tags()):
+        if not tags.intersection(sys_tags() if target_tags is None else target_tags):
             raise ValueError(f"{name}: installed wheel tags are incompatible with the verifying Python/platform")
         candidates = []
         for artifact in locked.get("wheels", []):
@@ -585,7 +587,10 @@ def _check_release_dependencies(root: Path, *, packages: tuple[str, ...] | None)
             if name in build_packages:
                 _check_build_installations(root, name, version, locked, installed, installation_checks)
             else:
-                _published_wheel(name, version, locked, installed)
+                try:
+                    _published_wheel(name, version, locked, installed)
+                except _NoMatchingWheel as error:
+                    raise ValueError(f"python:.: {error}") from error
             report("verified", "selected runtime", checked=index + 1, total=len(pending), detail=name)
 
         def unchanged() -> None:

@@ -300,14 +300,23 @@ def load_preparation(root: Path, settings: PerformanceRelease) -> Preparation:
     return record
 
 
+def _acquisition_owner(root: Path, settings: PerformanceRelease, owner: Path | None) -> Path:
+    from research_repo_tools.release_backup import acquisition_directory
+
+    tag = settings.current or "v" + read_package_info(root).version
+    return acquisition_directory(root, settings.repository, tag, owner)
+
+
 def prepare_performance(
     root: Path,
-    settings: PerformanceRelease,
+    settings: PerformanceRelease | str,
     *,
     fetch_tags: bool = False,
     allow_git_mutations: bool = False,
     release_intent: bool = False,
     dependencies: tuple[str, ...] = (),
+    owner: Path | None = None,
+    checkpoint: str | None = None,
 ) -> Preparation:
     """Atomically retain independently resolved assertions; never measure or publish.
 
@@ -317,10 +326,19 @@ def prepare_performance(
     with selections from standalone controller configuration.
     """
     root = root.resolve(strict=True)
-    if release_intent:
+    if release_intent or owner is not None:
         from research_repo_tools.dependency_provenance import check_release_dependencies
 
         check_release_dependencies(root, packages=dependencies)
+    if isinstance(settings, str):
+        settings = load_performance_release(root, settings)
+    if release_intent or owner is not None or checkpoint is not None:
+        existing = [_path(root, name) for name in (settings.payload, settings.manifest)]
+        existing.append(_acquisition_owner(root, settings, owner))
+        if checkpoint is not None:
+            existing.append(_path(root, checkpoint, directory=True))
+        if retained := next((path for path in existing if path.exists()), None):
+            raise ValueError(f"existing acquisition at {retained}; preserve the preparation and resume or capture the original")
     if fetch_tags and not allow_git_mutations:
         raise ValueError("fetching tags requires --allow-git-mutations; omit --fetch-tags to use reviewed local tags")
     destination = _scratch(root, settings.preparation)
@@ -382,7 +400,7 @@ def load_readme_plan(root: Path, settings: PerformanceRelease, *, identities: Ma
 
 def measure_release(
     root: Path,
-    settings: PerformanceRelease,
+    settings: PerformanceRelease | str,
     *,
     allow_git_mutations: bool = False,
     checkpoint: str | None = None,
@@ -412,17 +430,24 @@ def measure_release(
     from research_repo_tools.publication import publish_publication
 
     root = root.resolve(strict=True)
+    if release_intent or owner is not None:
+        from research_repo_tools.dependency_provenance import check_release_dependencies
+
+        check_release_dependencies(root, packages=dependencies)
+    if isinstance(settings, str):
+        settings = load_performance_release(root, settings)
+    if release_intent or owner is not None:
+        owner = _acquisition_owner(root, settings, owner)
     if owner is not None:
-        from research_repo_tools.files import _directory_target
         from research_repo_tools.report_inventory import report_configuration
         from research_repo_tools.suite_measurement import SuiteMeasurementPlan
 
         if before_promotion is not None:
             raise ValueError("choose the shared owner handoff or a custom before-promotion hook")
-        target = _directory_target(owner.absolute())
-        _validate_distinct_paths((root, target))
-        if target.exists() or any(_path(root, name).exists() for name in (settings.payload, settings.manifest)):
+        if owner.exists() or any(_path(root, name).exists() for name in (settings.payload, settings.manifest)):
             raise ValueError("owner or retained scratch evidence already exists; use performance capture to recover it")
+        if checkpoint is not None and not resume and _path(root, checkpoint, directory=True).exists():
+            raise ValueError("checkpoint already exists; resume the original acquisition with --resume")
         measurement = load_measurement(root, settings.measurement)
         _, report = report_configuration(root, settings.report)
         if (
@@ -436,10 +461,6 @@ def measure_release(
             context = dict(suite.measurement.measurement.context)
             if (context.get("repository"), context.get("acquisition-owner")) != (settings.repository, "local"):
                 raise ValueError("candidate suite must declare its repository and local acquisition owner")
-    if release_intent or owner is not None:
-        from research_repo_tools.dependency_provenance import check_release_dependencies
-
-        check_release_dependencies(root, packages=dependencies)
     record = load_preparation(root, settings)
     if isinstance(record.pair, (SeriesPair, SeriesBaseline)) and owner is None:
         raise ValueError("series release acquisition requires an external --owner handoff")
