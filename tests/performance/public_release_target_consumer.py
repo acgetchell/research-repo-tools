@@ -11,6 +11,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from functools import partial
 from pathlib import Path
 from typing import Any, override
 from unittest.mock import patch
@@ -32,6 +33,7 @@ from research_repo_tools.release_assets import (
 )
 from research_repo_tools.release_publishing import publish_reviewed_release
 from research_repo_tools.release_staging import stage_release_assets
+from tests.fixture_environment import git_environment
 from tests.fixtures.receipts import Provider
 
 REPOSITORY = "example/project"
@@ -387,6 +389,7 @@ class TestReleaseStaging(unittest.TestCase):
             send.assert_called_once()
 
     def test_review_and_publish_require_the_original_successful_benchmark(self):
+        from research_repo_tools.process import run_git_command
         from research_repo_tools.release_backup import evidence_directory
         from research_repo_tools.release_receipts import TagPushPolicy
 
@@ -396,10 +399,18 @@ class TestReleaseStaging(unittest.TestCase):
             b'[project]\nname="sample"\nversion="1.2.3"\n[tool.research-repo-tools.publishing]\n'
             b'registry="pypi"\npackage="sample"\nrepository="example/project"\nrequired-checks=[{name="ci",app-id=7}]\n'
         )
-        (checkout / "tooling/release-workflow.toml").write_bytes(
+        policy = checkout / "tooling/release-workflow.toml"
+        policy.write_bytes(
             b'schema=1\nbenchmark-asset="payload.tar.gz"\nbenchmark-workflow="benchmark.yml"\nbenchmark-job="archive"\nbenchmark-step="Check transfer"\n'
         )
-        state = evidence_directory(checkout, REPOSITORY, TAG, SHA).parent
+        git = partial(run_git_command, cwd=checkout, env=git_environment())
+        git(["init", "-q"])
+        git(["add", "--", "tooling/release-workflow.toml", "pyproject.toml"])
+        git(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--no-gpg-sign", "-m", "Release policy"])
+        commit = git(["rev-parse", "HEAD"]).stdout.strip()
+        self.target = ReleaseTarget(REPOSITORY, TAG, 9, commit, TAG)
+        self.server.commit = commit
+        state = evidence_directory(checkout, REPOSITORY, TAG, commit).parent
         provider = Provider(TagPushPolicy(REPOSITORY, ".github/workflows/benchmark.yml", "Benchmarks", (("archive", ("Check transfer",)),)), self.target)
         provider.run["event"] = "workflow_dispatch"
         provider.artifact["name"] = "benchmark-dispatch-101-1"
@@ -412,8 +423,8 @@ class TestReleaseStaging(unittest.TestCase):
         self.enterContext(patch("research_repo_tools.release_workflow._collect", return_value=(self.target, files)))
         self.enterContext(patch("research_repo_tools.release_workflow.require_release_checkout"))
         self.enterContext(patch("research_repo_tools.release_assets.require_release_checkout"))
-        self.enterContext(patch("research_repo_tools.release_publishing._check_release_source", return_value=SHA))
-        head = subprocess.CompletedProcess([], 0, SHA)
+        self.enterContext(patch("research_repo_tools.release_publishing._check_release_source", return_value=commit))
+        head = subprocess.CompletedProcess([], 0, commit)
         self.enterContext(patch("research_repo_tools.release_workflow.run_git_command", return_value=head))
         self.enterContext(patch("research_repo_tools.release_publishing.run_git_command", return_value=head))
         self.enterContext(patch("research_repo_tools.release_publishing._api", return_value={"enabled": True}))
@@ -459,7 +470,7 @@ with (
     sys.exit(status)
 """,
                 str(checkout),
-                SHA,
+                commit,
                 TAG,
             ],
             cwd=checkout,
@@ -500,6 +511,13 @@ with (
         provider.retain({"benchmark-dispatch.json": json.dumps(record).encode()})
         workflow("review")
         workflow("review")
+
+        # The released commit still requires verification if the working policy disappears.
+        policy.unlink()
+        with patch.dict(provider.run, conclusion="failure"):
+            workflow("review", error="has not succeeded")
+            workflow("publish", "--approve", error="has not succeeded")
+        self.assertEqual(self.server.published, 0)
 
         with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "benchmark publication requires the original reviewed transfer"):
             publish_reviewed_release(config.load(None, checkout), TAG)
@@ -1513,6 +1531,7 @@ class TestReleaseTargetConsumer(unittest.TestCase):
             patch("research_repo_tools.release_publishing._check_release_source", return_value=SHA),
             patch("research_repo_tools.release_publishing.lookup_release", return_value=draft),
             patch("research_repo_tools.release_publishing.run_git_command", return_value=subprocess.CompletedProcess([], 0, SHA, "")),
+            patch("research_repo_tools.release_workflow._released_workflow_policy", return_value=None),
         ):
             publish_reviewed_release(settings, TAG)
             self.assertEqual(self.server.published, 1)

@@ -241,8 +241,10 @@ The job must verify the staged archive for the dispatched tag and transfer. The 
 For configured benchmark releases, use `just release-review TAG` and `just release-publish TAG`.
 Review checks that the original run, job and verification step succeeded on attempt 1 and authenticates the retained inputs against the exact transfer.
 It saves the run, job and receipt artifact identities in `reviewed-benchmark.json` in the handoff directory.
-Publication rechecks the live evidence against that selection immediately before publishing the draft.
-For a handoff reviewed by an older controller, repeat review to record the verifier selection.
+Review and publication read the benchmark policy from the released commit. Publication rechecks the live evidence against the saved selection
+immediately before publishing the draft. For a handoff reviewed by an older controller, repeat review if the original attempt succeeded and its
+hosted dispatch-input artifact is still available. Otherwise, preserve the draft and handoff for maintainer reconciliation. Rerunning the workflow
+creates a later attempt that cannot authenticate the original dispatch.
 
 Run `just release-status` to see the commit-specific handoff directory. It holds the native selection, staging journal,
 completed transfer and reviewed SHA-256. Keep it for retries. To find the default acquisition directory, replace the final

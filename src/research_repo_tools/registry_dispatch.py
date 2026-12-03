@@ -344,7 +344,7 @@ def verify_benchmark(settings: Config, target: ReleaseTarget, transfer: bytes | 
     """Bind draft approval to the original verifier and reauthenticate it before publication."""
     from research_repo_tools.release_workflow import _state
 
-    config = _configuration(settings)
+    config = _configuration(settings, commit=target.commit)
     workflow = config.get("benchmark-workflow")
     if workflow is None:
         return

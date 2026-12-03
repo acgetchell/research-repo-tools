@@ -218,6 +218,7 @@ def test_gate_rejects_checkout_event_lifecycle_and_package_mismatches(consumer, 
 
 def test_explicit_draft_publication_rechecks_before_one_lifecycle_mutation(consumer, monkeypatch, capsys):
     settings, _, release = consumer
+    monkeypatch.setattr("research_repo_tools.release_workflow._released_workflow_policy", lambda root, commit: None)
     monkeypatch.setattr(publishing, "lookup_release", lambda *args: replace(release, draft=True))
     commands = []
     monkeypatch.setattr(assets, "_release_by_id", lambda *args: replace(release, draft=True))
@@ -300,6 +301,7 @@ def test_registry_cli_blocks_existing_versions_and_unavailable_evidence(consumer
 @pytest.mark.parametrize(
     ("declaration", "diagnostic"),
     [
+        ('unknown="field"', "unsupported release workflow configuration"),
         ('benchmark-job="verify"', "benchmark-job must be a display name for a configured benchmark workflow"),
         ('benchmark-asset="archive.tgz"\nbenchmark-workflow="verify.yml"\nbenchmark-step=""', "benchmark-step must be a display name"),
         ('benchmark-asset="archive.tgz"\nbenchmark-workflow="subdir/verify.yml"', "benchmark workflow must be a workflow filename"),
@@ -315,6 +317,20 @@ def test_invalid_benchmark_verifier_policy_stops_the_release_workflow(consumer, 
     args = cli.parser().parse_args(["release", "workflow", "review", "v1.2.3"])
     with pytest.raises(ValueError, match=diagnostic):
         run_workflow(settings, args)
+
+
+@pytest.mark.parametrize("mode,size", [(b"120000", 5), (b"100644", 65537)])
+def test_released_workflow_policy_rejects_links_and_oversized_blobs_before_reading(consumer, monkeypatch, mode, size):
+    from unittest.mock import Mock
+
+    from research_repo_tools.release_workflow import _configuration
+
+    settings, _, _ = consumer
+    listing = Mock(return_value=b" ".join([mode, b"blob", str(size).encode(), b"a" * 40]) + b"\n")
+    monkeypatch.setattr("research_repo_tools.source_exports._git", listing)
+    with pytest.raises(ValueError, match="released workflow policy must be a regular file"):
+        _configuration(settings, commit=SHA)
+    listing.assert_called_once()
 
 
 def test_registry_verification_excludes_the_rendered_benchmark_from_python_distributions(consumer, monkeypatch):

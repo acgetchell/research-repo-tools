@@ -25,6 +25,8 @@ __all__: list[str] = []
 
 _NATIVE = "tooling/release-evidence.toml"
 _RECEIPT = "tooling/draft-receipt.toml"
+_WORKFLOW = "tooling/release-workflow.toml"
+_WORKFLOW_LIMIT = 65536
 
 
 def _run(settings: Config, *arguments: str) -> None:
@@ -43,11 +45,28 @@ def _retain(path: Path, payload: bytes) -> None:
             raise ValueError(f"original release handoff differs at {path}") from None
 
 
-def _configuration(settings: Config) -> dict[str, str]:
-    path = settings.root / "tooling/release-workflow.toml"
-    if not path.exists():
+def _released_workflow_policy(root: Path, commit: str) -> bytes | None:
+    from research_repo_tools.source_exports import _git
+
+    # An empty successful listing proves absence. A missing commit or blob is an error.
+    entry = _git(root, "ls-tree", "--full-tree", "--format=%(objectmode) %(objecttype) %(objectsize) %(objectname)", commit, "--", _WORKFLOW)
+    if not entry:
+        return None
+    match = re.fullmatch(rb"100(?:644|755) blob ([0-9]+) ([0-9a-f]{40})\n", entry)
+    if match is None or int(match[1]) > _WORKFLOW_LIMIT:
+        raise ValueError("released workflow policy must be a regular file of at most 65536 bytes")
+    return _git(root, "cat-file", "blob", match[2].decode("ascii"))
+
+
+def _configuration(settings: Config, *, commit: str | None = None) -> dict[str, str]:
+    if commit is None:
+        path = settings.root / _WORKFLOW
+        payload = _read(path, _WORKFLOW_LIMIT) if path.exists() else None
+    else:
+        payload = _released_workflow_policy(settings.root, commit)
+    if payload is None:
         return {}
-    raw = tomllib.loads(_read(path, 65536).decode("utf-8"))
+    raw = tomllib.loads(payload.decode("utf-8"))
     schema = raw.pop("schema", None)
     labels = {"benchmark-job", "benchmark-step"}
     paths = {"native-policy", "draft-receipt-policy", "benchmark-asset", "benchmark-workflow", "event-policy", "registry-workflow"}

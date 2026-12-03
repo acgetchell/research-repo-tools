@@ -140,6 +140,7 @@ class TestPublishingConsumer(unittest.TestCase):
             patch("research_repo_tools.changelog.notes", return_value=("notes\n", self.root / "CHANGELOG.md", "heading")),
             patch("research_repo_tools.release_publishing.lookup_release", return_value=replace(draft, identifier=10)) as lookup,
             patch("research_repo_tools.release_publishing.revalidate_release_target", return_value=draft),
+            patch("research_repo_tools.release_workflow._released_workflow_policy", return_value=None),
             patch("research_repo_tools.release_publishing._publish_release", return_value=replace(draft, draft=False, immutable=True)) as publish,
         ):
             with contextlib.redirect_stdout(io.StringIO()) as progress, self.assertRaises(ValueError):
@@ -778,6 +779,7 @@ class TestPublishingConsumer(unittest.TestCase):
             patch("research_repo_tools.release_publishing.lookup_release", return_value=draft),
             patch("research_repo_tools.release_publishing.run_git_command", return_value=subprocess.CompletedProcess([], 0, sha, "")),
             patch("research_repo_tools.release_assets._observe_release_target", return_value=draft),
+            patch("research_repo_tools.release_workflow._released_workflow_policy", return_value=None),
             patch("research_repo_tools.dependency_provenance.check_release_dependencies", side_effect=[(), ValueError("upstream crate was yanked")]) as proof,
             patch("research_repo_tools.release_publishing._publish_release", return_value=replace(draft, draft=False)) as publish,
         ):

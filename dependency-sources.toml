@@ -6,7 +6,7 @@ directory = "."
 release-owned = ["."]
 
 [source-builds]
-packages = ["actionlint-py", "pyyaml", "ruamel-yaml-clib"]
+packages = ["actionlint-py", "pyyaml"]
 group = "build"
 
 [[source-builds.external]]
