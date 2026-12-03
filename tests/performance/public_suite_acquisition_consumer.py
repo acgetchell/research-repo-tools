@@ -1511,9 +1511,13 @@ sys.exit(status)
         from research_repo_tools.performance_release import load_performance_release, load_preparation
         from research_repo_tools.process import run_git_bytes
 
+        self.enterContext(patch.dict(os.environ))
+        os.environ.pop("RRT_RELEASE_ACQUISITION", None)
         self.enterContext(patch("research_repo_tools.source_exports._git", original_git_query))
-        checkout = self.root
-        owner = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve() / "owner"
+        checkout = self.root / "checkout with spaces"
+        checkout.mkdir()
+        self.log = checkout / "calls.log"
+        owner = self.root / "explicit owner"
         env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
         env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
 
@@ -1772,9 +1776,27 @@ sys.exit(status)
         # New version has distinct scratch and owner storage; leave the first raw samples intact.
         next_workflow = checkout / "next.toml"
         next_workflow.write_bytes((checkout / "workflow.toml").read_bytes().replace(b"scratch/", b"scratch/next/"))
-        next_owner = owner.with_name("next")
-        self.assertEqual(main([*args, "prepare", "next.toml"]), 0)
-        self.assertEqual(main([*args, "release", "next.toml", "--owner", str(next_owner), "--progress", "none"]), 0)
+        from research_repo_tools.release_backup import handoff_directory
+
+        next_owner = handoff_directory(checkout, "example/library", draft) / "acquisition"
+        self.assertEqual(main([*args, "prepare", "next.toml", "--release-intent"]), 0)
+        self.assertEqual(main([*args, "release", "next.toml", "--release-intent", "--progress", "none"]), 0)
+        import subprocess
+
+        locator = (
+            "from pathlib import Path; from research_repo_tools.release_backup import acquisition_directory; "
+            "import sys; print((acquisition_directory(Path.cwd(), sys.argv[1], sys.argv[2]) / 'acquisition.sha256').read_text(encoding='ascii').strip())"
+        )
+        observed = subprocess.run([sys.executable, "-I", "-c", locator, workflow.repository, draft], cwd=checkout, capture_output=True, check=True)
+        self.assertEqual(observed.stdout.decode().strip(), (next_owner / "acquisition.sha256").read_text(encoding="ascii").strip())
+        with patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("capture remeasured")):
+            self.assertEqual(main([*args, "capture", "next.toml", "--release-intent"]), 0)
+            # Recover an intact older explicit owner using the same override as release acceptance.
+            moved = self.root / "retained owner with spaces"
+            next_owner.rename(moved)
+            with patch.dict(os.environ, {"RRT_RELEASE_ACQUISITION": str(moved)}):
+                self.assertEqual(main([*args, "capture", "next.toml", "--release-intent", "--promote"]), 0)
+            moved.rename(next_owner)
         self.assertEqual(self.log.read_bytes().count(b"shared measure"), 3)
         self.assertEqual(((owner / "run.json").read_bytes(), (owner / "evidence.json").read_bytes()), raw)
         for field, value in (("id", "renamed"), ("workloads", {"shared": ["shared/changed"]})):
@@ -3306,15 +3328,19 @@ sys.exit(status)
 
     def test_release_workflow_reuses_the_original_benchmark_and_native_selection(self):
         from research_repo_tools import config, release_workflow
+        from research_repo_tools.release_backup import handoff_directory
         from tests.fixtures.release_evidence import interface_policy
+
+        self.root /= "release checkout"
+        self.root.mkdir()
 
         _, policy, native, verifier, accepted, _ = self.candidate_fixture(generated=True)
         tag, commit = policy.tag, policy.commit
         self.assertIsNotNone(commit)
         assert commit is not None
         with tempfile.TemporaryDirectory() as outside:
-            state = Path(outside).resolve() / commit
-            owner = state.parent / "acquisition"
+            state = handoff_directory(self.root, policy.repository, tag) / commit
+            owner = Path(outside).resolve() / "retained acquisition"
             owner.mkdir()
             (state / "evidence").mkdir(parents=True)
             tooling = self.root / "tooling"
@@ -3344,7 +3370,6 @@ sys.exit(status)
             )
             with (
                 patch.dict(os.environ, {"RRT_RELEASE_ACQUISITION": str(owner)}),
-                patch.object(release_workflow, "_state", return_value=state),
                 patch("research_repo_tools.release_interfaces.require_release_checkout"),
                 patch(
                     "research_repo_tools.release_publishing._api",
@@ -3378,6 +3403,11 @@ sys.exit(status)
                             self.assertFalse((state / "policy.json").exists())
                         verifier.return_value = selection
                         release_workflow.accept_benchmarks(settings, tag, commit, selection, require_saved=saved)
+                # A new release shell can find the moved, original evidence with
+                # no remembered override or explicit owner argument.
+                owner.rename(state.parent / "acquisition")
+                del os.environ["RRT_RELEASE_ACQUISITION"]
+                release_workflow.accept_benchmarks(settings, tag, commit, selection, require_saved=True)
                 self.assertEqual((state / "revalidated.json").read_bytes(), accepted)
                 self.assertEqual((state / "acceptance.json").read_bytes(), accepted)
                 files = release_workflow._benchmark_files(settings, state, "fixture-{tag}.tar.gz", tag)

@@ -40,12 +40,13 @@ preparation invalidates the saved preparation.
 
 Configure a schema-2 report using the `complete-report.toml` template before acquisition. In each suite's
 `[suites.measurement]` table, set `context = { repository = "owner/project", acquisition-owner = "local" }`
-with the repository from the release workflow. Set `owner` to a new absolute
-directory path outside the checkout, under the acquisition owner's control.
+with the repository from the release workflow. With `--release-intent`, preparation,
+acquisition, capture, and subsequent release evidence acceptance share the
+external tag handoff's `acquisition` directory. This location works across shells.
 
 ```sh
-just performance-prepare tooling/performance-release.toml --release-intent
-just performance-release tooling/performance-release.toml --owner "$owner" --checkpoint target/release-trials
+just performance-prepare tooling/performance-release.toml --release-intent --checkpoint target/release-trials
+just performance-release tooling/performance-release.toml --release-intent --checkpoint target/release-trials
 just performance-readme tooling/performance-release.toml
 ```
 
@@ -60,8 +61,20 @@ retains the resulting entire schedule. No consumer chooses a fresh seed later.
 Before promoting the report, the command saves the original run, evidence manifest,
 policy, publication receipt, and both SHA-256 digests in the owner directory.
 Retain this handoff independently of the release PR. If capture or promotion
-fails after measurement, retry with
-`just performance capture tooling/performance-release.toml --owner "$owner" --promote`.
+fails after measurement, run
+`just performance capture tooling/performance-release.toml --release-intent` to
+retain or verify the original scratch payload and envelope. Add `--promote` to
+publish their report. After an interrupted measurement, resume the original
+`performance-release` command with its original checkpoint and `--resume`.
+Prepare checks the selected checkpoint, owner and scratch before fetching tags
+or rediscovering the release pair.
+
+To reuse an older external owner, set `RRT_RELEASE_ACQUISITION` to its absolute
+path in each release shell, including the shell running `just release-evidence`.
+An explicit `--owner` takes precedence during preparation, measurement and
+capture. Alternatively, move the intact owner directory, including its independent
+digests, to the unused canonical acquisition path under the tag handoff and use
+`--release-intent`. Capture verifies the retained evidence before optional promotion.
 For Python adapters, see the [publisher contract and capture hooks](candidate-reuse-api.md#committed-publisher-evidence).
 Commit the generated outputs to the preparation PR. Run the
 [offline preflight](candidate-reuse-api.md#offline-preparation-preflight)

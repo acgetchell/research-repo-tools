@@ -52,6 +52,13 @@ def add_commands(groups) -> None:
     assemble.add_argument("--saved-sample")
     add_command(commands, "assets")
     add_command(commands, "baseline")
+    calibration = commands.add_parser("calibrate", help="collect an independent Criterion calibration session or report retained evidence")
+    calibration.add_argument("configuration")
+    calibration.add_argument("--checkpoint", required=True)
+    mode = calibration.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--session", help="predeclared reference-N or trial-N session")
+    mode.add_argument("--report", action="store_true", help="regenerate the JSON report from retained sessions")
+    calibration.add_argument("--resume", action="store_true", help="continue an existing calibration checkpoint")
     add_command(commands, "capture")
     command_timing = commands.add_parser("command-time", help="acquire exploratory external-command wall timings, separate from Criterion")
     command_timing.add_argument("configuration")
@@ -133,6 +140,11 @@ def run(args: argparse.Namespace, settings: Config) -> int:
     """Dispatch a performance command using the consumer configuration and return its exit status."""
     from research_repo_tools import performance_workflows
 
+    if args.action == "calibrate":
+        from research_repo_tools.calibration import calibrate
+
+        _write_stdout(calibrate(settings.root, args.configuration, args.checkpoint, session=args.session, resume=args.resume))
+        return 0
     if args.action in performance_workflows.COMMANDS:
         return performance_workflows.run(args, settings)
     if args.action in {"assemble-suites", "pack-suite"}:

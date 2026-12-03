@@ -131,7 +131,7 @@ Actions that must come from one release, such as an initializer and analyzer.
 | Set up or update a repository | [Installation and cleanup][toolchain] · [Dependency updates and Actions pins][updates-guide] · [Migration][migration] |
 | Check code and workflows | [Python, Cargo, security scans and review][checks-guide] · [GitHub settings][github-settings] · [Dependabot approvals][dependabot] |
 | Work with notebooks and papers | [Run notebooks][notebooks-guide] · [Build reproducible papers][papers-guide] |
-| Measure performance | [Time a command][timing-guide] · [Record benchmark evidence][performance-guide] · [Reuse an acquisition][candidate-guide] · [Publish reports and figures][reports-guide] |
+| Measure performance | [Time a command][timing-guide] · [Record benchmark evidence][performance-guide] · [Calibrate Criterion protocols][calibration-guide] · [Reuse an acquisition][candidate-guide] · [Publish reports and figures][reports-guide] |
 | Prepare a release | [Generate changelogs][changelog] · [Update metadata][release] · [Prepare a draft][draft-guide] |
 | Verify and publish a release | [Consumer release guide][consumer-release-guide] · [Verify evidence][evidence-guide] · [Reuse CI checks][reuse-guide] · [Recover an unfinished release][recovery-guide] |
 
@@ -258,6 +258,7 @@ BSD-3-Clause. See [LICENSE][license].
 [migration]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/migration.md
 [notebooks-guide]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/RUNNING_NOTEBOOKS.md
 [papers-guide]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/BUILDING_PAPERS.md
+[calibration-guide]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/CALIBRATING_CRITERION.md
 [performance-guide]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/RECORDING_PERFORMANCE.md
 [pypi]: https://pypi.org/project/research-repo-tools/
 [pypi-badge]: https://badgen.net/pypi/v/research-repo-tools

@@ -1810,7 +1810,12 @@ class TestSourceWorkflows(unittest.TestCase):
                     self.assertEqual(self.snapshot(), before)
                     self.assertEqual(rust.read_bytes(), original_rust)
                     sync_tools.side_effect = None
+                retained = None if workspace else self.retained_run()
                 self.assertEqual(cli.main(arguments), 0, errors.getvalue())
+                if retained is not None:
+                    path, original_digest = retained
+                    with path.open("rb") as stream:
+                        self.assertEqual(hashlib.file_digest(stream, "sha256").hexdigest(), original_digest)
                 expected = original_rust if workspace else original_rust.replace(b"1.98.0", b"1.98.1")
                 self.assertEqual(rust.read_bytes(), expected)
                 if not workspace:
@@ -2197,38 +2202,62 @@ class TestSourceWorkflows(unittest.TestCase):
         apply_source(plan, provider=self.provider)
         self.assertIn(COMMIT.encode(), (self.root / "uv.lock").read_bytes())
 
-    def test_snapshot_limits_reject_oversized_and_aggregate_inputs_before_copying(self) -> None:
+    def retained_run(self) -> tuple[Path, str]:
+        path = self.root / "retained-run.json"
+        # Generate on disk without allocating a second checkout-sized object.
+        with path.open("wb") as stream:
+            stream.seek(128 * 1024 * 1024)
+            stream.write(b"X")
+        with path.open("rb") as stream:
+            return path, hashlib.file_digest(stream, "sha256").hexdigest()
+
+    def test_large_ignored_evidence_is_copied_rechecked_and_preserved_on_git_transition(self) -> None:
+        from research_repo_tools import cli
+
         self.python()
         self.policy("python", git=True)
-        data = self.root / "untracked.data"
-        data.write_bytes(b"x" * 2049)
-        (self.root / ".gitignore").write_bytes(b"*.data\n")
-        before = self.snapshot()
-        with patch.object(dependency_policy, "MAX_SNAPSHOT_FILE_BYTES", 2048), patch.object(dependency_workflows, "_resolve_candidate") as resolve:
-            with self.assertRaisesRegex(ValueError, "byte limit"):
-                plan_source(self.root, "upstream", provider=self.provider)
-            resolve.assert_not_called()
-        self.assertEqual(self.snapshot(), before)
-        data.write_bytes(b"x" * 128)
-        aggregate = sum(len(content) for content in self.snapshot().values())
-        with patch.object(dependency_policy, "MAX_SNAPSHOT_BYTES", aggregate - 1), patch.object(dependency_workflows, "_resolve_candidate") as resolve:
-            with self.assertRaisesRegex(ValueError, "byte limit"):
-                plan_source(self.root, "upstream", provider=self.provider)
-            resolve.assert_not_called()
-        with patch.object(dependency_workflows, "MAX_SNAPSHOT_FILES", 2):
-            with self.assertRaisesRegex(ValueError, "entry-count limit"):
-                plan_source(self.root, "upstream", provider=self.provider)
+        data, digest = self.retained_run()
+        (self.root / ".gitignore").write_bytes(b"retained-run.json\n")
+        declarations = {path: path.read_bytes() for path in (self.root / name for name in ("pyproject.toml", "uv.lock", "dependency-sources.toml"))}
 
         def resolve(root: Path, _verified: VerifiedSource, **_kwargs: object) -> None:
-            self.assertEqual((root / "untracked.data").read_bytes(), b"x" * 128)
+            with (root / data.name).open("rb") as stream:
+                self.assertEqual(hashlib.file_digest(stream, "sha256").hexdigest(), digest)
             self.python_lock(root=root, git=True)
 
         with patch.object(dependency_workflows, "_resolve_candidate", side_effect=resolve):
             plan = plan_source(self.root, "upstream", provider=self.provider)
-        data.write_bytes(b"y" * 128)
+            with data.open("r+b") as stream:
+                stream.seek(-1, os.SEEK_END)
+                stream.write(b"Y")
+            with self.assertRaisesRegex(ValueError, "inputs changed"):
+                apply_source(plan, provider=self.provider)
+            self.assertEqual({path: path.read_bytes() for path in declarations}, declarations)
+            with data.open("r+b") as stream:
+                stream.seek(-1, os.SEEK_END)
+                stream.write(b"X")
+            args = ["--root", str(self.root), "deps", "source", "upstream"]
+            with patch.object(dependency_sources.HttpSourceProvider, "read", side_effect=self.provider.read), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.main(args), 0)
+                self.assertEqual({path: path.read_bytes() for path in declarations}, declarations)
+                self.assertEqual(cli.main([*args, "--apply"]), 0)
+        self.assertIn(COMMIT.encode(), (self.root / "uv.lock").read_bytes())
+        with data.open("rb") as stream:
+            self.assertEqual(hashlib.file_digest(stream, "sha256").hexdigest(), digest)
+
+    def test_resolver_metadata_and_inventory_keep_their_limits(self) -> None:
+        self.python()
+        self.policy("python", git=True)
+        manifest = self.root / "pyproject.toml"
+        manifest.write_bytes(manifest.read_bytes() + b"#" * 2049)
         before = self.snapshot()
-        with self.assertRaisesRegex(ValueError, "inputs changed"):
-            apply_source(plan, provider=self.provider)
+        for key, limit in (("MAX_SNAPSHOT_FILE_BYTES", 2048), ("MAX_SNAPSHOT_BYTES", sum(map(len, before.values())) - 1)):
+            with patch.object(dependency_policy, key, limit), patch.object(dependency_workflows, "_resolve_candidate") as resolve:
+                with self.assertRaisesRegex(ValueError, "byte limit"):
+                    plan_source(self.root, "upstream", provider=self.provider)
+                resolve.assert_not_called()
+        with patch.object(dependency_workflows, "MAX_SNAPSHOT_FILES", 2), self.assertRaisesRegex(ValueError, "entry-count limit"):
+            plan_source(self.root, "upstream", provider=self.provider)
         self.assertEqual(self.snapshot(), before)
 
     def test_source_copy_keeps_declared_workspaces_inside_normally_excluded_directories(self) -> None:
@@ -2247,7 +2276,7 @@ class TestSourceWorkflows(unittest.TestCase):
 
         with patch.object(dependency_workflows, "_resolve_candidate", side_effect=resolve):
             plan = plan_source(self.root, "upstream", provider=self.provider)
-        self.assertIn(member / "source.rs", dict(plan.snapshot.files))
+        self.assertIn(member / "source.rs", dict(plan.streamed))
 
     def test_resolver_preserves_managed_homes_but_excludes_overrides_and_credentials(self) -> None:
         self.provider.git("cargo")

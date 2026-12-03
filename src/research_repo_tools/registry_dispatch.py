@@ -26,6 +26,7 @@ from research_repo_tools.published_event import (
 )
 from research_repo_tools.registry import lookup_version
 from research_repo_tools.release_assets import GitHubRelease, ReleaseTarget, parse_release_target
+from research_repo_tools.release_backup import acquisition_directory
 from research_repo_tools.release_publishing import _compare_crate, _settings, check_reviewed_release, validate_event
 from research_repo_tools.release_staging import _read, verify_published_inventory
 from research_repo_tools.release_validation import (
@@ -38,7 +39,7 @@ from research_repo_tools.release_validation import (
     parse_release_json,
     read_pages,
 )
-from research_repo_tools.release_workflow import _configuration, _digest_file, _owner, _retain, _verify
+from research_repo_tools.release_workflow import _configuration, _digest_file, _retain, _verify
 
 __all__: list[str] = []
 
@@ -367,13 +368,14 @@ def _current_dispatch(target: ReleaseTarget, run: dict[str, Any], mismatch: str)
     return current
 
 
-def _registry_inputs(policy: PublishedEventPolicy, tag: str, state: Path, transfer: bytes, selected: PublishedEventSelection) -> dict[str, str]:
+def _registry_inputs(root: Path, policy: PublishedEventPolicy, tag: str, state: Path, transfer: bytes, selected: PublishedEventSelection) -> dict[str, str]:
     proof = {**asdict(selected), "transfer": sha256(transfer)}
     if policy.benchmark_asset:
+        owner = acquisition_directory(root, policy.validation.repository, tag)
         proof.update(
             acceptance=sha256(_read(state / "acceptance.json", 1024 * 1024)),
-            acquisition=_digest_file(_owner(state) / "acquisition.sha256"),
-            publication=_digest_file(_owner(state) / "publication.sha256"),
+            acquisition=_digest_file(owner / "acquisition.sha256"),
+            publication=_digest_file(owner / "publication.sha256"),
         )
     else:
         proof["native"] = parse_release_json(_read(state / "evidence" / "selection.json", 1024 * 1024))
@@ -385,7 +387,7 @@ def check_upload_capacity(settings: Config, tag: str, state: Path, transfer: byt
     # GitHub assigns signed int64 run and artifact IDs. The original attempt and SHA-256 have fixed widths.
     largest_id = 2**63 - 1
     event = PublishedEventSelection(largest_id, 1, largest_id, "sha256:" + "0" * 64)
-    _require_dispatch_capacity(_registry_inputs(_policy(settings), tag, state, transfer, event))
+    _require_dispatch_capacity(_registry_inputs(settings.root, _policy(settings), tag, state, transfer, event))
 
 
 def upload(settings: Config, target: ReleaseTarget, state: Path, *, failed_run: int | None = None) -> None:
@@ -440,7 +442,7 @@ def upload(settings: Config, target: ReleaseTarget, state: Path, *, failed_run: 
     if failed_run is not None:
         _retryable(target, history, failed_run)
     selected = _selection(policy, target)
-    inputs = _registry_inputs(policy, target.tag, state, transfer, selected)
+    inputs = _registry_inputs(settings.root, policy, target.tag, state, transfer, selected)
     _retain(state / "published-event.json", deterministic_json(asdict(selected)))
     _dispatch(settings, target, _registry_workflow(settings), inputs, state / (f"dispatch-after-{failed_run}.json" if failed_run else "dispatch.json"))
 

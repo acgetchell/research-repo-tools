@@ -140,6 +140,76 @@ class TestSourceBuilds(unittest.TestCase):
         with patch.object(dependency_builds, "_build_environment", side_effect=isolated):
             return prepare_dependency_builds(self.root, provider=self.provider)
 
+    def test_two_python_projects_use_independent_locks_environments_and_receipts(self) -> None:
+        from research_repo_tools.cli import main
+
+        ui = self.root / "tooling/ui"
+        ui.mkdir(parents=True)
+        policy = self.root / "dependency-sources.toml"
+        policy.write_bytes(policy.read_bytes().replace(b"[projects.python]", b'[projects.ui]\necosystem="python"\ndirectory="tooling/ui"\n[projects.python]'))
+        root_lock = self.root / "uv.lock"
+        root_lock.write_bytes(
+            root_lock.read_bytes().replace(
+                b'[[package]]\nname="sample-pkg"',
+                (
+                    b'dependencies=[{name="sample-pkg"}]\n[package.metadata]\nrequires-dist=[{name="sample-pkg",specifier="==1.2.3"}]\n'
+                    b'[package.metadata.requires-dev]\nbuild=[]\n[[package]]\nname="sample-pkg"'
+                ),
+            )
+        )
+        (wheel,) = self.build()
+        interpreter, support = sys.executable, ">=3.15"
+        if store := os.environ.get("RRT_TEST_NESTED_PYTHON_STORE"):
+            self.enterContext(patch.dict(os.environ, {"UV_PYTHON_INSTALL_DIR": store}))
+            interpreter, support = "3.14", ">=3.14,<3.15"
+        manifest = ui / "pyproject.toml"
+        manifest.write_bytes(f'[project]\nname="ui"\nversion="1"\nrequires-python="{support}"\n[tool.uv]\npackage=false\n'.encode())
+        run_safe_command("uv", ["sync", "--offline", "--no-config", "--no-python-downloads", "--python", interpreter], cwd=ui)
+        command = ["--root", str(self.root), "release", "dependencies"]
+        self.enterContext(patch.object(dependency_sources.HttpSourceProvider, "read", side_effect=self.provider.read))
+        with redirect_stdout(io.StringIO()), redirect_stderr(errors := io.StringIO()):
+            self.assertEqual(main(command), 0, errors.getvalue())
+
+        config = ui / ".venv/pyvenv.cfg"
+        original = config.read_bytes()
+        check_lock = dependency_provenance._check_lock
+
+        def change_configuration(root, **kwargs):
+            check_lock(root, **kwargs)
+            if root.samefile(ui):
+                config.write_bytes(original + b"\n")
+
+        try:
+            with (
+                patch.object(dependency_provenance, "_check_lock", change_configuration),
+                redirect_stdout(io.StringIO()),
+                redirect_stderr(errors := io.StringIO()),
+            ):
+                self.assertNotEqual(main(command), 0)
+            self.assertIn("dependency inputs changed", errors.getvalue())
+        finally:
+            config.write_bytes(original)
+        python = ui / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        version = run_safe_command(str(python), ["-I", "-S", "-c", "import sys; print('.'.join(map(str, sys.version_info)))"]).stdout.strip()
+        fields = [line for line in original.splitlines() if line.partition(b"=")[0].strip() != b"version_info"]
+        config.write_bytes(b"\n".join([*fields, f"version_info = {version}".encode(), b""]))
+        try:
+            with redirect_stdout(io.StringIO()), redirect_stderr(errors := io.StringIO()):
+                self.assertEqual(main(command), 0, errors.getvalue())
+        finally:
+            config.write_bytes(original)
+
+        # Put the same source-only package in the second lock and environment.
+        # Even an identical nested policy cannot authorize the root's receipt.
+        (ui / "dependency-sources.toml").write_bytes(policy.read_bytes())
+        manifest.write_bytes((self.root / "pyproject.toml").read_bytes().replace(b">=3.15", support.encode()))
+        (ui / "uv.lock").write_bytes(root_lock.read_bytes().replace(b">=3.15", support.encode()))
+        run_safe_command("uv", ["pip", "install", "--python", str(python), "--no-index", "--find-links", str(wheel.parent), "sample-pkg==1.2.3"], cwd=ui)
+        with redirect_stdout(io.StringIO()), redirect_stderr(errors := io.StringIO()):
+            self.assertNotEqual(main(command), 0)
+        self.assertIn("python:tooling/ui: sample-pkg:", errors.getvalue())
+        self.assertIn("configured sdist build receipt", errors.getvalue())
+
     def test_signing_store_rejects_checkout_aliases_in_both_directions(self) -> None:
         root = self.root.resolve()
         alias = root.with_name(root.name.upper())

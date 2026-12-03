@@ -194,10 +194,10 @@ def prepare_dependency_builds(root: Path, *, directory: Path | None = None, prov
         raise ValueError("declare dependency projects in dependency-sources.toml")
     if policy.source_builds is None:
         return ()
-    project = next(project for project in policy.projects if project.ecosystem == "python")
-    graph = inspect_project(root, project)
-    if graph.root != root:
+    project = next((project for project in policy.projects if project.ecosystem == "python" and project.directory == "."), None)
+    if project is None:
         raise ValueError("prepare source builds from the declared Python project root")
+    graph = inspect_project(root, project)
     build_policy = policy.source_builds
     before = context(root)
     uv = Path(get_safe_executable("uv")).resolve()

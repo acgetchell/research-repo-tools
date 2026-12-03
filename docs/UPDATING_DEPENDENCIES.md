@@ -874,10 +874,13 @@ multi-file publication. Failed resolution leaves the checkout unchanged; a
 publication failure rolls back, and an incomplete rollback reports retained
 backup paths. Inspect those backups before retrying. Concurrent edits require a
 new preview. No source transition upgrades tooling or publishes a package.
-Snapshots retain ignored and untracked inputs, with limits of 10,000 inventory
-entries, 32 MiB per file and 128 MiB in aggregate. Oversized inputs fail before
-copying or resolution; move unrelated large data outside the checkout before
-retrying. Generated directories, including root and nested `.uv-cache` and
+The planner includes ignored and untracked inputs, up to 10,000 inventory
+entries. Manifests, policy, locks and resolver configuration have a 32 MiB
+per-file and 128 MiB aggregate memory limit. Other files, including retained
+benchmark evidence, stream into the disposable checkout in 1 MiB chunks.
+The planner records SHA-256 over the copied bytes and rechecks those files
+before applying the transition. The disposable checkout needs disk space for
+the full copy. Generated directories, including root and nested `.uv-cache` and
 `.research-repo-tools` directories, are omitted unless they contain declared
 workspace manifests. Required workspace inputs are never omitted just to meet
 these limits.
@@ -895,7 +898,11 @@ never rename or relabel commit-based evidence as a published-artifact result.
 
 When a locked PyPI dependency needs a native source build, explicitly select it
 in the canonical policy and pin its build requirements in a locked dependency
-group. One root Python project is supported for source-build preparation:
+group. The checkout's root Python project owns the build group, external inputs
+and receipts. Other declared Python projects use their own locks and installed
+environments. Their packages must match a published wheel for their interpreter.
+For a nested project on a different Python version, provision its matching
+uv-managed base interpreter outside the checkout before running the offline check.
 
 ```toml
 [source-builds]

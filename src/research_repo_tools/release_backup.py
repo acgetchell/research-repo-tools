@@ -2,6 +2,7 @@
 
 import hashlib
 import ntpath
+import os
 import tempfile
 from collections.abc import Callable
 from functools import partial
@@ -12,7 +13,7 @@ from research_repo_tools import release_validation
 from research_repo_tools._git_checkout import _in_checkout
 from research_repo_tools.config import Config
 from research_repo_tools.evidence import deterministic_json
-from research_repo_tools.files import _directory_target, _sync_directory_tree
+from research_repo_tools.files import _directory_target, _sync_directory_tree, _validate_distinct_paths
 from research_repo_tools.release_validation import ArtifactBackup, parse_release_json
 
 
@@ -29,6 +30,18 @@ def handoff_directory(root: Path, repository: str, tag: str) -> Path:
     if _in_checkout(directory, checkout):
         raise ValueError("retain the release handoff outside the release checkout")
     return directory
+
+
+def acquisition_directory(root: Path, repository: str, tag: str, owner: Path | None = None) -> Path:
+    """Locate the original external acquisition for both measurement and acceptance."""
+    if owner is None:
+        override = os.environ.get("RRT_RELEASE_ACQUISITION")
+        owner = handoff_directory(root, repository, tag) / "acquisition" if override is None else Path(override)
+        if not owner.is_absolute():
+            raise ValueError("RRT_RELEASE_ACQUISITION must identify the original absolute acquisition directory")
+    target = _directory_target(owner.absolute())
+    _validate_distinct_paths((root, target))
+    return target
 
 
 def evidence_directory(root: Path, repository: str, tag: str, commit: str) -> Path:

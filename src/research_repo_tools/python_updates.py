@@ -214,10 +214,12 @@ def update(settings: config.Config, *, adopt_supplier: str | None = None, promot
             raise ValueError("\n".join((message, *diagnostics)))
         return None
 
+    if promotion is not None:
+        promotion.verify_inventory()
     try:
         with files.preserve_files(targets) as originals, ExitStack() as environments:
             if promotion is not None:
-                files.replace_many(dict(promotion.writes), verify=promotion.snapshot.verify)
+                files.replace_many(dict(promotion.writes), verify=promotion.verify_inputs)
             changes = {}
             # Explicit promotion and workspace supplier adoption only own supplier declarations.
             if promote is None and not (workspace and adopt_supplier is not None):

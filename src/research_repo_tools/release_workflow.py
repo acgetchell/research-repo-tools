@@ -112,13 +112,6 @@ def _state(settings: Config, tag: str, commit: str) -> Path:
     return evidence_directory(settings.root, _settings(settings).repository, tag, commit).parent
 
 
-def _owner(state: Path) -> Path:
-    path = Path(os.environ.get("RRT_RELEASE_ACQUISITION", state.parent / "acquisition"))
-    if not path.is_absolute():
-        raise ValueError("RRT_RELEASE_ACQUISITION must identify the original absolute acquisition directory")
-    return path
-
-
 def _digest_file(path: Path) -> str:
     return _digest(_read(path, 66).decode("ascii").strip(), path.name)
 
@@ -129,7 +122,9 @@ def accept_benchmarks(settings: Config, tag: str, commit: str, selection: bytes,
     if "benchmark-asset" not in config:
         return
     state = _state(settings, tag, commit)
-    owner = _owner(state)
+    from research_repo_tools.release_backup import acquisition_directory
+
+    owner = acquisition_directory(settings.root, _settings(settings).repository, tag)
     accepted = state / "acceptance.json"
     original = accepted.exists()
     if require_saved and not original:
@@ -175,8 +170,9 @@ def accept_benchmarks(settings: Config, tag: str, commit: str, selection: bytes,
 def _benchmark_files(settings: Config, state: Path, name: str, tag: str) -> dict[str, bytes]:
     from research_repo_tools.candidate_reuse import plan_candidate_archive
     from research_repo_tools.publication import publish_publication
+    from research_repo_tools.release_backup import acquisition_directory
 
-    owner = _owner(state)
+    owner = acquisition_directory(settings.root, _settings(settings).repository, tag)
     name = _render_asset_name(name, _settings(settings).package, tag)
     if name.casefold() in {"policy.json", "acceptance.json", "run.json", "evidence.json"}:
         raise ValueError("benchmark asset must be a distinct filename")

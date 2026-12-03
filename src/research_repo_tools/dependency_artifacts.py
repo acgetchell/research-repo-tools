@@ -5,10 +5,12 @@ import io
 import os
 import stat
 import tarfile
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlsplit
 
 from packaging.markers import Marker, UndefinedEnvironmentName
+from packaging.tags import Tag
 
 from research_repo_tools._archive_paths import ArchivePaths
 from research_repo_tools._dependency_observation import retain_guard
@@ -218,19 +220,27 @@ def _cargo_input(path: Path, verified: VerifiedSource, *, provider: SourceProvid
     return snapshot
 
 
-def python_environment_layout(graph: DependencyGraph) -> tuple[Path, tuple[Path, ...]]:
+@dataclass(frozen=True, slots=True)
+class PythonEnvironment:
+    directory: Path
+    sites: tuple[Path, ...]
+    configuration: InputSnapshot
+
+
+def python_environment_layout(graph: DependencyGraph) -> PythonEnvironment:
     """Fail cheap local environment prerequisites before registry traversal."""
     environment = graph.root / os.environ.get("UV_PROJECT_ENVIRONMENT", ".venv")
     if environment.is_symlink() or environment.is_junction() or not environment.resolve().is_relative_to(graph.root):
         raise ValueError("dependency environment must be contained in the observed project")
-    if not environment.exists():
-        return environment, ()
     configuration_path = environment / "pyvenv.cfg"
-    if not configuration_path.is_file():
+    snapshot = InputSnapshot.capture((configuration_path,))
+    if not environment.exists():
+        return PythonEnvironment(environment, (), snapshot)
+    configuration = snapshot.files[0][1]
+    if configuration is None:
         raise ValueError(f"dependency environment lacks {configuration_path}; recreate this environment from its declared lock")
-    configuration = configuration_path.read_text(encoding="utf-8")
-    isolated_configuration(configuration)
-    return environment, (environment_site_packages(environment),)
+    isolated_configuration(configuration.decode("utf-8"))
+    return PythonEnvironment(environment, (environment_site_packages(environment),), snapshot)
 
 
 def _active_indexes(pins: tuple[IndexedRelease, ...]) -> dict[str, IndexedRelease]:
@@ -250,7 +260,14 @@ def _active_indexes(pins: tuple[IndexedRelease, ...]) -> dict[str, IndexedReleas
     return active
 
 
-def verify_python_environment(graph: DependencyGraph, *, build_directory: Path | None = None, sources: tuple[VerifiedSource, ...] = ()) -> None:
+def verify_python_environment(
+    graph: DependencyGraph,
+    *,
+    build_directory: Path | None = None,
+    sources: tuple[VerifiedSource, ...] = (),
+    target_tags: frozenset[Tag] | None = None,
+    layout: PythonEnvironment | None = None,
+) -> None:
     """Inspect existing site-packages statically; never import consumer packages.
 
     Universal locks prove all target/extra variants. For distributions actually
@@ -262,17 +279,18 @@ def verify_python_environment(graph: DependencyGraph, *, build_directory: Path |
     from research_repo_tools.dependency_build_receipts import MAX_WHEEL_BYTES, verify_build_receipt
     from research_repo_tools.dependency_builds import locked_sdist
     from research_repo_tools.dependency_policy import load_policy
-    from research_repo_tools.dependency_provenance import _check_installation, _published_wheel, verify_wheel_payload
+    from research_repo_tools.dependency_provenance import _check_installation, _NoMatchingWheel, _published_wheel, verify_wheel_payload
 
-    environment, sites = python_environment_layout(graph)
-    environment_snapshot = InputSnapshot.capture((environment / "pyvenv.cfg",))
+    layout = layout or python_environment_layout(graph)
+    sites = layout.sites
+    environment_snapshot = layout.configuration
     inventory = distribution_inventory(sites) if sites else {}
     pins = tuple(pin for pin in graph.project.index_sources if pin.package in inventory)
     conditional = any(pin.marker is not None for pin in pins)
 
     def layout_unchanged() -> None:
         environment_snapshot.verify()
-        if python_environment_layout(graph) != (environment, sites):
+        if python_environment_layout(graph) != layout:
             raise ValueError("dependency environment layout changed during verification")
         if conditional:
             configuration = environment_snapshot.files[0][1]
@@ -307,7 +325,7 @@ def verify_python_environment(graph: DependencyGraph, *, build_directory: Path |
     import tomllib
 
     locked = tomllib.loads((graph.root / "uv.lock").read_text(encoding="utf-8"))["package"]
-    policy = load_policy(graph.root)
+    policy = load_policy(graph.checkout) if graph.root == graph.checkout else None
     builds = policy.source_builds if policy is not None else None
     # The locked Linux Semgrep wheel expands to 286,642,049 bytes (>256 MiB).
     # Keep a finite package bound without changing selected-tool verification defaults.
@@ -317,7 +335,7 @@ def verify_python_environment(graph: DependencyGraph, *, build_directory: Path |
     observations = []
     source_wheels = []
     relocated_checks = []
-    scripts = environment / ("Scripts" if os.name == "nt" else "bin")
+    scripts = layout.directory / ("Scripts" if os.name == "nt" else "bin")
     scope = f"python:{graph.project.directory}"
     report("started", "installed bytes", graph=scope, total=len(installed - owned))
     for index, name in enumerate(sorted(set(installed) - owned)):
@@ -342,16 +360,20 @@ def verify_python_environment(graph: DependencyGraph, *, build_directory: Path |
             proof = verified_sources.get(selected or RegistryRelease("python", name, version))
             if selected is not None and proof is None:
                 proof = verify_source(selected, release=True)
-            _published_wheel(
-                name,
-                version,
-                table(matches[0], "locked package"),
-                (observed,),
-                limit=native_limit,
-                scripts=scripts,
-                verified=proof,
-                relocated_checks=relocated_checks,
-            )
+            try:
+                _published_wheel(
+                    name,
+                    version,
+                    table(matches[0], "locked package"),
+                    (observed,),
+                    limit=native_limit,
+                    scripts=scripts,
+                    verified=proof,
+                    relocated_checks=relocated_checks,
+                    target_tags=target_tags,
+                )
+            except _NoMatchingWheel as error:
+                raise ValueError(f"{scope}: {error}") from error
         observations.append((name, observed))
         report("verified", "installed bytes", graph=scope, checked=index + 1, total=len(installed - owned), detail=name)
     # Discover identities again; a retained inventory must not hide additions,
