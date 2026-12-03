@@ -93,6 +93,14 @@ def verify_locked_archive(root: Path, package: str, version: str, path: Path) ->
                 raise ValueError("archive byte size differs from the registry")
             if hashlib.file_digest(stream, "sha256").hexdigest() != artifact.sha256:
                 raise ValueError("archive SHA-256 differs from the registry")
+            finished = os.fstat(stream.fileno())
+            if (
+                not os.path.samestat(path.lstat(), finished)
+                or finished.st_size != opened.st_size
+                or finished.st_mtime_ns != opened.st_mtime_ns
+                or finished.st_ctime_ns != opened.st_ctime_ns
+            ):
+                raise ValueError("selected archive changed during verification")
     except (ValueError, OSError) as error:
         raise ValueError(f"{package} {version} {kind} {path.name}: {error}") from error
     return artifact.sha256

@@ -26,6 +26,7 @@ from research_repo_tools import (
     _registry_requests,
     cli,
     config,
+    dependency_build_receipts,
     dependency_provenance,
     dependency_sources,
     process,
@@ -212,6 +213,9 @@ class TestDependencyProvenance(unittest.TestCase):
         self.assertIn("incompatible", self.run_cli("release", "dependencies", expected=1))
 
     def test_controller_requires_build_receipt_when_lock_has_only_foreign_wheels(self):
+        store = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="empty receipt store ")))
+        dependency_build_receipts._key(store, create=True)
+        self.enterContext(patch.dict(os.environ, {"RESEARCH_REPO_TOOLS_BUILD_STORE": str(store)}))
         with (self.root / "dependency-sources.toml").open("ab") as stream:
             stream.write(f'\n[source-builds]\npackages=["{PACKAGE}"]\ngroup="build"\n'.encode())
         foreign = WHEEL.replace("py3-none-any", "cp39-cp39-unknown_platform")
@@ -232,6 +236,34 @@ class TestDependencyProvenance(unittest.TestCase):
 
         self.source_lookup.side_effect = registry_lookup
         self.assertIn("selected archive changed", self.run_cli("deps", "verify-artifact", PACKAGE, VERSION, WHEEL, expected=1))
+
+    def test_selected_archive_must_still_match_the_opened_file_after_hashing(self):
+        archive = self.root.resolve() / WHEEL
+        other = self.root / "other"
+        archive.write_bytes(self.wheel)
+        other.write_bytes(self.wheel)
+        self.assertFalse(archive.samefile(other))
+        file_digest, lstat = hashlib.file_digest, Path.lstat
+        for change in ("path", "metadata"):
+            with self.subTest(change=change):
+                hashed = False
+
+                def digest(stream, algorithm):
+                    nonlocal hashed
+                    result = file_digest(stream, algorithm)
+                    hashed = True
+                    if change == "metadata":
+                        before = os.fstat(stream.fileno())
+                        os.utime(archive, ns=(before.st_atime_ns, before.st_mtime_ns - 2_000_000_000))
+                        self.assertNotEqual(os.fstat(stream.fileno()).st_mtime_ns, before.st_mtime_ns)
+                    return result
+
+                def lookup(path):
+                    # Model the renamed entry without requiring Windows delete-sharing on the open handle.
+                    return lstat(other if change == "path" and hashed and path == archive else path)
+
+                with patch.object(hashlib, "file_digest", side_effect=digest), patch.object(Path, "lstat", lookup):
+                    self.assertIn("archive changed during verification", self.run_cli("deps", "verify-artifact", PACKAGE, VERSION, WHEEL, expected=1))
 
     def test_archive_selection_requires_one_matching_lock_record_before_lookup(self):
         archive = self.root / WHEEL
