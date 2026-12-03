@@ -913,7 +913,7 @@ def test_split_signed_release_workflow_stages_reviews_and_publishes_original_fil
     immutable = release_staging.verify_published_inventory(root, target, transfer, transfer_sha256=digest)
     settings = release_handoff.config.load(root=root)
     selection = json.loads(original)
-    policy = registry_dispatch._policy(settings).validation
+    policy = registry_dispatch._policy(settings, target.commit).validation
     event = Provider(TagPushPolicy(policy.repository, policy.workflow, policy.workflow_name, policy.required_steps), target)
     event.retain_published()
     remote["zip"][201] = event.zip

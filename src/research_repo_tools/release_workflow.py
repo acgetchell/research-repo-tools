@@ -472,7 +472,7 @@ def run_workflow(settings: Config, args: argparse.Namespace, *, prepared: tuple[
             if reuse is not None:
                 # The packaged release-event and dispatch jobs require every check on the release commit.
                 check_release_source(settings, tag, commit=target.commit)
-            registry_dispatch.check_upload_capacity(settings, tag, state, transfer)
+            registry_dispatch.check_upload_capacity(settings, target, state, transfer)
             publish_reviewed_transfer(
                 settings, target, transfer, transfer_sha256=digest, review_sha256=_digest_file(state / "reviewed-content.sha256"), reuse_evidence=reuse
             )

@@ -4182,6 +4182,7 @@ sys.exit(status)
         with (
             patch.dict(os.environ, env),
             patch("research_repo_tools.registry_dispatch._policy", return_value=load_published_event_policy(owner / "event.toml")),
+            patch("research_repo_tools.release_workflow._released_workflow_policy", return_value=None),
             patch("research_repo_tools.registry_dispatch._compare_crate", return_value=owner / crate),
             patch("research_repo_tools.registry_dispatch._tools", return_value=tools),
             patch("research_repo_tools.release_interfaces.load_evidence_policy", return_value=native),

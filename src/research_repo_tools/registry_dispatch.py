@@ -25,7 +25,7 @@ from research_repo_tools.published_event import (
     verify_published_event,
 )
 from research_repo_tools.registry import lookup_version
-from research_repo_tools.release_assets import GitHubRelease, ReleaseTarget, parse_release_target
+from research_repo_tools.release_assets import GitHubRelease, ReleaseTarget, _sha, parse_release_target
 from research_repo_tools.release_backup import acquisition_directory
 from research_repo_tools.release_publishing import _compare_crate, _settings, check_reviewed_release, validate_event
 from research_repo_tools.release_staging import _read, verify_published_inventory
@@ -45,10 +45,10 @@ from research_repo_tools.release_workflow import _configuration, _digest_file, _
 __all__: list[str] = []
 
 
-def _policy(settings: Config) -> PublishedEventPolicy:
+def _policy(settings: Config, commit: str) -> PublishedEventPolicy:
     from research_repo_tools.release_interfaces import load_published_event_policy
 
-    config = _configuration(settings)
+    config = _configuration(settings, commit=commit)
     publishing = _settings(settings)
     if "event-policy" in config:
         policy = load_published_event_policy(settings.path(config["event-policy"]))
@@ -70,10 +70,10 @@ def _policy(settings: Config) -> PublishedEventPolicy:
     return PublishedEventPolicy(validation, benchmark_asset=config.get("benchmark-asset"))
 
 
-def _registry_workflow(settings: Config) -> str:
+def _registry_workflow(settings: Config, commit: str) -> str:
     """Return the filename registered by the consumer's trusted publisher."""
     default = "publish-crates.yml" if _settings(settings).registry_destination == "crates-io" else "publish.yml"
-    return Path(_configuration(settings).get("registry-workflow", default)).name
+    return Path(_configuration(settings, commit=commit).get("registry-workflow", default)).name
 
 
 def _name(settings: Config) -> str:
@@ -114,7 +114,7 @@ def _history(settings: Config, target: ReleaseTarget, title: str) -> list[dict[s
 
     from research_repo_tools.workflow_uses import _document
 
-    workflow = _registry_workflow(settings)
+    workflow = _registry_workflow(settings, target.commit)
     relative = f".github/workflows/{workflow}"
     path = settings.path(relative)
     name = _document(path, _read(path, 1024 * 1024).decode("utf-8")).get("name")
@@ -471,12 +471,12 @@ def _registry_inputs(root: Path, policy: PublishedEventPolicy, tag: str, state: 
     return {"tag": tag, "transfer": transfer.decode(), "proof": deterministic_json(proof).decode()}
 
 
-def check_upload_capacity(settings: Config, tag: str, state: Path, transfer: bytes) -> None:
+def check_upload_capacity(settings: Config, target: ReleaseTarget, state: Path, transfer: bytes) -> None:
     """Prove that the reviewed inputs can carry the future published-event identity."""
     # GitHub assigns signed int64 run and artifact IDs. The original attempt and SHA-256 have fixed widths.
     largest_id = 2**63 - 1
     event = PublishedEventSelection(largest_id, 1, largest_id, "sha256:" + "0" * 64)
-    _require_dispatch_capacity(_registry_inputs(settings.root, _policy(settings), tag, state, transfer, event))
+    _require_dispatch_capacity(_registry_inputs(settings.root, _policy(settings, target.commit), target.tag, state, transfer, event))
 
 
 def upload(settings: Config, target: ReleaseTarget, state: Path, *, failed_run: int | None = None) -> None:
@@ -490,7 +490,7 @@ def upload(settings: Config, target: ReleaseTarget, state: Path, *, failed_run: 
         _verify(settings, target, state, attempts=1, interval=0)
         print(f"Verified the published {_name(settings)} version {target.tag[1:]}.")
         return
-    policy = _policy(settings)
+    policy = _policy(settings, target.commit)
     history = _history(settings, target, f"Publish {target.tag} to {_name(settings)}")
     if history:
         journal = state / (f"dispatch-after-{history[-2]['id']}.json" if len(history) > 1 else "dispatch.json")
@@ -533,7 +533,9 @@ def upload(settings: Config, target: ReleaseTarget, state: Path, *, failed_run: 
     selected = _selection(policy, target)
     inputs = _registry_inputs(settings.root, policy, target.tag, state, transfer, selected)
     _retain(state / "published-event.json", deterministic_json(asdict(selected)))
-    _dispatch(settings, target, _registry_workflow(settings), inputs, state / (f"dispatch-after-{failed_run}.json" if failed_run else "dispatch.json"))
+    _dispatch(
+        settings, target, _registry_workflow(settings, target.commit), inputs, state / (f"dispatch-after-{failed_run}.json" if failed_run else "dispatch.json")
+    )
 
 
 def _tools(root: Path) -> dict[str, str]:
@@ -561,7 +563,7 @@ def _native_files(settings: Config, target: ReleaseTarget, release: GitHubReleas
                 raise ValueError("signed promotion inventory differs from the reviewed immutable release")
             files = {path.name: path.read_bytes() for path in output.iterdir()}
     else:
-        path = settings.path(_configuration(settings).get("native-policy", "tooling/release-evidence.toml"))
+        path = settings.path(_configuration(settings, commit=target.commit).get("native-policy", "tooling/release-evidence.toml"))
         policy = _registry_evidence_policy(settings, load_evidence_policy(path))
         if policy.validation.repository != target.repository:
             raise ValueError("dispatch target differs from the native evidence repository")
@@ -594,11 +596,11 @@ def _verify_hosted(settings: Config, args: argparse.Namespace) -> int | None:
     publishing = _settings(settings)
     if args.operation == "check-dispatch" and publishing.registry is None:
         raise ValueError("registry dispatch requires a configured registry")
-    policy = _policy(settings)
     if os.environ.get("GITHUB_REPOSITORY") != publishing.repository:
         raise ValueError("unexpected workflow repository")
     event = _object(parse_release_json(_read(Path(os.environ["GITHUB_EVENT_PATH"]), 1024 * 1024)), "workflow event")
-    commit = os.environ["GITHUB_SHA"]
+    commit = _sha(os.environ["GITHUB_SHA"])
+    policy = _policy(settings, commit)
     ref = os.environ["GITHUB_REF"]
     if args.operation == "event-receipt":
         if os.environ["GITHUB_EVENT_NAME"] != "release" or os.environ["GITHUB_RUN_ATTEMPT"] != "1":
@@ -647,7 +649,7 @@ def _verify_hosted(settings: Config, args: argparse.Namespace) -> int | None:
 
         if archive is None:
             raise ValueError("benchmark candidate approval requires reproduced crate bytes")
-        native = load_evidence_policy(settings.path(_configuration(settings).get("native-policy", "tooling/release-evidence.toml")))
+        native = load_evidence_policy(settings.path(_configuration(settings, commit=target.commit).get("native-policy", "tooling/release-evidence.toml")))
         _, recheck_event = _verify_published_candidate(
             settings,
             policy,

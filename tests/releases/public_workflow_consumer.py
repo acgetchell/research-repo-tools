@@ -835,6 +835,16 @@ class TestMaintainerWorkflow(unittest.TestCase):
                 self.assertEqual(registry.requests, [])
                 return
 
+            if not cargo:
+                # Ignored local settings must not redirect the released Python registry workflow or event policy.
+                info = root / ".git/info"
+                info.mkdir(exist_ok=True)
+                with (info / "exclude").open("ab") as exclude:
+                    exclude.write(b"\n/tooling/release-workflow.toml\n")
+                (root / "tooling/release-workflow.toml").write_bytes(
+                    b'schema=1\nevent-policy="tooling/local-event.toml"\nregistry-workflow=".github/workflows/local-publish.yml"\n'
+                )
+                command(root, "git", "check-ignore", "tooling/release-workflow.toml")
             event_file = work / "release.json"
             event_file.write_bytes(deterministic_json({"action": "published", "repository": {"full_name": REPOSITORY}, "release": server.release}))
             event_receipt = work / "published-release.json"
