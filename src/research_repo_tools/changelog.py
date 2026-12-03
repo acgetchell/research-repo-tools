@@ -37,6 +37,7 @@ TEMPLATES = (
     "complete-measurement.toml",
     "complete-publication.toml",
     "complete-report.toml",
+    "criterion-calibration.rs",
     "criterion-inventory.toml",
     "criterion-saved.toml",
     "dependency-sources.toml",
