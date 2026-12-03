@@ -30,6 +30,7 @@ from unittest.mock import MagicMock, patch
 from urllib.parse import urlsplit
 
 from packaging.specifiers import SpecifierSet
+from packaging.tags import sys_tags
 from packaging.version import Version
 
 if not __package__:
@@ -1046,7 +1047,8 @@ class TestSourceWorkflows(unittest.TestCase):
         index = "https://download.pytorch.org/whl/cu134"
         cpu_index = "https://download.pytorch.org/whl/cpu"
         host = "download-r2.pytorch.org"
-        tag = "cp315-cp315-manylinux_2_28_x86_64"
+        # This fixture installs the active variant into the native interpreter.
+        tag = next(sys_tags())
         artifacts = {}
         manifest_sources = []
         indexes = []
@@ -1058,7 +1060,7 @@ class TestSourceWorkflows(unittest.TestCase):
         ):
             filename = f"torch-{release}-{tag}.whl"
             url = f"https://{host}/whl/{build}/" + filename.replace("+", "%2B")
-            payload = fixture_wheel("torch", release, tag, module=f'raise RuntimeError("{build} wheel must remain inert")\r\n'.encode())
+            payload = fixture_wheel("torch", release, str(tag), module=f'raise RuntimeError("{build} wheel must remain inert")\r\n'.encode())
             digest = hashlib.sha256(payload).hexdigest()
             artifacts[url] = payload
             self.provider.put(
@@ -1199,8 +1201,11 @@ class TestSourceWorkflows(unittest.TestCase):
             ({"files": [document["files"][0] | {"yanked": "withdrawn"}]}, "yanked"),
             ({"files": [document["files"][0] | {"url": cuda_url.replace(host, "unapproved.example")}]}, "supported registry URL"),
             ({"files": [document["files"][0] | {"filename": "torch-2.15.0+cu130-py3-none-any.whl"}]}, "no unambiguous wheels"),
-            ({"files": [document["files"][0] | {"url": cuda_url.replace("manylinux", "other")}]}, "locked Python artifact differs"),
-            ({"files": [document["files"][0] | {"filename": document["files"][0]["filename"].replace("manylinux", "other")}]}, "locked wheel filename differs"),
+            ({"files": [document["files"][0] | {"url": cuda_url.replace(tag.platform, "other")}]}, "locked Python artifact differs"),
+            (
+                {"files": [document["files"][0] | {"filename": document["files"][0]["filename"].replace(tag.platform, "other")}]},
+                "locked wheel filename differs",
+            ),
         ):
             self.provider.put(page, document | changes)
             with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, diagnostic):
@@ -2096,6 +2101,14 @@ class TestSourceWorkflows(unittest.TestCase):
             policy = load_policy(self.root)
             assert policy is not None
             self.assertEqual(policy.selections[0].source, RegistryRelease("python", "sample-pkg", "1.2.3"))
+            plan, promoted_root = installed.call_args.args
+            lock = promoted_root / "uv.lock"
+            original_lock = lock.read_bytes()
+            wheel_hash = hashlib.sha256(self.provider.responses[PYTHON_URL]).hexdigest().encode()
+            self.assertIn(wheel_hash, original_lock)
+            lock.write_bytes(original_lock.replace(wheel_hash, b"0" * 64))
+            with self.assertRaisesRegex(ValueError, "outside the verified promotion"):
+                python_promotion.check_promoted_lock(plan, promoted_root)
 
     def test_preview_apply_commit_and_published_transition_preserve_options_and_evidence(self) -> None:
         for ecosystem in ("python", "cargo"):
@@ -2642,8 +2655,12 @@ class TestSourceWorkflows(unittest.TestCase):
             f"{dist}/WHEEL": b"Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
         }
         contents[f"{dist}/RECORD"] = "".join(f"{name},,\n" for name in (*contents, f"{dist}/RECORD")).encode()
+        resource = environment / "share/sample/info"
+        resource.parent.mkdir(parents=True)
+        resource.write_bytes(b"installed data\r\n")
         buffer = io.BytesIO()
         with zipfile.ZipFile(buffer, "w") as archive:
+            archive.writestr("sample_pkg-1.2.3.data/data/share/sample/info", resource.read_bytes())
             for name, payload in contents.items():
                 archive.writestr(name, payload)
                 path = site / name
@@ -2703,6 +2720,13 @@ class TestSourceWorkflows(unittest.TestCase):
                 metadata.assert_not_called()
                 opener.assert_called_once()
                 self.assertEqual(opener.call_args.args[0].full_url, PYTHON_URL)
+                original_data = resource.read_bytes()
+                resource.unlink()
+                with self.assertRaisesRegex(ValueError, "differs from the authenticated wheel"):
+                    operation.check_inputs()
+                resource.write_bytes(original_data)
+                operation.check_inputs()
+                opener.assert_called_once()
                 response = json.loads(self.provider.responses[PYTHON_API])
                 response["urls"][0]["yanked"] = True
                 self.provider.put(PYTHON_API, response)

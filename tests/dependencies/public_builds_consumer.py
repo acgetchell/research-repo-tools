@@ -10,15 +10,16 @@ import tarfile
 import tempfile
 import unittest
 import zipfile
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import FrozenInstanceError
+from functools import partial
 from importlib.metadata import PathDistribution
 from pathlib import Path
 from types import SimpleNamespace
 from typing import override
 from unittest.mock import Mock, patch
 
-from research_repo_tools import _dependency_probe, dependency_build_receipts, dependency_builds, dependency_graphs, dependency_provenance
+from research_repo_tools import _dependency_probe, dependency_build_receipts, dependency_builds, dependency_graphs, dependency_provenance, dependency_sources
 from research_repo_tools._dependency_probe import DistributionSnapshot, distribution_inventory, inspect_distribution, inspect_installation
 from research_repo_tools.dependency_artifacts import verify_python_environment
 from research_repo_tools.dependency_build_policy import parse_build_policy
@@ -33,11 +34,11 @@ API_URL = "https://pypi.org/pypi/sample-pkg/1.2.3/json"
 PAYLOAD = b"native\r\nbytes\xff\x00\n"
 
 
-def wheel_bytes() -> bytes:
+def wheel_bytes(tag: str = "py3-none-any") -> bytes:
     stream = io.BytesIO()
     with zipfile.ZipFile(stream, "w") as archive:
         archive.writestr("sample_pkg-1.2.3.dist-info/METADATA", "Metadata-Version: 2.4\nName: sample-pkg\nVersion: 1.2.3\n")
-        archive.writestr("sample_pkg-1.2.3.dist-info/WHEEL", "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
+        archive.writestr("sample_pkg-1.2.3.dist-info/WHEEL", f"Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: {tag}\n")
         archive.writestr("sample_pkg-1.2.3.dist-info/RECORD", "")
         archive.writestr("sample_pkg-1.2.3.data/purelib/sample_pkg.py", b"VALUE = 42\n")
         archive.writestr("_vendor/other-1.0.dist-info/METADATA", b"Name: other\nVersion: 1.0\n")
@@ -90,7 +91,9 @@ class TestSourceBuilds(unittest.TestCase):
         (self.root / "dependency-sources.toml").write_bytes(
             b'schema=1\n[projects.python]\necosystem="python"\n[source-builds]\npackages=["sample-pkg"]\ngroup="build"\n'
         )
-        wheel = wheel_bytes()
+        self.configure_source(wheel_bytes())
+
+    def configure_source(self, wheel: bytes) -> None:
         self.wheel = wheel
         backend = (
             "from pathlib import Path\n"
@@ -216,6 +219,78 @@ class TestSourceBuilds(unittest.TestCase):
         path.unlink()
         with self.assertRaisesRegex(ValueError, "missing"):
             verify_python_environment(self.graph)
+
+    def test_foreign_build_cannot_replace_an_existing_receipt(self) -> None:
+        from research_repo_tools.dependency_build_receipts import _publish_build_receipt
+
+        (wheel,) = self.build()
+        path = next(self.store.glob("*.json"))
+        original = path.read_bytes()
+        payload = json.loads(original)["payload"]
+        record = {key: payload[key] for key in ("source", "tools", "external", "build_log_sha256")}
+        log = (self.store / (record["build_log_sha256"] + ".log")).read_bytes()
+        foreign = self.root / "sample_pkg-1.2.3-cp39-cp39-win32.whl"
+        foreign.write_bytes(wheel.read_bytes())
+        mislabeled = self.root / wheel.name
+        mislabeled.write_bytes(wheel_bytes("cp39-cp39-win32"))
+        other = self.root / wheel.name.replace("sample_pkg", "other_pkg")
+        other.write_bytes(wheel.read_bytes())
+        ambiguous = self.root / wheel.name.replace("-py3-", "-1-py3-")
+        ambiguous.write_bytes(wheel.read_bytes())
+        with zipfile.ZipFile(ambiguous, "a") as archive:
+            archive.writestr("other-1.0.dist-info/WHEEL", "Wheel-Version: 1.0\nTag: py3-none-any\n")
+        for candidate, diagnostic in ((foreign, "incompatible"), (mislabeled, "WHEEL tags"), (other, "wheel identity differs"), (ambiguous, "ambiguous")):
+            with self.subTest(wheel=candidate.name), self.assertRaisesRegex(ValueError, diagnostic):
+                _publish_build_receipt(self.root, "sample-pkg", "1.2.3", record, candidate, build_log=log)
+            self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(verify_build_receipt(self.root, "sample-pkg", "1.2.3", self.source).wheel, wheel)
+
+    def test_release_checks_selected_installed_tool_against_its_sdist_build_receipt(self) -> None:
+        from research_repo_tools import cli
+        from research_repo_tools._venv_config import environment_site_packages
+
+        stream = io.BytesIO(self.wheel)
+        with zipfile.ZipFile(stream, "a") as archive:
+            archive.writestr("sample_pkg_data/model.bin", bytes(33 * 1024 * 1024), compress_type=zipfile.ZIP_DEFLATED)
+        self.configure_source(stream.getvalue())
+        manifest = self.root / "pyproject.toml"
+        manifest.write_bytes(manifest.read_bytes() + b'\n[tool.research-repo-tools.release]\npublished-dependencies=["sample-pkg"]\n')
+        lock = self.root / "uv.lock"
+        lock.write_bytes(lock.read_bytes().replace(f"size={self.source['size']},".encode(), b""))
+        self.build()
+        environment = self.root / ".venv"
+        site = environment_site_packages(environment)
+        scripts = environment / ("Scripts" if os.name == "nt" else "bin")
+        with (
+            patch.object(dependency_sources, "HttpSourceProvider", return_value=self.provider),
+            patch.object(dependency_provenance, "inspect_installation", side_effect=partial(inspect_installation, paths=(site,))),
+            patch.object(dependency_provenance.sysconfig, "get_path", return_value=str(scripts)),
+            patch.object(dependency_provenance, "_check_lock"),
+            redirect_stdout(io.StringIO()) as output,
+            redirect_stderr(io.StringIO()) as errors,
+        ):
+            arguments = ["--root", str(self.root), "release", "dependencies", "--progress", "none"]
+            self.assertEqual(cli.main(arguments), 0, errors.getvalue())
+            self.assertIn("Verified 1 published", output.getvalue())
+            (site / "sample_pkg.py").write_bytes(b"VALUE = 41\n")
+            self.assertEqual(cli.main(arguments), 1)
+            self.assertIn("runtime bytes differ", errors.getvalue())
+            (site / "sample_pkg.py").write_bytes(b"VALUE = 42\n")
+            next(self.store.glob("*.json")).unlink()
+            self.assertEqual(cli.main(arguments), 1)
+            self.assertIn("source-build evidence is missing", errors.getvalue())
+
+    def test_source_without_locked_size_must_match_registry_before_building(self) -> None:
+        lock = self.root / "uv.lock"
+        original = lock.read_bytes()
+        digest = str(self.source["hash"]).encode()
+        self.assertIn(digest, original)
+        lock.write_bytes(original.replace(f"size={self.source['size']},".encode(), b"").replace(digest, b"sha256:" + b"0" * 64))
+        with (
+            patch.object(dependency_sources, "HttpSourceProvider", return_value=self.provider),
+            self.assertRaisesRegex(ValueError, "locked source archive differs"),
+        ):
+            dependency_builds.locked_sdist(self.graph, "sample-pkg")
 
     def test_runtime_bundle_exports_verified_native_wheel_without_signing_key(self) -> None:
         from contextlib import redirect_stderr

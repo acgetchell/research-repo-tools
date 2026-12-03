@@ -95,9 +95,9 @@ arguments in lexicographic order.
 | `just update-cargo-dependencies` | Upgrade root Cargo requirements (including incompatible releases) and lock resolution; skip projects without a root Cargo.toml |
 | `just update-cargo-tools` | Upgrade declared Cargo tools and release binaries; publish verified TOML pins |
 | `just update-dependencies` | Run Cargo and Python dependency updates, then audit the final selected locks |
-| `just update-python-dependencies` | Update dev pins, locks and environments. Set `supplier_update` to a named source to enable [supplier adoption](UPDATING_DEPENDENCIES.md#automatically-adopting-a-published-supplier). |
+| `just update-python-dependencies` | Update main-project dependency-group pins, locks and environments. Set `supplier_update` to a named source to enable [supplier adoption](UPDATING_DEPENDENCIES.md#automatically-adopting-a-published-supplier). |
 | `just update-tools` | Upgrade uv and managed tools without repeating shell configuration |
-| `just update-uv` | Upgrade uv through its installation owner and reconcile its pin |
+| `just update-uv` | Reconcile a package-manager uv upgrade or upgrade uv through its verified owner |
 | `just update-version TAG [ARGS...]` | Prepare release metadata; optionally override predecessor or date |
 | `just validate CONFIGURATION [NAME...]` | Check configured example outputs |
 | `just workflow-allowlist-check` | Check workflow and composite action references against strict consumer selected-actions settings |

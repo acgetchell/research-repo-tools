@@ -72,7 +72,8 @@ Candidates preserve supported uv source/index, override, constraint and build
 policy, with each current managed version as a minimum. Unsupported source or
 policy forms fail before mutation; see the [supported resolution policy](UPDATING_DEPENDENCIES.md#dependency-and-tool-updates).
 Adding `--all-projects` first checks the full project inventory, then advances
-those pins and upgrades every selected lock. All retained direct/transitive
+simple exact registry pins across the main project's dependency groups and upgrades every selected lock.
+It resolves build, audit, development, and custom groups together and preserves their separate declarations. All retained direct/transitive
 versions and platform branches must pass downgrade checks before any project
 is synchronized. Synchronization uses checked managed tools and selects `dev`
 for the main project, then each `deps.python-projects` directory in order.
@@ -94,12 +95,14 @@ guarantee is made. Post-update auditing is separate consumer recipe composition:
 its failures retain the final updated files for inspection and repair.
 Use the CLI or `cli.main`; the orchestration module is an implementation detail.
 
-`deps update-uv --dry-run` inspects standalone, Homebrew, or `uv tool` ownership
-and reports the native operation and intended project-pin reconciliation. Applying
-verifies the resulting stable version before preserving/replacing the project
-pin. The existing project pin may differ from installed uv; launch with the
-packaged `update-uv` recipe. Installation upgrades persist if verification or
-publication fails; reported recovery is inspection/repair and retry.
+`deps update-uv --dry-run` reports the selected uv version and previews pin
+reconciliation or a native upgrade. A newer Homebrew uv or an externally managed
+stable uv can advance the pin directly. A matching external uv succeeds, and
+an older one requires an upgrade through its manager. For native upgrades,
+the resulting version must meet both the prior installed version and the
+project pin. Launch with the packaged `update-uv` recipe when the pin is stale.
+If verification or publication fails after an installation upgrade, inspect the
+installation, repair the reported cause, and rerun.
 `deps.tool-owners` explicitly selects `cargo`/`homebrew` for mapped user tools;
 prebuilt tools migrate to the authoritative `toolchain.binaries` contract.
 

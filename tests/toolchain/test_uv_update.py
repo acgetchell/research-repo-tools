@@ -49,7 +49,7 @@ def test_updates_with_owner_and_reconciles_project_pin(project, monkeypatch, own
         elif args == ["--prefix", "uv"]:
             output = str(installed.parent)
         elif args == ["list", "--versions", "uv"]:
-            output = f"uv {current}"
+            output = f"uv 0.12.9 {current}_1"
         else:
             assert args == (["upgrade", "uv"] if owner == "homebrew" else ["self", "update", "--no-config"])
             current = "0.12.16"
@@ -61,6 +61,23 @@ def test_updates_with_owner_and_reconciles_project_pin(project, monkeypatch, own
     assert tomllib.loads((project / "pyproject.toml").read_text())["tool"]["uv"]["required-version"] == "==0.12.16"
     assert "# keep" in (project / "pyproject.toml").read_text()
     assert any(args == (["upgrade", "uv"] if owner == "homebrew" else ["self", "update", "--no-config"]) for _, args in calls)
+
+
+def test_homebrew_inventory_must_include_the_active_version_before_upgrade(project, monkeypatch):
+    binary = project / "brew" / "bin" / "uv"
+    binary.parent.mkdir(parents=True)
+    binary.touch()
+    monkeypatch.setattr(uv_update.shutil, "which", lambda _: str(binary))
+    outputs = {
+        ("--version",): "uv 0.12.15 (Homebrew)",
+        ("--prefix", "uv"): str(binary.parent.parent),
+        ("list", "--versions", "uv"): "uv 0.12.13 0.12.14_1",
+    }
+    monkeypatch.setattr(uv_update, "run_safe_command", lambda command, args, **kwargs: subprocess.CompletedProcess([], 0, outputs[tuple(args)], ""))
+    original = (project / "pyproject.toml").read_bytes()
+    with pytest.raises(ValueError, match="disagrees with the Homebrew installation inventory"):
+        uv_update.update(project)
+    assert (project / "pyproject.toml").read_bytes() == original
 
 
 def test_failed_upgrade_preserves_repository_files(project, monkeypatch):
@@ -113,7 +130,7 @@ def test_update_uv_rejects_non_table_configuration_without_effects(tmp_path, mon
 
 
 @pytest.mark.parametrize("receipt", ["missing", "malformed", "other-installation", "unknown-layout", "missing-binary", "relative-prefix", "non-object"])
-def test_unverified_owner_never_invokes_self_update_or_changes_pin(project, monkeypatch, receipt):
+def test_unverified_owner_never_invokes_self_update_or_downgrades_pin(project, monkeypatch, receipt):
     installed = project / "tools" / ("uv.exe" if os.name == "nt" else "uv")
     installed.parent.mkdir()
     installed.touch()
@@ -135,14 +152,17 @@ def test_unverified_owner_never_invokes_self_update_or_changes_pin(project, monk
                 data = []
             path.write_text(json.dumps(data), encoding="utf-8", newline="\n")
     monkeypatch.setattr(uv_update.shutil, "which", lambda _: str(installed))
-    monkeypatch.setattr(uv_update, "check_uv", lambda **_: "0.12.15")
+    installed_version = "0.12.15"
 
     def run(command, args, **kwargs):
         assert args in (["--version"], ["tool", "dir", "--no-config"]), "an unverified owner must never reach an updater"
-        return subprocess.CompletedProcess([], 0, "uv 0.12.15" if args == ["--version"] else str(project / "tool store"), "")
+        return subprocess.CompletedProcess([], 0, f"uv {installed_version}" if args == ["--version"] else str(project / "tool store"), "")
 
     monkeypatch.setattr(uv_update, "run_safe_command", run)
     original = (project / "pyproject.toml").read_bytes()
+    assert uv_update.update(project) == installed_version
+    assert (project / "pyproject.toml").read_bytes() == original
+    installed_version = "0.12.14"
     with pytest.raises(ValueError, match="original package manager"):
         uv_update.update(project)
     assert (project / "pyproject.toml").read_bytes() == original
@@ -209,21 +229,21 @@ def test_uv_tool_receipt_never_grants_arbitrary_path_ownership(project, monkeypa
             uv_update._uv_tool_installation(installed)
 
 
-@pytest.mark.parametrize("failure", ["downgrade", "receipt-change", "malformed-receipt", "local-edit"])
+@pytest.mark.parametrize("failure", ["downgrade", "below-project-pin", "receipt-change", "malformed-receipt", "local-edit"])
 def test_uv_verification_and_pin_publication_failure_report_recovery(project, monkeypatch, failure):
     installed = project / "uv"
     installed.write_bytes(b"binary")
     original = (project / "pyproject.toml").read_bytes()
     receipt = project / "uv-receipt.toml"
     tool = {"python": "3.14", "requirements": [{"name": "uv"}]}
-    version = "0.12.19"
+    version = "0.12.11" if failure == "below-project-pin" else "0.12.19"
     ownership = tool
 
     def run(command, args, **kwargs):
         nonlocal version, ownership
         if args == ["--version"]:
             return subprocess.CompletedProcess([], 0, f"uv {version}", "")
-        version = "0.12.18" if failure == "downgrade" else "0.12.21"
+        version = {"downgrade": "0.12.18", "below-project-pin": "0.12.14"}.get(failure, "0.12.21")
         if failure == "receipt-change":
             ownership = {"python": "3.15", "requirements": [{"name": "uv"}]}
         if failure == "local-edit":

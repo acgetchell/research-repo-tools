@@ -3,8 +3,10 @@
 import hashlib
 import io
 import os
+import stat
 import tarfile
 from pathlib import Path, PurePosixPath
+from urllib.parse import unquote, urlsplit
 
 from packaging.markers import Marker, UndefinedEnvironmentName
 
@@ -20,6 +22,11 @@ from research_repo_tools.dependency_sources import (
     SourceProvider,
     VerifiedSource,
     locked_index_url,
+    locked_packages,
+    locked_python_artifacts,
+    matches_pypi_version,
+    package_name,
+    published_archive,
     table,
     verify_source,
 )
@@ -28,6 +35,75 @@ lazy from research_repo_tools.dependency_graphs import DependencyGraph
 
 CARGO_MAX_COMPRESSED_BYTES = 32 * 1024 * 1024
 CARGO_MAX_EXPANDED_BYTES = 64 * 1024 * 1024
+
+
+def _open_archive(path: str, flags: int) -> int:
+    return os.open(path, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+
+
+def verify_locked_archive(root: Path, package: str, version: str, path: Path) -> str:
+    """Authenticate one retained archive against its native lock and public registry."""
+    from research_repo_tools.dependency_graphs import CRATES_IO, PYPI
+
+    if path.name.endswith(".crate"):
+        kind = "crate"
+    elif path.name.endswith(".whl"):
+        kind = "wheel"
+    elif path.name.endswith((".tar.gz", ".zip")):
+        kind = "sdist"
+    else:
+        raise ValueError(f"{package}: expected a wheel, sdist or .crate filename")
+    try:
+        try:
+            selected_file = path.lstat()
+        except FileNotFoundError as error:
+            raise ValueError("selected archive must be a regular file") from error
+        if not stat.S_ISREG(selected_file.st_mode):
+            raise ValueError("selected archive must be a regular file")
+        source = RegistryRelease("cargo" if kind == "crate" else "python", package, version)
+        lock = root / ("Cargo.lock" if kind == "crate" else "uv.lock")
+        entries = [
+            item
+            for item in locked_packages(lock)
+            if package_name(source.ecosystem, item["name"]) == source.package
+            and (item.get("version") == version if kind == "crate" else matches_pypi_version(item.get("version"), version))
+        ]
+        if len(entries) != 1:
+            raise ValueError(f"package/version is missing or ambiguous in {lock.name}")
+        entry = entries[0]
+        if entry.get("source") != (CRATES_IO if kind == "crate" else {"registry": PYPI}):
+            raise ValueError(f"{lock.name} does not select the public registry for this package/version")
+        if kind == "crate":
+            artifact = published_archive(source, path.name)
+            if entry.get("checksum") != artifact.sha256:
+                raise ValueError("Cargo.lock checksum differs from crates.io SHA-256")
+        else:
+            selected = [item for item in locked_python_artifacts(entry) if unquote(urlsplit(item["url"]).path.rsplit("/", 1)[-1]) == path.name]
+            if len(selected) != 1:
+                raise ValueError("selected filename is missing or ambiguous in uv.lock")
+            record = selected[0]
+            artifact = published_archive(source, path.name)
+            if not artifact.matches_lock(record["url"], record["hash"][7:], record.get("size")):
+                raise ValueError("uv.lock URL, SHA-256 or size differs from PyPI")
+        with open(path, "rb", opener=_open_archive) as stream:
+            opened = os.fstat(stream.fileno())
+            if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(selected_file, opened) or not os.path.samestat(path.lstat(), opened):
+                raise ValueError("selected archive changed before verification")
+            if opened.st_size != artifact.size:
+                raise ValueError("archive byte size differs from the registry")
+            if hashlib.file_digest(stream, "sha256").hexdigest() != artifact.sha256:
+                raise ValueError("archive SHA-256 differs from the registry")
+            finished = os.fstat(stream.fileno())
+            if (
+                not os.path.samestat(path.lstat(), finished)
+                or finished.st_size != opened.st_size
+                or finished.st_mtime_ns != opened.st_mtime_ns
+                or finished.st_ctime_ns != opened.st_ctime_ns
+            ):
+                raise ValueError("selected archive changed during verification")
+    except (ValueError, OSError) as error:
+        raise ValueError(f"{package} {version} {kind} {path.name}: {error}") from error
+    return artifact.sha256
 
 
 def _legacy_uv_hooks(site: Path) -> InputSnapshot:
@@ -240,6 +316,7 @@ def verify_python_environment(graph: DependencyGraph, *, build_directory: Path |
     active_indexes = _active_indexes(pins)
     observations = []
     source_wheels = []
+    relocated_checks = []
     scripts = environment / ("Scripts" if os.name == "nt" else "bin")
     scope = f"python:{graph.project.directory}"
     report("started", "installed bytes", graph=scope, total=len(installed - owned))
@@ -256,7 +333,7 @@ def verify_python_environment(graph: DependencyGraph, *, build_directory: Path |
             raise ValueError("installed dependency differs from the registry lock or has development provenance")
         _check_installation(observed, name, matches[0]["version"])
         if builds is not None and name in builds.packages:
-            version, source = locked_sdist(graph, name)
+            version, source = locked_sdist(graph, name, sources=sources)
             receipt = verify_build_receipt(graph.root, name, version, source, directory=build_directory)
             verify_wheel_payload(name, receipt.payload, observed, scripts=scripts, limit=MAX_WHEEL_BYTES)
             source_wheels.append((name, version, source, observed))
@@ -270,10 +347,10 @@ def verify_python_environment(graph: DependencyGraph, *, build_directory: Path |
                 version,
                 table(matches[0], "locked package"),
                 (observed,),
-                require_sdist=False,
                 limit=native_limit,
                 scripts=scripts,
                 verified=proof,
+                relocated_checks=relocated_checks,
             )
         observations.append((name, observed))
         report("verified", "installed bytes", graph=scope, checked=index + 1, total=len(installed - owned), detail=name)
@@ -290,6 +367,8 @@ def verify_python_environment(graph: DependencyGraph, *, build_directory: Path |
             if inspect_distribution(current[name], limit=native_limit, shared_files=frozenset(shared_files)) != observed:
                 raise ValueError(f"installed dependency changed during verification: {name}")
         legacy.verify()
+        for check in relocated_checks:
+            check()
         for name, version, source, observed in source_wheels:
             receipt = verify_build_receipt(graph.root, name, version, source, directory=build_directory)
             verify_wheel_payload(name, receipt.payload, observed, scripts=scripts, limit=MAX_WHEEL_BYTES)

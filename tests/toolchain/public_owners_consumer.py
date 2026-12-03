@@ -135,6 +135,35 @@ class TestOwnersConsumer(unittest.TestCase):
                 for retained in (protected, linked, current):
                     self.assertEqual((retained / "interpreter").read_bytes(), b"retained interpreter\r\n")
 
+    def test_package_manager_upgrade_reconciles_only_the_project_uv_pin(self):
+        for build in (" (Homebrew)", ""):
+            with self.subTest(build=build), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                manifest = root / "pyproject.toml"
+                before = b"[tool.uv]\r\nrequired-version = '==0.13.9' # keep\r\n[tool.other]\r\nversion = '0.13.9'\r\n"
+                manifest.write_bytes(before)
+                binary = root / ("uv.exe" if os.name == "nt" else "uv")
+                binary.touch()
+
+                def run(command, args, **kwargs):
+                    self.assertEqual(command, str(binary))
+                    outputs = {("--version",): f"uv 0.13.10{build}", ("tool", "dir", "--no-config"): str(root / "tools")}
+                    return subprocess.CompletedProcess([], 0, outputs[tuple(args)], "")
+
+                with (
+                    patch.dict(os.environ, {"AXOUPDATER_CONFIG_PATH": str(root)}),
+                    patch.object(uv_update.shutil, "which", return_value=str(binary)),
+                    patch.object(uv_update, "run_safe_command", side_effect=run),
+                ):
+                    status, preview, error = self.invoke(root, "deps", "update-uv", "--dry-run")
+                    self.assertEqual(status, 0, error)
+                    self.assertIn("0.13.9", preview)
+                    self.assertIn("0.13.10", preview)
+                    self.assertEqual(manifest.read_bytes(), before)
+                    status, _, error = self.invoke(root, "deps", "update-uv")
+                    self.assertEqual(status, 0, error)
+                    self.assertEqual(manifest.read_bytes(), before.replace(b"==0.13.9", b"==0.13.10"))
+
     def test_uv_tool_receipt_preview_stale_pin_apply_and_noop(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -116,7 +116,7 @@ def policy(text: str, root: Path) -> dict[str, object]:
 
 
 def fixed_source_names(text: str) -> set[str]:
-    """Fixed artifacts and Git commits retain pins; they have no upgrade index."""
+    """Collect packages with any Git, path, URL, or workspace source instead of an upgrade index."""
     data = tomllib.loads(text)
     uv = _table(_table(data.get("tool", {}), "tool").get("uv", {}), "tool.uv")
     sources = _table(uv.get("sources", {}), "tool.uv.sources")
@@ -124,7 +124,7 @@ def fixed_source_names(text: str) -> set[str]:
         canonicalize_name(name)
         for name, entries in sources.items()
         for entry in (entries if isinstance(entries, list) else [entries])
-        if isinstance(entry, dict) and ("git" in entry or isinstance(entry.get("path"), str) and Path(entry["path"]).is_absolute())
+        if isinstance(entry, dict) and entry.keys() & {"git", "path", "url", "workspace"}
     }
 
 

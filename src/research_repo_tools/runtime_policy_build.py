@@ -183,7 +183,7 @@ def record_runtime_policy(root: Path, destination: Path, *, provider: SourceProv
             raise ValueError(f"{name}: installed runtime version differs from its dedicated lock")
         dependency, source = matches[0]
         if policy.source_builds is not None and name in policy.source_builds.packages:
-            build_version, sdist = locked_sdist(graph, name)
+            build_version, sdist = locked_sdist(graph, name, sources=(source,))
             receipt = verify_build_receipt(root, name, build_version, sdist, directory=build_directory)
             receipt_path = build_store(root, build_directory) / (_entry(root, name) + ".json")
             receipt_bytes = read_regular(receipt_path, 4 * 1024 * 1024)
@@ -212,7 +212,7 @@ def record_runtime_policy(root: Path, destination: Path, *, provider: SourceProv
                 for artifact in source.artifacts
                 if artifact.filename.endswith(".whl")
                 and parse_wheel_filename(artifact.filename)[3] == tags
-                and (artifact.url, artifact.sha256, artifact.size) in dependency.artifacts
+                and any(artifact.matches_lock(*locked) for locked in dependency.artifacts)
             ]
             if len(candidates) != 1:
                 raise ValueError(f"{name}: runtime needs exactly one matching locked published wheel")

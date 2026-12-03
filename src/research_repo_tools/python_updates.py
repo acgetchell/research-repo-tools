@@ -77,38 +77,6 @@ def _projects(settings: config.Config, *, adopt_supplier: bool) -> tuple[tuple[P
     return tuple(projects), workspace
 
 
-def _workspace_dev_pins(settings: config.Config, manifest: Path, uv: str, env: Mapping[str, str]) -> dict[str, tuple[str, str]]:
-    """Resolve ordinary root dev pins in the actual shared workspace, inside the update transaction."""
-    original = manifest.read_bytes()
-    text = original.decode("utf-8")
-    sources = tomllib.loads(text).get("tool", {}).get("uv", {}).get("sources", {})
-    preserve = frozenset(
-        name
-        for name, entries in sources.items()
-        if any(
-            isinstance(entry, dict) and entry.keys() & {"git", "path", "url", "workspace"} for entry in (entries if isinstance(entries, list) else [entries])
-        )
-    )
-    _, pins = dependencies.parse_project(text, toolchain=settings.toolchain, preserve=preserve)
-    if not pins:
-        return {}
-    root = manifest.parent
-    target = ["--directory", str(root), "--project", str(root)]
-    # uv resolves the lower bounds with every member, source mapping, and marker branch still in scope.
-    run_safe_command(uv, ["add", "--dev", "--no-sync", "--upgrade", *(f"{pin.name}>={pin.version}" for pin in pins), *target], cwd=root, env=env, timeout=300)
-    candidate = manifest.read_bytes()
-    resolved = run_safe_command(
-        uv,
-        ["export", "--frozen", "--only-group", "dev", "--format", "requirements-txt", "--no-hashes", "--no-annotate", "--no-header", *target],
-        cwd=root,
-        env=env,
-        timeout=300,
-    )
-    latest = dependencies.parse_resolution(resolved.stdout, pins)
-    files.replace_many({manifest: original}, expected={manifest: candidate})
-    return dependencies._apply_dev_pins(manifest, pins, latest, uv=uv, env=env, toolchain=settings.toolchain, preserve=preserve)
-
-
 def _rust_sync_scopes(project: Path, workspace: tuple[Path, ...]) -> Iterator[tuple[list[str], bool]]:
     """Yield root and supplier scopes, marking alternatives that uv must check for conflicts."""
     root = project / "pyproject.toml"
@@ -251,25 +219,20 @@ def update(settings: config.Config, *, adopt_supplier: str | None = None, promot
             if promotion is not None:
                 files.replace_many(dict(promotion.writes), verify=promotion.snapshot.verify)
             changes = {}
-            # Workspace supplier adoption owns only supplier declarations. An ordinary update also owns the root dev pins.
-            if workspace and adopt_supplier is None and promote is None:
-                manifest = projects[0] / "pyproject.toml"
-                changes = _workspace_dev_pins(settings, manifest, uv, env)
-                if changes:
-                    planned[manifest] = manifest.read_bytes()
-            if promote is None and not workspace:
-                options = {}
+            # Explicit promotion and workspace supplier adoption only own supplier declarations.
+            if promote is None and not (workspace and adopt_supplier is not None):
+                manifest = settings.path(settings.deps.pyproject)
                 pin_toolchain = settings.toolchain
+                preserve = set()
                 if adopt_supplier is not None:
-                    preserve = {python_baseline.PACKAGE}
+                    preserve.add(python_baseline.PACKAGE)
                     if settings.toolchain.inherit_python_tools:
                         preserve.update(python_tools.TOOLS)
-                    options = {"preserve": frozenset(preserve)}
                     if promotion is not None:
-                        # The candidate lock enforces the new supplier extras;
-                        # the running updater still reports the old profile.
                         pin_toolchain = replace(pin_toolchain, inherit_python=False, inherit_python_tools=False)
-                changes = dependencies.update_dev_pins(settings.path(settings.deps.pyproject), uv=uv, toolchain=pin_toolchain, env=env, **options)
+                changes = dependencies.update_project_groups(manifest, uv=uv, env=env, toolchain=pin_toolchain, preserve=frozenset(preserve))
+                if workspace and changes:
+                    planned[manifest] = manifest.read_bytes()
             for project in active_projects:
                 if promote is None:
                     print(f"Updating Python project: {project}", flush=True)

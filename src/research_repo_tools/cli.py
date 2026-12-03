@@ -109,6 +109,10 @@ def parser() -> argparse.ArgumentParser:
     tools = deps.add_parser("update-tools")
     tools.add_argument("--dry-run", action="store_true")
     deps.add_parser("update-uv", help="upgrade uv through its owner and reconcile its project pin").add_argument("--dry-run", action="store_true")
+    archive = deps.add_parser("verify-artifact", help="verify one local wheel, sdist or .crate against the consumer lock and public registry")
+    archive.add_argument("package")
+    archive.add_argument("version")
+    archive.add_argument("archive", help="archive path, relative to the consumer root or absolute")
     docs = groups.add_parser("docs", help="check Markdown source files").add_subparsers(dest="action", required=True)
     docs.add_parser("check-lines").add_argument("files", nargs="+")
     files = groups.add_parser("files", help="select tracked and nonignored inputs and batch commands").add_subparsers(dest="action", required=True)
@@ -851,6 +855,13 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
         return check(settings)
     if args.group == "deps":
         deps = settings.deps
+        if args.action == "verify-artifact":
+            from research_repo_tools.dependency_artifacts import verify_locked_archive
+
+            path = settings.path(args.archive)
+            digest = verify_locked_archive(settings.root, args.package, args.version, path)
+            print(f"Verified {args.package} {args.version} archive {path.name} (SHA-256 {digest}).")
+            return 0
         if args.action == "source":
             from research_repo_tools.dependency_workflows import apply_source, plan_source
 

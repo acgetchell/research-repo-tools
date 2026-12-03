@@ -386,9 +386,11 @@ def _plan_verified_source(
         if not matches or any(not _matches(verified, item.source, item.version) for item in matches):
             raise ValueError("native resolver did not select the verified package source")
         if isinstance(verified.source, RegistryRelease):
-            available = {(a.url, a.sha256, a.size) for a in verified.artifacts}
+            available = {a.url: a for a in verified.artifacts}
             if any(
-                item.artifacts and not set(item.artifacts) <= available or item.checksum and item.checksum not in {a.sha256 for a in verified.artifacts}
+                any(url not in available or not available[url].matches_lock(url, digest, size) for url, digest, size in item.artifacts)
+                or item.checksum
+                and item.checksum not in {a.sha256 for a in verified.artifacts}
                 for item in matches
             ):
                 raise ValueError("resolved artifact identity differs from the verified published source")

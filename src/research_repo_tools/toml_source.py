@@ -84,7 +84,7 @@ def key_line(text: str, table: str, key: str, *, index: int | None = None) -> in
     Full TOML validity is checked before scanning. Only declaration positions
     are tracked; values remain owned by tomllib and retain their original bytes.
     """
-    tomllib.loads(text)
+    document = tomllib.loads(text)
     target = _key_path(tomllib.loads(f"[{table}]"))
     current: tuple[str, ...] = ()
     array_indices: dict[tuple[str, ...], int] = {}
@@ -105,6 +105,15 @@ def key_line(text: str, table: str, key: str, *, index: int | None = None) -> in
         if current + path == target + (key,) and current_index == index:
             return line
     label = f"[[{table}]] entry {index + 1}" if index is not None else f"[{table}]"
+    if index is None:
+        owner = document
+        for part in target:
+            owner = owner.get(part)
+            if not isinstance(owner, dict):
+                break
+        else:
+            if key in owner:
+                raise ValueError(f"{label}.{key} has no standalone assignment. Expand inline tables before editing this key.")
     raise ValueError(f"{label} is missing {key}")
 
 
