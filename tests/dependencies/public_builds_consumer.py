@@ -172,6 +172,23 @@ class TestSourceBuilds(unittest.TestCase):
 
         config = ui / ".venv/pyvenv.cfg"
         original = config.read_bytes()
+        check_lock = dependency_provenance._check_lock
+
+        def change_configuration(root, **kwargs):
+            check_lock(root, **kwargs)
+            if root.samefile(ui):
+                config.write_bytes(original + b"\n")
+
+        try:
+            with (
+                patch.object(dependency_provenance, "_check_lock", change_configuration),
+                redirect_stdout(io.StringIO()),
+                redirect_stderr(errors := io.StringIO()),
+            ):
+                self.assertNotEqual(main(command), 0)
+            self.assertIn("dependency inputs changed", errors.getvalue())
+        finally:
+            config.write_bytes(original)
         python = ui / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
         version = run_safe_command(str(python), ["-I", "-S", "-c", "import sys; print('.'.join(map(str, sys.version_info)))"]).stdout.strip()
         fields = [line for line in original.splitlines() if line.partition(b"=")[0].strip() != b"version_info"]

@@ -5,6 +5,7 @@ import io
 import os
 import stat
 import tarfile
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlsplit
 
@@ -219,19 +220,27 @@ def _cargo_input(path: Path, verified: VerifiedSource, *, provider: SourceProvid
     return snapshot
 
 
-def python_environment_layout(graph: DependencyGraph) -> tuple[Path, tuple[Path, ...]]:
+@dataclass(frozen=True, slots=True)
+class PythonEnvironment:
+    directory: Path
+    sites: tuple[Path, ...]
+    configuration: InputSnapshot
+
+
+def python_environment_layout(graph: DependencyGraph) -> PythonEnvironment:
     """Fail cheap local environment prerequisites before registry traversal."""
     environment = graph.root / os.environ.get("UV_PROJECT_ENVIRONMENT", ".venv")
     if environment.is_symlink() or environment.is_junction() or not environment.resolve().is_relative_to(graph.root):
         raise ValueError("dependency environment must be contained in the observed project")
-    if not environment.exists():
-        return environment, ()
     configuration_path = environment / "pyvenv.cfg"
-    if not configuration_path.is_file():
+    snapshot = InputSnapshot.capture((configuration_path,))
+    if not environment.exists():
+        return PythonEnvironment(environment, (), snapshot)
+    configuration = snapshot.files[0][1]
+    if configuration is None:
         raise ValueError(f"dependency environment lacks {configuration_path}; recreate this environment from its declared lock")
-    configuration = configuration_path.read_text(encoding="utf-8")
-    isolated_configuration(configuration)
-    return environment, (environment_site_packages(environment),)
+    isolated_configuration(configuration.decode("utf-8"))
+    return PythonEnvironment(environment, (environment_site_packages(environment),), snapshot)
 
 
 def _active_indexes(pins: tuple[IndexedRelease, ...]) -> dict[str, IndexedRelease]:
@@ -252,7 +261,12 @@ def _active_indexes(pins: tuple[IndexedRelease, ...]) -> dict[str, IndexedReleas
 
 
 def verify_python_environment(
-    graph: DependencyGraph, *, build_directory: Path | None = None, sources: tuple[VerifiedSource, ...] = (), target_tags: frozenset[Tag] | None = None
+    graph: DependencyGraph,
+    *,
+    build_directory: Path | None = None,
+    sources: tuple[VerifiedSource, ...] = (),
+    target_tags: frozenset[Tag] | None = None,
+    layout: PythonEnvironment | None = None,
 ) -> None:
     """Inspect existing site-packages statically; never import consumer packages.
 
@@ -267,15 +281,16 @@ def verify_python_environment(
     from research_repo_tools.dependency_policy import load_policy
     from research_repo_tools.dependency_provenance import _check_installation, _NoMatchingWheel, _published_wheel, verify_wheel_payload
 
-    environment, sites = python_environment_layout(graph)
-    environment_snapshot = InputSnapshot.capture((environment / "pyvenv.cfg",))
+    layout = layout or python_environment_layout(graph)
+    sites = layout.sites
+    environment_snapshot = layout.configuration
     inventory = distribution_inventory(sites) if sites else {}
     pins = tuple(pin for pin in graph.project.index_sources if pin.package in inventory)
     conditional = any(pin.marker is not None for pin in pins)
 
     def layout_unchanged() -> None:
         environment_snapshot.verify()
-        if python_environment_layout(graph) != (environment, sites):
+        if python_environment_layout(graph) != layout:
             raise ValueError("dependency environment layout changed during verification")
         if conditional:
             configuration = environment_snapshot.files[0][1]
@@ -320,7 +335,7 @@ def verify_python_environment(
     observations = []
     source_wheels = []
     relocated_checks = []
-    scripts = environment / ("Scripts" if os.name == "nt" else "bin")
+    scripts = layout.directory / ("Scripts" if os.name == "nt" else "bin")
     scope = f"python:{graph.project.directory}"
     report("started", "installed bytes", graph=scope, total=len(installed - owned))
     for index, name in enumerate(sorted(set(installed) - owned)):

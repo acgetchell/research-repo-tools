@@ -44,6 +44,8 @@ else:
                         sample_size=count, resamples=1000, confidence=float(args[args.index("--confidence-level")+1]))
         Path(os.environ["RRT_CALIBRATION_SETTINGS"]).write_bytes(json.dumps(settings).encode())
     cost = 105 if mode == "slow" else 100
+    if Path("extreme-ratio").exists():
+        cost = 1e200 if mode == "slow" else 1e-200
     out = Path(os.environ["CRITERION_HOME"], "safe-storage", "new")
     out.mkdir(parents=True)
     for name, data in {
@@ -132,6 +134,7 @@ class TestCalibration(unittest.TestCase):
         self.assertTrue(self.study("--resume", "--session", "reference-2")["reference_verified"])
         for session in ("trial-1", "trial-2"):
             last = self.study("--resume", "--session", session)
+        self.assertCountEqual([(row["protocol"], row["family"]) for row in last["estimates"]], [("current", "solve"), ("short", "solve")])
         for row in last["estimates"]:
             control, slowdown = row["rates"]["control"], row["rates"]["slowdown"]
             self.assertEqual((control["count"], slowdown["count"], control["sessions"], slowdown["sessions"]), (0, 2, 2, 2))
@@ -162,6 +165,10 @@ class TestCalibration(unittest.TestCase):
         self.study("--report", error="missing earlier independent calibration session")
 
     def test_effective_settings_and_representable_plan_are_required(self):
+        self.plan["min-detection"] = 0
+        self.declare()
+        self.study("--session", "reference-1", error="min-detection must be a finite positive number")
+        self.plan.update({"min-detection": 0.9, "max-false-alarm": 0})
         self.plan["confidence"] = 1e-20
         self.declare()
         self.study("--session", "reference-1", error="invalid calibration confidence")
@@ -173,8 +180,12 @@ class TestCalibration(unittest.TestCase):
         self.assertFalse((self.root / "sessions").exists())
         self.plan["protocols"]["short"]["warmup"] = 1
         self.declare()
+        (self.root / "extreme-ratio").touch()
+        self.study("--session", "reference-1", error="calibration median ratio must be a finite positive number")
+        self.assertEqual(self.study("--report")["completed_sessions"], [])
+        (self.root / "extreme-ratio").unlink()
         (self.root / "missing-settings").touch()
-        self.study("--session", "reference-1", error="did not record effective Criterion settings")
+        self.study("--resume", "--session", "reference-1", error="did not record effective Criterion settings")
         (self.root / "missing-settings").unlink()
         (self.root / "fixed-window").touch()
         self.study("--resume", "--session", "reference-1", error="effective Criterion settings for")
@@ -211,15 +222,14 @@ worker.wait()
             modes.append(("interrupt-launcher", "exit status -9"))
         try:
             for mode, diagnostic in modes:
-                with self.subTest(mode=mode):
-                    (self.root / mode).touch()
-                    self.cli("performance", "calibrate", "study.toml", "--checkpoint", "journal-" + mode, "--session", "reference-1", error=diagnostic)
-                    self.assertTrue((self.root / "ready").is_file(), "workload must have acquired the database lock")
-                    with closing(sqlite3.connect(self.root / "workload.db", timeout=2)) as probe:
-                        probe.execute("BEGIN EXCLUSIVE")
-                    self.assertFalse((self.root / ("journal-" + mode) / "unit-reference-1.json").exists())
-                    (self.root / "ready").unlink()
-                    (self.root / mode).unlink()
+                (self.root / mode).touch()
+                self.cli("performance", "calibrate", "study.toml", "--checkpoint", "journal-" + mode, "--session", "reference-1", error=diagnostic)
+                self.assertTrue((self.root / "ready").is_file(), f"{mode} workload must have acquired the database lock")
+                with closing(sqlite3.connect(self.root / "workload.db", timeout=0)) as probe:
+                    probe.execute("BEGIN EXCLUSIVE")
+                self.assertFalse((self.root / ("journal-" + mode) / "unit-reference-1.json").exists())
+                (self.root / "ready").unlink()
+                (self.root / mode).unlink()
         finally:
             (self.root / "stop").touch()
 
@@ -232,7 +242,7 @@ worker.wait()
     def test_family_decision_counts_sessions_and_requires_stability(self):
         from dataclasses import replace
 
-        from research_repo_tools.calibration_analysis import Result, report
+        from research_repo_tools.calibration_analysis import Result, references_verified, report
         from research_repo_tools.calibration_plan import parse
 
         self.plan.update({"max-false-alarm": 0.7, "min-detection": 0.3})
@@ -246,14 +256,25 @@ worker.wait()
         def score(observations):
             estimates = report(study, observations, list(study.sessions))["estimates"]
             assert isinstance(estimates, list)
-            return estimates[0]
+            self.assertCountEqual([(row["protocol"], row["family"]) for row in estimates], [("current", "solve"), ("short", "solve")])
+            return estimates
 
-        self.assertEqual(score(rows)["decision"], "meets-targets")
+        for row in score(rows):
+            self.assertEqual(row["decision"], "meets-targets")
         mixed = [replace(row, ratio=1.05 if row.kind == "control" else 1.0) if row.case == "solver/a" and row.session == "trial-2" else row for row in rows]
-        result = score(mixed)
-        self.assertEqual(result["decision"], "inconclusive")
-        self.assertEqual([(rate["count"], rate["sessions"]) for rate in result["rates"].values()], [(1, 2), (1, 2)])
-        self.assertEqual(score([replace(row, drift=0.04) if row.session == "trial-1" else row for row in rows])["decision"], "inconclusive")
+        for result in score(mixed):
+            self.assertEqual(result["decision"], "inconclusive")
+            self.assertEqual([(rate["count"], rate["sessions"]) for rate in result["rates"].values()], [(1, 2), (1, 2)])
+        for row in score([replace(row, drift=0.04) if row.session == "trial-1" else row for row in rows]):
+            self.assertEqual(row["decision"], "inconclusive")
+        edge = replace(study, target=0.25, tolerance=0.24999999999999997)
+        references = [row for row in rows if row.protocol == "reference"]
+        self.assertFalse(references_verified(edge, [replace(row, ratio=1.0) for row in references]))
+        self.assertTrue(references_verified(edge, [replace(row, ratio=1.25) for row in references]))
+        tiny_threshold = report(replace(study, threshold=1e-20), rows, list(study.sessions))["estimates"]
+        assert isinstance(tiny_threshold, list)
+        for estimate in tiny_threshold:
+            self.assertEqual(estimate["rates"]["control"]["count"], 0)
 
     def test_result_and_reference_controls(self):
         slow = self.plan["cases"][0]["slowdown"]

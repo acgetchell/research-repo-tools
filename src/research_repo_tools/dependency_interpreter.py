@@ -18,7 +18,7 @@ from research_repo_tools.dependency_graphs import DependencyGraph
 from research_repo_tools.process import resolve_executable, run_command
 
 
-def project_interpreter(graph: DependencyGraph) -> tuple[str, frozenset[Tag] | None]:
+def project_interpreter(graph: DependencyGraph, configuration: bytes | None) -> tuple[str, frozenset[Tag] | None]:
     """Use the trusted verifier or a compatible installed uv-managed base outside the checkout."""
     if graph.root == graph.checkout:
         return sys.executable, None
@@ -26,9 +26,7 @@ def project_interpreter(graph: DependencyGraph) -> tuple[str, frozenset[Tag] | N
     lock = dict(graph.snapshot.files)[graph.root / "uv.lock"]
     assert lock is not None
     support = SpecifierSet(tomllib.loads(lock.decode("utf-8")).get("requires-python", ""))
-    env_root = graph.root / os.environ.get("UV_PROJECT_ENVIRONMENT", ".venv")
-    configuration = env_root / "pyvenv.cfg"
-    fields = isolated_configuration(configuration.read_text(encoding="utf-8")) if configuration.is_file() else {}
+    fields = isolated_configuration(configuration.decode("utf-8")) if configuration is not None else {}
     current = Version(platform.python_version())
     for key in ("version_info", "version"):
         if key not in fields:

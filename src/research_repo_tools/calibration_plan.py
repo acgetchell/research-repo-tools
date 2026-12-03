@@ -180,9 +180,9 @@ def parse(data: bytes) -> Study:
     if tolerance >= target:
         raise ValueError("reference tolerance must leave a strictly positive slowdown")
     confidence = _positive(raw["confidence"], "confidence")
-    false_alarm, detection = (
-        0.0 if type(raw[key]) in (int, float) and raw[key] == 0 else _positive(raw[key], key) for key in ("max-false-alarm", "min-detection")
-    )
+    alarm = raw["max-false-alarm"]
+    false_alarm = 0.0 if type(alarm) in (int, float) and alarm == 0 else _positive(alarm, "max-false-alarm")
+    detection = _positive(raw["min-detection"], "min-detection")
     if not 1 < 1 + confidence < 2 or max(false_alarm, detection) > 1:
         raise ValueError("invalid calibration confidence or rate target")
     return Study(

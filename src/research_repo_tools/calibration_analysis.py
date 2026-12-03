@@ -9,6 +9,7 @@ from statistics import NormalDist, median
 
 from research_repo_tools.calibration_plan import Study
 from research_repo_tools.complete_runs import _parse_complete_sample
+from research_repo_tools.criterion import _positive
 from research_repo_tools.evidence import _object
 
 
@@ -65,15 +66,17 @@ def results(study: Study, session: str, record: dict[str, object], identity: str
             raw = json.loads(case.sample)
             costs = [t / n for t, n in zip(raw["times"], raw["iters"], strict=True)]
             half = len(costs) // 2
-            drifts.append(abs(median(costs[-half:]) / median(costs[:half]) - 1))
-        rows.append(Result(session, pair.protocol, pair.case.family, pair.case.id, pair.kind, points["comparison"] / points["baseline"], max(drifts), wall))
+            drift_ratio = _positive(median(costs[-half:]) / median(costs[:half]), "calibration drift ratio")
+            drifts.append(abs(drift_ratio - 1))
+        ratio = _positive(points["comparison"] / points["baseline"], "calibration median ratio")
+        rows.append(Result(session, pair.protocol, pair.case.family, pair.case.id, pair.kind, ratio, max(drifts), wall))
     return rows
 
 
 def references_verified(study: Study, rows: list[Result]) -> bool:
     reference = [r for r in rows if r.protocol == "reference"]
     return len(reference) == study.references * len(study.cases) and all(
-        1 + study.target - study.tolerance <= r.ratio <= 1 + study.target + study.tolerance and r.drift <= study.drift for r in reference
+        study.target - study.tolerance <= r.ratio - 1 <= study.target + study.tolerance and r.drift <= study.drift for r in reference
     )
 
 
@@ -105,7 +108,7 @@ def report(study: Study, rows: list[Result], completed: list[str]) -> dict[str, 
             rates = {}
             for kind in ("control", "slowdown"):
                 sessions = [group for (p, f, k, _), group in groups.items() if (p, f, k) == (protocol, family, kind)]
-                count = sum((any if kind == "control" else all)(r.ratio >= 1 + study.threshold for r in group) for group in sessions)
+                count = sum((any if kind == "control" else all)(r.ratio > 1 and r.ratio >= 1 + study.threshold for r in group) for group in sessions)
                 rate, low, high = _rate(count, len(sessions), z)
                 eligible &= len(sessions) == study.trials and all(r.drift <= study.drift for group in sessions for r in group)
                 eligible &= high <= study.false_alarm if kind == "control" else low >= study.detection

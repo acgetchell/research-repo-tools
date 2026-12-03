@@ -7,6 +7,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 
@@ -48,6 +49,20 @@ def capture(root: Path, command: tuple[str, ...], env: dict[str, str], timeout: 
                 except ProcessLookupError:
                     pass
                 launcher_code = leader.wait()
+                # The launcher can exit before its descendants release their
+                # resources. Only probe the group after reaping its leader.
+                deadline = time.monotonic() + 5
+                while True:
+                    try:
+                        os.killpg(leader.pid, 0)
+                    except ProcessLookupError:
+                        break
+                    except PermissionError:
+                        # Darwin can still see the group while only zombies remain.
+                        pass
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError("calibration workload cleanup did not finish within five seconds")
+                    time.sleep(0.01)
         code = int(status) if status else launcher_code or 1
         stdout.seek(0)
         output = stdout.read()
@@ -58,6 +73,9 @@ def capture(root: Path, command: tuple[str, ...], env: dict[str, str], timeout: 
 
 
 def _posix_launcher(output_fd: int, argv: list[str]) -> None:
+    if sys.platform == "win32":
+        raise OSError("the process group launcher requires POSIX")
+
     from threading import Thread
 
     def stop_on_disconnect() -> None:
