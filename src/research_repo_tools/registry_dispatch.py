@@ -310,8 +310,8 @@ def benchmarks(settings: Config, target: ReleaseTarget, state: Path, config: dic
     inputs = _benchmark_inputs(target, transfer)
     journal = state / "benchmark-dispatch.json"
     receipt = journal.with_suffix(".run.json")
-    if not journal.exists():
-        if recover_run is not None or receipt.exists():
+    if not journal.exists(follow_symlinks=False):
+        if recover_run is not None or receipt.exists(follow_symlinks=False):
             raise ValueError(f"benchmark recovery requires the original request at {journal}")
         _dispatch(settings, target, workflow, inputs, journal)
         return

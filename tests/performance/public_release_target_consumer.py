@@ -272,6 +272,25 @@ class TestReleaseStaging(unittest.TestCase):
                 _dispatch(settings, self.target, "publish.yml", {"tag": TAG}, self.journal)
             send.assert_called_once()
 
+    def test_dangling_benchmark_receipt_prevents_another_dispatch(self):
+        from research_repo_tools.registry_dispatch import benchmarks
+
+        receipt = self.root / "benchmark-dispatch.run.json"
+        target = self.root / "missing receipt"
+        target.mkdir()
+        if os.name == "nt":
+            subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(receipt), str(target)], check=True, capture_output=True, timeout=30)
+        else:
+            receipt.symlink_to(target, target_is_directory=True)
+        target.rmdir()
+        self.assertFalse(receipt.exists())
+        self.assertTrue(receipt.exists(follow_symlinks=False))
+        (self.root / "transfer.json").write_bytes(b'{"selected":"original"}\n')
+        with patch("research_repo_tools.registry_dispatch.run_command_bytes") as send, self.assertRaisesRegex(ValueError, "requires the original request"):
+            benchmarks(config.parse({}, root=self.root), self.target, self.root, {"benchmark-workflow": "benchmark.yml"})
+        send.assert_not_called()
+        self.assertFalse((self.root / "benchmark-dispatch.json").exists())
+
     def test_benchmark_retry_identifies_the_original_run_and_sends_one_request(self):
         from research_repo_tools.registry_dispatch import benchmarks
 
