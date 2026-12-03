@@ -308,6 +308,7 @@ def verify_python_environment(graph: DependencyGraph, *, build_directory: Path |
     active_indexes = _active_indexes(pins)
     observations = []
     source_wheels = []
+    relocated_checks = []
     scripts = environment / ("Scripts" if os.name == "nt" else "bin")
     scope = f"python:{graph.project.directory}"
     report("started", "installed bytes", graph=scope, total=len(installed - owned))
@@ -341,6 +342,7 @@ def verify_python_environment(graph: DependencyGraph, *, build_directory: Path |
                 limit=native_limit,
                 scripts=scripts,
                 verified=proof,
+                relocated_checks=relocated_checks,
             )
         observations.append((name, observed))
         report("verified", "installed bytes", graph=scope, checked=index + 1, total=len(installed - owned), detail=name)
@@ -357,6 +359,8 @@ def verify_python_environment(graph: DependencyGraph, *, build_directory: Path |
             if inspect_distribution(current[name], limit=native_limit, shared_files=frozenset(shared_files)) != observed:
                 raise ValueError(f"installed dependency changed during verification: {name}")
         legacy.verify()
+        for check in relocated_checks:
+            check()
         for name, version, source, observed in source_wheels:
             receipt = verify_build_receipt(graph.root, name, version, source, directory=build_directory)
             verify_wheel_payload(name, receipt.payload, observed, scripts=scripts, limit=MAX_WHEEL_BYTES)

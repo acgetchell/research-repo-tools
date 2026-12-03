@@ -19,7 +19,7 @@ from types import SimpleNamespace
 from typing import override
 from unittest.mock import Mock, patch
 
-from research_repo_tools import _dependency_probe, dependency_build_receipts, dependency_builds, dependency_graphs, dependency_provenance
+from research_repo_tools import _dependency_probe, dependency_build_receipts, dependency_builds, dependency_graphs, dependency_provenance, dependency_sources
 from research_repo_tools._dependency_probe import DistributionSnapshot, distribution_inventory, inspect_distribution, inspect_installation
 from research_repo_tools.dependency_artifacts import verify_python_environment
 from research_repo_tools.dependency_build_policy import parse_build_policy
@@ -233,14 +233,20 @@ class TestSourceBuilds(unittest.TestCase):
         foreign.write_bytes(wheel.read_bytes())
         mislabeled = self.root / wheel.name
         mislabeled.write_bytes(wheel_bytes("cp39-cp39-win32"))
-        for candidate, diagnostic in ((foreign, "incompatible"), (mislabeled, "WHEEL tags")):
+        other = self.root / wheel.name.replace("sample_pkg", "other_pkg")
+        other.write_bytes(wheel.read_bytes())
+        ambiguous = self.root / wheel.name.replace("-py3-", "-1-py3-")
+        ambiguous.write_bytes(wheel.read_bytes())
+        with zipfile.ZipFile(ambiguous, "a") as archive:
+            archive.writestr("other-1.0.dist-info/WHEEL", "Wheel-Version: 1.0\nTag: py3-none-any\n")
+        for candidate, diagnostic in ((foreign, "incompatible"), (mislabeled, "WHEEL tags"), (other, "wheel identity differs"), (ambiguous, "ambiguous")):
             with self.subTest(wheel=candidate.name), self.assertRaisesRegex(ValueError, diagnostic):
                 _publish_build_receipt(self.root, "sample-pkg", "1.2.3", record, candidate, build_log=log)
             self.assertEqual(path.read_bytes(), original)
         self.assertEqual(verify_build_receipt(self.root, "sample-pkg", "1.2.3", self.source).wheel, wheel)
 
     def test_release_checks_selected_installed_tool_against_its_sdist_build_receipt(self) -> None:
-        from research_repo_tools import cli, dependency_sources
+        from research_repo_tools import cli
         from research_repo_tools._venv_config import environment_site_packages
 
         stream = io.BytesIO(self.wheel)
@@ -273,6 +279,18 @@ class TestSourceBuilds(unittest.TestCase):
             next(self.store.glob("*.json")).unlink()
             self.assertEqual(cli.main(arguments), 1)
             self.assertIn("source-build evidence is missing", errors.getvalue())
+
+    def test_source_without_locked_size_must_match_registry_before_building(self) -> None:
+        lock = self.root / "uv.lock"
+        original = lock.read_bytes()
+        digest = str(self.source["hash"]).encode()
+        self.assertIn(digest, original)
+        lock.write_bytes(original.replace(f"size={self.source['size']},".encode(), b"").replace(digest, b"sha256:" + b"0" * 64))
+        with (
+            patch.object(dependency_sources, "HttpSourceProvider", return_value=self.provider),
+            self.assertRaisesRegex(ValueError, "locked source archive differs"),
+        ):
+            dependency_builds.locked_sdist(self.graph, "sample-pkg")
 
     def test_runtime_bundle_exports_verified_native_wheel_without_signing_key(self) -> None:
         from contextlib import redirect_stderr

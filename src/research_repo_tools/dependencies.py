@@ -419,13 +419,7 @@ def update_project_groups(
     text = original.decode("utf-8")
     document = tomllib.loads(text)
     groups = _required_table(document, "dependency-groups")
-    sources = document.get("tool", {}).get("uv", {}).get("sources", {})
-    fixed = {canonicalize_name(name) for name in preserve}
-    for name, entries in sources.items():
-        if any(
-            isinstance(entry, dict) and entry.keys() & {"git", "path", "url", "workspace"} for entry in (entries if isinstance(entries, list) else [entries])
-        ):
-            fixed.add(canonicalize_name(name))
+    fixed = python_resolution.fixed_source_names(text) | {canonicalize_name(name) for name in preserve}
     if toolchain.inherit_python_tools:
         fixed.update(python_tools.TOOLS)
     if toolchain.inherit_python or toolchain.inherit_python_tools:

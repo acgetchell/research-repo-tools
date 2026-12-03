@@ -59,6 +59,8 @@ Individually selected tooling uses PyPI. For a package declared under `source-bu
 the normal project environment requires a current authenticated receipt linking its locked
 sdist to the installed wheel bytes. A separately bootstrapped release controller verifies its
 own matching published wheel, or uses the build receipt if the lock has no matching wheel.
+Local freshness checks recheck relocated scripts and data files against the authenticated
+wheel member digests without downloading the wheel again.
 Other selected tools require a unique matching published wheel.
 Package directories are inventoried for added code, including files
 omitted from RECORD. In complete-environment checks, shared namespace files are

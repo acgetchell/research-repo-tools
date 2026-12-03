@@ -174,7 +174,9 @@ dependencies, so they can start before a native consumer is ready to rebuild.
 `just update-python-dependencies` advances simple exact registry pins in every
 dependency group of the main project, including `build`, `audit`, and groups
 included by `dev`. It resolves them together, writes each pin back to its declaring
-group, and synchronizes `dev`, even with `default-groups = []`. When an exact pin in
+group, and synchronizes `dev`, even with `default-groups = []`. Use standalone
+array assignments for groups the updater edits, such as `dev = ["ruff==0.16.9"]`
+under `[dependency-groups]`. When an exact pin in
 `build-system.requires` matches the package and version in the `build` group,
 the update advances both declarations together. The final sync runs
 with checked managed tools so native Python builds can find Rust. To advance the shared package pin

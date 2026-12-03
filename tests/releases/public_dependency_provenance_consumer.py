@@ -33,6 +33,7 @@ from research_repo_tools import (
     python_tools,
     registry,
 )
+from research_repo_tools._dependency_observation import DependencyOperation
 from research_repo_tools.dependency_provenance import check_development_dependency, check_release_dependencies
 
 PACKAGE = "research-repo-tools"
@@ -182,6 +183,13 @@ class TestDependencyProvenance(unittest.TestCase):
         upload.update(size=len(self.wheel), digests={"sha256": digest})
         with patch.object(dependency_provenance.sysconfig, "get_path", return_value=str(scripts)):
             self.assertIn("Verified 1 published", self.run_cli("release", "dependencies"))
+            operation = DependencyOperation(self.root, (PACKAGE,))
+            operation.check_inputs()
+            self.network.reset_mock()
+            script.write_bytes(b"Controller script\r\n")
+            with self.assertRaisesRegex(ValueError, "installed script differs"):
+                operation.check_inputs()
+            self.network.assert_not_called()
             script.write_bytes(b"controller script\n")
             self.assertIn("installed script differs", self.run_cli("release", "dependencies", expected=1))
 
@@ -203,6 +211,14 @@ class TestDependencyProvenance(unittest.TestCase):
         self.assertIn(digest, self.run_cli("deps", "verify-artifact", PACKAGE, VERSION, filename))
         self.assertIn("incompatible", self.run_cli("release", "dependencies", expected=1))
 
+    def test_controller_requires_build_receipt_when_lock_has_only_foreign_wheels(self):
+        with (self.root / "dependency-sources.toml").open("ab") as stream:
+            stream.write(f'\n[source-builds]\npackages=["{PACKAGE}"]\ngroup="build"\n'.encode())
+        foreign = WHEEL.replace("py3-none-any", "cp39-cp39-unknown_platform")
+        self.inventory["urls"][0].update(filename=foreign, url=FILE_URL + foreign)
+        (self.root / "uv.lock").write_bytes(self.lock.replace(WHEEL, foreign).encode())
+        self.assertIn("source-build evidence is missing", self.run_cli("release", "dependencies", expected=1))
+
     def test_selected_archive_replaced_during_registry_lookup_is_rejected(self):
         archive = self.root / WHEEL
         replacement = self.root / "replacement"
@@ -216,6 +232,49 @@ class TestDependencyProvenance(unittest.TestCase):
 
         self.source_lookup.side_effect = registry_lookup
         self.assertIn("selected archive changed", self.run_cli("deps", "verify-artifact", PACKAGE, VERSION, WHEEL, expected=1))
+
+    def test_archive_selection_requires_one_matching_lock_record_before_lookup(self):
+        archive = self.root / WHEEL
+        args = ("deps", "verify-artifact", PACKAGE, VERSION, WHEEL)
+        archive.mkdir()
+        self.assertIn("regular file", self.run_cli(*args, expected=1))
+        archive.rmdir()
+        archive.write_bytes(self.wheel)
+        header = self.lock.split("sdist=")[0]
+        record = f'{{url="{FILE_URL}{WHEEL}",hash="sha256:{self.digest}"}}'
+        other = record.replace("/fixture/", "/other/")
+        for records, error in (
+            ("wheels=[]", "no locked wheel or sdist"),
+            ('wheels="not an array"', "expected a wheels array"),
+            ('wheels=["not a table"]', "locked artifact must be a table"),
+            (f'wheels=[{{filename="other.whl",{record[1:]}]', "filename differs from its URL"),
+            (f"sdist={record}", "wrong wheel or sdist extension"),
+            (f"wheels=[{record.replace(WHEEL, 'other.whl')}]", "selected filename is missing or ambiguous"),
+            (f"wheels=[{record},{other}]", "selected filename is missing or ambiguous"),
+        ):
+            with self.subTest(records=records):
+                (self.root / "uv.lock").write_bytes((header + records + "\n").encode())
+                self.assertIn(error, self.run_cli(*args, expected=1))
+        self.source_lookup.assert_not_called()
+
+    def test_archive_selection_rejects_conflicting_registry_evidence(self):
+        (self.root / WHEEL).write_bytes(self.wheel)
+        upload = self.inventory["urls"][0]
+        for change, error in (
+            ({"url": FILE_URL + "other.whl"}, "published filename"),
+            ({"yanked": "false"}, "invalid availability"),
+            ({"packagetype": "bdist_egg"}, "unsupported type"),
+        ):
+            with self.subTest(change=change), patch.dict(upload, change):
+                self.assertIn(error, self.run_cli("deps", "verify-artifact", PACKAGE, VERSION, WHEEL, expected=1))
+
+    def test_installed_wheel_requires_one_matching_published_build(self):
+        upload = self.inventory["urls"][0]
+        second = WHEEL.replace("-py3-", "-1-py3-")
+        self.inventory["urls"].append(upload | {"filename": second, "url": FILE_URL + second})
+        lock = self.lock.replace("}]", f'}},{{url="{FILE_URL}{second}",hash="sha256:{self.digest}"}}]')
+        (self.root / "uv.lock").write_bytes(lock.encode())
+        self.assertIn("exactly one matching locked published wheel, found 2", self.run_cli("release", "dependencies", expected=1))
 
     def test_selected_archives_authenticate_bytes_and_require_unique_evidence(self):
         archive = io.BytesIO()
@@ -253,6 +312,10 @@ class TestDependencyProvenance(unittest.TestCase):
                 self.source_lookup.side_effect = lambda url: json.dumps(release).encode() if url == api else self.fail(f"unexpected GET {url}")
                 args = ("deps", "verify-artifact", PACKAGE, VERSION, filename)
                 self.assertIn(digest, self.run_cli(*args))
+                if kind == "crate":
+                    other = self.root / "other.crate"
+                    other.write_bytes(payload)
+                    self.assertIn(f"expected crates.io filename {filename}", self.run_cli(*args[:-1], other.name, expected=1))
                 if kind != "crate":
                     upload = release["urls"][0]
                     sibling = self.inventory["urls"][1 if kind == "wheel" else 0]

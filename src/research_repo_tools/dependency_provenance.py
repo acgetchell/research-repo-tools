@@ -44,6 +44,7 @@ from research_repo_tools.dependency_sources import (
     matches_pypi_version,
 )
 from research_repo_tools.evidence import _load_json, deterministic_json, sha256
+from research_repo_tools.path_identity import RegularFile, observe_paths
 from research_repo_tools.release_policy import dependency_names
 
 __all__ = ["DependencyIdentity", "check_development_dependency", "check_release_dependencies"]
@@ -307,6 +308,7 @@ def _published_wheel(
     limit: int = 32 * 1024 * 1024,
     scripts: Path | None = None,
     verified: VerifiedSource | None = None,
+    relocated_checks: list[Callable[[], None]] | None = None,
 ) -> None:
     """Match installed files to a locked and verified registry wheel for the package."""
     from research_repo_tools import registry
@@ -368,11 +370,41 @@ def _published_wheel(
         payload = payloads[url]
         if len(payload) > limit or (size is not None and len(payload) != size) or hashlib.sha256(payload).hexdigest() != artifact["hash"][7:]:
             raise ValueError(f"{name}: published dependency wheel bytes differ from the lock (size or SHA-256)")
-        verify_wheel_payload(name, payload, observed, scripts=scripts, limit=limit)
+        verify_wheel_payload(name, payload, observed, scripts=scripts, limit=limit, relocated_checks=relocated_checks)
 
 
-def verify_wheel_payload(name: str, payload: bytes, observed: dict[str, Any], *, scripts: Path | None = None, limit: int = 32 * 1024 * 1024) -> None:
-    """Compare installed bytes with a previously authenticated wheel payload."""
+@dataclass(frozen=True, slots=True)
+class _RelocatedWheelFile:
+    package: str
+    prefix: Path
+    target: Path
+    size: int
+    digest: str
+
+    def verify(self) -> None:
+        """Recheck the installed file against the authenticated member, including its location."""
+        failure = f"{self.package}: installed script differs from the authenticated wheel: {self.target.name}"
+        try:
+            # Resolve in-prefix directory aliases while observing the leaf without following links.
+            relative = (self.target.parent.resolve() / self.target.name).relative_to(self.prefix)
+            inventory = observe_paths(self.prefix, (relative,), max_file_bytes=self.size, max_total_bytes=self.size)
+        except (OSError, ValueError) as error:
+            raise ValueError(failure) from error
+        value = inventory.observations[0].value
+        if not isinstance(value, RegularFile) or sha256(value.content) != self.digest:
+            raise ValueError(failure)
+
+
+def verify_wheel_payload(
+    name: str,
+    payload: bytes,
+    observed: dict[str, Any],
+    *,
+    scripts: Path | None = None,
+    limit: int = 32 * 1024 * 1024,
+    relocated_checks: list[Callable[[], None]] | None = None,
+) -> None:
+    """Compare installed bytes with the authenticated wheel and optionally retain checks for relocated files."""
     if type(limit) is not int or not 0 < limit <= MAX_NATIVE_BYTES or len(payload) > limit:
         raise ValueError("dependency wheel exceeds its bounded byte limit")
     files = _table(observed.get("files"), "installed file hashes")
@@ -409,14 +441,10 @@ def verify_wheel_payload(name: str, payload: bytes, observed: dict[str, Any], *,
                 relative = PurePosixPath(*path.parts[2:]).as_posix()
                 if scheme == "data" or scheme == "scripts" and len(path.parts) == 3:
                     target = (scripts.parent if scheme == "data" else scripts) / relative
-                    if (
-                        not target.resolve().is_relative_to(scripts.parent.resolve())
-                        or target.is_symlink()
-                        or not target.is_file()
-                        or target.stat().st_size != member.file_size
-                        or target.read_bytes() != archive.read(member)
-                    ):
-                        raise ValueError(f"{name}: installed script differs from the authenticated wheel: {path.name}")
+                    relocated = _RelocatedWheelFile(name, scripts.parent.resolve(), target, member.file_size, sha256(archive.read(member)))
+                    relocated.verify()
+                    if relocated_checks is not None:
+                        relocated_checks.append(relocated.verify)
                     continue
                 if scheme not in {"purelib", "platlib"}:
                     raise ValueError(f"{name}: dependency proof requires supported .data relocation")
@@ -446,7 +474,9 @@ def _policy_identities(root: Path) -> tuple[DependencyIdentity, ...]:
     )
 
 
-def _check_build_installations(root: Path, name: str, version: str, locked: dict[str, Any], installed: tuple[dict[str, Any], ...]) -> Callable[[], None] | None:
+def _check_build_installations(
+    root: Path, name: str, version: str, locked: dict[str, Any], installed: tuple[dict[str, Any], ...], checks: list[Callable[[], None]]
+) -> None:
     """Verify a separately bootstrapped controller and retain live checks on source-built installations."""
     from research_repo_tools.dependency_build_receipts import MAX_WHEEL_BYTES, verify_build_receipt
     from research_repo_tools.dependency_builds import locked_source_archive
@@ -456,7 +486,7 @@ def _check_build_installations(root: Path, name: str, version: str, locked: dict
     builds = [(installed[0], controller_scripts)]
     if locked.get("wheels") and not (normal.exists() and normal.samefile(sys.prefix)):
         try:
-            _published_wheel(name, version, locked, installed[:1], scripts=controller_scripts)
+            _published_wheel(name, version, locked, installed[:1], scripts=controller_scripts, relocated_checks=checks)
         except _NoMatchingWheel:
             pass  # A locked sdist may also supply the isolated runtime on this platform.
         else:
@@ -464,7 +494,7 @@ def _check_build_installations(root: Path, name: str, version: str, locked: dict
     if len(installed) == 2:
         builds.append((installed[1], normal / ("Scripts" if os.name == "nt" else "bin")))
     if not builds:
-        return None
+        return
     source = locked_source_archive(locked)
 
     def check_receipt() -> None:
@@ -476,7 +506,7 @@ def _check_build_installations(root: Path, name: str, version: str, locked: dict
             raise ValueError(f"{name}: sdist build receipt or installed wheel verification failed: {error}") from error
 
     check_receipt()
-    return check_receipt
+    checks.append(check_receipt)
 
 
 def check_release_dependencies(
@@ -524,7 +554,7 @@ def _check_release_dependencies(root: Path, *, packages: tuple[str, ...] | None)
             if policy and policy.source_builds and any(project.ecosystem == "python" and project.directory == "." for project in policy.projects)
             else ()
         )
-        receipt_checks = []
+        installation_checks: list[Callable[[], None]] = []
         pending = []
 
         def observe_installations(name: str) -> tuple[dict[str, Any], ...]:
@@ -553,9 +583,7 @@ def _check_release_dependencies(root: Path, *, packages: tuple[str, ...] | None)
         for index, (name, version, locked, installed) in enumerate(pending):
             report("started", "selected runtime", checked=index, total=len(pending), detail=name)
             if name in build_packages:
-                check_receipt = _check_build_installations(root, name, version, locked, installed)
-                if check_receipt is not None:
-                    receipt_checks.append(check_receipt)
+                _check_build_installations(root, name, version, locked, installed, installation_checks)
             else:
                 _published_wheel(name, version, locked, installed)
             report("verified", "selected runtime", checked=index + 1, total=len(pending), detail=name)
@@ -567,7 +595,7 @@ def _check_release_dependencies(root: Path, *, packages: tuple[str, ...] | None)
             for name, _, _, installed in pending:
                 if observe_installations(name) != installed:
                     raise ValueError(f"{name}: runtime changed during verification")
-            for check in receipt_checks:
+            for check in installation_checks:
                 check()
 
         unchanged()

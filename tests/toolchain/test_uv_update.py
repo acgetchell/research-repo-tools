@@ -63,6 +63,23 @@ def test_updates_with_owner_and_reconciles_project_pin(project, monkeypatch, own
     assert any(args == (["upgrade", "uv"] if owner == "homebrew" else ["self", "update", "--no-config"]) for _, args in calls)
 
 
+def test_homebrew_inventory_must_include_the_active_version_before_upgrade(project, monkeypatch):
+    binary = project / "brew" / "bin" / "uv"
+    binary.parent.mkdir(parents=True)
+    binary.touch()
+    monkeypatch.setattr(uv_update.shutil, "which", lambda _: str(binary))
+    outputs = {
+        ("--version",): "uv 0.12.15 (Homebrew)",
+        ("--prefix", "uv"): str(binary.parent.parent),
+        ("list", "--versions", "uv"): "uv 0.12.13 0.12.14_1",
+    }
+    monkeypatch.setattr(uv_update, "run_safe_command", lambda command, args, **kwargs: subprocess.CompletedProcess([], 0, outputs[tuple(args)], ""))
+    original = (project / "pyproject.toml").read_bytes()
+    with pytest.raises(ValueError, match="disagrees with the Homebrew installation inventory"):
+        uv_update.update(project)
+    assert (project / "pyproject.toml").read_bytes() == original
+
+
 def test_failed_upgrade_preserves_repository_files(project, monkeypatch):
     installed = project / ("uv.exe" if os.name == "nt" else "uv")
     installed.touch()

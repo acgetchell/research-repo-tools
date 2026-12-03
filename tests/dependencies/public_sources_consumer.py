@@ -2101,6 +2101,14 @@ class TestSourceWorkflows(unittest.TestCase):
             policy = load_policy(self.root)
             assert policy is not None
             self.assertEqual(policy.selections[0].source, RegistryRelease("python", "sample-pkg", "1.2.3"))
+            plan, promoted_root = installed.call_args.args
+            lock = promoted_root / "uv.lock"
+            original_lock = lock.read_bytes()
+            wheel_hash = hashlib.sha256(self.provider.responses[PYTHON_URL]).hexdigest().encode()
+            self.assertIn(wheel_hash, original_lock)
+            lock.write_bytes(original_lock.replace(wheel_hash, b"0" * 64))
+            with self.assertRaisesRegex(ValueError, "outside the verified promotion"):
+                python_promotion.check_promoted_lock(plan, promoted_root)
 
     def test_preview_apply_commit_and_published_transition_preserve_options_and_evidence(self) -> None:
         for ecosystem in ("python", "cargo"):
@@ -2647,8 +2655,12 @@ class TestSourceWorkflows(unittest.TestCase):
             f"{dist}/WHEEL": b"Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
         }
         contents[f"{dist}/RECORD"] = "".join(f"{name},,\n" for name in (*contents, f"{dist}/RECORD")).encode()
+        resource = environment / "share/sample/info"
+        resource.parent.mkdir(parents=True)
+        resource.write_bytes(b"installed data\r\n")
         buffer = io.BytesIO()
         with zipfile.ZipFile(buffer, "w") as archive:
+            archive.writestr("sample_pkg-1.2.3.data/data/share/sample/info", resource.read_bytes())
             for name, payload in contents.items():
                 archive.writestr(name, payload)
                 path = site / name
@@ -2708,6 +2720,13 @@ class TestSourceWorkflows(unittest.TestCase):
                 metadata.assert_not_called()
                 opener.assert_called_once()
                 self.assertEqual(opener.call_args.args[0].full_url, PYTHON_URL)
+                original_data = resource.read_bytes()
+                resource.unlink()
+                with self.assertRaisesRegex(ValueError, "differs from the authenticated wheel"):
+                    operation.check_inputs()
+                resource.write_bytes(original_data)
+                operation.check_inputs()
+                opener.assert_called_once()
                 response = json.loads(self.provider.responses[PYTHON_API])
                 response["urls"][0]["yanked"] = True
                 self.provider.put(PYTHON_API, response)
