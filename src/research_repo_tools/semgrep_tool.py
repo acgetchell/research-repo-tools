@@ -63,7 +63,7 @@ def _environment() -> dict[str, str]:
 
 
 def constraints() -> tuple[str, ...]:
-    """Published temporary Windows dependency policy, shared with uv adoption."""
+    """Published Semgrep dependency overrides, shared with uv adoption."""
     text = files("research_repo_tools").joinpath("templates/semgrep-constraints.txt").read_text(encoding="utf-8")
     return tuple(line for line in text.splitlines() if line and not line.startswith("#"))
 

@@ -326,13 +326,14 @@ executable. `just setup` synchronizes dev before verifying declared Semgrep use.
 The maintained [lockfile](../uv.lock) identifies this checkout's exact scanner
 and wheel inventory. Consumer locks must cover each intended host; an Apple
 Silicon macOS run does not establish Intel macOS support. For example,
-Semgrep 1.183.0 has no native Intel macOS wheel.
-See the [Semgrep release files](https://pypi.org/project/semgrep/1.183.0/#files).
+Semgrep 1.188.0 publishes an arm64 macOS wheel.
+See the [Semgrep release files](https://pypi.org/project/semgrep/1.188.0/#files).
 
 Semgrep's published transitive pins need shared temporary overrides. The packaged
 `semgrep-constraints.txt` pins current tomli and jsonschema, patched MCP and
-wcmatch, a consistent OpenTelemetry release family, and pywin32 312 for Windows
-Python 3.15. Root uv overrides cannot propagate through an extra. The normal
+wcmatch, and pywin32 312 for Windows Python 3.15. Semgrep 1.188.0 and later
+select their OpenTelemetry dependencies through the scanner's own requirements.
+Root uv overrides cannot propagate through an extra. The normal
 `toolchain adopt` workflow adds this policy for shared-package pins requesting
 `[semgrep]`, rejects competing overrides, resolves a private candidate and
 preserves normal rollback. See [Python adoption](UPDATING_DEPENDENCIES.md#shared-python-adoption).

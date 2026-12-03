@@ -350,7 +350,16 @@ For Semgrep adoption, request the shared package's `semgrep` extra in the root
 locked dev environment and adopt its shared compatibility overrides before
 locking. Both scanner and wrapper use the common Python 3.15 baseline. The
 shared extra declares compatible stable versions and the consumer lock selects
-the exact version. Run `just update-python-dependencies` followed by the
+the exact version.
+
+When adopting RRT v0.3.6, the shared extra requires Semgrep 1.188.0 or later
+in the 1.x series. In the consumer's adoption PR, remove the former shared
+overrides for the OpenTelemetry API, SDK, OTLP HTTP exporter, and requests and
+threading instrumentation from `tool.uv.override-dependencies`. Review any
+independent constraints needed by the consumer's own telemetry code.
+Keep the manifest and refreshed lock together in the adoption PR.
+
+Run `just update-python-dependencies` followed by the
 consumer's fixture and production scan recipes to verify a scanner update. Replace
 nested `tooling/semgrep` launches with direct wrapper calls, remove redundant
 scanner projects only when they have no other consumers, and update lockfile

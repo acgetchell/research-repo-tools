@@ -56,7 +56,7 @@ class TestSemgrepTool(unittest.TestCase):
         self.binary = self.root / ("semgrep.exe" if os.name == "nt" else "semgrep")
         self.binary.write_bytes(b"fixture")
         self.binary.chmod(0o755)
-        self.actual = "1.183.0"
+        self.actual = "1.188.1"
         self.markers = dict(default_environment()) | {
             "python_version": python_baseline.DEVELOPMENT_PYTHON,
             "python_full_version": "3.15.1",
@@ -149,9 +149,9 @@ class TestSemgrepTool(unittest.TestCase):
     def test_wrong_package_python_path_and_executable_version_fail_without_fallback(self):
         valid = self.metadata.copy()
         for changed in (
-            {"version": "0.0.0"},
+            {"version": "1.187.0"},
             {"version": "2.0.0"},
-            {"version": "1.184.0rc1"},
+            {"version": "1.189.0rc1"},
             {"markers": self.markers | {"python_version": "3.14"}},
             {"path": "relative/semgrep"},
             {"path": str(self.root / "absent")},
@@ -175,21 +175,21 @@ class TestSemgrepTool(unittest.TestCase):
         lock = self.root / "uv.lock"
         lock.write_bytes(
             b"version=1\n"
-            b'[[package]]\nname="semgrep"\nversion="1.182.1"\nsource={registry="https://pypi.org/simple"}\n'
+            b'[[package]]\nname="semgrep"\nversion="1.188.0"\nsource={registry="https://pypi.org/simple"}\n'
             b"resolution-markers=[\"sys_platform == 'darwin' and platform_machine == 'x86_64'\"]\n"
-            b'[[package]]\nname="semgrep"\nversion="1.183.0"\nsource={registry="https://pypi.org/simple"}\n'
+            b'[[package]]\nname="semgrep"\nversion="1.188.1"\nsource={registry="https://pypi.org/simple"}\n'
             b"resolution-markers=[\"sys_platform != 'darwin' or platform_machine != 'x86_64'\"]\n"
         )
         original = lock.read_bytes()
         with patch.dict(os.environ, {"UV_PROJECT": "redirect"}), patch.object(semgrep_tool, "run_command_bytes", side_effect=self.native):
-            self.assertEqual(semgrep_tool.verify(self.root), semgrep_tool.VerifiedScanner(self.binary, "1.183.0"))
+            self.assertEqual(semgrep_tool.verify(self.root), semgrep_tool.VerifiedScanner(self.binary, "1.188.1"))
             self.assertEqual([args[0] for _, args, _ in self.calls], ["-I", "lock", "--disable-version-check"])
             self.assertEqual(lock.read_bytes(), original)
-            self.metadata["version"] = self.actual = "1.182.1"
-            with self.assertRaisesRegex(RuntimeError, "uv.lock selects 1.183.0.*installed Semgrep is 1.182.1"):
+            self.metadata["version"] = self.actual = "1.188.0"
+            with self.assertRaisesRegex(RuntimeError, "uv.lock selects 1.188.1.*installed Semgrep is 1.188.0"):
                 semgrep_tool.setup(self.root)
             self.metadata["markers"] = self.markers | {"platform_machine": "x86_64"}
-            self.assertEqual(semgrep_tool.verify(self.root).version, "1.182.1")
+            self.assertEqual(semgrep_tool.verify(self.root).version, "1.188.0")
             lock.unlink()
             with self.assertRaisesRegex(RuntimeError, "requires both pyproject.toml and uv.lock"):
                 semgrep_tool.setup(self.root)
@@ -221,6 +221,7 @@ class TestSemgrepTool(unittest.TestCase):
     def test_shared_override_adoption_is_idempotent_and_preserves_unrelated_constraints(self):
         original = f'[project]\nname="example"\nrequires-python=">=3.15"\n[dependency-groups]\ndev=["research-repo-tools[semgrep]=={version("research-repo-tools")}"]\n'
         original += '[tool.uv]\noverride-dependencies=["unrelated==1"] # retained\n'
+        self.assertFalse(any(Requirement(raw).name.startswith("opentelemetry-") for raw in semgrep_tool.constraints()))
         adopted = semgrep_tool.adopt_manifest(original)
         self.assertEqual(
             tomllib.loads(adopted)["tool"]["uv"]["override-dependencies"],
