@@ -32,31 +32,33 @@ class TestNativeSemgrepConsumer(unittest.TestCase):
         self.root = Path(self.temporary.name).resolve()
 
     def test_semgrep_resource_exports_spans_with_propagated_trace_context(self):
-        from opentelemetry import propagate
         from opentelemetry.sdk.trace import TracerProvider
         from opentelemetry.sdk.trace.export import SimpleSpanProcessor
         from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+        from opentelemetry.sdk.trace.sampling import ALWAYS_ON
+        from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
         from semgrep.telemetry import Telemetry
 
         with patch.dict(os.environ, {"OTEL_SDK_DISABLED": "false"}):
             telemetry = Telemetry()
-            telemetry.configure(False, None)
+            telemetry.configure(False, None, attributes={"rrt.test": "span-export"})
             self.assertIsNotNone(telemetry.resource)
-            provider = TracerProvider(resource=telemetry.resource, shutdown_on_exit=False)
+            provider = TracerProvider(resource=telemetry.resource, sampler=ALWAYS_ON, shutdown_on_exit=False)
         self.addCleanup(provider.shutdown)
         exporter = InMemorySpanExporter()
         provider.add_span_processor(SimpleSpanProcessor(exporter))
         tracer = provider.get_tracer(__name__)
+        propagator = TraceContextTextMapPropagator()
         carrier: dict[str, str] = {}
         with tracer.start_as_current_span("parent") as parent:
-            propagate.inject(carrier)
+            propagator.inject(carrier)
             parent_context = parent.get_span_context()
         self.assertIn("traceparent", carrier)
-        with tracer.start_as_current_span("child", context=propagate.extract(carrier)) as child:
+        with tracer.start_as_current_span("child", context=propagator.extract(carrier)) as child:
             self.assertEqual(child.get_span_context().trace_id, parent_context.trace_id)
         parent_span, child_span = exporter.get_finished_spans()
         self.assertEqual((parent_span.name, child_span.name), ("parent", "child"))
-        self.assertEqual(parent_span.resource.attributes["service.name"], "semgrep-cli")
+        self.assertEqual(parent_span.resource.attributes["rrt.test"], "span-export")
         assert child_span.parent is not None
         self.assertEqual(child_span.parent.span_id, parent_context.span_id)
 
