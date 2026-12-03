@@ -279,7 +279,7 @@ class TestReleaseStaging(unittest.TestCase):
         target = self.root / "missing receipt"
         target.mkdir()
         if os.name == "nt":
-            subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(receipt), str(target)], check=True, capture_output=True, timeout=30)
+            subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", receipt.name, target.name], cwd=self.root, check=True, capture_output=True, timeout=30)
         else:
             receipt.symlink_to(target, target_is_directory=True)
         target.rmdir()
@@ -501,7 +501,7 @@ with (
         workflow("review")
         workflow("review")
 
-        with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "requires the original reviewed transfer"):
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "benchmark publication requires the original reviewed transfer"):
             publish_reviewed_release(config.load(None, checkout), TAG)
         self.assertEqual(self.server.published, 0)
 
