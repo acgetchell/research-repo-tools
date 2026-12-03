@@ -13,6 +13,7 @@ absolute or checkout-relative paths. Include executable suffixes on Windows.
 ```toml
 schema = 1
 seed = 52
+qualification = "family"
 reference-sessions = 3
 trial-sessions = 80
 sample-size = 50
@@ -57,37 +58,39 @@ result, and write its stable nonempty result to stdout. A nonzero exit or
 different output invalidates the session. Keep subprocesses in their inherited
 process group or Windows job so a timeout stops the entire workload before retry.
 
-Criterion groups can override command-line defaults. In the calibration harness,
-write the **effective settings** for the selected case to the file named by
-`RRT_CALIBRATION_SETTINGS`. Use the same values passed to the final Criterion
-group setters, immediately before registering that case. The runner verifies the
-case ID, both durations in whole nanoseconds, sample count, resamples and
-confidence against the plan on acquisition and again on replay. A group-level
-override must appear in this record. A launcher that echoes its arguments cannot
-observe the group configuration.
+## Register native Criterion cases
 
-For example, a Rust harness using `serde_json` can bind a group's settings and
-record them together. Here `warmup` and `measurement` are the effective
-`Duration` values and `case_id` is the full Criterion ID.
+Export the adapter from the installed RRT package. The example places the
+module under `benches/support` so Cargo will discover only the bench targets.
+
+```sh
+just templates criterion-calibration.rs --output benches/support/calibration.rs
+```
+
+The adapter uses Criterion 0.8, Serde 1 with the `derive` feature, and
+`serde_json` 1. Declare them as dev-dependencies for the benchmark target.
+Apply the adapter after ordinary group settings and immediately before each
+case registration. Pass the full ID that Criterion prints with `--list`.
 
 ```rust
-group.warm_up_time(warmup)
-    .measurement_time(measurement)
-    .sample_size(sample_size)
-    .nresamples(resamples)
-    .confidence_level(confidence);
-if let Some(path) = std::env::var_os("RRT_CALIBRATION_SETTINGS") {
-    let settings = serde_json::json!({
-        "case": case_id,
-        "warmup_ns": warmup.as_nanos(),
-        "measurement_ns": measurement.as_nanos(),
-        "sample_size": sample_size,
-        "resamples": resamples,
-        "confidence": confidence,
-    });
-    std::fs::write(path, serde_json::to_vec(&settings)?)?;
+#[path = "support/calibration.rs"]
+mod calibration;
+
+fn bench_solve(c: &mut criterion::Criterion) {
+    let mut group = c.benchmark_group("solve");
+    group.sample_size(150);
+    calibration::apply(&mut group, "solve/dense").expect("apply calibration settings");
+    group.bench_function("dense", |b| b.iter(solve_dense));
 }
 ```
+
+When RRT sets `RRT_CALIBRATION_SETTINGS`, the adapter applies the measurement
+options to the final group for the exact selected case. It writes that case ID,
+both durations in whole nanoseconds, sample count, resamples and confidence to
+the specified file. RRT verifies the record and raw Criterion output during
+acquisition and replay. Ordinary discovery, test mode and measurements keep the
+harness's own settings. Keep the exported module, benchmark source and lockfile
+in the study's declared inputs.
 
 ## Acquire and score
 
@@ -102,8 +105,13 @@ just performance calibrate study.toml --checkpoint scratch/study --resume --sess
 Schedule the remaining trial invocations as independent sessions under comparable
 host conditions. The predeclared seed determines pair and arm order. The longer
 references must reproduce the target median slowdown within the absolute
-tolerance for every case in every reference session. All reference arms must
-also meet the stability limit. An interruption retries the incomplete session.
+tolerance for every case in a family in every reference session. All of its
+reference arms must also meet the stability limit. With `qualification = "family"`,
+trial sessions run only the families that passed. Their pairs retain their
+relative positions and arm order from the full seeded schedule. With
+`qualification = "study"` (the default), every family must pass before trials
+can begin. Both modes retain every reference and use the original plan and
+supplier when resuming. An interruption retries the incomplete session.
 Accepted sessions retain ordered arguments, timestamps, binary and input hashes,
 toolchain and host identity, wall times, and original Criterion JSON.
 
@@ -114,7 +122,12 @@ If the first reference fails after the checkpoint is created, retry it with
 just performance calibrate study.toml --checkpoint scratch/study --report
 ```
 
-The report reads the original checkpoint and writes JSON to stdout. A pair
+The report reads the original checkpoint and writes JSON to stdout.
+`reference_verified` means every family passed. Each entry in `families`
+reports its reference verdict, trial eligibility and failed checks with the
+case, session, observed slowdown and worst arm drift. Before the last reference
+completes, all families are ineligible. A family excluded from trials has an
+inconclusive decision and zero sessions in each rate denominator. A pair
 detects a slowdown when the comparison-to-baseline median ratio reaches
 `1 + decision-threshold`. A family records a false alarm if **any** same-binary
 case triggers, and a detection if **every** slowed case triggers in that session.

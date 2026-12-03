@@ -7,7 +7,7 @@ from collections import defaultdict
 from dataclasses import asdict, dataclass
 from statistics import NormalDist, median
 
-from research_repo_tools.calibration_plan import Study
+from research_repo_tools.calibration_plan import Pair, Study
 from research_repo_tools.complete_runs import _parse_complete_sample
 from research_repo_tools.criterion import _positive
 from research_repo_tools.evidence import _object
@@ -25,17 +25,22 @@ class Result:
     wall_ns: int
 
 
-def results(study: Study, session: str, record: dict[str, object], identity: str) -> list[Result]:
+def verify_controls(value: object, schedule: list[Pair], original: dict[str, object] | None) -> dict[str, object]:
+    proofs = _object(value, "result controls", {pair.case.id for pair in schedule})
+    if any(not isinstance(proof, str) or not base64.b64decode(proof, validate=True).strip() for proof in proofs.values()):
+        raise ValueError("missing calibration result control")
+    if original is not None and any(original[case] != proof for case, proof in proofs.items()):
+        raise ValueError("calibration result controls differ between sessions")
+    return proofs
+
+
+def results(study: Study, session: str, record: dict[str, object], identity: str, schedule: list[Pair]) -> list[Result]:
     """Verify order, policy and raw inventory before extracting any outcome."""
     if record.get("session") != session or record.get("identity") != identity:
         raise ValueError("session or calibration settings differ")
-    proofs = _object(record.get("control_outputs"), "result controls", {case.id for case in study.cases})
-    if any(not isinstance(proof, str) or not base64.b64decode(proof, validate=True).strip() for proof in proofs.values()):
-        raise ValueError("missing calibration result control")
     observed = record.get("observations")
     if not isinstance(observed, list):
         raise ValueError("expected ordered calibration observations")
-    schedule = study.schedule(session)
     if len(observed) != 2 * len(schedule):
         raise ValueError("incomplete paired session")
     rows = []
@@ -73,11 +78,34 @@ def results(study: Study, session: str, record: dict[str, object], identity: str
     return rows
 
 
+@dataclass(frozen=True, slots=True)
+class Qualification:
+    verified: frozenset[str]
+    eligible: frozenset[str]
+    failures: dict[str, list[dict[str, object]]]
+
+
+def qualify(study: Study, rows: list[Result]) -> Qualification:
+    """Apply the predeclared admission rule to the verified reference inventory."""
+    reference = [row for row in rows if row.protocol == "reference"]
+    failures: dict[str, list[dict[str, object]]] = {family: [] for family in study.families}
+    for row in reference:
+        slowdown = row.ratio - 1
+        failed = []
+        if not study.target - study.tolerance <= slowdown <= study.target + study.tolerance:
+            failed.append("slowdown")
+        if row.drift > study.drift:
+            failed.append("drift")
+        if failed:
+            failures[row.family].append(dict(case=row.case, session=row.session, failed=failed, slowdown=slowdown, drift=row.drift))
+    complete = len(reference) == study.references * len(study.cases)
+    verified = frozenset(family for family, reasons in failures.items() if complete and not reasons)
+    eligible = verified if study.qualification == "family" or verified == study.families else frozenset()
+    return Qualification(verified, eligible, failures)
+
+
 def references_verified(study: Study, rows: list[Result]) -> bool:
-    reference = [r for r in rows if r.protocol == "reference"]
-    return len(reference) == study.references * len(study.cases) and all(
-        study.target - study.tolerance <= r.ratio - 1 <= study.target + study.tolerance and r.drift <= study.drift for r in reference
-    )
+    return qualify(study, rows).verified == study.families
 
 
 def _rate(count: int, total: int, z: float) -> tuple[float | None, float, float]:
@@ -96,15 +124,15 @@ def _rate(count: int, total: int, z: float) -> tuple[float | None, float, float]
 
 
 def report(study: Study, rows: list[Result], completed: list[str]) -> dict[str, object]:
-    verified = references_verified(study, rows)
+    qualification = qualify(study, rows)
     groups = defaultdict(list)
     for row in rows:
         groups[row.protocol, row.family, row.kind, row.session].append(row)
     z = NormalDist().inv_cdf((1 + study.confidence) / 2)
     estimates = []
     for protocol in study.protocols:
-        for family in sorted({case.family for case in study.cases}):
-            eligible = verified
+        for family in sorted(study.families):
+            eligible = family in qualification.eligible
             rates = {}
             for kind in ("control", "slowdown"):
                 sessions = [group for (p, f, k, _), group in groups.items() if (p, f, k) == (protocol, family, kind)]
@@ -117,7 +145,12 @@ def report(study: Study, rows: list[Result], completed: list[str]) -> dict[str, 
                 )
             estimates.append(dict(protocol=protocol, family=family, decision="meets-targets" if eligible else "inconclusive", rates=rates))
     return dict(
-        reference_verified=verified,
+        reference_verified=qualification.verified == study.families,
+        qualification=study.qualification,
+        families={
+            family: dict(reference_verified=family in qualification.verified, eligible=family in qualification.eligible, failures=failures)
+            for family, failures in sorted(qualification.failures.items())
+        },
         planned_sessions=study.sessions,
         completed_sessions=completed,
         estimates=estimates,

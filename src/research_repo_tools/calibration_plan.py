@@ -71,21 +71,31 @@ class Study:
     inputs: tuple[str, ...]
     toolchain: tuple[str, ...]
     control: tuple[str, ...]
+    qualification: str = "study"
+
+    @property
+    def families(self) -> frozenset[str]:
+        return frozenset(case.family for case in self.cases)
 
     @property
     def sessions(self) -> tuple[str, ...]:
         return tuple(f"{kind}-{i + 1}" for kind, count in (("reference", self.references), ("trial", self.trials)) for i in range(count))
 
-    def schedule(self, session: str) -> list[Pair]:
+    def schedule(self, session: str, *, trial_families: frozenset[str] | None = None) -> list[Pair]:
         rng = random.Random(f"{self.seed}/{session}")
-        protocols = ("reference",) if session.startswith("reference-") else tuple(self.protocols)
+        reference = session.startswith("reference-")
+        protocols = ("reference",) if reference else tuple(self.protocols)
         pairs = []
         for protocol in protocols:
             for case in self.cases:
-                for kind in ("slowdown",) if protocol == "reference" else ("control", "slowdown"):
+                for kind in ("slowdown",) if reference else ("control", "slowdown"):
                     order = ("baseline", "comparison") if rng.randrange(2) else ("comparison", "baseline")
                     pairs.append(Pair(protocol, case, kind, order))
         rng.shuffle(pairs)
+        # Project the original randomization onto eligible families only after
+        # drawing every pair's order and shuffling the complete session.
+        if not reference and trial_families is not None:
+            return [pair for pair in pairs if pair.case.family in trial_families]
         return pairs
 
     def policy(self, case: Case) -> CompletePolicy:
@@ -131,8 +141,12 @@ class Study:
 
 
 def parse(data: bytes) -> Study:
+    declaration = tomllib.loads(data.decode("utf-8"))
+    qualification = declaration.pop("qualification", "study")
+    if qualification not in ("study", "family"):
+        raise ValueError("qualification must be study or family")
     raw = _object(
-        tomllib.loads(data.decode("utf-8")),
+        declaration,
         "calibration",
         {
             "schema",
@@ -205,4 +219,5 @@ def parse(data: bytes) -> Study:
         _strings(raw["inputs"], "calibration inputs"),
         _argv(raw["toolchain"]),
         _argv(raw["control"]),
+        qualification,
     )

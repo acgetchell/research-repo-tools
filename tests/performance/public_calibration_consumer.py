@@ -1,8 +1,10 @@
 """Exercise Criterion calibration through the installed command in a disposable study."""
 
+import base64
 import hashlib
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -44,13 +46,17 @@ else:
                         sample_size=count, resamples=1000, confidence=float(args[args.index("--confidence-level")+1]))
         Path(os.environ["RRT_CALIBRATION_SETTINGS"]).write_bytes(json.dumps(settings).encode())
     cost = 105 if mode == "slow" else 100
+    failures = Path("failed-cases")
+    unstable = failures.is_file() and case in failures.read_text(encoding="utf-8").splitlines()
+    if unstable:
+        cost = 100
     if Path("extreme-ratio").exists():
         cost = 1e200 if mode == "slow" else 1e-200
     out = Path(os.environ["CRITERION_HOME"], "safe-storage", "new")
     out.mkdir(parents=True)
     for name, data in {
         "benchmark": {"full_id": case},
-        "sample": {"iters": [2] * count, "times": [2 * cost] * count},
+        "sample": {"iters": [2] * count, "times": [190] * (count // 2) + [210] * (count - count // 2) if unstable else [2 * cost] * count},
         "estimates": {"median": {"point_estimate": cost, "confidence_interval": {
             "confidence_level": float(args[args.index("--confidence-level") + 1]), "lower_bound": cost, "upper_bound": cost}}},
     }.items():
@@ -163,6 +169,129 @@ class TestCalibration(unittest.TestCase):
             self.study("--report", error=diagnostic)
         path.unlink()
         self.study("--report", error="missing earlier independent calibration session")
+
+    def test_family_qualification_preserves_reference_evidence_and_trial_order(self):
+        from research_repo_tools.calibration_plan import parse
+        from research_repo_tools.evidence import deterministic_json
+
+        cases = self.plan["cases"]
+        cases[1]["family"] = "other"
+        cases.append(cases[1] | {"id": "solver/c"})
+        self.plan.update({"qualification": "family", "max-false-alarm": 0.7, "min-detection": 0.3})
+        self.declare()
+        study = parse((self.root / "study.toml").read_bytes())
+        failures = self.root / "failed-cases"
+        failures.write_bytes(b"solver/b\n")
+        first = self.study("--session", "reference-1")
+        self.assertFalse(any(family["eligible"] for family in first["families"].values()))
+        failures.unlink()
+        second = self.study("--resume", "--session", "reference-2")
+        self.assertFalse(second["reference_verified"])
+        self.assertEqual(second["families"]["solve"], dict(reference_verified=True, eligible=True, failures=[]))
+        other = second["families"]["other"]
+        self.assertFalse(other["eligible"])
+        self.assertFalse(other["reference_verified"])
+        (failure,) = other["failures"]
+        self.assertEqual((failure["case"], failure["session"], failure["failed"]), ("solver/b", "reference-1", ["slowdown", "drift"]))
+        self.assertEqual(failure["slowdown"], 0)
+        self.assertAlmostEqual(failure["drift"], 210 / 190 - 1)
+        journal = self.root / "sessions"
+        retained = {path: path.read_bytes() for path in journal.glob("unit-reference-*.json")}
+        self.assertEqual(len(retained), 2)
+        for session in ("trial-1", "trial-2"):
+            result = self.study("--resume", "--session", session)
+            trial = json.loads((journal / f"unit-{session}.json").read_bytes())["unit"]
+            self.assertEqual(set(trial["control_outputs"]), {"solver/a"})
+            expected = [(p.protocol, p.case.id, p.kind, arm) for p in study.schedule(session) if p.case.family == "solve" for arm in p.order]
+            self.assertEqual([(o["protocol"], o["case"], o["kind"], o["arm"]) for o in trial["observations"]], expected)
+        for row in result["estimates"]:
+            good = row["family"] == "solve"
+            self.assertEqual(row["decision"], "meets-targets" if good else "inconclusive")
+            for kind, rate in row["rates"].items():
+                self.assertEqual(rate["sessions"], 2 if good else 0)
+                self.assertEqual(rate["count"], 2 if good and kind == "slowdown" else 0)
+        self.assertEqual({path: path.read_bytes() for path in retained}, retained)
+        (self.root / "harness.py").unlink()
+        self.assertEqual(self.study("--report"), result)
+        # A newly qualifying reference would require a different trial inventory.
+        first_path = journal / "unit-reference-1.json"
+        changed = json.loads(retained[first_path])
+        passing = json.loads(retained[journal / "unit-reference-2.json"])["unit"]["observations"]
+        samples = {row["arm"]: row["sample"] for row in passing if row["case"] == "solver/b"}
+        for row in changed["unit"]["observations"]:
+            if row["case"] == "solver/b":
+                row["sample"] = samples[row["arm"]]
+        changed["sha256"] = hashlib.sha256(deterministic_json(changed["unit"])).hexdigest()
+        first_path.write_bytes(deterministic_json(changed))
+        self.study("--report", error="result controls fields must be")
+
+    def test_all_or_no_families_qualify(self):
+        self.plan["cases"][1]["family"] = "other"
+        self.plan["qualification"] = "family"
+        self.declare()
+        for checkpoint, eligible in (("all", True), ("none", False)):
+            with self.subTest(checkpoint=checkpoint):
+                if not eligible:
+                    (self.root / "failed-cases").write_bytes(b"solver/a\nsolver/b\n")
+                args = ("performance", "calibrate", "study.toml", "--checkpoint", checkpoint)
+                self.cli(*args, "--session", "reference-1")
+                report = self.cli(*args, "--resume", "--session", "reference-2")
+                self.assertEqual(report["reference_verified"], eligible)
+                self.assertEqual([row["eligible"] for row in report["families"].values()], [eligible, eligible])
+                if eligible:
+                    report = self.cli(*args, "--resume", "--session", "trial-1")
+                else:
+                    self.cli(*args, "--resume", "--session", "trial-1", error="did not verify")
+                for estimate in report["estimates"]:
+                    self.assertEqual([r["sessions"] for r in estimate["rates"].values()], [int(eligible)] * 2)
+                self.assertEqual(self.cli(*args, "--report"), report)
+
+    def test_native_criterion_adapter(self):
+        source = Path(__file__).resolve().parents[1] / "fixtures" / "criterion-calibration"
+        crate = self.root / "native"
+        shutil.copytree(source, crate)
+        output = self.root / "ordinary results"
+        env = {k: v for k, v in self.runtime_env.items() if k not in {"RRT_CALIBRATION_SETTINGS", "CARGO_CRITERION_PORT"}}
+        env["CRITERION_HOME"] = str(output)
+
+        def run(*args, timeout=30):
+            p = subprocess.run(args, cwd=self.root, env=env, capture_output=True, timeout=timeout)
+            self.assertEqual(p.returncode, 0, p.stderr.decode(errors="replace"))
+            return p.stdout
+
+        run(sys.executable, "-I", "-m", "research_repo_tools", "templates", "criterion-calibration.rs", "--output", "native/src/calibration.rs")
+        target = self.root / "build"
+        run("cargo", "build", "--locked", "--manifest-path", str(crate / "Cargo.toml"), "--target-dir", str(target), timeout=240)
+        binary = target / "debug" / ("calibration-fixture.exe" if os.name == "nt" else "calibration-fixture")
+        self.assertEqual(set(run(binary, "--list").strip().splitlines()), {b"solver/a: benchmark", b"solver/another: benchmark"})
+        self.assertIn(b"Testing solver/another", run(binary, "--test"))
+        run(binary, "--bench", "--noplot", "--exact", "--", "solver/a")
+        ordinary = output / "solver" / "a" / "new"
+        self.assertEqual(len(json.loads((ordinary / "sample.json").read_bytes())["iters"]), 12)
+        self.assertEqual(json.loads((ordinary / "estimates.json").read_bytes())["median"]["confidence_interval"]["confidence_level"], 0.9)
+
+        self.plan.update(
+            {
+                "cases": [{"id": "solver/a", "family": "solve", "baseline": [str(binary)], "slowdown": [str(binary)]}],
+                "protocols": {"current": {"warmup": 0.005, "measurement": 0.01}, "short": {"warmup": 0.004, "measurement": 0.008}},
+                "reference": {"warmup": 0.007, "measurement": 0.02},
+                "resamples": 1500,
+                "confidence": 0.93,
+            }
+        )
+        self.declare()
+        report = self.study("--session", "reference-1")
+        self.assertEqual(self.study("--report"), report)
+        unit = json.loads((self.root / "sessions" / "unit-reference-1.json").read_bytes())["unit"]
+        self.assertEqual(len(unit["observations"]), 2)
+        for arm in unit["observations"]:
+            self.assertEqual(
+                arm["effective_settings"], dict(case="solver/a", warmup_ns=7000000, measurement_ns=20000000, sample_size=10, resamples=1500, confidence=0.93)
+            )
+            (case,) = arm["sample"]["cases"]
+            self.assertEqual(json.loads(base64.b64decode(case["benchmark"]))["full_id"], "solver/a")
+            self.assertEqual(len(json.loads(base64.b64decode(case["sample"]))["iters"]), 10)
+            self.assertEqual(json.loads(base64.b64decode(case["estimates"]))["median"]["confidence_interval"]["confidence_level"], 0.93)
 
     def test_effective_settings_and_representable_plan_are_required(self):
         self.plan["min-detection"] = 0
@@ -298,6 +427,7 @@ worker.wait()
             self.assertEqual(estimate["rates"]["control"]["count"], 0)
 
     def test_result_and_reference_controls(self):
+        self.plan["cases"][1]["family"] = "other"
         slow = self.plan["cases"][0]["slowdown"]
         slow[-1] = "incorrect"
         self.declare()
@@ -310,6 +440,9 @@ worker.wait()
         self.cli(*args, "--session", "reference-1")
         result = self.cli(*args, "--resume", "--session", "reference-2")
         self.assertFalse(result["reference_verified"])
+        self.assertEqual(result["qualification"], "study")
+        self.assertTrue(result["families"]["other"]["reference_verified"])
+        self.assertFalse(result["families"]["other"]["eligible"])
         self.cli(*args, "--resume", "--session", "trial-1", error="did not verify")
         self.assertEqual((self.root / "calls").read_text(encoding="utf-8").count("\n"), 8)
 

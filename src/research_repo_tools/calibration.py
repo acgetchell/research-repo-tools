@@ -14,8 +14,8 @@ from pathlib import Path
 from packaging.utils import canonicalize_name
 
 from research_repo_tools._calibration_process import capture
-from research_repo_tools.calibration_analysis import references_verified, report, results
-from research_repo_tools.calibration_plan import Study, parse
+from research_repo_tools.calibration_analysis import Result, qualify, report, results, verify_controls
+from research_repo_tools.calibration_plan import Pair, Study, parse
 from research_repo_tools.command_timing import _file
 from research_repo_tools.complete_runs import _sample_document, collect_complete_sample
 from research_repo_tools.dependency_provenance import PACKAGE, check_development_dependency
@@ -59,9 +59,12 @@ def _inputs(root: Path, study: Study, env: dict[str, str]) -> dict[str, object]:
     return {"executables": executables, "inputs": {name: _file(_path(root, name)) for name in study.inputs}}
 
 
-def _controls(root: Path, study: Study, env: dict[str, str]) -> dict[str, str]:
+def _controls(root: Path, study: Study, schedule: list[Pair], env: dict[str, str]) -> dict[str, str]:
     proofs = {}
+    scheduled = {pair.case.id for pair in schedule}
     for case in study.cases:
+        if case.id not in scheduled:
+            continue
         outputs = [capture(root, (*study.control, case.id, json.dumps(command)), env, study.timeout) for command in (case.baseline, case.slowdown)]
         if not outputs[0].strip() or outputs[0] != outputs[1]:
             raise ValueError(f"calibration control did not preserve the result for {case.id}")
@@ -69,9 +72,9 @@ def _controls(root: Path, study: Study, env: dict[str, str]) -> dict[str, str]:
     return proofs
 
 
-def _collect(root: Path, study: Study, session: str, env: dict[str, str]) -> list[dict[str, object]]:
+def _collect(root: Path, study: Study, schedule: list[Pair], env: dict[str, str]) -> list[dict[str, object]]:
     observations: list[dict[str, object]] = []
-    for pair in study.schedule(session):
+    for pair in schedule:
         for arm in pair.order:
             argv = study.argv(pair, arm)
             with tempfile.TemporaryDirectory(prefix="criterion-calibration-") as temporary:
@@ -147,28 +150,31 @@ def calibrate(root: Path, configuration: str, checkpoint: str, *, session: str |
         completed = [name for name in study.sessions if name in accepted]
         if completed != list(study.sessions[: len(completed)]):
             raise ValueError("missing earlier independent calibration session")
-        rows = [row for name in completed for row in results(study, name, accepted[name], fingerprint)]
-        first_controls = accepted[completed[0]]["control_outputs"] if completed else None
-        if any(accepted[name]["control_outputs"] != first_controls for name in completed):
-            raise ValueError("calibration result controls differ between sessions")
         if session is not None and session not in accepted:
             if session != study.sessions[len(completed)]:
                 raise ValueError(f"next independent session is {study.sessions[len(completed)]}")
-            if session.startswith("trial-") and not references_verified(study, rows):
-                raise ValueError("longer reference sessions did not verify the declared slowdown and stability")
-            proofs = _controls(root, study, env)
-            if completed and proofs != first_controls:
-                raise ValueError("calibration result controls differ between sessions")
-            record: dict[str, object] = {
-                "session": session,
-                "identity": fingerprint,
-                "control_outputs": proofs,
-                "observations": _collect(root, study, session, env),
-            }
-            new_rows = results(study, session, record, fingerprint)
-            if config.read_bytes() != declaration or _inputs(root, study, env) != inputs or _supplier(root) != supplier:
-                raise ValueError("calibration inputs changed during the session")
-            journal.accept(session, record)
             completed.append(session)
-            rows.extend(new_rows)
+        rows: list[Result] = []
+        first_controls = None
+        trial_families = None
+        for name in completed:
+            if name.startswith("trial-") and trial_families is None:
+                trial_families = qualify(study, rows).eligible
+                if not trial_families:
+                    raise ValueError("longer reference sessions did not verify the declared slowdown and stability required for trial admission")
+            schedule = study.schedule(name, trial_families=trial_families)
+            record: dict[str, object]
+            if name in accepted:
+                record = accepted[name]
+                proofs = verify_controls(record.get("control_outputs"), schedule, first_controls)
+            else:
+                proofs = verify_controls(_controls(root, study, schedule, env), schedule, first_controls)
+                record = {"session": name, "identity": fingerprint, "control_outputs": proofs, "observations": _collect(root, study, schedule, env)}
+            rows.extend(results(study, name, record, fingerprint, schedule))
+            if first_controls is None:
+                first_controls = proofs
+            if name not in accepted:
+                if config.read_bytes() != declaration or _inputs(root, study, env) != inputs or _supplier(root) != supplier:
+                    raise ValueError("calibration inputs changed during the session")
+                journal.accept(name, record)
         return deterministic_json({"schema": SCHEMA, "identity": identity, **report(study, rows, completed)})
