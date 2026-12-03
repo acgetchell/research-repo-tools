@@ -1641,6 +1641,14 @@ sys.exit(status)
         rejection(direct, "performance release --owner")
         record = load_preparation(checkout, workflow)
         self.assertIsNone(record.pair.baseline)
+        checkpoint = checkout / "scratch" / "previous-session"
+        checkpoint.mkdir(parents=True)
+        saved = checkpoint / "header.json"
+        saved.write_bytes(b'{"session":"previous"}\n')
+        rejection([*release, "--checkpoint", "scratch/previous-session"], "resume the original acquisition with --resume")
+        self.assertEqual(saved.read_bytes(), b'{"session":"previous"}\n')
+        self.assertFalse(owner.exists())
+        self.assertNotIn(b"shared measure", self.log.read_bytes())
         self.assertEqual(main(release), 0)
         raw = (owner / "run.json").read_bytes(), (owner / "evidence.json").read_bytes()
         policy = parse_candidate_policy((owner / "policy.json").read_bytes())
@@ -1790,6 +1798,9 @@ sys.exit(status)
         observed = subprocess.run([sys.executable, "-I", "-c", locator, workflow.repository, draft], cwd=checkout, capture_output=True, check=True)
         self.assertEqual(observed.stdout.decode().strip(), (next_owner / "acquisition.sha256").read_text(encoding="ascii").strip())
         with patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("capture remeasured")):
+            rejection([*args, "capture", "next.toml"], "capture requires --release-intent or an explicit --owner")
+            with patch.dict(os.environ, {"RRT_RELEASE_ACQUISITION": "relative-owner"}):
+                rejection([*args, "capture", "next.toml", "--release-intent"], "must identify the original absolute acquisition directory")
             self.assertEqual(main([*args, "capture", "next.toml", "--release-intent"]), 0)
             # Recover an intact older explicit owner using the same override as release acceptance.
             moved = self.root / "retained owner with spaces"

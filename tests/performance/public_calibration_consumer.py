@@ -28,7 +28,11 @@ if mode == "check":
     assert result.strip() == b"42"
     sys.stdout.buffer.write(result)
 elif "--answer" in args:
-    print(41 if mode == "incorrect" else 42)
+    answer = Path(mode + ".answer")
+    if answer.is_file():
+        sys.stdout.buffer.write(answer.read_bytes())
+    else:
+        print(41 if mode == "incorrect" else 42)
 else:
     assert args[0:2] == ["--bench", "--noplot"] and args[-3:-1] == ["--exact", "--"]
     case = args[-1]
@@ -37,6 +41,8 @@ else:
     assert float(args[args.index("--warm-up-time") + 1]) > 0 and args[args.index("--nresamples") + 1] == "1000"
     with Path("calls").open("a", encoding="utf-8", newline="\\n") as log:
         print(case, mode, window, file=log)
+    if Path("next-input").is_file():
+        Path("next-input").replace("workload.dat")
     if Path("interrupt").exists():
         sys.exit(5)
     if not Path("missing-settings").exists():
@@ -117,6 +123,55 @@ class TestCalibration(unittest.TestCase):
     def study(self, *args, error=""):
         return self.cli("performance", "calibrate", "study.toml", "--checkpoint", "sessions", *args, error=error)
 
+    def test_result_bytes_must_agree_within_and_between_sessions(self):
+        baseline = self.root / "base.answer"
+        slowdown = self.root / "slow.answer"
+        baseline.write_bytes(b"42\n")
+        slowdown.write_bytes(b"42 ")
+        calls = self.root / "calls"
+        self.study("--session", "reference-1", error="control did not preserve the result for solver/a")
+        self.assertFalse(calls.exists())
+        self.assertEqual(self.study("--report")["completed_sessions"], [])
+
+        slowdown.write_bytes(b"42\n")
+        first = self.study("--resume", "--session", "reference-1")
+        measured = calls.read_bytes()
+        baseline.write_bytes(b"42 ")
+        slowdown.write_bytes(b"42 ")
+        self.study("--resume", "--session", "reference-2", error="result controls differ between sessions")
+        self.assertEqual(calls.read_bytes(), measured)
+        self.assertEqual(self.study("--report"), first)
+        baseline.write_bytes(b"42\n")
+        slowdown.write_bytes(b"42\n")
+        self.assertTrue(self.study("--resume", "--session", "reference-2")["reference_verified"])
+
+    def test_input_changed_during_measurement_can_be_restored_and_retried(self):
+        workload = self.root / "workload.dat"
+        workload.write_bytes(b"one")
+        self.plan["inputs"].append(workload.name)
+        self.declare()
+        first = self.study("--session", "reference-1")
+        retained = self.root / "sessions/unit-reference-1.json"
+        original = retained.read_bytes()
+        (self.root / "next-input").write_bytes(b"two")
+        self.study("--resume", "--session", "reference-2", error="inputs changed during the session")
+        self.assertEqual(workload.read_bytes(), b"two")
+        self.assertEqual(retained.read_bytes(), original)
+        self.assertEqual(self.study("--report"), first)
+        workload.write_bytes(b"one")
+        self.assertTrue(self.study("--resume", "--session", "reference-2")["reference_verified"])
+
+    def test_reference_must_be_distinguishable_from_trial_and_no_slowdown(self):
+        for changes, diagnostic in (
+            ({"reference": {"warmup": 4, "measurement": 5.0000000001}}, "require a longer measurement"),
+            ({"reference-tolerance": self.plan["target-slowdown"]}, "must leave a strictly positive slowdown"),
+        ):
+            with self.subTest(changes=changes):
+                (self.root / "study.toml").write_bytes(tomli_w.dumps(self.plan | changes).encode())
+                self.study("--session", "reference-1", error=diagnostic)
+                self.assertFalse((self.root / "sessions").exists())
+                self.assertFalse((self.root / "calls").exists())
+
     def test_trials_resume_and_offline_report(self):
         git_project = os.environ.get("RRT_TEST_CALIBRATION_PROJECT")
         if git_project:
@@ -158,15 +213,36 @@ class TestCalibration(unittest.TestCase):
         from research_repo_tools.evidence import deterministic_json
 
         original = path.read_bytes()
+
+        def reject_record(record, diagnostic):
+            record["sha256"] = hashlib.sha256(deterministic_json(record["unit"])).hexdigest()
+            path.write_bytes(deterministic_json(record))
+            self.study("--report", error=diagnostic)
+
         for field, key, changed, diagnostic in (
             ("argv", 4, "mixed", "command or order differs"),
             ("effective_settings", "measurement_ns", 999, "effective Criterion settings"),
         ):
             record = json.loads(original)
             record["unit"]["observations"][0][field][key] = changed
-            record["sha256"] = hashlib.sha256(deterministic_json(record["unit"])).hexdigest()
-            path.write_bytes(deterministic_json(record))
-            self.study("--report", error=diagnostic)
+            reject_record(record, diagnostic)
+        record = json.loads(original)
+        record["unit"]["observations"].pop()
+        reject_record(record, "incomplete paired session")
+        record = json.loads(original)
+        record["unit"]["observations"][0]["elapsed_ns"] = 0
+        reject_record(record, "invalid calibration wall time")
+        record = json.loads(original)
+        for proof, diagnostic in ((b"", "missing calibration result control"), (b"43", "result controls differ between sessions")):
+            record["unit"]["control_outputs"]["solver/a"] = base64.b64encode(proof).decode("ascii")
+            reject_record(record, diagnostic)
+        path.write_bytes(original)
+        self.plan["seed"] += 1
+        self.declare()
+        self.study("--report", error="plan or supplier differs from checkpoint")
+        self.plan["seed"] -= 1
+        self.declare()
+        self.assertEqual(self.study("--report"), last)
         path.unlink()
         self.study("--report", error="missing earlier independent calibration session")
 

@@ -9,8 +9,9 @@ actions_inputs := quote(".github/workflows")
 
 # Set to "true" for a Cargo project declared only in a subdirectory.
 release_cargo := path_exists("Cargo.toml")
-# Run the verifier outside the checkout from the reviewed tooling group and lock.
-release_controller := "uv run --locked --isolated --only-group tooling --no-build --no-python-downloads --cache-dir ../release-handoffs/.uv-cache python -I -m research_repo_tools"
+# Keep the locked verifier outside the checkout at the same path across staging retries.
+release_environment := absolute_path("../release-handoffs/.controllers/" + sha256(justfile_directory()))
+release_controller := "VIRTUAL_ENV=" + quote(release_environment) + " uv run --locked --active --only-group tooling --no-build --no-python-downloads --cache-dir ../release-handoffs/.uv-cache python -I -m research_repo_tools"
 release_tooling := if release_cargo == "true" { "toolchain run --tool cargo -- research-repo-tools " } else { "" }
 
 # Opt in by naming the trusted research-repo-tools selection in dependency-sources.toml.

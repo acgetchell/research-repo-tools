@@ -537,8 +537,11 @@ captured target, input names/sizes/SHA-256 values, dependency input/runtime dige
 verified asset IDs/sizes/digests, and `staging` or `complete` state. The initial
 intent is durable before uploads; each verified asset updates progress. Only
 fresh final verification permits a complete journal and matching transfer to be
-retained together. The digest binds local paths/environment as well as bytes;
-recovery requires the original environment, not merely a relocated file copy.
+retained together. The digest covers local paths, resolver settings and file contents.
+The consumer Justfile uses a dedicated, stable tooling environment per checkout so independent
+controller processes can reproduce the digest. Keep the checkout, its normal environment and the
+handoff at their original paths. For an existing v0.3.5 journal, follow the
+[temporary controller recovery procedure](../src/research_repo_tools/templates/RECOVERING_RELEASES.md#resume-a-journal-created-by-the-v035-temporary-controller).
 The journal is a retained assertion, not authentication or a permanent registry
 receipt. Authenticate it separately when transporting it between jobs.
 
