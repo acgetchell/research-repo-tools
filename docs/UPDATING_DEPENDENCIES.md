@@ -912,12 +912,15 @@ group = "build"
 
 Run `just release-dependency-builds` before `just release-dependencies`. The
 builder checks the published sdist against the lock, installs hash-locked build
-tools from wheels into a fresh environment, builds with automatic build dependency
+tools from PyPI wheels into a fresh environment, builds with automatic build dependency
 resolution disabled, and installs the resulting wheel. It never certifies an
 existing local installation without rebuilding it. The release gate compares
 installed files with that authenticated wheel, including supported `purelib`,
 `platlib`, environment-relative `data`, and unchanged native `scripts` relocation. Other wheel relocation
 schemes or rewritten script shebangs remain unsupported.
+
+The locked build-group export preserves the project's verified source mappings. Dependencies
+outside that group can use authorized explicit indexes, such as separate CPU and GPU runtime indexes.
 
 Backends that package downloaded executables must declare each platform's input
 under `[[source-builds.external]]`: `package`, `platform`, exact GitHub release

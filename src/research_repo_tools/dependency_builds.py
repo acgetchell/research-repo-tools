@@ -117,13 +117,14 @@ def _build_environment(root: Path, temporary: Path, policy: SourceBuildPolicy, u
     )
     python = build_env / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     requirements = temporary / "requirements.txt"
+    # uv checks the entire lock before filtering the build group. Preserve the
+    # source mappings already authenticated by verify_graph for that check.
     result = run_safe_command(
         str(uv),
         [
             "export",
             "--locked",
             "--no-config",
-            "--no-sources",
             "--no-emit-project",
             "--no-emit-workspace",
             "--only-group",
