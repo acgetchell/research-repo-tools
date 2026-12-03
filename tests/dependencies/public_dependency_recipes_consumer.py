@@ -31,8 +31,11 @@ class TestDependencyRecipes(unittest.TestCase):
         )
         update, *_, status = (shlex.split(line) for line in result.stderr.splitlines())
         self.assertEqual(update[:6], [python, "-I", "-X", "utf8", launcher, "run"])
-        self.assertEqual(status[:3], ["uv", "run", "--locked"])
-        self.assertIn("--isolated", status)
+        variable, _, value = status[0].partition("=")
+        self.assertEqual(variable, "VIRTUAL_ENV")
+        self.assertTrue(Path(value).is_absolute())
+        self.assertEqual(Path(value).parent.name, ".controllers")
+        self.assertEqual(status[1:7], ["uv", "run", "--locked", "--active", "--only-group", "tooling"])
         self.assertEqual(status[-4:], ["release", "workflow", "status", "$@"])
 
     def test_audit_security_and_updates_preserve_explicit_scope_and_failure_status(self):

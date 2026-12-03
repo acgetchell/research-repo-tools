@@ -2260,6 +2260,30 @@ class TestSourceWorkflows(unittest.TestCase):
             plan_source(self.root, "upstream", provider=self.provider)
         self.assertEqual(self.snapshot(), before)
 
+    def test_disappearing_resolver_config_aborts_source_plan_before_resolution(self) -> None:
+        self.python()
+        self.policy("python", git=True)
+        original = self.snapshot()
+        config = self.root / "uv.toml"
+        config.write_bytes(b"# local resolver settings\n")
+        list_files = dependency_workflows._source_files
+
+        def remove_after_inventory(root: Path, manifests: tuple[Path, ...]) -> tuple[Path, ...]:
+            paths = list_files(root, manifests)
+            self.assertIn(config, paths)
+            config.unlink()
+            return paths
+
+        with (
+            patch.object(dependency_workflows, "_source_files", side_effect=remove_after_inventory),
+            patch.object(dependency_workflows, "_resolve_candidate") as resolve,
+        ):
+            with self.assertRaisesRegex(ValueError, "dependency inputs changed") as caught:
+                plan_source(self.root, "upstream", provider=self.provider)
+            self.assertIn(str(config), str(caught.exception))
+            resolve.assert_not_called()
+        self.assertEqual(self.snapshot(), original)
+
     def test_source_copy_keeps_declared_workspaces_inside_normally_excluded_directories(self) -> None:
         self.cargo()
         self.policy("cargo", git=True)

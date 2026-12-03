@@ -168,6 +168,11 @@ Compare the original draft receipt and target ID with the mutable draft. Keep th
 a partial upload, rerun `just release-stage` from the same clean checkout and handoff directory. It confirms already uploaded assets and resumes
 missing entries. A competing draft, changed asset ID, changed bytes or additional asset requires reconciliation.
 
+The shipped Justfile keeps this checkout's locked tooling environment under `../release-handoffs/.controllers/`.
+`just --evaluate release_environment` prints its path. Keep that directory under the same maintainer's control as the handoff.
+Run retries with the same Python, uv, resolver settings and managed Cargo cache. Each process checks the installed files and
+dependency sources again before staging. The journal also binds the environment path and the original checkout's inputs.
+
 Repeat `just release-benchmarks "$TAG"` to print the original run URL from its retained request and verified run ID.
 If GitHub's dispatch response was lost, preserve `benchmark-dispatch.json` in the commit directory printed by `just release-status`.
 Identify the original attempt from the configured benchmark workflow history at the release tag and commit. For a workflow that retains
@@ -177,6 +182,29 @@ restores the receipt, and prints the existing run URL. If multiple runs remain i
 retain the journal for maintainer reconciliation or restore the original matching receipt from an independent backup.
 [Benchmark workflow receipt format](https://github.com/acgetchell/research-repo-tools/blob/main/docs/REUSING_BENCHMARKS.md#recover-a-lost-benchmark-dispatch-response)
 Once the complete transfer is retained and required checks pass, [review the draft](RELEASING.md#4-review-the-draft).
+
+### Resume a journal created by the v0.3.5 temporary controller
+
+Keep the original release checkout, lock, handoff and tool versions. Recover the exact controller `VIRTUAL_ENV` from
+the first process's logs or a saved environment. Preserve its spelling, including any `..` components between the checkout
+and `release-handoffs`. The temporary directory name changes with each isolated invocation.
+
+From the original checkout, set `RRT_ORIGINAL_VENV` to that exact external path and run the following override with the
+original v0.3.5 Justfile. uv can recreate the missing environment from the original lock. The controller compares the full
+dependency digest before any upload, then verifies the draft's recorded IDs and downloads the matching bytes.
+
+```sh
+export RRT_ORIGINAL_VENV='/exact/path/from/the/first/process'
+just --set release_controller 'VIRTUAL_ENV="$RRT_ORIGINAL_VENV" uv run --locked --active --only-group tooling --no-build --no-python-downloads --cache-dir ../release-handoffs/.uv-cache python -I -m research_repo_tools' release-stage
+```
+
+If recovery itself is interrupted, uv may normalize the path of the recreated environment on its next start.
+If that changes the digest, wait for the controller to exit and move only the recreated virtual environment to an unused
+sibling directory. Repeat the override so uv recreates it with the original path spelling.
+
+The v1 journal stores only a hash of the dependency observation. If the original environment cannot be identified or the
+digest still differs, preserve the journal and draft for reconciliation against the original tag, lock, signed files and
+provider asset IDs.
 
 ## Recover GitHub publication
 

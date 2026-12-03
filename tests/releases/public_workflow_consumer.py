@@ -285,6 +285,53 @@ def package(root, work, native, target):
     return producer, files
 
 
+def stage_in_controller(arguments):
+    """Run the installed staging command with fixture registry bytes and a draft shared by the two processes."""
+    from importlib.metadata import distribution
+
+    from research_repo_tools.process import run_command_bytes
+
+    work = Path.cwd().parent
+    root = work / "release checkout"
+    target = ReleaseTarget(REPOSITORY, TAG, 9, command(root, "git", "rev-parse", "HEAD"), TAG)
+    files = {CRATE: b"crate payload", "acceptance.json": b"{}\n"}
+    tool_files = {TOOL_WHEEL: (work / TOOL_WHEEL).read_bytes(), TOOL_SDIST: b"locked source"}
+    registry = RegistryProvider(target, True, files, tool_files)
+    remote = work / "remote.json"
+    server = BatchGitHubFixture()
+    server.commit = target.commit
+    server.release["html_url"] = f"https://github.com/{REPOSITORY}/releases/tag/{TAG}"
+    if remote.exists():
+        server.release["assets"] = json.loads(remote.read_bytes())
+        for asset in server.release["assets"]:
+            payload = (work / str(asset["id"])).read_bytes()
+            server.uploaded.append(payload)
+            server.payloads[asset["id"]] = payload
+
+    def github(program, args, **kwargs):
+        if Path(program).stem != "gh":
+            return run_command_bytes(program, args, **kwargs)
+        if "POST" in args and (work / "interrupt").exists() and server.uploaded:
+            raise OSError("fixture interrupted before second upload")
+        result = server.run(program, args, **kwargs)
+        if "POST" in args:
+            identifier = server.release["assets"][-1]["id"]
+            (work / str(identifier)).write_bytes(server.payloads[identifier])
+            remote.write_bytes(deterministic_json(server.release["assets"]))
+        return result
+
+    site = Path(str(distribution(TOOL).locate_file("")))
+    assert site.is_relative_to(sys.prefix) and not site.is_relative_to(root)
+    (work / "controller.json").write_bytes(deterministic_json({"environment": os.environ["VIRTUAL_ENV"], "site": str(site)}))
+    with (
+        patch("research_repo_tools.release_workflow._collect", return_value=(target, files)),
+        patch("research_repo_tools.release_assets.run_command_bytes", side_effect=github),
+        patch("research_repo_tools.release_assets._download", side_effect=server.download),
+        patch("research_repo_tools._registry_requests.read_registry", side_effect=registry.registry),
+    ):
+        return cli.main(["--root", str(root), *arguments])
+
+
 class RegistryProvider:
     def __init__(self, target, cargo, packages, tool_files, *, workflow=None):
         self.target = target
@@ -1026,6 +1073,79 @@ class TestMaintainerWorkflow(unittest.TestCase):
     def test_python_release_stages_reviews_dispatches_resumes_and_verifies(self):
         with tempfile.TemporaryDirectory(prefix="python release café ") as directory:
             self.exercise(Path(directory).resolve(), cargo=False)
+
+    def test_staging_controller_resumes_the_original_journal_across_processes(self):
+        from research_repo_tools.changelog import template
+
+        env = {k: v for k, v in git_environment().items() if not k.startswith("UV_") or k == "UV_PYTHON_INSTALL_DIR"}
+        self.enterContext(patch.dict(os.environ, env, clear=True))
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy), tempfile.TemporaryDirectory(prefix="staging controller ") as directory:
+                work = Path(directory).resolve()
+                wheel = fixture_wheel(TOOL, VERSION, "py3-none-any")
+                (work / TOOL_WHEEL).write_bytes(wheel)
+                root, _, _ = project(work, cargo=True, tool_files={TOOL_WHEEL: wheel, TOOL_SDIST: b"locked source"})
+                launcher = work / "launcher"
+                launcher.mkdir()
+                (launcher / "pyproject.toml").write_bytes(
+                    f'[project]\nname="launcher"\nversion="1"\nrequires-python=">=3.15"\n[dependency-groups]\ntooling=["{TOOL}=={VERSION}"]\n'
+                    '[tool.uv]\nno-index=true\nfind-links=[".."]\n'.encode()
+                )
+                command(launcher, "uv", "lock", "--offline", "--python", sys.executable)
+                # Keep the template's uv and Python invocation. Supply the provider fixtures at its module entry point.
+                paths = [str(Path(__file__).resolve().parents[2]), str(Path(cli.__file__).parents[1]), str(Path(tomli_w.__file__).parents[1])]
+                (launcher / "stage.py").write_bytes(
+                    (
+                        f"import sys\nsys.path.extend({paths!r})\n"
+                        "from tests.releases.public_workflow_consumer import stage_in_controller\n"
+                        "sys.exit(stage_in_controller(sys.argv[1:]))\n"
+                    ).encode()
+                )
+                justfile = template("justfile").replace("python -I -m research_repo_tools", "python -I -X utf8 stage.py")
+                (launcher / "justfile").write_bytes(justfile.encode())
+                legacy_command = "uv run --locked --isolated --only-group tooling --no-build --no-python-downloads --cache-dir ../release-handoffs/.uv-cache"
+                original = ["--set", "release_controller", f"{legacy_command} python -I -X utf8 stage.py"] if legacy else []
+
+                def stage(options, status):
+                    result = subprocess.run(
+                        ["just", *options, "release-stage"], cwd=launcher, env=env, capture_output=True, encoding="utf-8", errors="replace", timeout=120
+                    )
+                    self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                    return result.stderr
+
+                interrupt = work / "interrupt"
+                interrupt.touch()
+                self.assertIn("fixture interrupted before second upload", stage(original, 1))
+                interrupt.unlink()
+                state = work / "release-handoffs/example/project" / TAG / command(root, "git", "rev-parse", "HEAD")
+                journal = state / "staging.json"
+                partial = journal.read_bytes()
+                recorded = json.loads(partial)["assets"]
+                self.assertEqual(set(recorded), {CRATE})
+                controller = json.loads((work / "controller.json").read_bytes())
+                self.assertTrue(Path(controller["site"]).resolve().is_relative_to(work / "release-handoffs"))
+                self.assertFalse((launcher / ".venv").exists())
+                retry = ["--set", "release_environment", controller["environment"]] if legacy else []
+                if legacy:
+                    self.assertIn("local inputs or installed runtime changed", stage([], 1))
+                else:
+                    module = Path(controller["site"]) / "workflow_tool/__init__.py"
+                    saved = work / "original-module"
+                    module.rename(saved)
+                    try:
+                        module.write_bytes(b"changed runtime bytes\n")
+                        self.assertIn("differ from the published wheel", stage(retry, 1))
+                    finally:
+                        saved.replace(module)
+                self.assertEqual(journal.read_bytes(), partial)
+                self.assertEqual(len(json.loads((work / "remote.json").read_bytes())), 1)
+                stage(retry, 0)
+                transfer = json.loads((state / "transfer.json").read_bytes())
+                self.assertEqual(journal.read_bytes(), (state / "transfer.json").read_bytes())
+                self.assertEqual(transfer["state"], "complete")
+                self.assertEqual(transfer["dependencies_sha256"], json.loads(partial)["dependencies_sha256"])
+                self.assertEqual(transfer["assets"][CRATE], recorded[CRATE])
+                self.assertEqual([a["name"] for a in json.loads((work / "remote.json").read_bytes())], [CRATE, "acceptance.json"])
 
     def test_large_signed_native_selection_leaves_the_reviewed_release_in_draft(self):
         with tempfile.TemporaryDirectory(prefix="dispatch capacity café ") as directory:

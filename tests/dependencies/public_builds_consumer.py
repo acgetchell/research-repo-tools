@@ -25,7 +25,7 @@ from research_repo_tools.dependency_artifacts import verify_python_environment
 from research_repo_tools.dependency_build_policy import parse_build_policy
 from research_repo_tools.dependency_build_receipts import verify_build_receipt
 from research_repo_tools.dependency_builds import prepare_dependency_builds
-from research_repo_tools.dependency_policy import DependencyProject, load_policy
+from research_repo_tools.dependency_policy import DependencyProject, load_policy, parse_policy
 from research_repo_tools.dependency_provenance import verify_wheel_payload
 from research_repo_tools.process import run_safe_command
 
@@ -172,6 +172,26 @@ class TestSourceBuilds(unittest.TestCase):
 
         config = ui / ".venv/pyvenv.cfg"
         original = config.read_bytes()
+        fields = [line for line in original.splitlines() if line.partition(b"=")[0].strip() != b"version_info"]
+        for claim, diagnostic in (
+            (b"3", "expected the Python major and minor"),
+            (b"3.14.0.final.1", "invalid final Python version"),
+            (b"unknown", "invalid Python version"),
+        ):
+            with self.subTest(claim=claim), redirect_stdout(io.StringIO()), redirect_stderr(errors := io.StringIO()):
+                config.write_bytes(b"\n".join([*fields, b"version_info = " + claim, b""]))
+                self.assertNotEqual(main(command), 0)
+                self.assertIn(diagnostic, errors.getvalue())
+        if store:
+            # The nested lock selects 3.14. A copied environment can still
+            # claim the verifier's 3.15 installation as its base.
+            verifier_home = Path(getattr(sys, "_base_executable", sys.executable)).resolve().parent
+            other_fields = [line for line in original.splitlines() if line.partition(b"=")[0].strip() != b"home"]
+            config.write_bytes(b"\n".join([*other_fields, f"home = {verifier_home}".encode(), b""]))
+            with redirect_stdout(io.StringIO()), redirect_stderr(errors := io.StringIO()):
+                self.assertNotEqual(main(command), 0)
+                self.assertIn("nested environment and managed base Python differ", errors.getvalue())
+        config.write_bytes(original)
         check_lock = dependency_provenance._check_lock
 
         def change_configuration(root, **kwargs):
@@ -191,7 +211,6 @@ class TestSourceBuilds(unittest.TestCase):
             config.write_bytes(original)
         python = ui / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
         version = run_safe_command(str(python), ["-I", "-S", "-c", "import sys; print('.'.join(map(str, sys.version_info)))"]).stdout.strip()
-        fields = [line for line in original.splitlines() if line.partition(b"=")[0].strip() != b"version_info"]
         config.write_bytes(b"\n".join([*fields, f"version_info = {version}".encode(), b""]))
         try:
             with redirect_stdout(io.StringIO()), redirect_stderr(errors := io.StringIO()):
@@ -458,6 +477,19 @@ class TestSourceBuilds(unittest.TestCase):
 
 
 class TestBuildPolicy(unittest.TestCase):
+    def test_source_build_ownership_for_nested_python_projects(self) -> None:
+        ui = {"ecosystem": "python", "directory": "tooling/ui"}
+        docs = {"ecosystem": "python", "directory": "docs"}
+        builds = {"packages": ["sample-pkg"], "group": "build"}
+        nested = {"schema": 1, "projects": {"ui": ui, "docs": docs}}
+        self.assertIsNone(parse_policy(nested).source_builds)
+        with self.assertRaisesRegex(ValueError, "require a declared root Python project"):
+            parse_policy(nested | {"source-builds": builds})
+        for projects in ({"ui": ui}, {"python": {"ecosystem": "python"}, "ui": ui, "docs": docs}):
+            with self.subTest(projects=projects):
+                policy = parse_policy({"schema": 1, "projects": projects, "source-builds": builds})
+                self.assertEqual(policy.source_builds, parse_build_policy(builds))
+
     def test_windows_record_separators_preserve_installed_hashes(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             site = Path(temporary)
