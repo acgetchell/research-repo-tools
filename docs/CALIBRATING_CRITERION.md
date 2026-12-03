@@ -59,6 +59,7 @@ different output invalidates the session.
 ## Acquire and score
 
 ```sh
+mkdir -p scratch
 just performance calibrate study.toml --checkpoint scratch/study --session reference-1
 just performance calibrate study.toml --checkpoint scratch/study --resume --session reference-2
 just performance calibrate study.toml --checkpoint scratch/study --resume --session reference-3

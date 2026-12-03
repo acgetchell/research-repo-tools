@@ -1511,6 +1511,8 @@ sys.exit(status)
         from research_repo_tools.performance_release import load_performance_release, load_preparation
         from research_repo_tools.process import run_git_bytes
 
+        self.enterContext(patch.dict(os.environ))
+        os.environ.pop("RRT_RELEASE_ACQUISITION", None)
         self.enterContext(patch("research_repo_tools.source_exports._git", original_git_query))
         checkout = self.root / "checkout with spaces"
         checkout.mkdir()
@@ -1785,8 +1787,7 @@ sys.exit(status)
             "from pathlib import Path; from research_repo_tools.release_backup import acquisition_directory; "
             "import sys; print((acquisition_directory(Path.cwd(), sys.argv[1], sys.argv[2]) / 'acquisition.sha256').read_text(encoding='ascii').strip())"
         )
-        shell = {k: v for k, v in os.environ.items() if k != "RRT_RELEASE_ACQUISITION"}
-        observed = subprocess.run([sys.executable, "-I", "-c", locator, workflow.repository, draft], cwd=checkout, env=shell, capture_output=True, check=True)
+        observed = subprocess.run([sys.executable, "-I", "-c", locator, workflow.repository, draft], cwd=checkout, capture_output=True, check=True)
         self.assertEqual(observed.stdout.decode().strip(), (next_owner / "acquisition.sha256").read_text(encoding="ascii").strip())
         with patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("capture remeasured")):
             self.assertEqual(main([*args, "capture", "next.toml", "--release-intent"]), 0)

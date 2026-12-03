@@ -314,6 +314,8 @@ class TestPreparation(unittest.TestCase):
     def test_release_preparation_guards_retained_inputs_before_fetch_and_discovery(self):
         from research_repo_tools.release_backup import acquisition_directory
 
+        self.enterContext(patch.dict(os.environ))
+        os.environ.pop("RRT_RELEASE_ACQUISITION", None)
         self.models()
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve() / "release checkout"
