@@ -57,6 +57,38 @@ result, and write its stable nonempty result to stdout. A nonzero exit or
 different output invalidates the session. Keep subprocesses in their inherited
 process group or Windows job so a timeout stops the entire workload before retry.
 
+Criterion groups can override command-line defaults. In the calibration harness,
+write the **effective settings** for the selected case to the file named by
+`RRT_CALIBRATION_SETTINGS`. Use the same values passed to the final Criterion
+group setters, immediately before registering that case. The runner verifies the
+case ID, both durations in whole nanoseconds, sample count, resamples and
+confidence against the plan on acquisition and again on replay. A group-level
+override must appear in this record. A launcher that echoes its arguments cannot
+observe the group configuration.
+
+For example, a Rust harness using `serde_json` can bind a group's settings and
+record them together. Here `warmup` and `measurement` are the effective
+`Duration` values and `case_id` is the full Criterion ID.
+
+```rust
+group.warm_up_time(warmup)
+    .measurement_time(measurement)
+    .sample_size(sample_size)
+    .nresamples(resamples)
+    .confidence_level(confidence);
+if let Some(path) = std::env::var_os("RRT_CALIBRATION_SETTINGS") {
+    let settings = serde_json::json!({
+        "case": case_id,
+        "warmup_ns": warmup.as_nanos(),
+        "measurement_ns": measurement.as_nanos(),
+        "sample_size": sample_size,
+        "resamples": resamples,
+        "confidence": confidence,
+    });
+    std::fs::write(path, serde_json::to_vec(&settings)?)?;
+}
+```
+
 ## Acquire and score
 
 ```sh
@@ -74,6 +106,9 @@ tolerance for every case in every reference session. All reference arms must
 also meet the stability limit. An interruption retries the incomplete session.
 Accepted sessions retain ordered arguments, timestamps, binary and input hashes,
 toolchain and host identity, wall times, and original Criterion JSON.
+
+If the first reference fails after the checkpoint is created, retry it with
+`just performance calibrate study.toml --checkpoint scratch/study --resume --session reference-1`.
 
 ```sh
 just performance calibrate study.toml --checkpoint scratch/study --report

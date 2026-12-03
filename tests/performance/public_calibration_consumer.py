@@ -37,6 +37,12 @@ else:
         print(case, mode, window, file=log)
     if Path("interrupt").exists():
         sys.exit(5)
+    if not Path("missing-settings").exists():
+        # Model a group-level measurement override applied after CLI configuration.
+        actual = 10 if Path("fixed-window").exists() else window
+        settings = dict(case=case, measurement_ns=round(actual * 1e9), warmup_ns=round(float(args[args.index("--warm-up-time")+1]) * 1e9),
+                        sample_size=count, resamples=1000, confidence=float(args[args.index("--confidence-level")+1]))
+        Path(os.environ["RRT_CALIBRATION_SETTINGS"]).write_bytes(json.dumps(settings).encode())
     cost = 105 if mode == "slow" else 100
     out = Path(os.environ["CRITERION_HOME"], "safe-storage", "new")
     out.mkdir(parents=True)
@@ -55,11 +61,8 @@ class TestCalibration(unittest.TestCase):
     def setUp(self):
         temporary = self.enterContext(tempfile.TemporaryDirectory(prefix="criterion study café "))
         self.root = Path(temporary).resolve()
-        self.git_project = os.environ.get("RRT_TEST_CALIBRATION_PROJECT")
-        if self.git_project:
-            self.root = Path(self.git_project).resolve()
-        else:
-            (self.root / "pyproject.toml").write_bytes(b'[project]\nname="fixture"\nversion="1"\n')
+        self.runtime_env = os.environ.copy()
+        (self.root / "pyproject.toml").write_bytes(b'[project]\nname="fixture"\nversion="1"\n')
         (self.root / "harness.py").write_bytes(HARNESS.encode())
         command = [sys.executable, "-I", "harness.py"]
         self.plan: dict[str, Any] = {
@@ -91,7 +94,10 @@ class TestCalibration(unittest.TestCase):
 
     def cli(self, *args, error=""):
         result = subprocess.run(
-            [sys.executable, "-I", "-X", "utf8", "-m", "research_repo_tools", "--root", str(self.root), *args], capture_output=True, timeout=90
+            [sys.executable, "-I", "-X", "utf8", "-m", "research_repo_tools", "--root", str(self.root), *args],
+            capture_output=True,
+            timeout=90,
+            env=self.runtime_env,
         )
         if error:
             self.assertNotEqual(result.returncode, 0)
@@ -104,10 +110,17 @@ class TestCalibration(unittest.TestCase):
         return self.cli("performance", "calibrate", "study.toml", "--checkpoint", "sessions", *args, error=error)
 
     def test_trials_resume_and_offline_report(self):
+        git_project = os.environ.get("RRT_TEST_CALIBRATION_PROJECT")
+        if git_project:
+            # Use the real, installed tooling environment with private declarations
+            # and evidence. No test writes to the original Git-pinned consumer.
+            for name in ("pyproject.toml", "uv.lock"):
+                (self.root / name).write_bytes((Path(git_project) / name).read_bytes())
+            self.runtime_env["UV_PROJECT_ENVIRONMENT"] = str(Path(git_project) / ".venv")
         first = self.study("--session", "reference-1")
         self.assertFalse(first["reference_verified"])
         self.assertEqual(first["completed_sessions"], ["reference-1"])
-        if self.git_project:
+        if git_project:
             self.assertEqual(first["identity"]["supplier"]["revision"], os.environ["RRT_TEST_CALIBRATION_COMMIT"])
             self.cli("performance", "release", "absent.toml", "--release-intent", error="published registry dependency")
             self.cli("release", "dependencies", error="published registry dependency")
@@ -133,15 +146,41 @@ class TestCalibration(unittest.TestCase):
         self.assertEqual((self.root / "calls").read_bytes(), before)
         self.assertEqual(len(before.splitlines()), 2 * 2 * 2 + 1 + 2 * 2 * 2 * 2 * 2)
         path = self.root / "sessions/unit-trial-1.json"
-        record = json.loads(path.read_bytes())
-        record["unit"]["observations"][0]["argv"][4] = "mixed"
         from research_repo_tools.evidence import deterministic_json
 
-        record["sha256"] = hashlib.sha256(deterministic_json(record["unit"])).hexdigest()
-        path.write_bytes(deterministic_json(record))
-        self.study("--report", error="command or order differs")
+        original = path.read_bytes()
+        for field, key, changed, diagnostic in (
+            ("argv", 4, "mixed", "command or order differs"),
+            ("effective_settings", "measurement_ns", 999, "effective Criterion settings"),
+        ):
+            record = json.loads(original)
+            record["unit"]["observations"][0][field][key] = changed
+            record["sha256"] = hashlib.sha256(deterministic_json(record["unit"])).hexdigest()
+            path.write_bytes(deterministic_json(record))
+            self.study("--report", error=diagnostic)
         path.unlink()
         self.study("--report", error="missing earlier independent calibration session")
+
+    def test_effective_settings_and_representable_plan_are_required(self):
+        self.plan["confidence"] = 1e-20
+        self.declare()
+        self.study("--session", "reference-1", error="invalid calibration confidence")
+        self.plan["confidence"] = 0.95
+        for seconds in (1e-20, 1e25):
+            self.plan["protocols"]["short"]["warmup"] = seconds
+            self.declare()
+            self.study("--session", "reference-1", error="representable Rust Duration")
+        self.assertFalse((self.root / "sessions").exists())
+        self.plan["protocols"]["short"]["warmup"] = 1
+        self.declare()
+        (self.root / "missing-settings").touch()
+        self.study("--session", "reference-1", error="did not record effective Criterion settings")
+        (self.root / "missing-settings").unlink()
+        (self.root / "fixed-window").touch()
+        self.study("--resume", "--session", "reference-1", error="effective Criterion settings for")
+        self.assertEqual(self.study("--report")["completed_sessions"], [])
+        (self.root / "fixed-window").unlink()
+        self.assertEqual(self.study("--resume", "--session", "reference-1")["completed_sessions"], ["reference-1"])
 
     def test_timed_out_control_releases_its_descendant_workload(self):
         (self.root / "worker.py").write_bytes(b"""import sqlite3, time

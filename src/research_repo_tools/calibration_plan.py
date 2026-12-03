@@ -3,12 +3,21 @@
 import random
 import tomllib
 from dataclasses import dataclass
+from fractions import Fraction
 
 from research_repo_tools.command_timing import _argv, _deadline, _integer
 from research_repo_tools.complete_runs import CompletePolicy
 from research_repo_tools.criterion import _positive
-from research_repo_tools.evidence import _object, _string
+from research_repo_tools.evidence import _object, _string, deterministic_json
 from research_repo_tools.measurement import _strings
+
+
+def _nanoseconds(seconds: float) -> int:
+    # Duration::from_secs_f64 rounds the exact binary value to the nearest nanosecond.
+    value = round(Fraction(seconds) * 1_000_000_000)
+    if not 0 < value < 2**64 * 1_000_000_000:
+        raise ValueError("Criterion windows must round to a nonzero representable Rust Duration")
+    return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -19,7 +28,10 @@ class Windows:
     @classmethod
     def parse(cls, value: object) -> Windows:
         table = _object(value, "protocol", {"warmup", "measurement"})
-        return cls(_positive(table["warmup"], "warmup"), _positive(table["measurement"], "measurement"))
+        windows = cls(_positive(table["warmup"], "warmup"), _positive(table["measurement"], "measurement"))
+        _nanoseconds(windows.warmup)
+        _nanoseconds(windows.measurement)
+        return windows
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,9 +91,25 @@ class Study:
     def policy(self, case: Case) -> CompletePolicy:
         return CompletePolicy((case.id,), self.samples, ("median",), self.confidence)
 
+    def windows(self, pair: Pair) -> Windows:
+        return self.reference if pair.protocol == "reference" else self.protocols[pair.protocol]
+
+    def verify_settings(self, pair: Pair, observed: object) -> None:
+        windows = self.windows(pair)
+        expected = {
+            "case": pair.case.id,
+            "warmup_ns": _nanoseconds(windows.warmup),
+            "measurement_ns": _nanoseconds(windows.measurement),
+            "sample_size": self.samples,
+            "resamples": self.resamples,
+            "confidence": self.confidence,
+        }
+        if deterministic_json(observed) != deterministic_json(expected):
+            raise ValueError(f"effective Criterion settings for {pair.case.id} differ from the declared {pair.protocol} protocol")
+
     def argv(self, pair: Pair, arm: str) -> tuple[str, ...]:
         command = pair.case.slowdown if arm == "comparison" and pair.kind == "slowdown" else pair.case.baseline
-        windows = self.reference if pair.protocol == "reference" else self.protocols[pair.protocol]
+        windows = self.windows(pair)
         return (
             *command,
             "--bench",
@@ -134,7 +162,10 @@ def parse(data: bytes) -> Study:
     if "reference" in protocols or len(protocols) < 2:
         raise ValueError("declare at least two protocols with names distinct from reference")
     reference = Windows.parse(raw["reference"])
-    if any(p.measurement >= reference.measurement or p.warmup > reference.warmup for p in protocols.values()):
+    if any(
+        _nanoseconds(p.measurement) >= _nanoseconds(reference.measurement) or _nanoseconds(p.warmup) > _nanoseconds(reference.warmup)
+        for p in protocols.values()
+    ):
         raise ValueError("reference runs require a longer measurement and at least as much warm-up as every protocol")
     cases = []
     rows = raw["cases"]
@@ -152,7 +183,7 @@ def parse(data: bytes) -> Study:
     false_alarm, detection = (
         0.0 if type(raw[key]) in (int, float) and raw[key] == 0 else _positive(raw[key], key) for key in ("max-false-alarm", "min-detection")
     )
-    if not 0 < confidence < 1 or 1 + confidence == 2 or max(false_alarm, detection) > 1:
+    if not 1 < 1 + confidence < 2 or max(false_alarm, detection) > 1:
         raise ValueError("invalid calibration confidence or rate target")
     return Study(
         _integer(raw["seed"], "seed", 0, 2**63 - 1),

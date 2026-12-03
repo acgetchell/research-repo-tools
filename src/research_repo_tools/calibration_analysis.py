@@ -52,6 +52,7 @@ def results(study: Study, session: str, record: dict[str, object], identity: str
                 list(study.argv(pair, arm)),
             ):
                 raise ValueError("observed calibration command or order differs from plan")
+            study.verify_settings(pair, item.get("effective_settings"))
             elapsed = item.get("elapsed_ns")
             if type(elapsed) is not int or elapsed <= 0:
                 raise ValueError("invalid calibration wall time")
@@ -81,6 +82,11 @@ def _rate(count: int, total: int, z: float) -> tuple[float | None, float, float]
         return None, 0.0, 1.0
     p = count / total
     z2 = z**2
+    if count == 0:
+        return 0.0, 0.0, z2 / (total + z2)
+    if count == total:
+        # Even a perfect finite sample leaves a nonempty lower tail.
+        return 1.0, min(math.nextafter(1.0, 0.0), total / (total + z2)), 1.0
     center = (count + z2 / 2) / (total + z2)
     half = z * math.sqrt(total * p * (1 - p) + z2 / 4) / (total + z2)
     return p, max(0.0, center - half), min(1.0, center + half)

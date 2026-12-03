@@ -77,9 +77,19 @@ def _collect(root: Path, study: Study, session: str, env: dict[str, str]) -> lis
             with tempfile.TemporaryDirectory(prefix="criterion-calibration-") as temporary:
                 started = datetime.now(UTC).isoformat()
                 start = time.perf_counter_ns()
-                capture(root, argv, env | {"CRITERION_HOME": temporary}, study.timeout)
+                directory = Path(temporary).resolve(strict=True)
+                settings_file = directory / "effective-settings.json"
+                capture(root, argv, env | {"CRITERION_HOME": str(directory), "RRT_CALIBRATION_SETTINGS": str(settings_file)}, study.timeout)
                 elapsed = time.perf_counter_ns() - start
-                sample = collect_complete_sample(Path(temporary), "new", study.policy(pair.case))
+                if not settings_file.exists():
+                    raise ValueError(f"calibration harness did not record effective Criterion settings for {pair.case.id}")
+                with _path(directory, settings_file.name).open("rb") as stream:
+                    data = stream.read(16385)
+                if len(data) > 16384:
+                    raise ValueError("effective Criterion settings exceed the size limit")
+                effective = _load_json(data, "effective Criterion settings")
+                study.verify_settings(pair, effective)
+                sample = collect_complete_sample(directory, "new", study.policy(pair.case))
             observations.append(
                 dict(
                     protocol=pair.protocol,
@@ -89,6 +99,7 @@ def _collect(root: Path, study: Study, session: str, env: dict[str, str]) -> lis
                     argv=list(argv),
                     started=started,
                     elapsed_ns=elapsed,
+                    effective_settings=effective,
                     sample=json.loads(deterministic_json(_sample_document(sample))),
                 )
             )
