@@ -1,18 +1,16 @@
+//! Control harness for the installed calibration adapter.
+
+#[path = "support/calibration.rs"]
 mod calibration; // Exported by the installed RRT command before the build.
 
 use criterion::Criterion;
 use std::{env, hint::black_box, time::Duration};
 
-fn answer() -> u64 {
+const fn answer() -> u64 {
     black_box(6) * black_box(7)
 }
 
-fn main() {
-    if env::args().nth(1).as_deref() == Some("--answer") {
-        println!("{}", answer());
-        return;
-    }
-    let mut criterion = Criterion::default().configure_from_args();
+fn register(criterion: &mut Criterion) {
     let mut group = criterion.benchmark_group("solver");
     group
         .warm_up_time(Duration::from_millis(5))
@@ -24,4 +22,12 @@ fn main() {
         calibration::apply(&mut group, &format!("solver/{name}")).unwrap();
         group.bench_function(name, |b| b.iter(answer));
     }
+}
+
+fn main() {
+    if env::args().nth(1).as_deref() == Some("--answer") {
+        println!("{}", answer());
+        return;
+    }
+    register(&mut Criterion::default().configure_from_args());
 }

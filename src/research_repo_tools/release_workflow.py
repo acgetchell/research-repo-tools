@@ -224,9 +224,24 @@ def _verified_files(settings: Config, tag: str, state: Path, config: dict[str, s
     return selection, files
 
 
-def _collect(settings: Config, tag: str, commit: str, state: Path) -> tuple[ReleaseTarget, dict[str, bytes]]:
+def _collect(settings: Config, tag: str, commit: str, state: Path, recover_draft: tuple[int, int] | None = None) -> tuple[ReleaseTarget, dict[str, bytes]]:
     config = _configuration(settings, commit=commit)
     selection, files = _verified_files(settings, tag, state, config)
+    if recover_draft is not None:
+        from research_repo_tools.draft_workflow import recover_stage_target
+        from research_repo_tools.release_interfaces import load_receipt_policy
+        from research_repo_tools.release_receipts import TagSource
+
+        target = recover_stage_target(
+            settings,
+            load_receipt_policy(settings.path(config.get("draft-receipt-policy", _RECEIPT))),
+            TagSource(f"refs/tags/{tag}", commit),
+            settings.path(config.get("native-policy", _NATIVE)),
+            selection,
+            *recover_draft,
+            state / "draft",
+        )
+        return target, files
     _run(
         settings,
         "assets",
@@ -426,7 +441,7 @@ def run_workflow(settings: Config, args: argparse.Namespace, *, prepared: tuple[
         required = ["draft/target.json", "transfer.json"]
         if action in {"benchmarks", "review", "inspect"}:
             required.append("staged-content.sha256")
-        if action in {"publish", "upload", "verify"}:
+        if action in {"publish", "recover-event", "upload", "verify"}:
             required.append("reviewed.sha256")
         if action == "publish" or (action == "verify" and publishing.registry is None):
             required.append("reviewed-content.sha256")
@@ -454,7 +469,7 @@ def run_workflow(settings: Config, args: argparse.Namespace, *, prepared: tuple[
         )
         return
     if action in ("stage", "review", "publish"):
-        target, files = prepared if prepared is not None else _collect(settings, tag, commit, state)
+        target, files = prepared if prepared is not None else _collect(settings, tag, commit, state, args.recover_draft)
         if (target.repository, target.tag, target.commit) != (publishing.repository, tag, commit):
             raise ValueError("captured draft differs from this release")
         _retain(state / "draft" / "target.json", serialize_release_target(target))
@@ -495,6 +510,8 @@ def run_workflow(settings: Config, args: argparse.Namespace, *, prepared: tuple[
         _verify(settings, target, state, attempts=args.attempts, interval=args.interval)
     elif action == "benchmarks":
         registry_dispatch.benchmarks(settings, target, state, _configuration(settings, commit=target.commit), recover_run=args.recover_run)
+    elif action == "recover-event":
+        registry_dispatch.recover_event(settings, target, state, run=args.run_id, target_dir=args.target_dir)
     elif action == "upload":
         registry_dispatch.upload(settings, target, state, failed_run=args.failed_run)
 
@@ -503,7 +520,7 @@ def add_commands(release) -> None:
     commands = release.add_parser("workflow", help="stage, review and promote the retained exact-commit release").add_subparsers(
         dest="operation", required=True
     )
-    for action in ("benchmarks", "check-dispatch", "event-receipt", "inspect", "publish", "review", "stage", "status", "upload", "verify"):
+    for action in ("benchmarks", "check-dispatch", "event-receipt", "inspect", "publish", "recover-event", "review", "stage", "status", "upload", "verify"):
         command = commands.add_parser(action)
         if action in {"check-dispatch", "event-receipt"}:
             command.add_argument("--output", type=Path, required=action == "event-receipt")
@@ -519,6 +536,17 @@ def add_commands(release) -> None:
             command.add_argument("--target-dir", type=Path)
             continue
         command.add_argument("tag", nargs="?" if action in {"stage", "status"} else None)
+        if action == "recover-event":
+            command.add_argument("--run-id", type=int, required=True, help="original failed published event run")
+            command.add_argument("--target-dir", type=Path, required=True, help="Cargo target directory containing the exact reproduced archive")
+        if action in {"stage", "review", "publish"}:
+            command.add_argument(
+                "--recover-draft",
+                nargs=2,
+                type=int,
+                metavar=("RUN", "RELEASE"),
+                help="authenticate the failed original writer and independently confirmed release ID",
+            )
         if action == "benchmarks":
             command.add_argument("--recover-run", type=int, help="restore a missing local receipt from the original benchmark run's retained input record")
         if action in {"publish", "stage", "upload"}:

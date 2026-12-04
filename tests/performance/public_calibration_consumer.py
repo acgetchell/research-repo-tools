@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import json
+import math
 import os
 import shutil
 import sqlite3
@@ -60,9 +61,12 @@ else:
         cost = 1e200 if mode == "slow" else 1e-200
     out = Path(os.environ["CRITERION_HOME"], "safe-storage", "new")
     out.mkdir(parents=True)
+    sample = {"iters": [2] * count, "times": [190] * (count // 2) + [210] * (count - count // 2) if unstable else [2 * cost] * count}
+    if Path("samples.json").is_file():
+        sample = json.loads(Path("samples.json").read_bytes())[case]
     for name, data in {
         "benchmark": {"full_id": case},
-        "sample": {"iters": [2] * count, "times": [190] * (count // 2) + [210] * (count - count // 2) if unstable else [2 * cost] * count},
+        "sample": sample,
         "estimates": {"median": {"point_estimate": cost, "confidence_interval": {
             "confidence_level": float(args[args.index("--confidence-level") + 1]), "lower_bound": cost, "upper_bound": cost}}},
     }.items():
@@ -335,12 +339,32 @@ class TestCalibration(unittest.TestCase):
             self.assertEqual(p.returncode, 0, p.stderr.decode(errors="replace"))
             return p.stdout
 
-        run(sys.executable, "-I", "-m", "research_repo_tools", "templates", "criterion-calibration.rs", "--output", "native/src/calibration.rs")
+        run(sys.executable, "-I", "-m", "research_repo_tools", "templates", "criterion-calibration.rs", "--output", "native/benches/support/calibration.rs")
+        # Keep the exported implementation within the concrete-error contract enforced by benchmark consumers.
+        self.assertNotRegex(
+            (crate / "benches/support/calibration.rs").read_text(encoding="utf-8"),
+            r"Box\s*<\s*dyn\s+(?:std::error::)?Error|&\s*dyn\s+(?:std::error::)?Error|anyhow::Error",
+        )
         target = self.root / "build"
-        run("cargo", "build", "--locked", "--manifest-path", str(crate / "Cargo.toml"), "--target-dir", str(target), timeout=240)
-        binary = target / "debug" / ("calibration-fixture.exe" if os.name == "nt" else "calibration-fixture")
+        build = ("--bench", "control", "--locked", "--manifest-path", str(crate / "Cargo.toml"), "--target-dir", str(target))
+        run("cargo", "clippy", *build, "--", "-Dwarnings", timeout=240)
+        artifacts = run("cargo", "build", *build, "--message-format=json", timeout=240)
+        (binary,) = (
+            Path(record["executable"])
+            for line in artifacts.splitlines()
+            if (record := json.loads(line)).get("executable") and record["target"]["kind"] == ["bench"] and record["target"]["name"] == "control"
+        )
         self.assertEqual(set(run(binary, "--list").strip().splitlines()), {b"solver/a: benchmark", b"solver/another: benchmark"})
         self.assertIn(b"Testing solver/another", run(binary, "--test"))
+        malformed = subprocess.run(
+            [binary, "--bench", "--noplot", "--exact", "--", "solver/a"],
+            env={**env, "RRT_CALIBRATION_SETTINGS": str(self.root / "invalid.json")},
+            capture_output=True,
+            timeout=30,
+        )
+        self.assertNotEqual(malformed.returncode, 0)
+        self.assertIn(b"missing calibration option --warm-up-time", malformed.stderr)
+        self.assertFalse((self.root / "invalid.json").exists())
         run(binary, "--bench", "--noplot", "--exact", "--", "solver/a")
         ordinary = output / "solver" / "a" / "new"
         self.assertEqual(len(json.loads((ordinary / "sample.json").read_bytes())["iters"]), 12)
@@ -495,12 +519,31 @@ worker.wait()
             self.assertEqual(row["decision"], "inconclusive")
         edge = replace(study, target=0.25, tolerance=0.24999999999999997)
         references = [row for row in rows if row.protocol == "reference"]
+        for ratio, accepted in ((104 / 100, True), (106 / 100, True), (math.nextafter(1.04, 0), False), (math.nextafter(1.06, math.inf), False)):
+            with self.subTest(ratio=ratio):
+                self.assertEqual(references_verified(study, [replace(row, ratio=ratio) for row in references]), accepted)
         self.assertFalse(references_verified(edge, [replace(row, ratio=1.0) for row in references]))
         self.assertTrue(references_verified(edge, [replace(row, ratio=1.25) for row in references]))
         tiny_threshold = report(replace(study, threshold=1e-20), rows, list(study.sessions))["estimates"]
         assert isinstance(tiny_threshold, list)
         for estimate in tiny_threshold:
             self.assertEqual(estimate["rates"]["control"]["count"], 0)
+
+    def test_drift_uses_relative_change_between_medians_of_raw_halves(self):
+        self.plan["sample-size"] = 12
+        self.plan["max-drift"] = 0.05
+        self.plan["inputs"].append("samples.json")
+        self.plan["cases"].append(self.plan["cases"][0] | {"id": "solver/c"})
+        samples = {
+            "solver/a": [100] * 6 + [105] * 6,
+            "solver/b": [100] * 6 + [95] * 6,
+            "solver/c": [1e308, 1.2e308] * 3 + [1.2e308, 1e308] * 3,
+        }
+        (self.root / "samples.json").write_bytes(json.dumps({case: {"iters": [1] * 12, "times": times} for case, times in samples.items()}).encode())
+        self.declare()
+        first = self.study("--session", "reference-1")
+        self.assertEqual({row["case"]: row["drift"] for row in first["pairs"]}, {"solver/a": 0.05, "solver/b": 0.05, "solver/c": 0.0})
+        self.assertTrue(self.study("--resume", "--session", "reference-2")["reference_verified"])
 
     def test_result_and_reference_controls(self):
         self.plan["cases"][1]["family"] = "other"

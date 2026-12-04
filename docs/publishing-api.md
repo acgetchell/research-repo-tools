@@ -277,6 +277,9 @@ For a publisher that also records a GitHub `release.published` event,
 `release evidence published-event EVENT_POLICY --target TARGET --run-id RUN
 --attempt 1 --artifact-id ID --artifact-digest sha256:HEX` authenticates the
 original run, its required hosted jobs and steps, and the exact downloaded receipt.
+If setup failed before verification on a Cargo benchmark release, `release workflow recover-event TAG --run-id RUN --target-dir DIR`
+uses the retained immutable release and original failed attempt. The dispatch verifier and protected publisher both authenticate its proof.
+[Recovery inputs and hold points](../src/research_repo_tools/templates/RECOVERING_RELEASES.md#recover-registry-approval-and-upload).
 Configure the producer using the same job/step declarations as native evidence.
 This policy matches the packaged Cargo workflow and the benchmark asset configured above.
 
@@ -319,11 +322,18 @@ research-repo-tools release evidence published-candidate tooling/published-event
   --native-policy tooling/release-evidence.toml --reproduced-archive "$CRATE" --tools "$TOOLS"
 ```
 
-The proof JSON uses integer `run`, `attempt` and `artifact`, the GitHub
-`digest` with its `sha256:` prefix, and bare SHA-256 strings for `transfer`,
-`acceptance`, `acquisition` and `publication`. Select those digests from
-the reviewed handoff. The event receipt adds `acceptance_sha256` and
-`crate_sha256`. The native policy declares the configured package, a
+Both proof formats identify the original event with integer `run` and `attempt`
+and carry the reviewed handoff's bare SHA-256 strings for `transfer`,
+`acceptance`, `acquisition` and `publication`.
+
+- An artifact-backed proof includes integer `artifact` and the GitHub ZIP
+  `digest` with its `sha256:` prefix. The event receipt adds
+  `acceptance_sha256` and `crate_sha256`.
+- A recovered proof sets `attempt` to `1`. Its `recovery` field is the bare
+  SHA-256 of the authenticated original provider records. Omit `artifact` and
+  `digest` from this form.
+
+The native policy declares the configured package, a
 `cargo-archive` guarantee and a signing job. The tools JSON contains the
 observed `cargo` and `rustc` strings from reproduction. The verifier composes the
 published inventory check with the signed native selection, original benchmark

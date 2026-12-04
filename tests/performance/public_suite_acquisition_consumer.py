@@ -92,7 +92,9 @@ fn main() {
 """
 
 
-class TestSuiteAcquisition(unittest.TestCase):
+class AcquisitionCase(unittest.TestCase):
+    """Isolate source revisions, host identity, and scheduled measurements for each test."""
+
     @override
     def setUp(self) -> None:
         self.stack = ExitStack()
@@ -104,6 +106,30 @@ class TestSuiteAcquisition(unittest.TestCase):
         self.stack.enter_context(patch("research_repo_tools.measurement.capture_host", return_value=HOST))
         self.quiet = ProgressReporter(mode="none")
 
+    def scheduled_fixture(self, schedule=None, *, outputs=(), working_tree=False, checkpoint=None, selected=None, acquisition_owner="local"):
+        selected = selected or plan(self.log, ("shared",))
+        selected = replace(
+            selected,
+            schedule=schedule or TrialSchedule(),
+            outputs=outputs,
+            suites=tuple(
+                replace(
+                    suite,
+                    measurement=replace(
+                        suite.measurement,
+                        measurement=replace(
+                            suite.measurement.measurement, context=(("repository", "example/library"), ("acquisition-owner", acquisition_owner))
+                        ),
+                    ),
+                )
+                for suite in selected.suites
+            ),
+        )
+        evidence = measure_pair(self.root, selected, PAIR, working_tree=working_tree, checkpoint=checkpoint, progress=self.quiet)
+        return selected, evidence
+
+
+class TestSuiteAcquisition(AcquisitionCase):
     def native_plan(self):
         revisions = {tag: {**files, "bench.rs": NATIVE_PROGRAM.encode()} for tag, files in self.revisions.items()}
         self.enterContext(patch("research_repo_tools.source_exports._git", side_effect=git_model(revisions)))
@@ -2282,28 +2308,6 @@ sys.exit(status)
         with self.assertRaisesRegex(ValueError, "finite"):
             render_run(retained)
 
-    def scheduled_fixture(self, schedule=None, *, outputs=(), working_tree=False, checkpoint=None, selected=None, acquisition_owner="local"):
-        selected = selected or plan(self.log, ("shared",))
-        selected = replace(
-            selected,
-            schedule=schedule or TrialSchedule(),
-            outputs=outputs,
-            suites=tuple(
-                replace(
-                    suite,
-                    measurement=replace(
-                        suite.measurement,
-                        measurement=replace(
-                            suite.measurement.measurement, context=(("repository", "example/library"), ("acquisition-owner", acquisition_owner))
-                        ),
-                    ),
-                )
-                for suite in selected.suites
-            ),
-        )
-        evidence = measure_pair(self.root, selected, PAIR, working_tree=working_tree, checkpoint=checkpoint, progress=self.quiet)
-        return selected, evidence
-
     def test_versioned_schedule_vectors_and_counterbalance(self):
         # Fixed version-1 rank vectors, independently checked using OpenSSL's
         # SHA-256 command over the ASCII schedule records (no ambient RNG).
@@ -2718,6 +2722,8 @@ sys.exit(status)
         ):
             measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, resume=True, progress=self.quiet)
 
+
+class TestCandidatePublication(AcquisitionCase):
     def candidate_fixture(
         self, *, generated=False, historical_readme=False, recovered=False, current_sources=(), capture_owner=False, acquisition_owner="local"
     ):
@@ -4204,6 +4210,199 @@ sys.exit(status)
                         if diagnostic:
                             self.assertIn(diagnostic, error.getvalue())
                     lookup.assert_called_once()
+        # A failed release event has no receipt ZIP. Recover from the release-specific
+        # title in the original provider run and verify the same reviewed candidate.
+        from research_repo_tools import registry_dispatch
+
+        validator = "Verify published release"
+        retain = "Retain published release receipt"
+        recovery_policy = load_published_event_policy(owner / "event.toml")
+        recovery_policy = replace(recovery_policy, validation=replace(recovery_policy.validation, required_steps=(("published-release", (validator, retain)),)))
+        settings = config.load(owner / "pyproject.toml", root=checkout)
+        (owner / "reviewed.sha256").write_bytes(proof["transfer"].encode("ascii"))
+        (owner / "evidence").mkdir()
+        accepted_native = deterministic_json(json.loads(accepted)["native"])
+        native_record = owner / "evidence/selection.json"
+        native_record.write_bytes(accepted_native)
+        (owner / "acquisition.sha256").write_bytes(proof["acquisition"].encode("ascii"))
+        (owner / "publication.sha256").write_bytes(proof["publication"].encode("ascii"))
+        failed = dict(event.run, run_attempt=1, conclusion="failure")
+        rerun = dict(failed, run_attempt=2, conclusion="failure")
+
+        def recovery_read(endpoint, *, repository):
+            if endpoint == "actions/runs/101":
+                return dict(rerun)
+            if endpoint == "actions/runs/101/attempts/1":
+                return dict(failed)
+            if endpoint.startswith("actions/workflows/7/runs?event=release"):
+                return {"total_count": 1, "workflow_runs": [dict(rerun)]}
+            return read(endpoint, repository=repository)
+
+        failed_job = dict(
+            event.jobs[0],
+            conclusion="failure",
+            steps=[
+                {"name": "Install pinned tooling", "status": "completed", "conclusion": "failure"},
+                {"name": validator, "status": "completed", "conclusion": "skipped"},
+                {"name": retain, "status": "completed", "conclusion": "skipped"},
+            ],
+        )
+        receipt_path = owner / "recovered-event.json"
+        with (
+            patch.object(event, "artifacts", []),
+            patch.object(event, "jobs", [failed_job]),
+            patch.object(
+                event,
+                "workflow_text",
+                b"on: {release: {types: [published]}}\nrun-name: Verify published release ${{ github.event.release.tag_name }} (release ${{ github.event.release.id }})\n",
+            ),
+            patch("research_repo_tools.registry_dispatch._policy", return_value=recovery_policy),
+            patch("research_repo_tools.registry_dispatch.acquisition_directory", return_value=owner),
+            patch("research_repo_tools.registry_dispatch._compare_crate", return_value=owner / crate),
+            patch("research_repo_tools.registry_dispatch._tools", return_value=tools),
+            patch("research_repo_tools.registry_dispatch.api", side_effect=recovery_read),
+            patch("research_repo_tools.published_event.api", side_effect=recovery_read),
+            patch("research_repo_tools.release_interfaces.load_evidence_policy", return_value=native),
+            patch("research_repo_tools.release_workflow._released_workflow_policy", return_value=None),
+            patch.dict(os.environ, env),
+        ):
+            observation.return_value = release
+
+            def recover():
+                registry_dispatch.recover_event(settings, target, owner, run=101, target_dir=owner)
+
+            with patch.dict(failed_job, conclusion="success"), self.assertRaisesRegex(ValueError, "expected completed/failure"):
+                recover()
+            self.assertFalse(receipt_path.exists())
+            for change in (
+                {"display_title": "Verify published release v9.0.0 (release 101)"},
+                {"id": 102},
+                {"event": "workflow_dispatch"},
+                {"head_sha": "f" * 40},
+            ):
+                with patch.dict(failed, change), self.assertRaisesRegex(ValueError, "published event run differs"):
+                    recover()
+                self.assertFalse(receipt_path.exists())
+            with patch.dict(failed_job["steps"][1], conclusion="failure"), self.assertRaisesRegex(ValueError, "required step"):
+                recover()
+            with patch.dict(failed_job["steps"][0], conclusion="success"), self.assertRaisesRegex(ValueError, "missing failed setup"):
+                recover()
+            with patch.object(event, "artifacts", [event.artifact]), self.assertRaisesRegex(ValueError, "original receipt artifact conflicts"):
+                recover()
+            with patch.object(event, "workflow_text", b"on: {release: {types: [published]}}\n"), self.assertRaisesRegex(ValueError, "run-name bound"):
+                recover()
+            self.assertFalse(receipt_path.exists())
+            native_record.write_bytes(b"{}")
+            with self.assertRaisesRegex(ValueError, "native selection differs"):
+                recover()
+            native_record.write_bytes(accepted_native)
+            check_candidate = registry_dispatch._check_candidate
+
+            def reject_change_during_recheck(path, replacement, diagnostic):
+                original = path.read_bytes() if path.exists() else None
+
+                def candidate_with_changing_handoff(*args, **kwargs):
+                    digest, verify_provider = check_candidate(*args, **kwargs)
+
+                    def recheck():
+                        verify_provider()
+                        path.write_bytes(replacement)
+
+                    return digest, recheck
+
+                with (
+                    patch.object(registry_dispatch, "_check_candidate", side_effect=candidate_with_changing_handoff),
+                    self.assertRaisesRegex(ValueError, diagnostic),
+                ):
+                    recover()
+                self.assertFalse(receipt_path.exists())
+                if original is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(original)
+
+            reject_change_during_recheck(native_record, b"{}", "native selection differs")
+            reject_change_during_recheck(owner / "transfer.json", b"{}", "staging transfer changed")
+            reject_change_during_recheck(owner / crate, b"other crate", "reviewed evidence changed")
+            reject_change_during_recheck(owner / "published-event.json", b"{}", "conflicts with the original published-event selection")
+            recover()
+            frozen = receipt_path.read_bytes()
+            (owner / "draft").mkdir()
+            (owner / "draft/target.json").write_bytes(serialize_release_target(target))
+            (checkout / "Cargo.toml").write_bytes(f'[package]\nname="{native.package}"\nversion="{version}"\n'.encode())
+            with (
+                patch("research_repo_tools.release_workflow._state", return_value=owner),
+                patch("research_repo_tools.release_workflow.run_git_command", return_value=subprocess.CompletedProcess([], 0, target.commit, "")),
+                patch("research_repo_tools.release_workflow.require_release_checkout"),
+            ):
+                self.assertEqual(
+                    main(
+                        [
+                            "--config",
+                            str(owner / "pyproject.toml"),
+                            "--root",
+                            str(checkout),
+                            "release",
+                            "workflow",
+                            "recover-event",
+                            target.tag,
+                            "--run-id",
+                            "101",
+                            "--target-dir",
+                            str(owner),
+                        ]
+                    ),
+                    0,
+                )
+            self.assertEqual(receipt_path.read_bytes(), frozen)
+            recovered = json.loads(frozen)
+            self.assertEqual((recovered["run"], recovered["attempt"]), (101, 1))
+            self.assertNotIn("artifact", recovered)
+            with (
+                patch(
+                    "research_repo_tools.registry_dispatch.lookup_version", return_value=RegistryVersion("crates-io", native.package, version, present=False)
+                ),
+                patch("research_repo_tools.registry_dispatch._history", return_value=[]),
+                patch("research_repo_tools.registry_dispatch._dispatch") as send,
+            ):
+                registry_dispatch.upload(settings, target, owner)
+                self.assertEqual(send.call_args.args[3]["proof"].encode(), frozen)
+                self.assertEqual(send.call_args.args[3]["transfer"].encode(), transfer)
+            for supplied, expected in (
+                (recovered, None),
+                ({**recovered, "artifact": 201}, "registry dispatch proof fields"),
+                ({**recovered, "attempt": 2}, "conflicting original published event selection"),
+                ({**recovered, "acquisition": "0" * 64}, "Step 1"),
+                ({**recovered, "recovery": "9" * 64}, "provider records"),
+            ):
+                dispatch.write_bytes(deterministic_json({"inputs": {"tag": target.tag, "transfer": transfer.decode(), "proof": json.dumps(supplied)}}))
+                with (
+                    patch(
+                        "research_repo_tools.registry_dispatch.lookup_version",
+                        return_value=RegistryVersion("crates-io", native.package, version, present=False),
+                    ),
+                    patch("sys.stderr", new_callable=io.StringIO) as error,
+                ):
+                    self.assertEqual(main(hosted), int(expected is not None), error.getvalue())
+                    if expected:
+                        self.assertIn(expected, error.getvalue())
+            dispatch.write_bytes(deterministic_json({"inputs": {"tag": target.tag, "transfer": transfer.decode(), "proof": frozen.decode()}}))
+
+            def change_attempt(registry, package, version):
+                rerun["run_attempt"] = 3
+                return RegistryVersion(registry, package, version, present=False)
+
+            with (
+                patch("research_repo_tools.registry_dispatch.lookup_version", side_effect=change_attempt),
+                patch("sys.stderr", new_callable=io.StringIO) as error,
+            ):
+                self.assertEqual(main(hosted), 1)
+                self.assertIn("changed during recovery", error.getvalue())
+            observation.return_value = replace(release, assets=assets[:-1])
+            with self.assertRaisesRegex(ValueError, "reviewed inventory"):
+                recover()
+            self.assertEqual(receipt_path.read_bytes(), frozen)
+        observation.return_value = release
         for filename, bad, diagnostic in (
             ("proof.json", deterministic_json({**proof, "acquisition": "9" * 64}), "assertions differ from trusted Step 1 handoff"),
             ("proof.json", deterministic_json({**proof, "publication": "9" * 64}), "publication"),

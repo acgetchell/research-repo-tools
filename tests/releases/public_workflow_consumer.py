@@ -449,7 +449,9 @@ class RegistryProvider:
 
 
 @unittest.skipIf(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", "Git mutations disabled by local policy")
-class TestMaintainerWorkflow(unittest.TestCase):
+class MaintainerWorkflowCase(unittest.TestCase):
+    """Shared setup and assertions for the installed maintainer release workflows."""
+
     def check_python_upload(self, deadline, run_id, attempt, release_id):
         import runpy
 
@@ -1075,14 +1077,12 @@ class TestMaintainerWorkflow(unittest.TestCase):
             self.assertIn("differ" if not cargo else "SHA-256", workflow("verify", TAG, "--attempts", "1", "--interval", "0", status=1))
             self.assertEqual(command(root, "git", "status", "--porcelain"), "")
 
+
+class TestMaintainerWorkflow(MaintainerWorkflowCase):
     def test_github_only_publication_reconciles_the_original_python_and_cargo_release(self):
         for cargo in (False, True):
             with self.subTest(cargo=cargo), tempfile.TemporaryDirectory() as work:
                 self.exercise(Path(work).resolve(), cargo=cargo, github_only=True)
-
-    def test_python_release_stages_reviews_dispatches_resumes_and_verifies(self):
-        with tempfile.TemporaryDirectory(prefix="python release café ") as directory:
-            self.exercise(Path(directory).resolve(), cargo=False)
 
     def test_staging_controller_resumes_the_original_journal_across_processes(self):
         from research_repo_tools.changelog import template
@@ -1156,19 +1156,6 @@ class TestMaintainerWorkflow(unittest.TestCase):
                 self.assertEqual(transfer["dependencies_sha256"], json.loads(partial)["dependencies_sha256"])
                 self.assertEqual(transfer["assets"][CRATE], recorded[CRATE])
                 self.assertEqual([a["name"] for a in json.loads((work / "remote.json").read_bytes())], [CRATE, "acceptance.json"])
-
-    def test_large_signed_native_selection_leaves_the_reviewed_release_in_draft(self):
-        with tempfile.TemporaryDirectory(prefix="dispatch capacity café ") as directory:
-            self.exercise(Path(directory).resolve(), cargo=False, oversized_dispatch=True)
-
-    def test_cargo_release_stages_reviews_dispatches_resumes_and_verifies(self):
-        self.enterContext(patch.dict(os.environ, {"UV_DEFAULT_INDEX": "https://mirror.invalid/simple", "UV_INDEX": "https://extra.invalid/simple"}))
-        with tempfile.TemporaryDirectory(prefix="cargo release café ") as directory:
-            self.exercise(Path(directory).resolve(), cargo=True)
-
-    def test_nested_cargo_release_uses_its_manifest_and_the_root_changelog(self):
-        with tempfile.TemporaryDirectory(prefix="nested release café ") as directory:
-            self.exercise(Path(directory).resolve(), cargo=True, crate_path="crate", publisher_only_retry=True)
 
 
 if __name__ == "__main__":

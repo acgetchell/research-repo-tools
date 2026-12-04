@@ -5,7 +5,7 @@ import json
 import math
 from collections import defaultdict
 from dataclasses import asdict, dataclass
-from statistics import NormalDist, median
+from statistics import NormalDist, mean
 
 from research_repo_tools.calibration_plan import Pair, Study
 from research_repo_tools.complete_runs import _parse_complete_sample
@@ -32,6 +32,13 @@ def verify_controls(value: object, schedule: list[Pair], original: dict[str, obj
     if original is not None and any(original[case] != proof for case, proof in proofs.items()):
         raise ValueError("calibration result controls differ between sessions")
     return proofs
+
+
+def _median_cost(costs: list[float]) -> float:
+    """Average the middle costs without overflowing their sum."""
+    costs.sort()
+    middle = len(costs) // 2
+    return costs[middle] if len(costs) % 2 else mean((costs[middle - 1], costs[middle]))
 
 
 def results(study: Study, session: str, record: dict[str, object], identity: str, schedule: list[Pair]) -> list[Result]:
@@ -71,8 +78,11 @@ def results(study: Study, session: str, record: dict[str, object], identity: str
             raw = json.loads(case.sample)
             costs = [t / n for t, n in zip(raw["times"], raw["iters"], strict=True)]
             half = len(costs) // 2
-            drift_ratio = _positive(median(costs[-half:]) / median(costs[:half]), "calibration drift ratio")
-            drifts.append(abs(drift_ratio - 1))
+            first, last = _median_cost(costs[:half]), _median_cost(costs[-half:])
+            drift = abs(last - first) / first
+            if not math.isfinite(drift):
+                raise ValueError("calibration drift exceeds the finite floating-point range")
+            drifts.append(drift)
         ratio = _positive(points["comparison"] / points["baseline"], "calibration median ratio")
         rows.append(Result(session, pair.protocol, pair.case.family, pair.case.id, pair.kind, ratio, max(drifts), wall))
     return rows
@@ -89,15 +99,16 @@ def qualify(study: Study, rows: list[Result]) -> Qualification:
     """Apply the predeclared admission rule to the verified reference inventory."""
     reference = [row for row in rows if row.protocol == "reference"]
     failures: dict[str, list[dict[str, object]]] = {family: [] for family in study.families}
+    lower_ratio = 1 + (study.target - study.tolerance)
+    upper_ratio = 1 + (study.target + study.tolerance)
     for row in reference:
-        slowdown = row.ratio - 1
         failed = []
-        if not study.target - study.tolerance <= slowdown <= study.target + study.tolerance:
+        if row.ratio <= 1 or not lower_ratio <= row.ratio <= upper_ratio:
             failed.append("slowdown")
         if row.drift > study.drift:
             failed.append("drift")
         if failed:
-            failures[row.family].append(dict(case=row.case, session=row.session, failed=failed, slowdown=slowdown, drift=row.drift))
+            failures[row.family].append(dict(case=row.case, session=row.session, failed=failed, slowdown=row.ratio - 1, drift=row.drift))
     complete = len(reference) == study.references * len(study.cases)
     verified = frozenset(family for family, reasons in failures.items() if complete and not reasons)
     eligible = verified if study.qualification == "family" or verified == study.families else frozenset()

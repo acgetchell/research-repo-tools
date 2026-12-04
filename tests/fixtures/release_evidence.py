@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import zipfile
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, override
 from unittest.mock import patch
@@ -305,6 +306,7 @@ class WorkflowProvider(DraftProvider):
             "expired": False,
             "workflow_run": {"id": 101, "head_sha": COMMIT, "head_branch": "v1.2.3", "repository_id": 7, "head_repository_id": 7},
         }
+        self.writer_artifacts = {}
         self.after_handoff = lambda: None
         self.check_conclusion = "success"
 
@@ -315,6 +317,45 @@ class WorkflowProvider(DraftProvider):
             archive.writestr(zipfile.ZipInfo("handoff.json", date_time=(2000, 1, 1, 0, 0, 0)), payload)
         self.handoff_zip = stream.getvalue()
         self.handoff_artifact.update(digest="sha256:" + hashlib.sha256(self.handoff_zip).hexdigest(), size_in_bytes=len(self.handoff_zip))
+
+    def retain_failed_writer(self, state):
+        """Model the two immutable upload-on-failure artifacts from the interrupted writer."""
+        self.tag_run.update(status="completed", conclusion="failure")
+        self.tag_jobs.append(
+            dict(
+                self.tag_jobs[0],
+                id=202,
+                name="prepare",
+                conclusion="failure",
+                steps=[
+                    {"name": "Prepare draft", "status": "completed", "conclusion": "failure"},
+                    {"name": "Retain journal", "status": "completed", "conclusion": "success"},
+                ],
+            )
+        )
+        receipt_paths = [state / "draft-receipt.json"]
+        if (state / "target.json").exists():
+            receipt_paths.append(state / "target.json")
+        for identifier, prefix, paths in ((302, "draft-state", list(state.iterdir())), (303, "draft-receipt", receipt_paths)):
+            stream = io.BytesIO()
+            with zipfile.ZipFile(stream, "w") as archive:
+                for path in sorted(paths):
+                    archive.writestr(zipfile.ZipInfo(path.name), path.read_bytes())
+            data = stream.getvalue()
+            self.writer_artifacts[identifier] = (
+                dict(
+                    self.handoff_artifact, id=identifier, name=f"{prefix}-101-1", size_in_bytes=len(data), digest="sha256:" + hashlib.sha256(data).hexdigest()
+                ),
+                data,
+            )
+
+    def retain_cargo(self, archive):
+        """Retain the signed native candidate used by the installed recovery controller."""
+        self.policy = replace(SOURCE, guarantee="cargo-archive", package_kind="cargo")
+        manifest = create_evidence_manifest(
+            self.policy, self.version, COMMIT, 123, 2, self.read, archive=archive, tools={"cargo": "cargo fixture", "rustc": "rustc fixture"}
+        )
+        self.retain(manifest, archive.read_bytes())
 
     @override
     def read(self, endpoint):
@@ -344,10 +385,16 @@ class WorkflowProvider(DraftProvider):
         if endpoint == "actions/runs/999":
             return copy.deepcopy(self.recovery_run)
         if endpoint.startswith("actions/runs/101/attempts/1/jobs?"):
-            return {"total_count": 1, "jobs": copy.deepcopy(self.tag_jobs)}
+            return {"total_count": len(self.tag_jobs), "jobs": copy.deepcopy(self.tag_jobs)}
         if endpoint.startswith("actions/workflows/7/runs?"):
             page = int(endpoint.rsplit("=", 1)[1])
             return {"total_count": len(self.history), "workflow_runs": copy.deepcopy(self.history[(page - 1) * 100 : page * 100])}
+        if endpoint.startswith("actions/runs/101/artifacts?"):
+            items = [self.handoff_artifact, *(item for item, _ in self.writer_artifacts.values())]
+            return {"total_count": len(items), "artifacts": copy.deepcopy(items)}
+        for identifier, (item, _) in self.writer_artifacts.items():
+            if endpoint == f"actions/artifacts/{identifier}":
+                return copy.deepcopy(item)
         if endpoint == "actions/artifacts/301":
             return copy.deepcopy(self.handoff_artifact)
         if endpoint == f"contents/{self.tag_workflow['path']}?ref={COMMIT}":
@@ -364,6 +411,10 @@ class WorkflowProvider(DraftProvider):
     @override
     def execute(self, args, **kwargs):
         """Handle expected GitHub artifact or attestation commands."""
+        for identifier, (_, data) in self.writer_artifacts.items():
+            if args == ["gh", "api", f"repos/example/package/actions/artifacts/{identifier}/zip"]:
+                kwargs["stdout"].write(data)
+                return subprocess.CompletedProcess(args, 0)
         if args == ["gh", "api", "repos/example/package/actions/artifacts/301/zip"]:
             kwargs["stdout"].write(self.handoff_zip)
             self.after_handoff()
@@ -436,6 +487,66 @@ def workflow_fixture(arguments):
             runpy.run_module("research_repo_tools", run_name="__main__")
         finally:
             record.write_bytes(encode({"release": provider.release, "posts": provider.posts}))
+
+
+def stage_failed_writer(root, run, release_id, evidence_mode):
+    """Start the installed controller in a fresh process with the originally retained provider state."""
+    from urllib.parse import parse_qs, urlsplit
+
+    provider = WorkflowProvider()
+    archive = root / "sample-1.2.3.crate"
+    if evidence_mode == "accepted":
+        provider.retain_cargo(archive)
+    provider.handoff((root / "verified-handoff.json").read_bytes())
+    provider.retain_failed_writer(root / "durable-state")
+    remote = root / "release.json"
+    provider.release = json.loads(remote.read_bytes())
+    provider.release["html_url"] = "https://github.com/example/package/releases/tag/v1.2.3"
+    member = archive.name if evidence_mode == "accepted" else "validation.json"
+    files = {member: provider.files[member]}
+
+    def github(program, args, **kw):
+        if args[:1] == ["api"] and args[-1].startswith("repos/example/package/releases/"):
+            assert provider.release is not None
+            detail = f"repos/example/package/releases/{provider.release['id']}"
+            if args == ["api", detail]:
+                return subprocess.CompletedProcess(args, 0, encode(provider.release), b"")
+            if args == ["api", "--paginate", "--slurp", f"{detail}/assets?per_page=100"]:
+                return subprocess.CompletedProcess(args, 0, encode([provider.release["assets"]]), b"")
+            raise subprocess.CalledProcessError(1, args, stderr=b"gh: Not Found (HTTP 404)")
+        if args[:3] != ["api", "--method", "POST"]:
+            return provider.gh(program, args, **kw)
+        url = urlsplit(args[3])
+        assert url.path == "/repos/example/package/releases/91/assets"
+        name = parse_qs(url.query)["name"][0]
+        data = Path(args[7]).read_bytes()
+        assert data == files[name]
+        asset = {"id": 411, "name": name, "digest": "sha256:" + hashlib.sha256(data).hexdigest(), "size": len(data), "state": "uploaded"}
+        assert provider.release is not None
+        provider.release["assets"].append(asset)
+        remote.write_bytes(encode(provider.release))
+        return subprocess.CompletedProcess(args, 0, encode(asset), b"")
+
+    git = subprocess.CompletedProcess([], 0, COMMIT, "")
+    with (
+        contextlib.ExitStack() as fixture,
+        workflow_io(provider),
+        patch("research_repo_tools.release_workflow.run_git_command", return_value=git),
+        patch("research_repo_tools.release_workflow.require_release_checkout"),
+        patch("research_repo_tools.release_assets.require_release_checkout"),
+        patch("research_repo_tools.release_assets.run_command_bytes", side_effect=github),
+        patch(
+            "research_repo_tools.release_assets._download",
+            side_effect=lambda root, repo, identifier, limit: files[member] if identifier == 411 else b"",
+        ),
+        patch("research_repo_tools.release_workflow._released_workflow_policy", return_value=None),
+        patch("research_repo_tools.measurement.resolve_revision", return_value=COMMIT),
+    ):
+        if evidence_mode == "supplied":
+            selection = (root / "accepted.json").read_bytes()
+            fixture.enter_context(patch("research_repo_tools.release_workflow._verified_files", return_value=(selection, files)))
+            fixture.enter_context(patch("research_repo_tools.release_workflow._state", return_value=root / "staging"))
+        return cli.main(["--root", str(root / "observed"), "release", "workflow", "stage", "--approve", "--recover-draft", run, release_id])
 
 
 class AuthenticatedDraft:

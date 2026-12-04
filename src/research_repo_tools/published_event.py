@@ -3,7 +3,7 @@
 import re
 import tempfile
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -17,6 +17,7 @@ from research_repo_tools.release_receipts import _workflow_definition
 from research_repo_tools.release_validation import (
     ValidationPolicy,
     _integer,
+    _validate_jobs,
     _workflow_identity,
     api,
     artifact_identity,
@@ -97,24 +98,36 @@ def _render_asset_name(template: str, package: str, tag: str) -> str:
     return _filename(template.replace("{package}", package).replace("{tag}", tag).replace("{version}", tag.removeprefix("v")))
 
 
-def _event_snapshot(
-    policy: PublishedEventPolicy, target: ReleaseTarget, selection: PublishedEventSelection, read: Callable[[str], Any]
-) -> tuple[str, int, int, dict[str, int], dict[str, Any]]:
+@dataclass(frozen=True, slots=True)
+class _RecoveredEvent:
+    run: int
+    attempt: int
+    recovery: str
+
+
+def _event_workflow(policy: PublishedEventPolicy, target: ReleaseTarget, read: Callable[[str], Any], *, recovery: bool = False) -> tuple[str, int]:
     validation = policy.validation
     if validation.repository != target.repository:
         raise ValueError("published event policy and captured target repositories differ")
     blob, definition = _workflow_definition(validation.workflow, target.commit, read)
     path = Path(validation.workflow)
-    trigger = _document(path, definition.decode("utf-8")).get("on")
+    document = _document(path, definition.decode("utf-8"))
+    if recovery:
+        title = document.get("run-name")
+        expected = policy.display_title.replace("{tag}", "${{ github.event.release.tag_name }}").replace("{release_id}", "${{ github.event.release.id }}")
+        if "{release_id}" not in policy.display_title or not isinstance(title, ScalarNode) or title.value != expected:
+            raise ValueError("recovery requires a workflow run-name bound to the original event release ID")
+    trigger = document.get("on")
     release = _mapping(trigger, path).get("release") if trigger is not None else None
     types = _mapping(release, path).get("types") if release is not None else None
     if not isinstance(types, SequenceNode) or len(types.value) != 1 or not isinstance(types.value[0], ScalarNode) or types.value[0].value != "published":
         raise ValueError("selected workflow must require the published release event")
     workflow = _object(read(f"actions/workflows/{PurePosixPath(validation.workflow).name}"), "published workflow")
-    workflow_id = _workflow_identity(validation.workflow, validation.workflow_name, workflow)
-    run = read(f"actions/runs/{selection.run}")
-    if not isinstance(run, dict):
-        raise ValueError("expected a published event run")
+    return blob, _workflow_identity(validation.workflow, validation.workflow_name, workflow)
+
+
+def _event_run(policy: PublishedEventPolicy, target: ReleaseTarget, workflow_id: int, run: dict[str, Any], identifier: int, attempt: int) -> int:
+    validation = policy.validation
     repository = _object(run.get("repository"), "release run repository")
     head = _object(run.get("head_repository"), "release run head repository")
     repository_id = _integer(repository.get("id"), "release repository ID")
@@ -122,20 +135,95 @@ def _event_snapshot(
         repository.get("full_name") != target.repository
         or head.get("full_name") != target.repository
         or _integer(head.get("id"), "release head repository ID") != repository_id
-        or _integer(run.get("id"), "published run ID") != selection.run
-        or _integer(run.get("run_attempt"), "published run attempt") != selection.attempt
+        or _integer(run.get("id"), "published run ID") != identifier
+        or _integer(run.get("run_attempt"), "published run attempt") != attempt
         or _integer(run.get("workflow_id"), "published workflow ID") != workflow_id
         or run.get("event") != "release"
         or run.get("head_sha") != target.commit
         or run.get("head_branch") != target.tag
         or run.get("path") not in (validation.workflow, f"{validation.workflow}@{target.tag}", f"{validation.workflow}@refs/tags/{target.tag}")
         or run.get("status") != "completed"
-        or run.get("conclusion") != "success"
         or run.get("display_title") != policy.display_title.replace("{tag}", target.tag).replace("{release_id}", str(target.release_id))
     ):
         raise ValueError("published event run differs from the selected workflow, release or attempt")
+    return repository_id
+
+
+def _failed_event(policy: PublishedEventPolicy, target: ReleaseTarget, identifier: int, read: Callable[[str], Any]) -> tuple[_RecoveredEvent, int]:
+    """Bind the failed first attempt to its release even after a completed rerun."""
+    identifier = _integer(identifier, "original published run ID")
+    blob, workflow_id = _event_workflow(policy, target, read, recovery=True)
+    current = _object(read(f"actions/runs/{identifier}"), "current published event")
+    attempt = _integer(current.get("run_attempt"), "current published attempt")
+    repo_id = _event_run(policy, target, workflow_id, current, identifier, attempt)
+    original = current if attempt == 1 else _object(read(f"actions/runs/{identifier}/attempts/1"), "original published event")
+    if _event_run(policy, target, workflow_id, original, identifier, 1) != repo_id or original.get("conclusion") != "failure":
+        raise ValueError("recovery requires the original failed published event")
+    history = read_pages(read, f"actions/workflows/{workflow_id}/runs?event=release&head_sha={target.commit}", "workflow_runs")
+    matches = [item for item in history if item.get("head_branch") == target.tag and item.get("display_title") == original["display_title"]]
+    if len(matches) != 1 or _integer(matches[0].get("id"), "historical release run ID") != identifier:
+        raise ValueError("expected one original published event for the immutable release")
+    validate, retain = "Verify published release", "Retain published release receipt"
+    job = "published-release"
+    steps = dict(policy.validation.required_steps).get(job, ())
+    if not {validate, retain} <= set(steps):
+        raise ValueError("recovery requires the published verification and receipt retention gates")
+    jobs = read_pages(read, f"actions/runs/{identifier}/attempts/1/jobs", "jobs")
+    required = _validate_jobs(
+        policy.validation.required_steps,
+        policy.validation.runner_labels,
+        original,
+        jobs,
+        recovery="Inspect the original published event; only a setup failure before verification is recoverable.",
+        job_conclusions={job: "failure"},
+        step_conclusions={(job, validate): "skipped", (job, retain): "skipped"},
+    )
+    job_steps = next(item["steps"] for item in jobs if item["name"] == job)
+    verify_index = next(index for index, step in enumerate(job_steps) if step.get("name") == validate)
+    if not any(step.get("status") == "completed" and step.get("conclusion") == "failure" for step in job_steps[:verify_index]):
+        raise ValueError("missing failed setup step before published verification")
+    artifacts = read_pages(read, f"actions/runs/{identifier}/artifacts", "artifacts")
+    if any(item.get("name") == f"{policy.artifact_prefix}-{identifier}-1" for item in artifacts):
+        raise ValueError("original receipt artifact conflicts with recovery")
+    latest = _object(read(f"actions/runs/{identifier}"), "current published event")
+    if _event_run(policy, target, workflow_id, latest, identifier, attempt) != repo_id or latest.get("conclusion") != current.get("conclusion"):
+        raise ValueError("published event changed during recovery")
+    record = {
+        "target": asdict(target),
+        "repository_id": repo_id,
+        "workflow": workflow_id,
+        "blob": blob,
+        "run": identifier,
+        "attempt": 1,
+        "title": original["display_title"],
+        "jobs": required,
+        "steps": job_steps,
+    }
+    return _RecoveredEvent(identifier, 1, sha256(deterministic_json(record))), attempt
+
+
+def _recheck_recovery(policy: PublishedEventPolicy, target: ReleaseTarget, selected: _RecoveredEvent, read: Callable[[str], Any]) -> Callable[[], None]:
+    snapshot = _failed_event(policy, target, selected.run, read)
+    if snapshot[0] != selected:
+        raise ValueError("reconstructed published event differs from the original provider records")
+
+    def recheck() -> None:
+        if _failed_event(policy, target, selected.run, read) != snapshot:
+            raise ValueError("published event identity changed during recovery")
+
+    return recheck
+
+
+def _event_snapshot(
+    policy: PublishedEventPolicy, target: ReleaseTarget, selection: PublishedEventSelection, read: Callable[[str], Any]
+) -> tuple[str, int, int, dict[str, int], dict[str, Any]]:
+    blob, workflow_id = _event_workflow(policy, target, read)
+    run = _object(read(f"actions/runs/{selection.run}"), "published event run")
+    repository_id = _event_run(policy, target, workflow_id, run, selection.run, selection.attempt)
+    if run.get("conclusion") != "success":
+        raise ValueError("published event run differs from the successful original attempt")
     jobs = read_pages(read, f"actions/runs/{selection.run}/attempts/{selection.attempt}/jobs", "jobs")
-    required = validate_jobs(validation, run, jobs)
+    required = validate_jobs(policy.validation, run, jobs)
     artifact = artifact_identity(
         read(f"actions/artifacts/{selection.artifact}"), run, f"{policy.artifact_prefix}-{selection.run}-{selection.attempt}", max_bytes=_RECEIPT_LIMIT
     )
@@ -182,7 +270,11 @@ def _receive_event(
     return receipt, recheck
 
 
-def _event_selection(proof: Mapping[str, object]) -> PublishedEventSelection:
+def _event_selection(proof: Mapping[str, object]) -> PublishedEventSelection | _RecoveredEvent:
+    if "recovery" in proof:
+        if "artifact" in proof or "digest" in proof or _integer(proof.get("attempt"), "attempt") != 1:
+            raise ValueError("conflicting original published event selection")
+        return _RecoveredEvent(_integer(proof.get("run"), "run"), 1, _digest(proof["recovery"], "original event recovery digest"))
     digest = proof.get("digest")
     if not isinstance(digest, str):
         raise ValueError("invalid published event artifact SHA-256")
@@ -234,7 +326,8 @@ def _verify_published_candidate(
     from research_repo_tools.release_publishing import _release_assertions, check_release_source
     from research_repo_tools.release_staging import verify_published_inventory
 
-    data = _object(dict(proof), "published candidate proof", {"run", "attempt", "artifact", "digest", "transfer", "acquisition", "publication", "acceptance"})
+    fields = {"recovery"} if "recovery" in proof else {"artifact", "digest"}
+    data = _object(dict(proof), "published candidate proof", fields | {"run", "attempt", "transfer", "acquisition", "publication", "acceptance"})
     selection = _event_selection(data)
     transfer_sha256, acquisition, publication, acceptance = (_digest(data[key], key) for key in ("transfer", "acquisition", "publication", "acceptance"))
     package = native_policy.package
@@ -250,7 +343,11 @@ def _verify_published_candidate(
         raise ValueError("published candidate requires a benchmark asset and signed Cargo evidence for the configured crate and repository")
     read = partial(api, repository=target.repository)
     release = verify_published_inventory(config.root, target, transfer, transfer_sha256=transfer_sha256)
-    receipt, recheck_event = _receive_event(event_policy, target, selection, read)
+    receipt = None
+    if isinstance(selection, _RecoveredEvent):
+        recheck_event = _recheck_recovery(event_policy, target, selection, read)
+    else:
+        receipt, recheck_event = _receive_event(event_policy, target, selection, read)
     crate = f"{package}-{target.tag.removeprefix('v')}.crate"
     accepted_name, policy_name, benchmark_name = (
         _render_asset_name(name, package, target.tag) for name in (event_policy.acceptance_asset, event_policy.policy_asset, event_policy.benchmark_asset)
@@ -259,7 +356,9 @@ def _verify_published_candidate(
     names = {crate, accepted_name, policy_name, benchmark_name}
     if len(names) != 4 or not names <= digests.keys():
         raise ValueError("published candidate is missing distinct benchmark, policy, acceptance or crate assets")
-    if not (receipt.get("acceptance_sha256") == acceptance == digests[accepted_name] and receipt.get("crate_sha256") == digests[crate]):
+    if acceptance != digests[accepted_name] or (
+        receipt is not None and (receipt.get("acceptance_sha256") != acceptance or receipt.get("crate_sha256") != digests[crate])
+    ):
         raise ValueError("published event crate or acceptance differs from the reviewed assets")
     with tempfile.TemporaryDirectory(prefix="published-candidate-") as directory:
         work = Path(directory)
