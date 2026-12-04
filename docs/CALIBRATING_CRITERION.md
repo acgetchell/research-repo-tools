@@ -70,7 +70,8 @@ just templates criterion-calibration.rs --output benches/support/calibration.rs
 The adapter uses Criterion 0.8, Serde 1 with the `derive` feature, and
 `serde_json` 1. Declare them as dev-dependencies for the benchmark target.
 Apply the adapter after ordinary group settings and immediately before each
-case registration. Pass the full ID that Criterion prints with `--list`.
+case registration. The private module exposes a concrete `CalibrationError` that
+identifies the failing option or settings-file path. Pass the full ID that Criterion prints with `--list`.
 
 ```rust
 #[path = "support/calibration.rs"]

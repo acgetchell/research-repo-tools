@@ -25,6 +25,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from email.message import Message
 from pathlib import Path
+from subprocess import run as run_subprocess
 from typing import Any, override
 from unittest.mock import patch
 
@@ -1996,7 +1997,7 @@ class TestPythonDistributionEvidence(unittest.TestCase):
     def test_incomplete_native_gates_cannot_create_python_evidence(self):
         provider = Provider(PYTHON)
         provider.jobs[2]["conclusion"] = "failure"
-        with self.assertRaisesRegex(ValueError, "windows did not succeed"):
+        with self.assertRaisesRegex(ValueError, "windows: expected completed/success"):
             create_evidence_manifest(PYTHON, "1.2.3", COMMIT, 123, 2, provider.read, distributions=self.dist)
 
     def test_before_tagging_retained_bytes_and_approval_are_exact_with_optional_signatures(self):
@@ -2616,6 +2617,75 @@ class TestAuthenticatedDraftWorkflow(unittest.TestCase):
         with patch.dict(os.environ, {"GITHUB_RUN_ID": "999"}), self.assertRaises(ValueError):
             self.draft.prepare(executing_run_id=999)
         self.assertEqual(len(self.draft.provider.posts), 1)
+
+    def test_stage_after_lost_creation_response_in_a_new_controller(self):
+        draft = self.draft
+        root = draft.root
+        (root / "verified-handoff.json").write_bytes(draft.payload)
+        accepted = deterministic_json(json.loads(draft.payload)["selection"])
+        (root / "accepted.json").write_bytes(accepted)
+        draft.provider.response = OSError("lost creation response")
+        with self.assertRaises(DraftPreparationUnknownError):
+            draft.prepare()
+        self.assertEqual(len(draft.provider.posts), 1)
+        self.assertEqual(json.loads((draft.state / "draft-receipt.json").read_bytes())["state"], "pending")
+        (root / "release.json").write_bytes(deterministic_json(draft.provider.release))
+        with (draft.checkout / "pyproject.toml").open("ab") as project:
+            project.write(
+                b'\n[tool.research-repo-tools.publishing]\nregistry="pypi"\npackage="sample"\nrepository="example/package"\nrequired-checks=[{name="native", app-id=15368}]\n'
+            )
+        tooling = draft.checkout / "tooling"
+        tooling.mkdir()
+        (tooling / "release-evidence.toml").write_bytes(draft.configuration.read_bytes())
+        (tooling / "draft-receipt.toml").write_bytes(b"""schema=1
+repository="example/package"
+workflow=".github/workflows/prepare.yml"
+workflow-name="Prepare draft"
+[[jobs]]
+name="verify"
+steps=["Verify source"]
+[[jobs]]
+name="prepare"
+steps=["Prepare draft","Retain journal"]
+""")
+        driver = (
+            "import sys; from pathlib import Path; sys.path.insert(0,sys.argv[1]); "
+            "from tests.fixtures.release_evidence import stage_failed_writer; "
+            "sys.exit(stage_failed_writer(Path(sys.argv[2]),*sys.argv[3:]))"
+        )
+
+        def stage(*, run="101", release_id="91", error=None):
+            result = run_subprocess(
+                [sys.executable, "-I", "-X", "utf8", "-c", driver, str(Path(release_evidence.__file__).resolve().parents[2]), str(root), run, release_id],
+                capture_output=True,
+                timeout=60,
+            )
+            diagnostic = result.stderr.decode("utf-8")
+            self.assertEqual(result.returncode, int(error is not None), diagnostic)
+            if error:
+                self.assertIn(error, diagnostic)
+
+        (root / "accepted.json").write_bytes(b"{}")
+        stage(error="different native evidence selection")
+        (root / "accepted.json").write_bytes(accepted)
+        stage(run="102", error="unique original")
+        (draft.state / "producer.json").rename(root / "held-producer.json")
+        stage(error="artifact must contain exactly")
+        (root / "held-producer.json").rename(draft.state / "producer.json")
+        self.assertFalse((root / "staging/draft").exists())
+        stage()
+        transfer = (root / "staging/transfer.json").read_bytes()
+        self.assertEqual(json.loads(transfer)["assets"]["validation.json"]["id"], 411)
+        stage()
+        self.assertEqual((root / "staging/transfer.json").read_bytes(), transfer)
+        self.assertEqual(len(json.loads((root / "release.json").read_bytes())["assets"]), 1)
+        (root / "staging/draft/draft-receipt.json").write_bytes(b"{}")
+        stage(error="existing draft receipt conflicts")
+        with (root / "release.json").open("rb") as stream:
+            replaced = json.load(stream)
+        replaced["id"] = 92
+        (root / "release.json").write_bytes(deterministic_json(replaced))
+        stage(error="invalid tag or identity")
 
     def test_existing_matching_draft_retains_assets_and_captured_state_without_post(self):
         self.draft.provider.release = self.draft.provider.draft(assets=[{"id": 17, "name": "transfer.json", "size": 5, "state": "uploaded", "digest": None}])

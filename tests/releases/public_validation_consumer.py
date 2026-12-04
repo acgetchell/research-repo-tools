@@ -14,7 +14,17 @@ from typing import Any, cast
 from unittest.mock import patch
 
 from research_repo_tools import files
-from research_repo_tools.release_validation import ArtifactBackup, ValidationPolicy, api, download_artifact, gh, select_main_run, validate_jobs, validate_run
+from research_repo_tools.release_validation import (
+    ArtifactBackup,
+    ValidationPolicy,
+    api,
+    artifact_identity,
+    download_artifact,
+    gh,
+    select_main_run,
+    validate_jobs,
+    validate_run,
+)
 
 COMMIT = "a" * 40
 POLICY = ValidationPolicy("example/package", ".github/workflows/package.yml", "Package", (("build", ("Build",)), ("native", ("Install wheel and sdist",))))
@@ -39,6 +49,11 @@ def run():
 
 
 class TestValidationConsumer(unittest.TestCase):
+    def test_malformed_artifact_detail_has_a_provider_diagnostic(self):
+        for detail in (None, [], "unavailable"):
+            with self.subTest(detail=detail), self.assertRaisesRegex(ValueError, "artifact must be a JSON object"):
+                artifact_identity(detail, run(), "native-validation")
+
     def test_wait_rejects_malformed_status_before_sleeping(self):
         for status in (None, "", "unknown", "success", [], {}):
             with self.subTest(status=status):

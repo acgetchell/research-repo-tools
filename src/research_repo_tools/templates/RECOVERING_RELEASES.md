@@ -162,6 +162,11 @@ If a draft was staged before the handoff included `staged-content.sha256`, rerun
 just release-stage && just release-benchmarks "$TAG"
 ```
 
+If the original writer lost the creation response, confirm the original release ID independently from the creation or provider audit record.
+Use `just release-stage --recover-draft "$WRITER_RUN_ID" "$ORIGINAL_RELEASE_ID"`. Repeat both IDs at review and publication.
+The original verify job, handoff and writer journals must still be available. Stop if only a tag or an unauthenticated local receipt survives.
+[Original writer records and required gates](https://github.com/acgetchell/research-repo-tools/blob/main/docs/PREPARING_DRAFTS.md#stage-after-the-original-writer-lost-the-creation-response).
+
 When staging succeeds, use its draft URL or [inspect the retained draft](RELEASING.md#4-review-the-draft).
 
 Compare the original draft receipt and target ID with the mutable draft. Keep the staging journal, asset inputs, target and transfer together. On
@@ -222,11 +227,20 @@ Hold the operation if the ID, tag or assets differ.
 ## Recover registry approval and upload
 
 Inspect attempt 1 of the original **Verify published GitHub release** (`release.published`) run for the immutable release ID, tag and commit.
-Wait for the `published-release` job and its receipt artifact. If the job failed, the artifact is missing or expired, or its identity cannot be verified,
-stop before registry dispatch. Preserve the immutable release, event run ID and logs, asset IDs and reviewed transfer for maintainer reconciliation.
-A rerun produces a later attempt. Failed-dispatch recovery requires a verified attempt-one event receipt and an actual registry dispatch.
+A successful first attempt requires its original receipt artifact. If setup failed before the verification and receipt steps,
+a Cargo release with frozen benchmark and signed native acceptance can use the reviewed staging transfer to reconstruct the receipt.
+Reproduce the crate with the pinned Cargo toolchain from the exact checkout into `TARGET_DIR`, then authenticate the original run.
 
-Once the original receipt verifies, [open the registry run](RELEASING.md#6-open-the-run-and-approve-publishing)
+```bash
+cargo package --locked --no-verify --manifest-path "$MANIFEST" --package "$PACKAGE" --target-dir "$TARGET_DIR"
+just release-recover-event "$TAG" --run-id "$PUBLISHED_EVENT_RUN" --target-dir "$TARGET_DIR"
+```
+
+Keep the immutable release and hold dispatch if the provider cannot establish the original event, verification itself failed,
+or any reviewed asset, signed crate or frozen selection differs. Repeating recovery verifies the same records.
+A later workflow attempt supplies no independent approval.
+
+Once the receipt verifies, [open the registry run](RELEASING.md#6-open-the-run-and-approve-publishing)
 and inspect the protected workflow by its selected ID and attempt. For Cargo, compare the archive from the exact tag with the immutable
 release crate as described in the
 [Cargo publishing contract](https://github.com/acgetchell/research-repo-tools/blob/main/docs/publishing-api.md#cargo-publication-policy). If

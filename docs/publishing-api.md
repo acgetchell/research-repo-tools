@@ -277,6 +277,9 @@ For a publisher that also records a GitHub `release.published` event,
 `release evidence published-event EVENT_POLICY --target TARGET --run-id RUN
 --attempt 1 --artifact-id ID --artifact-digest sha256:HEX` authenticates the
 original run, its required hosted jobs and steps, and the exact downloaded receipt.
+If setup failed before verification on a Cargo benchmark release, `release workflow recover-event TAG --run-id RUN --target-dir DIR`
+uses the retained immutable release and original failed attempt. The dispatch verifier and protected publisher both authenticate its proof.
+[Recovery inputs and hold points](../src/research_repo_tools/templates/RECOVERING_RELEASES.md#recover-registry-approval-and-upload).
 Configure the producer using the same job/step declarations as native evidence.
 This policy matches the packaged Cargo workflow and the benchmark asset configured above.
 

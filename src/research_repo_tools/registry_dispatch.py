@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+from collections.abc import Callable
 from contextlib import nullcontext, redirect_stdout
 from dataclasses import asdict
 from functools import partial
@@ -20,7 +21,11 @@ from research_repo_tools.published_event import (
     PublishedEventPolicy,
     PublishedEventSelection,
     _event_selection,
+    _failed_event,
     _receive_event,
+    _recheck_recovery,
+    _RecoveredEvent,
+    _reproduced_bytes,
     _verify_published_candidate,
     verify_published_event,
 )
@@ -105,6 +110,7 @@ def _selection(policy: PublishedEventPolicy, target: ReleaseTarget) -> Published
         )
     artifact = matches[0]
     selected = _event_selection({"run": run, "attempt": attempt, "artifact": artifact.get("id"), "digest": artifact.get("digest")})
+    assert isinstance(selected, PublishedEventSelection)
     verify_published_event(policy, target, selected, read)
     return selected
 
@@ -457,7 +463,9 @@ def _current_dispatch(target: ReleaseTarget, run: dict[str, Any], mismatch: str)
     return current
 
 
-def _registry_inputs(root: Path, policy: PublishedEventPolicy, tag: str, state: Path, transfer: bytes, selected: PublishedEventSelection) -> dict[str, str]:
+def _registry_inputs(
+    root: Path, policy: PublishedEventPolicy, tag: str, state: Path, transfer: bytes, selected: PublishedEventSelection | _RecoveredEvent
+) -> dict[str, str]:
     proof = {**asdict(selected), "transfer": sha256(transfer)}
     if policy.benchmark_asset:
         owner = acquisition_directory(root, policy.validation.repository, tag)
@@ -477,6 +485,45 @@ def check_upload_capacity(settings: Config, target: ReleaseTarget, state: Path, 
     largest_id = 2**63 - 1
     event = PublishedEventSelection(largest_id, 1, largest_id, "sha256:" + "0" * 64)
     _require_dispatch_capacity(_registry_inputs(settings.root, _policy(settings, target.commit), target.tag, state, transfer, event))
+
+
+def recover_event(settings: Config, target: ReleaseTarget, state: Path, *, run: int, target_dir: Path) -> None:
+    """Reconstruct the original published event from provider records and the reviewed signed Cargo candidate."""
+    policy = _policy(settings, target.commit)
+    if _settings(settings).registry != "crates-io" or not policy.benchmark_asset:
+        raise ValueError("event recovery requires an immutable Cargo release with frozen benchmark and signed native acceptance")
+    transfer = _read(state / "transfer.json", 1024 * 1024)
+    verify_published_inventory(settings.root, target, transfer, transfer_sha256=_digest_file(state / "reviewed.sha256"))
+    selected, _ = _failed_event(policy, target, run, partial(api, repository=target.repository))
+
+    def reviewed_proof() -> str:
+        accepted = _object(parse_release_json(_read(state / "acceptance.json", 1024 * 1024)), "reviewed acceptance")
+        if deterministic_json(accepted.get("native")) != _read(state / "evidence" / "selection.json", 1024 * 1024):
+            raise ValueError("reviewed native selection differs from the frozen benchmark acceptance")
+        if sha256(transfer) != _digest_file(state / "reviewed.sha256") or _read(state / "transfer.json", 1024 * 1024) != transfer:
+            raise ValueError("reviewed staging transfer changed during event recovery")
+        return _registry_inputs(settings.root, policy, target.tag, state, transfer, selected)["proof"]
+
+    proof = reviewed_proof()
+    archive = _compare_crate(settings, target.tag, target_dir)
+    crate_sha256, recheck = _check_candidate(settings, policy, target, transfer, _object(parse_release_json(proof), "recovery proof"), archive)
+    path = state / "published-event.json"
+    if path.exists() and _read(path, 1024) != deterministic_json(asdict(selected)):
+        raise ValueError("recovery conflicts with the original published-event selection")
+    if reviewed_proof() != proof or sha256(_reproduced_bytes(archive)) != crate_sha256:
+        raise ValueError("reviewed evidence changed during event recovery")
+    recheck()
+    _retain(state / "recovered-event.json", proof.encode("utf-8"))
+    print(f"Authenticated original published event {run}, attempt 1, for release {target.release_id}.")
+
+
+def _check_candidate(
+    settings: Config, policy: PublishedEventPolicy, target: ReleaseTarget, transfer: bytes, proof: dict[str, Any], archive: Path
+) -> tuple[str, Callable[[], None]]:
+    from research_repo_tools.release_interfaces import load_evidence_policy
+
+    native = load_evidence_policy(settings.path(_configuration(settings, commit=target.commit).get("native-policy", "tooling/release-evidence.toml")))
+    return _verify_published_candidate(settings, policy, target, transfer, proof, native, reproduced_archive=archive, reproduced_tools=_tools(settings.root))
 
 
 def upload(settings: Config, target: ReleaseTarget, state: Path, *, failed_run: int | None = None) -> None:
@@ -519,19 +566,27 @@ def upload(settings: Config, target: ReleaseTarget, state: Path, *, failed_run: 
             if not isinstance(proof, str):
                 raise ValueError("missing published-event proof in the original dispatch request")
             selected = _event_selection(_object(parse_release_json(proof), "original published-event proof"))
-            event = _object(api(f"actions/runs/{selected.run}", repository=target.repository), "original published event")
-            if (
-                _integer(event.get("id"), "published run ID") != selected.run
-                or _integer(event.get("run_attempt"), "published run attempt") != selected.attempt
-                or (event.get("event"), event.get("status"), event.get("conclusion")) != ("release", "completed", "success")
-            ):
-                raise ValueError(f"reconcile the original published event run {selected.run} before approving {url}")
+            if isinstance(selected, _RecoveredEvent):
+                _recheck_recovery(policy, target, selected, partial(api, repository=target.repository))()
+            else:
+                verify_published_event(policy, target, selected, partial(api, repository=target.repository))
             print(f"Continue the existing registry deployment at {url}")
             return
     if failed_run is not None:
         _retryable(target, history, failed_run)
-    selected = _selection(policy, target)
-    inputs = _registry_inputs(settings.root, policy, target.tag, state, transfer, selected)
+    recovery = state / "recovered-event.json"
+    if recovery.exists():
+        original = _read(recovery, 1024 * 1024)
+        selected = _event_selection(_object(parse_release_json(original), "recovered event proof"))
+        if not isinstance(selected, _RecoveredEvent) or not policy.benchmark_asset or registry != "crates-io":
+            raise ValueError("invalid recovered Cargo event")
+        _recheck_recovery(policy, target, selected, partial(api, repository=target.repository))()
+        inputs = _registry_inputs(settings.root, policy, target.tag, state, transfer, selected)
+        if inputs["proof"].encode("utf-8") != original:
+            raise ValueError("reviewed evidence differs from the reconstructed event receipt")
+    else:
+        selected = _selection(policy, target)
+        inputs = _registry_inputs(settings.root, policy, target.tag, state, transfer, selected)
     _retain(state / "published-event.json", deterministic_json(asdict(selected)))
     _dispatch(
         settings, target, _registry_workflow(settings, target.commit), inputs, state / (f"dispatch-after-{failed_run}.json" if failed_run else "dispatch.json")
@@ -632,9 +687,11 @@ def _verify_hosted(settings: Config, args: argparse.Namespace) -> int | None:
     target = parse_release_target(deterministic_json(transfer_record.get("target")))
     if (publishing.repository, ref, commit, inputs["tag"]) != (target.repository, f"refs/tags/{target.tag}", target.commit, target.tag):
         raise ValueError("registry dispatch assertions differ from the release target")
-    fields = {"run", "attempt", "artifact", "digest", "transfer"}
+    raw = _object(parse_release_json(selected), "registry dispatch proof")
+    fields = {"run", "attempt", "transfer"}
+    fields.update({"recovery"} if "recovery" in raw else {"artifact", "digest"})
     fields.update(("acceptance", "acquisition", "publication") if policy.benchmark_asset else ("native",))
-    proof = _object(parse_release_json(selected), "registry dispatch proof", fields)
+    proof = _object(raw, "registry dispatch proof", fields)
     selection = _event_selection(proof)
     digest = _digest(proof.get("transfer"), "reviewed transfer digest")
     release = verify_published_inventory(settings.root, target, transfer, transfer_sha256=digest)
@@ -645,22 +702,12 @@ def _verify_hosted(settings: Config, args: argparse.Namespace) -> int | None:
         archive = _compare_crate(settings, target.tag, args.target_dir)
     files: dict[str, bytes] = {}
     if policy.benchmark_asset:
-        from research_repo_tools.release_interfaces import load_evidence_policy
-
         if archive is None:
             raise ValueError("benchmark candidate approval requires reproduced crate bytes")
-        native = load_evidence_policy(settings.path(_configuration(settings, commit=target.commit).get("native-policy", "tooling/release-evidence.toml")))
-        _, recheck_event = _verify_published_candidate(
-            settings,
-            policy,
-            target,
-            transfer,
-            proof,
-            native,
-            reproduced_archive=archive,
-            reproduced_tools=_tools(settings.root),
-        )
+        _, recheck_event = _check_candidate(settings, policy, target, transfer, proof, archive)
     else:
+        if isinstance(selection, _RecoveredEvent):
+            raise ValueError("event recovery requires the frozen Cargo candidate acceptance")
         _, recheck_event = _receive_event(
             policy,
             target,

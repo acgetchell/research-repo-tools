@@ -12,7 +12,8 @@ __all__ = ["PaperDate", "parse_source_date", "read_source_date"]
 
 _MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December")
 _DATE = re.compile(r"([A-Z][a-z]+) ([1-9]|[12][0-9]|3[01]), ([0-9]{4})")
-_COMMAND = re.compile(r"(?<!\\)\\date(?![A-Za-z])\s*\{([^{}]*)\}")
+_DATE_COMMAND = re.compile(r"(?<!\\)(?:\\\\)*\\date(?![A-Za-z])")
+_DATE_ARGUMENT = re.compile(r"\s*\{([^{}]*)\}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,11 +62,10 @@ def _uncomment(line: str) -> str:
 def parse_source_date(source: str) -> PaperDate:
     """Require one explicit uncommented date; this is not a general TeX parser."""
     source = "\n".join(_uncomment(line) for line in _physical_lines(source))
-    commands = list(re.finditer(r"(?<!\\)\\date(?![A-Za-z])", source))
-    matches = list(_COMMAND.finditer(source))
-    if len(commands) != 1 or len(matches) != 1:
+    commands = list(_DATE_COMMAND.finditer(source))
+    if len(commands) != 1 or (argument := _DATE_ARGUMENT.match(source, commands[0].end())) is None:
         raise ValueError(r"paper source must declare exactly one explicit \date{Month day, year}")
-    return PaperDate.from_raw(matches[0][1])
+    return PaperDate.from_raw(argument[1])
 
 
 def read_source_date(path: Path) -> PaperDate:

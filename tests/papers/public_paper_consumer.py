@@ -104,6 +104,14 @@ class TestDates(unittest.TestCase):
                 PaperDate("July 6, 2026", instant)
 
     def test_tex_escape_parity_and_read_failure(self) -> None:
+        command = r"\date{July 6, 2026}"
+        for pairs in (1, 2):
+            with self.subTest(pairs=pairs):
+                active = r"\\" * pairs + command
+                self.assertEqual(parse_source_date(active).raw, "July 6, 2026")
+                with self.assertRaisesRegex(ValueError, "exactly one"):
+                    parse_source_date(command + "\n" + active)
+                self.assertEqual(parse_source_date(command + "\n" + "\\" + active).raw, "July 6, 2026")
         self.assertEqual(parse_source_date(r"\% not a comment \date{July 6, 2026}").source_date_epoch, 1783296000)
         with self.assertRaises(ValueError):
             parse_source_date(r"\\% comment \date{July 6, 2026}")

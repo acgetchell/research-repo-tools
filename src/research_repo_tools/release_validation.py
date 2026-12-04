@@ -25,7 +25,7 @@ import time
 import tomllib
 import zipfile
 import zlib
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
 from email.parser import BytesParser
@@ -493,6 +493,8 @@ def _validate_jobs(
     jobs: list[dict[str, Any]],
     *,
     recovery: str,
+    job_conclusions: Mapping[str, str] | None = None,
+    step_conclusions: Mapping[tuple[str, str], str] | None = None,
 ) -> dict[str, int]:
     """Check each required job, runner, and step against the selected workflow attempt and return the verified job IDs."""
     result = {}
@@ -506,8 +508,9 @@ def _validate_jobs(
             _integer(job.get("run_attempt"), "job attempt"),
         ) != (run["id"], run["run_attempt"]):
             raise ValueError(f"{name} belongs to another run, attempt, ref or commit")
-        if job.get("status") != "completed" or job.get("conclusion") != "success":
-            raise ValueError(f"{name} did not succeed; {recovery}")
+        expected_job = (job_conclusions or {}).get(name, "success")
+        if job.get("status") != "completed" or job.get("conclusion") != expected_job:
+            raise ValueError(f"{name}: expected completed/{expected_job}; {recovery}")
         labels = dict(runner_labels).get(name)
         if labels is not None and (
             not isinstance(job.get("labels"), list)
@@ -520,15 +523,16 @@ def _validate_jobs(
             raise ValueError(f"{name} has malformed step evidence")
         for required in steps:
             found = [step for step in job.get("steps", []) if step.get("name") == required]
-            if len(found) != 1 or found[0].get("status") != "completed" or found[0].get("conclusion") != "success":
-                raise ValueError(f"{name} did not validate required step {required}; {recovery}")
+            expected_step = (step_conclusions or {}).get((name, required), "success")
+            if len(found) != 1 or found[0].get("status") != "completed" or found[0].get("conclusion") != expected_step:
+                raise ValueError(f"{name} did not validate required step {required}: expected completed/{expected_step}; {recovery}")
         result[name] = _integer(job.get("id"), "job ID")
     if len(set(result.values())) != len(result):
         raise ValueError("validation job IDs are not unique")
     return result
 
 
-def artifact_identity(data: dict[str, Any], run: dict[str, Any], name: str, *, max_bytes: int = MAX_BYTES) -> dict[str, Any]:
+def artifact_identity(data: object, run: dict[str, Any], name: str, *, max_bytes: int = MAX_BYTES) -> dict[str, Any]:
     """Bind an immutable artifact ID/digest to its exact repository/run/ref/SHA.
 
     GitHub does not report an artifact's attempt. Callers must use an
@@ -538,8 +542,9 @@ def artifact_identity(data: dict[str, Any], run: dict[str, Any], name: str, *, m
     return _artifact_identity(data, run, name, max_bytes=max_bytes, recovery=RECOVERY)
 
 
-def _artifact_identity(data: dict[str, Any], run: dict[str, Any], name: str, *, max_bytes: int, recovery: str) -> dict[str, Any]:
+def _artifact_identity(data: object, run: dict[str, Any], name: str, *, max_bytes: int, recovery: str) -> dict[str, Any]:
     _integer(max_bytes, "artifact byte limit")
+    data = _object(data, "artifact")
     identity = _object(data.get("workflow_run"), "artifact.workflow_run")
     if data.get("name") != name or data.get("expired") is not False:
         raise ValueError(f"missing, expired or mismatched {name}; {recovery}")

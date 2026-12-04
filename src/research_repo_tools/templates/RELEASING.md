@@ -152,6 +152,10 @@ If a benchmark workflow is configured, wait for its original verification job to
 Review and publication check that run and its retained dispatch inputs against the staged transfer.
 [Recover staging](RECOVERING_RELEASES.md#recover-staging).
 
+If the writer failed after creating the draft, confirm the original numeric release ID from the creation record.
+Run `just release-stage --recover-draft "$WRITER_RUN_ID" "$ORIGINAL_RELEASE_ID"` and pass the same option to review and publish.
+Stop if the original ID, tag-push verification handoff or writer journals cannot be authenticated.
+
 ### 4. Review the draft
 
 Open the draft URL printed by staging. Return to the same draft from the retained handoff with this read-only command.
@@ -189,6 +193,12 @@ required assets. For Python distribution evidence, set `destination = "undecided
 the immutable GitHub release. This completes GitHub-only publication.
 
 [Recover GitHub publication](RECOVERING_RELEASES.md#recover-github-publication).
+
+For a Cargo release with frozen benchmark and signed native acceptance, a setup failure before receipt upload can be recovered.
+Reproduce the original crate in the pinned Cargo target directory, then run
+`just release-recover-event "$TAG" --run-id "$PUBLISHED_EVENT_RUN" --target-dir "$TARGET_DIR"`.
+Continue after it authenticates the failed first attempt and immutable inventory.
+Stop if the original provider records or frozen acceptance are unavailable.
 
 ### 6. Open the run and approve publishing
 

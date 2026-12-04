@@ -58,7 +58,7 @@ Each cell contains:
 | `cell_type` | Existing string, or `null` when missing or not a string |
 | `id` | Existing string exactly as stored, or `null` when missing or not a string; never a generated ID |
 | `id_status` | `missing` if absent; `invalid` if not 1–64 ASCII letters/digits/underscores/hyphens; `duplicate` if a valid ID repeats an earlier cell; otherwise `existing` |
-| `source_lines` | Integer from joined source's `splitlines()` (`0` for empty source), or `null` if source is malformed |
+| `source_lines` | Physical lines in the joined source, delimited by LF, CRLF, or CR. Empty source counts as zero. Malformed source yields `null`. |
 | `output_count` | Array length for a code cell with array outputs; otherwise `null`; contents are never included |
 | `execution_count` | Existing nonnegative integer for code cells; otherwise `null`; missing/invalid code counts also receive a problem message |
 | `problems` | Array of human-readable repair messages |

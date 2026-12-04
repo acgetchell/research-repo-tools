@@ -203,6 +203,10 @@ release-notes tag:
 release-publish tag *args:
     {{ release_controller }} {{ release_tooling }}release workflow publish "$@" --approve
 
+# Recover the original failed published event using the reviewed Cargo candidate.
+release-recover-event tag +args:
+    {{ release_controller }} {{ release_tooling }}release workflow recover-event "$@"
+
 # Check the configured package's exact registry version without uploading.
 release-registry tag +args:
     uv run --locked --group dev research-repo-tools release registry "$@"
@@ -212,8 +216,8 @@ release-reuse commit +args:
     uv run --locked --group dev research-repo-tools release reuse "$@"
 
 # Compare the full draft inventory with the accepted files and freeze its digest.
-release-review tag:
-    {{ release_controller }} {{ release_tooling }}release workflow review "$1"
+release-review tag *args:
+    {{ release_controller }} {{ release_tooling }}release workflow review "$@"
 
 # Resolve, record, install or verify an independently selected release runtime.
 release-runtime +args:

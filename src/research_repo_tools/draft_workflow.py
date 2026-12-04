@@ -10,7 +10,7 @@ from typing import Any
 from research_repo_tools.changelog import notes
 from research_repo_tools.config import Config
 from research_repo_tools.evidence import _digest, _object, _string, deterministic_json
-from research_repo_tools.files import publish_directory, replace_many
+from research_repo_tools.files import _directory_target, publish_directory, replace_many
 from research_repo_tools.release_assets import ReleaseTarget, serialize_release_target
 from research_repo_tools.release_drafts import _Assertions, _prepare_release_draft, _regular_receipt, _require_draft
 from research_repo_tools.release_evidence import _run_identity, verify_release_evidence
@@ -20,6 +20,7 @@ from research_repo_tools.release_validation import (
     _artifact_identity,
     _executing_run,
     _integer,
+    _requirements,
     _validate_jobs,
     api,
     download_artifact,
@@ -287,3 +288,114 @@ def prepare_authenticated_draft(
 
         replace_many({output / "target.json": target_bytes}, verify=verify_target)
         return target
+
+
+def recover_stage_target(
+    config: Config, policy: TagPushPolicy, source: TagSource, native_policy: Path, selection: bytes, run_id: int, release_id: int, output: Path
+) -> ReleaseTarget:
+    """Authenticate a failed writer's retained intent against the independently confirmed original release ID."""
+    from research_repo_tools.release_assets import _observe_release_target, _release_matches
+
+    output = _directory_target(output)
+    _integer(run_id, "original writer run ID")
+    target = ReleaseTarget(policy.repository, source.tag, release_id, source.commit, source.tag)
+    read = partial(api, repository=policy.repository)
+    requirements = dict(policy.required_steps)
+    writer = requirements.get("prepare", ())
+    if policy.repository != _settings(config).repository or len(writer) < 2 or "verify" not in requirements:
+        raise ValueError("draft recovery requires the configured verify and prepare jobs, writer step and journal retention step")
+
+    def snapshot() -> dict[str, Any]:
+        workflow = _object(read(f"actions/workflows/{PurePosixPath(policy.workflow).name}"), "draft workflow")
+        if _discover(policy, source, workflow, read) != run_id:
+            raise ValueError("recovery requires the unique original tag-push run")
+        run = _current(policy, source, run_id, workflow, read, completed=False)
+        if (run.get("status"), run.get("conclusion")) != ("completed", "failure"):
+            raise ValueError("draft recovery requires a completed failed original writer")
+        jobs = _validate_jobs(
+            policy.required_steps,
+            policy.runner_labels,
+            run,
+            read_pages(read, f"actions/runs/{run_id}/attempts/1/jobs", "jobs"),
+            recovery="Inspect the original writer and journal retention steps.",
+            job_conclusions={"prepare": "failure"},
+            step_conclusions={("prepare", writer[0]): "failure"},
+        )
+        found = read_pages(read, f"actions/runs/{run_id}/artifacts", "artifacts")
+        artifacts = {}
+        for prefix in ("draft-handoff", "draft-state", policy.artifact_prefix):
+            name = f"{prefix}-{run_id}-1"
+            matches = [item for item in found if item.get("name") == name]
+            if len(matches) != 1:
+                raise ValueError(f"missing or ambiguous original {name} artifact")
+            listed = _artifact_identity(matches[0], run, name, max_bytes=3 * LIMIT, recovery="Restore the original writer records.")
+            current = _artifact_identity(
+                read(f"actions/artifacts/{listed['id']}"), run, name, max_bytes=3 * LIMIT, recovery="Restore the original writer records."
+            )
+            if current != listed:
+                raise ValueError("original writer artifact changed during recovery")
+            artifacts[prefix] = current
+        provenance = _workflow_source(policy, source, read)
+        current = _current(policy, source, run_id, workflow, read, completed=False)
+        if _run_identity(current) != _run_identity(run) or (current.get("status"), current.get("conclusion")) != ("completed", "failure"):
+            raise ValueError("original writer changed during recovery")
+        return {"run": _run_identity(run), "workflow": provenance, "jobs": jobs, "artifacts": artifacts}
+
+    before = snapshot()
+    artifacts = before["artifacts"]
+    with tempfile.TemporaryDirectory(prefix="original-draft-writer-") as temporary:
+        work = Path(temporary)
+        for prefix, names in (
+            ("draft-state", ("producer.json", "handoff.json", "draft-receipt.json")),
+            ("draft-handoff", ("handoff.json",)),
+            (policy.artifact_prefix, ("draft-receipt.json",)),
+        ):
+            download_artifact(policy.repository, artifacts[prefix], work / prefix, names, max_bytes=3 * LIMIT)
+        saved = work / "draft-state"
+        handoff = _read(saved / "handoff.json")
+        if handoff != _read(work / "draft-handoff/handoff.json"):
+            raise ValueError("retained handoff differs from the original verification artifact")
+        producer = _object(parse_release_json(_read(saved / "producer.json")), "original producer")
+        declaration = _object(
+            producer.get("policy"), "original handoff policy", {"repository", "workflow", "workflow_name", "required_steps", "runner_labels", "artifact_prefix"}
+        )
+        handoff_policy = TagPushPolicy(
+            policy.repository,
+            policy.workflow,
+            policy.workflow_name,
+            _requirements(declaration["required_steps"], "handoff verifier steps"),
+            "draft-handoff",
+            _requirements(declaration["runner_labels"], "handoff runner labels", unique_values=False),
+        )
+        if set(dict(handoff_policy.required_steps)) != {"verify"}:
+            raise ValueError("original producer differs from the tag-push verifier")
+        artifact = artifacts["draft-handoff"]
+        selected = DraftHandoffArtifact(run_id, 1, artifact["id"], artifact["digest"].removeprefix("sha256:"))
+        if _read(saved / "producer.json") != deterministic_json(_producer(handoff_policy, source, selected, read)):
+            raise ValueError("original producer record differs from the live handoff producer")
+        verified = plan_release_draft(config, native_policy, source, event="push", expected=handoff)
+        record = _object(parse_release_json(verified), "authenticated draft handoff")
+        if deterministic_json(record["selection"]) != selection:
+            raise ValueError("original draft used a different native evidence selection")
+        assertions = _Assertions(policy.repository, source.tag, source.commit, source.tag, _text_bytes(record["notes"], "draft notes"), selection)
+        journal = _read(saved / "draft-receipt.json")
+        if journal != _read(work / policy.artifact_prefix / "draft-receipt.json") or journal not in (assertions.record(None), assertions.record(release_id)):
+            raise ValueError("conflicting original draft journal, release ID, notes or evidence")
+    release = _observe_release_target(config.root, target, checkout=None, allow_published=True)
+    matches = _release_matches(config.root, target.repository, target.tag)
+    if len(matches) != 1 or matches[0].get("id") != release_id or release.body != record["notes"]:
+        raise ValueError("original release ID or notes differ from the reconciled draft")
+    if snapshot() != before:
+        raise ValueError("original writer records changed during reconciliation")
+    proof = deterministic_json({"schema": "research-repo-tools/reconciled-draft/v1", "target": asdict(target), "writer": before})
+    updates = {"selection.json": proof, "draft-receipt.json": assertions.record(release_id), "target.json": serialize_release_target(target)}
+    if output.exists():
+        if {item.name for item in output.iterdir()} != updates.keys() or any(_read(output / name) != data for name, data in updates.items()):
+            raise ValueError("existing draft receipt conflicts with the authenticated recovery")
+    else:
+        with publish_directory(output) as staging:
+            for name, data in updates.items():
+                (staging / name).write_bytes(data)
+            if output.exists():
+                raise ValueError("draft output appeared during recovery")
+    return target

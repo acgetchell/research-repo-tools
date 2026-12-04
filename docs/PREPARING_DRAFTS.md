@@ -394,3 +394,32 @@ configuration. Preserve original state artifacts and the explicit recovery path.
 The existing retrieve command still consumes the separate two-file receipt
 artifact; full writer recovery uses the four-file state artifact. Publication,
 benchmark acquisition and domain tests remain separate consumer operations.
+
+## Stage after the original writer lost the creation response
+
+Use the reviewed release checkout and the pre-tag native evidence handoff. Confirm the
+numeric release ID independently from the original creation or a trusted provider
+audit record. A draft found by tag or matching notes alone cannot establish this ID.
+Keep the tag serialized throughout recovery. Pass the confirmed ID and original tag-push
+run ID on every stage, review and publish invocation for this recovered draft.
+
+```sh
+just release-stage --recover-draft "$WRITER_RUN_ID" "$ORIGINAL_RELEASE_ID"
+just release-inspect "$TAG"
+just release-review "$TAG" --recover-draft "$WRITER_RUN_ID" "$ORIGINAL_RELEASE_ID"
+just release-publish "$TAG" --recover-draft "$WRITER_RUN_ID" "$ORIGINAL_RELEASE_ID"
+```
+
+Complete the usual staged benchmark checks before review. The original attempt must
+still be attempt one. Its verify job must have succeeded, its prepare job must have
+failed at the writer step, and its journal retention step must have succeeded.
+List the writer step first in that job's receipt-policy requirements. The command
+downloads the original draft-handoff, draft-state and receipt artifacts by provider
+ID and digest. It checks the producer, both copies of the journal, the exact notes,
+signed selection and live release before staging. The two writer artifacts must
+retain the pre-target journal from the interrupted creation. A pending journal
+requires the independent ID above. A captured journal must already contain that ID.
+
+Stop if any ID, original artifact, provider history, notes or signed selection is
+missing or conflicting. Keep all records for manual reconciliation. After a partial
+upload, repeat the same staging command to verify and reuse the original asset IDs.
