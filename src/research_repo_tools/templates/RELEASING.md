@@ -153,7 +153,8 @@ Review and publication check that run and its retained dispatch inputs against t
 [Recover staging](RECOVERING_RELEASES.md#recover-staging).
 
 If the writer failed after creating the draft, confirm the original numeric release ID from the creation record.
-Run `just release-stage --recover-draft "$WRITER_RUN_ID" "$ORIGINAL_RELEASE_ID"` and pass the same option to review and publish.
+Run `just release-stage --recover-draft "$WRITER_RUN_ID" "$ORIGINAL_RELEASE_ID" && just release-benchmarks "$TAG"`.
+Wait for any configured benchmark verification job to succeed and pass the same recovery option to review and publish.
 Stop if the original ID, tag-push verification handoff or writer journals cannot be authenticated.
 
 ### 4. Review the draft

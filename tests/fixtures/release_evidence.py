@@ -332,7 +332,10 @@ class WorkflowProvider(DraftProvider):
                 ],
             )
         )
-        for identifier, prefix, paths in ((302, "draft-state", list(state.iterdir())), (303, "draft-receipt", [state / "draft-receipt.json"])):
+        receipt_paths = [state / "draft-receipt.json"]
+        if (state / "target.json").exists():
+            receipt_paths.append(state / "target.json")
+        for identifier, prefix, paths in ((302, "draft-state", list(state.iterdir())), (303, "draft-receipt", receipt_paths)):
             stream = io.BytesIO()
             with zipfile.ZipFile(stream, "w") as archive:
                 for path in sorted(paths):

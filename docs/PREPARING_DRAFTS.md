@@ -405,20 +405,23 @@ run ID on every stage, review and publish invocation for this recovered draft.
 
 ```sh
 just release-stage --recover-draft "$WRITER_RUN_ID" "$ORIGINAL_RELEASE_ID"
+just release-benchmarks "$TAG"
 just release-inspect "$TAG"
 just release-review "$TAG" --recover-draft "$WRITER_RUN_ID" "$ORIGINAL_RELEASE_ID"
 just release-publish "$TAG" --recover-draft "$WRITER_RUN_ID" "$ORIGINAL_RELEASE_ID"
 ```
 
-Complete the usual staged benchmark checks before review. The original attempt must
-still be attempt one. Its verify job must have succeeded, its prepare job must have
-failed at the writer step, and its journal retention step must have succeeded.
+When a benchmark workflow is configured, wait for its verification job to succeed
+before review. The original writer run must still be on attempt one. Its verify
+job must have succeeded, its prepare job must have failed at the writer step,
+and its journal retention step must have succeeded.
 List the writer step first in that job's receipt-policy requirements. The command
 downloads the original draft-handoff, draft-state and receipt artifacts by provider
 ID and digest. It checks the producer, both copies of the journal, the exact notes,
-signed selection and live release before staging. The two writer artifacts must
-retain the pre-target journal from the interrupted creation. A pending journal
-requires the independent ID above. A captured journal must already contain that ID.
+signed selection and live release before staging. Both writer artifacts must retain
+the same journal. A pending journal requires the independent ID above. A captured
+journal must contain that ID. If the writer saved `target.json`, both artifacts
+must contain the same target matching the captured journal and independent ID.
 
 Stop if any ID, original artifact, provider history, notes or signed selection is
 missing or conflicting. Keep all records for manual reconciliation. After a partial

@@ -635,6 +635,7 @@ def download_artifact(
     destination: Path,
     names: tuple[str, ...],
     *,
+    optional_names: tuple[str, ...] = (),
     max_bytes: int = MAX_BYTES,
     max_expanded_bytes: int | None = None,
     backup: ArtifactBackup | None = None,
@@ -642,7 +643,8 @@ def download_artifact(
     """Retrieve one immutable ID, verify original ZIP digest, and extract flat files.
 
     Refuse links, directory entries, duplicates, aliases, extras and resource
-    excesses before creating the destination. Never call extractall on input.
+    excesses before creating the destination. Only the declared optional names
+    may be absent. Never call extractall on input.
     max_bytes bounds the ZIP; max_expanded_bytes defaults to that same limit.
     Retry transient HTTP transport failures at most twice for this immutable ID.
     A backup stores the exact ZIP in the private acceptance transaction. Replay
@@ -651,14 +653,15 @@ def download_artifact(
     _repository(repository)
     _integer(max_bytes, "artifact byte limit")
     expanded_limit = max_bytes if max_expanded_bytes is None else _integer(max_expanded_bytes, "expanded artifact byte limit")
+    allowed = names + optional_names
     if (
         not names
-        or len({name.casefold() for name in names}) != len(names)
+        or len({name.casefold() for name in allowed}) != len(allowed)
         or any(
             re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name) is None
             or name.endswith(".")
             or re.fullmatch(r"(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\..*)?", name, flags=re.IGNORECASE)
-            for name in names
+            for name in allowed
         )
     ):
         raise ValueError("expected artifact names must be distinct portable plain filenames")
@@ -678,8 +681,10 @@ def download_artifact(
         raise ValueError("downloaded artifact ZIP size or SHA-256 differs from immutable API identity")
     with zipfile.ZipFile(io.BytesIO(payload)) as archive:
         members = archive.infolist()
-        if len(members) != len(names) or {member.orig_filename for member in members} != set(names):
-            raise ValueError(f"artifact must contain exactly {names}")
+        found = {member.orig_filename for member in members}
+        if len(members) != len(found) or not set(names) <= found <= set(allowed):
+            optional = f" plus any of {optional_names}" if optional_names else ""
+            raise ValueError(f"artifact must contain exactly {names}{optional}")
         if any(member.is_dir() or member.flag_bits & 1 or stat.S_IFMT(member.external_attr >> 16) not in (0, stat.S_IFREG) for member in members):
             raise ValueError("artifact entries must be regular, unencrypted files")
         if any(member.file_size <= 0 for member in members) or sum(member.file_size for member in members) > expanded_limit:

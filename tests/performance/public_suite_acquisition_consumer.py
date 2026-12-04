@@ -4279,13 +4279,46 @@ sys.exit(status)
                 self.assertFalse(receipt_path.exists())
             with patch.dict(failed_job["steps"][1], conclusion="failure"), self.assertRaisesRegex(ValueError, "required step"):
                 recover()
+            with patch.dict(failed_job["steps"][0], conclusion="success"), self.assertRaisesRegex(ValueError, "missing failed setup"):
+                recover()
+            with patch.object(event, "artifacts", [event.artifact]), self.assertRaisesRegex(ValueError, "original receipt artifact conflicts"):
+                recover()
+            with patch.object(event, "workflow_text", b"on: {release: {types: [published]}}\n"), self.assertRaisesRegex(ValueError, "run-name bound"):
+                recover()
+            self.assertFalse(receipt_path.exists())
             native_record.write_bytes(b"{}")
             with self.assertRaisesRegex(ValueError, "native selection differs"):
                 recover()
             native_record.write_bytes(accepted_native)
             recover()
             frozen = receipt_path.read_bytes()
-            recover()
+            (owner / "draft").mkdir()
+            (owner / "draft/target.json").write_bytes(serialize_release_target(target))
+            (checkout / "Cargo.toml").write_bytes(f'[package]\nname="{native.package}"\nversion="{version}"\n'.encode())
+            with (
+                patch("research_repo_tools.release_workflow._state", return_value=owner),
+                patch("research_repo_tools.release_workflow.run_git_command", return_value=subprocess.CompletedProcess([], 0, target.commit, "")),
+                patch("research_repo_tools.release_workflow.require_release_checkout"),
+            ):
+                self.assertEqual(
+                    main(
+                        [
+                            "--config",
+                            str(owner / "pyproject.toml"),
+                            "--root",
+                            str(checkout),
+                            "release",
+                            "workflow",
+                            "recover-event",
+                            target.tag,
+                            "--run-id",
+                            "101",
+                            "--target-dir",
+                            str(owner),
+                        ]
+                    ),
+                    0,
+                )
             self.assertEqual(receipt_path.read_bytes(), frozen)
             recovered = json.loads(frozen)
             self.assertEqual((recovered["run"], recovered["attempt"]), (101, 1))
@@ -4302,6 +4335,8 @@ sys.exit(status)
                 self.assertEqual(send.call_args.args[3]["transfer"].encode(), transfer)
             for supplied, expected in (
                 (recovered, None),
+                ({**recovered, "artifact": 201}, "registry dispatch proof fields"),
+                ({**recovered, "attempt": 2}, "conflicting original published event selection"),
                 ({**recovered, "acquisition": "0" * 64}, "Step 1"),
                 ({**recovered, "recovery": "9" * 64}, "provider records"),
             ):

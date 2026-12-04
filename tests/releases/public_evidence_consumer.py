@@ -41,7 +41,7 @@ from research_repo_tools.evidence import deterministic_json
 from research_repo_tools.files import RecoveryError
 from research_repo_tools.process import run_git_bytes
 from research_repo_tools.registry import lookup_version, verify_published_distributions
-from research_repo_tools.release_assets import parse_release_target, require_release_checkout
+from research_repo_tools.release_assets import parse_release_target, require_release_checkout, serialize_release_target
 from research_repo_tools.release_drafts import DraftPreparationUnknownError, prepare_release_draft
 from research_repo_tools.release_evidence import (
     EvidencePolicy,
@@ -2618,17 +2618,12 @@ class TestAuthenticatedDraftWorkflow(unittest.TestCase):
             self.draft.prepare(executing_run_id=999)
         self.assertEqual(len(self.draft.provider.posts), 1)
 
-    def test_stage_after_lost_creation_response_in_a_new_controller(self):
+    def configure_stage_controller(self):
         draft = self.draft
         root = draft.root
         (root / "verified-handoff.json").write_bytes(draft.payload)
         accepted = deterministic_json(json.loads(draft.payload)["selection"])
         (root / "accepted.json").write_bytes(accepted)
-        draft.provider.response = OSError("lost creation response")
-        with self.assertRaises(DraftPreparationUnknownError):
-            draft.prepare()
-        self.assertEqual(len(draft.provider.posts), 1)
-        self.assertEqual(json.loads((draft.state / "draft-receipt.json").read_bytes())["state"], "pending")
         (root / "release.json").write_bytes(deterministic_json(draft.provider.release))
         with (draft.checkout / "pyproject.toml").open("ab") as project:
             project.write(
@@ -2648,23 +2643,36 @@ steps=["Verify source"]
 name="prepare"
 steps=["Prepare draft","Retain journal"]
 """)
+        return accepted
+
+    def stage_in_new_controller(self, *, run="101", release_id="91", error=None):
+        root = self.draft.root
         driver = (
             "import sys; from pathlib import Path; sys.path.insert(0,sys.argv[1]); "
             "from tests.fixtures.release_evidence import stage_failed_writer; "
             "sys.exit(stage_failed_writer(Path(sys.argv[2]),*sys.argv[3:]))"
         )
 
-        def stage(*, run="101", release_id="91", error=None):
-            result = run_subprocess(
-                [sys.executable, "-I", "-X", "utf8", "-c", driver, str(Path(release_evidence.__file__).resolve().parents[2]), str(root), run, release_id],
-                capture_output=True,
-                timeout=60,
-            )
-            diagnostic = result.stderr.decode("utf-8")
-            self.assertEqual(result.returncode, int(error is not None), diagnostic)
-            if error:
-                self.assertIn(error, diagnostic)
+        result = run_subprocess(
+            [sys.executable, "-I", "-X", "utf8", "-c", driver, str(Path(release_evidence.__file__).resolve().parents[2]), str(root), run, release_id],
+            capture_output=True,
+            timeout=60,
+        )
+        diagnostic = result.stderr.decode("utf-8")
+        self.assertEqual(result.returncode, int(error is not None), diagnostic)
+        if error:
+            self.assertIn(error, diagnostic)
 
+    def test_stage_after_lost_creation_response_in_a_new_controller(self):
+        draft = self.draft
+        root = draft.root
+        draft.provider.response = OSError("lost creation response")
+        with self.assertRaises(DraftPreparationUnknownError):
+            draft.prepare()
+        self.assertEqual(len(draft.provider.posts), 1)
+        self.assertEqual(json.loads((draft.state / "draft-receipt.json").read_bytes())["state"], "pending")
+        accepted = self.configure_stage_controller()
+        stage = self.stage_in_new_controller
         (root / "accepted.json").write_bytes(b"{}")
         stage(error="different native evidence selection")
         (root / "accepted.json").write_bytes(accepted)
@@ -2686,6 +2694,20 @@ steps=["Prepare draft","Retain journal"]
         replaced["id"] = 92
         (root / "release.json").write_bytes(deterministic_json(replaced))
         stage(error="invalid tag or identity")
+
+    def test_stage_after_writer_retained_a_captured_target(self):
+        draft = self.draft
+        target = draft.prepare()
+        self.configure_stage_controller()
+        retained_target = draft.state / "target.json"
+        captured = retained_target.read_bytes()
+        self.assertEqual(parse_release_target(captured), target)
+        retained_target.write_bytes(serialize_release_target(replace(target, release_id=target.release_id + 1)))
+        self.stage_in_new_controller(error="retained target differs")
+        self.assertFalse((draft.root / "staging/draft").exists())
+        retained_target.write_bytes(captured)
+        self.stage_in_new_controller()
+        self.assertEqual((draft.root / "staging/draft/target.json").read_bytes(), captured)
 
     def test_existing_matching_draft_retains_assets_and_captured_state_without_post(self):
         self.draft.provider.release = self.draft.provider.draft(assets=[{"id": 17, "name": "transfer.json", "size": 5, "state": "uploaded", "digest": None}])

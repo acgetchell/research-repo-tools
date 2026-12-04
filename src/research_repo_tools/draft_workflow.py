@@ -343,15 +343,20 @@ def recover_stage_target(
 
     before = snapshot()
     artifacts = before["artifacts"]
+    target_bytes = serialize_release_target(target)
     with tempfile.TemporaryDirectory(prefix="original-draft-writer-") as temporary:
         work = Path(temporary)
-        for prefix, names in (
-            ("draft-state", ("producer.json", "handoff.json", "draft-receipt.json")),
-            ("draft-handoff", ("handoff.json",)),
-            (policy.artifact_prefix, ("draft-receipt.json",)),
-        ):
-            download_artifact(policy.repository, artifacts[prefix], work / prefix, names, max_bytes=3 * LIMIT)
+        receipt = work / policy.artifact_prefix
+        download_artifact(
+            policy.repository, artifacts[policy.artifact_prefix], receipt, ("draft-receipt.json",), optional_names=("target.json",), max_bytes=3 * LIMIT
+        )
+        retained_target = receipt / "target.json"
+        target_names = ("target.json",) if retained_target.exists() else ()
         saved = work / "draft-state"
+        download_artifact(
+            policy.repository, artifacts["draft-state"], saved, ("producer.json", "handoff.json", "draft-receipt.json", *target_names), max_bytes=3 * LIMIT
+        )
+        download_artifact(policy.repository, artifacts["draft-handoff"], work / "draft-handoff", ("handoff.json",), max_bytes=LIMIT)
         handoff = _read(saved / "handoff.json")
         if handoff != _read(work / "draft-handoff/handoff.json"):
             raise ValueError("retained handoff differs from the original verification artifact")
@@ -379,8 +384,11 @@ def recover_stage_target(
             raise ValueError("original draft used a different native evidence selection")
         assertions = _Assertions(policy.repository, source.tag, source.commit, source.tag, _text_bytes(record["notes"], "draft notes"), selection)
         journal = _read(saved / "draft-receipt.json")
-        if journal != _read(work / policy.artifact_prefix / "draft-receipt.json") or journal not in (assertions.record(None), assertions.record(release_id)):
+        captured = assertions.record(release_id)
+        if journal != _read(receipt / "draft-receipt.json") or journal not in (assertions.record(None), captured):
             raise ValueError("conflicting original draft journal, release ID, notes or evidence")
+        if target_names and (journal != captured or _read(retained_target) != target_bytes or _read(saved / "target.json") != target_bytes):
+            raise ValueError("retained target differs from the captured journal or independently confirmed release")
     release = _observe_release_target(config.root, target, checkout=None, allow_published=True)
     matches = _release_matches(config.root, target.repository, target.tag)
     if len(matches) != 1 or matches[0].get("id") != release_id or release.body != record["notes"]:
@@ -388,7 +396,7 @@ def recover_stage_target(
     if snapshot() != before:
         raise ValueError("original writer records changed during reconciliation")
     proof = deterministic_json({"schema": "research-repo-tools/reconciled-draft/v1", "target": asdict(target), "writer": before})
-    updates = {"selection.json": proof, "draft-receipt.json": assertions.record(release_id), "target.json": serialize_release_target(target)}
+    updates = {"selection.json": proof, "draft-receipt.json": captured, "target.json": target_bytes}
     if output.exists():
         if {item.name for item in output.iterdir()} != updates.keys() or any(_read(output / name) != data for name, data in updates.items()):
             raise ValueError("existing draft receipt conflicts with the authenticated recovery")

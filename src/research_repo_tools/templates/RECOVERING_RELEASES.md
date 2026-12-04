@@ -163,7 +163,8 @@ just release-stage && just release-benchmarks "$TAG"
 ```
 
 If the original writer lost the creation response, confirm the original release ID independently from the creation or provider audit record.
-Use `just release-stage --recover-draft "$WRITER_RUN_ID" "$ORIGINAL_RELEASE_ID"`. Repeat both IDs at review and publication.
+Run `just release-stage --recover-draft "$WRITER_RUN_ID" "$ORIGINAL_RELEASE_ID" && just release-benchmarks "$TAG"`.
+Wait for any configured benchmark verification job to succeed. Repeat both IDs at review and publication.
 The original verify job, handoff and writer journals must still be available. Stop if only a tag or an unauthenticated local receipt survives.
 [Original writer records and required gates](https://github.com/acgetchell/research-repo-tools/blob/main/docs/PREPARING_DRAFTS.md#stage-after-the-original-writer-lost-the-creation-response).
 
