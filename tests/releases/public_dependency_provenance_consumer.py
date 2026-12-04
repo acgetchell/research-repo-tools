@@ -16,8 +16,10 @@ import unittest
 import urllib.error
 import venv
 import zipfile
-from importlib.metadata import distributions
+from importlib.machinery import PathFinder
+from importlib.metadata import PathDistribution
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, override
 from unittest.mock import patch
 
@@ -115,9 +117,8 @@ class TestDependencyProvenance(unittest.TestCase):
                 },
             ],
         }
-        self.enterContext(
-            patch.object(_dependency_probe, "distributions", side_effect=lambda **kwargs: distributions(**(kwargs or {"path": [str(self.installed)]})))
-        )
+        self.runtime_path = [str(self.installed)]
+        self.enterContext(patch.object(_dependency_probe, "sys", SimpleNamespace(path=self.runtime_path, meta_path=[PathFinder])))
         # Model the executing checker as belonging to this synthetic distribution.
         # A separate regression overrides this location to exercise source shadowing.
         self.enterContext(patch.object(dependency_provenance, "__file__", str(self.installed / "research_repo_tools/dependency_provenance.py")))
@@ -531,11 +532,32 @@ class TestDependencyProvenance(unittest.TestCase):
                     _dependency_probe.inspect_installation(PACKAGE, paths=paths)
 
     def test_selected_site_enforces_entry_limit_before_hashing(self):
-        with (
-            patch.object(_dependency_probe, "MAX_SITE_ENTRIES", 1),
-            self.assertRaisesRegex(ValueError, r"installed\.site_entries.*observed=2, limit=1"),
-        ):
-            _dependency_probe.inspect_installation(PACKAGE, paths=(self.installed,))
+        for paths in (None, (self.installed,)):
+            with (
+                self.subTest(paths=paths),
+                patch.object(_dependency_probe, "MAX_SITE_ENTRIES", 1),
+                self.assertRaisesRegex(ValueError, r"installed\.site_entries.*observed=2, limit=1"),
+            ):
+                _dependency_probe.inspect_installation(PACKAGE, paths=paths)
+
+    def test_runtime_zip_metadata_can_exclude_but_cannot_supply_selected_identity(self):
+        path = self.root / "helpers.zip"
+        self.runtime_path.append(str(path))
+        for prefix, name, allowed in (("helper-1", "helper", True), ("helper-1", PACKAGE, False), ("research_repo_tools-1", "helper", False)):
+            with self.subTest(prefix=prefix, name=name):
+                with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                    archive.writestr(f"{prefix}.dist-info/METADATA", f"Name: {name}\nVersion: 1\n")
+                if allowed:
+                    self.assertEqual(_dependency_probe.inspect_installation(PACKAGE)["version"], VERSION)
+                else:
+                    with self.assertRaisesRegex(ValueError, "requires filesystem distribution metadata"):
+                        _dependency_probe.inspect_installation(PACKAGE)
+
+    def test_runtime_finder_contributes_to_duplicate_identity_checks(self):
+        dist = PathDistribution(self.installed / DIST)
+        provider = SimpleNamespace(find_distributions=lambda _context: [dist])
+        with patch.object(_dependency_probe.sys, "meta_path", [PathFinder, provider]), self.assertRaisesRegex(ValueError, "found 2"):
+            _dependency_probe.inspect_installation(PACKAGE)
 
     def test_wheel_tag_expansion_is_bounded_before_selection(self):
         metadata = self.installed / DIST / "WHEEL"
@@ -641,6 +663,12 @@ class TestDependencyProvenance(unittest.TestCase):
                 with self.assertRaisesRegex(error, message):
                     download(stream, size=locked, limit=limit)
                 self.assertTrue(response.closed)
+
+        response = Response(payload)
+        response.headers = {"Content-Length": " \t10 \t"}
+        with tempfile.TemporaryFile() as stream, patch.object(_registry_requests._OPENER, "open", return_value=response):
+            download(stream, size=len(payload))
+            self.assertEqual(stream.read(), payload)
 
         response = Response(payload)
         lengths = http.client.HTTPMessage()

@@ -6,11 +6,14 @@ import hashlib
 import os
 import re
 import stat
-from collections.abc import Iterator
+import sys
+import zipfile
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from email.message import Message
 from email.parser import Parser
-from importlib.metadata import Distribution, MetadataNotFound, PathDistribution, distributions
+from importlib.machinery import PathFinder
+from importlib.metadata import Distribution, DistributionFinder, MetadataNotFound, PathDistribution
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from research_repo_tools._dependency_limits import (
@@ -24,12 +27,14 @@ from research_repo_tools._dependency_limits import (
     MAX_RECORD_ROWS,
     MAX_SITE_ENTRIES,
     MIB,
+    NATIVE_WHEEL,
     InstalledLimits,
     check_limit,
     count_inventory,
     count_work,
     verification_budget,
 )
+from research_repo_tools._wheel_archive import open_wheel
 
 # Legacy ceiling for runtime bundles and explicit byte-only calls.
 MAX_NATIVE_BYTES = MAX_BUFFERED_BYTES
@@ -65,7 +70,7 @@ def _read_metadata(directory: Path, leaf: str) -> bytes | None:
 def _metadata_headers(path: Path, *, allow_legacy_file: bool = False) -> Message:
     if path.is_dir():
         metadata = _read_metadata(path, "METADATA")
-        if metadata is None and path.suffix.lower() == ".egg-info":
+        if metadata is None and (path.suffix.lower() == ".egg-info" or path.name.upper() == "EGG-INFO"):
             metadata = _read_metadata(path, "PKG-INFO")
     elif allow_legacy_file and path.suffix.lower() == ".egg-info" and path.is_file():
         # Older installers wrote PKG-INFO directly into a single .egg-info file.
@@ -133,7 +138,7 @@ def _records(directory: Path, package: str) -> Iterator[PurePosixPath]:
                     raise ValueError(f"{package}: invalid installed RECORD row")
                 check_limit(package, "installed.path_bytes", len(row[0].encode("utf-8")), MAX_PATH_BYTES)
                 entry = PurePosixPath(row[0].replace(os.sep, "/"))
-                if entry.is_absolute() or PureWindowsPath(str(entry)).drive or "\\" in str(entry) or not entry.parts:
+                if "\x00" in row[0] or entry.is_absolute() or PureWindowsPath(str(entry)).drive or "\\" in str(entry) or not entry.parts:
                     raise ValueError(f"{package}: installed RECORD contains an unsafe path")
                 # Keep importlib's installed-files semantics. Missing wheel payloads
                 # still fail the archive comparison; absent paths cannot claim ownership.
@@ -190,8 +195,63 @@ def site_entries(site: Path) -> Iterator[os.DirEntry[str]]:
 def _site_distributions(paths: tuple[Path, ...]) -> Iterator[PathDistribution]:
     for site in paths:
         for entry in site_entries(site):
-            if entry.name.lower().endswith((".dist-info", ".egg-info")):
+            if entry.name.lower().endswith((".dist-info", ".egg-info")) or (site.suffix.lower() == ".egg" and entry.name.upper() == "EGG-INFO"):
                 yield PathDistribution(Path(entry.path))
+
+
+def _check_runtime_zip(site: Path, requested: str) -> None:
+    """Exclude unrelated ZIP identities before requiring a filesystem installation for the selected package."""
+    with site.open("rb") as stream:
+        if not zipfile.is_zipfile(stream):
+            return
+        with open_wheel(site.name, stream, NATIVE_WHEEL) as archive:
+            for member in archive.infolist():
+                root, sep, leaf = member.filename.partition("/")
+                egg = root.upper() == "EGG-INFO" and site.suffix.lower() == ".egg"
+                if not egg and not root.lower().endswith((".dist-info", ".egg-info")):
+                    continue
+                stem = site.stem if egg else PurePosixPath(root).stem
+                if _normalized(stem.partition("-")[0]) == requested:
+                    raise ValueError(f"{requested}: installed provenance requires filesystem distribution metadata ({site.name}/{root})")
+                legacy = egg or root.lower().endswith(".egg-info")
+                if member.is_dir() or not (leaf == "METADATA" or legacy and (leaf == "PKG-INFO" or not sep)):
+                    continue
+                check_limit(site.name, "installed.metadata_bytes", member.file_size, MIB)
+                with archive.open(member) as source:
+                    data = source.read(MIB + 1)
+                check_limit(site.name, "installed.metadata_bytes", len(data), MIB)
+                count_inventory(site.name, 0, len(data))
+                headers = Parser().parsestr(data.decode("utf-8"), headersonly=True)
+                if any(_normalized(value) == requested for value in headers.get_all("Name", [])):
+                    raise ValueError(f"{requested}: installed provenance requires filesystem distribution metadata ({site.name}/{root})")
+
+
+def _runtime_distributions(requested: str, search_path: Iterable[object]) -> Iterator[Distribution]:
+    # The default importlib finder lists a whole directory or ZIP before yielding.
+    # Use the same sys.path search roots with bounded discovery instead.
+    for entry in search_path:
+        if not isinstance(entry, (str, Path)):
+            continue
+        site = Path(entry)
+        count_work(requested, entries=1)
+        try:
+            mode = site.stat().st_mode
+        except FileNotFoundError, NotADirectoryError:
+            continue
+        if stat.S_ISDIR(mode):
+            yield from _site_distributions((site,))
+        elif stat.S_ISREG(mode):
+            _check_runtime_zip(site, requested)
+    # Keep contributions from trusted runtime finders visible to the same
+    # identity and filesystem checks; an opaque provider cannot establish proof.
+    for finder in sys.meta_path:
+        discover = getattr(finder, "find_distributions", None)
+        if finder is not PathFinder and discover is not None:
+            for dist in discover(DistributionFinder.Context()):
+                count_work(requested, entries=1)
+                if not isinstance(dist, Distribution):
+                    raise ValueError(f"{requested}: installed provenance requires filesystem distribution metadata")
+                yield dist
 
 
 @verification_budget()
@@ -285,12 +345,13 @@ def inspect_installation(
     name: str, *, paths: tuple[Path, ...] | None = None, limit: int | InstalledLimits = MAX_INSTALLED_BYTES, shared_files: frozenset[str] = frozenset()
 ) -> dict[str, object]:
     """Observe metadata and installed bytes without importing the selected package."""
-    candidates = distributions() if paths is None else _site_distributions(paths)
     requested = _normalized(name)
+    candidates = _runtime_distributions(requested, sys.path) if paths is None else _site_distributions(paths)
     matches = []
     for dist in candidates:
         directory = _metadata_path(dist)
-        claims_name = _normalized(directory.stem.partition("-")[0]) == requested
+        stem = directory.parent.stem if directory.name.upper() == "EGG-INFO" and directory.parent.suffix.lower() == ".egg" else directory.stem
+        claims_name = _normalized(stem.partition("-")[0]) == requested
         try:
             headers = _metadata_headers(directory, allow_legacy_file=True)
         except MetadataNotFound:

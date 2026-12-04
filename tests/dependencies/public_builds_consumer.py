@@ -650,6 +650,10 @@ class TestBuildPolicy(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "sample: invalid installed RECORD"):
                         distribution_inventory((site,))
 
+            (info / "RECORD").write_bytes(b"sample\x00.py,,\n")
+            with self.assertRaisesRegex(ValueError, "sample: installed RECORD contains an unsafe path"):
+                distribution_inventory((site,))
+
             for recorded in (b"", b"sha256=" + base64.urlsafe_b64encode(hashlib.sha256(b"old").digest()).rstrip(b"=")):
                 (info / "RECORD").write_bytes(b"sample.py," + recorded + b",3\n")
                 files = inspect_installation("sample", paths=(site,))["files"]

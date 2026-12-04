@@ -349,6 +349,7 @@ def download_wheel(
                 raise ValueError(f"{package}: ambiguous wheel Content-Length")
             declared = headers.get("Content-Length")
             if declared is not None:
+                declared = declared.strip(" \t")
                 if not declared.isascii() or not declared.isdecimal() or len(declared) > 20:
                     raise ValueError(f"{package}: invalid wheel Content-Length")
                 check_limit(package, "wheel.download_bytes", int(declared), limit)
