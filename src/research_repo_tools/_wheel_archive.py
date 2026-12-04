@@ -90,39 +90,46 @@ def preflight(package: str, stream: BinaryIO, limits: WheelLimits, deadline: flo
 
 
 @contextmanager
-def open_wheel(package: str, stream: BinaryIO, limits: WheelLimits, *, deadline: float | None = None) -> Iterator[zipfile.ZipFile]:
-    if deadline is None:
-        deadline = time.monotonic() + ARCHIVE_SECONDS
+def open_zip_index(package: str, stream: BinaryIO, limits: WheelLimits, deadline: float) -> Iterator[zipfile.ZipFile]:
+    """Open a bounded ZIP index on the same file descriptor that passed preflight."""
     preflight(package, stream, limits, deadline)
     check_deadline(package, deadline)
     try:
         with zipfile.ZipFile(stream) as archive:
-            members = archive.infolist()
-            check_limit(package, "wheel.expanded_bytes", sum(member.file_size for member in members), limits.expanded_bytes)
-            offsets = set()
-            prefix_bytes = 0
-            for member in members:
-                check_deadline(package, deadline)
-                if member.filename != member.orig_filename:
-                    raise ValueError(f"{package}: ambiguous archive path")
-                # ArchivePaths retains distinct ancestor spellings. Charge a conservative
-                # upper bound on their UTF-8 lengths before constructing those indexes.
-                prefix_bytes += len(member.filename.encode("utf-8")) * (member.filename.count("/") + 1)
-                check_limit(package, "wheel.path_prefix_bytes", prefix_bytes, 4 * limits.directory_bytes)
-                check_limit(package, "wheel.member_bytes", member.file_size, limits.member_bytes)
-                if member.compress_type not in {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED} or member.flag_bits & (1 | 32 | 64):
-                    raise ValueError(f"{package}: unsupported wheel compression or encryption")
-                kind = stat.S_IFMT(member.external_attr >> 16)
-                if kind == stat.S_IFLNK:
-                    raise ValueError("dependency wheels cannot contain symlinks")
-                if kind not in (0, stat.S_IFDIR if member.is_dir() else stat.S_IFREG):
-                    raise ValueError(f"{package}: wheel member has an unsupported file type")
-                if member.header_offset in offsets or member.is_dir() and member.file_size:
-                    raise ValueError(f"{package}: overlapping wheel members or nonempty directory")
-                offsets.add(member.header_offset)
             yield archive
     except (zipfile.BadZipFile, EOFError, NotImplementedError, zlib.error) as error:
         raise ValueError(f"{package}: invalid or unsupported wheel archive: {error}") from error
+
+
+@contextmanager
+def open_wheel(package: str, stream: BinaryIO, limits: WheelLimits, *, deadline: float | None = None) -> Iterator[zipfile.ZipFile]:
+    if deadline is None:
+        deadline = time.monotonic() + ARCHIVE_SECONDS
+    with open_zip_index(package, stream, limits, deadline) as archive:
+        members = archive.infolist()
+        check_limit(package, "wheel.expanded_bytes", sum(member.file_size for member in members), limits.expanded_bytes)
+        offsets = set()
+        prefix_bytes = 0
+        for member in members:
+            check_deadline(package, deadline)
+            if member.filename != member.orig_filename:
+                raise ValueError(f"{package}: ambiguous archive path")
+            # ArchivePaths retains distinct ancestor spellings. Charge a conservative
+            # upper bound on their UTF-8 lengths before constructing those indexes.
+            prefix_bytes += len(member.filename.encode("utf-8")) * (member.filename.count("/") + 1)
+            check_limit(package, "wheel.path_prefix_bytes", prefix_bytes, 4 * limits.directory_bytes)
+            check_limit(package, "wheel.member_bytes", member.file_size, limits.member_bytes)
+            if member.compress_type not in {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED} or member.flag_bits & (1 | 32 | 64):
+                raise ValueError(f"{package}: unsupported wheel compression or encryption")
+            kind = stat.S_IFMT(member.external_attr >> 16)
+            if kind == stat.S_IFLNK:
+                raise ValueError("dependency wheels cannot contain symlinks")
+            if kind not in (0, stat.S_IFDIR if member.is_dir() else stat.S_IFREG):
+                raise ValueError(f"{package}: wheel member has an unsupported file type")
+            if member.header_offset in offsets or member.is_dir() and member.file_size:
+                raise ValueError(f"{package}: overlapping wheel members or nonempty directory")
+            offsets.add(member.header_offset)
+        yield archive
 
 
 def member_digest(package: str, archive: zipfile.ZipFile, member: zipfile.ZipInfo, limits: WheelLimits, expanded_before: int, deadline: float) -> str:

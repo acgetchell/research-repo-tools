@@ -76,11 +76,12 @@ combined 128 GiB of declared expansion, installed reads and relocated file check
 and eight million visits to ZIP entries, site entries, package entries and installed
 files. Each later freshness pass starts with a fresh budget. Path indexing charges
 each ZIP name's UTF-8 length times its component count against four times the ZIP
-directory byte allowance. Each filesystem search root permits 100,000 entries. The executing runtime's search
-path uses the same bounded discovery. ZIP roots are inspected under the native
-archive limits to rule out a conflicting name. The selected distribution must
-have filesystem metadata. Each
-METADATA, WHEEL and direct_url.json file permits 1 MiB. A filename or set of WHEEL
+directory byte allowance. Each filesystem search root permits 100,000 entries.
+Each environment is searched once for all selected identities and searched again
+during freshness checks. Runtime ZIP roots use the native ZIP index limits.
+Only identity metadata is read from those roots, using stored or deflated members.
+The selected distribution must have filesystem metadata. Each METADATA, WHEEL
+and direct_url.json file permits 1 MiB. A filename or set of WHEEL
 Tag headers permits 4,096 expanded tags, including repeats. Bounds apply per process.
 Receipt-backed wheels retain the 256 MiB and 10,000-entry limits.
 

@@ -547,6 +547,7 @@ class TestDependencyProvenance(unittest.TestCase):
             with self.subTest(prefix=prefix, name=name):
                 with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
                     archive.writestr(f"{prefix}.dist-info/METADATA", f"Name: {name}\nVersion: 1\n")
+                    archive.writestr("helper/resources.bin", b"unrelated data", compress_type=zipfile.ZIP_BZIP2)
                 if allowed:
                     self.assertEqual(_dependency_probe.inspect_installation(PACKAGE)["version"], VERSION)
                 else:
@@ -829,6 +830,33 @@ class TestDependencyProvenance(unittest.TestCase):
         self.assertFalse(output.exists())
         self.assertFalse(github_output.exists())
         self.assertEqual(self.snapshot(), before)
+
+    def test_selected_packages_share_discovery_and_final_guard_rediscovers_identities(self):
+        helper = self.installed / "helper-1.dist-info"
+        helper.mkdir()
+        (helper / "METADATA").write_bytes(f"Name: helper\nVersion: {VERSION}\n".encode())
+        (helper / "RECORD").write_bytes(b"")
+        other = self.installed / "other.egg-info"
+        other.write_bytes(b"Name: other\nVersion: 1\n\n" + b"x" * 8000)
+        manifest = self.manifest.replace("dev=[", f'dev=["helper=={VERSION}",')
+        (self.root / "pyproject.toml").write_bytes(manifest.encode())
+        package = self.lock[self.lock.index("[[package]]") :].replace(PACKAGE, "helper").replace("research_repo_tools", "helper")
+        (self.root / "uv.lock").write_bytes((self.lock + package).encode())
+        with (
+            patch.object(_dependency_limits, "MAX_TOTAL_METADATA", 24000),
+            patch.object(dependency_provenance, "_policy_identities", return_value=()),
+            patch.object(dependency_provenance, "_published_wheel") as verify,
+        ):
+            identities = check_release_dependencies(self.root, packages=("helper",))
+            self.assertEqual({identity.name for identity in identities}, {"helper", PACKAGE})
+            self.assertEqual(verify.call_count, 2)
+
+            def add_claim(*_args):
+                other.write_bytes(b"Name: helper\nVersion: 1\n")
+
+            verify.side_effect = add_claim
+            with self.assertRaisesRegex(ValueError, "helper: expected exactly one installed distribution, found 2"):
+                check_release_dependencies(self.root, packages=("helper",))
 
     def test_changed_manifest_during_proof_is_rejected(self):
         def download(*_args, **_kwargs):

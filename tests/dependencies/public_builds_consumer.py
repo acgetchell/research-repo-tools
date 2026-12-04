@@ -466,7 +466,9 @@ class TestSourceBuilds(unittest.TestCase):
         scripts = environment / ("Scripts" if os.name == "nt" else "bin")
         with (
             patch.object(dependency_sources, "HttpSourceProvider", return_value=self.provider),
-            patch.object(dependency_provenance, "inspect_installation", side_effect=partial(inspect_installation, paths=(site,))),
+            patch.object(
+                dependency_provenance, "inspect_selected_installations", side_effect=partial(_dependency_probe.inspect_selected_installations, paths=(site,))
+            ),
             patch.object(dependency_provenance.sysconfig, "get_path", return_value=str(scripts)),
             patch.object(dependency_provenance, "_check_lock"),
             redirect_stdout(io.StringIO()) as output,

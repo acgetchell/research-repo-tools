@@ -7,8 +7,9 @@ import os
 import re
 import stat
 import sys
+import time
 import zipfile
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from email.message import Message
 from email.parser import Parser
@@ -17,6 +18,7 @@ from importlib.metadata import Distribution, DistributionFinder, MetadataNotFoun
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from research_repo_tools._dependency_limits import (
+    ARCHIVE_SECONDS,
     CHUNK_BYTES,
     MAX_BUFFERED_BYTES,
     MAX_INSTALLED_BYTES,
@@ -34,7 +36,7 @@ from research_repo_tools._dependency_limits import (
     count_work,
     verification_budget,
 )
-from research_repo_tools._wheel_archive import open_wheel
+from research_repo_tools._wheel_archive import check_deadline, open_zip_index
 
 # Legacy ceiling for runtime bundles and explicit byte-only calls.
 MAX_NATIVE_BYTES = MAX_BUFFERED_BYTES
@@ -199,41 +201,48 @@ def _site_distributions(paths: tuple[Path, ...]) -> Iterator[PathDistribution]:
                 yield PathDistribution(Path(entry.path))
 
 
-def _check_runtime_zip(site: Path, requested: str) -> None:
+def _check_runtime_zip(site: Path, requested: frozenset[str]) -> None:
     """Exclude unrelated ZIP identities before requiring a filesystem installation for the selected package."""
     with site.open("rb") as stream:
         if not zipfile.is_zipfile(stream):
             return
-        with open_wheel(site.name, stream, NATIVE_WHEEL) as archive:
+        deadline = time.monotonic() + ARCHIVE_SECONDS
+        with open_zip_index(site.name, stream, NATIVE_WHEEL, deadline) as archive:
             for member in archive.infolist():
+                check_deadline(site.name, deadline)
                 root, sep, leaf = member.filename.partition("/")
                 egg = root.upper() == "EGG-INFO" and site.suffix.lower() == ".egg"
                 if not egg and not root.lower().endswith((".dist-info", ".egg-info")):
                     continue
                 stem = site.stem if egg else PurePosixPath(root).stem
-                if _normalized(stem.partition("-")[0]) == requested:
-                    raise ValueError(f"{requested}: installed provenance requires filesystem distribution metadata ({site.name}/{root})")
+                candidate = _normalized(stem.partition("-")[0])
+                if candidate in requested:
+                    raise ValueError(f"{candidate}: installed provenance requires filesystem distribution metadata ({site.name}/{root})")
                 legacy = egg or root.lower().endswith(".egg-info")
                 if member.is_dir() or not (leaf == "METADATA" or legacy and (leaf == "PKG-INFO" or not sep)):
                     continue
+                if member.compress_type not in {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED} or member.flag_bits & (1 | 32 | 64):
+                    raise ValueError(f"{site.name}: unsupported compression or encryption for ZIP identity metadata: {member.filename}")
                 check_limit(site.name, "installed.metadata_bytes", member.file_size, MIB)
                 with archive.open(member) as source:
                     data = source.read(MIB + 1)
                 check_limit(site.name, "installed.metadata_bytes", len(data), MIB)
                 count_inventory(site.name, 0, len(data))
                 headers = Parser().parsestr(data.decode("utf-8"), headersonly=True)
-                if any(_normalized(value) == requested for value in headers.get_all("Name", [])):
-                    raise ValueError(f"{requested}: installed provenance requires filesystem distribution metadata ({site.name}/{root})")
+                for value in headers.get_all("Name", []):
+                    candidate = _normalized(value)
+                    if candidate in requested:
+                        raise ValueError(f"{candidate}: installed provenance requires filesystem distribution metadata ({site.name}/{root})")
 
 
-def _runtime_distributions(requested: str, search_path: Iterable[object]) -> Iterator[Distribution]:
+def _runtime_distributions(requested: frozenset[str], search_path: Iterable[object]) -> Iterator[Distribution]:
     # The default importlib finder lists a whole directory or ZIP before yielding.
     # Use the same sys.path search roots with bounded discovery instead.
     for entry in search_path:
         if not isinstance(entry, (str, Path)):
             continue
         site = Path(entry)
-        count_work(requested, entries=1)
+        count_work("runtime", entries=1)
         try:
             mode = site.stat().st_mode
         except FileNotFoundError, NotADirectoryError:
@@ -248,9 +257,9 @@ def _runtime_distributions(requested: str, search_path: Iterable[object]) -> Ite
         discover = getattr(finder, "find_distributions", None)
         if finder is not PathFinder and discover is not None:
             for dist in discover(DistributionFinder.Context()):
-                count_work(requested, entries=1)
+                count_work("runtime", entries=1)
                 if not isinstance(dist, Distribution):
-                    raise ValueError(f"{requested}: installed provenance requires filesystem distribution metadata")
+                    raise ValueError("runtime: installed provenance requires filesystem distribution metadata")
                 yield dist
 
 
@@ -340,37 +349,48 @@ def _hashes(dist: DistributionSnapshot, *, limit: int | InstalledLimits = MAX_IN
     return result
 
 
-@verification_budget()
 def inspect_installation(
     name: str, *, paths: tuple[Path, ...] | None = None, limit: int | InstalledLimits = MAX_INSTALLED_BYTES, shared_files: frozenset[str] = frozenset()
 ) -> dict[str, object]:
     """Observe metadata and installed bytes without importing the selected package."""
-    requested = _normalized(name)
+    return inspect_selected_installations({name: limit}, paths=paths, shared_files=shared_files)[name]
+
+
+@verification_budget()
+def inspect_selected_installations(
+    limits: Mapping[str, int | InstalledLimits], *, paths: tuple[Path, ...] | None = None, shared_files: frozenset[str] = frozenset()
+) -> dict[str, dict[str, object]]:
+    """Discover all selected identities together, then observe each package's live bytes."""
+    requested = frozenset(_normalized(name) for name in limits)
     candidates = _runtime_distributions(requested, sys.path) if paths is None else _site_distributions(paths)
-    matches = []
+    matches: dict[str, list[Distribution]] = {name: [] for name in requested}
     for dist in candidates:
         directory = _metadata_path(dist)
         stem = directory.parent.stem if directory.name.upper() == "EGG-INFO" and directory.parent.suffix.lower() == ".egg" else directory.stem
-        claims_name = _normalized(stem.partition("-")[0]) == requested
+        claims = {_normalized(stem.partition("-")[0])}
         try:
             headers = _metadata_headers(directory, allow_legacy_file=True)
         except MetadataNotFound:
-            if claims_name:
+            if claims & requested:
                 raise
             continue
-        # A mismatched directory name cannot hide a second distribution with
-        # the requested Name. Validate the entire identity only for candidates.
-        if claims_name or any(_normalized(value) == requested for value in headers.get_all("Name", [])):
-            matches.append(dist)
-    if len(matches) != 1:
-        raise ValueError(f"{name}: expected exactly one installed distribution, found {len(matches)}")
-    snapshot = DistributionSnapshot(matches[0])
-    if snapshot.name != requested:
-        raise ValueError(f"{name}: installed metadata does not identify the requested package")
-    observed = inspect_distribution(snapshot, limit=limit, shared_files=shared_files)
-    # Preserve the caller's spelling at the existing observation boundary.
-    observed["name"] = name
-    return observed
+        # Both the metadata directory and every Name header can claim an identity.
+        claims.update(_normalized(value) for value in headers.get_all("Name", []))
+        for identity in claims & requested:
+            matches[identity].append(dist)
+    result = {}
+    for name, limit in limits.items():
+        identity = _normalized(name)
+        candidates_for_name = matches[identity]
+        if len(candidates_for_name) != 1:
+            raise ValueError(f"{name}: expected exactly one installed distribution, found {len(candidates_for_name)}")
+        snapshot = DistributionSnapshot(candidates_for_name[0])
+        if snapshot.name != identity:
+            raise ValueError(f"{name}: installed metadata does not identify the requested package")
+        observed = inspect_distribution(snapshot, limit=limit, shared_files=shared_files)
+        observed["name"] = name
+        result[name] = observed
+    return result
 
 
 def inspect_distribution(
