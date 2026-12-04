@@ -7,6 +7,7 @@ import os
 import re
 import stat
 import sys
+import tempfile
 import time
 import zipfile
 from collections.abc import Iterable, Iterator, Mapping
@@ -17,7 +18,7 @@ from email.parser import Parser
 from importlib.machinery import PathFinder
 from importlib.metadata import Distribution, DistributionFinder, MetadataNotFound, PathDistribution
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import BinaryIO
+from typing import BinaryIO, cast
 
 from research_repo_tools._dependency_limits import (
     ARCHIVE_SECONDS,
@@ -138,8 +139,30 @@ def _valid_record_hash(field: str) -> bool:
     return size == 0 or len(digest) == size
 
 
+def _windows_record_spelling(site: Path, physical_site: Path, entry: PurePosixPath) -> PurePosixPath:
+    """Use the on-disk case only when every differently spelled component names the same object."""
+    try:
+        actual = (site / entry).resolve(strict=True).relative_to(physical_site)
+    except ValueError:
+        return entry
+    spelling = PurePosixPath(actual.as_posix())
+    if spelling == entry or PureWindowsPath(spelling) != PureWindowsPath(entry):
+        return entry
+    # Resolution may traverse a link. Never substitute a distinct link, junction,
+    # or file on a Windows directory that supports case-sensitive names.
+    declared = observed = site
+    for original, physical in zip(entry.parts, spelling.parts, strict=True):
+        declared /= original
+        observed /= physical
+        if original != physical and not os.path.samestat(declared.lstat(), observed.lstat()):
+            return entry
+    return spelling
+
+
 def _records(directory: Path, package: str) -> Iterator[PurePosixPath]:
     path = directory / "RECORD"
+    site = directory.parent
+    physical_site = site.resolve(strict=True) if os.name == "nt" else None
     with _open_regular(path, f"{package}: installed RECORD requires a regular file", missing=f"{package}: installed RECORD is missing") as stream:
         check_limit(package, "installed.record_bytes", os.fstat(stream.fileno()).st_size, MAX_RECORD_BYTES)
         total = row_size = 0
@@ -168,8 +191,8 @@ def _records(directory: Path, package: str) -> Iterator[PurePosixPath]:
                 # still fail the archive comparison; absent paths cannot claim ownership.
                 if (row[1] and not _valid_record_hash(row[1])) or (row[2] and not (row[2].isascii() and row[2].isdecimal())):
                     raise ValueError(f"{package}: invalid installed RECORD hash or size")
-                if (directory.parent / entry).exists():
-                    yield entry
+                if (site / entry).exists():
+                    yield _windows_record_spelling(site, physical_site, entry) if physical_site is not None and ".." not in entry.parts else entry
         except csv.Error as error:
             raise ValueError(f"{package}: invalid installed RECORD") from error
 
@@ -224,37 +247,57 @@ def _site_distributions(paths: tuple[Path, ...]) -> Iterator[PathDistribution]:
 
 
 def _check_runtime_zip(site: Path, requested: frozenset[str]) -> None:
-    """Exclude unrelated ZIP identities before requiring a filesystem installation for the selected package."""
-    with _open_regular(site, f"{site.name}: runtime ZIP requires a regular file") as stream:
-        if not zipfile.is_zipfile(stream):
+    """Inspect one stable copy of a live ZIP, keeping the private wheel download path separate."""
+    with _open_regular(site, f"{site.name}: runtime ZIP requires a regular file") as source:
+        if not zipfile.is_zipfile(source):
             return
         deadline = time.monotonic() + ARCHIVE_SECONDS
-        with open_zip_index(site.name, stream, NATIVE_WHEEL, deadline, allow_prefix=True) as archive:
-            for member in archive.infolist():
+        limit = NATIVE_WHEEL.download_bytes
+        check_limit(site.name, "runtime.zip_bytes", os.fstat(source.fileno()).st_size, limit)
+        source.seek(0)
+        with tempfile.TemporaryFile("w+b") as temporary:
+            snapshot = cast(BinaryIO, temporary)
+            copied = 0
+            while True:
                 check_deadline(site.name, deadline)
-                root, sep, leaf = member.filename.partition("/")
-                egg = root.upper() == "EGG-INFO" and site.suffix.lower() == ".egg"
-                if not egg and not root.lower().endswith((".dist-info", ".egg-info")):
-                    continue
-                stem = site.stem if egg else PurePosixPath(root).stem
-                candidate = _normalized(stem.partition("-")[0])
+                chunk = source.read(min(CHUNK_BYTES, limit - copied + 1))
+                if not chunk:
+                    break
+                copied += len(chunk)
+                check_limit(site.name, "runtime.zip_bytes", copied, limit)
+                count_work(site.name, content_bytes=len(chunk))
+                if snapshot.write(chunk) != len(chunk):
+                    raise OSError(f"{site.name}: short write to temporary runtime ZIP")
+            _check_zip_identities(site, requested, snapshot, deadline)
+
+
+def _check_zip_identities(site: Path, requested: frozenset[str], stream: BinaryIO, deadline: float) -> None:
+    with open_zip_index(site.name, stream, NATIVE_WHEEL, deadline, allow_prefix=True) as archive:
+        for member in archive.infolist():
+            check_deadline(site.name, deadline)
+            root, sep, leaf = member.filename.partition("/")
+            egg = root.upper() == "EGG-INFO" and site.suffix.lower() == ".egg"
+            if not egg and not root.lower().endswith((".dist-info", ".egg-info")):
+                continue
+            stem = site.stem if egg else PurePosixPath(root).stem
+            candidate = _normalized(stem.partition("-")[0])
+            if candidate in requested:
+                raise ValueError(f"{candidate}: installed provenance requires filesystem distribution metadata ({site.name}/{root})")
+            legacy = egg or root.lower().endswith(".egg-info")
+            if member.is_dir() or not (leaf == "METADATA" or legacy and (leaf == "PKG-INFO" or not sep)):
+                continue
+            if member.compress_type not in {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED} or member.flag_bits & (1 | 32 | 64):
+                raise ValueError(f"{site.name}: unsupported compression or encryption for ZIP identity metadata: {member.filename}")
+            check_limit(site.name, "installed.metadata_bytes", member.file_size, MIB)
+            with archive.open(member) as source:
+                data = source.read(MIB + 1)
+            check_limit(site.name, "installed.metadata_bytes", len(data), MIB)
+            count_inventory(site.name, 0, len(data))
+            headers = Parser().parsestr(data.decode("utf-8"), headersonly=True)
+            for value in headers.get_all("Name", []):
+                candidate = _normalized(value)
                 if candidate in requested:
                     raise ValueError(f"{candidate}: installed provenance requires filesystem distribution metadata ({site.name}/{root})")
-                legacy = egg or root.lower().endswith(".egg-info")
-                if member.is_dir() or not (leaf == "METADATA" or legacy and (leaf == "PKG-INFO" or not sep)):
-                    continue
-                if member.compress_type not in {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED} or member.flag_bits & (1 | 32 | 64):
-                    raise ValueError(f"{site.name}: unsupported compression or encryption for ZIP identity metadata: {member.filename}")
-                check_limit(site.name, "installed.metadata_bytes", member.file_size, MIB)
-                with archive.open(member) as source:
-                    data = source.read(MIB + 1)
-                check_limit(site.name, "installed.metadata_bytes", len(data), MIB)
-                count_inventory(site.name, 0, len(data))
-                headers = Parser().parsestr(data.decode("utf-8"), headersonly=True)
-                for value in headers.get_all("Name", []):
-                    candidate = _normalized(value)
-                    if candidate in requested:
-                        raise ValueError(f"{candidate}: installed provenance requires filesystem distribution metadata ({site.name}/{root})")
 
 
 def _runtime_distributions(requested: frozenset[str], search_path: Iterable[object]) -> Iterator[Distribution]:

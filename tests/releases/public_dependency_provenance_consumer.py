@@ -572,6 +572,40 @@ class TestDependencyProvenance(unittest.TestCase):
                     else:
                         self.assertEqual(_dependency_probe.inspect_installation(PACKAGE)["version"], VERSION)
 
+    def test_runtime_zip_snapshot_is_independent_of_its_live_source_and_charged(self):
+        path = self.root / "helpers.zip"
+        self.runtime_path.append(str(path))
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("helper-1.dist-info/METADATA", b"Name: helper\nVersion: 1\n")
+        original = path.read_bytes()
+        with patch.object(_dependency_limits, "MAX_TOTAL_CONTENT", len(original) - 1), self.assertRaisesRegex(ValueError, "verification.content_bytes"):
+            _dependency_probe.inspect_installation(PACKAGE)
+        inspect = _dependency_probe._check_zip_identities
+
+        def update_live(site, requested, stream, deadline):
+            # The reader must keep using its snapshot if the live ZIP is rewritten.
+            site.write_bytes(b"updated runtime archive")
+            stream.seek(0)
+            self.assertEqual(stream.read(len(original)), original)
+            return inspect(site, requested, stream, deadline)
+
+        with patch.object(_dependency_probe, "_check_zip_identities", side_effect=update_live), self.assertRaisesRegex(ValueError, "changed while reading"):
+            _dependency_probe.inspect_installation(PACKAGE)
+
+    def test_unreadable_runtime_directory_cannot_prove_a_unique_selected_identity(self):
+        hidden = self.root / "unreadable"
+        hidden.mkdir()
+        self.runtime_path.append(str(hidden))
+        scan = os.scandir
+
+        def unreadable(path):
+            if Path(path) == hidden:
+                raise PermissionError("cannot inspect runtime search root")
+            return scan(path)
+
+        with patch.object(os, "scandir", side_effect=unreadable), self.assertRaisesRegex(PermissionError, "cannot inspect runtime search root"):
+            _dependency_probe.inspect_installation(PACKAGE)
+
     def test_runtime_finder_contributes_to_duplicate_identity_checks(self):
         dist = PathDistribution(self.installed / DIST)
         provider = SimpleNamespace(find_distributions=lambda _context: [dist])

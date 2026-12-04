@@ -18,7 +18,7 @@ from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_st
 from dataclasses import FrozenInstanceError, replace
 from functools import partial
 from importlib.metadata import PathDistribution
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from typing import override
 from unittest.mock import Mock, patch
@@ -626,6 +626,37 @@ class TestBuildPolicy(unittest.TestCase):
             observed = inspect_distribution(snapshot)["files"]
             assert isinstance(observed, dict)
             self.assertEqual(observed["sample/resource.bin"], hashlib.sha256(PAYLOAD).hexdigest())
+
+    def test_windows_record_spelling_requires_one_native_file_identity(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            site = Path(temporary).resolve()
+            package = site / "sample"
+            package.mkdir()
+            actual = package / "resource.bin"
+            actual.write_bytes(PAYLOAD)
+            declared = PurePosixPath("sample/RESOURCE.BIN")
+            differently_cased = site / declared
+            if not differently_cased.exists():
+                os.link(actual, differently_cased)
+            self.assertTrue(actual.samefile(differently_cased))
+
+            # Model GetFinalPathNameByHandle on a case-insensitive volume.
+            with patch.object(Path, "resolve", return_value=actual):
+                self.assertEqual(_dependency_probe._windows_record_spelling(site, site, declared), PurePosixPath("sample/resource.bin"))
+                different = site / "other"
+                different.write_bytes(PAYLOAD)
+                lstat = Path.lstat
+                with patch.object(Path, "lstat", lambda path: lstat(different if str(path) == str(differently_cased) else path)):
+                    self.assertEqual(_dependency_probe._windows_record_spelling(site, site, declared), declared)
+
+            if os.name == "nt" and {p.name for p in package.iterdir()} == {"resource.bin"}:
+                info = site / "sample-1.dist-info"
+                info.mkdir()
+                (info / "METADATA").write_bytes(b"Name: sample\nVersion: 1\n")
+                (info / "RECORD").write_bytes(b"sample/RESOURCE.BIN,,\n")
+                files = inspect_installation("sample", paths=(site,), limit=InstalledLimits(3, 4096))["files"]
+                assert isinstance(files, dict)
+                self.assertEqual(set(files), {"sample/resource.bin", "sample-1.dist-info/METADATA", "sample-1.dist-info/RECORD"})
 
     def test_invalid_record_rows_fail_before_file_observation(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

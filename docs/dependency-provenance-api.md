@@ -89,7 +89,9 @@ files. Each later freshness pass starts with a fresh budget. Path indexing charg
 each ZIP name's UTF-8 length times its component count against four times the ZIP
 directory byte allowance. Each filesystem search root permits 100,000 entries.
 Each environment is searched once for all selected identities and searched again
-during freshness checks. Runtime ZIP roots use the native ZIP index limits.
+during freshness checks. Each runtime ZIP root is copied in bounded chunks to a
+private temporary file before index preflight. Its bytes count toward the total
+content budget. A root that cannot be inspected prevents verification.
 Only identity metadata is read from those roots, using stored or deflated members.
 The selected distribution must have filesystem metadata. Each METADATA, WHEEL
 and direct_url.json file permits 1 MiB. A filename or set of WHEEL
@@ -107,7 +109,8 @@ Package directories and the distribution’s own metadata directory are inventor
 omitted from RECORD. In complete-environment checks, shared namespace files are
 verified against their owning distributions. A local project's RECORD cannot exempt
 an addition under a published dependency's package root.
-Windows RECORD entries may use forward or backward slashes. Package directory
+Windows RECORD entries may use forward or backward slashes. Case variants of
+the same filesystem entry use its on-disk spelling. Package directory
 symlinks, Windows junctions, and unreadable subdirectories prevent verification.
 
 `prepare_dependency_builds(root)` rebuilds explicitly selected sdists using
