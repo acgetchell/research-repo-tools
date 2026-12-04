@@ -84,14 +84,6 @@ class _NoMatchingWheel(ValueError):
     """The lock has no published wheel with the installed tags."""
 
 
-class _TruncatedWheel(ValueError):
-    """Identify the affected wheel while retaining the original transport error."""
-
-    def __init__(self, name: str, transport_error: http.client.IncompleteRead) -> None:
-        super().__init__(f"{name}: published dependency wheel download was truncated ({transport_error})")
-        self.transport_error = transport_error
-
-
 def _table(value: object, context: str) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ValueError(f"{context} must be a table")
@@ -382,19 +374,16 @@ def _published_wheel(
         # wrapper. Keep the same handle open until all installations are checked.
         with tempfile.TemporaryFile("w+b") as temporary:
             stream = cast(BinaryIO, temporary)
-            try:
-                download_wheel(
-                    url,
-                    stream,
-                    package=name,
-                    size=size,
-                    digest=digest,
-                    limit=limits.download_bytes,
-                    custom_index=index is not None,
-                    timeout_seconds=limits.download_seconds,
-                )
-            except http.client.IncompleteRead as error:
-                raise _TruncatedWheel(name, error) from error
+            download_wheel(
+                url,
+                stream,
+                package=name,
+                size=size,
+                digest=digest,
+                limit=limits.download_bytes,
+                custom_index=index is not None,
+                timeout_seconds=limits.download_seconds,
+            )
             for observed in observations:
                 _verify_wheel_stream(name, stream, observed, scripts=scripts, limits=limits, relocated_checks=relocated_checks)
 
@@ -675,6 +664,9 @@ def _check_release_dependencies(root: Path, *, packages: tuple[str, ...] | None)
             f"release dependency provenance: {error}. Retry the read-only dependency check with the same checkout and pins. "
             "For CI evidence, retain the independently selected commit, run and attempt."
         ) from error
+    except http.client.IncompleteRead as error:
+        raise TransientRegistryError(
+            "release dependency provenance: truncated response body. Retry the read-only dependency check with the same checkout and pins."
+        ) from error
     except (ValueError, OSError, TypeError, subprocess.SubprocessError, zipfile.BadZipFile, http.client.HTTPException) as error:
-        cause = error.transport_error if isinstance(error, _TruncatedWheel) else error
-        raise ValueError(f"release dependency provenance: {error}. {RECOVERY}") from cause
+        raise ValueError(f"release dependency provenance: {error}. {RECOVERY}") from error

@@ -55,6 +55,17 @@ ZIP directory. The verifier streams stored or deflated members and hashes instal
 files, including relocated scripts and data. Matching installations reuse the same
 authenticated artifact. Temporary disk usage is at most one compressed wheel per verifier.
 
+An interrupted public GET retries within the original deadline and three-attempt
+limit. Metadata starts over. For a partial wheel with a strong ETag, the retry
+requests the missing suffix with Range and If-Range. The returned range must
+start at the retained byte count and agree with any known total size.
+A matching partial response appends to the spool. A full response replaces it.
+A refused range can use the remaining attempt for a full GET. Weak or missing
+validators also require a full GET. All received body bytes count toward the
+download budget, including discarded prefixes. Every completed spool must match
+the locked digest. A complete response with the wrong lock size or hash fails
+immediately. On transport exhaustion, retry verification with the same pins.
+
 | Resource per package | Selected tool | Published native environment wheel |
 | --- | ---: | ---: |
 | Download | 32 MiB | 4 GiB |

@@ -20,7 +20,7 @@ from importlib.machinery import PathFinder
 from importlib.metadata import PathDistribution
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, override
+from typing import Any, BinaryIO, cast, override
 from unittest.mock import patch
 
 from research_repo_tools import (
@@ -673,7 +673,7 @@ class TestDependencyProvenance(unittest.TestCase):
             (payload, "invalid", None, 10, ValueError, "invalid wheel Content-Length"),
             (payload, "9", None, 10, ValueError, "received=10, expected at most 9"),
             (payload, "9", 10, 10, ValueError, "Content-Length=9, expected=10"),
-            (payload[:-1], "10", 10, 10, http.client.IncompleteRead, "IncompleteRead"),
+            (payload[:-1], "10", 10, 10, registry.TransientRegistryError, "configured-index wheel download was truncated at 9 bytes"),
             (payload[:-1], None, 10, 10, ValueError, "received=9, expected=10"),
         ):
             response = Response(body)
@@ -732,6 +732,88 @@ class TestDependencyProvenance(unittest.TestCase):
                 download(stream, custom_index=False)
             get.assert_called_once()
 
+    def test_public_wheel_recovers_only_authenticated_ranges_within_one_budget(self):
+        payload = b"0123456789"
+        url = FILE_URL + WHEEL
+        tag = '"v1"'
+
+        def response(body, status=200, **headers):
+            item = Response(body)
+            item.status = status
+            item.headers = headers
+            return item
+
+        def full(body):
+            return response(body, **{"ETag": tag, "Content-Length": "10"})
+
+        def suffix(body, extent, **headers):
+            return response(body, status=206, **{"Content-Range": extent, **headers})
+
+        def run(parts, expected_requests, *, expected_error=None, budget=10, locked_size=10):
+            with (
+                self.subTest(parts=[item.status for item in parts], error=expected_error),
+                tempfile.TemporaryFile() as spool,
+                _dependency_limits.verification_budget(),
+                patch.object(_dependency_limits, "MAX_TOTAL_DOWNLOAD", budget),
+                patch.object(_registry_requests.time, "sleep"),
+                patch.object(_registry_requests._OPENER, "open", side_effect=parts) as get,
+            ):
+
+                def download():
+                    _registry_requests.download_wheel(
+                        url, cast(BinaryIO, spool), package=PACKAGE, size=locked_size, digest=hashlib.sha256(payload).hexdigest(), limit=10, custom_index=False
+                    )
+
+                if expected_error is None:
+                    download()
+                    self.assertEqual(spool.read(), payload)
+                else:
+                    with self.assertRaisesRegex(ValueError, expected_error):
+                        download()
+                actual = []
+                for call in get.call_args_list:
+                    request = call.args[0]
+                    self.assertEqual(request.full_url, url)
+                    actual.append((request.get_header("Range"), request.get_header("If-range")))
+                self.assertEqual(actual, [(None, None) if offset is None else (f"bytes={offset}-", tag) for offset in expected_requests])
+                self.assertTrue(all(item.closed for item in parts))
+
+        run([full(payload[:3]), suffix(payload[3:6], "bytes 3-9/10"), suffix(payload[6:], "bytes 6-9/10")], [None, 3, 6])
+        run([full(payload[:3]), full(payload)], [None, 3], budget=13)
+        run([full(payload[:3]), full(payload)], [None, 3], expected_error="verification.download_bytes", budget=12)
+        run([response(payload[:3], **{"Content-Length": "10", "ETag": 'W/"weak"'}), full(payload)], [None, None], budget=13)
+        unknown = response(b"", ETag=tag)
+        with patch.object(unknown, "read1", side_effect=[payload[:3], http.client.IncompleteRead(b"", 1)]):
+            run([unknown, suffix(payload[3:], "bytes 3-9/10")], [None, 3], locked_size=None)
+
+        run([full(payload[:3]), suffix(payload[3:], "bytes 3-9/11")], [None, 3], expected_error="wheel.download_bytes")
+        run([response(payload[:3])], [None], expected_error="received=3, expected=10")
+        for extent in ("bytes 2-8/10", "bytes */10"):
+            run([full(payload[:3]), suffix(payload[3:], extent)], [None, 3], expected_error="range or validator|invalid wheel Content-Range")
+        run([full(payload[:3]), suffix(payload[3:], "bytes 3-9/10", ETag='"v2"')], [None, 3], expected_error="range or validator")
+        run([full(payload[:3]), suffix(b"changed", "bytes 3-9/10")], [None, 3], expected_error="SHA-256")
+        run([full(payload[:3]), suffix(payload[3:], "bytes 3-9/10", **{"Content-Length": "8"})], [None, 3], expected_error="Content-Length differs")
+        run([suffix(payload, "bytes 0-9/10")], [None], expected_error="unexpected status")
+
+    def test_refused_range_uses_remaining_attempt_for_a_full_download(self):
+        payload = b"0123456789"
+        url = FILE_URL + WHEEL
+        first, last = Response(payload[:3]), Response(payload)
+        first.headers = {"Content-Length": "10", "ETag": '"v1"'}
+        error_body = io.BytesIO()
+        refusal = urllib.error.HTTPError(url, 416, "Range Not Satisfiable", http.client.HTTPMessage(), error_body)
+        with (
+            tempfile.TemporaryFile() as spool,
+            patch.object(_registry_requests._OPENER, "open", side_effect=[first, refusal, last]) as get,
+            patch.object(_registry_requests.time, "sleep"),
+        ):
+            _registry_requests.download_wheel(
+                url, cast(BinaryIO, spool), package=PACKAGE, size=10, digest=hashlib.sha256(payload).hexdigest(), limit=10, custom_index=False
+            )
+            self.assertEqual(spool.read(), payload)
+            self.assertEqual([call.args[0].get_header("Range") for call in get.call_args_list], [None, "bytes=3-", None])
+        self.assertTrue(first.closed and last.closed and error_body.closed)
+
     def test_native_download_keeps_its_deadline_and_classifies_header_timeouts(self):
         payload = b"wheel"
         budgets = []
@@ -776,20 +858,19 @@ class TestDependencyProvenance(unittest.TestCase):
             check_release_dependencies(self.root)
         self.network.assert_not_called()
 
-    def test_truncated_registry_responses_preserve_recovery_and_cli_errors(self):
+    def test_truncated_registry_responses_recommend_retrying_the_same_pins(self):
         before = self.snapshot()
         for stage in ("metadata", "wheel"):
             failure = http.client.IncompleteRead(b"partial", 42)
             self.network.side_effect = failure if stage == "metadata" else None
-            with self.subTest(stage=stage), patch.object(Response, "read1", side_effect=failure):
-                with self.assertRaisesRegex(ValueError, "resolve and sync uv.lock") as caught:
+            with self.subTest(stage=stage), patch.object(Response, "read1", side_effect=failure), patch.object(_registry_requests.time, "sleep"):
+                with self.assertRaisesRegex(registry.TransientRegistryError, "same checkout and pins") as caught:
                     check_release_dependencies(self.root)
-                self.assertIs(caught.exception.__cause__, failure)
+                self.assertIn("truncated response body", str(caught.exception))
                 with contextlib.redirect_stderr(io.StringIO()) as errors:
                     self.assertEqual(cli.main(["--root", str(self.root), "release", "dependencies"]), 1)
-                self.assertIn("resolve and sync uv.lock", errors.getvalue())
-                if stage == "wheel":
-                    self.assertIn("research-repo-tools: published dependency wheel download was truncated", errors.getvalue())
+                self.assertIn("same checkout and pins", errors.getvalue())
+                self.assertNotIn("resolve and sync", errors.getvalue())
                 self.assertNotIn("Traceback", errors.getvalue())
         self.assertEqual(self.snapshot(), before)
 

@@ -152,7 +152,9 @@ tooling wheels. Published wheels in the complete dependency environment use the
 native verification profile and its separate 30-minute download deadline. For
 example, run `RRT_REGISTRY_TIMEOUT_SECONDS=180 just release-verify "$TAG"` to
 retry a delayed verification of the same candidate.
-`TransientRegistryError` identifies exhausted transient retries, and
+Truncated public responses share the same retry budget. Metadata restarts on a
+new response. Wheel verification can resume a validated range before checking
+the complete digest. `TransientRegistryError` identifies exhausted transient retries, and
 `RegistryVersion.checksum` exposes the crates.io archive
 checksum for a present version. Release dependency verification recommends
 retrying the read-only check with the same pins and retaining the original CI

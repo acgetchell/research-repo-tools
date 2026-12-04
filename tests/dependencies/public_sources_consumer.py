@@ -2735,10 +2735,11 @@ class TestSourceWorkflows(unittest.TestCase):
         with (
             patch.object(registry, "_json", return_value=json.loads(self.provider.responses[PYTHON_API])),
             patch.object(_registry_requests._OPENER, "open", side_effect=http.client.IncompleteRead(payload[:-1], 1)) as opener,
-            self.assertRaisesRegex(ValueError, "sample-pkg: published dependency wheel download was truncated"),
+            patch.object(_registry_requests.time, "sleep"),
+            self.assertRaisesRegex(registry.TransientRegistryError, "sample-pkg: .*truncated response body"),
         ):
             dependency_artifacts.verify_python_environment(graph)
-        opener.assert_called_once()
+        self.assertEqual(opener.call_count, 3)
 
         with (
             patch.object(registry, "_json", return_value=json.loads(self.provider.responses[PYTHON_API])) as metadata,

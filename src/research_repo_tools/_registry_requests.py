@@ -5,6 +5,7 @@ import http.client
 import io
 import math
 import os
+import re
 import socket
 import threading
 import time
@@ -259,12 +260,17 @@ def read_custom_index(url: str, *, limit: int, metadata: bool, metadata_accept: 
         request = urllib.request.Request(
             url, headers={"Accept": metadata_accept, "User-Agent": "research-repo-tools (https://github.com/acgetchell/research-repo-tools)"}
         )
-    with closing_http_errors(), _OPENER.open(request, timeout=15 if metadata else 30) as response:
-        payload = cast(http.client.HTTPResponse, response).read(limit + 1)
-        if response.status != 200 or response.url != url:
-            subject = "registry" if metadata else "published distribution"
-            raise RegistryLookupError(f"{subject} returned an unexpected status or redirect")
-        return payload
+    subject = "registry" if metadata else "published distribution"
+    try:
+        with closing_http_errors(), _OPENER.open(request, timeout=15 if metadata else 30) as response:
+            if response.status != 200 or response.url != url:
+                raise RegistryLookupError(f"{subject} returned an unexpected status or redirect")
+            payload = cast(http.client.HTTPResponse, response).read(limit + 1)
+            if len(payload) <= limit and (missing := getattr(response, "length", None)):
+                raise http.client.IncompleteRead(b"", missing)
+            return payload
+    except http.client.IncompleteRead as error:
+        raise TransientRegistryError(f"configured-index {subject} response was truncated; retry verification") from error
 
 
 def _retry_after(value: str | None) -> float:
@@ -280,15 +286,21 @@ def _retry_after(value: str | None) -> float:
 
 
 @contextmanager
-def _response(url: str, timeout: float, remaining: Callable[[], float], *, accept: str = "application/json") -> Iterator[http.client.HTTPResponse]:
-    request = urllib.request.Request(url, headers={"Accept": accept, "User-Agent": "research-repo-tools"})
+def _response(
+    url: str, timeout: float, remaining: Callable[[], float], *, accept: str = "application/json", resume: tuple[int, str] | None = None
+) -> Iterator[http.client.HTTPResponse]:
+    headers = {"Accept": accept, "Accept-Encoding": "identity", "User-Agent": "research-repo-tools"}
+    if resume is not None:
+        offset, validator = resume
+        headers.update({"Range": f"bytes={offset}-", "If-Range": validator})
+    request = urllib.request.Request(url, headers=headers)
     token = _remaining.set(remaining)
     try:
         response = _OPENER.open(request, timeout=timeout)
     finally:
         _remaining.reset(token)
     with response:
-        if response.status != 200 or response.url != url:
+        if response.url != url or not (response.status == 200 or resume is not None and response.status == 206):
             raise ValueError("registry returned an unexpected status or redirect")
         yield cast(http.client.HTTPResponse, response)
 
@@ -326,59 +338,147 @@ def _request(url: str, timeout: float, limit: int, *, remaining: Callable[[], fl
     return bytes(payload)
 
 
+def _wheel_header(response: http.client.HTTPResponse, key: str, package: str) -> str | None:
+    headers = getattr(response, "headers", {})
+    if isinstance(headers, Message) and len(headers.get_all(key, [])) > 1:
+        raise ValueError(f"{package}: ambiguous wheel {key}")
+    value = headers.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{package}: invalid wheel {key}")
+    return cast(str, value).strip(" \t")
+
+
+class _RangeUnavailable(Exception):
+    """A refused range leaves one full GET eligible within the original attempt budget."""
+
+
+class _WheelDownload:
+    """One private spool, its running digest and the validator for any retained prefix."""
+
+    def __init__(self, package: str, destination: BinaryIO, size: int | None, limit: int):
+        self.package = package
+        self.destination = destination
+        self.size = size
+        self.limit = limit
+        self.total = size
+        self.received = 0
+        self.hashed = hashlib.sha256()
+        self.etag: str | None = None
+
+    def resume(self) -> tuple[int, str] | None:
+        upper = self.limit if self.total is None else self.total
+        if self.etag is not None and 0 < self.received < upper:
+            return self.received, self.etag
+        return None
+
+    def receive(self, response: http.client.HTTPResponse, remaining: Callable[[], float]) -> None:
+        package = self.package
+        mismatch = f"{package}: published dependency wheel bytes differ from the lock"
+        length = _wheel_header(response, "Content-Length", package)
+        declared = None
+        if length is not None:
+            if not length.isascii() or not length.isdecimal() or len(length) > 20:
+                raise ValueError(f"{package}: invalid wheel Content-Length")
+            declared = int(length)
+            check_limit(package, "wheel.download_bytes", declared, self.limit)
+        extent = _wheel_header(response, "Content-Range", package)
+        etag = _wheel_header(response, "ETag", package)
+        encoding = _wheel_header(response, "Content-Encoding", package)
+        if encoding and encoding.lower() != "identity":
+            raise ValueError(f"{package}: encoded wheel response does not represent the requested identity bytes")
+        if response.status == 206:
+            match = re.fullmatch(r"bytes ([0-9]{1,20})-([0-9]{1,20})/([0-9]{1,20})", extent or "", re.IGNORECASE | re.ASCII)
+            if match is None:
+                raise ValueError(f"{package}: invalid wheel Content-Range")
+            start, end, total = map(int, match.groups())
+            check_limit(package, "wheel.download_bytes", total, self.limit)
+            if (
+                start != self.received
+                or (self.total is not None and total != self.total)
+                or not start <= end < total
+                or (etag is not None and etag != self.etag)
+            ):
+                raise ValueError(f"{package}: resumed wheel range or validator differs from the requested representation")
+            self.total = total
+            span = end - start + 1
+            if declared is not None and declared != span:
+                raise ValueError(f"{package}: wheel Content-Length differs from its Content-Range")
+            declared = span
+        else:
+            if extent is not None:
+                raise ValueError(f"{package}: unexpected wheel Content-Range on a full response")
+            if self.size is not None and declared is not None and declared != self.size:
+                raise ValueError(f"{mismatch} (Content-Length={declared}, expected={self.size})")
+            self.total = self.size if self.size is not None else declared
+            ranges = _wheel_header(response, "Accept-Ranges", package)
+            self.etag = etag if (ranges or "").lower() != "none" and re.fullmatch(r'"[\x21\x23-\x7e\x80-\xff]*"', etag or "") else None
+            try:
+                self.destination.seek(0)
+                self.destination.truncate()
+            except OSError as error:
+                raise ValueError(f"{package}: temporary wheel storage could not be reset: {error}") from error
+            self.received = 0
+            self.hashed = hashlib.sha256()
+
+        offset = self.received
+        bound = self.limit if self.total is None else self.total
+        if declared is not None:
+            bound = min(bound, offset + declared)
+        try:
+            for chunk in _chunks(response, bound - offset, remaining):
+                self.received += len(chunk)
+                count_download(package, len(chunk))
+                check_limit(package, "wheel.download_bytes", self.received, self.limit)
+                if self.received > bound:
+                    raise ValueError(f"{mismatch} (received={self.received}, expected at most {bound})")
+                try:
+                    if self.destination.write(chunk) != len(chunk):
+                        raise OSError("short write")
+                except OSError as error:
+                    raise ValueError(f"{package}: temporary wheel storage failed at {self.received} bytes: {error}") from error
+                self.hashed.update(chunk)
+        except http.client.IncompleteRead as error:
+            # Charge discarded transport bytes. Only successfully framed chunks
+            # have reached the spool and can supply the next range offset.
+            count_download(package, len(error.partial))
+            raise
+        if declared is not None and self.received - offset != declared:
+            raise http.client.IncompleteRead(b"", declared - (self.received - offset))
+        if response.status == 206 and self.total is not None and self.received < self.total:
+            raise http.client.IncompleteRead(b"", self.total - self.received)
+        if self.size is not None and self.received != self.size:
+            raise ValueError(f"{mismatch} (received={self.received}, expected={self.size})")
+
+
 def download_wheel(
     url: str, destination: BinaryIO, *, package: str, size: int | None, digest: str, limit: int, custom_index: bool, timeout_seconds: int | None = None
 ) -> None:
-    """Authenticate one locked URL validated by locked_python_artifacts. Restart the spool on retry."""
+    """Authenticate a complete wheel, resuming bounded public GETs within this invocation."""
     if size is not None:
         check_limit(package, "wheel.download_bytes", size, limit)
     budget = registry_timeout() if timeout_seconds is None else timeout_seconds
-    mismatch = f"{package}: published dependency wheel bytes differ from the lock"
+    transfer = _WheelDownload(package, destination, size, limit)
 
     def attempt(timeout: float, remaining: Callable[[], float]) -> None:
+        resume = None if custom_index else transfer.resume()
         try:
-            destination.seek(0)
-            destination.truncate()
-        except OSError as error:
-            raise ValueError(f"{package}: temporary wheel storage could not be reset: {error}") from error
-        hashed = hashlib.sha256()
-        received = 0
-        with _response(url, timeout, remaining, accept="*/*") as response:
-            headers = getattr(response, "headers", {})
-            if isinstance(headers, Message) and len(headers.get_all("Content-Length", [])) > 1:
-                raise ValueError(f"{package}: ambiguous wheel Content-Length")
-            declared = headers.get("Content-Length")
-            if declared is not None:
-                declared = declared.strip(" \t")
-                if not declared.isascii() or not declared.isdecimal() or len(declared) > 20:
-                    raise ValueError(f"{package}: invalid wheel Content-Length")
-                check_limit(package, "wheel.download_bytes", int(declared), limit)
-                if size is not None and int(declared) != size:
-                    raise ValueError(f"{mismatch} (Content-Length={declared}, expected={size})")
-            bound = min(limit, size if size is not None else limit, int(declared) if declared is not None else limit)
-            for chunk in _chunks(response, bound, remaining):
-                received += len(chunk)
-                count_download(package, len(chunk))
-                check_limit(package, "wheel.download_bytes", received, limit)
-                if received > bound:
-                    raise ValueError(f"{mismatch} (received={received}, expected at most {bound})")
-                try:
-                    if destination.write(chunk) != len(chunk):
-                        raise OSError("short write")
-                except OSError as error:
-                    raise ValueError(f"{package}: temporary wheel storage failed at {received} bytes: {error}") from error
-                hashed.update(chunk)
-        if declared is not None and received != int(declared):
-            raise http.client.IncompleteRead(b"", int(declared) - received)
-        if size is not None and received != size:
-            raise ValueError(f"{mismatch} (received={received}, expected={size})")
-        if hashed.hexdigest() != digest:
-            raise ValueError(f"{mismatch} (SHA-256)")
+            with _response(url, timeout, remaining, accept="*/*", resume=resume) as response:
+                transfer.receive(response, remaining)
+        except urllib.error.HTTPError as error:
+            if resume is None or error.url != url or error.code != 416:
+                raise
+            close_http_error(error)
+            transfer.etag = None
+            raise _RangeUnavailable from None
+        if transfer.hashed.hexdigest() != digest:
+            raise ValueError(f"{package}: published dependency wheel bytes differ from the lock (SHA-256)")
         try:
             destination.flush()
             destination.seek(0)
         except OSError as error:
-            raise ValueError(f"{package}: temporary wheel storage failed at {received} bytes: {error}") from error
+            raise ValueError(f"{package}: temporary wheel storage failed at {transfer.received} bytes: {error}") from error
         if remaining() <= 0:
             raise _BudgetExpired
 
@@ -387,12 +487,19 @@ def download_wheel(
         try:
             with closing_http_errors():
                 attempt(min(_CONNECT_TIMEOUT, budget), lambda: deadline - time.monotonic())
+        except http.client.IncompleteRead as error:
+            raise TransientRegistryError(
+                f"{package}: configured-index wheel download was truncated at {transfer.received} bytes; retry verification"
+            ) from error
         except (TimeoutError, urllib.error.URLError) as error:
             if isinstance(error, urllib.error.URLError) and not isinstance(error.reason, TimeoutError):
                 raise
             raise TransientRegistryError(f"{package}: wheel download timed out (total budget={budget}s, stalled read={_READ_TIMEOUT:g}s)") from error
     else:
-        _public_get(url, attempt, clock=time.monotonic, sleep=time.sleep, budget=budget)
+        try:
+            _public_get(url, attempt, clock=time.monotonic, sleep=time.sleep, budget=budget)
+        except TransientRegistryError as error:
+            raise TransientRegistryError(f"{package}: {error} (wheel bytes received={transfer.received}, expected={transfer.total})") from error
 
 
 def read_registry(
@@ -484,6 +591,10 @@ def _public_get[T](
             break
         except _StalledRead:
             last_failure = "stalled body read"
+        except http.client.IncompleteRead:
+            last_failure = "truncated response body"
+        except _RangeUnavailable:
+            last_failure = "range refused; a full response is needed"
         except OSError as error:
             reason = error.reason if isinstance(error, urllib.error.URLError) else error
             if isinstance(reason, socket.gaierror) and reason.errno == socket.EAI_AGAIN:
