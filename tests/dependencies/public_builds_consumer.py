@@ -620,7 +620,7 @@ class TestBuildPolicy(unittest.TestCase):
             # Model native path lookup for importlib.metadata on POSIX. Windows
             # uses the actual distribution and filesystem without substitutions.
             lookup = nullcontext() if os.name == "nt" else patch.object(dist, "locate_file", side_effect=lambda path: site / str(path).replace("\\", "/"))
-            with lookup, patch.object(_dependency_probe, "os", SimpleNamespace(sep="\\")):
+            with lookup, patch.object(_dependency_probe, "os", SimpleNamespace(vars(os), sep="\\")):
                 snapshot = DistributionSnapshot(dist)
             self.assertEqual(tuple(map(str, snapshot.records)), ("sample/resource.bin", "sample-1.0.dist-info/METADATA"))
             observed = inspect_distribution(snapshot)["files"]
@@ -661,6 +661,28 @@ class TestBuildPolicy(unittest.TestCase):
                 files = inspect_installation("sample", paths=(site,))["files"]
                 assert isinstance(files, dict)
                 self.assertEqual(files["sample.py"], hashlib.sha256(PAYLOAD).hexdigest())
+
+    def test_metadata_and_record_are_read_from_the_selected_regular_file(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            site = Path(temporary)
+            metadata = site / "sample-1.dist-info"
+            metadata.mkdir()
+            (metadata / "METADATA").write_bytes(b"Name: sample\nVersion: 1\n")
+            (metadata / "RECORD").write_bytes(b"")
+            replacement = site / "other"
+            replacement.write_bytes(b"")
+            open_file = os.open
+            for selected in (metadata / "METADATA", metadata / "RECORD"):
+
+                def changed(path, flags):
+                    return open_file(replacement if path == selected else path, flags)
+
+                with (
+                    self.subTest(selected=selected),
+                    patch.object(os, "open", side_effect=changed),
+                    self.assertRaisesRegex(ValueError, "changed before reading"),
+                ):
+                    distribution_inventory((site,))
 
     def test_file_backed_metadata_is_rejected_before_reading(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -772,7 +794,7 @@ class TestBuildPolicy(unittest.TestCase):
                     )
                 (root / "uv.lock").write_bytes(lock.encode())
                 graph = dependency_graphs.inspect_project(root, DependencyProject("python"))
-                original_open = Path.open
+                original_open = _dependency_probe._open_regular
                 metadata_reads = []
                 verified = []
 
@@ -797,9 +819,13 @@ class TestBuildPolicy(unittest.TestCase):
                     elif damage == "changed":
                         (site / "sample0.py").write_bytes(b"unpublished bytes\n")
 
-                with patch.object(Path, "open", counted_open), patch.object(dependency_provenance, "_published_wheel", side_effect=published):
+                with (
+                    patch.object(_dependency_probe, "_open_regular", counted_open),
+                    patch.object(dependency_provenance, "_published_wheel", side_effect=published),
+                ):
                     if damage is None:
                         verify_python_environment(graph)
+                        self.assertTrue(metadata_reads)
                         self.assertLessEqual(len(metadata_reads), 8 * len(packages), "metadata reads must scale with packages, not packages squared")
                     else:
                         with self.assertRaisesRegex(ValueError, "duplicate installed identities|changed during verification"):
@@ -852,15 +878,12 @@ class TestBuildPolicy(unittest.TestCase):
             contents[record] = "".join(f"{name},,\n" for name in (*contents, record)).encode()
             for name, data in contents.items():
                 (site / name).write_bytes(data)
-            original_open = Path.open
+            original_open = _dependency_probe._open_regular
             reads = []
 
             @contextmanager
             def bounded_open(path, *args, **kwargs):
                 with original_open(path, *args, **kwargs) as stream:
-                    if args != ("rb",):
-                        yield stream
-                        return
 
                     def read(size=-1):
                         self.assertGreaterEqual(size, 0)
@@ -874,7 +897,7 @@ class TestBuildPolicy(unittest.TestCase):
 
             expected = {name: hashlib.sha256(data).hexdigest() for name, data in contents.items()}
             total = sum(map(len, contents.values()))
-            with patch.object(Path, "open", bounded_open):
+            with patch.object(_dependency_probe, "_open_regular", bounded_open):
                 self.assertEqual(inspect_installation("sample", paths=(site,), limit=512 * 1024 * 1024)["files"], expected)
                 self.assertEqual(inspect_installation("sample", paths=(site,), limit=total)["files"], expected)
                 with self.assertRaisesRegex(ValueError, rf"sample: installed\.bytes limit exceeded \(observed={total}, limit={total - 1}\)"):
@@ -1009,6 +1032,17 @@ class TestBuildPolicy(unittest.TestCase):
                 dependency_provenance._verify_wheel_stream("pkg", io.BytesIO(payload), observed, limits=bounds, scripts=None, relocated_checks=None)
 
             verify(data, limits)
+            if zip64:
+                for length_to_shorten, expected_error in ((20, "truncated ZIP64 locator"), (56, "truncated ZIP64 end record")):
+                    stream = io.BytesIO(data)
+                    read = stream.read
+
+                    def short_read(size: int = -1) -> bytes:
+                        result = read(size)
+                        return result[:-1] if size == length_to_shorten else result
+
+                    with patch.object(stream, "read", side_effect=short_read), self.assertRaisesRegex(ValueError, f"pkg: {expected_error}"):
+                        _wheel_archive.preflight("pkg", stream, limits, float("inf"))
             with self.assertRaisesRegex(ValueError, "ZIP64 end record|inconsistent ZIP central directory"):
                 verify(b"#!/usr/bin/env python3\n" + data, limits)
             with self.assertRaisesRegex(ValueError, "CRC-32"):
@@ -1085,8 +1119,13 @@ class TestBuildPolicy(unittest.TestCase):
             alternate = root / "alternate"
             alternate.mkdir()
             (alternate / "asset.bin").write_bytes(data)
-            with patch.object(Path, "resolve", return_value=alternate), self.assertRaisesRegex(ValueError, "differs from the authenticated wheel"):
-                check()
+            for parents in ([alternate], [root.resolve(), alternate]):
+                with (
+                    self.subTest(parents=parents),
+                    patch.object(Path, "resolve", side_effect=parents),
+                    self.assertRaisesRegex(ValueError, "differs from the authenticated wheel"),
+                ):
+                    check()
             (root / "asset.bin").write_bytes(data[:-1] + b"!")
             with self.assertRaisesRegex(ValueError, "differs from the authenticated wheel"):
                 check()

@@ -10,12 +10,14 @@ import sys
 import time
 import zipfile
 from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from email.message import Message
 from email.parser import Parser
 from importlib.machinery import PathFinder
 from importlib.metadata import Distribution, DistributionFinder, MetadataNotFound, PathDistribution
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import BinaryIO
 
 from research_repo_tools._dependency_limits import (
     ARCHIVE_SECONDS,
@@ -53,16 +55,42 @@ def _metadata_path(dist: Distribution) -> Path:
     return path
 
 
-def _read_metadata(directory: Path, leaf: str) -> bytes | None:
-    path = directory / leaf
+@contextmanager
+def _open_regular(path: Path, diagnostic: str, *, missing: str | None = None) -> Iterator[BinaryIO]:
+    """Read the regular file identified by the path, through one checked descriptor."""
     try:
-        if not stat.S_ISREG(path.stat().st_mode):
-            raise ValueError(f"{directory.name}: installed metadata requires a regular {leaf}")
-        with path.open("rb") as stream:
+        before = path.stat()
+    except FileNotFoundError as error:
+        if path.is_symlink():
+            raise ValueError(diagnostic) from error
+        if missing is not None:
+            raise ValueError(missing) from error
+        raise
+    if not stat.S_ISREG(before.st_mode):
+        raise ValueError(diagnostic)
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        descriptor = os.open(path, flags)
+    except FileNotFoundError as error:
+        raise ValueError(f"{diagnostic} (changed before opening)") from error
+    with os.fdopen(descriptor, "rb") as stream:
+        opened = os.fstat(stream.fileno())
+        if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(before, opened):
+            raise ValueError(f"{diagnostic} (changed before reading)")
+        yield stream
+        try:
+            after = path.stat()
+        except FileNotFoundError as error:
+            raise ValueError(f"{diagnostic} (changed while reading)") from error
+        if not os.path.samestat(opened, after) or (opened.st_size, opened.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+            raise ValueError(f"{diagnostic} (changed while reading)")
+
+
+def _read_metadata(directory: Path, leaf: str) -> bytes | None:
+    try:
+        with _open_regular(directory / leaf, f"{directory.name}: installed metadata requires a regular {leaf}") as stream:
             data = stream.read(MIB + 1)
     except FileNotFoundError:
-        if path.is_symlink():
-            raise ValueError(f"{directory.name}: installed metadata requires a regular {leaf}") from None
         return None
     check_limit(directory.name, f"installed.{leaf}_bytes", len(data), MIB)
     count_inventory(directory.name, 0, len(data))
@@ -112,14 +140,8 @@ def _valid_record_hash(field: str) -> bool:
 
 def _records(directory: Path, package: str) -> Iterator[PurePosixPath]:
     path = directory / "RECORD"
-    try:
-        info = path.stat()
-    except FileNotFoundError as error:
-        raise ValueError(f"{package}: installed RECORD is missing") from error
-    if not stat.S_ISREG(info.st_mode):
-        raise ValueError(f"{package}: installed RECORD requires a regular file")
-    check_limit(package, "installed.record_bytes", info.st_size, MAX_RECORD_BYTES)
-    with path.open("rb") as stream:
+    with _open_regular(path, f"{package}: installed RECORD requires a regular file", missing=f"{package}: installed RECORD is missing") as stream:
+        check_limit(package, "installed.record_bytes", os.fstat(stream.fileno()).st_size, MAX_RECORD_BYTES)
         total = row_size = 0
 
         def lines() -> Iterator[str]:
@@ -203,7 +225,7 @@ def _site_distributions(paths: tuple[Path, ...]) -> Iterator[PathDistribution]:
 
 def _check_runtime_zip(site: Path, requested: frozenset[str]) -> None:
     """Exclude unrelated ZIP identities before requiring a filesystem installation for the selected package."""
-    with site.open("rb") as stream:
+    with _open_regular(site, f"{site.name}: runtime ZIP requires a regular file") as stream:
         if not zipfile.is_zipfile(stream):
             return
         deadline = time.monotonic() + ARCHIVE_SECONDS
@@ -328,15 +350,7 @@ def _hashes(dist: DistributionSnapshot, *, limit: int | InstalledLimits = MAX_IN
         count_work(dist.name, entries=1)
         digest = hashlib.sha256()
         target = base / name
-        try:
-            mode = target.stat().st_mode
-        except FileNotFoundError as error:
-            if target.is_symlink():
-                raise ValueError(f"{dist.name}: installed package requires a regular file: {name}") from error
-            raise
-        if not stat.S_ISREG(mode):
-            raise ValueError(f"{dist.name}: installed package requires a regular file: {name}")
-        with target.open("rb") as stream:
+        with _open_regular(target, f"{dist.name}: installed package requires a regular file: {name}") as stream:
             # read(n) can reserve n bytes even for a tiny file. Keep the buffer
             # independent of the package allowance, including for native wheels.
             while data := stream.read(min(CHUNK_BYTES, remaining + 1)):

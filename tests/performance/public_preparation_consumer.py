@@ -160,7 +160,7 @@ class TestPreparation(unittest.TestCase):
             with patch.dict(os.environ, environment, clear=True), patch("research_repo_tools._registry_requests._OPENER.open") as lookup:
                 page = index + "/torch/"
                 response = lookup.return_value.__enter__.return_value
-                response.status, response.url = 200, page
+                response.status, response.url, response.length = 200, page, 0
                 response.read.return_value = metadata
                 self.assertEqual(main(["--root", str(root), "performance", "prepare", "release.toml", "--release-intent"]), 0)
                 self.assertEqual(load_preparation(root, settings).current_revision, CURRENT)

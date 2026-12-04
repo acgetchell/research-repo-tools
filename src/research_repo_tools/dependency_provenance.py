@@ -408,6 +408,8 @@ class _RelocatedWheelPath:
             if self.target.parent.resolve() / self.target.name != self.prefix / self.relative:
                 raise ValueError(failure)
             actual = _regular_file_digest(self.prefix, self.relative, size, before_read=check_time)
+            if self.target.parent.resolve() / self.target.name != self.prefix / self.relative:
+                raise ValueError(failure)
         except (OSError, PathObservationError) as error:
             raise ValueError(failure) from error
         check_time()

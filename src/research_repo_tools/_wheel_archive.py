@@ -47,18 +47,23 @@ def preflight(package: str, stream: BinaryIO, limits: WheelLimits, deadline: flo
     end = size - tail_size + offset
     if end >= _LOCATOR.size:
         stream.seek(end - _LOCATOR.size)
-        magic, disk64, position, disks = _LOCATOR.unpack(stream.read(_LOCATOR.size))
+        locator = stream.read(_LOCATOR.size)
+        if len(locator) != _LOCATOR.size:
+            raise ValueError(f"{package}: truncated ZIP64 locator")
+        magic, disk64, position, disks = _LOCATOR.unpack(locator)
         if magic == b"PK\x06\x07":
             if disk64 or disks != 1 or position + _END64.size > end - _LOCATOR.size:
                 raise ValueError(f"{package}: invalid ZIP64 locator")
             physical = position
             stream.seek(physical)
             record = stream.read(_END64.size)
-            if allow_prefix and not record.startswith(b"PK\x06\x06"):
+            if len(record) == _END64.size and allow_prefix and not record.startswith(b"PK\x06\x06"):
                 # CPython accepts a prepended launcher with a fixed-size ZIP64 end record.
                 physical = end - _LOCATOR.size - _END64.size
                 stream.seek(physical)
                 record = stream.read(_END64.size)
+            if len(record) != _END64.size:
+                raise ValueError(f"{package}: truncated ZIP64 end record")
             magic, record_size, _, _, disk, start_disk, local64, entries64, length64, start64 = _END64.unpack(record)
             if magic != b"PK\x06\x06" or disk or start_disk or physical + 12 + record_size != end - _LOCATOR.size or start64 + length64 != position:
                 raise ValueError(f"{package}: invalid ZIP64 end record")
