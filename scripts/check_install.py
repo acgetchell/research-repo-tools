@@ -29,6 +29,8 @@ NOTEBOOK_BASE_TESTS = ("TestInspection",)
 NOTEBOOK_EXTRA_TESTS = ("TestAdvice", "TestExecutionPreflight", "TestIdPattern", "TestInstallPolicy")
 PAPER_BASE_TESTS = ("TestDates", "TestMissingExtra")
 PAPER_EXTRA_TESTS = ("TestPdf",)
+# Native acquisition and candidate publication each need their own suite budget.
+ACQUISITION_TEST_CLASSES = ("TestSuiteAcquisition", "TestCandidatePublication", "TestProgress")
 
 
 def run(command: list[str], *, cwd: Path, env: dict[str, str], timeout: int = TIMEOUT, capture_output: bool = True) -> str:
@@ -553,7 +555,12 @@ def check(dist: Path, *, changelog_only: bool = False) -> None:
                 "performance/public_complete_consumer.py",
                 "performance/public_rendering_consumer.py",
                 "performance/public_acquisition_consumer.py",
-                "performance/public_suite_acquisition_consumer.py",
+            ):
+                run_consumer_suite(python, [str(copy_suite(suite))], cwd=consumer, env=local_env)
+            acquisition_suite = copy_suite("performance/public_suite_acquisition_consumer.py")
+            for test_class in ACQUISITION_TEST_CLASSES:
+                run_consumer_suite(python, [str(acquisition_suite), test_class], cwd=consumer, env=local_env)
+            for suite in (
                 "performance/public_criterion_consumer.py",
                 "performance/public_suites_consumer.py",
                 "publication/public_publication_consumer.py",

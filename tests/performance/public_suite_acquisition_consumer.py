@@ -92,7 +92,9 @@ fn main() {
 """
 
 
-class TestSuiteAcquisition(unittest.TestCase):
+class AcquisitionCase(unittest.TestCase):
+    """Isolate source revisions, host identity, and scheduled measurements for each test."""
+
     @override
     def setUp(self) -> None:
         self.stack = ExitStack()
@@ -104,6 +106,30 @@ class TestSuiteAcquisition(unittest.TestCase):
         self.stack.enter_context(patch("research_repo_tools.measurement.capture_host", return_value=HOST))
         self.quiet = ProgressReporter(mode="none")
 
+    def scheduled_fixture(self, schedule=None, *, outputs=(), working_tree=False, checkpoint=None, selected=None, acquisition_owner="local"):
+        selected = selected or plan(self.log, ("shared",))
+        selected = replace(
+            selected,
+            schedule=schedule or TrialSchedule(),
+            outputs=outputs,
+            suites=tuple(
+                replace(
+                    suite,
+                    measurement=replace(
+                        suite.measurement,
+                        measurement=replace(
+                            suite.measurement.measurement, context=(("repository", "example/library"), ("acquisition-owner", acquisition_owner))
+                        ),
+                    ),
+                )
+                for suite in selected.suites
+            ),
+        )
+        evidence = measure_pair(self.root, selected, PAIR, working_tree=working_tree, checkpoint=checkpoint, progress=self.quiet)
+        return selected, evidence
+
+
+class TestSuiteAcquisition(AcquisitionCase):
     def native_plan(self):
         revisions = {tag: {**files, "bench.rs": NATIVE_PROGRAM.encode()} for tag, files in self.revisions.items()}
         self.enterContext(patch("research_repo_tools.source_exports._git", side_effect=git_model(revisions)))
@@ -2282,28 +2308,6 @@ sys.exit(status)
         with self.assertRaisesRegex(ValueError, "finite"):
             render_run(retained)
 
-    def scheduled_fixture(self, schedule=None, *, outputs=(), working_tree=False, checkpoint=None, selected=None, acquisition_owner="local"):
-        selected = selected or plan(self.log, ("shared",))
-        selected = replace(
-            selected,
-            schedule=schedule or TrialSchedule(),
-            outputs=outputs,
-            suites=tuple(
-                replace(
-                    suite,
-                    measurement=replace(
-                        suite.measurement,
-                        measurement=replace(
-                            suite.measurement.measurement, context=(("repository", "example/library"), ("acquisition-owner", acquisition_owner))
-                        ),
-                    ),
-                )
-                for suite in selected.suites
-            ),
-        )
-        evidence = measure_pair(self.root, selected, PAIR, working_tree=working_tree, checkpoint=checkpoint, progress=self.quiet)
-        return selected, evidence
-
     def test_versioned_schedule_vectors_and_counterbalance(self):
         # Fixed version-1 rank vectors, independently checked using OpenSSL's
         # SHA-256 command over the ASCII schedule records (no ambient RNG).
@@ -2718,6 +2722,8 @@ sys.exit(status)
         ):
             measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, resume=True, progress=self.quiet)
 
+
+class TestCandidatePublication(AcquisitionCase):
     def candidate_fixture(
         self, *, generated=False, historical_readme=False, recovered=False, current_sources=(), capture_owner=False, acquisition_owner="local"
     ):

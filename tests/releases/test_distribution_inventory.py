@@ -29,6 +29,12 @@ def install_checker():
     return module
 
 
+def discovered_consumer_classes(suite: str) -> set[str]:
+    module = importlib.import_module(suite)
+    loader = unittest.TestLoader()
+    return {name for name, value in vars(module).items() if isinstance(value, type) and issubclass(value, unittest.TestCase) and loader.getTestCaseNames(value)}
+
+
 @pytest.mark.parametrize(
     ("suite", "prefix", "base_classes"),
     [
@@ -37,15 +43,15 @@ def install_checker():
     ],
 )
 def test_optional_consumer_selections_cover_each_class_once(install_checker, suite: str, prefix: str, base_classes: tuple[str, ...]) -> None:
-    module = importlib.import_module(suite)
-    loader = unittest.TestLoader()
-    classes = {
-        name for name, value in vars(module).items() if isinstance(value, type) and issubclass(value, unittest.TestCase) and loader.getTestCaseNames(value)
-    }
     base = getattr(install_checker, f"{prefix}_BASE_TESTS")
     extra = getattr(install_checker, f"{prefix}_EXTRA_TESTS")
     assert base == base_classes, "base-install contracts must run before optional dependencies are installed"
-    assert Counter((*base, *extra)) == Counter(classes)
+    assert Counter((*base, *extra)) == Counter(discovered_consumer_classes(suite))
+
+
+def test_installed_acquisition_selections_cover_each_class_once(install_checker) -> None:
+    classes = discovered_consumer_classes("tests.performance.public_suite_acquisition_consumer")
+    assert Counter(install_checker.ACQUISITION_TEST_CLASSES) == Counter(classes)
 
 
 @pytest.mark.parametrize(
