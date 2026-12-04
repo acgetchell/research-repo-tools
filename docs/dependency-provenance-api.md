@@ -232,7 +232,9 @@ rejection and byte bounds. `RRT_REGISTRY_TIMEOUT_SECONDS` sets the per-GET
 retry window in whole seconds from 1 to 900 (default 60). Connection and
 stalled-read timeout limits are 30 seconds. The native published-wheel profile always uses its own
 30-minute download deadline, including when the registry setting is present. Configured
-index wheels use one attempt. Archive verification also has a 30-minute budget. The caller stops waiting for DNS
+index wheels use one attempt. Archive verification also has a 30-minute budget,
+checked between reads of relocated installed files. A later freshness check has
+a fresh deadline for each relocated file it reads. The caller stops waiting for DNS
 when the budget expires and discards any result that arrives later.
 Waiting for the shared crates.io pacing lock consumes the same retry budget.
 Backoff is one then two seconds. A valid `Retry-After` can extend a delay to at

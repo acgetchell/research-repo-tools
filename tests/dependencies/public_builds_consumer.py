@@ -1078,7 +1078,8 @@ class TestBuildPolicy(unittest.TestCase):
                         verify(bounds)
             buffer.close()
             (check,) = checks
-            check()
+            with patch.object(dependency_provenance.time, "monotonic", return_value=10**12):
+                check()
             alternate = root / "alternate"
             alternate.mkdir()
             (alternate / "asset.bin").write_bytes(data)
@@ -1087,6 +1088,30 @@ class TestBuildPolicy(unittest.TestCase):
             (root / "asset.bin").write_bytes(data[:-1] + b"!")
             with self.assertRaisesRegex(ValueError, "differs from the authenticated wheel"):
                 check()
+
+    def test_relocated_file_stops_between_reads_when_archive_deadline_expires(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            target = root / "asset.bin"
+            data = b"x" * (2 * 1024 * 1024)
+            target.write_bytes(data)
+            destination = dependency_provenance._RelocatedWheelPath("sample", root, target, target.relative_to(root))
+            read = os.read
+            now = 10.0
+
+            def delayed_read(fd: int, size: int) -> bytes:
+                nonlocal now
+                result = read(fd, size)
+                now += 2
+                return result
+
+            with (
+                patch.object(os, "read", side_effect=delayed_read) as observed,
+                patch.object(dependency_provenance.time, "monotonic", side_effect=lambda: now),
+                self.assertRaisesRegex(ValueError, "sample: wheel verification exceeded"),
+            ):
+                destination.verify(len(data), hashlib.sha256(data).hexdigest(), deadline=11.0)
+            observed.assert_called_once()
 
     def test_record_and_inventory_budgets_count_ignored_rows_and_live_files(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

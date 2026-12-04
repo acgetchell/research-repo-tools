@@ -56,7 +56,7 @@ from research_repo_tools.dependency_sources import (
     matches_pypi_version,
 )
 from research_repo_tools.evidence import _load_json, deterministic_json, sha256
-from research_repo_tools.path_identity import _regular_file_digest
+from research_repo_tools.path_identity import PathObservationError, _regular_file_digest
 from research_repo_tools.release_policy import dependency_names
 
 __all__ = ["DependencyIdentity", "check_development_dependency", "check_release_dependencies"]
@@ -406,18 +406,22 @@ class _RelocatedWheelPath:
     target: Path
     relative: Path
 
-    def verify(self, size: int, digest: str) -> None:
-        """Recheck the installed file against the authenticated member, including its location."""
+    def verify(self, size: int, digest: str, *, deadline: float | None = None) -> None:
+        """Use the archive deadline initially and a fresh budget for a retained observation."""
+        if deadline is None:
+            deadline = time.monotonic() + ARCHIVE_SECONDS
+        check_time = partial(check_deadline, self.package, deadline)
+        check_time()
         failure = f"{self.package}: installed script differs from the authenticated wheel: {self.target.name}"
         count_work(self.package, entries=1, content_bytes=size)
         try:
             # Resolve in-prefix directory aliases while observing the leaf without following links.
-            relative = (self.target.parent.resolve() / self.target.name).relative_to(self.prefix)
-            if relative != self.relative:
-                raise ValueError("relocated wheel destination changed")
-            actual = _regular_file_digest(self.prefix, relative, size)
-        except (OSError, ValueError) as error:
+            if self.target.parent.resolve() / self.target.name != self.prefix / self.relative:
+                raise ValueError(failure)
+            actual = _regular_file_digest(self.prefix, self.relative, size, before_read=check_time)
+        except (OSError, PathObservationError) as error:
             raise ValueError(failure) from error
+        check_time()
         if actual != digest:
             raise ValueError(failure)
 
@@ -504,10 +508,9 @@ def _verify_wheel_stream(
             digest = member_digest(name, archive, member, limits, consumed, deadline)
             consumed += member.file_size
             if isinstance(destination, _RelocatedWheelPath):
-                check = partial(destination.verify, member.file_size, digest)
-                check()
+                destination.verify(member.file_size, digest, deadline=deadline)
                 if relocated_checks is not None:
-                    checks.append(check)
+                    checks.append(partial(destination.verify, member.file_size, digest))
             elif destination is not None and destination not in generated_records and files.get(destination) != digest:
                 raise ValueError(f"{name}: installed or isolated runtime bytes differ from the published wheel: {destination}")
         check_deadline(name, deadline)

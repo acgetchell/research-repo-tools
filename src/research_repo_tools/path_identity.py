@@ -183,7 +183,9 @@ def _read_file(path: Path, name: bytes, expected: tuple[int, ...], limit: int) -
     return b"".join(chunks)
 
 
-def _stream_file(path: Path, name: bytes, expected: tuple[int, ...], limit: int, consume: Callable[[bytes], object]) -> None:
+def _stream_file(
+    path: Path, name: bytes, expected: tuple[int, ...], limit: int, consume: Callable[[bytes], object], *, before_read: Callable[[], None] | None = None
+) -> None:
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     descriptor = os.open(path, flags)
     try:
@@ -192,6 +194,8 @@ def _stream_file(path: Path, name: bytes, expected: tuple[int, ...], limit: int,
             raise PathObservationError(PathProblem.CHANGED, name, "opened file differs from the observed leaf")
         remaining = limit + 1
         while remaining:
+            if before_read is not None:
+                before_read()
             chunk = os.read(descriptor, min(remaining, 1024 * 1024))
             if not chunk:
                 break
@@ -208,14 +212,14 @@ def _stream_file(path: Path, name: bytes, expected: tuple[int, ...], limit: int,
         os.close(descriptor)
 
 
-def _regular_file_digest(root: Path, relative: Path, size: int) -> str:
+def _regular_file_digest(root: Path, relative: Path, size: int, *, before_read: Callable[[], None]) -> str:
     """Hash a fixed-size regular leaf under the same identity checks as observe_paths."""
     name = _name(relative, NativePathPolicy.WINDOWS if os.name == "nt" else NativePathPolicy.POSIX)
     chain = _chain(root, name)
     if len(chain) != len(name.split(b"/")) + 1 or not stat.S_ISREG(chain[-1][1][2]) or chain[-1][1][3] != size:
         raise PathObservationError(PathProblem.CHANGED, name, "expected a regular file of the authenticated size")
     digest = hashlib.sha256()
-    _stream_file(root / relative, name, chain[-1][1], size, digest.update)
+    _stream_file(root / relative, name, chain[-1][1], size, digest.update, before_read=before_read)
     if _chain(root, name) != chain:
         raise PathObservationError(PathProblem.CHANGED, name, "path or ancestry changed while being observed")
     return digest.hexdigest()
