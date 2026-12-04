@@ -936,6 +936,7 @@ class TestPublishingConsumer(unittest.TestCase):
             parts = [response(url, b"partial", 100), response(url, complete, len(complete))] if recover else [response(url, b"partial", 100) for _ in range(3)]
             with (
                 self.subTest(recover=recover),
+                patch.dict(os.environ, RRT_REGISTRY_TIMEOUT_SECONDS="60"),
                 patch.object(_registry_requests._OPENER, "open", side_effect=parts) as opener,
                 patch.object(_registry_requests.time, "sleep") as wait,
             ):

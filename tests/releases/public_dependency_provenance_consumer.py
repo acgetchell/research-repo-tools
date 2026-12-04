@@ -59,6 +59,7 @@ class Response(io.BytesIO):
 class TestDependencyProvenance(unittest.TestCase):
     @override
     def setUp(self):
+        self.enterContext(patch.dict(os.environ, RRT_REGISTRY_TIMEOUT_SECONDS="60"))
         temporary = tempfile.TemporaryDirectory(prefix="dependency café ")
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
@@ -554,6 +555,20 @@ class TestDependencyProvenance(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "requires filesystem distribution metadata"):
                         _dependency_probe.inspect_installation(PACKAGE)
 
+    def test_runtime_zip_subdirectory_checks_only_its_own_distribution_metadata(self):
+        archive_path = self.root / "runtime.zip"
+        self.runtime_path.extend([str(self.root / "missing" / "lib"), str(archive_path / "lib")])
+        for name in ("helper", PACKAGE):
+            with self.subTest(name=name):
+                with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_BZIP2) as archive:
+                    archive.writestr("library/other-1.dist-info/METADATA", f"Name: {PACKAGE}\n")
+                    archive.writestr("lib/helper-1.dist-info/METADATA", f"Name: {name}\n")
+                if name == PACKAGE:
+                    with self.assertRaisesRegex(ValueError, r"runtime\.zip/lib/helper-1\.dist-info"):
+                        _dependency_probe.inspect_installation(PACKAGE)
+                else:
+                    self.assertEqual(_dependency_probe.inspect_installation(PACKAGE)["version"], VERSION)
+
     def test_runtime_zip_application_uses_physical_offsets_for_identity_discovery(self):
         path = self.root / "tools.pyz"
         self.runtime_path.append(str(path))
@@ -582,12 +597,12 @@ class TestDependencyProvenance(unittest.TestCase):
             _dependency_probe.inspect_installation(PACKAGE)
         inspect = _dependency_probe._check_zip_identities
 
-        def update_live(site, requested, stream, deadline):
+        def update_live(site, requested, stream, deadline, prefix):
             # The reader must keep using its snapshot if the live ZIP is rewritten.
             site.write_bytes(b"updated runtime archive")
             stream.seek(0)
             self.assertEqual(stream.read(len(original)), original)
-            return inspect(site, requested, stream, deadline)
+            return inspect(site, requested, stream, deadline, prefix)
 
         with patch.object(_dependency_probe, "_check_zip_identities", side_effect=update_live), self.assertRaisesRegex(ValueError, "changed while reading"):
             _dependency_probe.inspect_installation(PACKAGE)

@@ -17,6 +17,7 @@ from email.message import Message
 from email.parser import Parser
 from importlib.machinery import PathFinder
 from importlib.metadata import Distribution, DistributionFinder, MetadataNotFound, PathDistribution
+from itertools import chain
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import BinaryIO, cast
 
@@ -246,7 +247,7 @@ def _site_distributions(paths: tuple[Path, ...]) -> Iterator[PathDistribution]:
                 yield PathDistribution(Path(entry.path))
 
 
-def _check_runtime_zip(site: Path, requested: frozenset[str]) -> None:
+def _check_runtime_zip(site: Path, requested: frozenset[str], prefix: str = "") -> None:
     """Inspect one stable copy of a live ZIP, keeping the private wheel download path separate."""
     with _open_regular(site, f"{site.name}: runtime ZIP requires a regular file") as source:
         deadline = time.monotonic() + ARCHIVE_SECONDS
@@ -255,6 +256,8 @@ def _check_runtime_zip(site: Path, requested: frozenset[str]) -> None:
         check_deadline(site.name, deadline)
         if end is None:
             return
+        if ".." in PurePosixPath(prefix).parts:
+            raise ValueError(f"{site.name}: ambiguous runtime ZIP search prefix")
         limit = NATIVE_WHEEL.download_bytes
         check_limit(site.name, "runtime.zip_bytes", size, limit)
         source.seek(0)
@@ -271,26 +274,32 @@ def _check_runtime_zip(site: Path, requested: frozenset[str]) -> None:
                 count_work(site.name, content_bytes=len(chunk))
                 if snapshot.write(chunk) != len(chunk):
                     raise OSError(f"{site.name}: short write to temporary runtime ZIP")
-            _check_zip_identities(site, requested, snapshot, deadline)
+            _check_zip_identities(site, requested, snapshot, deadline, prefix)
 
 
-def _check_zip_identities(site: Path, requested: frozenset[str], stream: BinaryIO, deadline: float) -> None:
+def _check_zip_identities(site: Path, requested: frozenset[str], stream: BinaryIO, deadline: float, prefix: str) -> None:
+    search_root = PurePosixPath(prefix or site.name)
     with open_zip_index(site.name, stream, NATIVE_WHEEL, deadline, allow_prefix=True) as archive:
         for member in archive.infolist():
             check_deadline(site.name, deadline)
-            root, sep, leaf = member.filename.partition("/")
-            egg = root.upper() == "EGG-INFO" and site.suffix.lower() == ".egg"
+            if not member.filename.startswith(prefix):
+                continue
+            root, sep, leaf = member.filename[len(prefix) :].partition("/")
+            egg = root.upper() == "EGG-INFO" and search_root.suffix.lower() == ".egg"
             if not egg and not root.lower().endswith((".dist-info", ".egg-info")):
                 continue
-            stem = site.stem if egg else PurePosixPath(root).stem
+            stem = search_root.stem if egg else PurePosixPath(root).stem
             candidate = _normalized(stem.partition("-")[0])
             if candidate in requested:
-                raise ValueError(f"{candidate}: installed provenance requires filesystem distribution metadata ({site.name}/{root})")
+                raise ValueError(f"{candidate}: installed provenance requires filesystem distribution metadata ({site.name}/{prefix}{root})")
             legacy = egg or root.lower().endswith(".egg-info")
             if member.is_dir() or not (leaf == "METADATA" or legacy and (leaf == "PKG-INFO" or not sep)):
                 continue
-            if member.compress_type not in {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED} or member.flag_bits & (1 | 32 | 64):
+            # BZIP2 has bounded decoder workspace and Python 3.15 caps its output per read.
+            # Other ZIP codecs can request a decoder window independently of the output limit.
+            if member.compress_type not in {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED, zipfile.ZIP_BZIP2} or member.flag_bits & (1 | 32 | 64):
                 raise ValueError(f"{site.name}: unsupported compression or encryption for ZIP identity metadata: {member.filename}")
+            check_limit(site.name, "installed.compressed_metadata_bytes", member.compress_size, 2 * MIB)
             check_limit(site.name, "installed.metadata_bytes", member.file_size, MIB)
             with archive.open(member) as source:
                 data = source.read(MIB + 1)
@@ -301,7 +310,7 @@ def _check_zip_identities(site: Path, requested: frozenset[str], stream: BinaryI
             for value in headers.get_all("Name", []):
                 candidate = _normalized(value)
                 if candidate in requested:
-                    raise ValueError(f"{candidate}: installed provenance requires filesystem distribution metadata ({site.name}/{root})")
+                    raise ValueError(f"{candidate}: installed provenance requires filesystem distribution metadata ({site.name}/{prefix}{root})")
     check_deadline(site.name, deadline)
 
 
@@ -312,15 +321,19 @@ def _runtime_distributions(requested: frozenset[str], search_path: Iterable[obje
         if not isinstance(entry, (str, Path)):
             continue
         site = Path(entry)
-        count_work("runtime", entries=1)
-        try:
-            mode = site.stat().st_mode
-        except FileNotFoundError, NotADirectoryError:
-            continue
-        if stat.S_ISDIR(mode):
-            yield from _site_distributions((site,))
-        elif stat.S_ISREG(mode):
-            _check_runtime_zip(site, requested)
+        # zipimport also accepts archive.zip/subdirectory as a search root.
+        for root in chain((site,), site.parents):
+            count_work("runtime", entries=1)
+            try:
+                mode = root.stat().st_mode
+            except FileNotFoundError, NotADirectoryError:
+                continue
+            if root == site and stat.S_ISDIR(mode):
+                yield from _site_distributions((site,))
+            elif stat.S_ISREG(mode):
+                prefix = "" if root == site else site.relative_to(root).as_posix() + "/"
+                _check_runtime_zip(root, requested, prefix)
+            break
     # Keep contributions from trusted runtime finders visible to the same
     # identity and filesystem checks; an opaque provider cannot establish proof.
     for finder in sys.meta_path:

@@ -92,7 +92,9 @@ Each environment is searched once for all selected identities and searched again
 during freshness checks. Each runtime ZIP root is copied in bounded chunks to a
 private temporary file before index preflight. Its bytes count toward the total
 content budget. A root that cannot be inspected prevents verification.
-Only identity metadata is read from those roots, using stored or deflated members.
+Identity discovery honors archive subdirectories on the runtime search path. It
+reads stored, deflated or BZIP2 metadata members under a 2 MiB compressed and
+1 MiB expanded limit. Published wheels use stored or deflated members.
 The selected distribution must have filesystem metadata. Each METADATA, WHEEL
 and direct_url.json file permits 1 MiB. A filename or set of WHEEL
 Tag headers permits 4,096 expanded tags, including repeats. Bounds apply per process.
