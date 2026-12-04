@@ -38,7 +38,7 @@ class WheelLimits:
     member_bytes: int
     entries: int
     directory_bytes: int
-    download_seconds: int = 60
+    download_seconds: int | None = None
 
 
 NATIVE_WHEEL = WheelLimits(4 * GIB, 8 * GIB, 4 * GIB, 100_000, 64 * MIB, download_seconds=1800)

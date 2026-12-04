@@ -327,12 +327,12 @@ def _request(url: str, timeout: float, limit: int, *, remaining: Callable[[], fl
 
 
 def download_wheel(
-    url: str, destination: BinaryIO, *, package: str, size: int | None, digest: str, limit: int, custom_index: bool, default_seconds: int
+    url: str, destination: BinaryIO, *, package: str, size: int | None, digest: str, limit: int, custom_index: bool, timeout_seconds: int | None = None
 ) -> None:
     """Authenticate one locked URL validated by locked_python_artifacts. Restart the spool on retry."""
     if size is not None:
         check_limit(package, "wheel.download_bytes", size, limit)
-    budget = registry_timeout() if _TIMEOUT_ENV in os.environ else default_seconds
+    budget = registry_timeout() if timeout_seconds is None else timeout_seconds
     mismatch = f"{package}: published dependency wheel bytes differ from the lock"
 
     def attempt(timeout: float, remaining: Callable[[], float]) -> None:
@@ -386,7 +386,9 @@ def download_wheel(
         try:
             with closing_http_errors():
                 attempt(min(_CONNECT_TIMEOUT, budget), lambda: deadline - time.monotonic())
-        except (_BudgetExpired, _StalledRead) as error:
+        except (TimeoutError, urllib.error.URLError) as error:
+            if isinstance(error, urllib.error.URLError) and not isinstance(error.reason, TimeoutError):
+                raise
             raise TransientRegistryError(f"{package}: wheel download timed out (total budget={budget}s, stalled read={_READ_TIMEOUT:g}s)") from error
     else:
         _public_get(url, attempt, clock=time.monotonic, sleep=time.sleep, budget=budget)
@@ -499,5 +501,5 @@ def _public_get[T](
         sleep(delay)
     raise TransientRegistryError(
         f"registry GET {identity} exhausted three attempts or its {budget}-second retry budget; last failure: {last_failure}; "
-        f"availability is unproven; retry verification with retained evidence (set {_TIMEOUT_ENV} to increase the total budget)"
+        "availability is unproven; retry verification with retained evidence"
     )

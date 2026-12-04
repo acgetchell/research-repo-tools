@@ -390,7 +390,7 @@ def _published_wheel(
                     digest=digest,
                     limit=limits.download_bytes,
                     custom_index=index is not None,
-                    default_seconds=limits.download_seconds,
+                    timeout_seconds=limits.download_seconds,
                 )
             except http.client.IncompleteRead as error:
                 raise _TruncatedWheel(name, error) from error

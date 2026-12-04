@@ -49,7 +49,7 @@ FILE_URL = "https://files.pythonhosted.org/packages/fixture/"
 
 
 class Response(io.BytesIO):
-    headers: dict[str, str] = {}
+    headers: dict[str, str] | http.client.HTTPMessage = {}
     status = 200
     url = FILE_URL + WHEEL
 
@@ -498,6 +498,20 @@ class TestDependencyProvenance(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unpublished installed files"):
             check_release_dependencies(self.root)
 
+    def test_selected_lookup_validates_claimed_identities_only(self):
+        extra = self.installed / "other-1.dist-info"
+        extra.mkdir()
+        metadata = extra / "METADATA"
+        for paths in (None, (self.installed,)):
+            with self.subTest(paths=paths):
+                metadata.unlink(missing_ok=True)
+                self.assertEqual(_dependency_probe.inspect_installation(PACKAGE, paths=paths)["version"], VERSION)
+                metadata.write_bytes(b"Name: other\nVersion: 1\nVersion: 2\n")
+                self.assertEqual(_dependency_probe.inspect_installation(PACKAGE, paths=paths)["version"], VERSION)
+                metadata.write_bytes(f"Name: {PACKAGE}\nVersion: {VERSION}\n".encode())
+                with self.assertRaisesRegex(ValueError, "expected exactly one installed distribution, found 2"):
+                    _dependency_probe.inspect_installation(PACKAGE, paths=paths)
+
     def test_selected_site_enforces_entry_limit_before_hashing(self):
         with (
             patch.object(_dependency_probe, "MAX_SITE_ENTRIES", 1),
@@ -592,14 +606,13 @@ class TestDependencyProvenance(unittest.TestCase):
         digest = hashlib.sha256(payload).hexdigest()
 
         def download(stream, *, size=None, limit=10, custom_index=True):
-            _registry_requests.download_wheel(
-                url, stream, package=PACKAGE, size=size, digest=digest, limit=limit, custom_index=custom_index, default_seconds=60
-            )
+            _registry_requests.download_wheel(url, stream, package=PACKAGE, size=size, digest=digest, limit=limit, custom_index=custom_index)
 
         for body, declared, locked, limit, error, message in (
             (payload, "11", None, 10, ValueError, r"wheel\.download_bytes.*observed=11, limit=10"),
             (payload + b"!", None, None, 10, ValueError, r"wheel\.download_bytes.*observed=11, limit=10"),
             (payload, "invalid", None, 10, ValueError, "invalid wheel Content-Length"),
+            (payload, "9", None, 10, ValueError, "received=10, expected at most 9"),
             (payload, "9", 10, 10, ValueError, "Content-Length=9, expected=10"),
             (payload[:-1], "10", 10, 10, http.client.IncompleteRead, "IncompleteRead"),
             (payload[:-1], None, 10, 10, ValueError, "received=9, expected=10"),
@@ -610,6 +623,16 @@ class TestDependencyProvenance(unittest.TestCase):
                 with self.assertRaisesRegex(error, message):
                     download(stream, size=locked, limit=limit)
                 self.assertTrue(response.closed)
+
+        response = Response(payload)
+        lengths = http.client.HTTPMessage()
+        lengths.add_header("Content-Length", "10")
+        lengths.add_header("Content-Length", "10")
+        response.headers = lengths
+        with tempfile.TemporaryFile() as stream, patch.object(_registry_requests._OPENER, "open", return_value=response):
+            with self.assertRaisesRegex(ValueError, "ambiguous wheel Content-Length"):
+                download(stream)
+            self.assertEqual(stream.tell(), 0)
 
         first, second = Response(b""), Response(payload)
         with (
@@ -643,6 +666,44 @@ class TestDependencyProvenance(unittest.TestCase):
             ):
                 download(stream, custom_index=False)
             get.assert_called_once()
+
+    def test_native_download_keeps_its_deadline_and_classifies_header_timeouts(self):
+        payload = b"wheel"
+        budgets = []
+
+        def response(*args, **kwargs):
+            remaining = _registry_requests._remaining.get()
+            assert remaining is not None
+            budgets.append(remaining())
+            return Response(payload)
+
+        def download(timeout):
+            _registry_requests.download_wheel(
+                FILE_URL + WHEEL,
+                stream,
+                package=PACKAGE,
+                size=len(payload),
+                digest=hashlib.sha256(payload).hexdigest(),
+                limit=len(payload),
+                custom_index=True,
+                timeout_seconds=timeout,
+            )
+
+        with (
+            io.BytesIO() as stream,
+            patch.dict(os.environ, RRT_REGISTRY_TIMEOUT_SECONDS="180"),
+            patch.object(_registry_requests.time, "monotonic", return_value=1.0),
+        ):
+            with patch.object(_registry_requests._OPENER, "open", side_effect=response):
+                download(_dependency_limits.NATIVE_WHEEL.download_seconds)
+                download(None)
+            self.assertEqual(budgets, [1800, 180])
+            for failure in (TimeoutError(), urllib.error.URLError(TimeoutError())):
+                with patch.object(_registry_requests._OPENER, "open", side_effect=failure) as get:
+                    with self.assertRaisesRegex(registry.TransientRegistryError, "total budget=1800s") as caught:
+                        download(_dependency_limits.NATIVE_WHEEL.download_seconds)
+                    self.assertIs(caught.exception.__cause__, failure)
+                    get.assert_called_once()
 
     def test_stale_lock_check_precedes_registry_and_has_recovery_guidance(self):
         self.command.side_effect = subprocess.CalledProcessError(1, ["uv", "lock", "--check"], stderr="lock would change")

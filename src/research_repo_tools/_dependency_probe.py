@@ -7,6 +7,7 @@ import re
 import stat
 from collections.abc import Iterator
 from dataclasses import dataclass
+from email.message import Message
 from email.parser import Parser
 from importlib.metadata import Distribution, MetadataNotFound, PathDistribution, distributions
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -41,6 +42,8 @@ def _metadata_directory(dist: Distribution) -> Path:
         raise ValueError("installed provenance requires filesystem distribution metadata")
     if path.is_symlink() or path.is_junction():
         raise ValueError(f"{path.name}: installed metadata directory must not be a link")
+    if not path.is_dir():
+        raise ValueError(f"{path.name}: installed metadata requires a directory")
     return path
 
 
@@ -60,13 +63,17 @@ def _read_metadata(directory: Path, leaf: str) -> bytes | None:
     return data
 
 
-def _identity(directory: Path) -> tuple[str, str]:
+def _metadata_headers(directory: Path) -> Message:
     metadata = _read_metadata(directory, "METADATA")
     if metadata is None and directory.suffix.lower() == ".egg-info":
         metadata = _read_metadata(directory, "PKG-INFO")
     if metadata is None:
         raise MetadataNotFound(directory.name)
-    headers = Parser().parsestr(metadata.decode("utf-8"), headersonly=True)
+    return Parser().parsestr(metadata.decode("utf-8"), headersonly=True)
+
+
+def _identity(directory: Path) -> tuple[str, str]:
+    headers = _metadata_headers(directory)
     if len(headers.get_all("Name", [])) != 1 or len(headers.get_all("Version", [])) != 1:
         raise ValueError("installed distribution requires a package name and version, each declared exactly once")
     name, version = headers.get("Name"), headers.get("Version")
@@ -205,7 +212,9 @@ def _hashes(dist: DistributionSnapshot, *, limit: int | InstalledLimits = MAX_IN
         while pending:
             directory = pending.pop()
             if directory.is_symlink() or directory.is_junction():
-                raise ValueError("published dependency proof does not support symlinked package directories")
+                raise ValueError(
+                    f"{dist.name}: published dependency proof does not support symlinked package directories: {directory.relative_to(base).as_posix()}"
+                )
             with os.scandir(directory) as entries:
                 for entry in entries:
                     count_work(dist.name, entries=1)
@@ -213,7 +222,9 @@ def _hashes(dist: DistributionSnapshot, *, limit: int | InstalledLimits = MAX_IN
                     check_limit(dist.name, "installed.walk_entries", visited, 4 * bounds.files)
                     target = Path(entry.path)
                     if target.is_junction() or entry.is_symlink() and entry.is_dir():
-                        raise ValueError("published dependency proof does not support symlinked package directories")
+                        raise ValueError(
+                            f"{dist.name}: published dependency proof does not support symlinked package directories: {target.relative_to(base).as_posix()}"
+                        )
                     if entry.is_dir(follow_symlinks=False):
                         pending.append(target)
                     elif target.suffix != ".pyc":
@@ -231,10 +242,10 @@ def _hashes(dist: DistributionSnapshot, *, limit: int | InstalledLimits = MAX_IN
             mode = target.stat().st_mode
         except FileNotFoundError as error:
             if target.is_symlink():
-                raise ValueError(f"installed package requires a regular file: {name}") from error
+                raise ValueError(f"{dist.name}: installed package requires a regular file: {name}") from error
             raise
         if not stat.S_ISREG(mode):
-            raise ValueError(f"installed package requires a regular file: {name}")
+            raise ValueError(f"{dist.name}: installed package requires a regular file: {name}")
         with target.open("rb") as stream:
             # read(n) can reserve n bytes even for a tiny file. Keep the buffer
             # independent of the package allowance, including for native wheels.
@@ -254,10 +265,27 @@ def inspect_installation(
 ) -> dict[str, object]:
     """Observe metadata and installed bytes without importing the selected package."""
     candidates = distributions() if paths is None else _site_distributions(paths)
-    matches = [dist for dist in candidates if _identity(_metadata_directory(dist))[0] == _normalized(name)]
+    requested = _normalized(name)
+    matches = []
+    for dist in candidates:
+        directory = _metadata_directory(dist)
+        claims_name = _normalized(directory.stem.partition("-")[0]) == requested
+        try:
+            headers = _metadata_headers(directory)
+        except MetadataNotFound:
+            if claims_name:
+                raise
+            continue
+        # A mismatched directory name cannot hide a second distribution with
+        # the requested Name. Validate the entire identity only for candidates.
+        if claims_name or any(_normalized(value) == requested for value in headers.get_all("Name", [])):
+            matches.append(dist)
     if len(matches) != 1:
         raise ValueError(f"{name}: expected exactly one installed distribution, found {len(matches)}")
-    observed = inspect_distribution(DistributionSnapshot(matches[0]), limit=limit, shared_files=shared_files)
+    snapshot = DistributionSnapshot(matches[0])
+    if snapshot.name != requested:
+        raise ValueError(f"{name}: installed metadata does not identify the requested package")
+    observed = inspect_distribution(snapshot, limit=limit, shared_files=shared_files)
     # Preserve the caller's spelling at the existing observation boundary.
     observed["name"] = name
     return observed

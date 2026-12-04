@@ -624,6 +624,25 @@ class TestBuildPolicy(unittest.TestCase):
             assert isinstance(observed, dict)
             self.assertEqual(observed["sample/resource.bin"], hashlib.sha256(PAYLOAD).hexdigest())
 
+    def test_invalid_record_rows_fail_before_file_observation(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            site = Path(temporary)
+            info = site / "sample-1.dist-info"
+            info.mkdir()
+            (info / "METADATA").write_bytes(b"Name: sample\nVersion: 1\n")
+            for row in (b",,\n", b"name,bad-hash,1\n", b"name,,not-a-size\n", b'"unterminated\n'):
+                with self.subTest(row=row):
+                    (info / "RECORD").write_bytes(row)
+                    with self.assertRaisesRegex(ValueError, "sample: invalid installed RECORD"):
+                        distribution_inventory((site,))
+
+    def test_file_backed_metadata_is_rejected_before_reading(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            site = Path(temporary)
+            (site / "sample.egg-info").write_bytes(b"Name: sample\nVersion: 1\n")
+            with self.assertRaisesRegex(ValueError, r"sample\.egg-info: installed metadata requires a directory"):
+                distribution_inventory((site,))
+
     def test_inventory_fails_when_it_cannot_read_a_whole_package(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             site = Path(temporary)
@@ -637,7 +656,10 @@ class TestBuildPolicy(unittest.TestCase):
             nested = package / "nested"
             nested.mkdir()
             snapshot = distribution_inventory((site,))["sample"]
-            with patch.object(Path, "is_junction", lambda path: path == nested), self.assertRaisesRegex(ValueError, "package directories"):
+            with (
+                patch.object(Path, "is_junction", lambda path: path == nested),
+                self.assertRaisesRegex(ValueError, "sample: .*package directories: sample/nested"),
+            ):
                 inspect_distribution(snapshot)
             scandir = os.scandir
 
@@ -662,7 +684,7 @@ class TestBuildPolicy(unittest.TestCase):
             with (
                 patch.object(Path, "stat", dangling_stat),
                 patch.object(Path, "is_symlink", lambda path: path == dangling or original_is_link(path)),
-                self.assertRaisesRegex(ValueError, "requires a regular file: sample/unrecorded"),
+                self.assertRaisesRegex(ValueError, "sample: installed package requires a regular file: sample/unrecorded"),
             ):
                 inspect_distribution(snapshot)
 
@@ -985,6 +1007,16 @@ class TestBuildPolicy(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, diagnostic):
                         verify(payload, bounds)
 
+    def test_member_stream_must_match_its_declared_length(self) -> None:
+        member = zipfile.ZipInfo("sample.txt")
+        member.file_size = 3
+        for content in (b"ab", b"abcd"):
+            with self.subTest(content=content):
+                archive = Mock(spec=zipfile.ZipFile)
+                archive.open.return_value = io.BytesIO(content)
+                with self.assertRaisesRegex(ValueError, "expanded wheel member differs from its declared size"):
+                    _wheel_archive.member_digest("sample", archive, member, NATIVE_WHEEL, 0, float("inf"))
+
     def test_member_hashing_bounds_all_reads_and_rechecks_relocated_data(self) -> None:
         data = PAYLOAD * 1000
         with tempfile.TemporaryDirectory() as temporary:
@@ -1021,6 +1053,11 @@ class TestBuildPolicy(unittest.TestCase):
             buffer.close()
             (check,) = checks
             check()
+            alternate = root / "alternate"
+            alternate.mkdir()
+            (alternate / "asset.bin").write_bytes(data)
+            with patch.object(Path, "resolve", return_value=alternate), self.assertRaisesRegex(ValueError, "differs from the authenticated wheel"):
+                check()
             (root / "asset.bin").write_bytes(data[:-1] + b"!")
             with self.assertRaisesRegex(ValueError, "differs from the authenticated wheel"):
                 check()
