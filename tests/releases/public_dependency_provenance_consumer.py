@@ -21,7 +21,7 @@ from importlib.metadata import PathDistribution
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, BinaryIO, cast, override
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from research_repo_tools import (
     _dependency_limits,
@@ -592,6 +592,38 @@ class TestDependencyProvenance(unittest.TestCase):
         with patch.object(_dependency_probe, "_check_zip_identities", side_effect=update_live), self.assertRaisesRegex(ValueError, "changed while reading"):
             _dependency_probe.inspect_installation(PACKAGE)
 
+    def test_runtime_zip_classification_propagates_read_errors_and_checks_the_last_member_deadline(self):
+        site = self.root / "runtime.zip"
+        with zipfile.ZipFile(site, "w") as archive:
+            archive.writestr("helper-1.dist-info/METADATA", b"Name: helper\nVersion: 1\n")
+        original = _dependency_probe._open_regular
+
+        @contextlib.contextmanager
+        def unreadable(path, diagnostic):
+            with original(path, diagnostic) as source:
+                reader = Mock(wraps=source)
+                reader.read.side_effect = OSError("runtime ZIP read failed")
+                yield reader
+
+        with patch.object(_dependency_probe, "_open_regular", unreadable), self.assertRaisesRegex(OSError, "runtime ZIP read failed"):
+            _dependency_probe._check_runtime_zip(site, frozenset({PACKAGE}))
+
+        now = 0.0
+        read = zipfile.ZipExtFile.read
+
+        def late_read(source, size):
+            nonlocal now
+            result = read(source, size)
+            now = _dependency_limits.ARCHIVE_SECONDS + 1.0
+            return result
+
+        with (
+            patch.object(_dependency_probe.time, "monotonic", side_effect=lambda: now),
+            patch.object(zipfile.ZipExtFile, "read", late_read),
+            self.assertRaisesRegex(ValueError, "runtime.zip: wheel verification exceeded"),
+        ):
+            _dependency_probe._check_runtime_zip(site, frozenset({PACKAGE}))
+
     def test_unreadable_runtime_directory_cannot_prove_a_unique_selected_identity(self):
         hidden = self.root / "unreadable"
         hidden.mkdir()
@@ -897,7 +929,13 @@ class TestDependencyProvenance(unittest.TestCase):
         for stage in ("metadata", "wheel"):
             failure = http.client.IncompleteRead(b"partial", 42)
             self.network.side_effect = failure if stage == "metadata" else None
-            with self.subTest(stage=stage), patch.object(Response, "read1", side_effect=failure), patch.object(_registry_requests.time, "sleep"):
+            fault = patch.object(Response, "read1", side_effect=failure) if stage == "wheel" else contextlib.nullcontext()
+            with (
+                self.subTest(stage=stage),
+                fault,
+                patch.object(_registry_requests._OPENER, "open", wraps=_registry_requests._OPENER.open) as opener,
+                patch.object(_registry_requests.time, "sleep"),
+            ):
                 with self.assertRaisesRegex(registry.TransientRegistryError, "same checkout and pins") as caught:
                     check_release_dependencies(self.root)
                 self.assertIn("truncated response body", str(caught.exception))
@@ -906,6 +944,10 @@ class TestDependencyProvenance(unittest.TestCase):
                 self.assertIn("same checkout and pins", errors.getvalue())
                 self.assertNotIn("resolve and sync", errors.getvalue())
                 self.assertNotIn("Traceback", errors.getvalue())
+                if stage == "metadata":
+                    opener.assert_not_called()
+                else:
+                    self.assertEqual(opener.call_count, 6)  # API and CLI each exhaust three transport attempts.
         self.assertEqual(self.snapshot(), before)
 
     def test_transient_dns_retries_read_only_and_exhaustion_blocks_evidence_creation(self):

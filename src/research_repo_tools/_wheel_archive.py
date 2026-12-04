@@ -26,13 +26,13 @@ def check_deadline(package: str, deadline: float) -> None:
         raise ValueError(f"{package}: wheel verification exceeded {ARCHIVE_SECONDS} seconds")
 
 
-def preflight(package: str, stream: BinaryIO, limits: WheelLimits, deadline: float, *, allow_prefix: bool = False) -> None:
-    check_deadline(package, deadline)
-    size = stream.seek(0, os.SEEK_END)
-    check_limit(package, "wheel.download_bytes", size, limits.download_bytes)
+def read_zip_end(package: str, stream: BinaryIO, size: int) -> tuple[int, bytes] | None:
+    """Locate the bounded classic end record without suppressing errors from the descriptor."""
     tail_size = min(size, 65535 + _END.size)
     stream.seek(size - tail_size)
     tail = stream.read(tail_size)
+    if len(tail) != tail_size:
+        raise ValueError(f"{package}: truncated ZIP tail")
     # Match ZipFile's no-comment fast path even when a size/offset contains
     # the four signature bytes. Both readers must select the same directory.
     if tail[-_END.size :].startswith(b"PK\x05\x06") and tail.endswith(b"\x00\x00"):
@@ -40,11 +40,21 @@ def preflight(package: str, stream: BinaryIO, limits: WheelLimits, deadline: flo
     else:
         offset = tail.rfind(b"PK\x05\x06")
     if offset < 0 or len(tail) - offset < _END.size:
+        return None
+    return size - tail_size + offset, tail[offset:]
+
+
+def preflight(package: str, stream: BinaryIO, limits: WheelLimits, deadline: float, *, allow_prefix: bool = False) -> None:
+    check_deadline(package, deadline)
+    size = stream.seek(0, os.SEEK_END)
+    check_limit(package, "wheel.download_bytes", size, limits.download_bytes)
+    record = read_zip_end(package, stream, size)
+    if record is None:
         raise ValueError(f"{package}: missing ZIP end record")
-    _, disk, start_disk, local, entries, length, start, comment = _END.unpack_from(tail, offset)
-    if disk or start_disk or offset + _END.size + comment != len(tail):
+    end, tail = record
+    _, disk, start_disk, local, entries, length, start, comment = _END.unpack_from(tail)
+    if disk or start_disk or _END.size + comment != len(tail):
         raise ValueError(f"{package}: invalid or multidisk ZIP end record")
-    end = size - tail_size + offset
     if end >= _LOCATOR.size:
         stream.seek(end - _LOCATOR.size)
         locator = stream.read(_LOCATOR.size)

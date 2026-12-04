@@ -39,7 +39,7 @@ from research_repo_tools._dependency_limits import (
     count_work,
     verification_budget,
 )
-from research_repo_tools._wheel_archive import check_deadline, open_zip_index
+from research_repo_tools._wheel_archive import check_deadline, open_zip_index, read_zip_end
 
 # Legacy ceiling for runtime bundles and explicit byte-only calls.
 MAX_NATIVE_BYTES = MAX_BUFFERED_BYTES
@@ -249,11 +249,14 @@ def _site_distributions(paths: tuple[Path, ...]) -> Iterator[PathDistribution]:
 def _check_runtime_zip(site: Path, requested: frozenset[str]) -> None:
     """Inspect one stable copy of a live ZIP, keeping the private wheel download path separate."""
     with _open_regular(site, f"{site.name}: runtime ZIP requires a regular file") as source:
-        if not zipfile.is_zipfile(source):
-            return
         deadline = time.monotonic() + ARCHIVE_SECONDS
+        size = os.fstat(source.fileno()).st_size
+        end = read_zip_end(site.name, source, size)
+        check_deadline(site.name, deadline)
+        if end is None:
+            return
         limit = NATIVE_WHEEL.download_bytes
-        check_limit(site.name, "runtime.zip_bytes", os.fstat(source.fileno()).st_size, limit)
+        check_limit(site.name, "runtime.zip_bytes", size, limit)
         source.seek(0)
         with tempfile.TemporaryFile("w+b") as temporary:
             snapshot = cast(BinaryIO, temporary)
@@ -291,6 +294,7 @@ def _check_zip_identities(site: Path, requested: frozenset[str], stream: BinaryI
             check_limit(site.name, "installed.metadata_bytes", member.file_size, MIB)
             with archive.open(member) as source:
                 data = source.read(MIB + 1)
+            check_deadline(site.name, deadline)
             check_limit(site.name, "installed.metadata_bytes", len(data), MIB)
             count_inventory(site.name, 0, len(data))
             headers = Parser().parsestr(data.decode("utf-8"), headersonly=True)
@@ -298,6 +302,7 @@ def _check_zip_identities(site: Path, requested: frozenset[str], stream: BinaryI
                 candidate = _normalized(value)
                 if candidate in requested:
                     raise ValueError(f"{candidate}: installed provenance requires filesystem distribution metadata ({site.name}/{root})")
+    check_deadline(site.name, deadline)
 
 
 def _runtime_distributions(requested: frozenset[str], search_path: Iterable[object]) -> Iterator[Distribution]:
