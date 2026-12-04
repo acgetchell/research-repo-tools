@@ -1,0 +1,36 @@
+"""Exercise installed Python and Cargo registry publication workflows."""
+
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from tests.releases.public_workflow_consumer import MaintainerWorkflowCase
+
+
+class TestRegistryWorkflows(MaintainerWorkflowCase):
+    def test_python_release_stages_reviews_dispatches_resumes_and_verifies(self):
+        with tempfile.TemporaryDirectory(prefix="python release café ") as directory:
+            self.exercise(Path(directory).resolve(), cargo=False)
+
+    def test_large_signed_native_selection_leaves_the_reviewed_release_in_draft(self):
+        with tempfile.TemporaryDirectory(prefix="dispatch capacity café ") as directory:
+            self.exercise(Path(directory).resolve(), cargo=False, oversized_dispatch=True)
+
+    def test_cargo_release_stages_reviews_dispatches_resumes_and_verifies(self):
+        self.enterContext(patch.dict(os.environ, {"UV_DEFAULT_INDEX": "https://mirror.invalid/simple", "UV_INDEX": "https://extra.invalid/simple"}))
+        with tempfile.TemporaryDirectory(prefix="cargo release café ") as directory:
+            self.exercise(Path(directory).resolve(), cargo=True)
+
+    def test_nested_cargo_release_uses_its_manifest_and_the_root_changelog(self):
+        with tempfile.TemporaryDirectory(prefix="nested release café ") as directory:
+            self.exercise(Path(directory).resolve(), cargo=True, crate_path="crate", publisher_only_retry=True)
+
+
+if __name__ == "__main__":
+    unittest.main()
