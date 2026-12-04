@@ -207,7 +207,7 @@ def _check_runtime_zip(site: Path, requested: frozenset[str]) -> None:
         if not zipfile.is_zipfile(stream):
             return
         deadline = time.monotonic() + ARCHIVE_SECONDS
-        with open_zip_index(site.name, stream, NATIVE_WHEEL, deadline) as archive:
+        with open_zip_index(site.name, stream, NATIVE_WHEEL, deadline, allow_prefix=True) as archive:
             for member in archive.infolist():
                 check_deadline(site.name, deadline)
                 root, sep, leaf = member.filename.partition("/")

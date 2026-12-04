@@ -554,6 +554,24 @@ class TestDependencyProvenance(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "requires filesystem distribution metadata"):
                         _dependency_probe.inspect_installation(PACKAGE)
 
+    def test_runtime_zip_application_uses_physical_offsets_for_identity_discovery(self):
+        path = self.root / "tools.pyz"
+        self.runtime_path.append(str(path))
+        for zip64 in (False, True):
+            for name in ("helper", PACKAGE):
+                with self.subTest(zip64=zip64, name=name):
+                    payload = io.BytesIO()
+                    with patch.object(zipfile, "ZIP_FILECOUNT_LIMIT", 1 if zip64 else 65535), zipfile.ZipFile(payload, "w") as archive:
+                        archive.writestr("__main__.py", b"")
+                        archive.writestr("helper-1.dist-info/METADATA", f"Name: {name}\nVersion: 1\n")
+                    self.assertEqual(b"PK\x06\x07" in payload.getvalue(), zip64)
+                    path.write_bytes(b"#!/usr/bin/env python3\n" + payload.getvalue())
+                    if name == PACKAGE:
+                        with self.assertRaisesRegex(ValueError, "requires filesystem distribution metadata"):
+                            _dependency_probe.inspect_installation(PACKAGE)
+                    else:
+                        self.assertEqual(_dependency_probe.inspect_installation(PACKAGE)["version"], VERSION)
+
     def test_runtime_finder_contributes_to_duplicate_identity_checks(self):
         dist = PathDistribution(self.installed / DIST)
         provider = SimpleNamespace(find_distributions=lambda _context: [dist])

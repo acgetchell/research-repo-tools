@@ -1009,6 +1009,8 @@ class TestBuildPolicy(unittest.TestCase):
                 dependency_provenance._verify_wheel_stream("pkg", io.BytesIO(payload), observed, limits=bounds, scripts=None, relocated_checks=None)
 
             verify(data, limits)
+            with self.assertRaisesRegex(ValueError, "ZIP64 end record|inconsistent ZIP central directory"):
+                verify(b"#!/usr/bin/env python3\n" + data, limits)
             with self.assertRaisesRegex(ValueError, "CRC-32"):
                 verify(data.replace(b"metadata", b"corrupt!", 1), limits)
             cases = [(data, replace(limits, directory_bytes=length - 1), "wheel.central_directory_bytes"), (data, replace(limits, entries=2), "wheel.entries")]

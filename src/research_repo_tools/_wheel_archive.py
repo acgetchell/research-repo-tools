@@ -26,7 +26,7 @@ def check_deadline(package: str, deadline: float) -> None:
         raise ValueError(f"{package}: wheel verification exceeded {ARCHIVE_SECONDS} seconds")
 
 
-def preflight(package: str, stream: BinaryIO, limits: WheelLimits, deadline: float) -> None:
+def preflight(package: str, stream: BinaryIO, limits: WheelLimits, deadline: float, *, allow_prefix: bool = False) -> None:
     check_deadline(package, deadline)
     size = stream.seek(0, os.SEEK_END)
     check_limit(package, "wheel.download_bytes", size, limits.download_bytes)
@@ -51,9 +51,16 @@ def preflight(package: str, stream: BinaryIO, limits: WheelLimits, deadline: flo
         if magic == b"PK\x06\x07":
             if disk64 or disks != 1 or position + _END64.size > end - _LOCATOR.size:
                 raise ValueError(f"{package}: invalid ZIP64 locator")
-            stream.seek(position)
-            magic, record_size, _, _, disk, start_disk, local64, entries64, length64, start64 = _END64.unpack(stream.read(_END64.size))
-            if magic != b"PK\x06\x06" or disk or start_disk or position + 12 + record_size != end - _LOCATOR.size:
+            physical = position
+            stream.seek(physical)
+            record = stream.read(_END64.size)
+            if allow_prefix and not record.startswith(b"PK\x06\x06"):
+                # CPython accepts a prepended launcher with a fixed-size ZIP64 end record.
+                physical = end - _LOCATOR.size - _END64.size
+                stream.seek(physical)
+                record = stream.read(_END64.size)
+            magic, record_size, _, _, disk, start_disk, local64, entries64, length64, start64 = _END64.unpack(record)
+            if magic != b"PK\x06\x06" or disk or start_disk or physical + 12 + record_size != end - _LOCATOR.size or start64 + length64 != position:
                 raise ValueError(f"{package}: invalid ZIP64 end record")
             if any(
                 old not in (actual, sentinel)
@@ -65,13 +72,15 @@ def preflight(package: str, stream: BinaryIO, limits: WheelLimits, deadline: flo
                 )
             ):
                 raise ValueError(f"{package}: inconsistent ZIP64 directory")
-            local, entries, length, start, end = local64, entries64, length64, start64, position
-    if local != entries or start + length != end:
+            local, entries, length, start, end = local64, entries64, length64, start64, physical
+    # Runtime ZIP applications can have a launcher before ZIP-relative offsets.
+    prefix = end - length - start
+    if local != entries or prefix < 0 or (prefix and not allow_prefix):
         raise ValueError(f"{package}: inconsistent ZIP central directory")
     check_limit(package, "wheel.central_directory_bytes", length, limits.directory_bytes)
     check_limit(package, "wheel.entries", entries, limits.entries)
     count_work(package, entries=entries)
-    stream.seek(start)
+    stream.seek(start + prefix)
     count = 0
     while stream.tell() < end:
         check_deadline(package, deadline)
@@ -90,9 +99,9 @@ def preflight(package: str, stream: BinaryIO, limits: WheelLimits, deadline: flo
 
 
 @contextmanager
-def open_zip_index(package: str, stream: BinaryIO, limits: WheelLimits, deadline: float) -> Iterator[zipfile.ZipFile]:
+def open_zip_index(package: str, stream: BinaryIO, limits: WheelLimits, deadline: float, *, allow_prefix: bool = False) -> Iterator[zipfile.ZipFile]:
     """Open a bounded ZIP index on the same file descriptor that passed preflight."""
-    preflight(package, stream, limits, deadline)
+    preflight(package, stream, limits, deadline, allow_prefix=allow_prefix)
     check_deadline(package, deadline)
     try:
         with zipfile.ZipFile(stream) as archive:
