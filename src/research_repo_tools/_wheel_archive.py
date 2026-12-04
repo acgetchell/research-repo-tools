@@ -165,13 +165,16 @@ def member_digest(package: str, archive: zipfile.ZipFile, member: zipfile.ZipInf
     probe.file_size += 1
     check_deadline(package, deadline)
     with archive.open(probe) as source:
-        while chunk := source.read(min(CHUNK_BYTES, member.file_size - count + 1)):
+        while True:
+            chunk = source.read(min(CHUNK_BYTES, member.file_size - count + 1))
+            check_deadline(package, deadline)
+            if not chunk:
+                break
             count += len(chunk)
             check_limit(package, "wheel.expanded_bytes", expanded_before + count, limits.expanded_bytes)
             check_limit(package, "wheel.member_bytes", count, limits.member_bytes)
             if count > member.file_size:
                 raise ValueError(f"{package}: expanded wheel member differs from its declared size")
-            check_deadline(package, deadline)
             digest.update(chunk)
     if count != member.file_size:
         raise ValueError(f"{package}: expanded wheel member differs from its declared size")

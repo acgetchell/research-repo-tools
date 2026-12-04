@@ -642,12 +642,14 @@ class TestBuildPolicy(unittest.TestCase):
 
             # Model GetFinalPathNameByHandle on a case-insensitive volume.
             with patch.object(Path, "resolve", return_value=actual):
-                self.assertEqual(_dependency_probe._windows_record_spelling(site, site, declared), PurePosixPath("sample/resource.bin"))
+                self.assertEqual(
+                    _dependency_probe._windows_record_spelling(site, site, declared, _dependency_probe._link_spellings), PurePosixPath("sample/resource.bin")
+                )
                 different = site / "other"
                 different.write_bytes(PAYLOAD)
                 lstat = Path.lstat
                 with patch.object(Path, "lstat", lambda path: lstat(different if str(path) == str(differently_cased) else path)):
-                    self.assertEqual(_dependency_probe._windows_record_spelling(site, site, declared), declared)
+                    self.assertEqual(_dependency_probe._windows_record_spelling(site, site, declared, _dependency_probe._link_spellings), declared)
 
             if os.name == "nt" and {p.name for p in package.iterdir()} == {"resource.bin"}:
                 info = site / "sample-1.dist-info"
@@ -657,6 +659,33 @@ class TestBuildPolicy(unittest.TestCase):
                 files = inspect_installation("sample", paths=(site,), limit=InstalledLimits(3, 4096))["files"]
                 assert isinstance(files, dict)
                 self.assertEqual(set(files), {"sample/resource.bin", "sample-1.dist-info/METADATA", "sample-1.dist-info/RECORD"})
+
+    def test_windows_record_spelling_keeps_the_link_name_for_an_external_cache_file(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            site = root / "site"
+            package = site / "sample"
+            package.mkdir(parents=True)
+            cached = root / "installer-cache.bin"
+            cached.write_bytes(PAYLOAD)
+            link = package / "resource.bin"
+            try:
+                link.symlink_to(cached)
+            except OSError as error:
+                if getattr(error, "winerror", None) == 1314:
+                    self.skipTest("Windows symlink privilege unavailable")
+                raise
+            declared = PurePosixPath("sample/RESOURCE.BIN")
+            # On a case-sensitive host, model the native lookup of this one alias.
+            declared_path = site / declared
+            lstat, is_link = Path.lstat, Path.is_symlink
+            with (
+                patch.object(Path, "is_symlink", lambda path: is_link(link if str(path) == str(declared_path) else path)),
+                patch.object(Path, "lstat", lambda path: lstat(link if str(path) == str(declared_path) else path)),
+            ):
+                result = _dependency_probe._windows_record_spelling(site, site, declared, _dependency_probe._link_spellings)
+            self.assertEqual(result, PurePosixPath("sample/resource.bin"))
+            self.assertEqual((site / result).resolve(strict=True), cached)
 
     def test_invalid_record_rows_fail_before_file_observation(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -1109,6 +1138,18 @@ class TestBuildPolicy(unittest.TestCase):
                 archive.open.return_value = io.BytesIO(content)
                 with self.assertRaisesRegex(ValueError, "expanded wheel member differs from its declared size"):
                     _wheel_archive.member_digest("sample", archive, member, NATIVE_WHEEL, 0, float("inf"))
+
+    def test_empty_member_must_finish_its_final_read_within_the_deadline(self) -> None:
+        with zipfile.ZipFile(io.BytesIO(), "w") as archive:
+            archive.writestr("sample.dist-info/RECORD", b"")
+            member = archive.getinfo("sample.dist-info/RECORD")
+            for finish in (1, 3):
+                with self.subTest(finish=finish), patch.object(_wheel_archive.time, "monotonic", side_effect=[0, finish]):
+                    if finish == 1:
+                        self.assertEqual(_wheel_archive.member_digest("sample", archive, member, NATIVE_WHEEL, 0, 2), hashlib.sha256(b"").hexdigest())
+                    else:
+                        with self.assertRaisesRegex(ValueError, "wheel verification exceeded"):
+                            _wheel_archive.member_digest("sample", archive, member, NATIVE_WHEEL, 0, 2)
 
     def test_member_hashing_bounds_all_reads_and_rechecks_relocated_data(self) -> None:
         data = PAYLOAD * 1000

@@ -10,11 +10,12 @@ import sys
 import tempfile
 import time
 import zipfile
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from email.message import Message
 from email.parser import Parser
+from functools import lru_cache
 from importlib.machinery import PathFinder
 from importlib.metadata import Distribution, DistributionFinder, MetadataNotFound, PathDistribution
 from itertools import chain
@@ -140,10 +141,25 @@ def _valid_record_hash(field: str) -> bool:
     return size == 0 or len(digest) == size
 
 
-def _windows_record_spelling(site: Path, physical_site: Path, entry: PurePosixPath) -> PurePosixPath:
+def _link_spellings(parent: str) -> dict[PureWindowsPath, str | None]:
+    """Index link names in a bounded directory without opening their targets."""
+    names: dict[PureWindowsPath, str | None] = {}
+    for candidate in site_entries(Path(parent)):
+        if candidate.is_symlink():
+            key = PureWindowsPath(candidate.name)
+            names[key] = None if key in names else candidate.name
+    return names
+
+
+def _windows_record_spelling(site: Path, physical_site: Path, entry: PurePosixPath, links: Callable[[str], dict[PureWindowsPath, str | None]]) -> PurePosixPath:
     """Use the on-disk case only when every differently spelled component names the same object."""
+    target = site / entry
     try:
-        actual = (site / entry).resolve(strict=True).relative_to(physical_site)
+        if target.is_symlink():
+            parent = target.parent.resolve(strict=True)
+            actual = parent.relative_to(physical_site) / (links(str(parent)).get(PureWindowsPath(entry.name)) or entry.name)
+        else:
+            actual = target.resolve(strict=True).relative_to(physical_site)
     except ValueError:
         return entry
     spelling = PurePosixPath(actual.as_posix())
@@ -164,6 +180,8 @@ def _records(directory: Path, package: str) -> Iterator[PurePosixPath]:
     path = directory / "RECORD"
     site = directory.parent
     physical_site = site.resolve(strict=True) if os.name == "nt" else None
+    # RECORD rows commonly group siblings. Retain at most one directory per pass.
+    links = lru_cache(maxsize=1)(_link_spellings)
     with _open_regular(path, f"{package}: installed RECORD requires a regular file", missing=f"{package}: installed RECORD is missing") as stream:
         check_limit(package, "installed.record_bytes", os.fstat(stream.fileno()).st_size, MAX_RECORD_BYTES)
         total = row_size = 0
@@ -193,7 +211,7 @@ def _records(directory: Path, package: str) -> Iterator[PurePosixPath]:
                 if (row[1] and not _valid_record_hash(row[1])) or (row[2] and not (row[2].isascii() and row[2].isdecimal())):
                     raise ValueError(f"{package}: invalid installed RECORD hash or size")
                 if (site / entry).exists():
-                    yield _windows_record_spelling(site, physical_site, entry) if physical_site is not None and ".." not in entry.parts else entry
+                    yield _windows_record_spelling(site, physical_site, entry, links) if physical_site is not None and ".." not in entry.parts else entry
         except csv.Error as error:
             raise ValueError(f"{package}: invalid installed RECORD") from error
 

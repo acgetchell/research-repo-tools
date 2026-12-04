@@ -860,6 +860,9 @@ class TestDependencyProvenance(unittest.TestCase):
                 self.assertTrue(all(item.closed for item in parts))
 
         run([full(payload[:3]), suffix(payload[3:6], "bytes 3-9/10"), suffix(payload[6:], "bytes 6-9/10")], [None, 3, 6])
+        run([full(payload[:3]), suffix(payload[3:6], "bytes 3-5/10"), suffix(payload[6:], "bytes 6-9/10")], [None, 3, 6])
+        run([response(payload, **{"Content-Range": "bytes 0-9/10"})], [None], expected_error="unexpected wheel Content-Range")
+        run([full(payload[:3]), suffix(payload[3:], "bytes 3-9/10", **{"Content-Encoding": "gzip"})], [None, 3], expected_error="encoded wheel response")
         run([full(payload[:3]), full(payload)], [None, 3], budget=13)
         run([full(payload[:3]), full(payload)], [None, 3], expected_error="verification.download_bytes", budget=12)
         run([response(payload[:3], **{"Content-Length": "10", "ETag": 'W/"weak"'}), full(payload)], [None, None], budget=13)
