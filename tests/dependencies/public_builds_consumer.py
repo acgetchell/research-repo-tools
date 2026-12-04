@@ -820,7 +820,7 @@ class TestBuildPolicy(unittest.TestCase):
                     verify_wheel_payload("sample", buffer.getvalue(), {"files": files})
 
     def test_environment_inventory_is_linear_and_rechecks_live_identities(self) -> None:
-        for damage in (None, "duplicate", "added", "removed", "changed"):
+        for damage in (None, "duplicate", "added", "removed", "changed", "unclaimed"):
             with self.subTest(damage=damage), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 environment = root / ".venv"
@@ -861,6 +861,13 @@ class TestBuildPolicy(unittest.TestCase):
                     )
                 (root / "uv.lock").write_bytes(lock.encode())
                 graph = dependency_graphs.inspect_project(root, DependencyProject("python"))
+                if damage == "unclaimed":
+                    owned = site / "consumer-1.0.dist-info"
+                    owned.mkdir()
+                    (owned / "METADATA").write_bytes(b"Name: consumer\nVersion: 1.0\n")
+                    (owned / "RECORD").write_bytes(b"consumer-1.0.dist-info/METADATA,,\nassets/payload,,\n")
+                    (site / "assets").mkdir()
+                    (site / "assets/payload").write_bytes(b"project-owned")
                 original_open = _dependency_probe._open_regular
                 metadata_reads = []
                 verified = []
@@ -885,6 +892,8 @@ class TestBuildPolicy(unittest.TestCase):
                         shutil.rmtree(site / "sample0-1.0.dist-info")
                     elif damage == "changed":
                         (site / "sample0.py").write_bytes(b"unpublished bytes\n")
+                    elif damage == "unclaimed":
+                        (site / "consumer-1.0.dist-info/RECORD").write_bytes(b"consumer-1.0.dist-info/METADATA,,\n")
 
                 with (
                     patch.object(_dependency_probe, "_open_regular", counted_open),

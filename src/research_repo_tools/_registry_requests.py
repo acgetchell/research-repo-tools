@@ -426,24 +426,19 @@ class _WheelDownload:
         bound = self.limit if self.total is None else self.total
         if declared is not None:
             bound = min(bound, offset + declared)
-        try:
-            for chunk in _chunks(response, bound - offset, remaining):
-                self.received += len(chunk)
-                count_download(package, len(chunk))
-                check_limit(package, "wheel.download_bytes", self.received, self.limit)
-                if self.received > bound:
-                    raise ValueError(f"{mismatch} (received={self.received}, expected at most {bound})")
-                try:
-                    if self.destination.write(chunk) != len(chunk):
-                        raise OSError("short write")
-                except OSError as error:
-                    raise ValueError(f"{package}: temporary wheel storage failed at {self.received} bytes: {error}") from error
-                self.hashed.update(chunk)
-        except http.client.IncompleteRead as error:
-            # Charge discarded transport bytes. Only successfully framed chunks
-            # have reached the spool and can supply the next range offset.
-            count_download(package, len(error.partial))
-            raise
+        # read1 returns payload bytes. An incomplete chunk delimiter is only HTTP framing.
+        for chunk in _chunks(response, bound - offset, remaining):
+            self.received += len(chunk)
+            count_download(package, len(chunk))
+            check_limit(package, "wheel.download_bytes", self.received, self.limit)
+            if self.received > bound:
+                raise ValueError(f"{mismatch} (received={self.received}, expected at most {bound})")
+            try:
+                if self.destination.write(chunk) != len(chunk):
+                    raise OSError("short write")
+            except OSError as error:
+                raise ValueError(f"{package}: temporary wheel storage failed at {self.received} bytes: {error}") from error
+            self.hashed.update(chunk)
         if declared is not None and self.received - offset != declared:
             raise http.client.IncompleteRead(b"", declared - (self.received - offset))
         if response.status == 206 and self.total is not None and self.received < self.total:

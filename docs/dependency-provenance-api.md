@@ -96,8 +96,9 @@ content budget. Executable launchers may carry bytes after an embedded runtime
 ZIP. Published wheels must end at the declared ZIP comment. A root that cannot
 be inspected prevents verification.
 Identity discovery honors archive subdirectories on the runtime search path. It
-reads stored, deflated or BZIP2 metadata members under a 2 MiB compressed and
-1 MiB expanded limit. Published wheels use stored or deflated members.
+reads each stored, deflated or BZIP2 identity metadata member through its final
+CRC check. The 2 MiB compressed and 1 MiB expanded limits therefore include
+any description body in the ZIP member. Published wheels use stored or deflated members.
 Filesystem discovery reads up to 1 MiB of headers per candidate and ignores its
 description body. The selected distribution must have filesystem metadata. Its
 METADATA, WHEEL and direct_url.json files each permit 1 MiB in full. A filename or set of WHEEL

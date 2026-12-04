@@ -930,6 +930,13 @@ class TestDependencyProvenance(unittest.TestCase):
         run([full(payload[:3]), full(payload)], [None, 3], budget=13)
         run([full(payload[:3]), full(payload)], [None, 3], expected_error="verification.download_bytes", budget=12)
         run([response(payload[:3], **{"Content-Length": "10", "ETag": 'W/"weak"'}), full(payload)], [None, None], budget=13)
+        wire = Mock()
+        wire.makefile.return_value = io.BytesIO(b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nETag: "v1"\r\n\r\n3\r\n012\r')
+        interrupted = http.client.HTTPResponse(wire)
+        interrupted.url = url
+        interrupted.begin()
+        run([interrupted, suffix(payload[3:], "bytes 3-9/10")], [None, 3], budget=len(payload))
+
         unknown = response(b"", ETag=tag)
         with patch.object(unknown, "read1", side_effect=[payload[:3], http.client.IncompleteRead(b"", 1)]):
             run([unknown, suffix(payload[3:], "bytes 3-9/10")], [None, 3], locked_size=None)

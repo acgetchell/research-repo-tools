@@ -310,7 +310,8 @@ def verify_python_environment(
     unexpected = set(installed) - owned - {dependency.source.package for dependency in graph.dependencies}
     if unexpected:
         raise ValueError(f"dependency environment {sites[0]} contains unlocked distributions: {', '.join(sorted(unexpected))}; sync the declared lock")
-    roots = {record.parts[0] for dist in inventory.values() for record in dist.records if ".." not in record.parts}
+    records = {name: dist.records for name, dist in inventory.items()}
+    roots = {record.parts[0] for paths in records.values() for record in paths if ".." not in record.parts}
     shared_files = frozenset(record.as_posix() for name in installed - owned for record in inventory[name].records if ".." not in record.parts)
     legacy = _legacy_uv_hooks(sites[0])
     recognized = {path.name for path, content in legacy.files if content is not None}
@@ -376,7 +377,7 @@ def verify_python_environment(
 
     def unchanged() -> None:
         current = distribution_inventory(tuple(sites))
-        if current.keys() != installed:
+        if current.keys() != installed or any(dist.records != records[name] for name, dist in current.items()):
             raise ValueError("installed dependency inventory changed during verification")
         if {entry.name for entry in site_entries(sites[0])} - roots - {"__pycache__"} - recognized:
             raise ValueError(f"dependency environment contains unpublished files or startup hooks at {sites[0]}")
