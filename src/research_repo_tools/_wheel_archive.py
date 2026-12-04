@@ -53,7 +53,10 @@ def preflight(package: str, stream: BinaryIO, limits: WheelLimits, deadline: flo
         raise ValueError(f"{package}: missing ZIP end record")
     end, tail = record
     _, disk, start_disk, local, entries, length, start, comment = _END.unpack_from(tail)
-    if disk or start_disk or _END.size + comment != len(tail):
+    # A launcher can embed its ZIP as an executable resource followed by other bytes.
+    # Keep the end of a published wheel exact and require the full comment in both modes.
+    comment_end = _END.size + comment
+    if disk or start_disk or comment_end > len(tail) or (not allow_prefix and comment_end != len(tail)):
         raise ValueError(f"{package}: invalid or multidisk ZIP end record")
     if end >= _LOCATOR.size:
         stream.seek(end - _LOCATOR.size)

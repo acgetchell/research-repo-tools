@@ -55,6 +55,7 @@ class InstalledLimits:
 
 
 NATIVE_INSTALLATION = InstalledLimits(100_000, 8 * GIB)
+RECEIPT_INSTALLATION = InstalledLimits(MAX_INSTALLED_FILES, MAX_BUFFERED_BYTES)
 
 
 def buffered_limits(limit: int) -> WheelLimits:

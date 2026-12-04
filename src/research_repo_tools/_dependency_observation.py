@@ -33,21 +33,18 @@ class DependencyOperation:
         self.checked_at = 0.0
         self.refresh()
 
-    @verification_budget()
     def refresh(self) -> None:
         """Refresh dependency evidence and reject any change to the guarded inputs or runtime."""
         from research_repo_tools.dependency_provenance import check_release_dependencies
 
-        for verify, _ in self.guards:
-            verify()
+        self.check_inputs()
         guards: list[tuple[Callable[[], None], str]] = []
         token = _GUARDS.set(guards)
         try:
             check_release_dependencies(self.root, packages=self.packages)
         finally:
             _GUARDS.reset(token)
-        for verify, _ in self.guards:
-            verify()
+        self.check_inputs()
         if self.guards and tuple(identity for _, identity in guards) != tuple(identity for _, identity in self.guards):
             raise ValueError("dependency operation inputs or runtime changed during fresh verification")
         self.guards = tuple(guards)

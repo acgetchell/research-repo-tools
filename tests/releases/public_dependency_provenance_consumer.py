@@ -170,6 +170,29 @@ class TestDependencyProvenance(unittest.TestCase):
         self.inventory["urls"] = [sdist]
         self.assertIn("sdist build receipt", self.run_cli("release", "dependencies", expected=1))
 
+    def test_unchanged_operation_refresh_fits_the_entry_budget_and_still_checks_bytes(self):
+        measured = []
+        check = _dependency_limits.check_limit
+
+        def measure(package, resource, observed, limit):
+            if resource == "verification.content_bytes":
+                measured.append(observed)
+            check(package, resource, observed, limit)
+
+        with patch.object(_dependency_limits, "check_limit", side_effect=measure):
+            operation = DependencyOperation(self.root, (PACKAGE,))
+        entry_cost = max(measured)
+        self.assertGreater(entry_cost, 0)
+        with patch.object(_dependency_limits, "MAX_TOTAL_CONTENT", entry_cost):
+            operation.refresh()
+            self.assertEqual(self.network.call_count, 2)
+            (self.installed / "research_repo_tools/__init__.py").write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "changed"):
+                operation.refresh()
+            self.assertEqual(self.network.call_count, 2)
+        with patch.object(_dependency_limits, "MAX_TOTAL_CONTENT", 1), self.assertRaisesRegex(ValueError, "verification.content_bytes"):
+            operation.check_inputs()
+
     def test_source_build_controller_checks_relocated_published_wheel_script(self):
         policy = self.root / "dependency-sources.toml"
         with policy.open("ab") as stream:
@@ -514,6 +537,24 @@ class TestDependencyProvenance(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "expected exactly one installed distribution, found 2"):
                     _dependency_probe.inspect_installation(PACKAGE, paths=paths)
 
+    def test_discovery_ignores_description_bodies_but_bounds_selected_metadata(self):
+        directory = self.installed / "helper-1.dist-info"
+        directory.mkdir()
+        metadata = directory / "METADATA"
+        for newline in (b"\n", b"\r\n", b"\r"):
+            with self.subTest(newline=newline), patch.object(_dependency_probe, "MIB", 16384):
+                # The first CRLF can straddle a discovery read boundary.
+                header = b"Name: helper" + newline + b"X-Padding: "
+                header += b"x" * (8191 - len(header))
+                body = b"Name: " + PACKAGE.encode() + newline + b"d" * 20000
+                metadata.write_bytes(header + newline * 2 + body)
+                self.assertEqual(_dependency_probe.inspect_installation(PACKAGE)["version"], VERSION)
+                with self.assertRaisesRegex(ValueError, "installed.METADATA_bytes"):
+                    _dependency_probe.inspect_installation("helper")
+                metadata.write_bytes(b"Name: " + PACKAGE.encode() + newline * 2 + body)
+                with self.assertRaisesRegex(ValueError, "found 2"):
+                    _dependency_probe.inspect_installation(PACKAGE)
+
     def test_selected_lookup_checks_legacy_file_identity_within_metadata_budget(self):
         legacy = self.installed / "helper.egg-info"
         for paths in (None, (self.installed,)):
@@ -587,13 +628,36 @@ class TestDependencyProvenance(unittest.TestCase):
                     else:
                         self.assertEqual(_dependency_probe.inspect_installation(PACKAGE)["version"], VERSION)
 
+    def test_windows_launcher_inspects_its_embedded_zip_with_trailing_resource_padding(self):
+        path = self.root / "pytest.exe"
+        self.runtime_path.append(str(path))
+        for name in ("helper", PACKAGE):
+            with self.subTest(name=name):
+                stream = io.BytesIO()
+                with zipfile.ZipFile(stream, "w") as archive:
+                    archive.writestr("__main__.py", b"")
+                    archive.writestr("helper-1.dist-info/METADATA", f"Name: {name}\n")
+                path.write_bytes(b"MZ launcher fixture" + stream.getvalue() + bytes(32))
+                with zipfile.ZipFile(path) as archive:
+                    self.assertEqual(archive.read("__main__.py"), b"")
+                if name == PACKAGE:
+                    with self.assertRaisesRegex(ValueError, "requires filesystem distribution metadata"):
+                        _dependency_probe.inspect_installation(PACKAGE)
+                else:
+                    self.assertEqual(_dependency_probe.inspect_installation(PACKAGE)["version"], VERSION)
+                with path.open("rb") as source, self.assertRaisesRegex(ValueError, "ZIP end record"):
+                    _wheel_archive.preflight(PACKAGE, source, _dependency_limits.NATIVE_WHEEL, float("inf"))
+
     def test_runtime_zip_snapshot_is_independent_of_its_live_source_and_charged(self):
         path = self.root / "helpers.zip"
         self.runtime_path.append(str(path))
         with zipfile.ZipFile(path, "w") as archive:
             archive.writestr("helper-1.dist-info/METADATA", b"Name: helper\nVersion: 1\n")
         original = path.read_bytes()
-        with patch.object(_dependency_limits, "MAX_TOTAL_CONTENT", len(original) - 1), self.assertRaisesRegex(ValueError, "verification.content_bytes"):
+        with (
+            patch.object(_dependency_limits, "MAX_TOTAL_CONTENT", len(original) - 1),
+            self.assertRaisesRegex(ValueError, r"helpers\.zip: verification\.content_bytes"),
+        ):
             _dependency_probe.inspect_installation(PACKAGE)
         inspect = _dependency_probe._check_zip_identities
 

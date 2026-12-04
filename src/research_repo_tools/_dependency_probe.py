@@ -89,9 +89,31 @@ def _open_regular(path: Path, diagnostic: str, *, missing: str | None = None) ->
             raise ValueError(f"{diagnostic} (changed while reading)")
 
 
-def _read_metadata(directory: Path, leaf: str) -> bytes | None:
+# RFC 822-style metadata allows LF, CRLF or CR. A blank line ends the headers.
+_HEADER_END = re.compile(rb"(?:\r\n|\r(?!\n)|\n){2}")
+
+
+def _read_discovery_headers(stream: BinaryIO, package: str, leaf: str) -> bytes:
+    data = bytearray()
+    while chunk := stream.read(min(8192, MIB + 1 - len(data))):
+        count_inventory(package, 0, len(chunk))
+        start = max(0, len(data) - 3)
+        data.extend(chunk)
+        if data.startswith((b"\r", b"\n")):
+            return b""
+        end = _HEADER_END.search(data, start)
+        if end:
+            del data[end.end() :]
+            break
+    check_limit(package, f"installed.{leaf}_bytes", len(data), MIB)
+    return bytes(data)
+
+
+def _read_metadata(directory: Path, leaf: str, *, headers_only: bool = False) -> bytes | None:
     try:
         with _open_regular(directory / leaf, f"{directory.name}: installed metadata requires a regular {leaf}") as stream:
+            if headers_only:
+                return _read_discovery_headers(stream, directory.name, leaf)
             data = stream.read(MIB + 1)
     except FileNotFoundError:
         return None
@@ -100,15 +122,15 @@ def _read_metadata(directory: Path, leaf: str) -> bytes | None:
     return data
 
 
-def _metadata_headers(path: Path, *, allow_legacy_file: bool = False) -> Message:
+def _metadata_headers(path: Path, *, discovery: bool = False) -> Message:
     if path.is_dir():
-        metadata = _read_metadata(path, "METADATA")
+        metadata = _read_metadata(path, "METADATA", headers_only=discovery)
         if metadata is None and (path.suffix.lower() == ".egg-info" or path.name.upper() == "EGG-INFO"):
-            metadata = _read_metadata(path, "PKG-INFO")
-    elif allow_legacy_file and path.suffix.lower() == ".egg-info" and path.is_file():
+            metadata = _read_metadata(path, "PKG-INFO", headers_only=discovery)
+    elif discovery and path.suffix.lower() == ".egg-info" and path.is_file():
         # Older installers wrote PKG-INFO directly into a single .egg-info file.
         # Its Name participates in discovery, but it cannot provide a RECORD.
-        metadata = _read_metadata(path.parent, path.name)
+        metadata = _read_metadata(path.parent, path.name, headers_only=True)
     else:
         raise ValueError(f"{path.name}: installed metadata requires a directory")
     if metadata is None:
@@ -462,7 +484,7 @@ def inspect_selected_installations(
         stem = directory.parent.stem if directory.name.upper() == "EGG-INFO" and directory.parent.suffix.lower() == ".egg" else directory.stem
         claims = {_normalized(stem.partition("-")[0])}
         try:
-            headers = _metadata_headers(directory, allow_legacy_file=True)
+            headers = _metadata_headers(directory, discovery=True)
         except MetadataNotFound:
             if claims & requested:
                 raise

@@ -85,20 +85,25 @@ pass, including retries and fresh inventories, permits 32 GiB of wheel downloads
 one million RECORD rows and 256 MiB of installation metadata. It also permits a
 combined 128 GiB of declared expansion, installed reads and relocated file checks,
 and eight million visits to ZIP entries, site entries, package entries and installed
-files. Each later freshness pass starts with a fresh budget. Path indexing charges
+files. Replaying the installed-file checks before and after a refresh and acquiring
+fresh evidence each have their own pass budget. Path indexing charges
 each ZIP name's UTF-8 length times its component count against four times the ZIP
 directory byte allowance. Each filesystem search root permits 100,000 entries.
 Each environment is searched once for all selected identities and searched again
 during freshness checks. Each runtime ZIP root is copied in bounded chunks to a
 private temporary file before index preflight. Its bytes count toward the total
-content budget. A root that cannot be inspected prevents verification.
+content budget. Executable launchers may carry bytes after an embedded runtime
+ZIP. Published wheels must end at the declared ZIP comment. A root that cannot
+be inspected prevents verification.
 Identity discovery honors archive subdirectories on the runtime search path. It
 reads stored, deflated or BZIP2 metadata members under a 2 MiB compressed and
 1 MiB expanded limit. Published wheels use stored or deflated members.
-The selected distribution must have filesystem metadata. Each METADATA, WHEEL
-and direct_url.json file permits 1 MiB. A filename or set of WHEEL
+Filesystem discovery reads up to 1 MiB of headers per candidate and ignores its
+description body. The selected distribution must have filesystem metadata. Its
+METADATA, WHEEL and direct_url.json files each permit 1 MiB in full. A filename or set of WHEEL
 Tag headers permits 4,096 expanded tags, including repeats. Bounds apply per process.
-Receipt-backed wheels retain the 256 MiB and 10,000-entry limits.
+Receipt-backed wheels retain the 256 MiB and 10,000-entry limits. Their normal
+project installations allow 512 MiB and 10,000 files, including installer metadata.
 
 Individually selected tooling uses PyPI. For a package declared under `source-builds`,
 the normal project environment requires a current authenticated receipt linking its locked

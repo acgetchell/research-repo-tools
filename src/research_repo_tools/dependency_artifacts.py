@@ -13,7 +13,7 @@ from packaging.markers import Marker, UndefinedEnvironmentName
 from packaging.tags import Tag
 
 from research_repo_tools._archive_paths import ArchivePaths
-from research_repo_tools._dependency_limits import NATIVE_INSTALLATION, NATIVE_WHEEL, verification_budget
+from research_repo_tools._dependency_limits import NATIVE_INSTALLATION, NATIVE_WHEEL, RECEIPT_INSTALLATION, verification_budget
 from research_repo_tools._dependency_observation import retain_guard
 from research_repo_tools._venv_config import environment_site_packages, isolated_configuration, matches_running_python
 from research_repo_tools.dependency_policy import MAX_SNAPSHOT_FILE_BYTES, MAX_SNAPSHOT_FILES, InputSnapshot, _read_input
@@ -336,7 +336,7 @@ def verify_python_environment(
         report("started", "installed bytes", graph=scope, checked=index, total=len(installed - owned), detail=name)
         # Only another independently verified distribution may account for a
         # shared namespace file missing from this wheel.
-        installed_limit = MAX_WHEEL_BYTES if builds is not None and name in builds.packages else NATIVE_INSTALLATION
+        installed_limit = RECEIPT_INSTALLATION if builds is not None and name in builds.packages else NATIVE_INSTALLATION
         observed = inspect_distribution(inventory[name], limit=installed_limit, shared_files=shared_files)
         matches = [item for item in locked if canonicalize_name(item["name"]) == name and item["version"] == observed.get("version")]
         selected = active_indexes.get(name)
@@ -381,7 +381,7 @@ def verify_python_environment(
         if {entry.name for entry in site_entries(sites[0])} - roots - {"__pycache__"} - recognized:
             raise ValueError(f"dependency environment contains unpublished files or startup hooks at {sites[0]}")
         for name, observed in observations:
-            installed_limit = MAX_WHEEL_BYTES if builds is not None and name in builds.packages else NATIVE_INSTALLATION
+            installed_limit = RECEIPT_INSTALLATION if builds is not None and name in builds.packages else NATIVE_INSTALLATION
             if inspect_distribution(current[name], limit=installed_limit, shared_files=shared_files) != observed:
                 raise ValueError(f"installed dependency changed during verification: {name}")
         legacy.verify()

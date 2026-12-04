@@ -376,6 +376,14 @@ class TestSourceBuilds(unittest.TestCase):
         self.assertEqual((scripts / "native-tool.exe").read_bytes(), PAYLOAD)
         self.assertEqual((scripts.parent / "share/sample/kernel.json").read_bytes(), b'{"argv":["python"]}\n')
         verify_python_environment(self.graph)
+        site = self.root / ".venv/Lib/site-packages" if os.name == "nt" else next((self.root / ".venv/lib").glob("python*/site-packages"))
+        # Model installer bookkeeping taking the live tree over the exact wheel ceiling.
+        (site / "sample_pkg-1.2.3.dist-info/uv_cache.json").write_bytes(b" " * len(receipt.payload) + b"{}")
+        with (
+            patch.object(dependency_build_receipts, "MAX_WHEEL_BYTES", len(receipt.payload)),
+            patch.object(dependency_build_receipts, "verify_build_receipt", return_value=receipt),
+        ):
+            verify_python_environment(self.graph)
         (scripts / "native-tool.exe").write_bytes(PAYLOAD.replace(b"\r\n", b"\n"))
         with self.assertRaisesRegex(ValueError, "installed script differs"):
             verify_python_environment(self.graph)
@@ -385,7 +393,6 @@ class TestSourceBuilds(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "differs"):
             verify_python_environment(self.graph)
         data.write_bytes(b'{"argv":["python"]}\n')
-        site = self.root / ".venv/Lib/site-packages" if os.name == "nt" else next((self.root / ".venv/lib").glob("python*/site-packages"))
         resource = site / "_vendor/assets.data/model.data"
         self.assertEqual(resource.read_bytes(), PAYLOAD)
         resource.write_bytes(PAYLOAD[::-1])
@@ -948,7 +955,7 @@ class TestBuildPolicy(unittest.TestCase):
                     def read(size=-1):
                         self.assertGreaterEqual(size, 0)
                         self.assertLessEqual(size, 4 * 1024 * 1024, "small files must not reserve the whole package allowance")
-                        reads.append(size)
+                        reads.append((path.name, size))
                         return stream.read(size)
 
                     proxy = Mock(wraps=stream)
@@ -962,7 +969,9 @@ class TestBuildPolicy(unittest.TestCase):
                 self.assertEqual(inspect_installation("sample", paths=(site,), limit=total)["files"], expected)
                 with self.assertRaisesRegex(ValueError, rf"sample: installed\.bytes limit exceeded \(observed={total}, limit={total - 1}\)"):
                     inspect_installation("sample", paths=(site,), limit=total - 1)
-            self.assertTrue(reads)
+            payload_reads = [size for name, size in reads if name == "sample.bin"]
+            self.assertTrue(payload_reads)
+            self.assertLess(max(payload_reads), len(contents["sample.bin"]))
             changed = contents["sample.bin"][:-1] + b"!"
             (site / "sample.bin").write_bytes(changed)
             hashes = inspect_installation("sample", paths=(site,))["files"]
@@ -1128,6 +1137,21 @@ class TestBuildPolicy(unittest.TestCase):
                 with self.subTest(zip64=zip64, diagnostic=diagnostic), patch.object(zipfile, "ZipFile", side_effect=AssertionError("allocated ZIP index")):
                     with self.assertRaisesRegex(ValueError, diagnostic):
                         verify(payload, bounds)
+
+    def test_wheel_rejects_nonregular_members_before_hashing(self) -> None:
+        for name, mode, content, error in (
+            ("link", 0o120777, b"unused", "cannot contain symlinks"),
+            ("pipe", 0o010644, b"", "unsupported file type"),
+            ("dir/", 0o040755, b"unexpected", "nonempty directory"),
+        ):
+            buffer = io.BytesIO()
+            with self.subTest(name=name), zipfile.ZipFile(buffer, "w") as archive:
+                member = zipfile.ZipInfo(name)
+                member.create_system = 3
+                member.external_attr = mode << 16
+                archive.writestr(member, content)
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, error):
+                verify_wheel_payload("sample", buffer.getvalue(), {"files": {}})
 
     def test_member_stream_must_match_its_declared_length(self) -> None:
         member = zipfile.ZipInfo("sample.txt")
