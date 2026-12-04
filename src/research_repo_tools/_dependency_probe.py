@@ -1,18 +1,120 @@
 """Inert installed-distribution observation; never start a consumer interpreter."""
 
+import csv
 import hashlib
 import os
 import re
 import stat
+from collections.abc import Iterator
 from dataclasses import dataclass
-from importlib.metadata import Distribution, distributions
+from email.parser import Parser
+from importlib.metadata import Distribution, MetadataNotFound, PathDistribution, distributions
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
-MAX_INSTALLED_BYTES = 32 * 1024 * 1024
-# Full native environments include engines exceeding 256 MiB on Linux.
-# Callers must opt in; selected-tool observations retain their smaller default.
-MAX_NATIVE_BYTES = 512 * 1024 * 1024
-MAX_INSTALLED_FILES = 10000
+from research_repo_tools._dependency_limits import (
+    CHUNK_BYTES,
+    MAX_BUFFERED_BYTES,
+    MAX_INSTALLED_BYTES,
+    MAX_INSTALLED_FILES,
+    MAX_PATH_BYTES,
+    MAX_RECORD_BYTES,
+    MAX_RECORD_ROW_BYTES,
+    MAX_RECORD_ROWS,
+    MAX_SITE_ENTRIES,
+    MIB,
+    InstalledLimits,
+    check_limit,
+    count_inventory,
+    count_work,
+    verification_budget,
+)
+
+# Legacy ceiling for runtime bundles and explicit byte-only calls.
+MAX_NATIVE_BYTES = MAX_BUFFERED_BYTES
+
+
+def _metadata_directory(dist: Distribution) -> Path:
+    # importlib.metadata exposes read_text/files but neither supports a read limit.
+    # Only a filesystem PathDistribution has a metadata directory we can bound.
+    path = getattr(dist, "_path", None)
+    if not isinstance(dist, PathDistribution) or not isinstance(path, Path):
+        raise ValueError("installed provenance requires filesystem distribution metadata")
+    if path.is_symlink() or path.is_junction():
+        raise ValueError(f"{path.name}: installed metadata directory must not be a link")
+    return path
+
+
+def _read_metadata(directory: Path, leaf: str) -> bytes | None:
+    path = directory / leaf
+    try:
+        if not stat.S_ISREG(path.stat().st_mode):
+            raise ValueError(f"{directory.name}: installed metadata requires a regular {leaf}")
+        with path.open("rb") as stream:
+            data = stream.read(MIB + 1)
+    except FileNotFoundError:
+        if path.is_symlink():
+            raise ValueError(f"{directory.name}: installed metadata requires a regular {leaf}") from None
+        return None
+    check_limit(directory.name, f"installed.{leaf}_bytes", len(data), MIB)
+    count_inventory(directory.name, 0, len(data))
+    return data
+
+
+def _identity(directory: Path) -> tuple[str, str]:
+    metadata = _read_metadata(directory, "METADATA")
+    if metadata is None and directory.suffix.lower() == ".egg-info":
+        metadata = _read_metadata(directory, "PKG-INFO")
+    if metadata is None:
+        raise MetadataNotFound(directory.name)
+    headers = Parser().parsestr(metadata.decode("utf-8"), headersonly=True)
+    if len(headers.get_all("Name", [])) != 1 or len(headers.get_all("Version", [])) != 1:
+        raise ValueError("installed distribution requires a package name and version, each declared exactly once")
+    name, version = headers.get("Name"), headers.get("Version")
+    if not name or not version or re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?", name) is None:
+        raise ValueError("installed distribution requires a package name and version")
+    return _normalized(name), version
+
+
+def _records(directory: Path, package: str) -> Iterator[PurePosixPath]:
+    path = directory / "RECORD"
+    try:
+        info = path.stat()
+    except FileNotFoundError as error:
+        raise ValueError(f"{package}: installed RECORD is missing") from error
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"{package}: installed RECORD requires a regular file")
+    check_limit(package, "installed.record_bytes", info.st_size, MAX_RECORD_BYTES)
+    with path.open("rb") as stream:
+        total = row_size = 0
+
+        def lines() -> Iterator[str]:
+            nonlocal total, row_size
+            while line := stream.readline(min(MAX_RECORD_BYTES - total, MAX_RECORD_ROW_BYTES - row_size) + 1):
+                total += len(line)
+                row_size += len(line)
+                check_limit(package, "installed.record_bytes", total, MAX_RECORD_BYTES)
+                check_limit(package, "installed.record_row_bytes", row_size, MAX_RECORD_ROW_BYTES)
+                yield line.decode("utf-8")
+
+        try:
+            for count, row in enumerate(csv.reader(lines(), strict=True), 1):
+                check_limit(package, "installed.record_rows", count, MAX_RECORD_ROWS)
+                count_inventory(package, 1, row_size)
+                row_size = 0
+                if not 1 <= len(row) <= 3 or not row[0]:
+                    raise ValueError(f"{package}: invalid installed RECORD row")
+                check_limit(package, "installed.path_bytes", len(row[0].encode("utf-8")), MAX_PATH_BYTES)
+                entry = PurePosixPath(row[0].replace(os.sep, "/"))
+                if entry.is_absolute() or PureWindowsPath(str(entry)).drive or "\\" in str(entry) or not entry.parts:
+                    raise ValueError(f"{package}: installed RECORD contains an unsafe path")
+                # Keep importlib's installed-files semantics. Missing wheel payloads
+                # still fail the archive comparison; absent paths cannot claim ownership.
+                if len(row) > 1 and row[1] and "=" not in row[1] or len(row) == 3 and row[2] and not row[2].isdecimal():
+                    raise ValueError(f"{package}: invalid installed RECORD hash or size")
+                if (directory.parent / entry).exists():
+                    yield entry
+        except csv.Error as error:
+            raise ValueError(f"{package}: invalid installed RECORD") from error
 
 
 def _normalized(value: str) -> str:
@@ -30,33 +132,45 @@ class DistributionSnapshot:
     name: str
     version: str
     location: Path
+    metadata_root: str
     records: tuple[PurePosixPath, ...]
     direct_url: str | None
     wheel: str | None
 
     def __init__(self, dist: Distribution) -> None:
-        metadata = dist.metadata
-        name, version = metadata.get("Name"), metadata.get("Version")
-        if not name or not version or re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?", name) is None:
-            raise ValueError("installed distribution requires a package name and version")
-        files = dist.files
-        if files is None:
-            raise ValueError(f"{name}: installed RECORD is missing")
-        records = tuple(PurePosixPath(str(path).replace(os.sep, "/")) for path in files)
-        if any(path.is_absolute() or PureWindowsPath(str(path)).drive or "\\" in str(path) for path in records):
-            raise ValueError(f"{name}: installed RECORD contains an unsafe path")
-        object.__setattr__(self, "name", _normalized(name))
+        directory = _metadata_directory(dist)
+        name, version = _identity(directory)
+        object.__setattr__(self, "name", name)
         object.__setattr__(self, "version", version)
         object.__setattr__(self, "location", Path(str(dist.locate_file(""))))
-        object.__setattr__(self, "records", records)
-        object.__setattr__(self, "direct_url", dist.read_text("direct_url.json"))
-        object.__setattr__(self, "wheel", dist.read_text("WHEEL"))
+        object.__setattr__(self, "metadata_root", directory.name)
+        object.__setattr__(self, "records", tuple(_records(directory, name)))
+        for field, leaf in (("direct_url", "direct_url.json"), ("wheel", "WHEEL")):
+            data = _read_metadata(directory, leaf)
+            object.__setattr__(self, field, None if data is None else data.decode("utf-8"))
 
 
+def site_entries(site: Path) -> Iterator[os.DirEntry[str]]:
+    """Bound enumeration before accumulating site roots or distribution identities."""
+    with os.scandir(site) as entries:
+        for count, entry in enumerate(entries, 1):
+            check_limit(site.name, "installed.site_entries", count, MAX_SITE_ENTRIES)
+            count_work(site.name, entries=1)
+            yield entry
+
+
+def _site_distributions(paths: tuple[Path, ...]) -> Iterator[PathDistribution]:
+    for site in paths:
+        for entry in site_entries(site):
+            if entry.name.lower().endswith((".dist-info", ".egg-info")):
+                yield PathDistribution(Path(entry.path))
+
+
+@verification_budget()
 def distribution_inventory(paths: tuple[Path, ...]) -> dict[str, DistributionSnapshot]:
     """Read each identity once per observation pass, rejecting all duplicates."""
     inventory = {}
-    for dist in distributions(path=[str(path) for path in paths]):
+    for dist in _site_distributions(paths):
         snapshot = DistributionSnapshot(dist)
         if snapshot.name in inventory:
             raise ValueError("dependency environment contains duplicate installed identities")
@@ -64,50 +178,53 @@ def distribution_inventory(paths: tuple[Path, ...]) -> dict[str, DistributionSna
     return inventory
 
 
-def _hashes(dist: DistributionSnapshot, *, limit: int = MAX_INSTALLED_BYTES, shared_files: frozenset[str] = frozenset()) -> dict[str, str]:
+def _hashes(dist: DistributionSnapshot, *, limit: int | InstalledLimits = MAX_INSTALLED_BYTES, shared_files: frozenset[str] = frozenset()) -> dict[str, str]:
     """Hash installed distribution files under a total byte limit, excluding bytecode and generated wrappers outside site-packages."""
-    if type(limit) is not int or not 0 < limit <= MAX_NATIVE_BYTES:
-        raise ValueError("installed package byte limit must be positive and at most 512 MiB")
+    if isinstance(limit, InstalledLimits):
+        bounds = limit
+    else:
+        if type(limit) is not int or not 0 < limit <= MAX_NATIVE_BYTES:
+            raise ValueError(f"{dist.name}: installed package byte limit must be positive and at most 512 MiB")
+        bounds = InstalledLimits(MAX_INSTALLED_FILES, limit)
     base = dist.location
     names = set()
-    roots = set()
+    roots = {dist.metadata_root}
     for path in dist.records:
         # Entry-point wrappers can live outside site-packages. They are generated
         # by the installer and are deliberately not publication evidence.
         if ".." in path.parts or path.suffix == ".pyc":
             continue
         names.add(str(path))
+        check_limit(dist.name, "installed.files", len(names), bounds.files)
         if len(path.parts) > 1 and not path.parts[0].endswith(".dist-info"):
             roots.add(path.parts[0])
 
-    def raise_walk_error(error: OSError) -> None:
-        """A partially readable package tree cannot establish the installed inventory."""
-        raise error
-
+    visited = 0
     for root in sorted(roots):
-        directory = base / root
-        if directory.is_symlink() or directory.is_junction():
-            raise ValueError("published dependency proof does not support symlinked package directories")
-        for parent, directories, filenames in directory.walk(on_error=raise_walk_error):
-            for leaf in directories:
-                if (parent / leaf).is_junction():
-                    raise ValueError("published dependency proof does not support symlinked package directories")
-            for leaf in filenames:
-                path = parent / leaf
-                if path.is_junction() or path.is_symlink() and path.is_dir():
-                    raise ValueError("published dependency proof does not support symlinked package directories")
-                if path.suffix == ".pyc":
-                    continue
-                relative = path.relative_to(base).as_posix()
-                if relative not in shared_files:
-                    names.add(relative)
-                    if len(names) > MAX_INSTALLED_FILES:
-                        raise ValueError("installed package exceeds file limits")
-    if len(names) > MAX_INSTALLED_FILES:
-        raise ValueError("installed package exceeds file limits")
+        pending = [base / root]
+        while pending:
+            directory = pending.pop()
+            if directory.is_symlink() or directory.is_junction():
+                raise ValueError("published dependency proof does not support symlinked package directories")
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    count_work(dist.name, entries=1)
+                    visited += 1
+                    check_limit(dist.name, "installed.walk_entries", visited, 4 * bounds.files)
+                    target = Path(entry.path)
+                    if target.is_junction() or entry.is_symlink() and entry.is_dir():
+                        raise ValueError("published dependency proof does not support symlinked package directories")
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(target)
+                    elif target.suffix != ".pyc":
+                        relative = target.relative_to(base).as_posix()
+                        if root == dist.metadata_root or relative not in shared_files:
+                            names.add(relative)
+                            check_limit(dist.name, "installed.files", len(names), bounds.files)
     result = {}
-    remaining = limit
+    remaining = bounds.content_bytes
     for name in sorted(names):
+        count_work(dist.name, entries=1)
         digest = hashlib.sha256()
         target = base / name
         try:
@@ -120,22 +237,24 @@ def _hashes(dist: DistributionSnapshot, *, limit: int = MAX_INSTALLED_BYTES, sha
             raise ValueError(f"installed package requires a regular file: {name}")
         with target.open("rb") as stream:
             # read(n) can reserve n bytes even for a tiny file. Keep the buffer
-            # independent of the package allowance, which can be 512 MiB.
-            while data := stream.read(min(1024 * 1024, remaining + 1)):
+            # independent of the package allowance, including for native wheels.
+            while data := stream.read(min(CHUNK_BYTES, remaining + 1)):
                 remaining -= len(data)
                 if remaining < 0:
-                    raise ValueError("installed package exceeds byte limits")
+                    check_limit(dist.name, "installed.bytes", bounds.content_bytes - remaining, bounds.content_bytes)
+                count_work(dist.name, content_bytes=len(data))
                 digest.update(data)
         result[name] = digest.hexdigest()
     return result
 
 
+@verification_budget()
 def inspect_installation(
-    name: str, *, paths: tuple[Path, ...] | None = None, limit: int = MAX_INSTALLED_BYTES, shared_files: frozenset[str] = frozenset()
+    name: str, *, paths: tuple[Path, ...] | None = None, limit: int | InstalledLimits = MAX_INSTALLED_BYTES, shared_files: frozenset[str] = frozenset()
 ) -> dict[str, object]:
     """Observe metadata and installed bytes without importing the selected package."""
-    candidates = distributions() if paths is None else distributions(path=[str(path) for path in paths])
-    matches = [dist for dist in candidates if _normalized(dist.metadata.get("Name", "")) == _normalized(name)]
+    candidates = distributions() if paths is None else _site_distributions(paths)
+    matches = [dist for dist in candidates if _identity(_metadata_directory(dist))[0] == _normalized(name)]
     if len(matches) != 1:
         raise ValueError(f"{name}: expected exactly one installed distribution, found {len(matches)}")
     observed = inspect_distribution(DistributionSnapshot(matches[0]), limit=limit, shared_files=shared_files)
@@ -144,13 +263,12 @@ def inspect_installation(
     return observed
 
 
-def inspect_distribution(dist: DistributionSnapshot, *, limit: int = MAX_INSTALLED_BYTES, shared_files: frozenset[str] = frozenset()) -> dict[str, object]:
+def inspect_distribution(
+    dist: DistributionSnapshot, *, limit: int | InstalledLimits = MAX_INSTALLED_BYTES, shared_files: frozenset[str] = frozenset()
+) -> dict[str, object]:
     """Read live bytes using the parsed metadata owned by this observation pass."""
     # Direct sources are identified by PEP 610, never by their version label.
-    try:
-        hashes = {} if dist.direct_url is not None else _hashes(dist, limit=limit, shared_files=shared_files)
-    except ValueError as error:
-        raise ValueError(f"{dist.name}: {error}") from error
+    hashes = {} if dist.direct_url is not None else _hashes(dist, limit=limit, shared_files=shared_files)
     return {
         "name": dist.name,
         "version": dist.version,
@@ -158,4 +276,5 @@ def inspect_distribution(dist: DistributionSnapshot, *, limit: int = MAX_INSTALL
         "wheel": dist.wheel,
         "files": hashes,
         "location": str(dist.location),
+        "metadata_root": dist.metadata_root,
     }

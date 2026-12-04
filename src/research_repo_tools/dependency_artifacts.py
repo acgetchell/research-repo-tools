@@ -13,6 +13,7 @@ from packaging.markers import Marker, UndefinedEnvironmentName
 from packaging.tags import Tag
 
 from research_repo_tools._archive_paths import ArchivePaths
+from research_repo_tools._dependency_limits import NATIVE_INSTALLATION, NATIVE_WHEEL, verification_budget
 from research_repo_tools._dependency_observation import retain_guard
 from research_repo_tools._venv_config import environment_site_packages, isolated_configuration, matches_running_python
 from research_repo_tools.dependency_policy import MAX_SNAPSHOT_FILE_BYTES, MAX_SNAPSHOT_FILES, InputSnapshot, _read_input
@@ -260,6 +261,7 @@ def _active_indexes(pins: tuple[IndexedRelease, ...]) -> dict[str, IndexedReleas
     return active
 
 
+@verification_budget()
 def verify_python_environment(
     graph: DependencyGraph,
     *,
@@ -275,7 +277,7 @@ def verify_python_environment(
     An absent environment belongs to acquisition, whose native installer must
     consume the same checked lock before downstream validation.
     """
-    from research_repo_tools._dependency_probe import MAX_NATIVE_BYTES, distribution_inventory, inspect_distribution
+    from research_repo_tools._dependency_probe import distribution_inventory, inspect_distribution, site_entries
     from research_repo_tools.dependency_build_receipts import MAX_WHEEL_BYTES, verify_build_receipt
     from research_repo_tools.dependency_builds import locked_sdist
     from research_repo_tools.dependency_policy import load_policy
@@ -308,16 +310,11 @@ def verify_python_environment(
     unexpected = set(installed) - owned - {dependency.source.package for dependency in graph.dependencies}
     if unexpected:
         raise ValueError(f"dependency environment {sites[0]} contains unlocked distributions: {', '.join(sorted(unexpected))}; sync the declared lock")
-    roots = set()
-    shared_files = set()
-    for dist in inventory.values():
-        for record in dist.records:
-            if record.parts and ".." not in record.parts:
-                roots.add(record.parts[0])
-                shared_files.add(record.as_posix())
+    roots = {record.parts[0] for dist in inventory.values() for record in dist.records if ".." not in record.parts}
+    shared_files = frozenset(record.as_posix() for name in installed - owned for record in inventory[name].records if ".." not in record.parts)
     legacy = _legacy_uv_hooks(sites[0])
     recognized = {path.name for path, content in legacy.files if content is not None}
-    unexpected_files = {path.name for path in sites[0].iterdir()} - roots - {"__pycache__"} - recognized
+    unexpected_files = {entry.name for entry in site_entries(sites[0])} - roots - {"__pycache__"} - recognized
     if unexpected_files:
         raise ValueError(
             f"dependency environment contains unpublished files or startup hooks at {sites[0]}: {', '.join(sorted(unexpected_files))}; repair this environment"
@@ -327,9 +324,6 @@ def verify_python_environment(
     locked = tomllib.loads((graph.root / "uv.lock").read_text(encoding="utf-8"))["package"]
     policy = load_policy(graph.checkout) if graph.root == graph.checkout else None
     builds = policy.source_builds if policy is not None else None
-    # The locked Linux Semgrep wheel expands to 286,642,049 bytes (>256 MiB).
-    # Keep a finite package bound without changing selected-tool verification defaults.
-    native_limit = MAX_NATIVE_BYTES
     verified_sources = {source.source: source for source in sources}
     active_indexes = _active_indexes(pins)
     observations = []
@@ -340,9 +334,10 @@ def verify_python_environment(
     report("started", "installed bytes", graph=scope, total=len(installed - owned))
     for index, name in enumerate(sorted(set(installed) - owned)):
         report("started", "installed bytes", graph=scope, checked=index, total=len(installed - owned), detail=name)
-        # Every RECORD is checked below. Shared namespace files belong to their
-        # own distribution; unrecorded additions still fail their namespace scan.
-        observed = inspect_distribution(inventory[name], limit=native_limit, shared_files=frozenset(shared_files))
+        # Only another independently verified distribution may account for a
+        # shared namespace file missing from this wheel.
+        installed_limit = MAX_WHEEL_BYTES if builds is not None and name in builds.packages else NATIVE_INSTALLATION
+        observed = inspect_distribution(inventory[name], limit=installed_limit, shared_files=shared_files)
         matches = [item for item in locked if canonicalize_name(item["name"]) == name and item["version"] == observed.get("version")]
         selected = active_indexes.get(name)
         if selected is not None:
@@ -366,7 +361,7 @@ def verify_python_environment(
                     version,
                     table(matches[0], "locked package"),
                     (observed,),
-                    limit=native_limit,
+                    limits=NATIVE_WHEEL,
                     scripts=scripts,
                     verified=proof,
                     relocated_checks=relocated_checks,
@@ -381,12 +376,13 @@ def verify_python_environment(
 
     def unchanged() -> None:
         current = distribution_inventory(tuple(sites))
-        if current.keys() != inventory.keys():
+        if current.keys() != installed:
             raise ValueError("installed dependency inventory changed during verification")
-        if {path.name for path in sites[0].iterdir()} - roots - {"__pycache__"} - recognized:
+        if {entry.name for entry in site_entries(sites[0])} - roots - {"__pycache__"} - recognized:
             raise ValueError(f"dependency environment contains unpublished files or startup hooks at {sites[0]}")
         for name, observed in observations:
-            if inspect_distribution(current[name], limit=native_limit, shared_files=frozenset(shared_files)) != observed:
+            installed_limit = MAX_WHEEL_BYTES if builds is not None and name in builds.packages else NATIVE_INSTALLATION
+            if inspect_distribution(current[name], limit=installed_limit, shared_files=shared_files) != observed:
                 raise ValueError(f"installed dependency changed during verification: {name}")
         legacy.verify()
         for check in relocated_checks:

@@ -15,6 +15,7 @@ from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 
 from research_repo_tools import toml_source
+from research_repo_tools._dependency_limits import verification_budget
 from research_repo_tools._dependency_observation import retain_guard
 from research_repo_tools._git_checkout import _in_checkout
 from research_repo_tools.dependency_graphs import CRATES_IO, DependencyGraph, _resolve_cargo, _verify_graph, check_native_graph, inspect_project
@@ -476,6 +477,7 @@ def apply_source(plan: SourcePlan, *, provider: SourceProvider | None = None) ->
     replace_many(dict(plan.writes), verify=plan.verify_inputs)
 
 
+@verification_budget()
 def check_dependency_policy(root: Path, *, provider: SourceProvider | None = None) -> tuple[VerifiedSource, ...]:
     """Recheck every configured project before release effects, without mutation."""
     policy, policy_snapshot = observe_policy(root)

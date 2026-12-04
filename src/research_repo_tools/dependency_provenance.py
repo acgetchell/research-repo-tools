@@ -5,7 +5,6 @@ inventory, locked artifact hashes and the bytes of a matching published wheel.
 Neither operation resolves, installs, changes pins, or mutates the checkout.
 """
 
-import hashlib
 import http.client
 import io
 import os
@@ -14,25 +13,38 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
+import time
 import tomllib
 import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from email.parser import Parser
+from functools import partial
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, BinaryIO, cast
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from packaging.requirements import Requirement
-from packaging.tags import Tag, parse_tag, sys_tags
-from packaging.utils import canonicalize_name, parse_wheel_filename
+from packaging.tags import Tag, sys_tags
+from packaging.utils import canonicalize_name
 from packaging.version import Version
 
 from research_repo_tools._archive_paths import ArchivePaths
+from research_repo_tools._dependency_limits import (
+    ARCHIVE_SECONDS,
+    MAX_INSTALLED_BYTES,
+    WheelLimits,
+    buffered_limits,
+    check_limit,
+    count_work,
+    verification_budget,
+)
 from research_repo_tools._dependency_observation import retain_guard
-from research_repo_tools._dependency_probe import MAX_INSTALLED_BYTES, MAX_NATIVE_BYTES, inspect_installation
+from research_repo_tools._dependency_probe import inspect_installation
 from research_repo_tools._git_checkout import _in_checkout
 from research_repo_tools._venv_config import environment_site_packages, isolated_configuration
+from research_repo_tools._wheel_archive import check_deadline, member_digest, open_wheel
+from research_repo_tools._wheel_tags import bounded_wheel_filename, wheel_tags
 from research_repo_tools.dependency_progress import DependencyProgress, report, reporting
 from research_repo_tools.dependency_sources import (
     IndexedRelease,
@@ -44,7 +56,7 @@ from research_repo_tools.dependency_sources import (
     matches_pypi_version,
 )
 from research_repo_tools.evidence import _load_json, deterministic_json, sha256
-from research_repo_tools.path_identity import RegularFile, observe_paths
+from research_repo_tools.path_identity import _regular_file_digest
 from research_repo_tools.release_policy import dependency_names
 
 __all__ = ["DependencyIdentity", "check_development_dependency", "check_release_dependencies"]
@@ -306,7 +318,7 @@ def _published_wheel(
     locked: dict[str, Any],
     installed: tuple[dict[str, Any], ...],
     *,
-    limit: int = 32 * 1024 * 1024,
+    limits: WheelLimits = buffered_limits(MAX_INSTALLED_BYTES),
     scripts: Path | None = None,
     verified: VerifiedSource | None = None,
     target_tags: frozenset[Tag] | None = None,
@@ -337,12 +349,12 @@ def _published_wheel(
         ):
             registry_name = index.index if index is not None else "PyPI"
             raise ValueError(f"{name}: locked artifact is missing, yanked or differs from {registry_name}")
-    payloads: dict[str, bytes] = {}
+    matches: dict[tuple[str, str, int | None], list[dict[str, Any]]] = {}
     for observed in installed:
         wheel = observed.get("wheel")
         if not isinstance(wheel, str):
             raise ValueError(f"{name}: installed WHEEL provenance is missing")
-        tags = {tag for raw in Parser().parsestr(wheel).get_all("Tag", []) for tag in parse_tag(raw)}
+        tags = wheel_tags(name, Parser().parsestr(wheel, headersonly=True).get_all("Tag", []))
         if not tags.intersection(sys_tags() if target_tags is None else target_tags):
             raise ValueError(f"{name}: installed wheel tags are incompatible with the verifying Python/platform")
         candidates = []
@@ -350,7 +362,7 @@ def _published_wheel(
             filename = by_url[artifact["url"]][0]
             if not isinstance(filename, str):
                 raise ValueError("published wheel filename is missing")
-            parsed_name, parsed_version, _, parsed_tags = parse_wheel_filename(filename)
+            parsed_name, parsed_version, _, parsed_tags = bounded_wheel_filename(filename)
             if parsed_name == name and parsed_version == Version(version) and parsed_tags == tags:
                 candidates.append(artifact)
         if not candidates:
@@ -359,41 +371,53 @@ def _published_wheel(
             raise ValueError(f"{name}: expected exactly one matching locked published wheel, found {len(candidates)}")
         artifact = candidates[0]
         size = artifact.get("size", by_url[artifact["url"]][2])
-        if size is not None and size > limit:
-            raise ValueError("published dependency wheel exceeds the byte limit")
-        url = registry.pypi_destination(artifact["url"])
-        if url not in payloads:
-            from research_repo_tools._registry_requests import read_custom_index, read_registry
+        key = (registry.pypi_destination(artifact["url"]), artifact["hash"][7:], size)
+        matches.setdefault(key, []).append(observed)
 
+    from research_repo_tools._registry_requests import download_wheel
+
+    for (url, digest, size), observations in matches.items():
+        # On Windows TemporaryFile delegates binary I/O through a named-file
+        # wrapper. Keep the same handle open until all installations are checked.
+        with tempfile.TemporaryFile("w+b") as temporary:
+            stream = cast(BinaryIO, temporary)
             try:
-                payloads[url] = read_registry(url, limit=limit) if index is None else read_custom_index(url, limit=limit, metadata=False)
+                download_wheel(
+                    url,
+                    stream,
+                    package=name,
+                    size=size,
+                    digest=digest,
+                    limit=limits.download_bytes,
+                    custom_index=index is not None,
+                    default_seconds=limits.download_seconds,
+                )
             except http.client.IncompleteRead as error:
                 raise _TruncatedWheel(name, error) from error
-        payload = payloads[url]
-        if len(payload) > limit or (size is not None and len(payload) != size) or hashlib.sha256(payload).hexdigest() != artifact["hash"][7:]:
-            raise ValueError(f"{name}: published dependency wheel bytes differ from the lock (size or SHA-256)")
-        verify_wheel_payload(name, payload, observed, scripts=scripts, limit=limit, relocated_checks=relocated_checks)
+            for observed in observations:
+                _verify_wheel_stream(name, stream, observed, scripts=scripts, limits=limits, relocated_checks=relocated_checks)
 
 
 @dataclass(frozen=True, slots=True)
-class _RelocatedWheelFile:
+class _RelocatedWheelPath:
     package: str
     prefix: Path
     target: Path
-    size: int
-    digest: str
+    relative: Path
 
-    def verify(self) -> None:
+    def verify(self, size: int, digest: str) -> None:
         """Recheck the installed file against the authenticated member, including its location."""
         failure = f"{self.package}: installed script differs from the authenticated wheel: {self.target.name}"
+        count_work(self.package, entries=1, content_bytes=size)
         try:
             # Resolve in-prefix directory aliases while observing the leaf without following links.
             relative = (self.target.parent.resolve() / self.target.name).relative_to(self.prefix)
-            inventory = observe_paths(self.prefix, (relative,), max_file_bytes=self.size, max_total_bytes=self.size)
+            if relative != self.relative:
+                raise ValueError("relocated wheel destination changed")
+            actual = _regular_file_digest(self.prefix, relative, size)
         except (OSError, ValueError) as error:
             raise ValueError(failure) from error
-        value = inventory.observations[0].value
-        if not isinstance(value, RegularFile) or sha256(value.content) != self.digest:
+        if actual != digest:
             raise ValueError(failure)
 
 
@@ -407,13 +431,20 @@ def verify_wheel_payload(
     relocated_checks: list[Callable[[], None]] | None = None,
 ) -> None:
     """Compare installed bytes with the authenticated wheel and optionally retain checks for relocated files."""
-    if type(limit) is not int or not 0 < limit <= MAX_NATIVE_BYTES or len(payload) > limit:
-        raise ValueError("dependency wheel exceeds its bounded byte limit")
+    limits = buffered_limits(limit)
+    check_limit(name, "wheel.download_bytes", len(payload), limits.download_bytes)
+    with io.BytesIO(payload) as stream:
+        _verify_wheel_stream(name, stream, observed, scripts=scripts, limits=limits, relocated_checks=relocated_checks)
+
+
+def _verify_wheel_stream(
+    name: str, stream: BinaryIO, observed: dict[str, Any], *, scripts: Path | None, limits: WheelLimits, relocated_checks: list[Callable[[], None]] | None
+) -> None:
     files = _table(observed.get("files"), "installed file hashes")
-    with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+    deadline = time.monotonic() + ARCHIVE_SECONDS
+    with open_wheel(name, stream, limits, deadline=deadline) as archive:
         members = archive.infolist()
-        if len(members) > 10000 or sum(member.file_size for member in members) > limit:
-            raise ValueError("published dependency wheel exceeds content limits")
+        count_work(name, content_bytes=sum(member.file_size for member in members))
         names = [member.orig_filename for member in members]
         if len(set(names)) != len(names):
             raise ValueError("published dependency wheel has duplicate members")
@@ -421,43 +452,68 @@ def verify_wheel_payload(
         if len(metadata) != 1:
             raise ValueError("published dependency wheel metadata is missing or ambiguous")
         info = PurePosixPath(metadata[0]).parent
+        if observed.get("metadata_root", info.name) != info.name:
+            raise ValueError(f"{name}: installed metadata directory differs from the published wheel")
         if not {str(info / "WHEEL"), str(info / "RECORD")}.issubset(names):
             raise ValueError("published dependency wheel metadata is missing or ambiguous")
         data_prefix = info.name.removesuffix(".dist-info") + ".data"
         installer_files = {str(info / leaf) for leaf in ("INSTALLER", "REQUESTED", "uv_cache.json")}
         generated_records = {str(info / leaf) for leaf in ("RECORD", "RECORD.jws", "RECORD.p7s")}
-        paths, installed_paths = ArchivePaths(), ArchivePaths()
+        paths, installed_paths, prefix_paths = ArchivePaths(), ArchivePaths(), ArchivePaths()
         expected = set()
+        prefix = scripts.parent.resolve() if scripts is not None else None
+        location = observed.get("location")
+        site = Path(location).resolve() if isinstance(location, str) else None
+        destinations: list[str | _RelocatedWheelPath | None] = []
         for member in members:
-            directory = member.orig_filename.endswith("/")
-            path = paths.add(member.orig_filename, directory=directory)
-            if (member.external_attr >> 16) & 0o170000 == 0o120000:
-                raise ValueError("dependency wheels cannot contain symlinks")
-            if directory:
+            check_deadline(name, deadline)
+            path = paths.add(member.orig_filename, directory=member.is_dir())
+            if member.is_dir():
+                destinations.append(None)
                 continue
             relative = path.as_posix()
             if path.parts[0] == data_prefix:
-                if scripts is None or len(path.parts) < 3:
+                if scripts is None or prefix is None or len(path.parts) < 3:
                     raise ValueError(f"{name}: dependency proof requires supported .data relocation")
                 scheme = path.parts[1]
                 relative = PurePosixPath(*path.parts[2:]).as_posix()
                 if scheme == "data" or scheme == "scripts" and len(path.parts) == 3:
                     target = (scripts.parent if scheme == "data" else scripts) / relative
-                    relocated = _RelocatedWheelFile(name, scripts.parent.resolve(), target, member.file_size, sha256(archive.read(member)))
-                    relocated.verify()
-                    if relocated_checks is not None:
-                        relocated_checks.append(relocated.verify)
+                    resolved = target.parent.resolve() / target.name
+                    if not resolved.is_relative_to(prefix):
+                        raise ValueError(f"{name}: installed script differs from the authenticated wheel: {target.name}")
+                    prefix_relative = resolved.relative_to(prefix)
+                    prefix_paths.add(prefix_relative.as_posix(), directory=False)
+                    destinations.append(_RelocatedWheelPath(name, prefix, target, prefix_relative))
+                    if site is not None and resolved.is_relative_to(site):
+                        expected.add(resolved.relative_to(site).as_posix())
                     continue
                 if scheme not in {"purelib", "platlib"}:
                     raise ValueError(f"{name}: dependency proof requires supported .data relocation")
-            installed_paths.add(relative, directory=False)
+            if site is not None and prefix is not None and site.is_relative_to(prefix):
+                prefix_paths.add((site.relative_to(prefix) / relative).as_posix(), directory=False)
+            else:
+                installed_paths.add(relative, directory=False)
             expected.add(relative)
-            if relative in generated_records:
-                continue
-            if files.get(relative) != hashlib.sha256(archive.read(member)).hexdigest():
-                raise ValueError(f"{name}: installed or isolated runtime bytes differ from the published wheel: {relative}")
+            destinations.append(relative)
+
+        consumed = 0
+        checks = []
+        for member, destination in zip(members, destinations, strict=True):
+            digest = member_digest(name, archive, member, limits, consumed, deadline)
+            consumed += member.file_size
+            if isinstance(destination, _RelocatedWheelPath):
+                check = partial(destination.verify, member.file_size, digest)
+                check()
+                if relocated_checks is not None:
+                    checks.append(check)
+            elif destination is not None and destination not in generated_records and files.get(destination) != digest:
+                raise ValueError(f"{name}: installed or isolated runtime bytes differ from the published wheel: {destination}")
+        check_deadline(name, deadline)
         if set(files) - expected - installer_files:
             raise ValueError(f"{name}: unpublished installed files differ from the published wheel")
+        if relocated_checks is not None:
+            relocated_checks.extend(checks)
 
 
 def _policy_identities(root: Path) -> tuple[DependencyIdentity, ...]:
@@ -520,7 +576,7 @@ def check_release_dependencies(
     observed checkout. Projects with dependencies also require the canonical
     source policy. A selected dependency may never name the project itself.
     """
-    with reporting(progress, "release dependencies"):
+    with verification_budget(), reporting(progress, "release dependencies"):
         return _check_release_dependencies(root, packages=packages)
 
 

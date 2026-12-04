@@ -22,8 +22,10 @@ from typing import Any, override
 from unittest.mock import patch
 
 from research_repo_tools import (
+    _dependency_limits,
     _dependency_probe,
     _registry_requests,
+    _wheel_archive,
     cli,
     config,
     dependency_build_receipts,
@@ -47,6 +49,7 @@ FILE_URL = "https://files.pythonhosted.org/packages/fixture/"
 
 
 class Response(io.BytesIO):
+    headers: dict[str, str] = {}
     status = 200
     url = FILE_URL + WHEEL
 
@@ -490,6 +493,24 @@ class TestDependencyProvenance(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "runtime bytes differ"):
             check_release_dependencies(self.root)
 
+    def test_unrecorded_distribution_metadata_is_compared(self):
+        (self.installed / DIST / "entry_points.txt").write_bytes(b"[sample]\n")
+        with self.assertRaisesRegex(ValueError, "unpublished installed files"):
+            check_release_dependencies(self.root)
+
+    def test_selected_site_enforces_entry_limit_before_hashing(self):
+        with (
+            patch.object(_dependency_probe, "MAX_SITE_ENTRIES", 1),
+            self.assertRaisesRegex(ValueError, r"installed\.site_entries.*observed=2, limit=1"),
+        ):
+            _dependency_probe.inspect_installation(PACKAGE, paths=(self.installed,))
+
+    def test_wheel_tag_expansion_is_bounded_before_selection(self):
+        metadata = self.installed / DIST / "WHEEL"
+        metadata.write_bytes(metadata.read_bytes() + b"Tag: py2.py3-none-any\n")
+        with patch.object(_dependency_limits, "MAX_WHEEL_TAGS", 2, create=True), self.assertRaisesRegex(ValueError, r"wheel\.tags.*observed=3, limit=2"):
+            check_release_dependencies(self.root)
+
     def test_extra_installed_package_code_is_not_publication_evidence(self):
         relative = "research_repo_tools/unreleased_feature.py"
         (self.installed / relative).write_bytes(b"# same-version extra code\n")
@@ -523,6 +544,105 @@ class TestDependencyProvenance(unittest.TestCase):
             self.assertRaisesRegex(ValueError, "wheel bytes differ"),
         ):
             check_release_dependencies(self.root)
+
+    def test_download_authenticates_before_zip_and_releases_temporary_file(self):
+        original = tempfile.TemporaryFile
+        spools = []
+
+        def temporary(*args, **kwargs):
+            stream = original(*args, **kwargs)
+            spools.append(stream)
+            return stream
+
+        for damaged in (False, True):
+            body = self.wheel[:-1] + bytes([self.wheel[-1] ^ 1]) if damaged else self.wheel
+            response = Response(body)
+            reads = []
+            read = response.read1
+
+            def bounded(size):
+                self.assertGreater(size, 0)
+                self.assertLessEqual(size, 19)
+                reads.append(size)
+                return read(size)
+
+            with (
+                self.subTest(damaged=damaged),
+                patch.object(_registry_requests, "_CHUNK_SIZE", 19),
+                patch.object(response, "read1", side_effect=bounded),
+                patch.object(_registry_requests._OPENER, "open", return_value=response) as get,
+                patch.object(tempfile, "TemporaryFile", side_effect=temporary),
+                patch.object(_wheel_archive, "preflight", wraps=_wheel_archive.preflight) as preflight,
+            ):
+                if damaged:
+                    with self.assertRaisesRegex(ValueError, "SHA-256"):
+                        check_release_dependencies(self.root)
+                    preflight.assert_not_called()
+                else:
+                    check_release_dependencies(self.root)
+                    self.assertIs(preflight.call_args.args[1], spools[-1])
+                get.assert_called_once()
+                self.assertTrue(response.closed)
+                self.assertTrue(spools[-1].closed)
+                self.assertGreater(len(reads), 1)
+
+    def test_download_limits_headers_and_restarts_spool_after_partial_read(self):
+        url = FILE_URL + WHEEL
+        payload = b"0123456789"
+        digest = hashlib.sha256(payload).hexdigest()
+
+        def download(stream, *, size=None, limit=10, custom_index=True):
+            _registry_requests.download_wheel(
+                url, stream, package=PACKAGE, size=size, digest=digest, limit=limit, custom_index=custom_index, default_seconds=60
+            )
+
+        for body, declared, locked, limit, error, message in (
+            (payload, "11", None, 10, ValueError, r"wheel\.download_bytes.*observed=11, limit=10"),
+            (payload + b"!", None, None, 10, ValueError, r"wheel\.download_bytes.*observed=11, limit=10"),
+            (payload, "invalid", None, 10, ValueError, "invalid wheel Content-Length"),
+            (payload, "9", 10, 10, ValueError, "Content-Length=9, expected=10"),
+            (payload[:-1], "10", 10, 10, http.client.IncompleteRead, "IncompleteRead"),
+            (payload[:-1], None, 10, 10, ValueError, "received=9, expected=10"),
+        ):
+            response = Response(body)
+            response.headers = {} if declared is None else {"Content-Length": declared}
+            with self.subTest(message=message), tempfile.TemporaryFile() as stream, patch.object(_registry_requests._OPENER, "open", return_value=response):
+                with self.assertRaisesRegex(error, message):
+                    download(stream, size=locked, limit=limit)
+                self.assertTrue(response.closed)
+
+        first, second = Response(b""), Response(payload)
+        with (
+            tempfile.TemporaryFile() as stream,
+            patch.object(first, "read1", side_effect=[b"stale", ConnectionResetError()]),
+            patch.object(_registry_requests.time, "sleep"),
+            patch.object(_registry_requests._OPENER, "open", side_effect=[first, second]) as get,
+        ):
+            download(stream, size=len(payload), custom_index=False)
+            self.assertEqual(get.call_count, 2)
+            self.assertTrue(first.closed and second.closed)
+            self.assertEqual(stream.read(), payload)
+
+        with (
+            _dependency_limits.verification_budget(),
+            patch.object(_dependency_limits, "MAX_TOTAL_DOWNLOAD", 19),
+            patch.object(_registry_requests._OPENER, "open", side_effect=lambda *args, **kwargs: Response(payload)),
+            tempfile.TemporaryFile() as stream,
+        ):
+            download(stream)
+            with self.assertRaisesRegex(ValueError, r"verification\.download_bytes.*observed=20, limit=19"):
+                download(stream)
+
+        for operation in ("write", "flush"):
+            with (
+                self.subTest(operation=operation),
+                tempfile.TemporaryFile() as stream,
+                patch.object(_registry_requests._OPENER, "open", return_value=Response(payload)) as get,
+                patch.object(stream, operation, side_effect=OSError("disk full")),
+                self.assertRaisesRegex(ValueError, "temporary wheel storage failed at 10 bytes: disk full"),
+            ):
+                download(stream, custom_index=False)
+            get.assert_called_once()
 
     def test_stale_lock_check_precedes_registry_and_has_recovery_guidance(self):
         self.command.side_effect = subprocess.CalledProcessError(1, ["uv", "lock", "--check"], stderr="lock would change")

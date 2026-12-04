@@ -6,6 +6,8 @@ from collections.abc import Callable
 from contextvars import ContextVar
 from pathlib import Path
 
+from research_repo_tools._dependency_limits import verification_budget
+
 _REFRESH_INTERVAL_SECONDS = 5 * 60
 _GUARDS: ContextVar[list[tuple[Callable[[], None], str]] | None] = ContextVar("dependency_guards", default=None)
 
@@ -31,6 +33,7 @@ class DependencyOperation:
         self.checked_at = 0.0
         self.refresh()
 
+    @verification_budget()
     def refresh(self) -> None:
         """Refresh dependency evidence and reject any change to the guarded inputs or runtime."""
         from research_repo_tools.dependency_provenance import check_release_dependencies
@@ -50,6 +53,7 @@ class DependencyOperation:
         self.guards = tuple(guards)
         self.checked_at = time.monotonic()
 
+    @verification_budget()
     def check_inputs(self) -> None:
         """Recheck the exact local inputs retained by this operation."""
         for verify, _ in self.guards:

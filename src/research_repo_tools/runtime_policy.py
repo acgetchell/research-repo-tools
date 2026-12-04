@@ -10,7 +10,6 @@ import os
 import platform
 import sys
 import sysconfig
-import zipfile
 from dataclasses import dataclass
 from email.parser import BytesParser
 from importlib.machinery import all_suffixes
@@ -22,11 +21,14 @@ from urllib.parse import urlsplit
 from packaging.requirements import Requirement
 from packaging.specifiers import SpecifierSet
 from packaging.tags import sys_tags
-from packaging.utils import canonicalize_name, parse_wheel_filename
+from packaging.utils import canonicalize_name
 from packaging.version import Version
 
+from research_repo_tools._dependency_limits import buffered_limits
 from research_repo_tools._dependency_probe import MAX_NATIVE_BYTES, distribution_inventory, inspect_distribution
 from research_repo_tools._venv_config import environment_site_packages, isolated_configuration, matches_running_python
+from research_repo_tools._wheel_archive import open_wheel
+from research_repo_tools._wheel_tags import bounded_wheel_filename
 from research_repo_tools.dependency_build_receipts import read_regular
 from research_repo_tools.dependency_provenance import verify_wheel_payload
 from research_repo_tools.evidence import _digest, _load_json, sha256, verify_sha256
@@ -115,7 +117,7 @@ def parse_runtime_policy(payload: bytes, *, expected_sha256: str) -> RuntimePoli
             raise ValueError("runtime version must be canonical")
         if not isinstance(filename, str) or "/" in filename or "\\" in filename or ":" in filename:
             raise ValueError("runtime wheel requires a plain filename")
-        wheel_name, wheel_version, _, _ = parse_wheel_filename(filename)
+        wheel_name, wheel_version, _, _ = bounded_wheel_filename(filename)
         if wheel_name != name or wheel_version != Version(version):
             raise ValueError("runtime wheel identity differs from its package")
         _digest(item["sha256"], "runtime wheel")
@@ -258,13 +260,14 @@ def _closure(requirements: list[str], metadata: dict[str, Any]) -> None:
 
 
 def _wheel_metadata(payload: bytes, name: str, version: str) -> Any:
-    with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+    with io.BytesIO(payload) as stream, open_wheel(name, stream, buffered_limits(MAX_NATIVE_BYTES)) as archive:
         paths = [
             entry for entry in archive.infolist() if len(PurePosixPath(entry.orig_filename).parts) == 2 and entry.orig_filename.endswith(".dist-info/METADATA")
         ]
         if len(paths) != 1 or paths[0].file_size > MAX_POLICY_BYTES:
             raise ValueError("runtime wheel has missing or excessive metadata")
-        metadata = BytesParser().parsebytes(archive.read(paths[0]))
+        with archive.open(paths[0]) as source:
+            metadata = BytesParser().parsebytes(source.read(MAX_POLICY_BYTES + 1), headersonly=True)
     if canonicalize_name(metadata.get("Name", "")) != name or metadata.get("Version") != version:
         raise ValueError("runtime wheel metadata identity differs")
     if Version(platform.python_version()) not in SpecifierSet(metadata.get("Requires-Python", "")):
@@ -329,7 +332,7 @@ def verify_runtime(policy: RuntimePolicy, *, environment: Path, artifacts: Path)
         if len(payload) != item["size"]:
             raise ValueError("runtime wheel size differs")
         verify_sha256(payload, item["sha256"])
-        if not parse_wheel_filename(item["filename"])[3].intersection(sys_tags()):
+        if not bounded_wheel_filename(item["filename"])[3].intersection(sys_tags()):
             raise ValueError("runtime wheel is incompatible with the executing Python/platform")
         _native_evidence(item, artifacts, data["inputs"])
         verify_wheel_payload(name, payload, observed[name], scripts=environment / ("Scripts" if os.name == "nt" else "bin"), limit=MAX_NATIVE_BYTES)

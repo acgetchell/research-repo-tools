@@ -1,5 +1,6 @@
 """Read exact registry URLs with bounded responses and public-registry retry budgets."""
 
+import hashlib
 import http.client
 import io
 import math
@@ -9,14 +10,17 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
+from email.message import Message
 from email.utils import parsedate_to_datetime
 from queue import Empty, Queue
-from typing import cast, override
+from typing import BinaryIO, cast, override
 from urllib.parse import SplitResult, urlsplit
 
+from research_repo_tools._dependency_limits import check_limit, count_download
 from research_repo_tools._http import close_http_error, closing_http_errors
 from research_repo_tools.dependency_progress import report
 
@@ -275,9 +279,9 @@ def _retry_after(value: str | None) -> float:
     return max(0.0, delay)
 
 
-def _request(url: str, timeout: float, limit: int, *, remaining: Callable[[], float]) -> bytes:
-    """Read one bounded registry response and reject redirects, status mismatches, and truncated bodies."""
-    request = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "research-repo-tools"})
+@contextmanager
+def _response(url: str, timeout: float, remaining: Callable[[], float], *, accept: str = "application/json") -> Iterator[http.client.HTTPResponse]:
+    request = urllib.request.Request(url, headers={"Accept": accept, "User-Agent": "research-repo-tools"})
     token = _remaining.set(remaining)
     try:
         response = _OPENER.open(request, timeout=timeout)
@@ -286,25 +290,106 @@ def _request(url: str, timeout: float, limit: int, *, remaining: Callable[[], fl
     with response:
         if response.status != 200 or response.url != url:
             raise ValueError("registry returned an unexpected status or redirect")
-        payload = bytearray()
-        while True:
+        yield cast(http.client.HTTPResponse, response)
+
+
+def _chunks(response: http.client.HTTPResponse, limit: int, remaining: Callable[[], float]) -> Iterator[bytes]:
+    received = 0
+    while True:
+        if remaining() <= 0:
+            raise _BudgetExpired
+        try:
+            chunk = response.read1(min(_CHUNK_SIZE, limit + 1 - received))
+        except TimeoutError:
             if remaining() <= 0:
-                raise _BudgetExpired
-            try:
-                chunk = response.read1(min(_CHUNK_SIZE, limit + 1 - len(payload)))
-            except TimeoutError:
-                if remaining() <= 0:
-                    raise _BudgetExpired from None
-                raise _StalledRead from None
-            if remaining() <= 0:
-                raise _BudgetExpired
-            if not isinstance(chunk, bytes) or len(payload) + len(chunk) > limit:
+                raise _BudgetExpired from None
+            raise _StalledRead from None
+        if remaining() <= 0:
+            raise _BudgetExpired
+        if not isinstance(chunk, bytes):
+            raise ValueError("registry response exceeds its byte limit or is not bytes")
+        if not chunk:
+            if missing := getattr(response, "length", None):
+                raise http.client.IncompleteRead(b"", missing)
+            return
+        received += len(chunk)
+        yield chunk
+
+
+def _request(url: str, timeout: float, limit: int, *, remaining: Callable[[], float]) -> bytes:
+    payload = bytearray()
+    with _response(url, timeout, remaining) as response:
+        for chunk in _chunks(response, limit, remaining):
+            if len(payload) + len(chunk) > limit:
                 raise ValueError("registry response exceeds its byte limit or is not bytes")
-            if not chunk:
-                if isinstance(response, http.client.HTTPResponse) and response.length:
-                    raise http.client.IncompleteRead(bytes(payload), response.length)
-                return bytes(payload)
             payload.extend(chunk)
+    return bytes(payload)
+
+
+def download_wheel(
+    url: str, destination: BinaryIO, *, package: str, size: int | None, digest: str, limit: int, custom_index: bool, default_seconds: int
+) -> None:
+    """Authenticate one locked URL validated by locked_python_artifacts. Restart the spool on retry."""
+    if size is not None:
+        check_limit(package, "wheel.download_bytes", size, limit)
+    budget = registry_timeout() if _TIMEOUT_ENV in os.environ else default_seconds
+    mismatch = f"{package}: published dependency wheel bytes differ from the lock"
+
+    def attempt(timeout: float, remaining: Callable[[], float]) -> None:
+        try:
+            destination.seek(0)
+            destination.truncate()
+        except OSError as error:
+            raise ValueError(f"{package}: temporary wheel storage could not be reset: {error}") from error
+        hashed = hashlib.sha256()
+        received = 0
+        with _response(url, timeout, remaining, accept="*/*") as response:
+            headers = getattr(response, "headers", {})
+            if isinstance(headers, Message) and len(headers.get_all("Content-Length", [])) > 1:
+                raise ValueError(f"{package}: ambiguous wheel Content-Length")
+            declared = headers.get("Content-Length")
+            if declared is not None:
+                if not declared.isascii() or not declared.isdecimal() or len(declared) > 20:
+                    raise ValueError(f"{package}: invalid wheel Content-Length")
+                check_limit(package, "wheel.download_bytes", int(declared), limit)
+                if size is not None and int(declared) != size:
+                    raise ValueError(f"{mismatch} (Content-Length={declared}, expected={size})")
+            bound = min(limit, size if size is not None else limit, int(declared) if declared is not None else limit)
+            for chunk in _chunks(response, bound, remaining):
+                received += len(chunk)
+                count_download(package, len(chunk))
+                check_limit(package, "wheel.download_bytes", received, limit)
+                if received > bound:
+                    raise ValueError(f"{mismatch} (received={received}, expected at most {bound})")
+                try:
+                    if destination.write(chunk) != len(chunk):
+                        raise OSError("short write")
+                except OSError as error:
+                    raise ValueError(f"{package}: temporary wheel storage failed at {received} bytes: {error}") from error
+                hashed.update(chunk)
+        if declared is not None and received != int(declared):
+            raise http.client.IncompleteRead(b"", int(declared) - received)
+        if size is not None and received != size:
+            raise ValueError(f"{mismatch} (received={received}, expected={size})")
+        if hashed.hexdigest() != digest:
+            raise ValueError(f"{mismatch} (SHA-256)")
+        try:
+            destination.flush()
+            destination.seek(0)
+        except OSError as error:
+            raise ValueError(f"{package}: temporary wheel storage failed at {received} bytes: {error}") from error
+        if remaining() <= 0:
+            raise _BudgetExpired
+
+    if custom_index:
+        deadline = time.monotonic() + budget
+        try:
+            with closing_http_errors():
+                attempt(min(_CONNECT_TIMEOUT, budget), lambda: deadline - time.monotonic())
+        except (_BudgetExpired, _StalledRead) as error:
+            raise TransientRegistryError(f"{package}: wheel download timed out (total budget={budget}s, stalled read={_READ_TIMEOUT:g}s)") from error
+    else:
+        _public_get(url, attempt, clock=time.monotonic, sleep=time.sleep, budget=budget)
 
 
 def read_registry(
@@ -323,29 +408,36 @@ def read_registry(
     """
     clock = clock if clock is not None else time.monotonic
     sleep = sleep if sleep is not None else time.sleep
+    if type(limit) is not int or limit < 1:
+        raise ValueError("registry response byte limit must be a positive integer")
+
+    def attempt(timeout: float, remaining: Callable[[], float]) -> bytes:
+        payload = _request(url, timeout, limit, remaining=remaining) if transport is None else transport(url, timeout, limit)
+        if not isinstance(payload, bytes) or len(payload) > limit:
+            raise ValueError("registry response exceeds its byte limit or is not bytes")
+        return payload
+
+    return _public_get(url, attempt, clock=clock, sleep=sleep, budget=registry_timeout())
+
+
+def _public_get[T](
+    url: str, attempt_get: Callable[[float, Callable[[], float]], T], *, clock: Callable[[], float], sleep: Callable[[float], None], budget: int
+) -> T:
     parsed = urlsplit(url)
     if parsed.scheme != "https" or parsed.netloc not in _HOSTS or parsed.query or parsed.fragment or "\\" in url or any(c.isspace() for c in url):
         raise ValueError("dependency registry URL must use an exact supported public HTTPS origin without credentials or query")
-    if type(limit) is not int or limit < 1:
-        raise ValueError("registry response byte limit must be a positive integer")
     identity = _identity(parsed)
-    budget = registry_timeout()
     deadline = clock() + budget
 
     def remaining() -> float:
         return deadline - clock()
 
-    def request() -> bytes:
-        seconds = remaining()
-        if seconds <= 0:
-            raise _BudgetExpired
-        timeout = min(_CONNECT_TIMEOUT, seconds)
-        payload = _request(url, timeout, limit, remaining=remaining) if transport is None else transport(url, timeout, limit)
+    def request() -> T:
+        timeout = _io_timeout(remaining, _CONNECT_TIMEOUT)
+        result = attempt_get(timeout, remaining)
         if remaining() <= 0:
             raise _BudgetExpired
-        if not isinstance(payload, bytes) or len(payload) > limit:
-            raise ValueError("registry response exceeds its byte limit or is not bytes")
-        return payload
+        return result
 
     last_failure = "connection timeout or failure"
     for attempt in range(3):

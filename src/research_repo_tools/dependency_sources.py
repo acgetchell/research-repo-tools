@@ -16,9 +16,10 @@ from typing import Any, Literal, Protocol, TypeIs, override
 from urllib.parse import quote, unquote, urlsplit
 
 from packaging.markers import Marker
-from packaging.utils import canonicalize_name, parse_sdist_filename, parse_wheel_filename
+from packaging.utils import canonicalize_name, parse_sdist_filename
 from packaging.version import InvalidVersion, Version
 
+from research_repo_tools._wheel_tags import bounded_wheel_filename
 from research_repo_tools.evidence import _load_json
 from research_repo_tools.release_policy import _relative_path, relative_path
 from research_repo_tools.toml_source import inherits_workspace
@@ -392,7 +393,7 @@ def _pypi_artifact(source: RegistryRelease, upload: dict[str, object]) -> Artifa
     kind = upload.get("packagetype")
     if type(upload.get("yanked")) is not bool or kind not in ("bdist_wheel", "sdist"):
         raise ValueError("published Python artifact has invalid availability or an unsupported type")
-    parsed = parse_wheel_filename(filename) if kind == "bdist_wheel" else parse_sdist_filename(filename)
+    parsed = bounded_wheel_filename(filename) if kind == "bdist_wheel" else parse_sdist_filename(filename)
     if parsed[0] != source.package or parsed[1] != Version(source.version):
         raise ValueError("artifact filename identifies a different package/version")
     size = upload.get("size")

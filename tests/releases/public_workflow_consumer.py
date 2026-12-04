@@ -31,7 +31,7 @@ from tests.fixture_environment import git_environment
 from tests.fixtures.receipts import Provider as ReceiptProvider
 from tests.fixtures.release_evidence import Provider as EvidenceProvider
 from tests.fixtures.release_evidence import interface_policy
-from tests.fixtures.wheels import fixture_wheel
+from tests.fixtures.wheels import WheelResponse, fixture_wheel
 from tests.performance.public_release_target_consumer import REPOSITORY, TAG, BatchGitHubFixture
 
 VERSION = TAG[1:]
@@ -328,6 +328,7 @@ def stage_in_controller(arguments):
         patch("research_repo_tools.release_assets.run_command_bytes", side_effect=github),
         patch("research_repo_tools.release_assets._download", side_effect=server.download),
         patch("research_repo_tools._registry_requests.read_registry", side_effect=registry.registry),
+        patch("research_repo_tools._registry_requests._OPENER.open", side_effect=registry.open_wheel),
     ):
         return cli.main(["--root", str(root), *arguments])
 
@@ -421,6 +422,9 @@ class RegistryProvider:
         ]
         self.attempt_jobs[f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100&page=1"] = jobs
         return jobs
+
+    def open_wheel(self, request, **_kwargs):
+        return WheelResponse(request.full_url, self.registry(request.full_url, limit=None))
 
     def registry(self, url, *, limit):
         if self.tool_files:
@@ -720,6 +724,7 @@ class MaintainerWorkflowCase(unittest.TestCase):
                 "research_repo_tools.registry_dispatch.api": hosted,
                 "research_repo_tools.registry_dispatch.run_command_bytes": registry.dispatch,
                 "research_repo_tools._registry_requests.read_registry": registry.registry,
+                "research_repo_tools._registry_requests._OPENER.open": registry.open_wheel,
                 "subprocess.run": lambda args, **kwargs: execute(run, args, **kwargs),
             }
             for name, method in bindings.items():

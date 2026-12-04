@@ -7,10 +7,10 @@ from pathlib import PurePosixPath
 from typing import override
 from urllib.parse import unquote, urldefrag, urljoin, urlsplit
 
-from packaging.utils import parse_wheel_filename
 from packaging.version import Version
 
 from research_repo_tools._registry_requests import read_custom_index
+from research_repo_tools._wheel_tags import bounded_wheel_filename
 from research_repo_tools.dependency_sources import Artifact, IndexedRelease, SourceProvider, YankedPythonRelease, package_name, string, table
 from research_repo_tools.evidence import _load_json
 
@@ -112,7 +112,7 @@ def index_wheels(source: IndexedRelease, provider: SourceProvider | None) -> tup
     for filename, href, hashes, size, yanked in links:
         if not filename.endswith(".whl"):
             continue
-        name, version, _, _ = parse_wheel_filename(filename)
+        name, version, _, _ = bounded_wheel_filename(filename)
         if name != source.package or version != Version(source.version):
             continue
         if yanked is not False:

@@ -60,7 +60,7 @@ from research_repo_tools.dependency_progress import DependencyProgress, reportin
 from research_repo_tools.dependency_provenance import check_release_dependencies
 from research_repo_tools.dependency_sources import GitCommit, RegistryRelease, VerifiedSource, parse_source, verify_source
 from research_repo_tools.dependency_workflows import apply_source, check_dependency_policy, plan_source
-from tests.fixtures.wheels import fixture_wheel
+from tests.fixtures.wheels import WheelResponse, fixture_wheel
 
 COMMIT = "a" * 40
 DIGEST = "b" * 64
@@ -1111,7 +1111,9 @@ class TestSourceWorkflows(unittest.TestCase):
         with (
             patch.object(self.native, "side_effect", dependency_graphs.check_native_graph),
             patch("research_repo_tools.dependency_provenance._check_lock"),
-            patch.object(_registry_requests, "read_custom_index", side_effect=lambda url, **kwargs: artifacts[url]) as download,
+            patch.object(
+                _registry_requests._OPENER, "open", side_effect=lambda req, **kwargs: WheelResponse(req.full_url, artifacts[req.full_url])
+            ) as download,
         ):
             observed = check_dependency_policy(self.root, provider=self.provider)
             self.assertEqual(len(observed), 2)
@@ -1120,7 +1122,7 @@ class TestSourceWorkflows(unittest.TestCase):
                 {("2.15.0", cpu_index), (version, index)},
             )
             self.assertEqual(download.call_count, 1)
-            self.assertEqual(download.call_args.args, (active_url,))
+            self.assertEqual(download.call_args.args[0].full_url, active_url)
             active_marker = "sys_platform == 'darwin'" if active_build == "cpu" else "sys_platform != 'darwin'"
             inactive_marker = "sys_platform != 'darwin'" if active_build == "cpu" else "sys_platform == 'darwin'"
             originals = {path: path.read_bytes() for path in (policy, manifest, lock)}
@@ -1801,7 +1803,7 @@ class TestSourceWorkflows(unittest.TestCase):
             installed.side_effect = original_install
             with (
                 patch.object(registry, "_json", side_effect=lambda url: json.loads(self.provider.read(url))),
-                patch.object(_registry_requests, "read_registry", return_value=wheel_payload),
+                patch.object(_registry_requests._OPENER, "open", side_effect=lambda req, **kwargs: WheelResponse(req.full_url, wheel_payload)),
             ):
                 if not workspace:
                     sync_tools.side_effect = RuntimeError("new compiler unavailable")
@@ -2745,6 +2747,17 @@ class TestSourceWorkflows(unittest.TestCase):
             before = self.snapshot()
             dependency_artifacts.verify_python_environment(graph)
             self.assertEqual(self.snapshot(), before)
+            # The local project is outside the published dependency proof. Its
+            # RECORD cannot vouch for additions under a dependency's package root.
+            with tempfile.TemporaryDirectory(dir=site, suffix=".dist-info") as owned:
+                info = Path(owned)
+                (info / "METADATA").write_bytes(b"Name: consumer\nVersion: 0.1.0\n")
+                (info / "RECORD").write_bytes(f"{info.name}/METADATA,,\nsample_pkg/notes.txt,,\n".encode())
+                notes = site / "sample_pkg/notes.txt"
+                notes.write_bytes(b"local project notes\n")
+                with self.assertRaisesRegex(ValueError, "unpublished installed files"):
+                    dependency_artifacts.verify_python_environment(graph)
+                notes.unlink()
             legacy = (Path(__file__).parent / "fixtures/uv-0.8.0-virtualenv.txt").read_bytes()
             (site / "_virtualenv.py").write_bytes(legacy)
             (site / "_virtualenv.pth").write_bytes(b"import _virtualenv")
