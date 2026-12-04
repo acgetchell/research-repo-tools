@@ -1,5 +1,6 @@
 """Inert installed-distribution observation; never start a consumer interpreter."""
 
+import base64
 import csv
 import hashlib
 import os
@@ -34,7 +35,7 @@ from research_repo_tools._dependency_limits import (
 MAX_NATIVE_BYTES = MAX_BUFFERED_BYTES
 
 
-def _metadata_directory(dist: Distribution) -> Path:
+def _metadata_path(dist: Distribution) -> Path:
     # importlib.metadata exposes read_text/files but neither supports a read limit.
     # Only a filesystem PathDistribution has a metadata directory we can bound.
     path = getattr(dist, "_path", None)
@@ -42,8 +43,6 @@ def _metadata_directory(dist: Distribution) -> Path:
         raise ValueError("installed provenance requires filesystem distribution metadata")
     if path.is_symlink() or path.is_junction():
         raise ValueError(f"{path.name}: installed metadata directory must not be a link")
-    if not path.is_dir():
-        raise ValueError(f"{path.name}: installed metadata requires a directory")
     return path
 
 
@@ -63,12 +62,19 @@ def _read_metadata(directory: Path, leaf: str) -> bytes | None:
     return data
 
 
-def _metadata_headers(directory: Path) -> Message:
-    metadata = _read_metadata(directory, "METADATA")
-    if metadata is None and directory.suffix.lower() == ".egg-info":
-        metadata = _read_metadata(directory, "PKG-INFO")
+def _metadata_headers(path: Path, *, allow_legacy_file: bool = False) -> Message:
+    if path.is_dir():
+        metadata = _read_metadata(path, "METADATA")
+        if metadata is None and path.suffix.lower() == ".egg-info":
+            metadata = _read_metadata(path, "PKG-INFO")
+    elif allow_legacy_file and path.suffix.lower() == ".egg-info" and path.is_file():
+        # Older installers wrote PKG-INFO directly into a single .egg-info file.
+        # Its Name participates in discovery, but it cannot provide a RECORD.
+        metadata = _read_metadata(path.parent, path.name)
+    else:
+        raise ValueError(f"{path.name}: installed metadata requires a directory")
     if metadata is None:
-        raise MetadataNotFound(directory.name)
+        raise MetadataNotFound(path.name)
     return Parser().parsestr(metadata.decode("utf-8"), headersonly=True)
 
 
@@ -80,6 +86,21 @@ def _identity(directory: Path) -> tuple[str, str]:
     if not name or not version or re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?", name) is None:
         raise ValueError("installed distribution requires a package name and version")
     return _normalized(name), version
+
+
+def _valid_record_hash(field: str) -> bool:
+    algorithm, _, encoded = field.partition("=")
+    if algorithm not in hashlib.algorithms_guaranteed or not encoded or "+" in encoded or "/" in encoded:
+        return False
+    try:
+        digest = base64.b64decode(encoded, altchars=b"-_", validate=True, padded=False, canonical=True)
+    except ValueError:
+        return False
+    size = hashlib.new(algorithm, usedforsecurity=False).digest_size
+    if algorithm in {"blake2b", "blake2s"}:
+        return 0 < len(digest) <= size
+    # SHAKE uses a caller-selected output length and reports digest_size zero.
+    return size == 0 or len(digest) == size
 
 
 def _records(directory: Path, package: str) -> Iterator[PurePosixPath]:
@@ -108,7 +129,7 @@ def _records(directory: Path, package: str) -> Iterator[PurePosixPath]:
                 check_limit(package, "installed.record_rows", count, MAX_RECORD_ROWS)
                 count_inventory(package, 1, row_size)
                 row_size = 0
-                if not 1 <= len(row) <= 3 or not row[0]:
+                if len(row) != 3 or not row[0]:
                     raise ValueError(f"{package}: invalid installed RECORD row")
                 check_limit(package, "installed.path_bytes", len(row[0].encode("utf-8")), MAX_PATH_BYTES)
                 entry = PurePosixPath(row[0].replace(os.sep, "/"))
@@ -116,7 +137,7 @@ def _records(directory: Path, package: str) -> Iterator[PurePosixPath]:
                     raise ValueError(f"{package}: installed RECORD contains an unsafe path")
                 # Keep importlib's installed-files semantics. Missing wheel payloads
                 # still fail the archive comparison; absent paths cannot claim ownership.
-                if len(row) > 1 and row[1] and "=" not in row[1] or len(row) == 3 and row[2] and not row[2].isdecimal():
+                if (row[1] and not _valid_record_hash(row[1])) or (row[2] and not (row[2].isascii() and row[2].isdecimal())):
                     raise ValueError(f"{package}: invalid installed RECORD hash or size")
                 if (directory.parent / entry).exists():
                     yield entry
@@ -145,7 +166,7 @@ class DistributionSnapshot:
     wheel: str | None
 
     def __init__(self, dist: Distribution) -> None:
-        directory = _metadata_directory(dist)
+        directory = _metadata_path(dist)
         name, version = _identity(directory)
         object.__setattr__(self, "name", name)
         object.__setattr__(self, "version", version)
@@ -268,10 +289,10 @@ def inspect_installation(
     requested = _normalized(name)
     matches = []
     for dist in candidates:
-        directory = _metadata_directory(dist)
+        directory = _metadata_path(dist)
         claims_name = _normalized(directory.stem.partition("-")[0]) == requested
         try:
-            headers = _metadata_headers(directory)
+            headers = _metadata_headers(directory, allow_legacy_file=True)
         except MetadataNotFound:
             if claims_name:
                 raise

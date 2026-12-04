@@ -512,6 +512,24 @@ class TestDependencyProvenance(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "expected exactly one installed distribution, found 2"):
                     _dependency_probe.inspect_installation(PACKAGE, paths=paths)
 
+    def test_selected_lookup_checks_legacy_file_identity_within_metadata_budget(self):
+        legacy = self.installed / "helper.egg-info"
+        for paths in (None, (self.installed,)):
+            with self.subTest(paths=paths):
+                legacy.write_bytes(b"Name: helper\nVersion: 1\n")
+                self.assertEqual(_dependency_probe.inspect_installation(PACKAGE, paths=paths)["version"], VERSION)
+                with self.assertRaisesRegex(ValueError, "helper.egg-info: installed metadata requires a directory"):
+                    _dependency_probe.inspect_installation("helper", paths=paths)
+                legacy.write_bytes(f"Name: {PACKAGE}\nVersion: {VERSION}\n".encode())
+                with self.assertRaisesRegex(ValueError, "expected exactly one installed distribution, found 2"):
+                    _dependency_probe.inspect_installation(PACKAGE, paths=paths)
+                legacy.write_bytes(b"Name: helper\nVersion: 1\n" + b"x" * 4096)
+                with (
+                    patch.object(_dependency_probe, "MIB", 2048),
+                    self.assertRaisesRegex(ValueError, r"installed\.helper\.egg-info_bytes limit exceeded \(observed=2049, limit=2048\)"),
+                ):
+                    _dependency_probe.inspect_installation(PACKAGE, paths=paths)
+
     def test_selected_site_enforces_entry_limit_before_hashing(self):
         with (
             patch.object(_dependency_probe, "MAX_SITE_ENTRIES", 1),

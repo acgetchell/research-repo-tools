@@ -1,5 +1,6 @@
 """Native source builds and authenticated receipt regressions, also run installed."""
 
+import base64
 import hashlib
 import io
 import json
@@ -630,11 +631,30 @@ class TestBuildPolicy(unittest.TestCase):
             info = site / "sample-1.dist-info"
             info.mkdir()
             (info / "METADATA").write_bytes(b"Name: sample\nVersion: 1\n")
-            for row in (b",,\n", b"name,bad-hash,1\n", b"name,,not-a-size\n", b'"unterminated\n'):
+            file = site / "sample.py"
+            file.write_bytes(PAYLOAD)
+            for row in (
+                b",,\n",
+                b"sample.py\n",
+                b"sample.py,\n",
+                b"name,bad-hash,1\n",
+                b"name,sha256=,1\n",
+                b"name,sha256=AA,1\n",
+                b"name,unknown=AA,1\n",
+                b"name,sha256=??,1\n",
+                b"name,,not-a-size\n",
+                b'"unterminated\n',
+            ):
                 with self.subTest(row=row):
                     (info / "RECORD").write_bytes(row)
                     with self.assertRaisesRegex(ValueError, "sample: invalid installed RECORD"):
                         distribution_inventory((site,))
+
+            for recorded in (b"", b"sha256=" + base64.urlsafe_b64encode(hashlib.sha256(b"old").digest()).rstrip(b"=")):
+                (info / "RECORD").write_bytes(b"sample.py," + recorded + b",3\n")
+                files = inspect_installation("sample", paths=(site,))["files"]
+                assert isinstance(files, dict)
+                self.assertEqual(files["sample.py"], hashlib.sha256(PAYLOAD).hexdigest())
 
     def test_file_backed_metadata_is_rejected_before_reading(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
