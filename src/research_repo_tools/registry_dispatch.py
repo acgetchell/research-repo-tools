@@ -507,12 +507,12 @@ def recover_event(settings: Config, target: ReleaseTarget, state: Path, *, run: 
     proof = reviewed_proof()
     archive = _compare_crate(settings, target.tag, target_dir)
     crate_sha256, recheck = _check_candidate(settings, policy, target, transfer, _object(parse_release_json(proof), "recovery proof"), archive)
+    recheck()
     path = state / "published-event.json"
     if path.exists() and _read(path, 1024) != deterministic_json(asdict(selected)):
         raise ValueError("recovery conflicts with the original published-event selection")
     if reviewed_proof() != proof or sha256(_reproduced_bytes(archive)) != crate_sha256:
         raise ValueError("reviewed evidence changed during event recovery")
-    recheck()
     _retain(state / "recovered-event.json", proof.encode("utf-8"))
     print(f"Authenticated original published event {run}, attempt 1, for release {target.release_id}.")
 

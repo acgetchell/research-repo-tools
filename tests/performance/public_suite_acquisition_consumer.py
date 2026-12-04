@@ -4290,6 +4290,35 @@ sys.exit(status)
             with self.assertRaisesRegex(ValueError, "native selection differs"):
                 recover()
             native_record.write_bytes(accepted_native)
+            check_candidate = registry_dispatch._check_candidate
+
+            def reject_change_during_recheck(path, replacement, diagnostic):
+                original = path.read_bytes() if path.exists() else None
+
+                def candidate_with_changing_handoff(*args, **kwargs):
+                    digest, verify_provider = check_candidate(*args, **kwargs)
+
+                    def recheck():
+                        verify_provider()
+                        path.write_bytes(replacement)
+
+                    return digest, recheck
+
+                with (
+                    patch.object(registry_dispatch, "_check_candidate", side_effect=candidate_with_changing_handoff),
+                    self.assertRaisesRegex(ValueError, diagnostic),
+                ):
+                    recover()
+                self.assertFalse(receipt_path.exists())
+                if original is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(original)
+
+            reject_change_during_recheck(native_record, b"{}", "native selection differs")
+            reject_change_during_recheck(owner / "transfer.json", b"{}", "staging transfer changed")
+            reject_change_during_recheck(owner / crate, b"other crate", "reviewed evidence changed")
+            reject_change_during_recheck(owner / "published-event.json", b"{}", "conflicts with the original published-event selection")
             recover()
             frozen = receipt_path.read_bytes()
             (owner / "draft").mkdir()

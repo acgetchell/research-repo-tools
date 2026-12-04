@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import zipfile
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, override
 from unittest.mock import patch
@@ -348,6 +349,14 @@ class WorkflowProvider(DraftProvider):
                 data,
             )
 
+    def retain_cargo(self, archive):
+        """Retain the signed native candidate used by the installed recovery controller."""
+        self.policy = replace(SOURCE, guarantee="cargo-archive", package_kind="cargo")
+        manifest = create_evidence_manifest(
+            self.policy, self.version, COMMIT, 123, 2, self.read, archive=archive, tools={"cargo": "cargo fixture", "rustc": "rustc fixture"}
+        )
+        self.retain(manifest, archive.read_bytes())
+
     @override
     def read(self, endpoint):
         """Serve a modeled GitHub API response and record the request."""
@@ -480,20 +489,31 @@ def workflow_fixture(arguments):
             record.write_bytes(encode({"release": provider.release, "posts": provider.posts}))
 
 
-def stage_failed_writer(root, run, release_id):
+def stage_failed_writer(root, run, release_id, evidence_mode):
     """Start the installed controller in a fresh process with the originally retained provider state."""
     from urllib.parse import parse_qs, urlsplit
 
     provider = WorkflowProvider()
+    archive = root / "sample-1.2.3.crate"
+    if evidence_mode == "accepted":
+        provider.retain_cargo(archive)
     provider.handoff((root / "verified-handoff.json").read_bytes())
     provider.retain_failed_writer(root / "durable-state")
     remote = root / "release.json"
     provider.release = json.loads(remote.read_bytes())
     provider.release["html_url"] = "https://github.com/example/package/releases/tag/v1.2.3"
-    selection = (root / "accepted.json").read_bytes()
-    files = {"validation.json": provider.files["validation.json"]}
+    member = archive.name if evidence_mode == "accepted" else "validation.json"
+    files = {member: provider.files[member]}
 
     def github(program, args, **kw):
+        if args[:1] == ["api"] and args[-1].startswith("repos/example/package/releases/"):
+            assert provider.release is not None
+            detail = f"repos/example/package/releases/{provider.release['id']}"
+            if args == ["api", detail]:
+                return subprocess.CompletedProcess(args, 0, encode(provider.release), b"")
+            if args == ["api", "--paginate", "--slurp", f"{detail}/assets?per_page=100"]:
+                return subprocess.CompletedProcess(args, 0, encode([provider.release["assets"]]), b"")
+            raise subprocess.CalledProcessError(1, args, stderr=b"gh: Not Found (HTTP 404)")
         if args[:3] != ["api", "--method", "POST"]:
             return provider.gh(program, args, **kw)
         url = urlsplit(args[3])
@@ -509,6 +529,7 @@ def stage_failed_writer(root, run, release_id):
 
     git = subprocess.CompletedProcess([], 0, COMMIT, "")
     with (
+        contextlib.ExitStack() as fixture,
         workflow_io(provider),
         patch("research_repo_tools.release_workflow.run_git_command", return_value=git),
         patch("research_repo_tools.release_workflow.require_release_checkout"),
@@ -516,12 +537,15 @@ def stage_failed_writer(root, run, release_id):
         patch("research_repo_tools.release_assets.run_command_bytes", side_effect=github),
         patch(
             "research_repo_tools.release_assets._download",
-            side_effect=lambda root, repo, identifier, limit: files["validation.json"] if identifier == 411 else b"",
+            side_effect=lambda root, repo, identifier, limit: files[member] if identifier == 411 else b"",
         ),
-        patch("research_repo_tools.release_workflow._verified_files", return_value=(selection, files)),
         patch("research_repo_tools.release_workflow._released_workflow_policy", return_value=None),
-        patch("research_repo_tools.release_workflow._state", return_value=root / "staging"),
+        patch("research_repo_tools.measurement.resolve_revision", return_value=COMMIT),
     ):
+        if evidence_mode == "supplied":
+            selection = (root / "accepted.json").read_bytes()
+            fixture.enter_context(patch("research_repo_tools.release_workflow._verified_files", return_value=(selection, files)))
+            fixture.enter_context(patch("research_repo_tools.release_workflow._state", return_value=root / "staging"))
         return cli.main(["--root", str(root / "observed"), "release", "workflow", "stage", "--approve", "--recover-draft", run, release_id])
 
 

@@ -322,11 +322,18 @@ research-repo-tools release evidence published-candidate tooling/published-event
   --native-policy tooling/release-evidence.toml --reproduced-archive "$CRATE" --tools "$TOOLS"
 ```
 
-The proof JSON uses integer `run`, `attempt` and `artifact`, the GitHub
-`digest` with its `sha256:` prefix, and bare SHA-256 strings for `transfer`,
-`acceptance`, `acquisition` and `publication`. Select those digests from
-the reviewed handoff. The event receipt adds `acceptance_sha256` and
-`crate_sha256`. The native policy declares the configured package, a
+Both proof formats identify the original event with integer `run` and `attempt`
+and carry the reviewed handoff's bare SHA-256 strings for `transfer`,
+`acceptance`, `acquisition` and `publication`.
+
+- An artifact-backed proof includes integer `artifact` and the GitHub ZIP
+  `digest` with its `sha256:` prefix. The event receipt adds
+  `acceptance_sha256` and `crate_sha256`.
+- A recovered proof sets `attempt` to `1`. Its `recovery` field is the bare
+  SHA-256 of the authenticated original provider records. Omit `artifact` and
+  `digest` from this form.
+
+The native policy declares the configured package, a
 `cargo-archive` guarantee and a signing job. The tools JSON contains the
 observed `cargo` and `rustc` strings from reproduction. The verifier composes the
 published inventory check with the signed native selection, original benchmark
