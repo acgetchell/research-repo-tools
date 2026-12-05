@@ -52,6 +52,7 @@ from research_repo_tools import (
     python_updates,
     registry,
     release_validation,
+    runtime_policy_build,
     toolchain,
 )
 from research_repo_tools._dependency_observation import DependencyOperation
@@ -1123,6 +1124,13 @@ class TestSourceWorkflows(unittest.TestCase):
             )
             self.assertEqual(download.call_count, 1)
             self.assertEqual(download.call_args.args[0].full_url, active_url)
+            parsed = load_policy(self.root)
+            assert parsed is not None
+            graph = dependency_graphs.inspect_project(self.root, parsed.projects[0])
+            runtime = runtime_policy_build._consumer_graph(graph, {"torch"}, configuration.read_bytes())
+            runtime_sources = dependency_graphs.verify_graph(runtime, provider=self.provider)
+            self.assertEqual(len(runtime_sources), 1)
+            self.assertEqual([item.url for item in runtime_sources[0].artifacts], [active_url])
             active_marker = "sys_platform == 'darwin'" if active_build == "cpu" else "sys_platform != 'darwin'"
             inactive_marker = "sys_platform != 'darwin'" if active_build == "cpu" else "sys_platform == 'darwin'"
             originals = {path: path.read_bytes() for path in (policy, manifest, lock)}
@@ -1151,6 +1159,8 @@ class TestSourceWorkflows(unittest.TestCase):
             configuration.write_bytes(original_configuration.replace(b"version_info = ", b"version_info = 9."))
             with self.assertRaisesRegex(ValueError, "target environment's base Python interpreter"):
                 check_dependency_policy(self.root, provider=self.provider)
+            with self.assertRaisesRegex(ValueError, "target environment's base Python interpreter"):
+                runtime_policy_build._consumer_graph(graph, {"torch"}, configuration.read_bytes())
             configuration.write_bytes(original_configuration)
             inactive_url = next(url for url in artifacts if url != active_url)
             with contextlib.ExitStack() as restore, zipfile.ZipFile(io.BytesIO(artifacts[inactive_url])) as archive:

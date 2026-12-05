@@ -404,6 +404,13 @@ def _workflow_identity(path: str, name: str | None, workflow: dict[str, Any]) ->
     return identifier
 
 
+def _canonical_main_run(policy: ValidationPolicy, run: dict[str, Any]) -> dict[str, Any]:
+    """Normalize only the two ref-qualified spellings of this policy's branch."""
+    if run.get("path") in (f"{policy.workflow}@{policy.branch}", f"{policy.workflow}@refs/heads/{policy.branch}"):
+        return {**run, "path": policy.workflow}
+    return run
+
+
 def validate_run(policy: ValidationPolicy, run: dict[str, Any], commit: str, workflow: dict[str, Any], *, completed: bool = True) -> None:
     """Reject PRs, forks, dispatches and workflow/ref/commit/attempt mismatches."""
     _commit(commit)
@@ -420,7 +427,7 @@ def validate_run(policy: ValidationPolicy, run: dict[str, Any], commit: str, wor
     workflow_id = _workflow_id(policy, workflow)
     if (
         _integer(run.get("workflow_id"), "run workflow ID") != workflow_id
-        or run.get("path") not in (policy.workflow, f"{policy.workflow}@{policy.branch}", f"{policy.workflow}@refs/heads/{policy.branch}")
+        or _canonical_main_run(policy, run).get("path") != policy.workflow
         or run.get("event") != "push"
         or run.get("head_branch") != policy.branch
         or run.get("head_sha") != commit
@@ -810,6 +817,7 @@ def _jobs(run: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _identity(run: dict[str, Any]) -> dict[str, Any]:
+    run = _canonical_main_run(POLICY, run)
     return {key: run.get(key) for key in ("id", "run_attempt", "head_sha", "head_branch", "workflow_id", "path", "event")}
 
 
@@ -1055,7 +1063,8 @@ def _retrieve_evidence(
             "evidence_artifact": proof,
         }
     manifest = _json(document["manifest"])
-    if manifest.get("artifact") != artifact or manifest.get("run") != _identity(run):
+    manifest_run = _canonical_main_run(POLICY, _object(manifest.get("run"), "validation manifest run"))
+    if manifest.get("artifact") != artifact or not _same_json(manifest_run, _identity(run)):
         raise ValueError("signed validation does not describe the selected run and artifact")
     download_artifact(REPOSITORY, artifact, dist, distribution_names(tag), backup=backup)
     _validate_evidence(document, tag, commit, dist, require_tag=backup is None)

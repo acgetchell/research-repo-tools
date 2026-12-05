@@ -15,10 +15,12 @@ from packaging.tags import sys_tags
 from research_repo_tools import release_credentials
 from research_repo_tools._dependency_probe import _metadata_headers, distribution_inventory, inspect_distribution
 from research_repo_tools._git_checkout import _in_checkout
+from research_repo_tools._venv_config import isolated_configuration, matches_running_python
 from research_repo_tools._wheel_tags import bounded_wheel_filename, wheel_tags
+from research_repo_tools.dependency_artifacts import _active_indexes
 from research_repo_tools.dependency_build_receipts import _entry, build_store, read_regular, verify_build_receipt
 from research_repo_tools.dependency_builds import locked_sdist
-from research_repo_tools.dependency_graphs import inspect_project, verify_graph
+from research_repo_tools.dependency_graphs import DependencyGraph, inspect_project, verify_graph
 from research_repo_tools.dependency_policy import DependencyProject, InputSnapshot, load_policy
 from research_repo_tools.dependency_provenance import PACKAGE, _check_lock, verify_wheel_payload
 from research_repo_tools.dependency_provenance import _requirements as declared_requirements
@@ -155,6 +157,16 @@ def _consumer_inventory(environment: Path, requirements: list[str]):
     return selected, {name: inspect_distribution(dist, limit=MAX_NATIVE_BYTES, shared_files=files) for name, dist in selected.items()}
 
 
+def _consumer_graph(graph: DependencyGraph, packages: set[str], configuration: bytes) -> DependencyGraph:
+    """Limit registry acquisition to the installed closure and its active index sources."""
+    pins = tuple(pin for pin in graph.project.index_sources if pin.package in packages)
+    if any(pin.marker is not None for pin in pins) and not matches_running_python(isolated_configuration(configuration.decode("utf-8")), require_base=True):
+        raise ValueError("conditional runtime sources require the target environment's base Python interpreter")
+    active = _active_indexes(pins)
+    dependencies = tuple(item for item in graph.dependencies if item.source.package in packages and active.get(item.source.package, item.source) == item.source)
+    return replace(graph, dependencies=dependencies)
+
+
 def record_runtime_policy(
     root: Path, destination: Path, *, provider: SourceProvider | None = None, build_directory: Path | None = None, consumer: bool = False
 ) -> RuntimePolicy:
@@ -195,7 +207,7 @@ def record_runtime_policy(
 
     inventory, observations = observe()
     if consumer:
-        graph = replace(graph, dependencies=tuple(item for item in graph.dependencies if item.source.package in inventory))
+        graph = _consumer_graph(graph, set(inventory), configuration)
     sources = verify_graph(graph, provider=source_provider)
     inputs = {name: sha256(read_regular(root / name, 4 * 1024 * 1024)) for name in ("pyproject.toml", "uv.lock", "dependency-sources.toml")}
     packages = []

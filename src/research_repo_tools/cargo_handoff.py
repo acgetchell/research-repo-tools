@@ -1,6 +1,7 @@
 """Freeze a CI-validated crate for a separate, checkout-free attestation job."""
 
 import os
+from contextlib import suppress
 from functools import partial
 from pathlib import Path
 
@@ -75,7 +76,7 @@ def prepare_cargo_handoff(settings: Config, directory: Path, output: Path, githu
         try:
             replace_many({output / path: data for path, data in files.items()}, verify=recheck)
         except BaseException:
-            if not any(output.iterdir()):
+            with suppress(OSError):
                 output.rmdir()
             raise
     export_environment(github_output, ("eligible", "package"), environment={"eligible": "true", "package": name})

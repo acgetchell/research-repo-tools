@@ -160,7 +160,7 @@ class TestEvidenceConsumer(unittest.TestCase):
                 release_validation.validate_jobs(VALIDATION, provider.run, provider.jobs)
 
     def test_cargo_ci_handoff_signs_only_the_exact_producer_bytes(self):
-        from research_repo_tools import cargo_handoff
+        from research_repo_tools import cargo_handoff, config
 
         policy = replace(SOURCE, guarantee="cargo-archive")
         provider = Provider(policy)
@@ -243,6 +243,15 @@ class TestEvidenceConsumer(unittest.TestCase):
                 self.assertIn("existing Cargo signing handoff differs", error.getvalue())
                 self.assertEqual((output / package).read_bytes(), b"changed handoff")
                 (output / package).write_bytes(payload)
+                failed = work / "failed handoff"
+
+                def interrupted(*args, **kwargs):
+                    (failed / "recovery").write_bytes(b"retained")
+                    raise OSError("handoff write interrupted")
+
+                with patch.object(cargo_handoff, "replace_many", side_effect=interrupted), self.assertRaisesRegex(OSError, "handoff write interrupted"):
+                    cargo_handoff.prepare_cargo_handoff(config.load(root=checkout), validated, failed, outputs)
+                self.assertEqual((failed / "recovery").read_bytes(), b"retained")
             steps = yaml.safe_load(template("cargo-ci.yml", owner="example", repository="package"))["jobs"]["release-evidence"]["steps"]
             self.assertEqual(
                 [step["uses"].split("@")[0] for step in steps if "uses" in step], ["actions/download-artifact", "actions/attest", "actions/upload-artifact"]
@@ -292,6 +301,12 @@ class TestEvidenceConsumer(unittest.TestCase):
                 {"GITHUB_EVENT_NAME": "pull_request"},
             ):
                 self.assertNotEqual(check(**changes).returncode, 0, changes)
+            for change, message in (({"expired": True}, b"expired or empty"), ({"digest": "sha256:" + "0" * 64}, b"digest changed")):
+                (work / "42.json").write_bytes(encode(artifact | change))
+                rejected = check()
+                self.assertNotEqual(rejected.returncode, 0)
+                self.assertIn(message, rejected.stderr)
+            (work / "42.json").write_bytes(encode(artifact))
             (output / package).write_bytes(payload + b"changed")
             self.assertNotEqual(check().returncode, 0)
 

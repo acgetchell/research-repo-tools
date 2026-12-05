@@ -26,7 +26,8 @@
     [[ "$(sha256sum < "$bundle/runtime.json" | cut -d' ' -f1)" == "$RUNTIME_DIGEST" ]] || exit 1
     jq -ber '.packages[] | "\(.name)==\(.version) --hash=sha256:\(.sha256)"' "$bundle/runtime.json" |
       cmp - "$bundle/requirements.txt"
-    python=$(jq -er '.context.python | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))' "$bundle/runtime.json")
+    python=$(jq -er '.context | (.python | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))) +
+      (if (.abi | test("^(cpython-|cp)[0-9]+[a-z]*t[a-z]*(-|$)")) then "t" else "" end)' "$bundle/runtime.json")
     uv venv --no-config --managed-python --python "$python" "$RUNNER_TEMP/release-tools"
     uv pip sync --offline --no-config --no-cache --no-index --no-build --require-hashes --strict --link-mode copy \
       --find-links "$bundle" --python "$RUNNER_TEMP/release-tools/bin/python" "$bundle/requirements.txt"

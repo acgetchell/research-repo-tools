@@ -343,7 +343,8 @@ def cargo_workflow_fixture(arguments):
             assert arguments[7:] == ["--consumer", "--project", ".", "--output", bundle.as_posix()]
             bundle.mkdir()
             package = {"name": "fixture", "version": "1", "sha256": "a" * 64}
-            (bundle / "runtime.json").write_bytes(json.dumps({"context": {"python": "3.15.1"}, "packages": [package]}).encode())
+            abi = "cpython-315t-x86_64-linux-gnu" if os.environ["FIXTURE_RUNTIME_PYTHON"].endswith("t") else "cpython-315-x86_64-linux-gnu"
+            (bundle / "runtime.json").write_bytes(json.dumps({"context": {"python": "3.15.1", "abi": abi}, "packages": [package]}).encode())
             (bundle / "requirements.txt").write_bytes(b"fixture==1 --hash=sha256:" + b"a" * 64 + b"\n")
         else:
             assert arguments[6:] == [
@@ -357,7 +358,7 @@ def cargo_workflow_fixture(arguments):
             ]
         return
     if arguments[:1] == ["venv"]:
-        assert arguments == ["venv", "--no-config", "--managed-python", "--python", "3.15.1", destination.as_posix()]
+        assert arguments == ["venv", "--no-config", "--managed-python", "--python", os.environ["FIXTURE_RUNTIME_PYTHON"], destination.as_posix()]
         (destination / "bin").mkdir(parents=True)
         return
     if arguments[:2] == ["pip", "sync"]:
@@ -699,6 +700,7 @@ class TestCargoWorkflowShell(unittest.TestCase):
             env = dict(
                 os.environ,
                 FIXTURE_CARGO_MANIFEST=manifest.relative_to(root).as_posix(),
+                FIXTURE_RUNTIME_PYTHON="3.15.1t" if layout == "nested" else "3.15.1",
                 FIXTURE_PYTHON=Path(sys.executable).as_posix(),
                 FIXTURE_SCRIPT=Path(__file__).resolve().as_posix(),
                 GITHUB_REPOSITORY="example/package",

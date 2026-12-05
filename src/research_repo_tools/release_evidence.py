@@ -27,6 +27,7 @@ from research_repo_tools.release_validation import (
     MAX_BYTES,
     ArtifactBackup,
     ValidationPolicy,
+    _canonical_main_run,
     _commit,
     artifact_identity,
     distribution_names,
@@ -199,10 +200,9 @@ def _policy(policy: EvidencePolicy) -> dict[str, Any]:
     return result
 
 
-def _run_identity(run: dict[str, Any], workflow_path: str) -> dict[str, Any]:
+def _run_identity(run: dict[str, Any]) -> dict[str, Any]:
     return {
-        **{key: run[key] for key in ("id", "run_attempt", "head_sha", "head_branch", "workflow_id", "name", "event")},
-        "path": workflow_path,
+        **{key: run[key] for key in ("id", "run_attempt", "head_sha", "head_branch", "workflow_id", "path", "name", "event")},
         "repository_id": run["repository"]["id"],
         "head_repository_id": run["head_repository"]["id"],
     }
@@ -215,7 +215,7 @@ def _current(policy: EvidencePolicy, commit: str, identifier: int, attempt: int,
     validate_run(policy.validation, run, commit, workflow, completed=completed)
     if (run["id"], run["run_attempt"]) != (identifier, attempt):
         raise ValueError("selected run or attempt changed; inspect the original evidence before retrying")
-    return run
+    return _canonical_main_run(policy.validation, run)
 
 
 def _jobs(policy: EvidencePolicy, run: dict[str, Any], read: Callable[[str], Any], *, signing: bool) -> dict[str, int]:
@@ -307,7 +307,7 @@ def _manifest(policy: EvidencePolicy, version: str, run: dict[str, Any]) -> dict
         "schema": SCHEMA,
         "policy": _policy(policy),
         "package": {"name": policy.package, "version": _version(version)},
-        "run": _run_identity(run, policy.validation.workflow),
+        "run": _run_identity(_canonical_main_run(policy.validation, run)),
     }
 
 
@@ -359,7 +359,7 @@ def create_evidence_manifest(
             "sha256": verify_cargo_archive(archive, policy.package, version, commit, path_in_vcs=policy.path_in_vcs),
             "tools": _tools(tools),
         }
-    if _run_identity(_current(policy, commit, run_id, attempt, read, completed=False), policy.validation.workflow) != document["run"]:
+    if _run_identity(_current(policy, commit, run_id, attempt, read, completed=False)) != document["run"]:
         raise ValueError("run identity changed while creating evidence")
     payload = deterministic_json(document)
     if policy.distributions is not None and len(payload) > MAX_METADATA_BYTES:

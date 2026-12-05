@@ -22,9 +22,11 @@ It does not require equality with the consumer's development lock. For setup and
   deterministic tests; it does not override verification. With `consumer=True`
   or CLI `release runtime record --consumer`, select the base
   `research-repo-tools` dependency closure from the declared root Python project.
-  Evaluate markers on the producer platform. Authenticate installed packages
-  against their locked wheels or source-build receipts. Tooling-group extras and
-  unrelated developer tools stay outside the credentialed runtime.
+  Evaluate markers on the producer platform and select the active index for
+  each installed dependency. Runtime policy v1 requires retained package
+  artifacts to originate from `files.pythonhosted.org`. Authenticate installed
+  packages against their locked wheels or source-build receipts. Tooling-group
+  extras and unrelated developer tools stay outside the credentialed runtime.
 - `install_runtime(policy, directory, *, artifacts, uv=None)`: install into a new
   venv from retained wheels only, with hash enforcement and no source builds or
   dependency re-resolution, then verify the installed graph. The generated
