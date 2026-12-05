@@ -36,6 +36,7 @@ def test_benchmark_dispatch_retains_the_original_receipt_before_bootstrap(tmp_pa
     assert all(permission == "read" for permission in jobs["verify"]["permissions"].values())
     bash = shutil.which("bash") if os.name != "nt" else str(Path(shutil.which("sh") or "").with_name("bash.exe"))
     assert bash is not None
+    assert shutil.which("jq") is not None, "Install jq and add it to PATH; see CONTRIBUTING.md."
     inputs = {"tag": "v1.2.3", "transfer": "original", "digest": "a" * 64}
     (tmp_path / "event.json").write_bytes(json.dumps({"inputs": inputs}).encode())
     env = dict(os.environ, RELEASE_TAG=inputs["tag"], GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="1", GITHUB_EVENT_PATH="event.json", RUNNER_TEMP=".")
