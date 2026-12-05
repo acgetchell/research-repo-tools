@@ -1111,8 +1111,14 @@ class TestMaintainerWorkflow(MaintainerWorkflowCase):
             manifest = root / "pyproject.toml"
             arguments = ["two words", 'literal"quote', "single'quote", ""]
             env = {**os.environ, "UV_NO_INDEX": "1", "UV_FIND_LINKS": root.as_uri(), "UV_CACHE_DIR": str(root / "cache")}
-            for pin, expected in (('required-version="==0.0.1"', 37), ('required-version=">=0.0.1"', 1), ("", 1)):
-                manifest.write_bytes(f"[tool.uv]\n{pin}\n".encode())
+            for document, expected in (
+                ('[tool.uv]\nrequired-version="==0.0.1"', 37),
+                ('[tool.uv]\nrequired-version=">=0.0.1"', 1),
+                ("[tool.uv]", 1),
+                ("[tool]\nuv=false", 1),
+                ("tool=false", 1),
+            ):
+                manifest.write_bytes((document + "\n").encode())
                 result = subprocess.run(
                     ["just", "--justfile", str(selected), "release-run", "probe", *arguments], cwd=root, env=env, capture_output=True, timeout=60
                 )

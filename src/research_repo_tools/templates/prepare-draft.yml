@@ -46,7 +46,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          commit=$(git --no-pager rev-parse "$GITHUB_REF^{commit}")
+          commit=$(git --no-pager rev-parse "$GITHUB_SHA^{commit}")
+          if [[ "$(git --no-pager rev-parse "$GITHUB_REF^{commit}")" != "$commit" ]]; then
+            echo 'The fetched tag differs from the original push commit' >&2
+            exit 1
+          fi
           mkdir "$RUNNER_TEMP/handoff"
           "$RUNNER_TEMP/test-runtime/bin/python" -I -B -m research_repo_tools \
             --root "$GITHUB_WORKSPACE" release evidence wait \

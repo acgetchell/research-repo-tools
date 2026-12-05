@@ -3732,6 +3732,7 @@ class TestDraftWorkflowShell(unittest.TestCase):
                 GITHUB_EVENT_NAME="push",
                 GITHUB_REF="refs/tags/v1.2.3",
                 RELEASE_TAG="v1.2.3",
+                GITHUB_SHA=COMMIT,
                 GITHUB_RUN_ID="101",
                 GITHUB_RUN_ATTEMPT="1",
                 GITHUB_OUTPUT=str(root / "command output"),
@@ -3740,12 +3741,17 @@ class TestDraftWorkflowShell(unittest.TestCase):
             )
             # Substitute the same installed fixture interpreter for both verified runtime paths.
             verify = verify.replace('"$RUNNER_TEMP/test-runtime/bin/python"', "python")
-            prefix = (
-                """python() { "$FIXTURE_PYTHON" -I -X utf8 "$FIXTURE_SCRIPT" "$@"; }
-git() { test "$*" = "--no-pager rev-parse refs/tags/v1.2.3^{commit}" || return 99; printf '%s\\n' """
-                + COMMIT
-                + "; }\n"
-            )
+            prefix = """python() { "$FIXTURE_PYTHON" -I -X utf8 "$FIXTURE_SCRIPT" "$@"; }
+git() {
+  test "$1 $2" = "--no-pager rev-parse" || return 99
+  case "$3" in
+    "$GITHUB_SHA^{commit}") printf '%s\\n' "$GITHUB_SHA" ;;
+    'refs/tags/v1.2.3^{commit}') printf '%s\\n' "$FIXTURE_TAG_COMMIT" ;;
+    *) return 99 ;;
+  esac
+}
+"""
+            env["FIXTURE_TAG_COMMIT"] = COMMIT
             shell = shutil.which("bash")
             if os.name == "nt":
                 # Resolve Git for Windows Bash, excluding the WSL launcher.
@@ -3763,6 +3769,10 @@ git() { test "$*" = "--no-pager rev-parse refs/tags/v1.2.3^{commit}" || return 9
                     timeout=120,
                 )
 
+            moved = execute(verify, cwd=checkout, environment={**env, "FIXTURE_TAG_COMMIT": "b" * 40})
+            self.assertEqual(moved.returncode, 1)
+            self.assertIn(b"fetched tag differs from the original push", moved.stderr)
+            self.assertFalse((temporary / "handoff").exists())
             result = execute(verify, cwd=checkout)
             self.assertEqual(result.returncode, 0, (result.stdout + result.stderr).decode("utf-8"))
             payload = (temporary / "handoff/handoff.json").read_bytes()

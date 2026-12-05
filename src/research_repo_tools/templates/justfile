@@ -231,7 +231,9 @@ release-review tag *args:
 release-run +args:
     import os, re, subprocess, sys, tomllib
     with open("pyproject.toml", "rb") as manifest:
-        pin = tomllib.load(manifest).get("tool", {}).get("uv", {}).get("required-version")
+        tool = tomllib.load(manifest).get("tool")
+    uv = tool.get("uv") if isinstance(tool, dict) else None
+    pin = uv.get("required-version") if isinstance(uv, dict) else None
     if not isinstance(pin, str) or not re.fullmatch(r"==(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", pin):
         sys.exit("release-run requires [tool.uv].required-version = ==X.Y.Z")
 
