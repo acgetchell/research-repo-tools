@@ -199,9 +199,10 @@ def _policy(policy: EvidencePolicy) -> dict[str, Any]:
     return result
 
 
-def _run_identity(run: dict[str, Any]) -> dict[str, Any]:
+def _run_identity(run: dict[str, Any], workflow_path: str) -> dict[str, Any]:
     return {
-        **{key: run[key] for key in ("id", "run_attempt", "head_sha", "head_branch", "workflow_id", "path", "name", "event")},
+        **{key: run[key] for key in ("id", "run_attempt", "head_sha", "head_branch", "workflow_id", "name", "event")},
+        "path": workflow_path,
         "repository_id": run["repository"]["id"],
         "head_repository_id": run["head_repository"]["id"],
     }
@@ -302,7 +303,12 @@ def verify_cargo_archive(archive: Path, package: str, version: str, commit: str,
 
 
 def _manifest(policy: EvidencePolicy, version: str, run: dict[str, Any]) -> dict[str, Any]:
-    return {"schema": SCHEMA, "policy": _policy(policy), "package": {"name": policy.package, "version": _version(version)}, "run": _run_identity(run)}
+    return {
+        "schema": SCHEMA,
+        "policy": _policy(policy),
+        "package": {"name": policy.package, "version": _version(version)},
+        "run": _run_identity(run, policy.validation.workflow),
+    }
 
 
 def create_evidence_manifest(
@@ -353,7 +359,7 @@ def create_evidence_manifest(
             "sha256": verify_cargo_archive(archive, policy.package, version, commit, path_in_vcs=policy.path_in_vcs),
             "tools": _tools(tools),
         }
-    if _run_identity(_current(policy, commit, run_id, attempt, read, completed=False)) != document["run"]:
+    if _run_identity(_current(policy, commit, run_id, attempt, read, completed=False), policy.validation.workflow) != document["run"]:
         raise ValueError("run identity changed while creating evidence")
     payload = deterministic_json(document)
     if policy.distributions is not None and len(payload) > MAX_METADATA_BYTES:

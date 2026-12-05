@@ -420,7 +420,7 @@ def validate_run(policy: ValidationPolicy, run: dict[str, Any], commit: str, wor
     workflow_id = _workflow_id(policy, workflow)
     if (
         _integer(run.get("workflow_id"), "run workflow ID") != workflow_id
-        or run.get("path") != policy.workflow
+        or run.get("path") not in (policy.workflow, f"{policy.workflow}@{policy.branch}", f"{policy.workflow}@refs/heads/{policy.branch}")
         or run.get("event") != "push"
         or run.get("head_branch") != policy.branch
         or run.get("head_sha") != commit

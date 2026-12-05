@@ -4218,6 +4218,16 @@ class TestCandidatePublication(AcquisitionCase):
             self.assertEqual(main(verify), 0)
             self.assertEqual(self.log.read_bytes(), before)
             self.assertEqual(observed_source.call_args.args, (checkout, native.package, version, target.commit))
+            with patch.dict(os.environ, {"GITHUB_WORKFLOW_REF": f"{target.repository}/.github/workflows/other.yml@refs/tags/{target.tag}"}):
+                with patch("sys.stderr", new_callable=io.StringIO) as error:
+                    self.assertEqual(main(verify), 1)
+                    self.assertIn("requires the configured workflow", error.getvalue())
+            extra = incoming / "unexpected.txt"
+            extra.write_bytes(b"unreviewed")
+            with patch("sys.stderr", new_callable=io.StringIO) as error:
+                self.assertEqual(main(verify), 1)
+                self.assertIn("requires the complete staged crate, archive, policy and acceptance", error.getvalue())
+            extra.unlink()
             for key, value in (("GITHUB_RUN_ATTEMPT", "2"), ("GITHUB_SHA", "0" * 40), ("GITHUB_REF", "refs/tags/v9.0.0")):
                 with self.subTest(changed=key), patch.dict(os.environ, {key: value}):
                     self.assertEqual(main(receive), 1)

@@ -623,6 +623,12 @@ class TestSourceBuilds(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "SHA-256"):
             runtime_policy_build.install_runtime(policy, self.root.parent / "rejected", artifacts=bundle)
         self.assertFalse((self.root.parent / "rejected").exists())
+        supplier_wheel = wheelhouse / "research_repo_tools-1.0-py3-none-any.whl"
+        run_safe_command("uv", ["pip", "install", "--offline", "--no-deps", "--reinstall", "--python", str(python), str(supplier_wheel)])
+        untrusted_bundle = self.root.parent / "direct-url-bundle"
+        with patch.object(runtime_policy_build, "_check_lock"), self.assertRaisesRegex(ValueError, "requires registry-installed distributions"):
+            runtime_policy_build.record_runtime_policy(self.root, untrusted_bundle, provider=self.provider, consumer=True)
+        self.assertFalse(untrusted_bundle.exists())
 
     def test_runtime_bundle_rejects_stale_native_build_evidence(self) -> None:
         from research_repo_tools import runtime_policy_build

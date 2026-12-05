@@ -6,7 +6,8 @@ workflow=${workflow%"@$GITHUB_REF"}
 gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" |
   jq -e --arg path "$workflow" '
     (.id|tostring) == env.GITHUB_RUN_ID and (.run_attempt|tostring) == env.HANDOFF_ATTEMPT and
-    .path == $path and .event == env.GITHUB_EVENT_NAME and .head_sha == env.GITHUB_SHA and .head_branch == env.GITHUB_REF_NAME and
+    (.path == $path or .path == ($path + "@" + env.GITHUB_REF_NAME) or .path == ($path + "@" + env.GITHUB_REF)) and
+    .event == env.GITHUB_EVENT_NAME and .head_sha == env.GITHUB_SHA and .head_branch == env.GITHUB_REF_NAME and
     .repository.full_name == env.GITHUB_REPOSITORY and .head_repository.full_name == env.GITHUB_REPOSITORY and
     (.repository.id|tostring) == env.GITHUB_REPOSITORY_ID and .head_repository.id == .repository.id' >/dev/null
 gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$HANDOFF_ID" |

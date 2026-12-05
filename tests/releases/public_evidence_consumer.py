@@ -224,9 +224,25 @@ class TestEvidenceConsumer(unittest.TestCase):
                 self.assertEqual(outputs.read_bytes(), b"eligible=true\npackage=sample-1.2.3.crate\n")
                 frozen = (output / "validation.json").read_bytes()
                 self.assertEqual((output / package).read_bytes(), payload)
-                self.assertEqual(json.loads(frozen)["archive"]["sha256"], hashlib.sha256(payload).hexdigest())
-                self.assertEqual(cli.main(command), 0)
-                self.assertEqual((output / "validation.json").read_bytes(), frozen)
+                manifest = json.loads(frozen)
+                self.assertEqual(manifest["archive"]["sha256"], hashlib.sha256(payload).hexdigest())
+                workflow = policy.validation.workflow
+                self.assertEqual(manifest["run"]["path"], workflow)
+                for suffix in ("@main", "@refs/heads/main"):
+                    provider.run["path"] = workflow + suffix
+                    self.assertEqual(cli.main(command), 0)
+                    self.assertEqual((output / "validation.json").read_bytes(), frozen)
+                provider.run["path"] = workflow + "@refs/tags/main"
+                with contextlib.redirect_stderr(io.StringIO()) as error:
+                    self.assertEqual(cli.main(command), 1)
+                self.assertIn("trusted main-push", error.getvalue())
+                provider.run["path"] = workflow
+                (output / package).write_bytes(b"changed handoff")
+                with contextlib.redirect_stderr(io.StringIO()) as error:
+                    self.assertEqual(cli.main(command), 1)
+                self.assertIn("existing Cargo signing handoff differs", error.getvalue())
+                self.assertEqual((output / package).read_bytes(), b"changed handoff")
+                (output / package).write_bytes(payload)
             steps = yaml.safe_load(template("cargo-ci.yml", owner="example", repository="package"))["jobs"]["release-evidence"]["steps"]
             self.assertEqual(
                 [step["uses"].split("@")[0] for step in steps if "uses" in step], ["actions/download-artifact", "actions/attest", "actions/upload-artifact"]
@@ -259,6 +275,12 @@ class TestEvidenceConsumer(unittest.TestCase):
             for _ in range(2):
                 result = check()
                 self.assertEqual(result.returncode, 0, result.stderr)
+            for suffix, accepted in (("@main", True), ("@refs/heads/main", True), ("@other", False), ("@refs/tags/main", False)):
+                with self.subTest(workflow_ref=suffix):
+                    (work / "123.json").write_bytes(encode(dict(provider.run, path=workflow + suffix)))
+                    result = check()
+                    self.assertEqual(result.returncode == 0, accepted, result.stderr)
+            (work / "123.json").write_bytes(encode(provider.run))
             for changes in (
                 {"HANDOFF_ATTEMPT": "1"},
                 {"HANDOFF_DIGEST": "0" * 64},
