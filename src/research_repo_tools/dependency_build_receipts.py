@@ -14,16 +14,17 @@ import platform
 import re
 import secrets
 import sys
-import zipfile
 from dataclasses import dataclass
 from email.parser import Parser
 from pathlib import Path
 
-from packaging.tags import parse_tag, sys_tags
-from packaging.utils import parse_wheel_filename
+from packaging.tags import sys_tags
 from packaging.version import Version
 
+from research_repo_tools._dependency_limits import MIB, buffered_limits
 from research_repo_tools._git_checkout import _in_checkout
+from research_repo_tools._wheel_archive import open_wheel
+from research_repo_tools._wheel_tags import bounded_wheel_filename, wheel_tags
 from research_repo_tools.dependency_build_policy import member_name, native_platform
 from research_repo_tools.dependency_sources import table
 from research_repo_tools.evidence import _load_json
@@ -124,17 +125,18 @@ class VerifiedBuild:
 
 def _check_built_wheel(filename: str, data: bytes, package: str, version: str) -> None:
     """Bind the filename and embedded wheel tags to the requested build target."""
-    name, parsed_version, _, tags = parse_wheel_filename(filename)
+    name, parsed_version, _, tags = bounded_wheel_filename(filename)
     if name != package or parsed_version != Version(version):
         raise ValueError("built wheel identity differs from the requested source")
     if not tags.intersection(sys_tags()):
         raise ValueError(f"{package}: source-built wheel is incompatible with the verifying Python/platform")
-    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+    with io.BytesIO(data) as stream, open_wheel(package, stream, buffered_limits(MAX_WHEEL_BYTES)) as archive:
         metadata = [item for item in archive.infolist() if item.filename.count("/") == 1 and item.filename.endswith(".dist-info/WHEEL")]
-        if len(metadata) != 1 or metadata[0].file_size > MAX_WHEEL_BYTES:
+        if len(metadata) != 1 or metadata[0].file_size > MIB:
             raise ValueError(f"{package}: missing, ambiguous or oversized WHEEL metadata")
-        wheel = Parser().parsestr(archive.read(metadata[0]).decode("utf-8"))
-    if tags != {tag for value in wheel.get_all("Tag", []) for tag in parse_tag(value)}:
+        with archive.open(metadata[0]) as source:
+            wheel = Parser().parsestr(source.read(MIB + 1).decode("utf-8"), headersonly=True)
+    if tags != wheel_tags(package, wheel.get_all("Tag", [])):
         raise ValueError(f"{package}: WHEEL tags differ from the source-built wheel filename")
 
 

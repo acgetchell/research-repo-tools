@@ -147,10 +147,14 @@ whole seconds, including pacing and retries. It defaults to `60` and accepts
 `1` through `900`. Connection/response-header and stalled-body waits each keep
 a 30-second limit. The deadline also bounds socket reads within HTTP headers
 and chunk framing, as well as time waiting for system DNS.
-The isolated release runtime inherits the setting. For
+The isolated release runtime inherits the setting, including for individually selected
+tooling wheels. Published wheels in the complete dependency environment use the
+native verification profile and its separate 30-minute download deadline. For
 example, run `RRT_REGISTRY_TIMEOUT_SECONDS=180 just release-verify "$TAG"` to
 retry a delayed verification of the same candidate.
-`TransientRegistryError` identifies exhausted transient retries, and
+Truncated public responses share the same retry budget. Metadata restarts on a
+new response. Wheel verification can resume a validated range before checking
+the complete digest. `TransientRegistryError` identifies exhausted transient retries, and
 `RegistryVersion.checksum` exposes the crates.io archive
 checksum for a present version. Release dependency verification recommends
 retrying the read-only check with the same pins and retaining the original CI

@@ -49,12 +49,63 @@ with the observed root selected explicitly. Consumer build hooks are disabled;
 inherited project-directory selectors cannot redirect the check. Separate uv
 configuration overrides fail closed.
 
-The published artifact proof uses PyPI and `files.pythonhosted.org`, with
-32 MiB compressed/uncompressed wheel bounds for individually selected published wheels
-and 512 MiB compressed/uncompressed bounds per package for the complete native
-development environment, which may include large engines such as Semgrep.
-Receipt-backed source-built wheels and their installed payloads are bounded at 256 MiB. All checks retain a
-10,000 member/file limit.
+Published wheels are downloaded sequentially to private temporary files. Verification
+authenticates the actual download size (when known) and SHA-256 before inspecting the
+ZIP directory. The verifier streams stored or deflated members and hashes installed
+files, including relocated scripts and data. Matching installations reuse the same
+authenticated artifact. Temporary disk usage is at most one compressed wheel per verifier.
+
+An interrupted public GET retries within the original deadline and three-attempt
+limit. Metadata starts over. For a partial wheel with a strong ETag, the retry
+requests the missing suffix with Range and If-Range. The returned range must
+start at the retained byte count and agree with any known total size.
+A matching partial response appends to the spool. A full response replaces it.
+A refused range can use the remaining attempt for a full GET. Weak or missing
+validators also require a full GET. All received body bytes count toward the
+download budget, including discarded prefixes. Every completed spool must match
+the locked digest. A complete response with the wrong lock size or hash fails
+immediately. On transport exhaustion, retry verification with the same pins.
+
+| Resource per package | Selected tool | Published native environment wheel |
+| --- | ---: | ---: |
+| Download | 32 MiB | 4 GiB |
+| Expanded archive | 32 MiB | 8 GiB |
+| Individual member | 32 MiB | 4 GiB |
+| In-site installed content | 32 MiB | 8 GiB |
+| ZIP entries / installed files | 10,000 each | 100,000 each |
+| ZIP directory | 16 MiB | 64 MiB |
+
+These provisional native bounds accommodate the reported macOS Torch wheel and Linux
+download size. ZIP and ZIP64 directory lengths and actual entry counts are checked
+before constructing the ZIP index. The index and installed digests use memory
+proportional to bounded metadata. RECORD permits 32 MiB, 200,000 rows, 64 KiB per
+row and 4 KiB per path. Installation tree walks count directories and ignored
+entries toward a limit of four times the installed-file allowance. A verification
+pass, including retries and fresh inventories, permits 32 GiB of wheel downloads,
+one million RECORD rows and 256 MiB of installation metadata. It also permits a
+combined 128 GiB of declared expansion, installed reads and relocated file checks,
+and eight million visits to ZIP entries, site entries, package entries and installed
+files. Replaying the installed-file checks before and after a refresh and acquiring
+fresh evidence each have their own pass budget. Path indexing charges
+each ZIP name's UTF-8 length times its component count against four times the ZIP
+directory byte allowance. Each filesystem search root permits 100,000 entries.
+Each environment is searched once for all selected identities and searched again
+during freshness checks. Each runtime ZIP root is copied in bounded chunks to a
+private temporary file before index preflight. Its bytes count toward the total
+content budget. Executable launchers may carry bytes after an embedded runtime
+ZIP. Published wheels must end at the declared ZIP comment. A root that cannot
+be inspected prevents verification.
+Identity discovery honors archive subdirectories on the runtime search path. It
+reads each stored, deflated or BZIP2 identity metadata member through its final
+CRC check. The 2 MiB compressed and 1 MiB expanded limits therefore include
+any description body in the ZIP member. Published wheels use stored or deflated members.
+Filesystem discovery reads up to 1 MiB of headers per candidate and ignores its
+description body. The selected distribution must have filesystem metadata. Its
+METADATA, WHEEL and direct_url.json files each permit 1 MiB in full. A filename or set of WHEEL
+Tag headers permits 4,096 expanded tags, including repeats. Bounds apply per process.
+Receipt-backed wheels retain the 256 MiB and 10,000-entry limits. Their normal
+project installations allow 512 MiB and 10,000 files, including installer metadata.
+
 Individually selected tooling uses PyPI. For a package declared under `source-builds`,
 the normal project environment requires a current authenticated receipt linking its locked
 sdist to the installed wheel bytes. A separately bootstrapped release controller verifies its
@@ -62,10 +113,12 @@ own matching published wheel, or uses the build receipt if the lock has no match
 Local freshness checks recheck relocated scripts and data files against the authenticated
 wheel member digests without downloading the wheel again.
 Other selected tools require a unique matching published wheel.
-Package directories are inventoried for added code, including files
+Package directories and the distribution’s own metadata directory are inventoried for additions, including files
 omitted from RECORD. In complete-environment checks, shared namespace files are
-verified against their owning distributions; unrecorded files still fail.
-Windows RECORD entries may use forward or backward slashes. Package directory
+verified against their owning distributions. A local project's RECORD cannot exempt
+an addition under a published dependency's package root.
+Windows RECORD entries may use forward or backward slashes. Case variants of
+the same filesystem entry use its on-disk spelling. Package directory
 symlinks, Windows junctions, and unreadable subdirectories prevent verification.
 
 `prepare_dependency_builds(root)` rebuilds explicitly selected sdists using
@@ -76,7 +129,7 @@ It rejects unauthenticated receipt content and does not import installed depende
 Complete-environment checks support `purelib`, `platlib`, environment-relative
 `data` and byte-preserving native script relocation for both published and
 authenticated source-built wheels. Relocation applies only to the wheel's own
-top-level `.data` directory. Resources such as `assets/model.data` are checked
+top-level `.data` directory. All file destinations must be distinct after relocation. Resources such as `assets/model.data` are checked
 against their installed bytes at their original paths. Other relocation schemes fail closed. See the
 [source-build trust boundary](UPDATING_DEPENDENCIES.md#source-built-python-dependencies).
 Installer-generated RECORD,
@@ -199,7 +252,11 @@ attempts for connection/read timeouts, connection failures and HTTP 408, 429,
 500, 502, 503 or 504. Each attempt preserves the original HTTPS URL, redirect
 rejection and byte bounds. `RRT_REGISTRY_TIMEOUT_SECONDS` sets the per-GET
 retry window in whole seconds from 1 to 900 (default 60). Connection and
-stalled-read timeout limits are 30 seconds. The caller stops waiting for DNS
+stalled-read timeout limits are 30 seconds. The native published-wheel profile always uses its own
+30-minute download deadline, including when the registry setting is present. Configured
+index wheels use one attempt. Archive verification also has a 30-minute budget,
+checked between reads of relocated installed files. A later freshness check has
+a fresh deadline for each relocated file it reads. The caller stops waiting for DNS
 when the budget expires and discards any result that arrives later.
 Waiting for the shared crates.io pacing lock consumes the same retry budget.
 Backoff is one then two seconds. A valid `Retry-After` can extend a delay to at

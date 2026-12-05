@@ -16,14 +16,18 @@ import unittest
 import urllib.error
 import venv
 import zipfile
-from importlib.metadata import distributions
+from importlib.machinery import PathFinder
+from importlib.metadata import PathDistribution
 from pathlib import Path
-from typing import Any, override
-from unittest.mock import patch
+from types import SimpleNamespace
+from typing import Any, BinaryIO, cast, override
+from unittest.mock import Mock, patch
 
 from research_repo_tools import (
+    _dependency_limits,
     _dependency_probe,
     _registry_requests,
+    _wheel_archive,
     cli,
     config,
     dependency_build_receipts,
@@ -47,6 +51,7 @@ FILE_URL = "https://files.pythonhosted.org/packages/fixture/"
 
 
 class Response(io.BytesIO):
+    headers: dict[str, str] | http.client.HTTPMessage = {}
     status = 200
     url = FILE_URL + WHEEL
 
@@ -54,6 +59,7 @@ class Response(io.BytesIO):
 class TestDependencyProvenance(unittest.TestCase):
     @override
     def setUp(self):
+        self.enterContext(patch.dict(os.environ, RRT_REGISTRY_TIMEOUT_SECONDS="60"))
         temporary = tempfile.TemporaryDirectory(prefix="dependency café ")
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
@@ -112,9 +118,8 @@ class TestDependencyProvenance(unittest.TestCase):
                 },
             ],
         }
-        self.enterContext(
-            patch.object(_dependency_probe, "distributions", side_effect=lambda **kwargs: distributions(**(kwargs or {"path": [str(self.installed)]})))
-        )
+        self.runtime_path = [str(self.installed)]
+        self.enterContext(patch.object(_dependency_probe, "sys", SimpleNamespace(path=self.runtime_path, meta_path=[PathFinder])))
         # Model the executing checker as belonging to this synthetic distribution.
         # A separate regression overrides this location to exercise source shadowing.
         self.enterContext(patch.object(dependency_provenance, "__file__", str(self.installed / "research_repo_tools/dependency_provenance.py")))
@@ -164,6 +169,29 @@ class TestDependencyProvenance(unittest.TestCase):
         lock.write_bytes(self.lock.split("wheels=")[0].encode())
         self.inventory["urls"] = [sdist]
         self.assertIn("sdist build receipt", self.run_cli("release", "dependencies", expected=1))
+
+    def test_unchanged_operation_refresh_fits_the_entry_budget_and_still_checks_bytes(self):
+        measured = []
+        check = _dependency_limits.check_limit
+
+        def measure(package, resource, observed, limit):
+            if resource == "verification.content_bytes":
+                measured.append(observed)
+            check(package, resource, observed, limit)
+
+        with patch.object(_dependency_limits, "check_limit", side_effect=measure):
+            operation = DependencyOperation(self.root, (PACKAGE,))
+        entry_cost = max(measured)
+        self.assertGreater(entry_cost, 0)
+        with patch.object(_dependency_limits, "MAX_TOTAL_CONTENT", entry_cost):
+            operation.refresh()
+            self.assertEqual(self.network.call_count, 2)
+            (self.installed / "research_repo_tools/__init__.py").write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "changed"):
+                operation.refresh()
+            self.assertEqual(self.network.call_count, 2)
+        with patch.object(_dependency_limits, "MAX_TOTAL_CONTENT", 1), self.assertRaisesRegex(ValueError, "verification.content_bytes"):
+            operation.check_inputs()
 
     def test_source_build_controller_checks_relocated_published_wheel_script(self):
         policy = self.root / "dependency-sources.toml"
@@ -490,6 +518,217 @@ class TestDependencyProvenance(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "runtime bytes differ"):
             check_release_dependencies(self.root)
 
+    def test_unrecorded_distribution_metadata_is_compared(self):
+        (self.installed / DIST / "entry_points.txt").write_bytes(b"[sample]\n")
+        with self.assertRaisesRegex(ValueError, "unpublished installed files"):
+            check_release_dependencies(self.root)
+
+    def test_selected_lookup_validates_claimed_identities_only(self):
+        extra = self.installed / "other-1.dist-info"
+        extra.mkdir()
+        metadata = extra / "METADATA"
+        for paths in (None, (self.installed,)):
+            with self.subTest(paths=paths):
+                metadata.unlink(missing_ok=True)
+                self.assertEqual(_dependency_probe.inspect_installation(PACKAGE, paths=paths)["version"], VERSION)
+                metadata.write_bytes(b"Name: other\nVersion: 1\nVersion: 2\n")
+                self.assertEqual(_dependency_probe.inspect_installation(PACKAGE, paths=paths)["version"], VERSION)
+                metadata.write_bytes(f"Name: {PACKAGE}\nVersion: {VERSION}\n".encode())
+                with self.assertRaisesRegex(ValueError, "expected exactly one installed distribution, found 2"):
+                    _dependency_probe.inspect_installation(PACKAGE, paths=paths)
+
+    def test_discovery_ignores_description_bodies_but_bounds_selected_metadata(self):
+        directory = self.installed / "helper-1.dist-info"
+        directory.mkdir()
+        metadata = directory / "METADATA"
+        for newline in (b"\n", b"\r\n", b"\r"):
+            with self.subTest(newline=newline), patch.object(_dependency_probe, "MIB", 16384):
+                # The first CRLF can straddle a discovery read boundary.
+                header = b"Name: helper" + newline + b"X-Padding: "
+                header += b"x" * (8191 - len(header))
+                body = b"Name: " + PACKAGE.encode() + newline + b"d" * 20000
+                metadata.write_bytes(header + newline * 2 + body)
+                self.assertEqual(_dependency_probe.inspect_installation(PACKAGE)["version"], VERSION)
+                with self.assertRaisesRegex(ValueError, "installed.METADATA_bytes"):
+                    _dependency_probe.inspect_installation("helper")
+                metadata.write_bytes(b"Name: " + PACKAGE.encode() + newline * 2 + body)
+                with self.assertRaisesRegex(ValueError, "found 2"):
+                    _dependency_probe.inspect_installation(PACKAGE)
+
+    def test_selected_lookup_checks_legacy_file_identity_within_metadata_budget(self):
+        legacy = self.installed / "helper.egg-info"
+        for paths in (None, (self.installed,)):
+            with self.subTest(paths=paths):
+                legacy.write_bytes(b"Name: helper\nVersion: 1\n")
+                self.assertEqual(_dependency_probe.inspect_installation(PACKAGE, paths=paths)["version"], VERSION)
+                with self.assertRaisesRegex(ValueError, "helper.egg-info: installed metadata requires a directory"):
+                    _dependency_probe.inspect_installation("helper", paths=paths)
+                legacy.write_bytes(f"Name: {PACKAGE}\nVersion: {VERSION}\n".encode())
+                with self.assertRaisesRegex(ValueError, "expected exactly one installed distribution, found 2"):
+                    _dependency_probe.inspect_installation(PACKAGE, paths=paths)
+                legacy.write_bytes(b"Name: helper\nVersion: 1\n" + b"x" * 4096)
+                with (
+                    patch.object(_dependency_probe, "MIB", 2048),
+                    self.assertRaisesRegex(ValueError, r"installed\.helper\.egg-info_bytes limit exceeded \(observed=2049, limit=2048\)"),
+                ):
+                    _dependency_probe.inspect_installation(PACKAGE, paths=paths)
+
+    def test_selected_site_enforces_entry_limit_before_hashing(self):
+        for paths in (None, (self.installed,)):
+            with (
+                self.subTest(paths=paths),
+                patch.object(_dependency_probe, "MAX_SITE_ENTRIES", 1),
+                self.assertRaisesRegex(ValueError, r"installed\.site_entries.*observed=2, limit=1"),
+            ):
+                _dependency_probe.inspect_installation(PACKAGE, paths=paths)
+
+    def test_runtime_zip_metadata_can_exclude_but_cannot_supply_selected_identity(self):
+        path = self.root / "helpers.zip"
+        self.runtime_path.append(str(path))
+        for prefix, name, allowed in (("helper-1", "helper", True), ("helper-1", PACKAGE, False), ("research_repo_tools-1", "helper", False)):
+            with self.subTest(prefix=prefix, name=name):
+                with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                    archive.writestr(f"{prefix}.dist-info/METADATA", f"Name: {name}\nVersion: 1\n")
+                    archive.writestr("helper/resources.bin", b"unrelated data", compress_type=zipfile.ZIP_BZIP2)
+                if allowed:
+                    self.assertEqual(_dependency_probe.inspect_installation(PACKAGE)["version"], VERSION)
+                else:
+                    with self.assertRaisesRegex(ValueError, "requires filesystem distribution metadata"):
+                        _dependency_probe.inspect_installation(PACKAGE)
+
+    def test_runtime_zip_subdirectory_checks_only_its_own_distribution_metadata(self):
+        archive_path = self.root / "runtime.zip"
+        self.runtime_path.extend([str(self.root / "missing" / "lib"), str(archive_path / "lib")])
+        for name in ("helper", PACKAGE):
+            with self.subTest(name=name):
+                with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_BZIP2) as archive:
+                    archive.writestr("library/other-1.dist-info/METADATA", f"Name: {PACKAGE}\n")
+                    archive.writestr("lib/helper-1.dist-info/METADATA", f"Name: {name}\n")
+                if name == PACKAGE:
+                    with self.assertRaisesRegex(ValueError, r"runtime\.zip/lib/helper-1\.dist-info"):
+                        _dependency_probe.inspect_installation(PACKAGE)
+                else:
+                    self.assertEqual(_dependency_probe.inspect_installation(PACKAGE)["version"], VERSION)
+
+    def test_runtime_zip_application_uses_physical_offsets_for_identity_discovery(self):
+        path = self.root / "tools.pyz"
+        self.runtime_path.append(str(path))
+        for zip64 in (False, True):
+            for name in ("helper", PACKAGE):
+                with self.subTest(zip64=zip64, name=name):
+                    payload = io.BytesIO()
+                    with patch.object(zipfile, "ZIP_FILECOUNT_LIMIT", 1 if zip64 else 65535), zipfile.ZipFile(payload, "w") as archive:
+                        archive.writestr("__main__.py", b"")
+                        archive.writestr("helper-1.dist-info/METADATA", f"Name: {name}\nVersion: 1\n")
+                    self.assertEqual(b"PK\x06\x07" in payload.getvalue(), zip64)
+                    path.write_bytes(b"#!/usr/bin/env python3\n" + payload.getvalue())
+                    if name == PACKAGE:
+                        with self.assertRaisesRegex(ValueError, "requires filesystem distribution metadata"):
+                            _dependency_probe.inspect_installation(PACKAGE)
+                    else:
+                        self.assertEqual(_dependency_probe.inspect_installation(PACKAGE)["version"], VERSION)
+
+    def test_windows_launcher_inspects_its_embedded_zip_with_trailing_resource_padding(self):
+        path = self.root / "pytest.exe"
+        self.runtime_path.append(str(path))
+        for name in ("helper", PACKAGE):
+            with self.subTest(name=name):
+                stream = io.BytesIO()
+                with zipfile.ZipFile(stream, "w") as archive:
+                    archive.writestr("__main__.py", b"")
+                    archive.writestr("helper-1.dist-info/METADATA", f"Name: {name}\n")
+                path.write_bytes(b"MZ launcher fixture" + stream.getvalue() + bytes(32))
+                with zipfile.ZipFile(path) as archive:
+                    self.assertEqual(archive.read("__main__.py"), b"")
+                if name == PACKAGE:
+                    with self.assertRaisesRegex(ValueError, "requires filesystem distribution metadata"):
+                        _dependency_probe.inspect_installation(PACKAGE)
+                else:
+                    self.assertEqual(_dependency_probe.inspect_installation(PACKAGE)["version"], VERSION)
+                with path.open("rb") as source, self.assertRaisesRegex(ValueError, "ZIP end record"):
+                    _wheel_archive.preflight(PACKAGE, source, _dependency_limits.NATIVE_WHEEL, float("inf"))
+
+    def test_runtime_zip_snapshot_is_independent_of_its_live_source_and_charged(self):
+        path = self.root / "helpers.zip"
+        self.runtime_path.append(str(path))
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("helper-1.dist-info/METADATA", b"Name: helper\nVersion: 1\n")
+        original = path.read_bytes()
+        with (
+            patch.object(_dependency_limits, "MAX_TOTAL_CONTENT", len(original) - 1),
+            self.assertRaisesRegex(ValueError, r"helpers\.zip: verification\.content_bytes"),
+        ):
+            _dependency_probe.inspect_installation(PACKAGE)
+        inspect = _dependency_probe._check_zip_identities
+
+        def update_live(site, requested, stream, deadline, prefix):
+            # The reader must keep using its snapshot if the live ZIP is rewritten.
+            site.write_bytes(b"updated runtime archive")
+            stream.seek(0)
+            self.assertEqual(stream.read(len(original)), original)
+            return inspect(site, requested, stream, deadline, prefix)
+
+        with patch.object(_dependency_probe, "_check_zip_identities", side_effect=update_live), self.assertRaisesRegex(ValueError, "changed while reading"):
+            _dependency_probe.inspect_installation(PACKAGE)
+
+    def test_runtime_zip_classification_propagates_read_errors_and_checks_the_last_member_deadline(self):
+        site = self.root / "runtime.zip"
+        with zipfile.ZipFile(site, "w") as archive:
+            archive.writestr("helper-1.dist-info/METADATA", b"Name: helper\nVersion: 1\n")
+        original = _dependency_probe._open_regular
+
+        @contextlib.contextmanager
+        def unreadable(path, diagnostic):
+            with original(path, diagnostic) as source:
+                reader = Mock(wraps=source)
+                reader.read.side_effect = OSError("runtime ZIP read failed")
+                yield reader
+
+        with patch.object(_dependency_probe, "_open_regular", unreadable), self.assertRaisesRegex(OSError, "runtime ZIP read failed"):
+            _dependency_probe._check_runtime_zip(site, frozenset({PACKAGE}))
+
+        now = 0.0
+        read = zipfile.ZipExtFile.read
+
+        def late_read(source, size):
+            nonlocal now
+            result = read(source, size)
+            now = _dependency_limits.ARCHIVE_SECONDS + 1.0
+            return result
+
+        with (
+            patch.object(_dependency_probe.time, "monotonic", side_effect=lambda: now),
+            patch.object(zipfile.ZipExtFile, "read", late_read),
+            self.assertRaisesRegex(ValueError, "runtime.zip: wheel verification exceeded"),
+        ):
+            _dependency_probe._check_runtime_zip(site, frozenset({PACKAGE}))
+
+    def test_unreadable_runtime_directory_cannot_prove_a_unique_selected_identity(self):
+        hidden = self.root / "unreadable"
+        hidden.mkdir()
+        self.runtime_path.append(str(hidden))
+        scan = os.scandir
+
+        def unreadable(path):
+            if Path(path) == hidden:
+                raise PermissionError("cannot inspect runtime search root")
+            return scan(path)
+
+        with patch.object(os, "scandir", side_effect=unreadable), self.assertRaisesRegex(PermissionError, "cannot inspect runtime search root"):
+            _dependency_probe.inspect_installation(PACKAGE)
+
+    def test_runtime_finder_contributes_to_duplicate_identity_checks(self):
+        dist = PathDistribution(self.installed / DIST)
+        provider = SimpleNamespace(find_distributions=lambda _context: [dist])
+        with patch.object(_dependency_probe.sys, "meta_path", [PathFinder, provider]), self.assertRaisesRegex(ValueError, "found 2"):
+            _dependency_probe.inspect_installation(PACKAGE)
+
+    def test_wheel_tag_expansion_is_bounded_before_selection(self):
+        metadata = self.installed / DIST / "WHEEL"
+        metadata.write_bytes(metadata.read_bytes() + b"Tag: py2.py3-none-any\n")
+        with patch.object(_dependency_limits, "MAX_WHEEL_TAGS", 2, create=True), self.assertRaisesRegex(ValueError, r"wheel\.tags.*observed=3, limit=2"):
+            check_release_dependencies(self.root)
+
     def test_extra_installed_package_code_is_not_publication_evidence(self):
         relative = "research_repo_tools/unreleased_feature.py"
         (self.installed / relative).write_bytes(b"# same-version extra code\n")
@@ -524,27 +763,280 @@ class TestDependencyProvenance(unittest.TestCase):
         ):
             check_release_dependencies(self.root)
 
+    def test_download_authenticates_before_zip_and_releases_temporary_file(self):
+        original = tempfile.TemporaryFile
+        spools = []
+
+        def temporary(*args, **kwargs):
+            stream = original(*args, **kwargs)
+            spools.append(stream)
+            return stream
+
+        for damaged in (False, True):
+            body = self.wheel[:-1] + bytes([self.wheel[-1] ^ 1]) if damaged else self.wheel
+            response = Response(body)
+            reads = []
+            read = response.read1
+
+            def bounded(size):
+                self.assertGreater(size, 0)
+                self.assertLessEqual(size, 19)
+                reads.append(size)
+                return read(size)
+
+            with (
+                self.subTest(damaged=damaged),
+                patch.object(_registry_requests, "_CHUNK_SIZE", 19),
+                patch.object(response, "read1", side_effect=bounded),
+                patch.object(_registry_requests._OPENER, "open", return_value=response) as get,
+                patch.object(tempfile, "TemporaryFile", side_effect=temporary),
+                patch.object(_wheel_archive, "preflight", wraps=_wheel_archive.preflight) as preflight,
+            ):
+                if damaged:
+                    with self.assertRaisesRegex(ValueError, "SHA-256"):
+                        check_release_dependencies(self.root)
+                    preflight.assert_not_called()
+                else:
+                    check_release_dependencies(self.root)
+                    self.assertIs(preflight.call_args.args[1], spools[-1])
+                get.assert_called_once()
+                self.assertTrue(response.closed)
+                self.assertTrue(spools[-1].closed)
+                self.assertGreater(len(reads), 1)
+
+    def test_download_limits_headers_and_restarts_spool_after_partial_read(self):
+        url = FILE_URL + WHEEL
+        payload = b"0123456789"
+        digest = hashlib.sha256(payload).hexdigest()
+
+        def download(stream, *, size=None, limit=10, custom_index=True):
+            _registry_requests.download_wheel(url, stream, package=PACKAGE, size=size, digest=digest, limit=limit, custom_index=custom_index)
+
+        for body, declared, locked, limit, error, message in (
+            (payload, "11", None, 10, ValueError, r"wheel\.download_bytes.*observed=11, limit=10"),
+            (payload + b"!", None, None, 10, ValueError, r"wheel\.download_bytes.*observed=11, limit=10"),
+            (payload, "invalid", None, 10, ValueError, "invalid wheel Content-Length"),
+            (payload, "9", None, 10, ValueError, "received=10, expected at most 9"),
+            (payload, "9", 10, 10, ValueError, "Content-Length=9, expected=10"),
+            (payload[:-1], "10", 10, 10, registry.TransientRegistryError, "configured-index wheel download was truncated at 9 bytes"),
+            (payload[:-1], None, 10, 10, ValueError, "received=9, expected=10"),
+        ):
+            response = Response(body)
+            response.headers = {} if declared is None else {"Content-Length": declared}
+            with self.subTest(message=message), tempfile.TemporaryFile() as stream, patch.object(_registry_requests._OPENER, "open", return_value=response):
+                with self.assertRaisesRegex(error, message):
+                    download(stream, size=locked, limit=limit)
+                self.assertTrue(response.closed)
+
+        response = Response(payload)
+        response.headers = {"Content-Length": " \t10 \t"}
+        with tempfile.TemporaryFile() as stream, patch.object(_registry_requests._OPENER, "open", return_value=response):
+            download(stream, size=len(payload))
+            self.assertEqual(stream.read(), payload)
+
+        response = Response(payload)
+        lengths = http.client.HTTPMessage()
+        lengths.add_header("Content-Length", "10")
+        lengths.add_header("Content-Length", "10")
+        response.headers = lengths
+        with tempfile.TemporaryFile() as stream, patch.object(_registry_requests._OPENER, "open", return_value=response):
+            with self.assertRaisesRegex(ValueError, "ambiguous wheel Content-Length"):
+                download(stream)
+            self.assertEqual(stream.tell(), 0)
+
+        first, second = Response(b""), Response(payload)
+        with (
+            tempfile.TemporaryFile() as stream,
+            patch.object(first, "read1", side_effect=[b"stale", ConnectionResetError()]),
+            patch.object(_registry_requests.time, "sleep"),
+            patch.object(_registry_requests._OPENER, "open", side_effect=[first, second]) as get,
+        ):
+            download(stream, size=len(payload), custom_index=False)
+            self.assertEqual(get.call_count, 2)
+            self.assertTrue(first.closed and second.closed)
+            self.assertEqual(stream.read(), payload)
+
+        with (
+            _dependency_limits.verification_budget(),
+            patch.object(_dependency_limits, "MAX_TOTAL_DOWNLOAD", 19),
+            patch.object(_registry_requests._OPENER, "open", side_effect=lambda *args, **kwargs: Response(payload)),
+            tempfile.TemporaryFile() as stream,
+        ):
+            download(stream)
+            with self.assertRaisesRegex(ValueError, r"verification\.download_bytes.*observed=20, limit=19"):
+                download(stream)
+
+        for operation in ("write", "flush"):
+            with (
+                self.subTest(operation=operation),
+                tempfile.TemporaryFile() as stream,
+                patch.object(_registry_requests._OPENER, "open", return_value=Response(payload)) as get,
+                patch.object(stream, operation, side_effect=OSError("disk full")),
+                self.assertRaisesRegex(ValueError, "temporary wheel storage failed at 10 bytes: disk full"),
+            ):
+                download(stream, custom_index=False)
+            get.assert_called_once()
+
+    def test_public_wheel_recovers_only_authenticated_ranges_within_one_budget(self):
+        payload = b"0123456789"
+        url = FILE_URL + WHEEL
+        tag = '"v1"'
+
+        def response(body, status=200, **headers):
+            item = Response(body)
+            item.status = status
+            item.headers = headers
+            return item
+
+        def full(body):
+            return response(body, **{"ETag": tag, "Content-Length": "10"})
+
+        def suffix(body, extent, **headers):
+            return response(body, status=206, **{"Content-Range": extent, **headers})
+
+        def run(parts, expected_requests, *, expected_error=None, budget=10, locked_size=10):
+            with (
+                self.subTest(parts=[item.status for item in parts], error=expected_error),
+                tempfile.TemporaryFile() as spool,
+                _dependency_limits.verification_budget(),
+                patch.object(_dependency_limits, "MAX_TOTAL_DOWNLOAD", budget),
+                patch.object(_registry_requests.time, "sleep"),
+                patch.object(_registry_requests._OPENER, "open", side_effect=parts) as get,
+            ):
+
+                def download():
+                    _registry_requests.download_wheel(
+                        url, cast(BinaryIO, spool), package=PACKAGE, size=locked_size, digest=hashlib.sha256(payload).hexdigest(), limit=10, custom_index=False
+                    )
+
+                if expected_error is None:
+                    download()
+                    self.assertEqual(spool.read(), payload)
+                else:
+                    with self.assertRaisesRegex(ValueError, expected_error):
+                        download()
+                actual = []
+                for call in get.call_args_list:
+                    request = call.args[0]
+                    self.assertEqual(request.full_url, url)
+                    actual.append((request.get_header("Range"), request.get_header("If-range")))
+                self.assertEqual(actual, [(None, None) if offset is None else (f"bytes={offset}-", tag) for offset in expected_requests])
+                self.assertTrue(all(item.closed for item in parts))
+
+        run([full(payload[:3]), suffix(payload[3:6], "bytes 3-9/10"), suffix(payload[6:], "bytes 6-9/10")], [None, 3, 6])
+        run([full(payload[:3]), suffix(payload[3:6], "bytes 3-5/10"), suffix(payload[6:], "bytes 6-9/10")], [None, 3, 6])
+        run([response(payload, **{"Content-Range": "bytes 0-9/10"})], [None], expected_error="unexpected wheel Content-Range")
+        run([full(payload[:3]), suffix(payload[3:], "bytes 3-9/10", **{"Content-Encoding": "gzip"})], [None, 3], expected_error="encoded wheel response")
+        run([full(payload[:3]), full(payload)], [None, 3], budget=13)
+        run([full(payload[:3]), full(payload)], [None, 3], expected_error="verification.download_bytes", budget=12)
+        run([response(payload[:3], **{"Content-Length": "10", "ETag": 'W/"weak"'}), full(payload)], [None, None], budget=13)
+        wire = Mock()
+        wire.makefile.return_value = io.BytesIO(b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nETag: "v1"\r\n\r\n3\r\n012\r')
+        interrupted = http.client.HTTPResponse(wire)
+        interrupted.url = url
+        interrupted.begin()
+        run([interrupted, suffix(payload[3:], "bytes 3-9/10")], [None, 3], budget=len(payload))
+
+        unknown = response(b"", ETag=tag)
+        with patch.object(unknown, "read1", side_effect=[payload[:3], http.client.IncompleteRead(b"", 1)]):
+            run([unknown, suffix(payload[3:], "bytes 3-9/10")], [None, 3], locked_size=None)
+
+        run([full(payload[:3]), suffix(payload[3:], "bytes 3-9/11")], [None, 3], expected_error="wheel.download_bytes")
+        run([response(payload[:3])], [None], expected_error="received=3, expected=10")
+        for extent in ("bytes 2-8/10", "bytes */10"):
+            run([full(payload[:3]), suffix(payload[3:], extent)], [None, 3], expected_error="range or validator|invalid wheel Content-Range")
+        run([full(payload[:3]), suffix(payload[3:], "bytes 3-9/10", ETag='"v2"')], [None, 3], expected_error="range or validator")
+        run([full(payload[:3]), suffix(b"changed", "bytes 3-9/10")], [None, 3], expected_error="SHA-256")
+        run([full(payload[:3]), suffix(payload[3:], "bytes 3-9/10", **{"Content-Length": "8"})], [None, 3], expected_error="Content-Length differs")
+        run([suffix(payload, "bytes 0-9/10")], [None], expected_error="unexpected status")
+
+    def test_refused_range_uses_remaining_attempt_for_a_full_download(self):
+        payload = b"0123456789"
+        url = FILE_URL + WHEEL
+        first, last = Response(payload[:3]), Response(payload)
+        first.headers = {"Content-Length": "10", "ETag": '"v1"'}
+        error_body = io.BytesIO()
+        refusal = urllib.error.HTTPError(url, 416, "Range Not Satisfiable", http.client.HTTPMessage(), error_body)
+        with (
+            tempfile.TemporaryFile() as spool,
+            patch.object(_registry_requests._OPENER, "open", side_effect=[first, refusal, last]) as get,
+            patch.object(_registry_requests.time, "sleep"),
+        ):
+            _registry_requests.download_wheel(
+                url, cast(BinaryIO, spool), package=PACKAGE, size=10, digest=hashlib.sha256(payload).hexdigest(), limit=10, custom_index=False
+            )
+            self.assertEqual(spool.read(), payload)
+            self.assertEqual([call.args[0].get_header("Range") for call in get.call_args_list], [None, "bytes=3-", None])
+        self.assertTrue(first.closed and last.closed and error_body.closed)
+
+    def test_native_download_keeps_its_deadline_and_classifies_header_timeouts(self):
+        payload = b"wheel"
+        budgets = []
+
+        def response(*args, **kwargs):
+            remaining = _registry_requests._remaining.get()
+            assert remaining is not None
+            budgets.append(remaining())
+            return Response(payload)
+
+        def download(timeout):
+            _registry_requests.download_wheel(
+                FILE_URL + WHEEL,
+                stream,
+                package=PACKAGE,
+                size=len(payload),
+                digest=hashlib.sha256(payload).hexdigest(),
+                limit=len(payload),
+                custom_index=True,
+                timeout_seconds=timeout,
+            )
+
+        with (
+            io.BytesIO() as stream,
+            patch.dict(os.environ, RRT_REGISTRY_TIMEOUT_SECONDS="180"),
+            patch.object(_registry_requests.time, "monotonic", return_value=1.0),
+        ):
+            with patch.object(_registry_requests._OPENER, "open", side_effect=response):
+                download(_dependency_limits.NATIVE_WHEEL.download_seconds)
+                download(None)
+            self.assertEqual(budgets, [1800, 180])
+            for failure in (TimeoutError(), urllib.error.URLError(TimeoutError())):
+                with patch.object(_registry_requests._OPENER, "open", side_effect=failure) as get:
+                    with self.assertRaisesRegex(registry.TransientRegistryError, "total budget=1800s") as caught:
+                        download(_dependency_limits.NATIVE_WHEEL.download_seconds)
+                    self.assertIs(caught.exception.__cause__, failure)
+                    get.assert_called_once()
+
     def test_stale_lock_check_precedes_registry_and_has_recovery_guidance(self):
         self.command.side_effect = subprocess.CalledProcessError(1, ["uv", "lock", "--check"], stderr="lock would change")
         with self.assertRaisesRegex(ValueError, "resolve and sync uv.lock"):
             check_release_dependencies(self.root)
         self.network.assert_not_called()
 
-    def test_truncated_registry_responses_preserve_recovery_and_cli_errors(self):
+    def test_truncated_registry_responses_recommend_retrying_the_same_pins(self):
         before = self.snapshot()
         for stage in ("metadata", "wheel"):
             failure = http.client.IncompleteRead(b"partial", 42)
             self.network.side_effect = failure if stage == "metadata" else None
-            with self.subTest(stage=stage), patch.object(Response, "read1", side_effect=failure):
-                with self.assertRaisesRegex(ValueError, "resolve and sync uv.lock") as caught:
+            fault = patch.object(Response, "read1", side_effect=failure) if stage == "wheel" else contextlib.nullcontext()
+            with (
+                self.subTest(stage=stage),
+                fault,
+                patch.object(_registry_requests._OPENER, "open", wraps=_registry_requests._OPENER.open) as opener,
+                patch.object(_registry_requests.time, "sleep"),
+            ):
+                with self.assertRaisesRegex(registry.TransientRegistryError, "same checkout and pins") as caught:
                     check_release_dependencies(self.root)
-                self.assertIs(caught.exception.__cause__, failure)
+                self.assertIn("truncated response body", str(caught.exception))
                 with contextlib.redirect_stderr(io.StringIO()) as errors:
                     self.assertEqual(cli.main(["--root", str(self.root), "release", "dependencies"]), 1)
-                self.assertIn("resolve and sync uv.lock", errors.getvalue())
-                if stage == "wheel":
-                    self.assertIn("research-repo-tools: published dependency wheel download was truncated", errors.getvalue())
+                self.assertIn("same checkout and pins", errors.getvalue())
+                self.assertNotIn("resolve and sync", errors.getvalue())
                 self.assertNotIn("Traceback", errors.getvalue())
+                if stage == "metadata":
+                    opener.assert_not_called()
+                else:
+                    self.assertEqual(opener.call_count, 6)  # API and CLI each exhaust three transport attempts.
         self.assertEqual(self.snapshot(), before)
 
     def test_transient_dns_retries_read_only_and_exhaustion_blocks_evidence_creation(self):
@@ -602,6 +1094,33 @@ class TestDependencyProvenance(unittest.TestCase):
         self.assertFalse(output.exists())
         self.assertFalse(github_output.exists())
         self.assertEqual(self.snapshot(), before)
+
+    def test_selected_packages_share_discovery_and_final_guard_rediscovers_identities(self):
+        helper = self.installed / "helper-1.dist-info"
+        helper.mkdir()
+        (helper / "METADATA").write_bytes(f"Name: helper\nVersion: {VERSION}\n".encode())
+        (helper / "RECORD").write_bytes(b"")
+        other = self.installed / "other.egg-info"
+        other.write_bytes(b"Name: other\nVersion: 1\n\n" + b"x" * 8000)
+        manifest = self.manifest.replace("dev=[", f'dev=["helper=={VERSION}",')
+        (self.root / "pyproject.toml").write_bytes(manifest.encode())
+        package = self.lock[self.lock.index("[[package]]") :].replace(PACKAGE, "helper").replace("research_repo_tools", "helper")
+        (self.root / "uv.lock").write_bytes((self.lock + package).encode())
+        with (
+            patch.object(_dependency_limits, "MAX_TOTAL_METADATA", 24000),
+            patch.object(dependency_provenance, "_policy_identities", return_value=()),
+            patch.object(dependency_provenance, "_published_wheel") as verify,
+        ):
+            identities = check_release_dependencies(self.root, packages=("helper",))
+            self.assertEqual({identity.name for identity in identities}, {"helper", PACKAGE})
+            self.assertEqual(verify.call_count, 2)
+
+            def add_claim(*_args):
+                other.write_bytes(b"Name: helper\nVersion: 1\n")
+
+            verify.side_effect = add_claim
+            with self.assertRaisesRegex(ValueError, "helper: expected exactly one installed distribution, found 2"):
+                check_release_dependencies(self.root, packages=("helper",))
 
     def test_changed_manifest_during_proof_is_rejected(self):
         def download(*_args, **_kwargs):

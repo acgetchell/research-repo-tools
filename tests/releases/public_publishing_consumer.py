@@ -18,7 +18,7 @@ from dataclasses import replace
 from email.message import Message
 from pathlib import Path
 from typing import Any, cast, override
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import yaml
 
@@ -919,22 +919,45 @@ class TestPublishingConsumer(unittest.TestCase):
                 transport.assert_called_once()
                 close.assert_called_once_with()
 
-    def test_truncated_registry_metadata_has_a_typed_error_and_one_attempt(self):
-        class Response(io.BytesIO):
-            status = 200
-            url = "https://pypi.org/pypi/sample/1.2.3/json"
+    def test_truncated_registry_metadata_restarts_and_exhaustion_stops_publication_polling(self):
+        def response(url: str, body: bytes, length: int) -> http.client.HTTPResponse:
+            socket = Mock()
+            socket.makefile.return_value = io.BytesIO(f"HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n".encode() + body)
+            result = http.client.HTTPResponse(socket)
+            result.url = url
+            result.begin()
+            return result
 
-        response = Response(b"partial")
-        failure = http.client.IncompleteRead(b"partial", 100)
+        url = "https://pypi.org/pypi/sample/1.2.3/json"
+        complete = json.dumps(
+            {"info": {"name": "sample", "version": "1.2.3"}, "urls": [{"packagetype": kind, "yanked": False} for kind in ("sdist", "bdist_wheel")]}
+        ).encode()
+        for recover in (True, False):
+            parts = [response(url, b"partial", 100), response(url, complete, len(complete))] if recover else [response(url, b"partial", 100) for _ in range(3)]
+            with (
+                self.subTest(recover=recover),
+                patch.dict(os.environ, RRT_REGISTRY_TIMEOUT_SECONDS="60"),
+                patch.object(_registry_requests._OPENER, "open", side_effect=parts) as opener,
+                patch.object(_registry_requests.time, "sleep") as wait,
+            ):
+                if recover:
+                    self.assertTrue(registry.wait_for_version("pypi", "sample", "1.2.3", attempts=3).present)
+                else:
+                    with self.assertRaisesRegex(registry.TransientRegistryError, "pypi.org sample/1.2.3.*truncated response body"):
+                        registry.wait_for_version("pypi", "sample", "1.2.3", attempts=3)
+                self.assertEqual(opener.call_count, len(parts))
+                self.assertEqual([call.args[0] for call in wait.call_args_list], [1] if recover else [1, 2])
+                self.assertTrue(all(item.closed for item in parts))
+
+        index = "https://registry.example/pypi"
+        truncated = response(f"{index}/pypi/sample/1.2.3/json", b"{}", 100)
         with (
-            patch.object(_registry_requests._OPENER, "open", return_value=response) as opener,
-            patch.object(response, "read1", side_effect=failure),
-            self.assertRaisesRegex(registry.RegistryLookupError, r"pypi.org sample/1.2.3") as caught,
+            patch.object(_registry_requests._OPENER, "open", return_value=truncated) as get,
+            self.assertRaisesRegex(registry.TransientRegistryError, "configured-index registry response was truncated"),
         ):
-            registry.wait_for_version("pypi", "sample", "1.2.3", attempts=3)
-        self.assertIs(caught.exception.__cause__, failure)
-        self.assertTrue(response.closed)
-        opener.assert_called_once()
+            registry.lookup_version("pypi", "sample", "1.2.3", index_url=index)
+        get.assert_called_once()
+        self.assertTrue(truncated.closed)
 
     def test_protected_registry_upload_requires_verification_from_the_current_dispatch_attempt(self):
         shell = get_safe_executable("sh")

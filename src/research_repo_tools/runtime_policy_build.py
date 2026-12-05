@@ -9,11 +9,11 @@ import tomllib
 from email.parser import Parser
 from pathlib import Path
 
-from packaging.tags import parse_tag, sys_tags
-from packaging.utils import parse_wheel_filename
+from packaging.tags import sys_tags
 
 from research_repo_tools import release_credentials
 from research_repo_tools._git_checkout import _in_checkout
+from research_repo_tools._wheel_tags import bounded_wheel_filename, wheel_tags
 from research_repo_tools.dependency_build_receipts import _entry, build_store, read_regular, verify_build_receipt
 from research_repo_tools.dependency_builds import locked_sdist
 from research_repo_tools.dependency_graphs import inspect_project, verify_graph
@@ -206,12 +206,12 @@ def record_runtime_policy(root: Path, destination: Path, *, provider: SourceProv
             updates[destination / log_name] = log
             native.append((name, build_version, sdist, sha256(payload), receipt_path, receipt_bytes))
         else:
-            tags = {tag for raw in Parser().parsestr(inventory[name].wheel or "").get_all("Tag", []) for tag in parse_tag(raw)}
+            tags = wheel_tags(name, Parser().parsestr(inventory[name].wheel or "", headersonly=True).get_all("Tag", []))
             candidates = [
                 artifact
                 for artifact in source.artifacts
                 if artifact.filename.endswith(".whl")
-                and parse_wheel_filename(artifact.filename)[3] == tags
+                and bounded_wheel_filename(artifact.filename)[3] == tags
                 and any(artifact.matches_lock(*locked) for locked in dependency.artifacts)
             ]
             if len(candidates) != 1:
@@ -236,7 +236,7 @@ def record_runtime_policy(root: Path, destination: Path, *, provider: SourceProv
         total_bytes += len(payload)
         if total_bytes > MAX_BUNDLE_BYTES:
             raise ValueError("runtime wheels exceed the aggregate byte limit")
-        if not parse_wheel_filename(filename)[3].intersection(sys_tags()):
+        if not bounded_wheel_filename(filename)[3].intersection(sys_tags()):
             raise ValueError("runtime wheel is incompatible with the executing Python/platform")
         verify_wheel_payload(name, payload, observed, scripts=environment / ("Scripts" if os.name == "nt" else "bin"), limit=MAX_NATIVE_BYTES)
         metadata[name] = _wheel_metadata(payload, name, version)

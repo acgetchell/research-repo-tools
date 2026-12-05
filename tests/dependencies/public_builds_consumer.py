@@ -1,10 +1,12 @@
 """Native source builds and authenticated receipt regressions, also run installed."""
 
+import base64
 import hashlib
 import io
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -13,10 +15,10 @@ import tomllib
 import unittest
 import zipfile
 from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 from functools import partial
 from importlib.metadata import PathDistribution
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from typing import override
 from unittest.mock import Mock, patch
@@ -26,7 +28,17 @@ import tomli_w
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from research_repo_tools import _dependency_probe, dependency_build_receipts, dependency_builds, dependency_graphs, dependency_provenance, dependency_sources
+from research_repo_tools import (
+    _dependency_limits,
+    _dependency_probe,
+    _wheel_archive,
+    dependency_build_receipts,
+    dependency_builds,
+    dependency_graphs,
+    dependency_provenance,
+    dependency_sources,
+)
+from research_repo_tools._dependency_limits import NATIVE_INSTALLATION, NATIVE_WHEEL, InstalledLimits
 from research_repo_tools._dependency_probe import DistributionSnapshot, distribution_inventory, inspect_distribution, inspect_installation
 from research_repo_tools.dependency_artifacts import verify_python_environment
 from research_repo_tools.dependency_build_policy import parse_build_policy
@@ -364,6 +376,14 @@ class TestSourceBuilds(unittest.TestCase):
         self.assertEqual((scripts / "native-tool.exe").read_bytes(), PAYLOAD)
         self.assertEqual((scripts.parent / "share/sample/kernel.json").read_bytes(), b'{"argv":["python"]}\n')
         verify_python_environment(self.graph)
+        site = self.root / ".venv/Lib/site-packages" if os.name == "nt" else next((self.root / ".venv/lib").glob("python*/site-packages"))
+        # Model installer bookkeeping taking the live tree over the exact wheel ceiling.
+        (site / "sample_pkg-1.2.3.dist-info/uv_cache.json").write_bytes(b" " * len(receipt.payload) + b"{}")
+        with (
+            patch.object(dependency_build_receipts, "MAX_WHEEL_BYTES", len(receipt.payload)),
+            patch.object(dependency_build_receipts, "verify_build_receipt", return_value=receipt),
+        ):
+            verify_python_environment(self.graph)
         (scripts / "native-tool.exe").write_bytes(PAYLOAD.replace(b"\r\n", b"\n"))
         with self.assertRaisesRegex(ValueError, "installed script differs"):
             verify_python_environment(self.graph)
@@ -373,7 +393,6 @@ class TestSourceBuilds(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "differs"):
             verify_python_environment(self.graph)
         data.write_bytes(b'{"argv":["python"]}\n')
-        site = self.root / ".venv/Lib/site-packages" if os.name == "nt" else next((self.root / ".venv/lib").glob("python*/site-packages"))
         resource = site / "_vendor/assets.data/model.data"
         self.assertEqual(resource.read_bytes(), PAYLOAD)
         resource.write_bytes(PAYLOAD[::-1])
@@ -454,7 +473,9 @@ class TestSourceBuilds(unittest.TestCase):
         scripts = environment / ("Scripts" if os.name == "nt" else "bin")
         with (
             patch.object(dependency_sources, "HttpSourceProvider", return_value=self.provider),
-            patch.object(dependency_provenance, "inspect_installation", side_effect=partial(inspect_installation, paths=(site,))),
+            patch.object(
+                dependency_provenance, "inspect_selected_installations", side_effect=partial(_dependency_probe.inspect_selected_installations, paths=(site,))
+            ),
             patch.object(dependency_provenance.sysconfig, "get_path", return_value=str(scripts)),
             patch.object(dependency_provenance, "_check_lock"),
             redirect_stdout(io.StringIO()) as output,
@@ -606,12 +627,136 @@ class TestBuildPolicy(unittest.TestCase):
             # Model native path lookup for importlib.metadata on POSIX. Windows
             # uses the actual distribution and filesystem without substitutions.
             lookup = nullcontext() if os.name == "nt" else patch.object(dist, "locate_file", side_effect=lambda path: site / str(path).replace("\\", "/"))
-            with lookup, patch.object(_dependency_probe, "os", SimpleNamespace(sep="\\")):
+            with lookup, patch.object(_dependency_probe, "os", SimpleNamespace(vars(os), sep="\\")):
                 snapshot = DistributionSnapshot(dist)
             self.assertEqual(tuple(map(str, snapshot.records)), ("sample/resource.bin", "sample-1.0.dist-info/METADATA"))
             observed = inspect_distribution(snapshot)["files"]
             assert isinstance(observed, dict)
             self.assertEqual(observed["sample/resource.bin"], hashlib.sha256(PAYLOAD).hexdigest())
+
+    def test_windows_record_spelling_requires_one_native_file_identity(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            site = Path(temporary).resolve()
+            package = site / "sample"
+            package.mkdir()
+            actual = package / "resource.bin"
+            actual.write_bytes(PAYLOAD)
+            declared = PurePosixPath("sample/RESOURCE.BIN")
+            differently_cased = site / declared
+            if not differently_cased.exists():
+                os.link(actual, differently_cased)
+            self.assertTrue(actual.samefile(differently_cased))
+
+            # Model GetFinalPathNameByHandle on a case-insensitive volume.
+            with patch.object(Path, "resolve", return_value=actual):
+                self.assertEqual(
+                    _dependency_probe._windows_record_spelling(site, site, declared, _dependency_probe._link_spellings), PurePosixPath("sample/resource.bin")
+                )
+                different = site / "other"
+                different.write_bytes(PAYLOAD)
+                lstat = Path.lstat
+                with patch.object(Path, "lstat", lambda path: lstat(different if str(path) == str(differently_cased) else path)):
+                    self.assertEqual(_dependency_probe._windows_record_spelling(site, site, declared, _dependency_probe._link_spellings), declared)
+
+            if os.name == "nt" and {p.name for p in package.iterdir()} == {"resource.bin"}:
+                info = site / "sample-1.dist-info"
+                info.mkdir()
+                (info / "METADATA").write_bytes(b"Name: sample\nVersion: 1\n")
+                (info / "RECORD").write_bytes(b"sample/RESOURCE.BIN,,\n")
+                files = inspect_installation("sample", paths=(site,), limit=InstalledLimits(3, 4096))["files"]
+                assert isinstance(files, dict)
+                self.assertEqual(set(files), {"sample/resource.bin", "sample-1.dist-info/METADATA", "sample-1.dist-info/RECORD"})
+
+    def test_windows_record_spelling_keeps_the_link_name_for_an_external_cache_file(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            site = root / "site"
+            package = site / "sample"
+            package.mkdir(parents=True)
+            cached = root / "installer-cache.bin"
+            cached.write_bytes(PAYLOAD)
+            link = package / "resource.bin"
+            try:
+                link.symlink_to(cached)
+            except OSError as error:
+                if getattr(error, "winerror", None) == 1314:
+                    self.skipTest("Windows symlink privilege unavailable")
+                raise
+            declared = PurePosixPath("sample/RESOURCE.BIN")
+            # On a case-sensitive host, model the native lookup of this one alias.
+            declared_path = site / declared
+            lstat, is_link = Path.lstat, Path.is_symlink
+            with (
+                patch.object(Path, "is_symlink", lambda path: is_link(link if str(path) == str(declared_path) else path)),
+                patch.object(Path, "lstat", lambda path: lstat(link if str(path) == str(declared_path) else path)),
+            ):
+                result = _dependency_probe._windows_record_spelling(site, site, declared, _dependency_probe._link_spellings)
+            self.assertEqual(result, PurePosixPath("sample/resource.bin"))
+            self.assertEqual((site / result).resolve(strict=True), cached)
+
+    def test_invalid_record_rows_fail_before_file_observation(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            site = Path(temporary)
+            info = site / "sample-1.dist-info"
+            info.mkdir()
+            (info / "METADATA").write_bytes(b"Name: sample\nVersion: 1\n")
+            file = site / "sample.py"
+            file.write_bytes(PAYLOAD)
+            for row in (
+                b",,\n",
+                b"sample.py\n",
+                b"sample.py,\n",
+                b"name,bad-hash,1\n",
+                b"name,sha256=,1\n",
+                b"name,sha256=AA,1\n",
+                b"name,unknown=AA,1\n",
+                b"name,sha256=??,1\n",
+                b"name,,not-a-size\n",
+                b'"unterminated\n',
+            ):
+                with self.subTest(row=row):
+                    (info / "RECORD").write_bytes(row)
+                    with self.assertRaisesRegex(ValueError, "sample: invalid installed RECORD"):
+                        distribution_inventory((site,))
+
+            (info / "RECORD").write_bytes(b"sample\x00.py,,\n")
+            with self.assertRaisesRegex(ValueError, "sample: installed RECORD contains an unsafe path"):
+                distribution_inventory((site,))
+
+            for recorded in (b"", b"sha256=" + base64.urlsafe_b64encode(hashlib.sha256(b"old").digest()).rstrip(b"=")):
+                (info / "RECORD").write_bytes(b"sample.py," + recorded + b",3\n")
+                files = inspect_installation("sample", paths=(site,))["files"]
+                assert isinstance(files, dict)
+                self.assertEqual(files["sample.py"], hashlib.sha256(PAYLOAD).hexdigest())
+
+    def test_metadata_and_record_are_read_from_the_selected_regular_file(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            site = Path(temporary)
+            metadata = site / "sample-1.dist-info"
+            metadata.mkdir()
+            (metadata / "METADATA").write_bytes(b"Name: sample\nVersion: 1\n")
+            (metadata / "RECORD").write_bytes(b"")
+            replacement = site / "other"
+            replacement.write_bytes(b"")
+            open_file = os.open
+            for selected in (metadata / "METADATA", metadata / "RECORD"):
+
+                def changed(path, flags):
+                    return open_file(replacement if path == selected else path, flags)
+
+                with (
+                    self.subTest(selected=selected),
+                    patch.object(os, "open", side_effect=changed),
+                    self.assertRaisesRegex(ValueError, "changed before reading"),
+                ):
+                    distribution_inventory((site,))
+
+    def test_file_backed_metadata_is_rejected_before_reading(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            site = Path(temporary)
+            (site / "sample.egg-info").write_bytes(b"Name: sample\nVersion: 1\n")
+            with self.assertRaisesRegex(ValueError, r"sample\.egg-info: installed metadata requires a directory"):
+                distribution_inventory((site,))
 
     def test_inventory_fails_when_it_cannot_read_a_whole_package(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -626,7 +771,10 @@ class TestBuildPolicy(unittest.TestCase):
             nested = package / "nested"
             nested.mkdir()
             snapshot = distribution_inventory((site,))["sample"]
-            with patch.object(Path, "is_junction", lambda path: path == nested), self.assertRaisesRegex(ValueError, "package directories"):
+            with (
+                patch.object(Path, "is_junction", lambda path: path == nested),
+                self.assertRaisesRegex(ValueError, "sample: .*package directories: sample/nested"),
+            ):
                 inspect_distribution(snapshot)
             scandir = os.scandir
 
@@ -651,7 +799,7 @@ class TestBuildPolicy(unittest.TestCase):
             with (
                 patch.object(Path, "stat", dangling_stat),
                 patch.object(Path, "is_symlink", lambda path: path == dangling or original_is_link(path)),
-                self.assertRaisesRegex(ValueError, "requires a regular file: sample/unrecorded"),
+                self.assertRaisesRegex(ValueError, "sample: installed package requires a regular file: sample/unrecorded"),
             ):
                 inspect_distribution(snapshot)
 
@@ -672,7 +820,7 @@ class TestBuildPolicy(unittest.TestCase):
                     verify_wheel_payload("sample", buffer.getvalue(), {"files": files})
 
     def test_environment_inventory_is_linear_and_rechecks_live_identities(self) -> None:
-        for damage in (None, "duplicate", "added", "removed", "changed"):
+        for damage in (None, "duplicate", "added", "removed", "changed", "unclaimed"):
             with self.subTest(damage=damage), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 environment = root / ".venv"
@@ -713,7 +861,14 @@ class TestBuildPolicy(unittest.TestCase):
                     )
                 (root / "uv.lock").write_bytes(lock.encode())
                 graph = dependency_graphs.inspect_project(root, DependencyProject("python"))
-                original_open = Path.open
+                if damage == "unclaimed":
+                    owned = site / "consumer-1.0.dist-info"
+                    owned.mkdir()
+                    (owned / "METADATA").write_bytes(b"Name: consumer\nVersion: 1.0\n")
+                    (owned / "RECORD").write_bytes(b"consumer-1.0.dist-info/METADATA,,\nassets/payload,,\n")
+                    (site / "assets").mkdir()
+                    (site / "assets/payload").write_bytes(b"project-owned")
+                original_open = _dependency_probe._open_regular
                 metadata_reads = []
                 verified = []
 
@@ -737,10 +892,16 @@ class TestBuildPolicy(unittest.TestCase):
                         shutil.rmtree(site / "sample0-1.0.dist-info")
                     elif damage == "changed":
                         (site / "sample0.py").write_bytes(b"unpublished bytes\n")
+                    elif damage == "unclaimed":
+                        (site / "consumer-1.0.dist-info/RECORD").write_bytes(b"consumer-1.0.dist-info/METADATA,,\n")
 
-                with patch.object(Path, "open", counted_open), patch.object(dependency_provenance, "_published_wheel", side_effect=published):
+                with (
+                    patch.object(_dependency_probe, "_open_regular", counted_open),
+                    patch.object(dependency_provenance, "_published_wheel", side_effect=published),
+                ):
                     if damage is None:
                         verify_python_environment(graph)
+                        self.assertTrue(metadata_reads)
                         self.assertLessEqual(len(metadata_reads), 8 * len(packages), "metadata reads must scale with packages, not packages squared")
                     else:
                         with self.assertRaisesRegex(ValueError, "duplicate installed identities|changed during verification"):
@@ -766,7 +927,7 @@ class TestBuildPolicy(unittest.TestCase):
             fresh = distribution_inventory((site,))["sample-pkg"]
             self.assertEqual(fresh.version, "2.0")
             self.assertNotEqual(inspect_distribution(fresh), original)
-            for invalid in (b"Name: sample\n", b"Name: ../unsafe\nVersion: 1.0\n"):
+            for invalid in (b"Name: sample\n", b"Name: ../unsafe\nVersion: 1.0\n", b"Name: sample\nVersion: 1\nVersion: 2\n"):
                 identity.write_bytes(invalid)
                 with self.assertRaisesRegex(ValueError, "requires a package name and version"):
                     distribution_inventory((site,))
@@ -793,20 +954,17 @@ class TestBuildPolicy(unittest.TestCase):
             contents[record] = "".join(f"{name},,\n" for name in (*contents, record)).encode()
             for name, data in contents.items():
                 (site / name).write_bytes(data)
-            original_open = Path.open
+            original_open = _dependency_probe._open_regular
             reads = []
 
             @contextmanager
             def bounded_open(path, *args, **kwargs):
                 with original_open(path, *args, **kwargs) as stream:
-                    if args != ("rb",):
-                        yield stream
-                        return
 
                     def read(size=-1):
                         self.assertGreaterEqual(size, 0)
                         self.assertLessEqual(size, 4 * 1024 * 1024, "small files must not reserve the whole package allowance")
-                        reads.append(size)
+                        reads.append((path.name, size))
                         return stream.read(size)
 
                     proxy = Mock(wraps=stream)
@@ -815,12 +973,14 @@ class TestBuildPolicy(unittest.TestCase):
 
             expected = {name: hashlib.sha256(data).hexdigest() for name, data in contents.items()}
             total = sum(map(len, contents.values()))
-            with patch.object(Path, "open", bounded_open):
+            with patch.object(_dependency_probe, "_open_regular", bounded_open):
                 self.assertEqual(inspect_installation("sample", paths=(site,), limit=512 * 1024 * 1024)["files"], expected)
                 self.assertEqual(inspect_installation("sample", paths=(site,), limit=total)["files"], expected)
-                with self.assertRaisesRegex(ValueError, "sample: .*byte limits"):
+                with self.assertRaisesRegex(ValueError, rf"sample: installed\.bytes limit exceeded \(observed={total}, limit={total - 1}\)"):
                     inspect_installation("sample", paths=(site,), limit=total - 1)
-            self.assertTrue(reads)
+            payload_reads = [size for name, size in reads if name == "sample.bin"]
+            self.assertTrue(payload_reads)
+            self.assertLess(max(payload_reads), len(contents["sample.bin"]))
             changed = contents["sample.bin"][:-1] + b"!"
             (site / "sample.bin").write_bytes(changed)
             hashes = inspect_installation("sample", paths=(site,))["files"]
@@ -923,8 +1083,263 @@ class TestBuildPolicy(unittest.TestCase):
             files = inspect_installation("first", paths=(site,), shared_files=shared)["files"]
             assert isinstance(files, dict)
             self.assertIn("shared/unrecorded.py", files)
-            with self.assertRaisesRegex(ValueError, "byte limits"):
+            with self.assertRaisesRegex(ValueError, r"installed\.bytes limit exceeded \(observed=9, limit=8\)"):
                 inspect_installation("first", paths=(site,), limit=8, shared_files=shared)
+
+    def test_zip64_and_directory_limits_precede_zip_index_allocation(self) -> None:
+        files = {"pkg-1.dist-info/METADATA": b"metadata", "pkg-1.dist-info/WHEEL": b"wheel", "pkg-1.dist-info/RECORD": b""}
+        observed = {"files": {path: hashlib.sha256(data).hexdigest() for path, data in files.items()}}
+        for zip64 in (False, True):
+            buffer = io.BytesIO()
+            with patch.object(zipfile, "ZIP_FILECOUNT_LIMIT", 2 if zip64 else 65535), zipfile.ZipFile(buffer, "w") as archive:
+                archive.comment = b"fixture"
+                for path, data in files.items():
+                    archive.writestr(path, data)
+            data = buffer.getvalue()
+            self.assertEqual(b"PK\x06\x07" in data, zip64)
+            end = data.rindex(b"PK\x05\x06")
+            length, offset = struct.unpack_from("<II", data, end + 12)
+            directory = data.index(b"PK\x01\x02")
+            if zip64:
+                length = data.index(b"PK\x06\x06") - directory
+            else:
+                self.assertEqual(offset, directory)
+            limits = replace(NATIVE_WHEEL, directory_bytes=length, entries=3)
+
+            def verify(payload, bounds):
+                dependency_provenance._verify_wheel_stream("pkg", io.BytesIO(payload), observed, limits=bounds, scripts=None, relocated_checks=None)
+
+            verify(data, limits)
+            if zip64:
+                for length_to_shorten, expected_error in ((20, "truncated ZIP64 locator"), (56, "truncated ZIP64 end record")):
+                    stream = io.BytesIO(data)
+                    read = stream.read
+
+                    def short_read(size: int = -1) -> bytes:
+                        result = read(size)
+                        return result[:-1] if size == length_to_shorten else result
+
+                    with patch.object(stream, "read", side_effect=short_read), self.assertRaisesRegex(ValueError, f"pkg: {expected_error}"):
+                        _wheel_archive.preflight("pkg", stream, limits, float("inf"))
+            with self.assertRaisesRegex(ValueError, "ZIP64 end record|inconsistent ZIP central directory"):
+                verify(b"#!/usr/bin/env python3\n" + data, limits)
+            with self.assertRaisesRegex(ValueError, "CRC-32"):
+                verify(data.replace(b"metadata", b"corrupt!", 1), limits)
+            cases = [(data, replace(limits, directory_bytes=length - 1), "wheel.central_directory_bytes"), (data, replace(limits, entries=2), "wheel.entries")]
+            if not zip64:
+                for field, value, diagnostic in ((4, 1, "multidisk"), (16, offset + 1, "inconsistent ZIP")):
+                    damaged = bytearray(data)
+                    struct.pack_into("<H" if field == 4 else "<I", damaged, end + field, value)
+                    cases.append((damaged, limits, diagnostic))
+                damaged = bytearray(data)
+                struct.pack_into("<HH", damaged, end + 8, 2, 2)
+                cases.append((damaged, replace(limits, entries=2), "wheel.entries.*observed=3, limit=2"))
+                cases.append((damaged, limits, "entry count differs"))
+                damaged = bytearray(data)
+                struct.pack_into("<H", damaged, directory + 28, 65535)
+                cases.append((damaged, limits, "central header"))
+            else:
+                damaged = bytearray(data)
+                struct.pack_into("<I", damaged, end - 4, 2)
+                cases.append((damaged, limits, "ZIP64 locator"))
+            for payload, bounds, diagnostic in cases:
+                with self.subTest(zip64=zip64, diagnostic=diagnostic), patch.object(zipfile, "ZipFile", side_effect=AssertionError("allocated ZIP index")):
+                    with self.assertRaisesRegex(ValueError, diagnostic):
+                        verify(payload, bounds)
+
+    def test_wheel_rejects_nonregular_members_before_hashing(self) -> None:
+        for name, mode, content, error in (
+            ("link", 0o120777, b"unused", "cannot contain symlinks"),
+            ("pipe", 0o010644, b"", "unsupported file type"),
+            ("dir/", 0o040755, b"unexpected", "nonempty directory"),
+        ):
+            buffer = io.BytesIO()
+            with self.subTest(name=name), zipfile.ZipFile(buffer, "w") as archive:
+                member = zipfile.ZipInfo(name)
+                member.create_system = 3
+                member.external_attr = mode << 16
+                archive.writestr(member, content)
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, error):
+                verify_wheel_payload("sample", buffer.getvalue(), {"files": {}})
+
+    def test_member_stream_must_match_its_declared_length(self) -> None:
+        member = zipfile.ZipInfo("sample.txt")
+        member.file_size = 3
+        for content in (b"ab", b"abcd"):
+            with self.subTest(content=content):
+                archive = Mock(spec=zipfile.ZipFile)
+                archive.open.return_value = io.BytesIO(content)
+                with self.assertRaisesRegex(ValueError, "expanded wheel member differs from its declared size"):
+                    _wheel_archive.member_digest("sample", archive, member, NATIVE_WHEEL, 0, float("inf"))
+
+    def test_empty_member_must_finish_its_final_read_within_the_deadline(self) -> None:
+        with zipfile.ZipFile(io.BytesIO(), "w") as archive:
+            archive.writestr("sample.dist-info/RECORD", b"")
+            member = archive.getinfo("sample.dist-info/RECORD")
+            for finish in (1, 3):
+                with self.subTest(finish=finish), patch.object(_wheel_archive.time, "monotonic", side_effect=[0, finish]):
+                    if finish == 1:
+                        self.assertEqual(_wheel_archive.member_digest("sample", archive, member, NATIVE_WHEEL, 0, 2), hashlib.sha256(b"").hexdigest())
+                    else:
+                        with self.assertRaisesRegex(ValueError, "wheel verification exceeded"):
+                            _wheel_archive.member_digest("sample", archive, member, NATIVE_WHEEL, 0, 2)
+
+    def test_member_hashing_bounds_all_reads_and_rechecks_relocated_data(self) -> None:
+        data = PAYLOAD * 1000
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "asset.bin").write_bytes(data)
+            buffer = io.BytesIO()
+            contents = {"sample-1.dist-info/METADATA": b"meta", "sample-1.dist-info/WHEEL": b"tags", "sample-1.dist-info/RECORD": b"", "sample.bin": data}
+            with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                for path, content in contents.items():
+                    archive.writestr(path, content)
+                archive.writestr("sample-1.data/data/asset.bin", data)
+            observed = {"files": {path: hashlib.sha256(content).hexdigest() for path, content in contents.items()}}
+            checks = []
+            original = zipfile.ZipExtFile.read
+
+            def bounded(source, size=-1):
+                self.assertGreater(size, 0)
+                self.assertLessEqual(size, 97)
+                return original(source, size)
+
+            limits = replace(NATIVE_WHEEL, expanded_bytes=2 * len(data) + 8, member_bytes=len(data))
+
+            def verify(bounds):
+                dependency_provenance._verify_wheel_stream("sample", buffer, observed, limits=bounds, scripts=root / "bin", relocated_checks=checks)
+
+            with patch.object(_wheel_archive, "CHUNK_BYTES", 97), patch.object(zipfile.ZipExtFile, "read", bounded):
+                verify(limits)
+                for bounds, diagnostic in (
+                    (replace(limits, member_bytes=len(data) - 1), "wheel.member_bytes"),
+                    (replace(limits, expanded_bytes=limits.expanded_bytes - 1), "wheel.expanded_bytes"),
+                ):
+                    with self.assertRaisesRegex(ValueError, diagnostic):
+                        verify(bounds)
+            buffer.close()
+            (check,) = checks
+            with patch.object(dependency_provenance.time, "monotonic", return_value=10**12):
+                check()
+            alternate = root / "alternate"
+            alternate.mkdir()
+            (alternate / "asset.bin").write_bytes(data)
+            for parents in ([alternate], [root.resolve(), alternate]):
+                with (
+                    self.subTest(parents=parents),
+                    patch.object(Path, "resolve", side_effect=parents),
+                    self.assertRaisesRegex(ValueError, "differs from the authenticated wheel"),
+                ):
+                    check()
+            (root / "asset.bin").write_bytes(data[:-1] + b"!")
+            with self.assertRaisesRegex(ValueError, "differs from the authenticated wheel"):
+                check()
+
+    def test_relocated_file_stops_between_reads_when_archive_deadline_expires(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            target = root / "asset.bin"
+            data = b"x" * (2 * 1024 * 1024)
+            target.write_bytes(data)
+            destination = dependency_provenance._RelocatedWheelPath("sample", root, target, target.relative_to(root))
+            read = os.read
+            now = 10.0
+
+            def delayed_read(fd: int, size: int) -> bytes:
+                nonlocal now
+                result = read(fd, size)
+                now += 2
+                return result
+
+            with (
+                patch.object(os, "read", side_effect=delayed_read) as observed,
+                patch.object(dependency_provenance.time, "monotonic", side_effect=lambda: now),
+                self.assertRaisesRegex(ValueError, "sample: wheel verification exceeded"),
+            ):
+                destination.verify(len(data), hashlib.sha256(data).hexdigest(), deadline=11.0)
+            observed.assert_called_once()
+
+    def test_record_and_inventory_budgets_count_ignored_rows_and_live_files(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            info = root / "sample-1.dist-info"
+            info.mkdir()
+            (info / "METADATA").write_bytes(b"Name: sample\nVersion: 1\n")
+            (root / "a,b").write_bytes(PAYLOAD)
+            record = b'"a,b",,\r\nignored.pyc,,\r\n'
+            (info / "RECORD").write_bytes(record)
+            with patch.object(_dependency_probe, "MAX_RECORD_BYTES", len(record) - 1), self.assertRaisesRegex(ValueError, "sample: installed.record_bytes"):
+                distribution_inventory((root,))
+            with patch.object(_dependency_probe, "MAX_RECORD_ROWS", 1), self.assertRaisesRegex(ValueError, "installed.record_rows.*observed=2, limit=1"):
+                distribution_inventory((root,))
+            with patch.object(_dependency_probe, "MAX_RECORD_ROW_BYTES", 4), self.assertRaisesRegex(ValueError, "installed.record_row_bytes"):
+                distribution_inventory((root,))
+            with _dependency_limits.verification_budget(), patch.object(_dependency_limits, "MAX_TOTAL_RECORDS", 3):
+                snapshot = distribution_inventory((root,))["sample"]
+                with self.assertRaisesRegex(ValueError, "verification.inventory_entries.*observed=4, limit=3"):
+                    distribution_inventory((root,))
+            files = inspect_distribution(snapshot, limit=NATIVE_INSTALLATION)["files"]
+            self.assertEqual(
+                files,
+                {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in ("a,b", "sample-1.dist-info/METADATA", "sample-1.dist-info/RECORD")},
+            )
+            with self.assertRaisesRegex(ValueError, "installed.files.*observed=1, limit=0"):
+                inspect_distribution(snapshot, limit=InstalledLimits(0, len(PAYLOAD)))
+
+    def test_archive_destinations_and_metadata_precede_inflation(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            prefix = Path(temporary)
+            site = prefix / "site"
+            site.mkdir()
+            (site / "sample.bin").write_bytes(PAYLOAD)
+            contents = {"sample-1.dist-info/METADATA": b"meta", "sample-1.dist-info/WHEEL": b"tags", "sample-1.dist-info/RECORD": b"", "sample.bin": PAYLOAD}
+            observed = {"files": {path: hashlib.sha256(data).hexdigest() for path, data in contents.items()}, "location": str(site)}
+            for path, method, diagnostic in (
+                ("sample-1.data/data/site/sample.bin", zipfile.ZIP_STORED, "duplicate archive path"),
+                ("late.bin", zipfile.ZIP_BZIP2, "unsupported wheel compression"),
+            ):
+                buffer = io.BytesIO()
+                with zipfile.ZipFile(buffer, "w") as archive:
+                    for name, data in contents.items():
+                        archive.writestr(name, data)
+                    archive.writestr(path, PAYLOAD, compress_type=method)
+                with (
+                    self.subTest(path=path),
+                    patch.object(dependency_provenance, "member_digest", side_effect=AssertionError("inflated before preflight")),
+                    self.assertRaisesRegex(ValueError, diagnostic),
+                ):
+                    verify_wheel_payload("sample", buffer.getvalue(), observed, scripts=prefix / "bin")
+
+    def test_metadata_identity_and_directory_work_are_bounded_before_inflation(self) -> None:
+        contents = {"sample-1.dist-info/METADATA": b"meta", "sample-1.dist-info/WHEEL": b"tags", "sample-1.dist-info/RECORD": b""}
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            for name, content in contents.items():
+                archive.writestr(name, content)
+        observed = {"files": {path: hashlib.sha256(content).hexdigest() for path, content in contents.items()}}
+        with (
+            patch.object(dependency_provenance, "ARCHIVE_SECONDS", 0),
+            patch.object(zipfile, "ZipFile", side_effect=AssertionError("expired verification allocated the ZIP index")),
+            self.assertRaisesRegex(ValueError, "wheel verification exceeded"),
+        ):
+            verify_wheel_payload("sample", buffer.getvalue(), observed)
+        with self.assertRaisesRegex(ValueError, "installed metadata directory"):
+            verify_wheel_payload("sample", buffer.getvalue(), observed | {"metadata_root": "other-1.dist-info"})
+        with patch.object(_dependency_limits, "MAX_TOTAL_ENTRIES", 2, create=True), _dependency_limits.verification_budget():
+            with self.assertRaisesRegex(ValueError, r"verification\.entries.*observed=3, limit=2"):
+                verify_wheel_payload("sample", buffer.getvalue(), observed)
+
+    def test_repeated_archive_checks_share_a_content_budget(self) -> None:
+        contents = {"sample-1.dist-info/METADATA": b"meta", "sample-1.dist-info/WHEEL": b"tags", "sample-1.dist-info/RECORD": b""}
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            for name, content in contents.items():
+                archive.writestr(name, content)
+        observed = {"files": {path: hashlib.sha256(content).hexdigest() for path, content in contents.items()}}
+        with patch.object(_dependency_limits, "MAX_TOTAL_CONTENT", 15, create=True), _dependency_limits.verification_budget():
+            verify_wheel_payload("sample", buffer.getvalue(), observed)
+            with self.assertRaisesRegex(ValueError, r"verification\.content_bytes.*observed=16, limit=15"):
+                verify_wheel_payload("sample", buffer.getvalue(), observed)
 
     def test_wheel_limits_retain_small_default_and_allow_bounded_native_payloads(self) -> None:
         stream = io.BytesIO()
@@ -936,7 +1351,7 @@ class TestBuildPolicy(unittest.TestCase):
         payload = stream.getvalue()
         with zipfile.ZipFile(io.BytesIO(payload)) as archive:
             observed = {"files": {name: hashlib.sha256(archive.read(name)).hexdigest() for name in archive.namelist()}}
-        with self.assertRaisesRegex(ValueError, "content limits"):
+        with self.assertRaisesRegex(ValueError, r"engine: wheel\.expanded_bytes limit exceeded .*limit=33554432"):
             verify_wheel_payload("engine", payload, observed)
         verify_wheel_payload("engine", payload, observed, limit=512 * 1024 * 1024)
         with self.assertRaisesRegex(ValueError, "bounded byte limit"):

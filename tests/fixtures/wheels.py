@@ -6,6 +6,14 @@ import io
 import zipfile
 
 
+class WheelResponse(io.BytesIO):
+    status = 200
+
+    def __init__(self, url: str, data: bytes) -> None:
+        super().__init__(data)
+        self.url = url
+
+
 def fixture_wheel(
     name: str,
     version: str,
