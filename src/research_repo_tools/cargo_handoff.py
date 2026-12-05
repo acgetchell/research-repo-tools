@@ -30,8 +30,8 @@ def prepare_cargo_handoff(settings: Config, directory: Path, output: Path, githu
         raise ValueError("Cargo signing requires a signed archive policy for main")
     command_file = github_output.resolve()
     if (
-        command_file.is_relative_to(directory.resolve())
-        or command_file.is_relative_to(output.resolve())
+        _in_checkout(command_file, directory.resolve())
+        or _in_checkout(command_file, output.resolve())
         or (command_file.exists() and command_file.stat().st_nlink > 1)
     ):
         raise ValueError("use a separate Actions output file outside the validated package and Cargo signing handoff")

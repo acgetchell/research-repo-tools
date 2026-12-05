@@ -46,6 +46,9 @@ Configure the consumer publishing policy with its repository, package and requir
 check names and app IDs. The writer authenticates both the runtime bundle and the
 inert source handoff by artifact ID, ZIP digest, repository, commit, workflow, run
 and attempt. It independently revalidates the selected native evidence.
+`release evidence wait` and `release assets plan` use `native-policy` from
+`tooling/release-workflow.toml` by default, falling back to
+`tooling/release-evidence.toml`. Both commands also accept an explicit policy path.
 
 Render the workflow from the installed release. Supply your repository identity
 when rendering and review the resulting workflow before enabling it.

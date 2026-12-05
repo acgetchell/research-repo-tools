@@ -49,10 +49,10 @@ jobs:
           commit=$(git --no-pager rev-parse "$GITHUB_REF^{commit}")
           mkdir "$RUNNER_TEMP/handoff"
           "$RUNNER_TEMP/test-runtime/bin/python" -I -B -m research_repo_tools \
-            --root "$GITHUB_WORKSPACE" release evidence wait tooling/release-evidence.toml \
+            --root "$GITHUB_WORKSPACE" release evidence wait \
             --commit "$commit" --attempts 241 --interval 30
           "$RUNNER_TEMP/test-runtime/bin/python" -I -B -m research_repo_tools \
-            --root "$GITHUB_WORKSPACE" release assets plan tooling/release-evidence.toml \
+            --root "$GITHUB_WORKSPACE" release assets plan \
             --repository "$GITHUB_REPOSITORY" --event "$GITHUB_EVENT_NAME" \
             --tag "$RELEASE_TAG" --commit "$commit" \
             --output "$RUNNER_TEMP/handoff/handoff.json" --github-output "$GITHUB_OUTPUT"

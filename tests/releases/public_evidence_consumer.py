@@ -225,6 +225,13 @@ class TestEvidenceConsumer(unittest.TestCase):
                         cargo_handoff.prepare_cargo_handoff(config_at_checkout, validated, destination, actions_output)
                     self.assertFalse(actions_output.exists())
                 archive = validated / package
+                alternate = validated.with_name(validated.name.upper()) / package
+                if alternate.exists() and alternate.samefile(archive):
+                    self.assertEqual(archive.stat().st_nlink, 1)
+                    with self.assertRaisesRegex(ValueError, "separate Actions output file"):
+                        cargo_handoff.prepare_cargo_handoff(config_at_checkout, validated, output, alternate)
+                    self.assertEqual(archive.read_bytes(), payload)
+                    self.assertFalse(output.exists())
                 alias = work / "command-file-alias"
                 alias.hardlink_to(archive)
                 for actions_output in (archive, alias, output / "actions-output"):
@@ -1184,11 +1191,19 @@ class TestEvidenceInterfaces(unittest.TestCase):
             "status": "invalid validation run status",
             "policy": "release evidence policy changed while waiting",
             "policy-before-poll": "release evidence policy changed while waiting",
+            "policy-selection": "release evidence policy changed while waiting",
         }
         for defect, diagnostic in diagnostics.items():
             with self.subTest(defect=defect):
                 interface_policy(self.root)
                 provider = Provider(SOURCE)
+                configuration = ["evidence.toml"]
+                if defect == "policy-selection":
+                    configuration = []
+                    tooling = self.root / "tooling"
+                    tooling.mkdir()
+                    selection = tooling / "release-workflow.toml"
+                    selection.write_bytes(b'schema=1\nnative-policy="evidence.toml"\n')
                 if defect in ("failure", "cancelled"):
                     provider.run["conclusion"] = defect
                 elif defect == "wrong-commit":
@@ -1202,6 +1217,8 @@ class TestEvidenceInterfaces(unittest.TestCase):
 
                 def read(endpoint, **kwargs):
                     result = provider.read(endpoint)
+                    if defect == "policy-selection" and endpoint == "actions/workflows/ci.yml":
+                        selection.write_bytes(b'schema=1\nnative-policy="other.toml"\n')
                     if (defect == "policy" and endpoint.startswith("actions/workflows/13/runs?")) or (
                         defect == "policy-before-poll" and endpoint == "actions/workflows/ci.yml"
                     ):
@@ -1216,7 +1233,7 @@ class TestEvidenceInterfaces(unittest.TestCase):
                     contextlib.redirect_stderr(io.StringIO()) as errors,
                 ):
                     self.assertEqual(
-                        cli.main(["--root", str(self.root), "release", "evidence", "wait", "evidence.toml", "--commit", COMMIT, "--attempts", "1"]), 1
+                        cli.main(["--root", str(self.root), "release", "evidence", "wait", *configuration, "--commit", COMMIT, "--attempts", "1"]), 1
                     )
                 self.assertEqual(output.getvalue(), "")
                 self.assertIn(diagnostic, errors.getvalue())
@@ -3749,6 +3766,14 @@ git() { test "$*" = "--no-pager rev-parse refs/tags/v1.2.3^{commit}" || return 9
             result = execute(verify, cwd=checkout)
             self.assertEqual(result.returncode, 0, (result.stdout + result.stderr).decode("utf-8"))
             payload = (temporary / "handoff/handoff.json").read_bytes()
+            tooling = checkout / "tooling"
+            (tooling / "release-evidence.toml").rename(tooling / "custom native.toml")
+            (tooling / "release-workflow.toml").write_bytes(b'schema=1\nnative-policy="tooling/custom native.toml"\n')
+            custom_runner = root / "custom runner temp"
+            custom_runner.mkdir()
+            result = execute(verify, cwd=checkout, environment={**env, "RUNNER_TEMP": str(custom_runner)})
+            self.assertEqual(result.returncode, 0, (result.stdout + result.stderr).decode("utf-8"))
+            self.assertEqual((custom_runner / "handoff/handoff.json").read_bytes(), payload)
             provider = WorkflowProvider()
             provider.handoff(payload)
             env.update(RELEASE_COMMIT=COMMIT, HANDOFF_ID="301", HANDOFF_SHA256=provider.handoff_artifact["digest"][7:])
