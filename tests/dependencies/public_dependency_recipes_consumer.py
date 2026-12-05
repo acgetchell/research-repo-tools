@@ -31,11 +31,12 @@ class TestDependencyRecipes(unittest.TestCase):
         )
         update, *_, status = (shlex.split(line) for line in result.stderr.splitlines())
         self.assertEqual(update[:6], [python, "-I", "-X", "utf8", launcher, "run"])
-        self.assertEqual(status[:3], ["just", "release-run", "_release-command"])
-        value = status[3]
+        self.assertEqual(status[:2], ["just", "--justfile"])
+        self.assertEqual(status[3:5], ["release-run", "_release-command"])
+        value = status[5]
         self.assertTrue(Path(value).is_absolute())
         self.assertEqual(Path(value).parent.name, ".controllers")
-        self.assertEqual(status[4:9], ["run", "--locked", "--active", "--only-group", "tooling"])
+        self.assertEqual(status[6:11], ["run", "--locked", "--active", "--only-group", "tooling"])
         self.assertEqual(status[-4:], ["release", "workflow", "status", "$@"])
 
         # Run the private recipe with a probe in place of uv to observe the actual environment and argv.

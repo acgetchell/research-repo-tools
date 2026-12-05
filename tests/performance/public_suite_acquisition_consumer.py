@@ -4218,6 +4218,13 @@ class TestCandidatePublication(AcquisitionCase):
             self.assertEqual(main(verify), 0)
             self.assertEqual(self.log.read_bytes(), before)
             self.assertEqual(observed_source.call_args.args, (checkout, native.package, version, target.commit))
+            malformed_dispatch = json.loads(dispatch.read_bytes())
+            malformed_dispatch["inputs"]["transfer"] = staged
+            dispatch.write_bytes(deterministic_json(malformed_dispatch))
+            with patch("sys.stderr", new_callable=io.StringIO) as error:
+                self.assertEqual(main(receive), 1)
+                self.assertIn("expected the serialized original benchmark transfer", error.getvalue())
+            stage_event()
             with patch.dict(os.environ, {"GITHUB_WORKFLOW_REF": f"{target.repository}/.github/workflows/other.yml@refs/tags/{target.tag}"}):
                 with patch("sys.stderr", new_callable=io.StringIO) as error:
                     self.assertEqual(main(verify), 1)

@@ -630,6 +630,10 @@ class TestSourceBuilds(unittest.TestCase):
         with patch.object(runtime_policy_build, "_check_lock"), self.assertRaisesRegex(ValueError, "requires registry-installed distributions"):
             runtime_policy_build.record_runtime_policy(self.root, untrusted_bundle, provider=self.provider, consumer=True)
         self.assertFalse(untrusted_bundle.exists())
+        (self.root / "dependency-sources.toml").write_bytes(b'schema=1\n[projects.nested]\necosystem="python"\ndirectory="nested"\n')
+        with self.assertRaisesRegex(ValueError, "requires the declared root Python project"):
+            runtime_policy_build.record_runtime_policy(self.root, untrusted_bundle, provider=self.provider, consumer=True)
+        self.assertFalse(untrusted_bundle.exists())
 
     def test_runtime_bundle_rejects_stale_native_build_evidence(self) -> None:
         from research_repo_tools import runtime_policy_build

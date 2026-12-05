@@ -1101,16 +1101,23 @@ class TestMaintainerWorkflow(MaintainerWorkflowCase):
             (root / "uv-0.0.1-py3-none-any.whl").write_bytes(
                 fixture_wheel("uv", "0.0.1", "py3-none-any", module=probe.encode(), entry_points="[console_scripts]\nuv = uv:main\n")
             )
-            (root / "justfile").write_bytes((template("justfile") + '\nprobe +args:\n    uv "$@"\n').encode())
+            selected = root / "selected release.just"
+            selected.write_bytes((template("justfile") + '\nprobe +args:\n    uv "$@"\n').encode())
             manifest = root / "pyproject.toml"
             arguments = ["two words", 'literal"quote', "single'quote", ""]
             env = {**os.environ, "UV_NO_INDEX": "1", "UV_FIND_LINKS": root.as_uri(), "UV_CACHE_DIR": str(root / "cache")}
             for pin, expected in (('required-version="==0.0.1"', 37), ('required-version=">=0.0.1"', 1), ("", 1)):
                 manifest.write_bytes(f"[tool.uv]\n{pin}\n".encode())
-                result = subprocess.run(["just", "release-run", "probe", *arguments], cwd=root, env=env, capture_output=True, timeout=60)
+                result = subprocess.run(
+                    ["just", "--justfile", str(selected), "release-run", "probe", *arguments], cwd=root, env=env, capture_output=True, timeout=60
+                )
                 self.assertEqual(result.returncode, expected, result.stderr)
                 if expected == 37:
                     self.assertEqual(json.loads((root / "received.json").read_bytes()), arguments)
+                    (root / "received.json").unlink()
+                    check = subprocess.run(["just", "--justfile", str(selected), "release-check", TAG], cwd=root, env=env, capture_output=True, timeout=60)
+                    self.assertEqual(check.returncode, 37, check.stderr)
+                    self.assertEqual(json.loads((root / "received.json").read_bytes())[-3:], ["release", "check", TAG])
                     (root / "received.json").unlink()
                 else:
                     self.assertIn(b"release-run requires", result.stderr)
@@ -1144,13 +1151,20 @@ class TestMaintainerWorkflow(MaintainerWorkflowCase):
                     ).encode()
                 )
                 justfile = template("justfile").replace("python -I -m research_repo_tools", "python -I -X utf8 stage.py")
-                (launcher / "justfile").write_bytes(justfile.encode())
+                selected = launcher / "stage release.just"
+                selected.write_bytes(justfile.encode())
                 legacy_command = "uv run --locked --isolated --only-group tooling --no-build --no-python-downloads --cache-dir ../release-handoffs/.uv-cache"
                 original = ["--set", "release_controller", f"{legacy_command} python -I -X utf8 stage.py"] if legacy else []
 
                 def stage(options, status):
                     result = subprocess.run(
-                        ["just", *options, "release-stage"], cwd=launcher, env=env, capture_output=True, encoding="utf-8", errors="replace", timeout=120
+                        ["just", "--justfile", str(selected), *options, "release-stage"],
+                        cwd=launcher,
+                        env=env,
+                        capture_output=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=120,
                     )
                     self.assertEqual(result.returncode, status, result.stdout + result.stderr)
                     return result.stderr

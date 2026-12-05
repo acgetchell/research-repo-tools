@@ -11,8 +11,9 @@ actions_inputs := quote(".github/workflows")
 release_cargo := path_exists("Cargo.toml")
 # Keep the locked verifier outside the checkout at the same path across staging retries.
 release_environment := absolute_path("../release-handoffs/.controllers/" + sha256(justfile_directory()))
-release_controller := "just release-run _release-command " + quote(release_environment) + " run --locked --active --only-group tooling --no-build --no-python-downloads --cache-dir ../release-handoffs/.uv-cache python -I -m research_repo_tools"
-release_uv := "just release-run _release-command ''"
+release_run := "just --justfile " + quote(justfile()) + " release-run _release-command "
+release_controller := release_run + quote(release_environment) + " run --locked --active --only-group tooling --no-build --no-python-downloads --cache-dir ../release-handoffs/.uv-cache python -I -m research_repo_tools"
+release_uv := release_run + "''"
 release_tooling := if release_cargo == "true" { "toolchain run --tool cargo -- research-repo-tools " } else { "" }
 
 # Opt in by naming the trusted research-repo-tools selection in dependency-sources.toml.
@@ -236,6 +237,7 @@ release-run +args:
         sys.exit("release-run requires [tool.uv].required-version = ==X.Y.Z")
     print(pin[2:])
     ')
+    set -- --justfile {{ quote(justfile()) }} "$@"
     case "$(uv --version) " in
         "uv $pin "*) exec just "$@" ;;
         *) exec uv tool run --no-config --isolated --from "uv==$pin" -- just "$@" ;;

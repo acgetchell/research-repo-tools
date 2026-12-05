@@ -174,7 +174,7 @@ class TestEvidenceConsumer(unittest.TestCase):
                 b'required-checks=[{name="native",app-id=1}]\n'
                 b'[tool.research-repo-tools.release]\npublished-dependencies=["research-repo-tools"]\n'
             )
-            interface_policy(checkout / "tooling", policy).rename(checkout / "tooling/release-evidence.toml")
+            policy_file = interface_policy(checkout / "tooling", policy).rename(checkout / "tooling/release-evidence.toml")
             package = "sample-1.2.3.crate"
             validated = work / "validated"
             validated.mkdir()
@@ -219,6 +219,29 @@ class TestEvidenceConsumer(unittest.TestCase):
                     self.assertFalse(output.exists())
                     published.assert_not_called()
                 outputs.unlink()
+                config_at_checkout = config.load(root=checkout)
+                for destination, actions_output in ((checkout / "handoff", outputs), (validated, outputs), (output, output / "actions-output")):
+                    with self.subTest(destination=destination), self.assertRaisesRegex(ValueError, "separate external Cargo signing handoff"):
+                        cargo_handoff.prepare_cargo_handoff(config_at_checkout, validated, destination, actions_output)
+                    self.assertFalse(actions_output.exists())
+                original_policy = policy_file.read_bytes()
+                create_manifest = cargo_handoff.create_evidence_manifest
+
+                for changed, diagnostic in ((validated / package, "validated archive changed"), (policy_file, "Cargo signing policy changed")):
+
+                    def change_after_validation(*args, path=changed, **kwargs):
+                        evidence = create_manifest(*args, **kwargs)
+                        with path.open("ab") as stream:
+                            stream.write(b"\n")
+                        return evidence
+
+                    with self.subTest(changed=changed), patch.object(cargo_handoff, "create_evidence_manifest", side_effect=change_after_validation):
+                        with self.assertRaisesRegex(ValueError, diagnostic):
+                            cargo_handoff.prepare_cargo_handoff(config_at_checkout, validated, output, outputs)
+                        self.assertFalse(output.exists())
+                        self.assertFalse(outputs.exists())
+                    (validated / package).write_bytes(payload)
+                    policy_file.write_bytes(original_policy)
                 self.assertEqual(cli.main(command), 0)
                 self.assertEqual(published.call_args.kwargs["packages"], ("research-repo-tools",))
                 self.assertEqual(outputs.read_bytes(), b"eligible=true\npackage=sample-1.2.3.crate\n")
