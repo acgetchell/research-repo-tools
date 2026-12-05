@@ -7,7 +7,7 @@ from pathlib import Path
 
 from research_repo_tools._dependency_observation import DependencyOperation
 from research_repo_tools._git_checkout import _in_checkout
-from research_repo_tools.ci import export_environment
+from research_repo_tools.ci import _check_command_file, export_environment
 from research_repo_tools.config import Config
 from research_repo_tools.dependency_provenance import PACKAGE, check_development_dependency
 from research_repo_tools.evidence import sha256
@@ -33,6 +33,7 @@ def prepare_cargo_handoff(settings: Config, directory: Path, output: Path, githu
         command_file.exists() and command_file.stat().st_nlink > 1
     ):
         raise ValueError("use a separate Actions output file outside the checkout, validated package and Cargo signing handoff")
+    _check_command_file(github_output)
     development = check_development_dependency(settings.root)
     event = ("GITHUB_REPOSITORY", "GITHUB_EVENT_NAME", "GITHUB_REF", "GITHUB_WORKFLOW_REF")
     repo = policy.validation.repository
@@ -42,7 +43,7 @@ def prepare_cargo_handoff(settings: Config, directory: Path, output: Path, githu
         print("CI package validated. Signing requires a published supplier on the configured main push.")
         return
     output = _directory_target(output)
-    if _in_checkout(output, settings.root) or output == directory.resolve():
+    if _in_checkout(output, settings.root) or _in_checkout(output, directory.resolve()):
         raise ValueError("use a separate external Cargo signing handoff and Actions output file")
     dependencies = DependencyOperation(settings.root, (PACKAGE,))
     commit = os.environ["GITHUB_SHA"]

@@ -4,6 +4,7 @@ on:
     tags: ["v*"]
 permissions:
   contents: read
+  checks: read
   actions: read
 concurrency:
   group: release-writer-${{ github.ref }}
@@ -77,13 +78,15 @@ jobs:
       RUNTIME_DIGEST: ${{ needs.verify.outputs.runtime-policy }}
       RUNTIME_UV: ${{ needs.verify.outputs.runtime-uv }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     permissions:
       actions: read
+      checks: read
       contents: write
     steps:
       - run: __INSTALL_RUNTIME__
       - name: Authenticate inert handoff and prepare unpublished draft
+        timeout-minutes: 20
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}

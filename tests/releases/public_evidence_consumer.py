@@ -220,10 +220,14 @@ class TestEvidenceConsumer(unittest.TestCase):
                     published.assert_not_called()
                 outputs.unlink()
                 config_at_checkout = config.load(root=checkout)
-                for destination, actions_output in ((checkout / "handoff", outputs), (validated, outputs)):
+                for destination, actions_output in ((checkout / "handoff", outputs), (validated, outputs), (validated / "nested", outputs)):
                     with self.subTest(destination=destination), self.assertRaisesRegex(ValueError, "separate external Cargo signing handoff"):
                         cargo_handoff.prepare_cargo_handoff(config_at_checkout, validated, destination, actions_output)
                     self.assertFalse(actions_output.exists())
+                for invalid, error in ((work, ValueError), (work / "absent" / "command", FileNotFoundError)):
+                    with self.subTest(invalid=invalid), self.assertRaises(error):
+                        cargo_handoff.prepare_cargo_handoff(config_at_checkout, validated, output, invalid)
+                    self.assertFalse(output.exists())
                 archive = validated / package
                 alternate = validated.with_name(validated.name.upper()) / package
                 if alternate.exists() and alternate.samefile(archive):
@@ -335,9 +339,14 @@ class TestEvidenceConsumer(unittest.TestCase):
             stale = check(HANDOFF_ATTEMPT="1")
             self.assertNotEqual(stale.returncode, 0)
             self.assertIn(b"Re-run all jobs", stale.stderr)
+            (work / "124.json").write_bytes(encode(dict(provider.run, id=124)))
+            (work / "42.json").write_bytes(encode(artifact | {"name": "cargo-producer-124-2"}))
+            wrong_run = check(GITHUB_RUN_ID="124")
+            self.assertNotEqual(wrong_run.returncode, 0)
+            self.assertIn(b"Producer artifact belongs to a different run", wrong_run.stderr)
+            (work / "42.json").write_bytes(encode(artifact))
             for changes in (
                 {"HANDOFF_DIGEST": "0" * 64},
-                {"GITHUB_RUN_ID": "124"},
                 {"GITHUB_SHA": "0" * 40},
                 {"GITHUB_WORKFLOW_REF": "example/package/.github/workflows/other.yml@refs/heads/main"},
                 {"PACKAGE_NAME": "other-1.2.3.crate"},
@@ -3701,7 +3710,10 @@ class TestDraftPreparation(unittest.TestCase):
 class TestDraftWorkflowShell(unittest.TestCase):
     def test_shipped_shell_blocks_preserve_handoff_and_original_recovery(self):
         source = template("prepare-draft.yml", owner="example", repository="package")
-        jobs = yaml.safe_load(source)["jobs"]
+        workflow = yaml.safe_load(source)
+        jobs = workflow["jobs"]
+        self.assertEqual(workflow["permissions"], {"actions": "read", "contents": "read", "checks": "read"})
+        self.assertEqual(jobs["prepare"]["permissions"], {"actions": "read", "contents": "write", "checks": "read"})
         verify = next(step["run"] for step in jobs["verify"]["steps"] if step.get("id") == "source")
         writer = next(step["run"] for step in jobs["prepare"]["steps"] if step.get("name") == "Authenticate inert handoff and prepare unpublished draft")
         self.assertFalse(any("checkout@" in step.get("uses", "") for step in jobs["prepare"]["steps"]))

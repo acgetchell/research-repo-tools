@@ -66,8 +66,9 @@ workflows together. See the [runtime policy contract](runtime-policy-api.md).
 The read-only job waits for the exact main-push workflow before planning the
 draft. Its explicit 241 polls at 30-second intervals allow two hours of retry
 delay, plus provider request time. The 150-minute job limit leaves 30 minutes
-for bootstrap, requests, verification and handoff upload. The writer retains a
-separate 30-minute budget. Neither waiting nor verification rebuilds source or
+for bootstrap, requests, verification and handoff upload. The writer has a
+45-minute job budget and a 20-minute draft preparation step, allowing time for
+runtime setup and journal upload. Neither waiting nor verification rebuilds source or
 reacquires benchmarks. Failed or mismatched runs stop; the subsequent planner
 still authenticates the artifacts and rechecks the original source.
 
@@ -111,6 +112,9 @@ after pre-effect checks pass. A rejected check before reservation leaves no
 partial directory. While the original execution remains active, retry with the
 same original handoff. A later run still requires original retained state.
 
+If verification failed before uploading a handoff, inspect the original run and
+confirm whether any writer ran for the tag. Preserve its logs for manual
+reconciliation. Only the first attempt can produce the authenticated handoff.
 If the writer's runtime installation failed before draft preparation started,
 preserve the attempt-one runtime and handoff artifact IDs and digests. Check the
 original job steps and repository audit history for any draft creation or
@@ -246,7 +250,8 @@ Render `cargo-ci.yml` and merge its jobs into the workflow named in
 feature selection and package recipe. The example calls `just ci-dependencies`
 to prepare and verify provenance for published tooling or verify a development
 pin, then `just release-package DIRECTORY` to produce the checked crate.
-Use the equivalent existing native CI commands for your repository. The read-only
+Use the equivalent existing native CI commands for your repository. Install the
+signed archive policy before enabling these jobs, including on pull requests. The read-only
 producer runs `release cargo-handoff` against that directory. An eligible main
 push emits `eligible=true` and the crate filename. Other runs and verified
 development pins emit `eligible=false` and leave the package output empty.
@@ -284,7 +289,10 @@ fetch job uses contents write to read the mutable draft by ID and authenticates
 the complete transfer on both sides of the download. The verify job has contents, checks and Actions read. At the exact tag
 commit it checks the retained acquisition and archive against the frozen
 acceptance and compares the staged crate to the independently signed CI bytes.
-A retry uses the same acquisition. The verifier reports elapsed time.
+The verifier reports elapsed time. If the original hosted retrieval or
+verification fails, preserve the staged transfer, acquisition and run ID for
+manual reconciliation. Review and publication require successful verification
+in that original attempt. `--recover-run` restores a lost dispatch response.
 
 The Cargo publisher separately packages the exact checkout on the pre-approval
 runner with `cargo publish --dry-run`. On the protected runner it repeats

@@ -8,6 +8,15 @@ from pathlib import Path
 __all__ = ["export_environment"]
 
 
+def _check_command_file(destination: Path) -> None:
+    if destination.is_symlink():
+        raise ValueError(f"environment command file must not be a symlink: {destination}")
+    if destination.exists() and not destination.is_file():
+        raise ValueError(f"environment command file must be a regular file: {destination}")
+    if not destination.parent.is_dir():
+        raise FileNotFoundError(f"environment command file needs an existing parent directory: {destination}")
+
+
 def export_environment(destination: Path, names: Sequence[str], *, environment: Mapping[str, str] | None = None) -> None:
     """Append LF-delimited UTF-8 assignments after validating the entire batch.
 
@@ -36,10 +45,7 @@ def export_environment(destination: Path, names: Sequence[str], *, environment: 
             raise ValueError(f"environment value is missing, empty, or contains NUL/CR/LF: {name}")
         lines.append(f"{name}={value}\n")
     payload = "".join(lines).encode("utf-8")
-    if destination.is_symlink():
-        raise ValueError(f"environment command file must not be a symlink: {destination}")
-    if destination.exists() and not destination.is_file():
-        raise ValueError(f"environment command file must be a regular file: {destination}")
+    _check_command_file(destination)
     with destination.open("a+b") as stream:
         if stream.seek(0, os.SEEK_END):
             stream.seek(-1, os.SEEK_END)

@@ -1115,7 +1115,7 @@ class TestMaintainerWorkflow(MaintainerWorkflowCase):
             managed = root / "managed installations"
             managed.mkdir()
             env = {
-                **os.environ,
+                **{key: value for key, value in os.environ.items() if not key.startswith("UV_")},
                 "PATH": os.pathsep.join((str(system_bin), os.environ["PATH"])),
                 "UV_PYTHON_DOWNLOADS": "never",
                 "UV_PYTHON_INSTALL_DIR": str(managed),

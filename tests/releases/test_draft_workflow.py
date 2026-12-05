@@ -3,8 +3,11 @@
 import contextlib
 import copy
 import io
+import json
 import os
 import shlex
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -21,7 +24,7 @@ from tests.releases.public_evidence_consumer import TestDraftWorkflowShell as Te
 SHA = "a" * 40
 
 
-def test_benchmark_dispatch_retains_the_original_receipt_before_bootstrap():
+def test_benchmark_dispatch_retains_the_original_receipt_before_bootstrap(tmp_path):
     jobs = yaml.safe_load(template("release-benchmarks.yml", owner="example", repository="package"))["jobs"]
     record, retain, checkout = jobs["runtime"]["steps"][:3]
     assert '"$GITHUB_EVENT_PATH"' in record["run"]
@@ -31,6 +34,22 @@ def test_benchmark_dispatch_retains_the_original_receipt_before_bootstrap():
     assert jobs["fetch"]["permissions"] == {"actions": "read", "contents": "write"}
     assert all("checkout@" not in step.get("uses", "") for step in jobs["fetch"]["steps"])
     assert all(permission == "read" for permission in jobs["verify"]["permissions"].values())
+    bash = shutil.which("bash") if os.name != "nt" else str(Path(shutil.which("sh") or "").with_name("bash.exe"))
+    assert bash is not None
+    inputs = {"tag": "v1.2.3", "transfer": "original", "digest": "a" * 64}
+    (tmp_path / "event.json").write_bytes(json.dumps({"inputs": inputs}).encode())
+    env = dict(os.environ, RELEASE_TAG=inputs["tag"], GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="1", GITHUB_EVENT_PATH="event.json", RUNNER_TEMP=".")
+    receipt = tmp_path / "benchmark-dispatch.json"
+    for workflow_ref in ("refs/heads/main", "refs/tags/v1.2.3"):
+        result = subprocess.run(
+            [bash, "-eu"], input=record["run"].encode(), cwd=tmp_path, env=env | {"GITHUB_REF": workflow_ref}, capture_output=True, timeout=30
+        )
+        if workflow_ref == "refs/heads/main":
+            assert result.returncode != 0 and b"Select the release tag" in result.stderr
+            assert not receipt.exists()
+        else:
+            assert result.returncode == 0, result.stderr
+            assert json.loads(receipt.read_bytes()) == {"run": "123", "attempt": "1", "inputs": inputs}
 
 
 def test_documented_receipt_policy_retrieves_the_example_target(tmp_path, monkeypatch):

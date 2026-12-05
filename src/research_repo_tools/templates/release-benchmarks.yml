@@ -26,9 +26,7 @@ concurrency:
 
 jobs:
   runtime:
-    if: >-
-      github.repository == '__OWNER__/__REPOSITORY__' && github.run_attempt == '1' &&
-      github.ref == format('refs/tags/{0}', inputs.tag)
+    if: github.repository == '__OWNER__/__REPOSITORY__' && github.run_attempt == '1'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -41,7 +39,13 @@ jobs:
       runtime-uv: ${{ steps.runtime.outputs.uv }}
     steps:
       - name: Record original benchmark dispatch inputs
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
         run: |
+          if [[ -z "$RELEASE_TAG" || "$GITHUB_REF" != "refs/tags/$RELEASE_TAG" ]]; then
+            echo 'Select the release tag as the workflow ref and enter the same tag as the dispatch input.' >&2
+            exit 1
+          fi
           jq --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
             '{run: $run, attempt: $attempt, inputs}' "$GITHUB_EVENT_PATH" > "$RUNNER_TEMP/benchmark-dispatch.json"
       - name: Retain original benchmark dispatch inputs
