@@ -1623,7 +1623,7 @@ class TestEvidenceInterfaces(unittest.TestCase):
         self.assertEqual(self.output.read_bytes(), b"original")
 
     def test_normal_and_quiet_just_produce_the_same_file_based_identity(self):
-        import shlex
+        from tests.fixture_environment import justfile_with_uv_launcher
 
         just = shutil.which("just")
         self.assertIsNotNone(just, "Just is a required fixture prerequisite")
@@ -1642,10 +1642,7 @@ class TestEvidenceInterfaces(unittest.TestCase):
             encoding="utf-8",
             newline="\n",
         )
-        justfile = template("justfile").replace(
-            'exec uv "$@"',
-            f'{shlex.quote(Path(sys.executable).as_posix())} driver.py "$@"',
-        )
+        justfile = justfile_with_uv_launcher(template("justfile"), sys.executable, str(driver))
         (self.root / "justfile").write_text(justfile, encoding="utf-8", newline="\n")
         records = []
         for quiet in (False, True):

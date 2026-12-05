@@ -8,8 +8,12 @@ from pathlib import Path
 
 
 def justfile_with_uv_launcher(source: str, python: str, launcher: str) -> str:
-    """Substitute the fixture launcher in shell recipe bodies, preserving Just expressions."""
-    command = shlex.join([python, "-I", "-X", "utf8", launcher, "run"])
+    """Observe uv arguments at the shell and native release-command boundaries."""
+    probe = [python, "-I", "-X", "utf8", launcher]
+    command = shlex.join([*probe, "run"])
+    native = 'command = ["uv", *arguments]'
+    assert source.count(native) == 1, "expected the template's native release command"
+    source = source.replace(native, f"command = {probe!r} + arguments")
     return "".join(line.replace("uv run", command) if line.startswith("    ") else line for line in source.splitlines(keepends=True))
 
 
