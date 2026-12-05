@@ -8,13 +8,24 @@ from collections.abc import Mapping
 from pathlib import Path
 
 
+def _windows_workflow_bash() -> str | None:
+    """Search the Git for Windows bin and usr/bin layouts on PATH."""
+    for entry in os.get_exec_path():
+        directory = Path(entry)
+        if not directory.is_absolute() or directory.name.casefold() != "bin":
+            continue
+        root = directory.parent
+        if root.name.casefold() == "usr":
+            root = root.parent
+        bash = directory / "bash.exe"
+        if bash.is_file() and (root / "cmd" / "git.exe").is_file():
+            return str(bash)
+    return None
+
+
 def workflow_bash() -> str:
     """Find the Bash and jq used to execute release workflow steps in tests."""
-    bash = shutil.which("bash")
-    if os.name == "nt":
-        # Use Git for Windows Bash, excluding the WSL launcher.
-        sh = shutil.which("sh")
-        bash = str(Path(sh).with_name("bash.exe")) if sh else None
+    bash = _windows_workflow_bash() if os.name == "nt" else shutil.which("bash")
     assert bash is not None and Path(bash).is_file(), "Install Bash (Git for Windows on Windows); see CONTRIBUTING.md."
     assert shutil.which("jq") is not None, "Install jq and add it to PATH; see CONTRIBUTING.md."
     return bash

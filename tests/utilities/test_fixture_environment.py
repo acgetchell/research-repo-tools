@@ -10,7 +10,25 @@ from unittest.mock import patch
 
 import pytest
 
-from tests.fixture_environment import git_environment
+from tests.fixture_environment import _windows_workflow_bash, git_environment
+
+
+@pytest.mark.parametrize("shell_dir", ("bin", "usr/bin"))
+def test_windows_workflow_bash_finds_git_after_other_shells(tmp_path, monkeypatch, shell_dir):
+    wsl = tmp_path / "Windows" / "System32"
+    other = tmp_path / "other" / "bin"
+    git = tmp_path / "Portable Git"
+    for directory in (wsl, other, git / shell_dir, git / "cmd"):
+        directory.mkdir(parents=True)
+    (wsl / "bash.exe").touch()
+    (other / "sh.exe").touch()
+    (other / "bash.exe").touch()
+    monkeypatch.setenv("PATH", os.pathsep.join(map(str, (wsl, other, git / shell_dir))))
+    assert _windows_workflow_bash() is None
+    (git / "cmd" / "git.exe").touch()
+    bash = git / shell_dir / "bash.exe"
+    bash.touch()
+    assert _windows_workflow_bash() == str(bash)
 
 
 @pytest.mark.parametrize(
