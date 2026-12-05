@@ -269,6 +269,15 @@ benchmark-workflow = "release-benchmarks.yml"
 benchmark-asset = "{package}-{version}-benchmarks.tar.gz"
 ```
 
+During staging, RRT checks the policy against the acquisition owner's saved
+Step 1 digest and the acceptance against the original signed evidence. The
+independently reviewed transfer digest pins the resulting files for dispatch.
+
+Dispatch publishes the staged crate, benchmark archive, policy and acceptance
+as a GitHub Actions artifact for 30 days. Anyone with access to download the
+repository's Actions artifacts can read those files while the release is still
+a draft. Use this template for candidates approved for that audience.
+
 After staging, run `just release-benchmarks "$TAG"`. The first job retains the
 original dispatch receipt before checkout and runtime setup. The checkout-free
 fetch job uses contents write to read the mutable draft by ID and authenticates
