@@ -239,8 +239,13 @@ policy files. Both `just release-evidence` and the tag guard use `native-policy`
 The benchmark workflow receives the reviewed tag, staging transfer and digest. For package `example` at `v1.2.3`,
 the sample stages `example-1.2.3-benchmarks.tar.gz`. Use `{tag}` to include the leading `v` in the filename.
 The example shows the default verifier job and step display names. Set them to the names used by the released workflow if they differ.
-The job must verify the staged archive for the dispatched tag and transfer. The workflow must also
-[retain its original dispatch inputs](REUSING_BENCHMARKS.md#recover-a-lost-benchmark-dispatch-response).
+Render the shipped `release-benchmarks.yml` workflow from the installed package.
+Its checkout-free `release workflow receive-benchmark` command retrieves the complete
+reviewed inventory by immutable asset ID. Its read-only `release workflow check-benchmark`
+command compares the staged crate to the signed CI artifact and verifies the original
+benchmark acquisition against the frozen acceptance at the tagged checkout.
+Fresh Cargo packaging and byte comparison run separately before and after registry approval.
+The workflow [retains its original dispatch inputs before checkout and runtime setup](REUSING_BENCHMARKS.md#recover-a-lost-benchmark-dispatch-response).
 
 For configured benchmark releases, use `just release-review TAG` and `just release-publish TAG`.
 Review checks that the original run, job and verification step succeeded on attempt 1 and authenticates the retained inputs against the exact transfer.

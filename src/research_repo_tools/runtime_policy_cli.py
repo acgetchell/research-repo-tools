@@ -20,6 +20,9 @@ def add_commands(release) -> None:
     command.add_argument("--project", type=Path, required=True)
     command.add_argument("--output", type=Path, required=True)
     command.add_argument("--build-store", type=Path)
+    command.add_argument(
+        "--consumer", action="store_true", help="record only the published RRT runtime closure from the consumer lock and source-build receipts"
+    )
     command = commands.add_parser("requirements", help="export hash requirements from an independently pinned runtime policy")
     command.add_argument("--policy", type=Path, required=True)
     command.add_argument("--sha256", required=True)
@@ -46,7 +49,9 @@ def run(args: argparse.Namespace, settings: Config) -> int:
     if args.operation == "resolve":
         print(resolve_runtime(path(args.directory), tuple(args.require)))
     elif args.operation == "record":
-        policy = record_runtime_policy(path(args.project), path(args.output), build_directory=None if args.build_store is None else path(args.build_store))
+        policy = record_runtime_policy(
+            path(args.project), path(args.output), build_directory=None if args.build_store is None else path(args.build_store), consumer=args.consumer
+        )
         print(f"Recorded runtime policy SHA-256: {policy.digest}")
     else:
         policy_path = path(args.policy)

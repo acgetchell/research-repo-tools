@@ -310,5 +310,4 @@ update-version tag *args:
 # Run actionlint and zizmor with authenticated online audits when available.
 workflow-check:
     uv run --locked actionlint
-    uv run --locked actionlint src/research_repo_tools/templates/publish-crates.yml src/research_repo_tools/templates/publish-python.yml src/research_repo_tools/templates/verify-release-crates.yml src/research_repo_tools/templates/verify-release-python.yml src/research_repo_tools/templates/zizmor.yml
-    uv run --locked research-repo-tools zizmor check .github src/research_repo_tools/templates/publish-crates.yml src/research_repo_tools/templates/publish-python.yml src/research_repo_tools/templates/verify-release-crates.yml src/research_repo_tools/templates/verify-release-python.yml src/research_repo_tools/templates/zizmor.yml
+    uv run --locked python scripts/check_workflow_templates.py

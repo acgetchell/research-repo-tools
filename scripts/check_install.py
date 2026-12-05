@@ -535,7 +535,6 @@ def check(dist: Path, *, changelog_only: bool = False) -> None:
             ):
                 run_consumer_suite(python, [str(copy_suite(suite))], cwd=consumer, env=local_env)
             evidence_suite = copy_suite("releases/public_evidence_consumer.py")
-            (evidence_suite.parent / "PREPARING_DRAFTS.md").write_bytes((ROOT / "docs/PREPARING_DRAFTS.md").read_bytes())
             receipts_suite = copy_suite("releases/public_receipts_consumer.py")
             run_consumer_suite(python, [str(receipts_suite)], cwd=consumer, env=local_env)
             run_consumer_suite(python, [str(evidence_suite)], cwd=consumer, env=local_env)

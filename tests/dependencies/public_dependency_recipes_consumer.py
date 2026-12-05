@@ -31,12 +31,29 @@ class TestDependencyRecipes(unittest.TestCase):
         )
         update, *_, status = (shlex.split(line) for line in result.stderr.splitlines())
         self.assertEqual(update[:6], [python, "-I", "-X", "utf8", launcher, "run"])
-        variable, _, value = status[0].partition("=")
-        self.assertEqual(variable, "VIRTUAL_ENV")
+        self.assertEqual(status[:3], ["just", "release-run", "_release-command"])
+        value = status[3]
         self.assertTrue(Path(value).is_absolute())
         self.assertEqual(Path(value).parent.name, ".controllers")
-        self.assertEqual(status[1:7], ["uv", "run", "--locked", "--active", "--only-group", "tooling"])
+        self.assertEqual(status[4:9], ["run", "--locked", "--active", "--only-group", "tooling"])
         self.assertEqual(status[-4:], ["release", "workflow", "status", "$@"])
+
+        # Run the private recipe with a probe in place of uv to observe the actual environment and argv.
+        with tempfile.TemporaryDirectory(prefix="controller quoting ") as directory:
+            root = Path(directory)
+            probe = root / "observe.py"
+            probe.write_bytes(b'import json, os, sys\nprint(json.dumps([os.environ["VIRTUAL_ENV"], *sys.argv[1:]]))\n')
+            recipe = template("justfile").replace('exec uv "$@"', shlex.join([sys.executable, "-I", "-X", "utf8", str(probe)]) + ' "$@"')
+            (root / "justfile").write_bytes(recipe.encode())
+            result = subprocess.run(
+                [resolve_executable("just"), "_release-command", value, python, launcher, ""],
+                cwd=root,
+                capture_output=True,
+                encoding="utf-8",
+                check=True,
+                timeout=30,
+            )
+            self.assertEqual(json.loads(result.stdout), [value, python, launcher, ""])
 
     def test_audit_security_and_updates_preserve_explicit_scope_and_failure_status(self):
         with tempfile.TemporaryDirectory(prefix="audit recipes café ") as directory:

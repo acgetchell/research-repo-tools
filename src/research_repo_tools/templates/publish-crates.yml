@@ -9,7 +9,7 @@
 # tooling package plus runner Git/gh. Packaging/upload selects minimal pinned
 # Rust/Cargo, without contributor tools, extra components or cross targets.
 # Provision your crate's compiler/linker and native libraries before packaging.
-# Publish jobs require published wheels for the locked tooling group.
+# Render with the templates command to embed the authenticated runtime handoff.
 # Measure cold bootstrap, configured source builds, Cargo fetch and package
 # verification when adopting this template to set the job budgets.
 name: Publish to crates.io
@@ -51,6 +51,10 @@ jobs:
       actions: read
     outputs:
       attempt: ${{ github.run_attempt }}
+      runtime-id: ${{ steps.runtime-artifact.outputs.artifact-id }}
+      runtime-digest: ${{ steps.runtime-artifact.outputs.artifact-digest }}
+      runtime-policy: ${{ steps.runtime.outputs.digest }}
+      runtime-uv: ${{ steps.runtime.outputs.uv }}
     steps:
       - name: Record original dispatch inputs
         run: |
@@ -68,9 +72,10 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version-file: pyproject.toml
+          enable-cache: false
       - name: Bootstrap the exact locked tooling package
         run: uv sync --locked --managed-python --only-group tooling
       - name: Prepare configured Python source-build receipts
@@ -89,10 +94,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: uv run --locked --no-sync research-repo-tools toolchain run --tool cargo -- research-repo-tools release workflow check-dispatch --target-dir "$RUNNER_TEMP/candidate"
+      - run: __RECORD_RUNTIME__
 
   publish:
     if: github.event_name == 'workflow_dispatch'
     needs: verify
+    env:
+      HANDOFF_PREFIX: release-runtime
+      HANDOFF_ATTEMPT: ${{ needs.verify.outputs.attempt }}
+      HANDOFF_ID: ${{ needs.verify.outputs.runtime-id }}
+      HANDOFF_DIGEST: ${{ needs.verify.outputs.runtime-digest }}
+      RUNTIME_DIGEST: ${{ needs.verify.outputs.runtime-policy }}
+      RUNTIME_UV: ${{ needs.verify.outputs.runtime-uv }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     environment: crates-io # Register this exact workflow filename and environment.
@@ -112,17 +125,10 @@ jobs:
           fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-        with:
-          version-file: pyproject.toml
-      - name: Bootstrap the external verifier from locked wheel hashes
-        run: |
-          uv export --locked --only-group tooling --no-emit-project --no-emit-workspace --format requirements-txt --output-file "$RUNNER_TEMP/tooling.txt"
-          uv venv --managed-python "$RUNNER_TEMP/release-tools"
-          uv pip install --no-config --no-cache --require-hashes --only-binary :all: --python "$RUNNER_TEMP/release-tools/bin/python" -r "$RUNNER_TEMP/tooling.txt"
-          echo "$RUNNER_TEMP/release-tools/bin" >> "$GITHUB_PATH"
+      - run: __INSTALL_RUNTIME__
       - name: Select the configured Cargo manifest and package
         run: research-repo-tools release cargo-target --github-env "$GITHUB_ENV"
       - name: Install only pinned Rust and Cargo

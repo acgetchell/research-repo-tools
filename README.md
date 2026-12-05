@@ -184,11 +184,30 @@ just templates RELEASING.md
 just templates RECOVERING_RELEASES.md
 ```
 
+The shipped Justfile reads the exact `[tool.uv].required-version` from your manifest.
+Replace a local uv launcher with the shipped `release-run` and its private helper.
+Keep using `just tag "$TAG"` and the regular release recipes. For a consumer-specific
+recipe use `just release-run RECIPE ...`. The launcher selects the pinned uv for
+that invocation and preserves the release controller's external environment and managed Cargo.
+
 Configure the native evidence and original draft receipt policies for your repository. Registry publication requires signed native evidence.
 Install the matching `verify-release-python.yml` or `verify-release-crates.yml` template as `.github/workflows/verify-release.yml`.
 For registry publication, install the matching publisher template as `.github/workflows/publish.yml` for PyPI or
 `.github/workflows/publish-crates.yml` for crates.io. Configure its protected deployment
 environment and registry trusted publisher before preparing a release.
+
+For signed Cargo releases, render the CI handoff and release workflows from the
+installed pin. The template command expands the shared runtime and artifact checks.
+Merge the jobs from `cargo-ci.yml` into your existing native CI. The
+[adoption guide][cargo-release-adoption]
+lists the consumer-owned gates, policy declarations and job permissions.
+
+```sh
+just templates cargo-ci.yml --owner OWNER --repository REPO
+just templates prepare-draft.yml --owner OWNER --repository REPO --output .github/workflows/prepare-draft.yml
+just templates release-benchmarks.yml --owner OWNER --repository REPO --output .github/workflows/release-benchmarks.yml
+just templates publish-crates.yml --owner OWNER --repository REPO --output .github/workflows/publish-crates.yml
+```
 
 After the release PR merges, `just release-evidence` saves the verified original CI artifacts
 before tagging. After the explicit tag push, `just release-stage` records the draft and its
@@ -231,6 +250,7 @@ BSD-3-Clause. See [LICENSE][license].
 [audit-badge]: https://github.com/acgetchell/research-repo-tools/actions/workflows/audit.yml/badge.svg?branch=main
 [audit-workflow]: https://github.com/acgetchell/research-repo-tools/actions/workflows/audit.yml
 [candidate-guide]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/REUSING_BENCHMARKS.md
+[cargo-release-adoption]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/PREPARING_DRAFTS.md#signed-cargo-and-staged-benchmarks
 [changelog]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/GENERATING_CHANGELOGS.md
 [changelog-history]: https://github.com/acgetchell/research-repo-tools/blob/main/CHANGELOG.md
 [checks-guide]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/RUNNING_CHECKS.md

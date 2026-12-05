@@ -11,6 +11,7 @@ import pytest
 import yaml
 
 from research_repo_tools import cli, release_interfaces, release_validation
+from research_repo_tools.changelog import template
 from research_repo_tools.release_assets import ReleaseTarget, parse_release_target
 from research_repo_tools.release_receipts import TagSource, retrieve_draft_receipt
 from tests.fixtures.receipts import Provider
@@ -20,10 +21,22 @@ from tests.releases.public_evidence_consumer import TestDraftWorkflowShell as Te
 SHA = "a" * 40
 
 
+def test_benchmark_dispatch_retains_the_original_receipt_before_bootstrap():
+    jobs = yaml.safe_load(template("release-benchmarks.yml", owner="example", repository="package"))["jobs"]
+    record, retain, checkout = jobs["runtime"]["steps"][:3]
+    assert '"$GITHUB_EVENT_PATH"' in record["run"]
+    assert retain["uses"].startswith("actions/upload-artifact@")
+    assert retain["with"]["name"] == "benchmark-dispatch-${{ github.run_id }}-${{ github.run_attempt }}"
+    assert checkout["uses"].startswith("actions/checkout@")
+    assert jobs["fetch"]["permissions"] == {"actions": "read", "contents": "write"}
+    assert all("checkout@" not in step.get("uses", "") for step in jobs["fetch"]["steps"])
+    assert all(permission == "read" for permission in jobs["verify"]["permissions"].values())
+
+
 def test_documented_receipt_policy_retrieves_the_example_target(tmp_path, monkeypatch):
     guide = Path(__file__).resolve().parents[2] / "docs/PREPARING_DRAFTS.md"
     text = guide.read_text(encoding="utf-8")
-    source = text.split("```yaml\n", 1)[1].split("\n```", 1)[0]
+    source = template("prepare-draft.yml", owner="example", repository="package")
     document = text.split("```toml\n", 1)[1].split("\n```", 1)[0]
     configuration = tmp_path / "receipt.toml"
     configuration.write_text(document.replace("OWNER/REPO", "example/package"), encoding="utf-8", newline="\n")
@@ -57,10 +70,11 @@ def authenticated_draft():
     ),
 )
 def test_documented_writer_requires_original_handoff_and_first_tag_intent(authenticated_draft, monkeypatch, scenario):
-    guide = Path(__file__).resolve().parents[2] / "docs/PREPARING_DRAFTS.md"
-    source = guide.read_text(encoding="utf-8").split("```yaml\n", 1)[1].split("\n```", 1)[0]
+    source = template("prepare-draft.yml", owner="example", repository="package")
     workflow = yaml.safe_load(source)
-    command = workflow["jobs"]["prepare"]["steps"][1]["run"]
+    command = next(
+        step["run"] for step in workflow["jobs"]["prepare"]["steps"] if step.get("name") == "Authenticate inert handoff and prepare unpublished draft"
+    )
     provider = authenticated_draft.provider
     monkeypatch.chdir(authenticated_draft.writer)
     policy_file = authenticated_draft.writer / "handoff-policy.toml"

@@ -598,6 +598,7 @@ def _verify_candidate_release(
     publication_receipt: bytes | None = None,
     publication_sha256: str | None = None,
     expected: bytes | None = None,
+    staged_crate_sha256: str | None = None,
     reproduced_archive: Path | None = None,
     reproduced_tools: Mapping[str, str] | None = None,
     limits: ArchiveLimits = ArchiveLimits(),
@@ -637,12 +638,18 @@ def _verify_candidate_release(
         return None
 
     published_id = verify_history()
+
+    def compare_staged(signed: bytes) -> None:
+        if sha256(signed) != staged_crate_sha256:
+            raise ValueError("staged Cargo archive differs from the independently signed native artifact")
+
     native = verify_release_evidence(
         native_policy,
         policy.tag.removeprefix("v"),
         commit,
         read,
         expected=deterministic_json(pinned["native"]) if pinned else None,
+        collect_crate=compare_staged if staged_crate_sha256 is not None else None,
         reproduced_archive=reproduced_archive,
         reproduced_tools=reproduced_tools,
     )

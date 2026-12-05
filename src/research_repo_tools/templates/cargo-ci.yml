@@ -1,0 +1,122 @@
+# Merge these jobs into the CI workflow selected by the consumer's evidence policy.
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  release-package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      eligible: ${{ steps.producer.outputs.eligible }}
+      package: ${{ steps.producer.outputs.package }}
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      artifact-digest: ${{ steps.upload.outputs.artifact-digest }}
+      attempt: ${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version-file: pyproject.toml
+          enable-cache: false
+      - name: Verify default and exact Cargo packages
+        run: |
+          uv sync --locked --managed-python --only-group tooling
+          uv run --locked --no-sync research-repo-tools toolchain sync --tool cargo
+          uv run --locked --no-sync research-repo-tools toolchain run --tool cargo -- just ci-dependencies
+          uv run --locked --no-sync research-repo-tools toolchain run --tool cargo -- just release-package "$RUNNER_TEMP/validated"
+      - name: Prepare signing inputs from the validated package
+        id: producer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          uv run --isolated --locked --only-group tooling research-repo-tools toolchain run --tool cargo --
+          research-repo-tools release cargo-handoff --directory "$RUNNER_TEMP/validated"
+          --output "$RUNNER_TEMP/cargo-producer" --github-output "$GITHUB_OUTPUT"
+      - name: Retain original package and validation manifest
+        if: steps.producer.outputs.eligible == 'true'
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cargo-producer-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/cargo-producer/
+          if-no-files-found: error
+          retention-days: 30
+
+  release-evidence:
+    # Include the consumer's required native CI jobs in needs.
+    needs: release-package
+    if: >-
+      needs.release-package.outputs.eligible == 'true' && github.repository == '__OWNER__/__REPOSITORY__' &&
+      github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+      attestations: write
+      id-token: write
+    env:
+      HANDOFF_PREFIX: cargo-producer
+      HANDOFF_ATTEMPT: ${{ needs.release-package.outputs.attempt }}
+      HANDOFF_ID: ${{ needs.release-package.outputs.artifact-id }}
+      HANDOFF_DIGEST: ${{ needs.release-package.outputs.artifact-digest }}
+      PACKAGE_NAME: ${{ needs.release-package.outputs.package }}
+    steps:
+      - name: Require the verified package producer
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          __AUTHENTICATE_ARTIFACT__
+      - name: Download the verified package artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ env.HANDOFF_ID }}
+          path: ${{ runner.temp }}/cargo-producer
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Capture successful native validation identities
+        working-directory: ${{ runner.temp }}/cargo-producer
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          __AUTHENTICATE_ARTIFACT__
+          shopt -s dotglob nullglob
+          files=(*)
+          [[ ${#files[@]} == 2 && "$PACKAGE_NAME" =~ ^[A-Za-z][A-Za-z0-9_-]*-[0-9]+\.[0-9]+\.[0-9]+\.crate$ ]] || exit 1
+          [[ -f validation.json && ! -L validation.json && -f "$PACKAGE_NAME" && ! -L "$PACKAGE_NAME" ]] || exit 1
+          checksum=$(sha256sum "$PACKAGE_NAME" | cut -d' ' -f1)
+          jq -e --arg checksum "$checksum" --arg workflow "$workflow" '
+            .policy.repository == env.GITHUB_REPOSITORY and .archive.file == env.PACKAGE_NAME and .archive.sha256 == $checksum and
+            (.package.name + "-" + .package.version + ".crate") == env.PACKAGE_NAME and
+            (.run | (.id|tostring) == env.GITHUB_RUN_ID and (.run_attempt|tostring) == env.HANDOFF_ATTEMPT and
+            .head_sha == env.GITHUB_SHA and .event == "push" and .head_branch == "main" and .path == $workflow and
+            (.repository_id|tostring) == env.GITHUB_REPOSITORY_ID and .head_repository_id == .repository_id)' validation.json >/dev/null
+      - name: Sign original main validation evidence
+        id: sign
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/cargo-producer/validation.json
+          create-storage-record: false
+      - name: Retain the original signature
+        env:
+          BUNDLE: ${{ steps.sign.outputs.bundle-path }}
+        run: cp "$BUNDLE" "$RUNNER_TEMP/cargo-producer/validation.sigstore.json"
+      - name: Upload signed validation evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/cargo-producer/
+          if-no-files-found: error
+          retention-days: 30

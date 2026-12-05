@@ -1089,6 +1089,33 @@ class TestMaintainerWorkflow(MaintainerWorkflowCase):
             with self.subTest(cargo=cargo), tempfile.TemporaryDirectory() as work:
                 self.exercise(Path(work).resolve(), cargo=cargo, github_only=True)
 
+    def test_exact_uv_launcher_forwards_arguments_and_exit_status_without_upgrading_the_shell(self):
+        from research_repo_tools.changelog import template
+
+        with tempfile.TemporaryDirectory(prefix="release launcher ") as temporary:
+            root = Path(temporary).resolve()
+            probe = (
+                "import json, sys\nfrom pathlib import Path\ndef main():\n"
+                "    Path('received.json').write_bytes(json.dumps(sys.argv[1:]).encode())\n    return 37\n"
+            )
+            (root / "uv-0.0.1-py3-none-any.whl").write_bytes(
+                fixture_wheel("uv", "0.0.1", "py3-none-any", module=probe.encode(), entry_points="[console_scripts]\nuv = uv:main\n")
+            )
+            (root / "justfile").write_bytes((template("justfile") + '\nprobe +args:\n    uv "$@"\n').encode())
+            manifest = root / "pyproject.toml"
+            arguments = ["two words", 'literal"quote', "single'quote", ""]
+            env = {**os.environ, "UV_NO_INDEX": "1", "UV_FIND_LINKS": root.as_uri(), "UV_CACHE_DIR": str(root / "cache")}
+            for pin, expected in (('required-version="==0.0.1"', 37), ('required-version=">=0.0.1"', 1), ("", 1)):
+                manifest.write_bytes(f"[tool.uv]\n{pin}\n".encode())
+                result = subprocess.run(["just", "release-run", "probe", *arguments], cwd=root, env=env, capture_output=True, timeout=60)
+                self.assertEqual(result.returncode, expected, result.stderr)
+                if expected == 37:
+                    self.assertEqual(json.loads((root / "received.json").read_bytes()), arguments)
+                    (root / "received.json").unlink()
+                else:
+                    self.assertIn(b"release-run requires", result.stderr)
+                    self.assertFalse((root / "received.json").exists())
+
     def test_staging_controller_resumes_the_original_journal_across_processes(self):
         from research_repo_tools.changelog import template
 
@@ -1104,7 +1131,7 @@ class TestMaintainerWorkflow(MaintainerWorkflowCase):
                 launcher.mkdir()
                 (launcher / "pyproject.toml").write_bytes(
                     f'[project]\nname="launcher"\nversion="1"\nrequires-python=">=3.15"\n[dependency-groups]\ntooling=["{TOOL}=={VERSION}"]\n'
-                    '[tool.uv]\nno-index=true\nfind-links=[".."]\n'.encode()
+                    f'[tool.uv]\nrequired-version="=={command(launcher, "uv", "--version").split()[1]}"\nno-index=true\nfind-links=[".."]\n'.encode()
                 )
                 command(launcher, "uv", "lock", "--offline", "--python", sys.executable)
                 # Keep the template's uv and Python invocation. Supply the provider fixtures at its module entry point.

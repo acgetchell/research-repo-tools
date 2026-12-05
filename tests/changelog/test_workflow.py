@@ -191,7 +191,7 @@ def test_changelog_recipes_expose_the_common_command_surface(tmp_path: Path, con
     ]
     for arguments, expected in commands:
         result = run_safe_command("just", ["--justfile", str(justfile), "--dry-run", *arguments], cwd=tmp_path)
-        if consumer_template and arguments[0] == "tag":
+        if consumer_template and arguments[0] in {"tag", "tag-preview"}:
             assert ".controllers" in result.stderr
             assert "--locked --active --only-group tooling --no-build" in result.stderr
             assert 'python -I -m research_repo_tools changelog tag "$@"' in result.stderr

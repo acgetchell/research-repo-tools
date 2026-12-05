@@ -1,7 +1,7 @@
 # Preparing an unpublished release draft
 
-Use the same exact published version in the planning and authenticated-writer
-jobs. The tested example pins [research-repo-tools 0.3.1](https://pypi.org/project/research-repo-tools/0.3.1/).
+Pin the published supplier in the consumer tooling group. The planner records and
+tests its minimal runtime from the reviewed lock for the checkout-free writer.
 Test both jobs in the consumer before adopting the workflow.
 
 The [public contract](release-evidence-api.md#draft-preparation) composes retained
@@ -40,153 +40,25 @@ release tracker.
 
 ## Read-only verification and an isolated writer
 
-The following consumer workflow example has a source-observing read-only job
-and a writer with no checkout. Adapt the evidence policy and protected workflow
-identity through normal review. Use an exact verified supplying package pin in
-both jobs. The job containing write credentials must run trusted workflow code;
-do not load a writer script, executable module, uv project or dependency lock
-from the handoff or tagged checkout.
+The planner peels the local tag, checks main ancestry, observes the clean source
+and package, verifies the retained selection and freezes the changelog notes.
+Configure the consumer publishing policy with its repository, package and required
+check names and app IDs. The writer authenticates both the runtime bundle and the
+inert source handoff by artifact ID, ZIP digest, repository, commit, workflow, run
+and attempt. It independently revalidates the selected native evidence.
 
-The read-only job independently peels the local tag, requires main ancestry,
-observes the clean source/package, verifies the retained selection, and generates
-notes using the installed runtime. The handoff contains only declarative
-source/check assertions, policy, selection and note bytes. Configure the observed project’s publishing policy with its
-repository, package and exact required check names/app IDs. Replace OWNER/REPO
-in the trusted writer policy below; keep that policy in reviewed workflow code.
-The writer authenticates its immutable artifact ID and original ZIP digest against trusted job outputs, then binds its provider run and
-attempt-specific name before extraction. The native evidence selection inside
-that handoff has its own exact main-push run/attempt, signer and artifact, which
-the preparation API revalidates live.
+Render the workflow from the installed release. Supply your repository identity
+when rendering and review the resulting workflow before enabling it.
 
-```yaml
-name: Prepare GitHub release draft
-on:
-  push:
-    tags: ["v*"]
-permissions:
-  contents: read
-  actions: read
-concurrency:
-  group: release-writer-${{ github.ref }}
-  cancel-in-progress: false
-jobs:
-  verify:
-    runs-on: ubuntu-24.04
-    # Two hours for producer validation, plus runtime setup and verification.
-    timeout-minutes: 150
-    outputs:
-      commit: ${{ steps.source.outputs.commit }}
-      artifact: ${{ steps.handoff.outputs.artifact-id }}
-      digest: ${{ steps.handoff.outputs.artifact-digest }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-        with:
-          version: "0.13.9"
-          enable-cache: false
-      - name: Assert source and verify original signed evidence
-        id: source
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.ref_name }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          commit=$(git --no-pager rev-parse "$GITHUB_REF^{commit}")
-          mkdir "$RUNNER_TEMP/handoff"
-          uv run --no-config --no-project --isolated --no-cache --python 3.15 \
-            --with research-repo-tools==0.3.1 python -I -m research_repo_tools \
-            --root "$GITHUB_WORKSPACE" release evidence wait tooling/release-evidence.toml \
-            --commit "$commit" --attempts 241 --interval 30
-          uv run --no-config --no-project --isolated --no-cache --python 3.15 \
-            --with research-repo-tools==0.3.1 python -I -m research_repo_tools \
-            --root "$GITHUB_WORKSPACE" release assets plan tooling/release-evidence.toml \
-            --repository "$GITHUB_REPOSITORY" --event "$GITHUB_EVENT_NAME" \
-            --tag "$RELEASE_TAG" --commit "$commit" \
-            --output "$RUNNER_TEMP/handoff/handoff.json" --github-output "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        id: handoff
-        with:
-          name: draft-handoff-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/handoff/handoff.json
-          if-no-files-found: error
-          retention-days: 30
-  prepare:
-    needs: verify
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    permissions:
-      actions: read
-      contents: write
-    steps:
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-        with:
-          version: "0.13.9"
-          enable-cache: false
-      - name: Authenticate inert handoff and prepare unpublished draft
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.ref_name }}
-          RELEASE_COMMIT: ${{ needs.verify.outputs.commit }}
-          HANDOFF_ID: ${{ needs.verify.outputs.artifact }}
-          HANDOFF_SHA256: ${{ needs.verify.outputs.digest }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP"
-          cat >handoff-policy.toml <<'TOML'
-          schema = 1
-          repository = "OWNER/REPO"
-          workflow = ".github/workflows/prepare-draft.yml"
-          workflow-name = "Prepare GitHub release draft"
-          artifact-prefix = "draft-handoff"
-          [[jobs]]
-          name = "verify"
-          steps = ["Assert source and verify original signed evidence"]
-          runner-labels = ["ubuntu-24.04"]
-          TOML
-          uv run --no-config --no-project --isolated --no-cache --python 3.15 \
-            --with research-repo-tools==0.3.1 python -I -m research_repo_tools \
-            release assets prepare-authenticated handoff-policy.toml \
-            --repository "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG" --commit "$RELEASE_COMMIT" \
-            --run-id "$GITHUB_RUN_ID" --attempt 1 \
-            --artifact-id "$HANDOFF_ID" --artifact-sha256 "$HANDOFF_SHA256" \
-            --executing-run-id "$GITHUB_RUN_ID" --executing-attempt "$GITHUB_RUN_ATTEMPT" \
-            --output "$RUNNER_TEMP/draft-state" --approve
-      - name: Retain journal even after an unconfirmed creation
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: draft-receipt-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/draft-state/draft-receipt.json
-            ${{ runner.temp }}/draft-state/target.json
-          if-no-files-found: ignore
-          retention-days: 30
-      - name: Retain complete preparation state
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: draft-state-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/draft-state/*
-          if-no-files-found: ignore
-          retention-days: 30
+```sh
+just templates prepare-draft.yml --owner OWNER --repository REPO --output .github/workflows/prepare-draft.yml
 ```
 
-The writer invokes shared installed commands and never imports or executes the
-observed checkout. When upgrading, update every planner and writer pin together.
-
-Neither job installs the contributor tool catalog. Verification and extraction of
-existing changelog notes need the exact shared Python package and runner Git/gh;
-the writer needs that package and gh to authenticate inert evidence and create
-the draft. Neither phase compiles Cargo tools, regenerates the changelog with
-git-cliff, builds a package or synchronizes project Python groups. Later Cargo
-packaging/upload uses the [scoped publication template](../src/research_repo_tools/templates/publish-crates.yml)
-and retains consumer-owned native prerequisites. Attachment of already selected
-bytes uses the trusted installed release runtime, with no compiler requirement.
+The planner builds the declared Python source dependencies and tests the resulting
+wheel bundle on the same Python and platform as the writer. The writer installs
+those exact wheels offline in a fresh external environment. It uses runner Git
+and gh and has no checkout. Update the published tooling pin, lock and rendered
+workflows together. See the [runtime policy contract](runtime-policy-api.md).
 
 The read-only job waits for the exact main-push workflow before planning the
 draft. Its explicit 241 polls at 30-second intervals allow two hours of retry
@@ -356,6 +228,51 @@ still race creation. In particular, GitHub may create a missing tag at
 `target_commitish` if it disappears between the final GET and POST. Rechecks
 detect observable drift and preserve the journal;
 they cannot undo a release or guarantee an atomic remote snapshot.
+
+## Signed Cargo and staged benchmarks
+
+Render `cargo-ci.yml` and merge its jobs into the workflow named in
+`tooling/release-evidence.toml`. Keep the consumer's native validation matrix,
+feature selection and package recipe. The example calls `just ci-dependencies`
+to prepare and verify provenance for published tooling or verify a development
+pin, then `just release-package DIRECTORY` to produce the checked crate.
+Use the equivalent existing native CI commands for your repository. The read-only
+producer runs `release cargo-handoff` against that directory. An eligible main
+push emits `eligible=true` and the crate filename. Other runs and verified
+development pins emit `eligible=false` and leave the package output empty.
+
+Set `guarantee = "cargo-archive"`, the correct package and workspace path, and
+`artifact-prefix = "release-evidence"`. List the native checks under `[[jobs]]`.
+Include those jobs and `release-package` in the signer's `needs`. Configure
+`[signing-job]` with name `release-evidence` and the exact rendered step names
+`Capture successful native validation identities`, `Sign original main validation evidence`
+and `Upload signed validation evidence`. The signer needs Actions and contents
+read plus attestation and OIDC write. It downloads the authenticated producer
+artifact, checks the two files, and signs the manifest binding that crate.
+
+Render `release-benchmarks.yml` under `.github/workflows/` and declare the
+consumer's archive name in `tooling/release-workflow.toml`. For example:
+
+```toml
+schema = 1
+benchmark-workflow = "release-benchmarks.yml"
+benchmark-asset = "{package}-{version}-benchmarks.tar.gz"
+```
+
+After staging, run `just release-benchmarks "$TAG"`. The first job retains the
+original dispatch receipt before checkout and runtime setup. The checkout-free
+fetch job uses contents write to read the mutable draft by ID and authenticates
+the complete transfer on both sides of the download. The verify job has contents, checks and Actions read. At the exact tag
+commit it checks the retained acquisition and archive against the frozen
+acceptance and compares the staged crate to the independently signed CI bytes.
+A retry uses the same acquisition. The verifier reports elapsed time.
+
+The Cargo publisher separately packages the exact checkout on the pre-approval
+runner with `cargo publish --dry-run`. On the protected runner it repeats
+packaging with `cargo package --no-verify` and checks its digest before requesting
+registry credentials. Use the durations of those two Actions steps when sizing
+your release jobs. The mutable-draft job can reuse the signed package and the
+retained benchmark evidence without repeating either build or measurement.
 
 ## La-stack migration map
 

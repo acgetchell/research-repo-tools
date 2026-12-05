@@ -159,6 +159,120 @@ class TestEvidenceConsumer(unittest.TestCase):
             with self.subTest(labels=labels), self.assertRaisesRegex(ValueError, "linux.*hosted platform"):
                 release_validation.validate_jobs(VALIDATION, provider.run, provider.jobs)
 
+    def test_cargo_ci_handoff_signs_only_the_exact_producer_bytes(self):
+        from research_repo_tools import cargo_handoff
+
+        policy = replace(SOURCE, guarantee="cargo-archive")
+        provider = Provider(policy)
+        with tempfile.TemporaryDirectory(prefix="cargo CI package ") as directory:
+            work = Path(directory).resolve()
+            checkout = work / "checkout"
+            (checkout / "tooling").mkdir(parents=True)
+            (checkout / "Cargo.toml").write_bytes(b'[package]\nname="sample"\nversion="1.2.3"\n')
+            (checkout / "pyproject.toml").write_bytes(
+                b'[tool.research-repo-tools.publishing]\nregistry="crates-io"\npackage="sample"\nrepository="example/package"\n'
+                b'required-checks=[{name="native",app-id=1}]\n'
+                b'[tool.research-repo-tools.release]\npublished-dependencies=["research-repo-tools"]\n'
+            )
+            interface_policy(checkout / "tooling", policy).rename(checkout / "tooling/release-evidence.toml")
+            package = "sample-1.2.3.crate"
+            validated = work / "validated"
+            validated.mkdir()
+            payload = crate()
+            (validated / package).write_bytes(payload)
+            output = work / "handoff"
+            outputs = work / "outputs"
+            command = [
+                "--root",
+                str(checkout),
+                "release",
+                "cargo-handoff",
+                "--directory",
+                str(validated),
+                "--output",
+                str(output),
+                "--github-output",
+                str(outputs),
+            ]
+            env = dict(
+                os.environ,
+                GITHUB_REPOSITORY="example/package",
+                GITHUB_EVENT_NAME="push",
+                GITHUB_REF="refs/heads/main",
+                GITHUB_REF_NAME="main",
+                GITHUB_WORKFLOW_REF="example/package/.github/workflows/ci.yml@refs/heads/main",
+                GITHUB_RUN_ID="123",
+                GITHUB_RUN_ATTEMPT="2",
+                GITHUB_REPOSITORY_ID="7",
+                GITHUB_SHA=COMMIT,
+            )
+            with (
+                patch.dict(os.environ, env),
+                patch.object(cargo_handoff, "_tools", return_value=TOOLS),
+                patch("research_repo_tools.release_interfaces.require_release_checkout"),
+                patch.object(cargo_handoff, "api", side_effect=lambda endpoint, **kw: provider.read(endpoint)),
+                patch("research_repo_tools.dependency_provenance.check_release_dependencies") as published,
+            ):
+                with patch.object(cargo_handoff, "check_development_dependency", return_value=object()):
+                    self.assertEqual(cli.main(command), 0)
+                    self.assertEqual(outputs.read_bytes(), b"eligible=false\n")
+                    self.assertFalse(output.exists())
+                    published.assert_not_called()
+                outputs.unlink()
+                self.assertEqual(cli.main(command), 0)
+                self.assertEqual(published.call_args.kwargs["packages"], ("research-repo-tools",))
+                self.assertEqual(outputs.read_bytes(), b"eligible=true\npackage=sample-1.2.3.crate\n")
+                frozen = (output / "validation.json").read_bytes()
+                self.assertEqual((output / package).read_bytes(), payload)
+                self.assertEqual(json.loads(frozen)["archive"]["sha256"], hashlib.sha256(payload).hexdigest())
+                self.assertEqual(cli.main(command), 0)
+                self.assertEqual((output / "validation.json").read_bytes(), frozen)
+            steps = yaml.safe_load(template("cargo-ci.yml", owner="example", repository="package"))["jobs"]["release-evidence"]["steps"]
+            self.assertEqual(
+                [step["uses"].split("@")[0] for step in steps if "uses" in step], ["actions/download-artifact", "actions/attest", "actions/upload-artifact"]
+            )
+            self.assertEqual(steps[1]["with"]["digest-mismatch"], "error")
+            provider.retain(frozen, payload)
+            artifact = dict(provider.artifact, name="cargo-producer-123-2")
+            artifact_digest = artifact["digest"]
+            assert isinstance(artifact_digest, str)
+            env.update(
+                HANDOFF_ID="42",
+                HANDOFF_DIGEST=artifact_digest[7:],
+                HANDOFF_ATTEMPT="2",
+                HANDOFF_PREFIX="cargo-producer",
+                PACKAGE_NAME=package,
+                RESPONSE_DIR=work.as_posix(),
+            )
+            (work / "123.json").write_bytes(encode(provider.run))
+            (work / "42.json").write_bytes(encode(artifact))
+            shell = shutil.which("bash") if os.name != "nt" else str(Path(shutil.which("sh") or "").with_name("bash.exe"))
+            assert shell is not None
+            capture = steps[2]["run"]
+            prefix = 'gh() { cat "$RESPONSE_DIR/${2##*/}.json"; }\n'
+
+            def check(**changes):
+                return run_subprocess(
+                    [shell, "-euo", "pipefail"], input=(prefix + capture).encode(), cwd=output, env={**env, **changes}, capture_output=True, timeout=30
+                )
+
+            for _ in range(2):
+                result = check()
+                self.assertEqual(result.returncode, 0, result.stderr)
+            for changes in (
+                {"HANDOFF_ATTEMPT": "1"},
+                {"HANDOFF_DIGEST": "0" * 64},
+                {"GITHUB_RUN_ID": "124"},
+                {"GITHUB_SHA": "0" * 40},
+                {"GITHUB_WORKFLOW_REF": "example/package/.github/workflows/other.yml@refs/heads/main"},
+                {"PACKAGE_NAME": "other-1.2.3.crate"},
+                {"GITHUB_REPOSITORY": "example/other"},
+                {"GITHUB_EVENT_NAME": "pull_request"},
+            ):
+                self.assertNotEqual(check(**changes).returncode, 0, changes)
+            (output / package).write_bytes(payload + b"changed")
+            self.assertNotEqual(check().returncode, 0)
+
     def source(self):
         provider = Provider(SOURCE)
         manifest = create_evidence_manifest(SOURCE, "1.2.3", COMMIT, 123, 2, provider.read)
@@ -910,10 +1024,12 @@ class TestEvidenceInterfaces(unittest.TestCase):
             files[f"{info}/RECORD"] = "".join(f"{name},,\n" for name in (*files, f"{info}/RECORD"))
             for name, data in files.items():
                 package.writestr(name, data)
+        uv = resolve_executable("uv", cwd=root)
+        version = subprocess.check_output([uv, "--version"], cwd=root, timeout=30).decode().split()[1]
         project = root / "pyproject.toml"
         project.write_text(
             '[project]\nname="release-fixture"\nversion="0.1.0"\nrequires-python=">=3.15"\n[dependency-groups]\ntooling=["research-repo-tools==1.2.3"]\n'
-            f'[tool.uv.sources]\nresearch-repo-tools={{path="../{wheel.name}"}}\n',
+            f'[tool.uv]\nrequired-version="=={version}"\n[tool.uv.sources]\nresearch-repo-tools={{path="../{wheel.name}"}}\n',
             encoding="utf-8",
             newline="\n",
         )
@@ -921,9 +1037,8 @@ class TestEvidenceInterfaces(unittest.TestCase):
         # An ordinary interpreter started from this checkout could import it.
         (root / "research_repo_tools.py").write_bytes(b'raise RuntimeError("checkout module was imported")\n')
         marker = self.root / "verifier-started"
-        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("UV_")}
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("UV_") or key.upper() == "UV_PYTHON_INSTALL_DIR"}
         env.update(UV_OFFLINE="1", UV_PYTHON=sys.executable, UV_CACHE_DIR=str(root / ".uv-cache"), RRT_VERIFIER_MARKER=str(marker))
-        uv = resolve_executable("uv", cwd=root)
         just = resolve_executable("just", cwd=root)
         subprocess.run([uv, "lock", "--offline"], cwd=root, env=env, check=True, capture_output=True, timeout=60)
         probe = subprocess.run([just, "release-evidence"], cwd=root, env=env, check=True, capture_output=True, timeout=60)
@@ -1440,18 +1555,23 @@ class TestEvidenceInterfaces(unittest.TestCase):
         just = shutil.which("just")
         self.assertIsNotNone(just, "Just is a required fixture prerequisite")
         assert just is not None
+        uv = shutil.which("uv")
+        assert uv is not None
+        version = subprocess.check_output([uv, "--version"], cwd=self.root, timeout=30).decode().split()[1]
+        (self.root / "pyproject.toml").write_bytes(f'[tool.uv]\nrequired-version="=={version}"\n'.encode())
         driver = self.root / "driver.py"
         driver.write_text(
             "import sys\nfrom pathlib import Path\n"
             f"sys.path.insert(0, {str(Path(__file__).resolve().parents[2])!r})\n"
             "from tests.fixtures.release_evidence import interface_fixture\n"
-            "raise SystemExit(interface_fixture(Path.cwd(), sys.argv[1:]))\n",
+            "assert sys.argv[1:6] == ['run', '--locked', '--group', 'dev', 'research-repo-tools']\n"
+            "raise SystemExit(interface_fixture(Path.cwd(), sys.argv[6:]))\n",
             encoding="utf-8",
             newline="\n",
         )
         justfile = template("justfile").replace(
-            'uv run --locked --group dev research-repo-tools release evidence "$@"',
-            f'{shlex.quote(Path(sys.executable).as_posix())} driver.py release evidence "$@"',
+            'exec uv "$@"',
+            f'{shlex.quote(Path(sys.executable).as_posix())} driver.py "$@"',
         )
         (self.root / "justfile").write_text(justfile, encoding="utf-8", newline="\n")
         records = []
@@ -3492,13 +3612,10 @@ class TestDraftPreparation(unittest.TestCase):
 
 class TestDraftWorkflowShell(unittest.TestCase):
     def test_shipped_shell_blocks_preserve_handoff_and_original_recovery(self):
-        guide = Path(__file__).with_name("PREPARING_DRAFTS.md")
-        if not guide.exists():
-            guide = Path(__file__).resolve().parents[2] / "docs/PREPARING_DRAFTS.md"
-        source = guide.read_text(encoding="utf-8").split("```yaml\n", 1)[1].split("\n```", 1)[0].replace("OWNER/REPO", "example/package")
+        source = template("prepare-draft.yml", owner="example", repository="package")
         jobs = yaml.safe_load(source)["jobs"]
-        verify = next(step["run"] for step in jobs["verify"]["steps"] if "run" in step)
-        writer = next(step["run"] for step in jobs["prepare"]["steps"] if "run" in step)
+        verify = next(step["run"] for step in jobs["verify"]["steps"] if step.get("id") == "source")
+        writer = next(step["run"] for step in jobs["prepare"]["steps"] if step.get("name") == "Authenticate inert handoff and prepare unpublished draft")
         self.assertFalse(any("checkout@" in step.get("uses", "") for step in jobs["prepare"]["steps"]))
         with tempfile.TemporaryDirectory(prefix="workflow shell café ") as directory:
             root = Path(directory).resolve()
@@ -3534,8 +3651,10 @@ class TestDraftWorkflowShell(unittest.TestCase):
                 PYTHONPATH=str(checkout),
                 MSYS2_ARG_CONV_EXCL="*",
             )
+            # Substitute the same installed fixture interpreter for both verified runtime paths.
+            verify = verify.replace('"$RUNNER_TEMP/test-runtime/bin/python"', "python")
             prefix = (
-                """uv() { "$FIXTURE_PYTHON" -I -X utf8 "$FIXTURE_SCRIPT" "$@"; }
+                """python() { "$FIXTURE_PYTHON" -I -X utf8 "$FIXTURE_SCRIPT" "$@"; }
 git() { test "$*" = "--no-pager rev-parse refs/tags/v1.2.3^{commit}" || return 99; printf '%s\\n' """
                 + COMMIT
                 + "; }\n"

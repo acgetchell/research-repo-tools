@@ -11,11 +11,16 @@ actions_inputs := quote(".github/workflows")
 release_cargo := path_exists("Cargo.toml")
 # Keep the locked verifier outside the checkout at the same path across staging retries.
 release_environment := absolute_path("../release-handoffs/.controllers/" + sha256(justfile_directory()))
-release_controller := "VIRTUAL_ENV=" + quote(release_environment) + " uv run --locked --active --only-group tooling --no-build --no-python-downloads --cache-dir ../release-handoffs/.uv-cache python -I -m research_repo_tools"
+release_controller := "just release-run _release-command " + quote(release_environment) + " run --locked --active --only-group tooling --no-build --no-python-downloads --cache-dir ../release-handoffs/.uv-cache python -I -m research_repo_tools"
+release_uv := "just release-run _release-command ''"
 release_tooling := if release_cargo == "true" { "toolchain run --tool cargo -- research-repo-tools " } else { "" }
 
 # Opt in by naming the trusted research-repo-tools selection in dependency-sources.toml.
 supplier_update := ""
+
+# Re-enter the locked controller with its stable external environment.
+_release-command environment +args:
+    environment="$1"; shift; if [ -n "$environment" ]; then export VIRTUAL_ENV="$environment"; fi; exec uv "$@"
 
 # Check Actions pins offline using the provisioned environment without syncing.
 actions-check:
@@ -50,7 +55,7 @@ changelog-rebuild *args:
 
 # Generate a prospective release using prepared citation metadata or an explicit date.
 changelog-release tag date="":
-    if [ -n "$2" ]; then uv run --locked --group dev research-repo-tools toolchain run -- research-repo-tools changelog generate --tag "$1" --date "$2"; else uv run --locked --group dev research-repo-tools toolchain run -- research-repo-tools changelog generate --tag "$1"; fi
+    if [ -n "$2" ]; then {{ release_uv }} run --locked --group dev research-repo-tools toolchain run -- research-repo-tools changelog generate --tag "$1" --date "$2"; else {{ release_uv }} run --locked --group dev research-repo-tools toolchain run -- research-repo-tools changelog generate --tag "$1"; fi
 
 # Extend this gate with the consumer's Rust/domain checks; retain fixture validation.
 check: python-check semgrep-check zizmor-check
@@ -157,7 +162,7 @@ python-typecheck:
 
 # Prepare drafts, retrieve original receipts, verify targets, or upload attachments.
 release-assets +args:
-    uv run --locked --group dev research-repo-tools release assets "$@"
+    {{ release_uv }} run --locked --group dev research-repo-tools release assets "$@"
 
 # Dispatch verification of the configured benchmark attachment.
 release-benchmarks tag *args:
@@ -165,31 +170,31 @@ release-benchmarks tag *args:
 
 # Populate the managed Cargo cache for the exact locked release graph on all targets.
 release-cargo-fetch *args:
-    uv run --locked --group dev research-repo-tools toolchain run --tool cargo -- cargo fetch --locked "$@"
+    {{ release_uv }} run --locked --group dev research-repo-tools toolchain run --tool cargo -- cargo fetch --locked "$@"
 
 # Check final release metadata and dated notes against the canonical stable tag.
 release-check tag:
-    uv run --locked --group dev research-repo-tools release check "$1"
+    {{ release_uv }} run --locked --group dev research-repo-tools release check "$1"
 
 # Verify selected published upstream dependencies before release work.
 release-dependencies:
-    uv run --locked --group dev research-repo-tools {{ release_tooling }}release dependencies
+    {{ release_uv }} run --locked --group dev research-repo-tools {{ release_tooling }}release dependencies
 
 # Rebuild configured source dependencies and authenticate local wheel outputs.
 release-dependency-builds:
-    uv run --locked --group dev research-repo-tools release dependency-builds
+    {{ release_uv }} run --locked --group dev research-repo-tools release dependency-builds
 
 # Create or verify evidence; add --format summary for human-readable verification.
 release-evidence *args:
     case "${1-}" in \
         '') {{ release_controller }} {{ release_tooling }}release evidence accept ;; \
         accept) {{ release_controller }} {{ release_tooling }}release evidence "$@" ;; \
-        *) uv run --locked --group dev research-repo-tools release evidence "$@" ;; \
+        *) {{ release_uv }} run --locked --group dev research-repo-tools release evidence "$@" ;; \
     esac
 
 # Prepare a first release after verifying empty stable published history.
 release-first tag date:
-    uv run --locked --group dev research-repo-tools release update "$1" --first-release --date "$2"
+    {{ release_uv }} run --locked --group dev research-repo-tools release update "$1" --first-release --date "$2"
 
 # Compare the captured GitHub draft and changelog with the staged transfer.
 release-inspect tag:
@@ -197,7 +202,7 @@ release-inspect tag:
 
 # Print release notes from the root changelog or an archive.
 release-notes tag:
-    uv run --locked --group dev research-repo-tools changelog notes {{ quote(tag) }}
+    {{ release_uv }} run --locked --group dev research-repo-tools changelog notes {{ quote(tag) }}
 
 # Publish the reviewed GitHub draft using its frozen full inventory.
 release-publish tag *args:
@@ -209,19 +214,36 @@ release-recover-event tag +args:
 
 # Check the configured package's exact registry version without uploading.
 release-registry tag +args:
-    uv run --locked --group dev research-repo-tools release registry "$@"
+    {{ release_uv }} run --locked --group dev research-repo-tools release registry "$@"
 
 # Save verified PR source-check evidence for an explicit squash release commit.
 release-reuse commit +args:
-    uv run --locked --group dev research-repo-tools release reuse "$@"
+    {{ release_uv }} run --locked --group dev research-repo-tools release reuse "$@"
 
 # Compare the full draft inventory with the accepted files and freeze its digest.
 release-review tag *args:
     {{ release_controller }} {{ release_tooling }}release workflow review "$@"
 
+# Invoke a Just recipe under the reviewed exact uv, including from a mismatched shell.
+release-run +args:
+    #!/usr/bin/env sh
+    set -eu
+    pin=$(uv run --no-config --no-project --isolated --managed-python --python 3.15 python -I -c '
+    import re, sys, tomllib
+    with open("pyproject.toml", "rb") as manifest:
+        pin = tomllib.load(manifest).get("tool", {}).get("uv", {}).get("required-version")
+    if not isinstance(pin, str) or not re.fullmatch(r"==(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", pin):
+        sys.exit("release-run requires [tool.uv].required-version = ==X.Y.Z")
+    print(pin[2:])
+    ')
+    case "$(uv --version) " in
+        "uv $pin "*) exec just "$@" ;;
+        *) exec uv tool run --no-config --isolated --from "uv==$pin" -- just "$@" ;;
+    esac
+
 # Resolve, record, install or verify an independently selected release runtime.
 release-runtime +args:
-    uv run --locked --group dev research-repo-tools release runtime "$@"
+    {{ release_uv }} run --locked --group dev research-repo-tools release runtime "$@"
 
 # Stage or resume the authenticated release on its original draft.
 release-stage *args:
@@ -241,7 +263,7 @@ release-verify tag *args:
 
 # Require synchronized package metadata and complete dated release notes.
 release-version-check:
-    uv run --locked --group dev research-repo-tools release check --final-release
+    {{ release_uv }} run --locked --group dev research-repo-tools release check --final-release
 
 # Review branch and local changes with CodeRabbit against a verified origin/main by default.
 review base="origin/main":
@@ -304,7 +326,7 @@ tag tag *args:
 
 # Preview the release annotation without changing Git state.
 tag-preview tag *args:
-    uv run --locked --group dev research-repo-tools {{ release_tooling }}changelog tag "$@" --dry-run
+    {{ release_controller }} {{ release_tooling }}changelog tag "$@" --dry-run
 
 # Discover/export existing native dependencies; never install host packages.
 tectonic +args:
@@ -374,7 +396,7 @@ update-uv *args:
 
 # Update release metadata; optional flags select an explicit predecessor or date.
 update-version tag *args:
-    uv run --locked --group dev research-repo-tools release update "$@"
+    {{ release_uv }} run --locked --group dev research-repo-tools release update "$@"
 
 # Run declared scientific examples or validators in configuration order.
 validate configuration *names:

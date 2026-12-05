@@ -408,6 +408,11 @@ def run_workflow(settings: Config, args: argparse.Namespace, *, prepared: tuple[
     from research_repo_tools import registry_dispatch
     from research_repo_tools.release_assets import _sha
 
+    if args.operation in {"receive-benchmark", "check-benchmark"}:
+        from research_repo_tools.staged_benchmark import hosted_benchmark
+
+        hosted_benchmark(settings, args)
+        return
     if args.operation in {"check-dispatch", "event-receipt"}:
         registry_dispatch.hosted(settings, args)
         return
@@ -520,8 +525,27 @@ def add_commands(release) -> None:
     commands = release.add_parser("workflow", help="stage, review and promote the retained exact-commit release").add_subparsers(
         dest="operation", required=True
     )
-    for action in ("benchmarks", "check-dispatch", "event-receipt", "inspect", "publish", "recover-event", "review", "stage", "status", "upload", "verify"):
+    for action in (
+        "benchmarks",
+        "check-benchmark",
+        "check-dispatch",
+        "event-receipt",
+        "inspect",
+        "publish",
+        "receive-benchmark",
+        "recover-event",
+        "review",
+        "stage",
+        "status",
+        "upload",
+        "verify",
+    ):
         command = commands.add_parser(action)
+        if action in {"receive-benchmark", "check-benchmark"}:
+            command.add_argument("--directory", type=Path, required=True, help="external directory for the original inert staged batch")
+            if action == "receive-benchmark":
+                command.add_argument("--repository", required=True, help="repository authorized by the trusted dispatch workflow")
+            continue
         if action in {"check-dispatch", "event-receipt"}:
             command.add_argument("--output", type=Path, required=action == "event-receipt")
             if action == "check-dispatch":

@@ -744,6 +744,8 @@ def _verify_hosted(settings: Config, args: argparse.Namespace) -> int | None:
                 (stage / name).write_bytes(data)
         verify_published_inventory(settings.root, target, transfer, transfer_sha256=digest)
         recheck_event()
+    if archive is not None:
+        print("Verified an independently packaged Cargo archive from the exact checkout against the reviewed release.")
     if args.github_output is not None:
         from packaging.utils import canonicalize_name
 

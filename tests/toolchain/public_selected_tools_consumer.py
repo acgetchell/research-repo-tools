@@ -333,40 +333,57 @@ def cargo_workflow_fixture(arguments):
         assert arguments == ["sync", "--locked", "--managed-python", "--only-group", "tooling"]
         return
     runner = Path(os.environ["RUNNER_TEMP"])
-    if arguments[:1] == ["export"]:
-        assert arguments[1:] == [
-            "--locked",
-            "--only-group",
-            "tooling",
-            "--no-emit-project",
-            "--no-emit-workspace",
-            "--format",
-            "requirements-txt",
-            "--output-file",
-            (runner / "tooling.txt").as_posix(),
-        ]
-        (runner / "tooling.txt").write_bytes(b"fixture wheel hashes")
+    bundle = runner / "runtime-bundle"
+    destination = runner / "release-tools"
+    if arguments == ["--version"]:
+        print("uv 0.13.12")
+        return
+    if arguments[:6] == ["run", "--locked", "--no-sync", "research-repo-tools", "release", "runtime"]:
+        if arguments[6] == "record":
+            assert arguments[7:] == ["--consumer", "--project", ".", "--output", bundle.as_posix()]
+            bundle.mkdir()
+            package = {"name": "fixture", "version": "1", "sha256": "a" * 64}
+            (bundle / "runtime.json").write_bytes(json.dumps({"context": {"python": "3.15.1"}, "packages": [package]}).encode())
+            (bundle / "requirements.txt").write_bytes(b"fixture==1 --hash=sha256:" + b"a" * 64 + b"\n")
+        else:
+            assert arguments[6:] == [
+                "install",
+                "--policy",
+                (bundle / "runtime.json").as_posix(),
+                "--sha256",
+                hashlib.sha256((bundle / "runtime.json").read_bytes()).hexdigest(),
+                "--directory",
+                (runner / "test-runtime").as_posix(),
+            ]
         return
     if arguments[:1] == ["venv"]:
-        assert arguments == ["venv", "--managed-python", (runner / "release-tools").as_posix()]
-        (runner / "release-tools/bin").mkdir(parents=True)
+        assert arguments == ["venv", "--no-config", "--managed-python", "--python", "3.15.1", destination.as_posix()]
+        (destination / "bin").mkdir(parents=True)
         return
-    if arguments[:2] == ["pip", "install"]:
+    if arguments[:2] == ["pip", "sync"]:
         assert arguments[2:] == [
+            "--offline",
             "--no-config",
             "--no-cache",
+            "--no-index",
+            "--no-build",
             "--require-hashes",
-            "--only-binary",
-            ":all:",
+            "--strict",
+            "--link-mode",
+            "copy",
+            "--find-links",
+            bundle.as_posix(),
             "--python",
-            (runner / "release-tools/bin/python").as_posix(),
-            "-r",
-            (runner / "tooling.txt").as_posix(),
+            (destination / "bin/python").as_posix(),
+            (bundle / "requirements.txt").as_posix(),
         ]
-        assert (runner / "tooling.txt").read_bytes() == b"fixture wheel hashes"
-        launcher = runner / "release-tools/bin/research-repo-tools"
+        assert (bundle / "requirements.txt").read_bytes() == b"fixture==1 --hash=sha256:" + b"a" * 64 + b"\n"
+        launcher = destination / "bin/research-repo-tools"
         launcher.write_bytes(b'#!/bin/sh\nexec "$FIXTURE_PYTHON" -I -X utf8 "$FIXTURE_SCRIPT" --cargo-workflow-fixture direct "$@"\n')
         launcher.chmod(0o700)
+        verifier = destination / "bin/python"
+        verifier.write_bytes(b'#!/bin/sh\ntest "$1 $2 $3 $4 $5 $6 $7" = "-I -B -m research_repo_tools release runtime verify"\n')
+        verifier.chmod(0o700)
         return
     if arguments[:1] == ["direct"]:
         request = arguments[1:]
@@ -702,6 +719,7 @@ class TestCargoWorkflowShell(unittest.TestCase):
             env.pop("CARGO_REGISTRY_TOKEN", None)
             original = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
             prefix = 'uv() { "$FIXTURE_PYTHON" -I -X utf8 "$FIXTURE_SCRIPT" --cargo-workflow-fixture "$@"; }\n'
+            prefix += 'gh() { cat "$FIXTURE_RESPONSE/${2##*/}.json"; }\n'
             initial_path = env["PATH"]
             for name, job in (verifier["jobs"] | publisher["jobs"]).items():
                 # Fresh managed home per job models separate hosted runners.
@@ -716,6 +734,47 @@ class TestCargoWorkflowShell(unittest.TestCase):
                     fallback.write_bytes(b'#!/bin/sh\necho "release verifier used before bootstrap" >&2\nexit 127\n')
                     fallback.chmod(0o700)
                     env["PATH"] = os.pathsep.join([str(runner), initial_path])
+                    # Model the pinned download action copying the producer's immutable bundle by ID.
+                    bundle = runner / "runtime-bundle"
+                    shutil.copytree(root / "runner verify/runtime-bundle", bundle)
+                    env.update(
+                        HANDOFF_ID="401",
+                        HANDOFF_DIGEST="c" * 64,
+                        HANDOFF_ATTEMPT="1",
+                        HANDOFF_PREFIX="release-runtime",
+                        GITHUB_WORKFLOW_REF="example/package/.github/workflows/publish-crates.yml@refs/tags/v1.2.3",
+                        GITHUB_REF_NAME="v1.2.3",
+                        GITHUB_REPOSITORY_ID="42",
+                        FIXTURE_RESPONSE=runner.as_posix(),
+                        RUNTIME_DIGEST=hashlib.sha256((bundle / "runtime.json").read_bytes()).hexdigest(),
+                    )
+                    repo = {"id": 42, "full_name": "example/package"}
+                    (runner / "301.json").write_bytes(
+                        json.dumps(
+                            dict(
+                                id=301,
+                                run_attempt=1,
+                                event="workflow_dispatch",
+                                head_branch="v1.2.3",
+                                head_sha=env["GITHUB_SHA"],
+                                path=".github/workflows/publish-crates.yml",
+                                repository=repo,
+                                head_repository=repo,
+                            )
+                        ).encode()
+                    )
+                    (runner / "401.json").write_bytes(
+                        json.dumps(
+                            dict(
+                                id=401,
+                                expired=False,
+                                size_in_bytes=100,
+                                name="release-runtime-301-1",
+                                digest="sha256:" + env["HANDOFF_DIGEST"],
+                                workflow_run=dict(id=301, head_sha=env["GITHUB_SHA"], head_branch="v1.2.3", repository_id=42, head_repository_id=42),
+                            )
+                        ).encode()
+                    )
                 env.pop("RRT_CARGO_MANIFEST", None)
                 env.pop("RRT_CARGO_PACKAGE", None)
                 token = None
@@ -757,6 +816,7 @@ class TestCargoWorkflowShell(unittest.TestCase):
                     path_file = runner / f"path-{index}"
                     child_env = {
                         **env,
+                        "GITHUB_OUTPUT": (runner / "output").as_posix(),
                         "GITHUB_ENV": command_file.as_posix(),
                         "GITHUB_PATH": path_file.as_posix(),
                         **({"FIXTURE_UPLOAD_TIMEOUT": "1"} if upload else {}),
@@ -765,6 +825,27 @@ class TestCargoWorkflowShell(unittest.TestCase):
                         self.assertEqual(step["env"]["CARGO_REGISTRY_TOKEN"], "${{ steps.auth.outputs.token }}")
                         assert token is not None, "token output must come from the completed auth step"
                         child_env["CARGO_REGISTRY_TOKEN"] = token
+                    if step.get("name") == "Install the producer's exact runtime wheels":
+                        requirements = runner / "runtime-bundle/requirements.txt"
+                        recorded_requirements = requirements.read_bytes()
+                        for digest, contents in (
+                            ("0" * 64, recorded_requirements),
+                            (child_env["RUNTIME_DIGEST"], recorded_requirements.replace(b"==1", b"==2")),
+                        ):
+                            requirements.write_bytes(contents)
+                            rejected = subprocess.run(
+                                [str(shell), "-euo", "pipefail"],
+                                input='uv() { echo "installer ran" >&2; exit 83; }\n' + step["run"],
+                                cwd=root,
+                                env={**child_env, "RUNTIME_DIGEST": digest},
+                                text=True,
+                                encoding="utf-8",
+                                capture_output=True,
+                                timeout=30,
+                            )
+                            self.assertEqual(rejected.returncode, 1, rejected.stderr)
+                            self.assertFalse((runner / "release-tools").exists())
+                        requirements.write_bytes(recorded_requirements)
                     result = subprocess.run(
                         [str(shell), "-euo", "pipefail"],
                         input=prefix + step["run"],

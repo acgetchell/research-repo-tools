@@ -21,6 +21,8 @@ def fixture_wheel(
     *,
     module: bytes = b'raise RuntimeError("consumer input must remain inert")\r\n',
     resources: dict[str, bytes] | None = None,
+    requires: tuple[str, ...] = (),
+    entry_points: str | None = None,
 ) -> bytes:
     package = name.replace("-", "_")
     dist = f"{package}-{version}.dist-info"
@@ -29,6 +31,10 @@ def fixture_wheel(
         f"{dist}/METADATA": f"Metadata-Version: 2.4\nName: {name}\nVersion: {version}\n".encode(),
         f"{dist}/WHEEL": f"Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: {tag}\n".encode(),
     }
+    for requirement in requires:
+        members[f"{dist}/METADATA"] += f"Requires-Dist: {requirement}\n".encode()
+    if entry_points is not None:
+        members[f"{dist}/entry_points.txt"] = entry_points.encode()
     members.update({f"{package}/{path}": payload for path, payload in (resources or {}).items()})
     record = []
     for path, payload in members.items():

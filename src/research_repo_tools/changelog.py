@@ -6,6 +6,7 @@ import re
 import shlex
 import subprocess
 import tempfile
+import textwrap
 import tomllib
 from collections.abc import Iterator
 from contextlib import ExitStack
@@ -30,6 +31,7 @@ TEMPLATES = (
     "VALIDATING_WORKFLOWS.md",
     "action-updates.toml",
     "benchmark.toml",
+    "cargo-ci.yml",
     "cargo-examples.toml",
     "cliff.toml",
     "command-timing.toml",
@@ -45,6 +47,7 @@ TEMPLATES = (
     "justfile",
     "performance-release.toml",
     "performance-report.toml",
+    "prepare-draft.yml",
     "profiling.toml",
     "publish-crates.yml",
     "publish-python.yml",
@@ -52,6 +55,7 @@ TEMPLATES = (
     "python-bootstrap.py",
     "python-validation.toml",
     "release-assets.toml",
+    "release-benchmarks.yml",
     "release-evidence.toml",
     "research-repo-tools.toml",
     "rumdl.toml",
@@ -77,6 +81,19 @@ def _template(name: str, owner: str | None, repository: str | None, dependency_b
     resource = files("research_repo_tools")
     resource = resource.joinpath("tooling_runtime.py") if name == "python-bootstrap.py" else resource.joinpath("templates", name)
     text = resource.read_text(encoding="utf-8")
+    if name.endswith(".yml"):
+        fragments = files("research_repo_tools").joinpath("templates", "fragments")
+        for marker, filename in (
+            ("- run: __RECORD_RUNTIME__", "record-runtime.yml"),
+            ("- run: __INSTALL_RUNTIME__", "install-runtime.yml"),
+            ("__AUTHENTICATE_ARTIFACT__", "authenticate-artifact.sh"),
+        ):
+            text = re.sub(
+                rf"^( +){re.escape(marker)}$",
+                lambda match: textwrap.indent(fragments.joinpath(filename).read_text(encoding="utf-8").rstrip(), match[1]),
+                text,
+                flags=re.MULTILINE,
+            )
     for placeholder, value in (("__OWNER__", owner), ("__REPOSITORY__", repository)):
         if placeholder not in text or value is None:
             continue
