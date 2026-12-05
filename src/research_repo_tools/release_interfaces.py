@@ -109,6 +109,15 @@ def load_evidence_policy(path: Path) -> EvidencePolicy:
     return _parse_evidence_policy(path.read_bytes())
 
 
+def _native_policy_path(settings: Config, name: str | None) -> Path:
+    """Use the consumer's reviewed native policy when the caller omits a path."""
+    if name is None:
+        from research_repo_tools.release_workflow import _NATIVE, _configuration
+
+        name = _configuration(settings).get("native-policy", _NATIVE)
+    return _path(settings.root, name)
+
+
 def _native_policy_bytes(checkout: Path, name: str) -> bytes:
     """Observe the bounded native policy inside the release checkout."""
     from research_repo_tools.path_identity import MissingPath, RegularFile, observe_paths
@@ -308,8 +317,8 @@ def add_commands(release) -> None:
             else:
                 command.description = "Verify a published immutable release against the complete independently reviewed staging batch."
             continue
-        command.add_argument("configuration")
         if operation == "plan":
+            command.add_argument("configuration", nargs="?", help="native evidence policy (default: consumer release configuration)")
             command.description = "Verify a tag-push source and freeze its signed evidence and generated notes; no release mutation."
             command.add_argument("--commit", required=True)
             command.add_argument("--event", choices=("push",), required=True)
@@ -318,6 +327,7 @@ def add_commands(release) -> None:
             command.add_argument("--repository", required=True)
             command.add_argument("--tag", required=True)
             continue
+        command.add_argument("configuration")
         if operation == "prepare-authenticated":
             command.description = "Authenticate the original handoff and prepare its draft outside a checkout; preserve the complete state directory."
             command.add_argument("--approve", action="store_true", required=True)
@@ -527,7 +537,7 @@ def add_evidence_commands(release) -> None:
         command.add_argument("--tools", type=Path, help="JSON object containing independently observed cargo and rustc producer identities")
         command.add_argument("--version", required=True, help="independent stable package version without v")
     wait = commands.add_parser("wait", help="wait for the exact main validation workflow before verifying its evidence")
-    wait.add_argument("configuration", help="native release evidence policy")
+    wait.add_argument("configuration", nargs="?", help="native evidence policy (default: consumer release configuration)")
     wait.add_argument("--attempts", type=int, required=True, help="maximum polls, 1..721; choose a budget for the producer workflow")
     wait.add_argument("--commit", required=True)
     wait.add_argument("--interval", type=int, default=30, help="seconds between polls, 0..30 (default: 30); transport time is additional")
@@ -554,18 +564,20 @@ def run_evidence(args: argparse.Namespace, settings: Config) -> None:
         print(console_text(f"Accepted pre-tag evidence: {directory}", sys.stdout))
         return
     if args.operation == "wait":
-        path = _path(settings.root, args.configuration)
+        path = _native_policy_path(settings, args.configuration)
         original = path.read_bytes()
-        policy = load_evidence_policy(path)
+        policy = _parse_evidence_policy(original)
+
+        def verify_policy() -> None:
+            if _native_policy_path(settings, args.configuration) != path or path.read_bytes() != original:
+                raise ValueError("release evidence policy changed while waiting")
 
         def read(endpoint: str) -> Any:
-            if path.read_bytes() != original:
-                raise ValueError("release evidence policy changed while waiting")
+            verify_policy()
             return api(endpoint, repository=policy.validation.repository)
 
         selected = select_main_run(policy.validation, args.commit, read, attempts=args.attempts, interval=args.interval)
-        if path.read_bytes() != original:
-            raise ValueError("release evidence policy changed while waiting")
+        verify_policy()
         print(
             f"Main validation workflow completed: https://github.com/{policy.validation.repository}/actions/runs/{selected['id']} "
             f"(attempt {selected['run_attempt']}). Verify its release evidence before preparation."
@@ -1154,8 +1166,8 @@ def run_assets(args: argparse.Namespace, settings: Config) -> None:
         from research_repo_tools.release_receipts import TagSource
 
         source = TagSource(f"refs/tags/{args.tag}", args.commit)
-        configuration = _path(settings.root, args.configuration)
         if args.operation == "plan":
+            configuration = _native_policy_path(settings, args.configuration)
             _validate_distinct_paths((configuration, args.output, *([args.github_output] if args.github_output is not None else [])))
             if settings.publishing is None or settings.publishing.repository != args.repository:
                 raise ValueError("draft source repository differs from independent assertion")
@@ -1165,11 +1177,14 @@ def run_assets(args: argparse.Namespace, settings: Config) -> None:
             payload = plan_release_draft(settings, configuration, source, event=args.event, expected=original)
 
             def verify_plan() -> None:
+                if _native_policy_path(settings, args.configuration) != configuration:
+                    raise ValueError("native evidence policy selection changed while planning the draft")
                 plan_release_draft(settings, configuration, source, event=args.event, expected=payload)
 
             write_release_outputs(args.output, payload, github_output=args.github_output, values={"commit": args.commit}, verify=verify_plan)
             print("Saved verified tag-source handoff; retain and authenticate its original artifact before draft preparation.")
         else:
+            configuration = _path(settings.root, args.configuration)
             policy = load_receipt_policy(configuration)
             if policy.repository != args.repository:
                 raise ValueError("draft handoff repository differs from independent assertion")

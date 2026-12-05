@@ -27,6 +27,7 @@ from research_repo_tools.release_validation import (
     MAX_BYTES,
     ArtifactBackup,
     ValidationPolicy,
+    _canonical_main_run,
     _commit,
     artifact_identity,
     distribution_names,
@@ -214,7 +215,7 @@ def _current(policy: EvidencePolicy, commit: str, identifier: int, attempt: int,
     validate_run(policy.validation, run, commit, workflow, completed=completed)
     if (run["id"], run["run_attempt"]) != (identifier, attempt):
         raise ValueError("selected run or attempt changed; inspect the original evidence before retrying")
-    return run
+    return _canonical_main_run(policy.validation, run)
 
 
 def _jobs(policy: EvidencePolicy, run: dict[str, Any], read: Callable[[str], Any], *, signing: bool) -> dict[str, int]:
@@ -302,7 +303,12 @@ def verify_cargo_archive(archive: Path, package: str, version: str, commit: str,
 
 
 def _manifest(policy: EvidencePolicy, version: str, run: dict[str, Any]) -> dict[str, Any]:
-    return {"schema": SCHEMA, "policy": _policy(policy), "package": {"name": policy.package, "version": _version(version)}, "run": _run_identity(run)}
+    return {
+        "schema": SCHEMA,
+        "policy": _policy(policy),
+        "package": {"name": policy.package, "version": _version(version)},
+        "run": _run_identity(_canonical_main_run(policy.validation, run)),
+    }
 
 
 def create_evidence_manifest(

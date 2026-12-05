@@ -6,19 +6,24 @@ import os
 import sys
 import tempfile
 import tomllib
+from dataclasses import replace
 from email.parser import Parser
 from pathlib import Path
 
 from packaging.tags import sys_tags
 
 from research_repo_tools import release_credentials
+from research_repo_tools._dependency_probe import _metadata_headers, distribution_inventory, inspect_distribution
 from research_repo_tools._git_checkout import _in_checkout
+from research_repo_tools._venv_config import isolated_configuration, matches_running_python
 from research_repo_tools._wheel_tags import bounded_wheel_filename, wheel_tags
+from research_repo_tools.dependency_artifacts import _active_indexes
 from research_repo_tools.dependency_build_receipts import _entry, build_store, read_regular, verify_build_receipt
 from research_repo_tools.dependency_builds import locked_sdist
-from research_repo_tools.dependency_graphs import inspect_project, verify_graph
+from research_repo_tools.dependency_graphs import DependencyGraph, inspect_project, verify_graph
 from research_repo_tools.dependency_policy import DependencyProject, InputSnapshot, load_policy
-from research_repo_tools.dependency_provenance import _check_lock, verify_wheel_payload
+from research_repo_tools.dependency_provenance import PACKAGE, _check_lock, verify_wheel_payload
+from research_repo_tools.dependency_provenance import _requirements as declared_requirements
 from research_repo_tools.dependency_sources import HttpSourceProvider, SourceProvider, table
 from research_repo_tools.evidence import deterministic_json, sha256, verify_sha256
 from research_repo_tools.files import replace_many
@@ -32,7 +37,9 @@ from research_repo_tools.runtime_policy import (
     _closure,
     _context,
     _inventory,
+    _layout,
     _native_evidence,
+    _required_packages,
     _requirements,
     _wheel_metadata,
     parse_runtime_policy,
@@ -139,7 +146,30 @@ def resolve_runtime(directory: Path, requirements: tuple[str, ...], *, uv: Path 
     return root / "uv.lock"
 
 
-def record_runtime_policy(root: Path, destination: Path, *, provider: SourceProvider | None = None, build_directory: Path | None = None) -> RuntimePolicy:
+def _consumer_inventory(environment: Path, requirements: list[str]):
+    """Select the executing platform's minimal dependency closure from the consumer installation."""
+    distributions = distribution_inventory((_layout(environment),))
+    metadata = {name: _metadata_headers(dist.location / dist.metadata_root) for name, dist in distributions.items()}
+    selected = {name: distributions[name] for name in _required_packages(requirements, metadata)}
+    if any(dist.direct_url is not None for dist in selected.values()):
+        raise ValueError("credentialed runtime requires registry-installed distributions")
+    files = frozenset(path.as_posix() for dist in distributions.values() for path in dist.records if ".." not in path.parts)
+    return selected, {name: inspect_distribution(dist, limit=MAX_NATIVE_BYTES, shared_files=files) for name, dist in selected.items()}
+
+
+def _consumer_graph(graph: DependencyGraph, packages: set[str], configuration: bytes) -> DependencyGraph:
+    """Limit registry acquisition to the installed closure and its active index sources."""
+    pins = tuple(pin for pin in graph.project.index_sources if pin.package in packages)
+    if any(pin.marker is not None for pin in pins) and not matches_running_python(isolated_configuration(configuration.decode("utf-8")), require_base=True):
+        raise ValueError("conditional runtime sources require the target environment's base Python interpreter")
+    active = _active_indexes(pins)
+    dependencies = tuple(item for item in graph.dependencies if item.source.package in packages and active.get(item.source.package, item.source) == item.source)
+    return replace(graph, dependencies=dependencies)
+
+
+def record_runtime_policy(
+    root: Path, destination: Path, *, provider: SourceProvider | None = None, build_directory: Path | None = None, consumer: bool = False
+) -> RuntimePolicy:
     """Authenticate the dedicated lock, installed wheels and current build receipts.
 
     Retain wheels, hash requirements and a manifest for independent review/pinning.
@@ -152,20 +182,33 @@ def record_runtime_policy(root: Path, destination: Path, *, provider: SourceProv
         raise ValueError("runtime recording requires a new bundle directory outside the runtime project")
     entry = InputSnapshot.capture(tuple(root / name for name in ("pyproject.toml", "uv.lock", "dependency-sources.toml")))
     policy = load_policy(root)
-    if policy is None or policy.projects != (DependencyProject("python"),) or policy.selections:
+    if policy is None or (not consumer and (policy.projects != (DependencyProject("python"),) or policy.selections)):
         raise ValueError("runtime recording requires exactly one dedicated Python project without source overrides")
     document = tomllib.loads(read_regular(root / "pyproject.toml", 4 * 1024 * 1024).decode("utf-8"))
     uv = table(table(document.get("tool", {}), "tool").get("uv", {}), "uv")
-    if uv.get("package") is not False or "build-system" in document:
-        raise ValueError("runtime project must be virtual with tool.uv.package=false and no build backend")
-    requirements = [str(requirement) for requirement in _requirements(table(document.get("project"), "runtime project").get("dependencies"))]
-    graph = inspect_project(root, policy.projects[0])
+    if consumer:
+        declaration = declared_requirements(document, PACKAGE)[0]
+        requirements = [f"{PACKAGE}{declaration.specifier}"]
+    else:
+        if uv.get("package") is not False or "build-system" in document:
+            raise ValueError("runtime project must be virtual with tool.uv.package=false and no build backend")
+        requirements = [str(requirement) for requirement in _requirements(table(document.get("project"), "runtime project").get("dependencies"))]
+    projects = [project for project in policy.projects if project.ecosystem == "python" and project.directory == "."]
+    if len(projects) != 1:
+        raise ValueError("runtime recording requires the declared root Python project")
+    graph = inspect_project(root, projects[0])
     entry.verify()
     _check_lock(root)
     source_provider = HttpSourceProvider() if provider is None else provider
-    sources = verify_graph(graph, provider=source_provider)
     configuration = read_regular(environment / "pyvenv.cfg", 65536)
-    inventory, observations = _inventory(environment)
+
+    def observe():
+        return _consumer_inventory(environment, requirements) if consumer else _inventory(environment)
+
+    inventory, observations = observe()
+    if consumer:
+        graph = _consumer_graph(graph, set(inventory), configuration)
+    sources = verify_graph(graph, provider=source_provider)
     inputs = {name: sha256(read_regular(root / name, 4 * 1024 * 1024)) for name in ("pyproject.toml", "uv.lock", "dependency-sources.toml")}
     packages = []
     updates = {}
@@ -251,7 +294,7 @@ def record_runtime_policy(root: Path, destination: Path, *, provider: SourceProv
     def unchanged() -> None:
         entry.verify()
         graph.snapshot.verify()
-        if _inventory(environment)[1] != observations or read_regular(environment / "pyvenv.cfg", 65536) != configuration:
+        if observe()[1] != observations or read_regular(environment / "pyvenv.cfg", 65536) != configuration:
             raise ValueError("runtime installation changed during recording")
         for name, version, sdist, wheel_hash, receipt_path, receipt_bytes in native:
             receipt = verify_build_receipt(root, name, version, sdist, directory=build_directory)

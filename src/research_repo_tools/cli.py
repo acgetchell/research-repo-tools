@@ -191,6 +191,10 @@ def parser() -> argparse.ArgumentParser:
 
     add_release_assets(release)
     release.add_parser("cargo-fetch", help="fetch the release crate and all configured locked Cargo graphs with the managed toolchain")
+    command = release.add_parser("cargo-handoff", help="prepare signing inputs from the Cargo archive already validated by CI")
+    command.add_argument("--directory", required=True, type=Path, help="directory containing the validated PACKAGE-VERSION.crate")
+    command.add_argument("--output", required=True, type=Path)
+    command.add_argument("--github-output", required=True, type=Path)
     command = release.add_parser("cargo-target", help="read the manifest and package selected by the native publishing policy as JSON")
     command.add_argument("--github-env", type=Path, help="append RRT_CARGO_MANIFEST and RRT_CARGO_PACKAGE to a GitHub Actions environment file")
     command = release.add_parser("check")
@@ -936,6 +940,11 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
             from research_repo_tools.release_workflow import cargo_fetch
 
             return cargo_fetch(settings)
+        if args.action == "cargo-handoff":
+            from research_repo_tools.cargo_handoff import prepare_cargo_handoff
+
+            prepare_cargo_handoff(settings, settings.path(str(args.directory)), settings.path(str(args.output)), settings.path(str(args.github_output)))
+            return 0
         if args.action == "cargo-target":
             from research_repo_tools.ci import export_environment
             from research_repo_tools.release_workflow import cargo_target

@@ -1089,6 +1089,63 @@ class TestMaintainerWorkflow(MaintainerWorkflowCase):
             with self.subTest(cargo=cargo), tempfile.TemporaryDirectory() as work:
                 self.exercise(Path(work).resolve(), cargo=cargo, github_only=True)
 
+    def test_exact_uv_launcher_forwards_arguments_and_exit_status_without_upgrading_the_shell(self):
+        from research_repo_tools.changelog import template
+
+        with tempfile.TemporaryDirectory(prefix="release launcher ") as temporary:
+            root = Path(temporary).resolve()
+            probe = (
+                "import json, sys\nfrom pathlib import Path\ndef main():\n"
+                "    Path('received.json').write_bytes(json.dumps(sys.argv[1:]).encode())\n    return 37\n"
+            )
+            (root / "uv-0.0.1-py3-none-any.whl").write_bytes(
+                fixture_wheel("uv", "0.0.1", "py3-none-any", module=probe.encode(), entry_points="[console_scripts]\nuv = uv:main\n")
+            )
+            selected = root / "selected release.just"
+            # Observe the recipe's native argv without introducing another shell's argument parser.
+            receiver = (
+                f'\n[script({json.dumps(sys.executable, ensure_ascii=False)}, "-I")]\nprobe +args:\n'
+                '    import subprocess, sys\n    sys.exit(subprocess.run(["uv", *sys.argv[1:]]).returncode)\n'
+            )
+            selected.write_bytes((template("justfile") + receiver).encode())
+            manifest = root / "pyproject.toml"
+            arguments = ["two words", 'literal"quote', "single'quote", ""]
+            # Supply the existing interpreter on PATH with an empty managed installation directory and no downloads.
+            system_bin = Path(getattr(sys, "_base_executable", sys.executable)).resolve().parent
+            managed = root / "managed installations"
+            managed.mkdir()
+            env = {
+                **{key: value for key, value in os.environ.items() if not key.startswith("UV_")},
+                "PATH": os.pathsep.join((str(system_bin), os.environ["PATH"])),
+                "UV_PYTHON_DOWNLOADS": "never",
+                "UV_PYTHON_INSTALL_DIR": str(managed),
+                "UV_NO_INDEX": "1",
+                "UV_FIND_LINKS": root.as_uri(),
+                "UV_CACHE_DIR": str(root / "cache"),
+            }
+            for document, expected in (
+                ('[tool.uv]\nrequired-version="==0.0.1"', 37),
+                ('[tool.uv]\nrequired-version=">=0.0.1"', 1),
+                ("[tool.uv]", 1),
+                ("[tool]\nuv=false", 1),
+                ("tool=false", 1),
+            ):
+                manifest.write_bytes((document + "\n").encode())
+                result = subprocess.run(
+                    ["just", "--justfile", str(selected), "release-run", "probe", *arguments], cwd=root, env=env, capture_output=True, timeout=60
+                )
+                self.assertEqual(result.returncode, expected, result.stderr)
+                if expected == 37:
+                    self.assertEqual(json.loads((root / "received.json").read_bytes()), arguments)
+                    (root / "received.json").unlink()
+                    check = subprocess.run(["just", "--justfile", str(selected), "release-check", TAG], cwd=root, env=env, capture_output=True, timeout=60)
+                    self.assertEqual(check.returncode, 37, check.stderr)
+                    self.assertEqual(json.loads((root / "received.json").read_bytes())[-3:], ["release", "check", TAG])
+                    (root / "received.json").unlink()
+                else:
+                    self.assertIn(b"release-run requires", result.stderr)
+                    self.assertFalse((root / "received.json").exists())
+
     def test_staging_controller_resumes_the_original_journal_across_processes(self):
         from research_repo_tools.changelog import template
 
@@ -1104,7 +1161,7 @@ class TestMaintainerWorkflow(MaintainerWorkflowCase):
                 launcher.mkdir()
                 (launcher / "pyproject.toml").write_bytes(
                     f'[project]\nname="launcher"\nversion="1"\nrequires-python=">=3.15"\n[dependency-groups]\ntooling=["{TOOL}=={VERSION}"]\n'
-                    '[tool.uv]\nno-index=true\nfind-links=[".."]\n'.encode()
+                    f'[tool.uv]\nrequired-version="=={command(launcher, "uv", "--version").split()[1]}"\nno-index=true\nfind-links=[".."]\n'.encode()
                 )
                 command(launcher, "uv", "lock", "--offline", "--python", sys.executable)
                 # Keep the template's uv and Python invocation. Supply the provider fixtures at its module entry point.
@@ -1117,13 +1174,20 @@ class TestMaintainerWorkflow(MaintainerWorkflowCase):
                     ).encode()
                 )
                 justfile = template("justfile").replace("python -I -m research_repo_tools", "python -I -X utf8 stage.py")
-                (launcher / "justfile").write_bytes(justfile.encode())
+                selected = launcher / "stage release.just"
+                selected.write_bytes(justfile.encode())
                 legacy_command = "uv run --locked --isolated --only-group tooling --no-build --no-python-downloads --cache-dir ../release-handoffs/.uv-cache"
                 original = ["--set", "release_controller", f"{legacy_command} python -I -X utf8 stage.py"] if legacy else []
 
                 def stage(options, status):
                     result = subprocess.run(
-                        ["just", *options, "release-stage"], cwd=launcher, env=env, capture_output=True, encoding="utf-8", errors="replace", timeout=120
+                        ["just", "--justfile", str(selected), *options, "release-stage"],
+                        cwd=launcher,
+                        env=env,
+                        capture_output=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=120,
                     )
                     self.assertEqual(result.returncode, status, result.stdout + result.stderr)
                     return result.stderr

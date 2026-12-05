@@ -1638,6 +1638,14 @@ def test_preparation_wait_covers_the_producer_critical_path_and_leaves_promotion
     assert int(prepare["jobs"]["stage"]["timeout-minutes"]) * 60 >= delay + 30 * 60
 
 
+def test_promotion_accepts_matching_branch_suffixes_across_observations(remote, tmp_path):
+    remote["runs"][0]["path"] += "@main"
+    remote["run"]["path"] += "@refs/heads/main"
+    prepare(tmp_path, remote)
+    promotion = json.loads((tmp_path / "promotion.json").read_bytes())
+    assert json.loads(promotion["manifest"])["run"]["path"] == WORKFLOW["path"]
+
+
 @pytest.mark.parametrize("defect", ["run-changed", "tag-moved"])
 def test_changes_during_promotion_fail_before_emitting_signable_evidence(remote, tmp_path, monkeypatch, defect):
     read = release.api

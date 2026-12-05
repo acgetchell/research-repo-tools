@@ -61,6 +61,7 @@ from research_repo_tools.release_validation import (
     verify_attestation,
     verify_distributions,
 )
+from tests.fixture_environment import workflow_bash
 from tests.fixtures import release_evidence
 from tests.fixtures.release_evidence import (
     COMMIT,
@@ -158,6 +159,224 @@ class TestEvidenceConsumer(unittest.TestCase):
             provider.jobs[0]["labels"] = labels
             with self.subTest(labels=labels), self.assertRaisesRegex(ValueError, "linux.*hosted platform"):
                 release_validation.validate_jobs(VALIDATION, provider.run, provider.jobs)
+
+    def test_cargo_ci_handoff_signs_only_the_exact_producer_bytes(self):
+        from research_repo_tools import cargo_handoff, config
+
+        policy = replace(SOURCE, guarantee="cargo-archive")
+        provider = Provider(policy)
+        with tempfile.TemporaryDirectory(prefix="cargo CI package ") as directory:
+            work = Path(directory).resolve()
+            checkout = work / "checkout"
+            (checkout / "tooling").mkdir(parents=True)
+            (checkout / "Cargo.toml").write_bytes(b'[package]\nname="sample"\nversion="1.2.3"\n')
+            (checkout / "pyproject.toml").write_bytes(
+                b'[tool.research-repo-tools.publishing]\nregistry="crates-io"\npackage="sample"\nrepository="example/package"\n'
+                b'required-checks=[{name="native",app-id=1}]\n'
+                b'[tool.research-repo-tools.release]\npublished-dependencies=["research-repo-tools"]\n'
+            )
+            policy_file = interface_policy(checkout / "tooling", policy).rename(checkout / "tooling/release-evidence.toml")
+            package = "sample-1.2.3.crate"
+            validated = work / "validated"
+            validated.mkdir()
+            payload = crate()
+            (validated / package).write_bytes(payload)
+            output = work / "handoff"
+            outputs = work / "outputs"
+            command = [
+                "--root",
+                str(checkout),
+                "release",
+                "cargo-handoff",
+                "--directory",
+                str(validated),
+                "--output",
+                str(output),
+                "--github-output",
+                str(outputs),
+            ]
+            env = dict(
+                os.environ,
+                GITHUB_REPOSITORY="example/package",
+                GITHUB_EVENT_NAME="push",
+                GITHUB_REF="refs/heads/main",
+                GITHUB_REF_NAME="main",
+                GITHUB_WORKFLOW_REF="example/package/.github/workflows/ci.yml@refs/heads/main",
+                GITHUB_RUN_ID="123",
+                GITHUB_RUN_ATTEMPT="2",
+                GITHUB_REPOSITORY_ID="7",
+                GITHUB_SHA=COMMIT,
+            )
+            with (
+                patch.dict(os.environ, env),
+                patch.object(cargo_handoff, "_tools", return_value=TOOLS),
+                patch("research_repo_tools.release_interfaces.require_release_checkout"),
+                patch.object(cargo_handoff, "api", side_effect=lambda endpoint, **kw: provider.read(endpoint)),
+                patch("research_repo_tools.dependency_provenance.check_release_dependencies") as published,
+            ):
+                with patch.object(cargo_handoff, "check_development_dependency", return_value=object()):
+                    self.assertEqual(cli.main(command), 0)
+                    self.assertEqual(outputs.read_bytes(), b"eligible=false\n")
+                    self.assertFalse(output.exists())
+                    published.assert_not_called()
+                outputs.unlink()
+                config_at_checkout = config.load(root=checkout)
+                for destination, actions_output in ((checkout / "handoff", outputs), (validated, outputs), (validated / "nested", outputs)):
+                    with self.subTest(destination=destination), self.assertRaisesRegex(ValueError, "separate external Cargo signing handoff"):
+                        cargo_handoff.prepare_cargo_handoff(config_at_checkout, validated, destination, actions_output)
+                    self.assertFalse(actions_output.exists())
+                for invalid, error in ((work, ValueError), (work / "absent" / "command", FileNotFoundError)):
+                    with self.subTest(invalid=invalid), self.assertRaises(error):
+                        cargo_handoff.prepare_cargo_handoff(config_at_checkout, validated, output, invalid)
+                    self.assertFalse(output.exists())
+                with self.subTest(command_file="symlink to a separate regular file"):
+                    link = work / "linked-output"
+                    outputs.write_bytes(b"original\n")
+                    try:
+                        link.symlink_to(outputs)
+                    except OSError as error:
+                        if getattr(error, "winerror", None) == 1314:
+                            self.skipTest("Windows account lacks file symlink privilege")
+                        raise
+                    self.assertTrue(link.samefile(outputs))
+                    with self.assertRaisesRegex(ValueError, "must not be a symlink"):
+                        cargo_handoff.prepare_cargo_handoff(config_at_checkout, validated, output, link)
+                    self.assertEqual(outputs.read_bytes(), b"original\n")
+                    self.assertFalse(output.exists())
+                outputs.unlink()
+                archive = validated / package
+                alternate = validated.with_name(validated.name.upper()) / package
+                if alternate.exists() and alternate.samefile(archive):
+                    self.assertEqual(archive.stat().st_nlink, 1)
+                    with self.assertRaisesRegex(ValueError, "separate Actions output file"):
+                        cargo_handoff.prepare_cargo_handoff(config_at_checkout, validated, output, alternate)
+                    self.assertEqual(archive.read_bytes(), payload)
+                    self.assertFalse(output.exists())
+                alias = work / "command-file-alias"
+                alias.hardlink_to(archive)
+                original_policy = policy_file.read_bytes()
+                for actions_output in (archive, alias, policy_file, output / "actions-output"):
+                    for event_name in ("push", "pull_request"):
+                        with self.subTest(actions_output=actions_output, event=event_name), patch.dict(os.environ, GITHUB_EVENT_NAME=event_name):
+                            with self.assertRaisesRegex(ValueError, "separate Actions output file"):
+                                cargo_handoff.prepare_cargo_handoff(config_at_checkout, validated, output, actions_output)
+                            self.assertEqual(archive.read_bytes(), payload)
+                            self.assertEqual(policy_file.read_bytes(), original_policy)
+                            self.assertFalse(output.exists())
+                alias.unlink()
+                create_manifest = cargo_handoff.create_evidence_manifest
+
+                for changed, diagnostic in ((validated / package, "validated archive changed"), (policy_file, "Cargo signing policy changed")):
+
+                    def change_after_validation(*args, path=changed, **kwargs):
+                        evidence = create_manifest(*args, **kwargs)
+                        with path.open("ab") as stream:
+                            stream.write(b"\n")
+                        return evidence
+
+                    with self.subTest(changed=changed), patch.object(cargo_handoff, "create_evidence_manifest", side_effect=change_after_validation):
+                        with self.assertRaisesRegex(ValueError, diagnostic):
+                            cargo_handoff.prepare_cargo_handoff(config_at_checkout, validated, output, outputs)
+                        self.assertFalse(output.exists())
+                        self.assertFalse(outputs.exists())
+                    (validated / package).write_bytes(payload)
+                    policy_file.write_bytes(original_policy)
+                self.assertEqual(cli.main(command), 0)
+                self.assertEqual(published.call_args.kwargs["packages"], ("research-repo-tools",))
+                self.assertEqual(outputs.read_bytes(), b"eligible=true\npackage=sample-1.2.3.crate\n")
+                frozen = (output / "validation.json").read_bytes()
+                self.assertEqual((output / package).read_bytes(), payload)
+                manifest = json.loads(frozen)
+                self.assertEqual(manifest["archive"]["sha256"], hashlib.sha256(payload).hexdigest())
+                workflow = policy.validation.workflow
+                self.assertEqual(manifest["run"]["path"], workflow)
+                for suffix in ("@main", "@refs/heads/main"):
+                    provider.run["path"] = workflow + suffix
+                    self.assertEqual(cli.main(command), 0)
+                    self.assertEqual((output / "validation.json").read_bytes(), frozen)
+                provider.run["path"] = workflow + "@refs/tags/main"
+                with contextlib.redirect_stderr(io.StringIO()) as error:
+                    self.assertEqual(cli.main(command), 1)
+                self.assertIn("trusted main-push", error.getvalue())
+                provider.run["path"] = workflow
+                (output / package).write_bytes(b"changed handoff")
+                with contextlib.redirect_stderr(io.StringIO()) as error:
+                    self.assertEqual(cli.main(command), 1)
+                self.assertIn("existing Cargo signing handoff differs", error.getvalue())
+                self.assertEqual((output / package).read_bytes(), b"changed handoff")
+                (output / package).write_bytes(payload)
+                failed = work / "failed handoff"
+
+                def interrupted(*args, **kwargs):
+                    (failed / "recovery").write_bytes(b"retained")
+                    raise OSError("handoff write interrupted")
+
+                with patch.object(cargo_handoff, "replace_many", side_effect=interrupted), self.assertRaisesRegex(OSError, "handoff write interrupted"):
+                    cargo_handoff.prepare_cargo_handoff(config.load(root=checkout), validated, failed, outputs)
+                self.assertEqual((failed / "recovery").read_bytes(), b"retained")
+            steps = yaml.safe_load(template("cargo-ci.yml", owner="example", repository="package"))["jobs"]["release-evidence"]["steps"]
+            self.assertEqual(
+                [step["uses"].split("@")[0] for step in steps if "uses" in step], ["actions/download-artifact", "actions/attest", "actions/upload-artifact"]
+            )
+            self.assertEqual(steps[1]["with"]["digest-mismatch"], "error")
+            provider.retain(frozen, payload)
+            artifact = dict(provider.artifact, name="cargo-producer-123-2")
+            artifact_digest = artifact["digest"]
+            assert isinstance(artifact_digest, str)
+            env.update(
+                HANDOFF_ID="42",
+                HANDOFF_DIGEST=artifact_digest[7:],
+                HANDOFF_ATTEMPT="2",
+                HANDOFF_PREFIX="cargo-producer",
+                PACKAGE_NAME=package,
+                RESPONSE_DIR=work.as_posix(),
+            )
+            (work / "123.json").write_bytes(encode(provider.run))
+            (work / "42.json").write_bytes(encode(artifact))
+            shell = workflow_bash()
+            capture = steps[2]["run"]
+            prefix = 'gh() { cat "$RESPONSE_DIR/${2##*/}.json"; }\n'
+
+            def check(**changes):
+                return run_subprocess(
+                    [shell, "-euo", "pipefail"], input=(prefix + capture).encode(), cwd=output, env={**env, **changes}, capture_output=True, timeout=30
+                )
+
+            for _ in range(2):
+                result = check()
+                self.assertEqual(result.returncode, 0, result.stderr)
+            for suffix, accepted in (("@main", True), ("@refs/heads/main", True), ("@other", False), ("@refs/tags/main", False)):
+                with self.subTest(workflow_ref=suffix):
+                    (work / "123.json").write_bytes(encode(dict(provider.run, path=workflow + suffix)))
+                    result = check()
+                    self.assertEqual(result.returncode == 0, accepted, result.stderr)
+            (work / "123.json").write_bytes(encode(provider.run))
+            stale = check(HANDOFF_ATTEMPT="1")
+            self.assertNotEqual(stale.returncode, 0)
+            self.assertIn(b"Re-run all jobs", stale.stderr)
+            (work / "124.json").write_bytes(encode(dict(provider.run, id=124)))
+            (work / "42.json").write_bytes(encode(artifact | {"name": "cargo-producer-124-2"}))
+            wrong_run = check(GITHUB_RUN_ID="124")
+            self.assertNotEqual(wrong_run.returncode, 0)
+            self.assertIn(b"Producer artifact belongs to a different run", wrong_run.stderr)
+            (work / "42.json").write_bytes(encode(artifact))
+            for changes in (
+                {"HANDOFF_DIGEST": "0" * 64},
+                {"GITHUB_SHA": "0" * 40},
+                {"GITHUB_WORKFLOW_REF": "example/package/.github/workflows/other.yml@refs/heads/main"},
+                {"PACKAGE_NAME": "other-1.2.3.crate"},
+                {"GITHUB_REPOSITORY": "example/other"},
+                {"GITHUB_EVENT_NAME": "pull_request"},
+            ):
+                self.assertNotEqual(check(**changes).returncode, 0, changes)
+            for change, message in (({"expired": True}, b"expired or empty"), ({"digest": "sha256:" + "0" * 64}, b"digest changed")):
+                (work / "42.json").write_bytes(encode(artifact | change))
+                rejected = check()
+                self.assertNotEqual(rejected.returncode, 0)
+                self.assertIn(message, rejected.stderr)
+            (work / "42.json").write_bytes(encode(artifact))
+            (output / package).write_bytes(payload + b"changed")
+            self.assertNotEqual(check().returncode, 0)
 
     def source(self):
         provider = Provider(SOURCE)
@@ -910,10 +1129,12 @@ class TestEvidenceInterfaces(unittest.TestCase):
             files[f"{info}/RECORD"] = "".join(f"{name},,\n" for name in (*files, f"{info}/RECORD"))
             for name, data in files.items():
                 package.writestr(name, data)
+        uv = resolve_executable("uv", cwd=root)
+        version = subprocess.check_output([uv, "--version"], cwd=root, timeout=30).decode().split()[1]
         project = root / "pyproject.toml"
         project.write_text(
             '[project]\nname="release-fixture"\nversion="0.1.0"\nrequires-python=">=3.15"\n[dependency-groups]\ntooling=["research-repo-tools==1.2.3"]\n'
-            f'[tool.uv.sources]\nresearch-repo-tools={{path="../{wheel.name}"}}\n',
+            f'[tool.uv]\nrequired-version="=={version}"\n[tool.uv.sources]\nresearch-repo-tools={{path="../{wheel.name}"}}\n',
             encoding="utf-8",
             newline="\n",
         )
@@ -921,9 +1142,8 @@ class TestEvidenceInterfaces(unittest.TestCase):
         # An ordinary interpreter started from this checkout could import it.
         (root / "research_repo_tools.py").write_bytes(b'raise RuntimeError("checkout module was imported")\n')
         marker = self.root / "verifier-started"
-        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("UV_")}
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("UV_") or key.upper() == "UV_PYTHON_INSTALL_DIR"}
         env.update(UV_OFFLINE="1", UV_PYTHON=sys.executable, UV_CACHE_DIR=str(root / ".uv-cache"), RRT_VERIFIER_MARKER=str(marker))
-        uv = resolve_executable("uv", cwd=root)
         just = resolve_executable("just", cwd=root)
         subprocess.run([uv, "lock", "--offline"], cwd=root, env=env, check=True, capture_output=True, timeout=60)
         probe = subprocess.run([just, "release-evidence"], cwd=root, env=env, check=True, capture_output=True, timeout=60)
@@ -996,11 +1216,19 @@ class TestEvidenceInterfaces(unittest.TestCase):
             "status": "invalid validation run status",
             "policy": "release evidence policy changed while waiting",
             "policy-before-poll": "release evidence policy changed while waiting",
+            "policy-selection": "release evidence policy changed while waiting",
         }
         for defect, diagnostic in diagnostics.items():
             with self.subTest(defect=defect):
                 interface_policy(self.root)
                 provider = Provider(SOURCE)
+                configuration = ["evidence.toml"]
+                if defect == "policy-selection":
+                    configuration = []
+                    tooling = self.root / "tooling"
+                    tooling.mkdir()
+                    selection = tooling / "release-workflow.toml"
+                    selection.write_bytes(b'schema=1\nnative-policy="evidence.toml"\n')
                 if defect in ("failure", "cancelled"):
                     provider.run["conclusion"] = defect
                 elif defect == "wrong-commit":
@@ -1014,6 +1242,8 @@ class TestEvidenceInterfaces(unittest.TestCase):
 
                 def read(endpoint, **kwargs):
                     result = provider.read(endpoint)
+                    if defect == "policy-selection" and endpoint == "actions/workflows/ci.yml":
+                        selection.write_bytes(b'schema=1\nnative-policy="other.toml"\n')
                     if (defect == "policy" and endpoint.startswith("actions/workflows/13/runs?")) or (
                         defect == "policy-before-poll" and endpoint == "actions/workflows/ci.yml"
                     ):
@@ -1028,7 +1258,7 @@ class TestEvidenceInterfaces(unittest.TestCase):
                     contextlib.redirect_stderr(io.StringIO()) as errors,
                 ):
                     self.assertEqual(
-                        cli.main(["--root", str(self.root), "release", "evidence", "wait", "evidence.toml", "--commit", COMMIT, "--attempts", "1"]), 1
+                        cli.main(["--root", str(self.root), "release", "evidence", "wait", *configuration, "--commit", COMMIT, "--attempts", "1"]), 1
                     )
                 self.assertEqual(output.getvalue(), "")
                 self.assertIn(diagnostic, errors.getvalue())
@@ -1435,24 +1665,26 @@ class TestEvidenceInterfaces(unittest.TestCase):
         self.assertEqual(self.output.read_bytes(), b"original")
 
     def test_normal_and_quiet_just_produce_the_same_file_based_identity(self):
-        import shlex
+        from tests.fixture_environment import justfile_with_uv_launcher
 
         just = shutil.which("just")
         self.assertIsNotNone(just, "Just is a required fixture prerequisite")
         assert just is not None
+        uv = shutil.which("uv")
+        assert uv is not None
+        version = subprocess.check_output([uv, "--version"], cwd=self.root, timeout=30).decode().split()[1]
+        (self.root / "pyproject.toml").write_bytes(f'[tool.uv]\nrequired-version="=={version}"\n'.encode())
         driver = self.root / "driver.py"
         driver.write_text(
             "import sys\nfrom pathlib import Path\n"
             f"sys.path.insert(0, {str(Path(__file__).resolve().parents[2])!r})\n"
             "from tests.fixtures.release_evidence import interface_fixture\n"
-            "raise SystemExit(interface_fixture(Path.cwd(), sys.argv[1:]))\n",
+            "assert sys.argv[1:6] == ['run', '--locked', '--group', 'dev', 'research-repo-tools']\n"
+            "raise SystemExit(interface_fixture(Path.cwd(), sys.argv[6:]))\n",
             encoding="utf-8",
             newline="\n",
         )
-        justfile = template("justfile").replace(
-            'uv run --locked --group dev research-repo-tools release evidence "$@"',
-            f'{shlex.quote(Path(sys.executable).as_posix())} driver.py release evidence "$@"',
-        )
+        justfile = justfile_with_uv_launcher(template("justfile"), sys.executable, str(driver))
         (self.root / "justfile").write_text(justfile, encoding="utf-8", newline="\n")
         records = []
         for quiet in (False, True):
@@ -3492,13 +3724,13 @@ class TestDraftPreparation(unittest.TestCase):
 
 class TestDraftWorkflowShell(unittest.TestCase):
     def test_shipped_shell_blocks_preserve_handoff_and_original_recovery(self):
-        guide = Path(__file__).with_name("PREPARING_DRAFTS.md")
-        if not guide.exists():
-            guide = Path(__file__).resolve().parents[2] / "docs/PREPARING_DRAFTS.md"
-        source = guide.read_text(encoding="utf-8").split("```yaml\n", 1)[1].split("\n```", 1)[0].replace("OWNER/REPO", "example/package")
-        jobs = yaml.safe_load(source)["jobs"]
-        verify = next(step["run"] for step in jobs["verify"]["steps"] if "run" in step)
-        writer = next(step["run"] for step in jobs["prepare"]["steps"] if "run" in step)
+        source = template("prepare-draft.yml", owner="example", repository="package")
+        workflow = yaml.safe_load(source)
+        jobs = workflow["jobs"]
+        self.assertEqual(workflow["permissions"], {"actions": "read", "contents": "read", "checks": "read"})
+        self.assertEqual(jobs["prepare"]["permissions"], {"actions": "read", "contents": "write", "checks": "read"})
+        verify = next(step["run"] for step in jobs["verify"]["steps"] if step.get("id") == "source")
+        writer = next(step["run"] for step in jobs["prepare"]["steps"] if step.get("name") == "Authenticate inert handoff and prepare unpublished draft")
         self.assertFalse(any("checkout@" in step.get("uses", "") for step in jobs["prepare"]["steps"]))
         with tempfile.TemporaryDirectory(prefix="workflow shell café ") as directory:
             root = Path(directory).resolve()
@@ -3528,28 +3760,31 @@ class TestDraftWorkflowShell(unittest.TestCase):
                 GITHUB_EVENT_NAME="push",
                 GITHUB_REF="refs/tags/v1.2.3",
                 RELEASE_TAG="v1.2.3",
+                GITHUB_SHA=COMMIT,
                 GITHUB_RUN_ID="101",
                 GITHUB_RUN_ATTEMPT="1",
                 GITHUB_OUTPUT=str(root / "command output"),
                 PYTHONPATH=str(checkout),
                 MSYS2_ARG_CONV_EXCL="*",
             )
-            prefix = (
-                """uv() { "$FIXTURE_PYTHON" -I -X utf8 "$FIXTURE_SCRIPT" "$@"; }
-git() { test "$*" = "--no-pager rev-parse refs/tags/v1.2.3^{commit}" || return 99; printf '%s\\n' """
-                + COMMIT
-                + "; }\n"
-            )
-            shell = shutil.which("bash")
-            if os.name == "nt":
-                # Resolve Git for Windows Bash, excluding the WSL launcher.
-                sh = shutil.which("sh")
-                shell = str(Path(sh).with_name("bash.exe")) if sh else None
-            self.assertIsNotNone(shell, "supported workflow tests require bash (Git for Windows supplies it)")
+            # Substitute the same installed fixture interpreter for both verified runtime paths.
+            verify = verify.replace('"$RUNNER_TEMP/test-runtime/bin/python"', "python")
+            prefix = """python() { "$FIXTURE_PYTHON" -I -X utf8 "$FIXTURE_SCRIPT" "$@"; }
+git() {
+  test "$1 $2" = "--no-pager rev-parse" || return 99
+  case "$3" in
+    "$GITHUB_SHA^{commit}") printf '%s\\n' "$GITHUB_SHA" ;;
+    'refs/tags/v1.2.3^{commit}') printf '%s\\n' "$FIXTURE_TAG_COMMIT" ;;
+    *) return 99 ;;
+  esac
+}
+"""
+            env["FIXTURE_TAG_COMMIT"] = COMMIT
+            shell = workflow_bash()
 
             def execute(block, *, cwd, environment=env):
                 return subprocess.run(
-                    [str(shell), "-euo", "pipefail"],
+                    [shell, "-euo", "pipefail"],
                     input=(prefix + block).encode("utf-8"),
                     cwd=cwd,
                     env=environment,
@@ -3557,9 +3792,21 @@ git() { test "$*" = "--no-pager rev-parse refs/tags/v1.2.3^{commit}" || return 9
                     timeout=120,
                 )
 
+            moved = execute(verify, cwd=checkout, environment={**env, "FIXTURE_TAG_COMMIT": "b" * 40})
+            self.assertEqual(moved.returncode, 1)
+            self.assertIn(b"fetched tag differs from the original push", moved.stderr)
+            self.assertFalse((temporary / "handoff").exists())
             result = execute(verify, cwd=checkout)
             self.assertEqual(result.returncode, 0, (result.stdout + result.stderr).decode("utf-8"))
             payload = (temporary / "handoff/handoff.json").read_bytes()
+            tooling = checkout / "tooling"
+            (tooling / "release-evidence.toml").rename(tooling / "custom native.toml")
+            (tooling / "release-workflow.toml").write_bytes(b'schema=1\nnative-policy="tooling/custom native.toml"\n')
+            custom_runner = root / "custom runner temp"
+            custom_runner.mkdir()
+            result = execute(verify, cwd=checkout, environment={**env, "RUNNER_TEMP": str(custom_runner)})
+            self.assertEqual(result.returncode, 0, (result.stdout + result.stderr).decode("utf-8"))
+            self.assertEqual((custom_runner / "handoff/handoff.json").read_bytes(), payload)
             provider = WorkflowProvider()
             provider.handoff(payload)
             env.update(RELEASE_COMMIT=COMMIT, HANDOFF_ID="301", HANDOFF_SHA256=provider.handoff_artifact["digest"][7:])

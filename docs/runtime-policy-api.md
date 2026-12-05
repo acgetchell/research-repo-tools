@@ -1,7 +1,7 @@
 # Isolated runtime policy API
 
 The runtime policy selects a complete, platform-specific dependency graph from a
-dedicated virtual project for isolated Python execution.
+dedicated virtual project or the exact published supplier in a consumer lock.
 It does not require equality with the consumer's development lock. For setup and commands, follow the
 [isolated runtime guide](INSTALLING.md#reproducible-isolated-release-runtimes).
 
@@ -12,14 +12,21 @@ It does not require equality with the consumer's development lock. For setup and
   executable uses structured arguments, a separate cwd, a cleaned environment,
   the bootstrap Python and no source builds. Existing directories are rejected.
   Resolution failures retain the new project for inspection.
-- `record_runtime_policy(root, destination, *, provider=None, build_directory=None)`:
+- `record_runtime_policy(root, destination, *, provider=None, build_directory=None, consumer=False)`:
   require a dedicated virtual project, current lock and complete `.venv` graph;
   authenticate locked registry identities and wheel bytes. Selected native
   packages must have current, authenticated local source-build receipts. Retain
   verified wheels, native receipts and logs, hash requirements and `runtime.json`
   in a new directory outside the project. Recheck input snapshots, installed
   bytes and native receipts at retention. A provider supplies registry bytes for
-  deterministic tests; it does not override verification.
+  deterministic tests; it does not override verification. With `consumer=True`
+  or CLI `release runtime record --consumer`, select the base
+  `research-repo-tools` dependency closure from the declared root Python project.
+  Evaluate markers on the producer platform and select the active index for
+  each installed dependency. Runtime policy v1 requires retained package
+  artifacts to originate from `files.pythonhosted.org`. Authenticate installed
+  packages against their locked wheels or source-build receipts. Tooling-group
+  extras and unrelated developer tools stay outside the credentialed runtime.
 - `install_runtime(policy, directory, *, artifacts, uv=None)`: install into a new
   venv from retained wheels only, with hash enforcement and no source builds or
   dependency re-resolution, then verify the installed graph. The generated
@@ -89,8 +96,9 @@ or its approved bundle while a release operation uses it.
 The policy is bounded to 256 packages, a 4 MiB manifest, 1 GiB of wheels and the
 existing 512 MiB per-wheel/native-observation limit. Native receipts/logs and
 individual installed metadata files read during discovery are bounded to 4 MiB.
-This initial contract is PyPI-only, one dedicated virtual project, default runtime
-requirements (including their requested extras), and one native Python/platform.
+A policy covers one native Python and platform. A dedicated project selects
+its default requirements and their requested extras. Consumer mode selects the
+base supplier and its transitive requirements.
 It does not export a universal cross-platform environment or a consumer development
 workspace. Separate native policies supply Linux, macOS and Windows writers.
 

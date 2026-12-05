@@ -31,12 +31,32 @@ class TestDependencyRecipes(unittest.TestCase):
         )
         update, *_, status = (shlex.split(line) for line in result.stderr.splitlines())
         self.assertEqual(update[:6], [python, "-I", "-X", "utf8", launcher, "run"])
-        variable, _, value = status[0].partition("=")
-        self.assertEqual(variable, "VIRTUAL_ENV")
+        self.assertEqual(status[:2], ["just", "--justfile"])
+        self.assertEqual(status[3:5], ["release-run", "--exec-uv"])
+        value = status[5]
         self.assertTrue(Path(value).is_absolute())
         self.assertEqual(Path(value).parent.name, ".controllers")
-        self.assertEqual(status[1:7], ["uv", "run", "--locked", "--active", "--only-group", "tooling"])
+        self.assertEqual(status[6:11], ["run", "--locked", "--active", "--only-group", "tooling"])
         self.assertEqual(status[-4:], ["release", "workflow", "status", "$@"])
+
+        # Run the controller with a probe in place of the selected uv to observe its actual environment and argv.
+        with tempfile.TemporaryDirectory(prefix="controller quoting ") as directory:
+            root = Path(directory)
+            probe = root / "observe.py"
+            probe.write_bytes(b'import json, os, sys\nprint(json.dumps([os.environ["VIRTUAL_ENV"], *sys.argv[1:]]))\n')
+            recipe = justfile_with_uv_launcher(template("justfile"), sys.executable, str(probe))
+            (root / "justfile").write_bytes(recipe.encode())
+            uv_version = subprocess.check_output([resolve_executable("uv"), "--version"], text=True, timeout=30).split()[1]
+            (root / "pyproject.toml").write_bytes(f'[tool.uv]\nrequired-version="=={uv_version}"\n'.encode())
+            result = subprocess.run(
+                [resolve_executable("just"), "release-run", "--exec-uv", value, python, launcher, ""],
+                cwd=root,
+                capture_output=True,
+                encoding="utf-8",
+                check=True,
+                timeout=30,
+            )
+            self.assertEqual(json.loads(result.stdout), [value, python, launcher, ""])
 
     def test_audit_security_and_updates_preserve_explicit_scope_and_failure_status(self):
         with tempfile.TemporaryDirectory(prefix="audit recipes café ") as directory:

@@ -442,21 +442,7 @@ def workflow_io(provider: WorkflowProvider):
 
 def workflow_fixture(arguments):
     """Execute the installed module, substituting only bootstrap/provider/Git I/O."""
-    expected = [
-        "run",
-        "--no-config",
-        "--no-project",
-        "--isolated",
-        "--no-cache",
-        "--python",
-        "3.15",
-        "--with",
-        "research-repo-tools==0.3.1",
-        "python",
-        "-I",
-        "-m",
-        "research_repo_tools",
-    ]
+    expected = ["-I", *(["-B"] if arguments[1:2] == ["-B"] else []), "-m", "research_repo_tools"]
     assert arguments[: len(expected)] == expected, arguments
     root = Path(os.environ["FIXTURE_ROOT"])
     provider = WorkflowProvider()

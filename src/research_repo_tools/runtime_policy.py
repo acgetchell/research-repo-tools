@@ -230,7 +230,7 @@ def _inventory(environment: Path) -> tuple[dict[str, Any], dict[str, dict[str, A
     return inventory, observations
 
 
-def _closure(requirements: list[str], metadata: dict[str, Any]) -> None:
+def _required_packages(requirements: list[str], metadata: dict[str, Any]) -> set[str]:
     pending = list(_requirements(requirements))
     seen: set[tuple[str, str]] = set()
     selected = set()
@@ -255,7 +255,11 @@ def _closure(requirements: list[str], metadata: dict[str, Any]) -> None:
                 if dependency.marker is None or dependency.marker.evaluate({"extra": extra}):
                     dependency.marker = None
                     pending.append(dependency)
-    if selected != metadata.keys():
+    return selected
+
+
+def _closure(requirements: list[str], metadata: dict[str, Any]) -> None:
+    if _required_packages(requirements, metadata) != metadata.keys():
         raise ValueError("runtime graph contains unexpected dependencies outside the selected requirement closure")
 
 

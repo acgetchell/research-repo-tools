@@ -2,14 +2,42 @@
 
 import os
 import shlex
+import shutil
 import tomllib
 from collections.abc import Mapping
 from pathlib import Path
 
 
+def _windows_workflow_bash() -> str | None:
+    """Search the Git for Windows bin and usr/bin layouts on PATH."""
+    for entry in os.get_exec_path():
+        directory = Path(entry)
+        if not directory.is_absolute() or directory.name.casefold() != "bin":
+            continue
+        root = directory.parent
+        if root.name.casefold() == "usr":
+            root = root.parent
+        bash = directory / "bash.exe"
+        if bash.is_file() and (root / "cmd" / "git.exe").is_file():
+            return str(bash)
+    return None
+
+
+def workflow_bash() -> str:
+    """Find the Bash and jq used to execute release workflow steps in tests."""
+    bash = _windows_workflow_bash() if os.name == "nt" else shutil.which("bash")
+    assert bash is not None and Path(bash).is_file(), "Install Bash (Git for Windows on Windows); see CONTRIBUTING.md."
+    assert shutil.which("jq") is not None, "Install jq and add it to PATH; see CONTRIBUTING.md."
+    return bash
+
+
 def justfile_with_uv_launcher(source: str, python: str, launcher: str) -> str:
-    """Substitute the fixture launcher in shell recipe bodies, preserving Just expressions."""
-    command = shlex.join([python, "-I", "-X", "utf8", launcher, "run"])
+    """Observe uv arguments at the shell and native release-command boundaries."""
+    probe = [python, "-I", "-X", "utf8", launcher]
+    command = shlex.join([*probe, "run"])
+    native = 'command = ["uv", *arguments]'
+    assert source.count(native) == 1, "expected the template's native release command"
+    source = source.replace(native, f"command = {probe!r} + arguments")
     return "".join(line.replace("uv run", command) if line.startswith("    ") else line for line in source.splitlines(keepends=True))
 
 

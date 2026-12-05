@@ -131,7 +131,14 @@ def verify_published_inventory(root: Path, target: ReleaseTarget, transfer: byte
 
 
 def receive_release_assets(
-    root: Path, target: ReleaseTarget, transfer: bytes, *, transfer_sha256: str, output: Path, limits: ArchiveLimits = ArchiveLimits()
+    root: Path,
+    target: ReleaseTarget,
+    transfer: bytes,
+    *,
+    transfer_sha256: str,
+    output: Path,
+    limits: ArchiveLimits = ArchiveLimits(),
+    complete_inventory: bool = False,
 ) -> None:
     """Recover an independently selected complete staged batch from its original draft asset IDs."""
     expected = _reviewed_inventory(target, transfer, transfer_sha256, limits)
@@ -140,6 +147,8 @@ def receive_release_assets(
 
     def observe() -> None:
         release = _observe_release_target(root, target, checkout=None)
+        if complete_inventory:
+            _require_reviewed_inventory(release, expected)
         states = dict(release.asset_states)
         if expected - set(release.assets) or any(states.get(identifier) != "uploaded" for _, identifier, _, _ in expected):
             raise ValueError("original staged asset identity changed")

@@ -4185,6 +4185,81 @@ class TestCandidatePublication(AcquisitionCase):
             "GITHUB_SHA": target.commit,
             "GITHUB_REF": f"refs/tags/{target.tag}",
         }
+        # The mutable draft authenticates staged bytes against the original signed artifact.
+        staged = json.loads(transfer)
+        staged["target"]["expected_title"] = target.tag
+        incoming = owner / "incoming"
+        frozen_event = dispatch.read_bytes()
+
+        def stage_event():
+            payload = deterministic_json(staged)
+            dispatch.write_bytes(
+                deterministic_json({"inputs": {"tag": target.tag, "transfer": payload.decode(), "digest": hashlib.sha256(payload).hexdigest()}})
+            )
+
+        stage_event()
+        staged_env = {**env, "GITHUB_WORKFLOW_REF": f"{target.repository}/.github/workflows/release-benchmarks.yml@refs/tags/{target.tag}"}
+        commands = hosted[: hosted.index("check-dispatch")]
+        receive = [*commands, "receive-benchmark", "--directory", str(incoming), "--repository", target.repository]
+        verify = [*commands, "check-benchmark", "--directory", str(incoming)]
+        with (
+            patch.dict(os.environ, staged_env),
+            patch.object(observation, "return_value", replace(release, draft=True, immutable=False, title=target.tag)),
+            patch("research_repo_tools.release_staging._download", side_effect=download),
+            patch("research_repo_tools.staged_benchmark.api", side_effect=read),
+            patch(
+                "research_repo_tools.staged_benchmark._configuration", return_value={"benchmark-asset": archive, "benchmark-workflow": "release-benchmarks.yml"}
+            ),
+            patch("research_repo_tools.staged_benchmark._native_policy_bytes", return_value=policy_files[owner / "evidence.toml"]),
+            patch("research_repo_tools.staged_benchmark._checkout") as observed_source,
+        ):
+            self.assertEqual(main(receive), 0)
+            self.assertEqual(main(verify), 0)
+            self.assertEqual(main(verify), 0)
+            self.assertEqual(self.log.read_bytes(), before)
+            self.assertEqual(observed_source.call_args.args, (checkout, native.package, version, target.commit))
+            malformed_dispatch = json.loads(dispatch.read_bytes())
+            malformed_dispatch["inputs"]["transfer"] = staged
+            dispatch.write_bytes(deterministic_json(malformed_dispatch))
+            with patch("sys.stderr", new_callable=io.StringIO) as error:
+                self.assertEqual(main(receive), 1)
+                self.assertIn("expected the serialized original benchmark transfer", error.getvalue())
+            stage_event()
+            with patch.dict(os.environ, {"GITHUB_WORKFLOW_REF": f"{target.repository}/.github/workflows/other.yml@refs/tags/{target.tag}"}):
+                with patch("sys.stderr", new_callable=io.StringIO) as error:
+                    self.assertEqual(main(verify), 1)
+                    self.assertIn("requires the configured workflow", error.getvalue())
+            extra = incoming / "unexpected.txt"
+            extra.write_bytes(b"unreviewed")
+            with patch("sys.stderr", new_callable=io.StringIO) as error:
+                self.assertEqual(main(verify), 1)
+                self.assertIn("requires the complete staged crate, archive, policy and acceptance", error.getvalue())
+            extra.unlink()
+            for key, value in (("GITHUB_RUN_ATTEMPT", "2"), ("GITHUB_SHA", "0" * 40), ("GITHUB_REF", "refs/tags/v9.0.0")):
+                with self.subTest(changed=key), patch.dict(os.environ, {key: value}):
+                    self.assertEqual(main(receive), 1)
+                    self.assertEqual(main(verify), 1)
+            staged["assets"][crate]["id"] += 500
+            stage_event()
+            self.assertEqual(main(receive), 1)
+            staged["assets"][crate]["id"] -= 500
+            stage_event()
+            (incoming / crate).write_bytes(b"changed")
+            self.assertEqual(main(verify), 1)
+            renewed = json.loads(accepted)
+            renewed["native"]["artifact"]["id"] += 1
+            for name, data in ((crate, b"changed"), ("acceptance.json", deterministic_json(renewed))):
+                original = json.loads(deterministic_json(staged))
+                self.assertNotEqual(data, payloads[name])
+                (incoming / name).write_bytes(data)
+                item = {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+                staged["inputs"][name] = item
+                staged["assets"][name].update(item)
+                stage_event()
+                self.assertEqual(main(verify), 1)
+                (incoming / name).write_bytes(payloads[name])
+                staged = original
+        dispatch.write_bytes(frozen_event)
         with (
             patch.dict(os.environ, env),
             patch("research_repo_tools.registry_dispatch._policy", return_value=load_published_event_policy(owner / "event.toml")),

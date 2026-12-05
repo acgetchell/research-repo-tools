@@ -557,6 +557,84 @@ class TestSourceBuilds(unittest.TestCase):
         with patch.object(runtime_policy_build, "_check_lock"), self.assertRaisesRegex(ValueError, "missing"):
             record_runtime_policy(self.root, self.root.parent / "missing receipt bundle", provider=self.provider)
 
+    def test_consumer_runtime_retains_only_the_supplier_and_its_locked_source_only_dependency(self) -> None:
+        from research_repo_tools import runtime_policy_build
+        from research_repo_tools.runtime_policy import verify_runtime
+
+        manifest = self.root / "pyproject.toml"
+        manifest.write_bytes(manifest.read_bytes() + b'tooling=["research-repo-tools==1.0","dev-tool==1.0"]\n')
+        lock = self.root / "uv.lock"
+        wheelhouse = self.root.parent / "published"
+        wheelhouse.mkdir()
+        artifacts: dict[str, bytes] = {}
+        for name in ("research-repo-tools", "dev-tool"):
+            filename = f"{name.replace('-', '_')}-1.0-py3-none-any.whl"
+            wheel = fixture_wheel(name, "1.0", "py3-none-any", requires=("sample-pkg==1.2.3",) if name == "research-repo-tools" else ())
+            (wheelhouse / filename).write_bytes(wheel)
+            url = "https://files.pythonhosted.org/packages/fixture/" + filename
+            digest = hashlib.sha256(wheel).hexdigest()
+            with lock.open("ab") as stream:
+                stream.write(
+                    (
+                        f'[[package]]\nname="{name}"\nversion="1.0"\nsource={{registry="https://pypi.org/simple"}}\n'
+                        f'wheels=[{{url="{url}",hash="sha256:{digest}",size={len(wheel)}}}]\n'
+                    ).encode()
+                )
+            self.provider.metadata[f"https://pypi.org/pypi/{name}/1.0/json"] = {
+                "info": {"name": name, "version": "1.0"},
+                "urls": [{"filename": filename, "url": url, "size": len(wheel), "digests": {"sha256": digest}, "yanked": False, "packagetype": "bdist_wheel"}],
+            }
+            artifacts[url] = wheel
+        self.build()
+        read_registry = self.provider.read
+
+        def read(url: str) -> bytes:
+            return artifacts[url] if url in artifacts else read_registry(url)
+
+        python = self.root / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        run_safe_command(
+            "uv",
+            [
+                "pip",
+                "install",
+                "--offline",
+                "--no-index",
+                "--no-deps",
+                "--no-config",
+                "--python",
+                str(python),
+                "--find-links",
+                str(wheelhouse),
+                "research-repo-tools==1.0",
+                "dev-tool==1.0",
+            ],
+        )
+        bundle = self.root.parent / "runtime-bundle"
+        with patch.object(runtime_policy_build, "_check_lock"), patch.object(self.provider, "read", side_effect=read):
+            policy = runtime_policy_build.record_runtime_policy(self.root, bundle, provider=self.provider, consumer=True)
+        packages = {item["name"]: item for item in json.loads(policy.payload)["packages"]}
+        self.assertEqual(set(packages), {"research-repo-tools", "sample-pkg"})
+        native = packages["sample-pkg"]
+        self.assertEqual(native["provenance"]["source"]["sha256"], hashlib.sha256(self.provider.source).hexdigest())
+        self.assertEqual(native["sha256"], hashlib.sha256(self.wheel).hexdigest())
+        receiving = self.root.parent / "receiver"
+        runtime_policy_build.install_runtime(policy, receiving, artifacts=bundle)
+        self.assertEqual(verify_runtime(policy, environment=receiving, artifacts=bundle), ("research-repo-tools", "sample-pkg"))
+        (bundle / native["filename"]).write_bytes(b"substituted wheel")
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            runtime_policy_build.install_runtime(policy, self.root.parent / "rejected", artifacts=bundle)
+        self.assertFalse((self.root.parent / "rejected").exists())
+        supplier_wheel = wheelhouse / "research_repo_tools-1.0-py3-none-any.whl"
+        run_safe_command("uv", ["pip", "install", "--offline", "--no-config", "--no-deps", "--reinstall", "--python", str(python), str(supplier_wheel)])
+        untrusted_bundle = self.root.parent / "direct-url-bundle"
+        with patch.object(runtime_policy_build, "_check_lock"), self.assertRaisesRegex(ValueError, "requires registry-installed distributions"):
+            runtime_policy_build.record_runtime_policy(self.root, untrusted_bundle, provider=self.provider, consumer=True)
+        self.assertFalse(untrusted_bundle.exists())
+        (self.root / "dependency-sources.toml").write_bytes(b'schema=1\n[projects.nested]\necosystem="python"\ndirectory="nested"\n')
+        with self.assertRaisesRegex(ValueError, "requires the declared root Python project"):
+            runtime_policy_build.record_runtime_policy(self.root, untrusted_bundle, provider=self.provider, consumer=True)
+        self.assertFalse(untrusted_bundle.exists())
+
     def test_runtime_bundle_rejects_stale_native_build_evidence(self) -> None:
         from research_repo_tools import runtime_policy_build
         from research_repo_tools.runtime_policy_build import record_runtime_policy

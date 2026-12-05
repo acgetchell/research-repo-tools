@@ -182,29 +182,7 @@ def maintainer_checks(justfile):
         ["run", "--locked", "python", "scripts/check_newlines.py"],
         ["run", "--locked", "--no-sync", "--no-python-downloads", "research-repo-tools", "python", "check"],
         ["run", "--locked", "actionlint"],
-        [
-            "run",
-            "--locked",
-            "actionlint",
-            "src/research_repo_tools/templates/publish-crates.yml",
-            "src/research_repo_tools/templates/publish-python.yml",
-            "src/research_repo_tools/templates/verify-release-crates.yml",
-            "src/research_repo_tools/templates/verify-release-python.yml",
-            "src/research_repo_tools/templates/zizmor.yml",
-        ],
-        [
-            "run",
-            "--locked",
-            "research-repo-tools",
-            "zizmor",
-            "check",
-            ".github",
-            "src/research_repo_tools/templates/publish-crates.yml",
-            "src/research_repo_tools/templates/publish-python.yml",
-            "src/research_repo_tools/templates/verify-release-crates.yml",
-            "src/research_repo_tools/templates/verify-release-python.yml",
-            "src/research_repo_tools/templates/zizmor.yml",
-        ],
+        ["run", "--locked", "python", "scripts/check_workflow_templates.py"],
     ]
 
 
