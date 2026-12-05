@@ -1110,7 +1110,19 @@ class TestMaintainerWorkflow(MaintainerWorkflowCase):
             selected.write_bytes((template("justfile") + receiver).encode())
             manifest = root / "pyproject.toml"
             arguments = ["two words", 'literal"quote', "single'quote", ""]
-            env = {**os.environ, "UV_NO_INDEX": "1", "UV_FIND_LINKS": root.as_uri(), "UV_CACHE_DIR": str(root / "cache")}
+            # Supply the existing interpreter on PATH with an empty managed installation directory and no downloads.
+            system_bin = Path(getattr(sys, "_base_executable", sys.executable)).resolve().parent
+            managed = root / "managed installations"
+            managed.mkdir()
+            env = {
+                **os.environ,
+                "PATH": os.pathsep.join((str(system_bin), os.environ["PATH"])),
+                "UV_PYTHON_DOWNLOADS": "never",
+                "UV_PYTHON_INSTALL_DIR": str(managed),
+                "UV_NO_INDEX": "1",
+                "UV_FIND_LINKS": root.as_uri(),
+                "UV_CACHE_DIR": str(root / "cache"),
+            }
             for document, expected in (
                 ('[tool.uv]\nrequired-version="==0.0.1"', 37),
                 ('[tool.uv]\nrequired-version=">=0.0.1"', 1),

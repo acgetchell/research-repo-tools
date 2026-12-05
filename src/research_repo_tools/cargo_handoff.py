@@ -29,12 +29,10 @@ def prepare_cargo_handoff(settings: Config, directory: Path, output: Path, githu
     if policy.guarantee != "cargo-archive" or policy.signing_job is None or policy.validation.branch != "main":
         raise ValueError("Cargo signing requires a signed archive policy for main")
     command_file = github_output.resolve()
-    if (
-        _in_checkout(command_file, directory.resolve())
-        or _in_checkout(command_file, output.resolve())
-        or (command_file.exists() and command_file.stat().st_nlink > 1)
+    if any(_in_checkout(command_file, protected.resolve()) for protected in (settings.root, directory, output)) or (
+        command_file.exists() and command_file.stat().st_nlink > 1
     ):
-        raise ValueError("use a separate Actions output file outside the validated package and Cargo signing handoff")
+        raise ValueError("use a separate Actions output file outside the checkout, validated package and Cargo signing handoff")
     development = check_development_dependency(settings.root)
     event = ("GITHUB_REPOSITORY", "GITHUB_EVENT_NAME", "GITHUB_REF", "GITHUB_WORKFLOW_REF")
     repo = policy.validation.repository

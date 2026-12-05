@@ -234,15 +234,16 @@ class TestEvidenceConsumer(unittest.TestCase):
                     self.assertFalse(output.exists())
                 alias = work / "command-file-alias"
                 alias.hardlink_to(archive)
-                for actions_output in (archive, alias, output / "actions-output"):
+                original_policy = policy_file.read_bytes()
+                for actions_output in (archive, alias, policy_file, output / "actions-output"):
                     for event_name in ("push", "pull_request"):
                         with self.subTest(actions_output=actions_output, event=event_name), patch.dict(os.environ, GITHUB_EVENT_NAME=event_name):
                             with self.assertRaisesRegex(ValueError, "separate Actions output file"):
                                 cargo_handoff.prepare_cargo_handoff(config_at_checkout, validated, output, actions_output)
                             self.assertEqual(archive.read_bytes(), payload)
+                            self.assertEqual(policy_file.read_bytes(), original_policy)
                             self.assertFalse(output.exists())
                 alias.unlink()
-                original_policy = policy_file.read_bytes()
                 create_manifest = cargo_handoff.create_evidence_manifest
 
                 for changed, diagnostic in ((validated / package, "validated archive changed"), (policy_file, "Cargo signing policy changed")):

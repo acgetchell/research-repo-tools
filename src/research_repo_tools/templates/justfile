@@ -227,7 +227,7 @@ release-review tag *args:
 [env("RRT_RELEASE_UV", env("UV", ""))]
 [env("RRT_RELEASE_UV_RUN_RECURSION_DEPTH", env("UV_RUN_RECURSION_DEPTH", ""))]
 [env("RRT_RELEASE_VIRTUAL_ENV", env("VIRTUAL_ENV", ""))]
-[script("uv", "run", "--no-config", "--no-project", "--isolated", "--managed-python", "--python", "3.15", "python", "-I")]
+[script("uv", "run", "--no-config", "--no-project", "--isolated", "--python", "3.15", "python", "-I")]
 release-run +args:
     import os, re, subprocess, sys, tomllib
     with open("pyproject.toml", "rb") as manifest:
