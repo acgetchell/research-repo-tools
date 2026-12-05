@@ -30,6 +30,7 @@ def test_benchmark_dispatch_retains_the_original_receipt_before_bootstrap(tmp_pa
     assert '"$GITHUB_EVENT_PATH"' in record["run"]
     assert retain["uses"].startswith("actions/upload-artifact@")
     assert retain["with"]["name"] == "benchmark-dispatch-${{ github.run_id }}-${{ github.run_attempt }}"
+    assert retain["with"]["path"] == "${{ runner.temp }}/benchmark-dispatch.json"
     assert checkout["uses"].startswith("actions/checkout@")
     assert jobs["fetch"]["permissions"] == {"actions": "read", "contents": "write"}
     assert all("checkout@" not in step.get("uses", "") for step in jobs["fetch"]["steps"])

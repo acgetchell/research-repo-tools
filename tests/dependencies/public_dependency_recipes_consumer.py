@@ -46,7 +46,7 @@ class TestDependencyRecipes(unittest.TestCase):
             probe.write_bytes(b'import json, os, sys\nprint(json.dumps([os.environ["VIRTUAL_ENV"], *sys.argv[1:]]))\n')
             recipe = justfile_with_uv_launcher(template("justfile"), sys.executable, str(probe))
             (root / "justfile").write_bytes(recipe.encode())
-            uv_version = subprocess.check_output([resolve_executable("uv"), "--version"], text=True).split()[1]
+            uv_version = subprocess.check_output([resolve_executable("uv"), "--version"], text=True, timeout=30).split()[1]
             (root / "pyproject.toml").write_bytes(f'[tool.uv]\nrequired-version="=={uv_version}"\n'.encode())
             result = subprocess.run(
                 [resolve_executable("just"), "release-run", "--exec-uv", value, python, launcher, ""],

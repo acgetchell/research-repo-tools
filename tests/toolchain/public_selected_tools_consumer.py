@@ -678,12 +678,8 @@ class TestCargoWorkflowShell(unittest.TestCase):
     def run_cargo_workflow(self, layout):
         verifier = yaml.safe_load(changelog.template("verify-release-crates.yml", owner="example", repository="package"))
         publisher = yaml.safe_load(changelog.template("publish-crates.yml", owner="example", repository="package"))
-        shell = shutil.which("bash")
-        if os.name == "nt":
-            # Resolve Git for Windows Bash, excluding the WSL launcher.
-            sh = shutil.which("sh")
-            shell = str(Path(sh).with_name("bash.exe")) if sh else None
-        self.assertIsNotNone(shell, "supported workflow tests require bash (Git for Windows supplies it)")
+        support = runpy.run_path(str(Path(__file__).resolve().parents[1] / "fixture_environment.py"))
+        shell = support["workflow_bash"]()
         with tempfile.TemporaryDirectory(prefix="cargo workflow café ") as directory:
             root = Path(directory).resolve()
             manifest = cargo_workflow_project(root, layout)
@@ -723,6 +719,7 @@ class TestCargoWorkflowShell(unittest.TestCase):
             prefix = 'uv() { "$FIXTURE_PYTHON" -I -X utf8 "$FIXTURE_SCRIPT" --cargo-workflow-fixture "$@"; }\n'
             prefix += 'gh() { cat "$FIXTURE_RESPONSE/${2##*/}.json"; }\n'
             initial_path = env["PATH"]
+            runtime_outputs = {}
             for name, job in (verifier["jobs"] | publisher["jobs"]).items():
                 # Fresh managed home per job models separate hosted runners.
                 env["RESEARCH_REPO_TOOLS_HOME"] = str(root / f"managed {name}")
@@ -739,6 +736,10 @@ class TestCargoWorkflowShell(unittest.TestCase):
                     # Model the pinned download action copying the producer's immutable bundle by ID.
                     bundle = runner / "runtime-bundle"
                     shutil.copytree(root / "runner verify/runtime-bundle", bundle)
+                    self.assertEqual(job["env"]["RUNTIME_DIGEST"], "${{ needs.verify.outputs.runtime-policy }}")
+                    self.assertEqual(job["env"]["RUNTIME_UV"], "${{ needs.verify.outputs.runtime-uv }}")
+                    self.assertEqual(runtime_outputs["digest"], hashlib.sha256((bundle / "runtime.json").read_bytes()).hexdigest())
+                    self.assertEqual(runtime_outputs["uv"], "0.13.12")
                     env.update(
                         HANDOFF_ID="401",
                         HANDOFF_DIGEST="c" * 64,
@@ -748,7 +749,8 @@ class TestCargoWorkflowShell(unittest.TestCase):
                         GITHUB_REF_NAME="v1.2.3",
                         GITHUB_REPOSITORY_ID="42",
                         FIXTURE_RESPONSE=runner.as_posix(),
-                        RUNTIME_DIGEST=hashlib.sha256((bundle / "runtime.json").read_bytes()).hexdigest(),
+                        RUNTIME_DIGEST=runtime_outputs["digest"],
+                        RUNTIME_UV=runtime_outputs["uv"],
                     )
                     repo = {"id": 42, "full_name": "example/package"}
                     (runner / "301.json").write_bytes(
@@ -816,9 +818,10 @@ class TestCargoWorkflowShell(unittest.TestCase):
                     upload = "cargo publish" in step["run"] and "--dry-run" not in step["run"]
                     command_file = runner / f"env-{index}"
                     path_file = runner / f"path-{index}"
+                    output_file = runner / f"output-{index}"
                     child_env = {
                         **env,
-                        "GITHUB_OUTPUT": (runner / "output").as_posix(),
+                        "GITHUB_OUTPUT": output_file.as_posix(),
                         "GITHUB_ENV": command_file.as_posix(),
                         "GITHUB_PATH": path_file.as_posix(),
                         **({"FIXTURE_UPLOAD_TIMEOUT": "1"} if upload else {}),
@@ -859,6 +862,10 @@ class TestCargoWorkflowShell(unittest.TestCase):
                         timeout=120,
                     )
                     self.assertEqual(result.returncode, 101 if upload else 0, f"{name}: {step['name']}\n{result.stdout}{result.stderr}")
+                    if step.get("id") == "runtime":
+                        self.assertEqual(job["outputs"]["runtime-policy"], "${{ steps.runtime.outputs.digest }}")
+                        self.assertEqual(job["outputs"]["runtime-uv"], "${{ steps.runtime.outputs.uv }}")
+                        runtime_outputs = dict(line.split("=", 1) for line in output_file.read_text(encoding="utf-8").splitlines())
                     if path_file.exists():
                         added = path_file.read_text(encoding="utf-8").splitlines()
                         env["PATH"] = os.pathsep.join([*reversed(added), env["PATH"]])
