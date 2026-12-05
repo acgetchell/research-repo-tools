@@ -220,10 +220,21 @@ class TestEvidenceConsumer(unittest.TestCase):
                     published.assert_not_called()
                 outputs.unlink()
                 config_at_checkout = config.load(root=checkout)
-                for destination, actions_output in ((checkout / "handoff", outputs), (validated, outputs), (output, output / "actions-output")):
+                for destination, actions_output in ((checkout / "handoff", outputs), (validated, outputs)):
                     with self.subTest(destination=destination), self.assertRaisesRegex(ValueError, "separate external Cargo signing handoff"):
                         cargo_handoff.prepare_cargo_handoff(config_at_checkout, validated, destination, actions_output)
                     self.assertFalse(actions_output.exists())
+                archive = validated / package
+                alias = work / "command-file-alias"
+                alias.hardlink_to(archive)
+                for actions_output in (archive, alias, output / "actions-output"):
+                    for event_name in ("push", "pull_request"):
+                        with self.subTest(actions_output=actions_output, event=event_name), patch.dict(os.environ, GITHUB_EVENT_NAME=event_name):
+                            with self.assertRaisesRegex(ValueError, "separate Actions output file"):
+                                cargo_handoff.prepare_cargo_handoff(config_at_checkout, validated, output, actions_output)
+                            self.assertEqual(archive.read_bytes(), payload)
+                            self.assertFalse(output.exists())
+                alias.unlink()
                 original_policy = policy_file.read_bytes()
                 create_manifest = cargo_handoff.create_evidence_manifest
 
@@ -313,8 +324,10 @@ class TestEvidenceConsumer(unittest.TestCase):
                     result = check()
                     self.assertEqual(result.returncode == 0, accepted, result.stderr)
             (work / "123.json").write_bytes(encode(provider.run))
+            stale = check(HANDOFF_ATTEMPT="1")
+            self.assertNotEqual(stale.returncode, 0)
+            self.assertIn(b"Re-run all jobs", stale.stderr)
             for changes in (
-                {"HANDOFF_ATTEMPT": "1"},
                 {"HANDOFF_DIGEST": "0" * 64},
                 {"GITHUB_RUN_ID": "124"},
                 {"GITHUB_SHA": "0" * 40},

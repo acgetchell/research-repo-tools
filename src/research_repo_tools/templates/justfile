@@ -11,17 +11,13 @@ actions_inputs := quote(".github/workflows")
 release_cargo := path_exists("Cargo.toml")
 # Keep the locked verifier outside the checkout at the same path across staging retries.
 release_environment := absolute_path("../release-handoffs/.controllers/" + sha256(justfile_directory()))
-release_run := "just --justfile " + quote(justfile()) + " release-run _release-command "
+release_run := "just --justfile " + quote(justfile()) + " release-run --exec-uv "
 release_controller := release_run + quote(release_environment) + " run --locked --active --only-group tooling --no-build --no-python-downloads --cache-dir ../release-handoffs/.uv-cache python -I -m research_repo_tools"
 release_uv := release_run + "''"
 release_tooling := if release_cargo == "true" { "toolchain run --tool cargo -- research-repo-tools " } else { "" }
 
 # Opt in by naming the trusted research-repo-tools selection in dependency-sources.toml.
 supplier_update := ""
-
-# Re-enter the locked controller with its stable external environment.
-_release-command environment +args:
-    environment="$1"; shift; if [ -n "$environment" ]; then export VIRTUAL_ENV="$environment"; fi; exec uv "$@"
 
 # Check Actions pins offline using the provisioned environment without syncing.
 actions-check:
@@ -226,22 +222,40 @@ release-review tag *args:
     {{ release_controller }} {{ release_tooling }}release workflow review "$@"
 
 # Invoke a Just recipe under the reviewed exact uv, including from a mismatched shell.
+[env("RRT_RELEASE_JUSTFILE", justfile())]
+[env("RRT_RELEASE_PATH", env("PATH"))]
+[env("RRT_RELEASE_UV", env("UV", ""))]
+[env("RRT_RELEASE_UV_RUN_RECURSION_DEPTH", env("UV_RUN_RECURSION_DEPTH", ""))]
+[env("RRT_RELEASE_VIRTUAL_ENV", env("VIRTUAL_ENV", ""))]
+[script("uv", "run", "--no-config", "--no-project", "--isolated", "--managed-python", "--python", "3.15", "python", "-I")]
 release-run +args:
-    #!/usr/bin/env sh
-    set -eu
-    pin=$(uv run --no-config --no-project --isolated --managed-python --python 3.15 python -I -c '
-    import re, sys, tomllib
+    import os, re, subprocess, sys, tomllib
     with open("pyproject.toml", "rb") as manifest:
         pin = tomllib.load(manifest).get("tool", {}).get("uv", {}).get("required-version")
     if not isinstance(pin, str) or not re.fullmatch(r"==(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", pin):
         sys.exit("release-run requires [tool.uv].required-version = ==X.Y.Z")
-    print(pin[2:])
-    ')
-    set -- --justfile {{ quote(justfile()) }} "$@"
-    case "$(uv --version) " in
-        "uv $pin "*) exec just "$@" ;;
-        *) exec uv tool run --no-config --isolated --from "uv==$pin" -- just "$@" ;;
-    esac
+
+    # The bootstrap interpreter is temporary. Restore the caller's resolver and controller identity.
+    for key in ("PATH", "UV", "UV_RUN_RECURSION_DEPTH", "VIRTUAL_ENV"):
+        original = os.environ.pop("RRT_RELEASE_" + key)
+        if original:
+            os.environ[key] = original
+        else:
+            os.environ.pop(key, None)
+    selected = os.environ.pop("RRT_RELEASE_JUSTFILE")
+    args = sys.argv[1:]
+    if args[0] == "--exec-uv":
+        if len(args) < 3:
+            sys.exit("release-run --exec-uv requires an environment argument and a uv command")
+        environment, *arguments = args[1:]
+        if environment:
+            os.environ["VIRTUAL_ENV"] = environment
+        command = ["uv", *arguments]
+    else:
+        command = ["just", "--justfile", selected, *args]
+    if subprocess.check_output(["uv", "--version"], text=True).split()[:2] != ["uv", pin[2:]]:
+        command = ["uv", "tool", "run", "--no-config", "--isolated", "--from", "uv" + pin, "--", *command]
+    sys.exit(subprocess.run(command).returncode)
 
 # Resolve, record, install or verify an independently selected release runtime.
 release-runtime +args:

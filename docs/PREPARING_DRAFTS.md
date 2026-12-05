@@ -107,6 +107,13 @@ The writer reserves a new state directory together with its first journal only
 after pre-effect checks pass. A rejected check before reservation leaves no
 partial directory. While the original execution remains active, retry with the
 same original handoff. A later run still requires original retained state.
+
+If the writer's runtime installation failed before draft preparation started,
+preserve the attempt-one runtime and handoff artifact IDs and digests. Check the
+original job steps and repository audit history for any draft creation or
+other writer for the tag. Escalate the retained evidence for manual
+reconciliation. The automated same-tag recovery below requires the original
+journal. A fresh Actions attempt cannot reconstruct it from the handoff alone.
 Recovery cannot regenerate notes, reselect evidence or start with an empty receipt.
 It needs the same repository/tag serialization group as every other writer.
 Upload-on-failure cannot guarantee durability after hard runner termination or

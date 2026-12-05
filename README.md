@@ -185,7 +185,7 @@ just templates RECOVERING_RELEASES.md
 ```
 
 The shipped Justfile reads the exact `[tool.uv].required-version` from your manifest.
-Replace a local uv launcher with the shipped `release-run` and its private helper.
+Replace a local uv launcher with the shipped `release-run` recipe and its release command variables.
 Keep using `just tag "$TAG"` and the regular release recipes. For a consumer-specific
 recipe use `just release-run RECIPE ...`. The launcher selects the pinned uv for
 that invocation and preserves the release controller's external environment and managed Cargo.

@@ -1102,7 +1102,12 @@ class TestMaintainerWorkflow(MaintainerWorkflowCase):
                 fixture_wheel("uv", "0.0.1", "py3-none-any", module=probe.encode(), entry_points="[console_scripts]\nuv = uv:main\n")
             )
             selected = root / "selected release.just"
-            selected.write_bytes((template("justfile") + '\nprobe +args:\n    uv "$@"\n').encode())
+            # Observe the recipe's native argv without introducing another shell's argument parser.
+            receiver = (
+                f'\n[script({json.dumps(sys.executable, ensure_ascii=False)}, "-I")]\nprobe +args:\n'
+                '    import subprocess, sys\n    sys.exit(subprocess.run(["uv", *sys.argv[1:]]).returncode)\n'
+            )
+            selected.write_bytes((template("justfile") + receiver).encode())
             manifest = root / "pyproject.toml"
             arguments = ["two words", 'literal"quote', "single'quote", ""]
             env = {**os.environ, "UV_NO_INDEX": "1", "UV_FIND_LINKS": root.as_uri(), "UV_CACHE_DIR": str(root / "cache")}

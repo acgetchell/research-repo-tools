@@ -28,6 +28,13 @@ def prepare_cargo_handoff(settings: Config, directory: Path, output: Path, githu
     policy = _registry_evidence_policy(settings, _parse_evidence_policy(policy_bytes))
     if policy.guarantee != "cargo-archive" or policy.signing_job is None or policy.validation.branch != "main":
         raise ValueError("Cargo signing requires a signed archive policy for main")
+    command_file = github_output.resolve()
+    if (
+        command_file.is_relative_to(directory.resolve())
+        or command_file.is_relative_to(output.resolve())
+        or (command_file.exists() and command_file.stat().st_nlink > 1)
+    ):
+        raise ValueError("use a separate Actions output file outside the validated package and Cargo signing handoff")
     development = check_development_dependency(settings.root)
     event = ("GITHUB_REPOSITORY", "GITHUB_EVENT_NAME", "GITHUB_REF", "GITHUB_WORKFLOW_REF")
     repo = policy.validation.repository
@@ -37,7 +44,7 @@ def prepare_cargo_handoff(settings: Config, directory: Path, output: Path, githu
         print("CI package validated. Signing requires a published supplier on the configured main push.")
         return
     output = _directory_target(output)
-    if _in_checkout(output, settings.root) or output == directory.resolve() or github_output.resolve().is_relative_to(output):
+    if _in_checkout(output, settings.root) or output == directory.resolve():
         raise ValueError("use a separate external Cargo signing handoff and Actions output file")
     dependencies = DependencyOperation(settings.root, (PACKAGE,))
     commit = os.environ["GITHUB_SHA"]

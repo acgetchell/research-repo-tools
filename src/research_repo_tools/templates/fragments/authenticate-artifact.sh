@@ -1,6 +1,12 @@
 set -euo pipefail
 [[ "$HANDOFF_ID" =~ ^[1-9][0-9]*$ && "$HANDOFF_DIGEST" =~ ^[0-9a-f]{64}$ ]] || { echo 'Invalid producer artifact ID or digest' >&2; exit 1; }
-[[ "$HANDOFF_ATTEMPT" == "$GITHUB_RUN_ATTEMPT" ]] || { echo 'Producer attempt changed' >&2; exit 1; }
+[[ "$HANDOFF_ATTEMPT" == "$GITHUB_RUN_ATTEMPT" ]] || {
+  echo 'Producer attempt changed' >&2
+  if [[ "$HANDOFF_PREFIX" == cargo-producer ]]; then
+    echo 'Select Re-run all jobs so the Cargo package producer also runs in this attempt.' >&2
+  fi
+  exit 1
+}
 workflow=${GITHUB_WORKFLOW_REF#"$GITHUB_REPOSITORY/"}
 workflow=${workflow%"@$GITHUB_REF"}
 gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" |

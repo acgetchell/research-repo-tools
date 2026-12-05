@@ -32,22 +32,25 @@ class TestDependencyRecipes(unittest.TestCase):
         update, *_, status = (shlex.split(line) for line in result.stderr.splitlines())
         self.assertEqual(update[:6], [python, "-I", "-X", "utf8", launcher, "run"])
         self.assertEqual(status[:2], ["just", "--justfile"])
-        self.assertEqual(status[3:5], ["release-run", "_release-command"])
+        self.assertEqual(status[3:5], ["release-run", "--exec-uv"])
         value = status[5]
         self.assertTrue(Path(value).is_absolute())
         self.assertEqual(Path(value).parent.name, ".controllers")
         self.assertEqual(status[6:11], ["run", "--locked", "--active", "--only-group", "tooling"])
         self.assertEqual(status[-4:], ["release", "workflow", "status", "$@"])
 
-        # Run the private recipe with a probe in place of uv to observe the actual environment and argv.
+        # Run the controller with a probe in place of the selected uv to observe its actual environment and argv.
         with tempfile.TemporaryDirectory(prefix="controller quoting ") as directory:
             root = Path(directory)
             probe = root / "observe.py"
             probe.write_bytes(b'import json, os, sys\nprint(json.dumps([os.environ["VIRTUAL_ENV"], *sys.argv[1:]]))\n')
-            recipe = template("justfile").replace('exec uv "$@"', shlex.join([sys.executable, "-I", "-X", "utf8", str(probe)]) + ' "$@"')
+            probe_args = [sys.executable, "-I", "-X", "utf8", str(probe)]
+            recipe = template("justfile").replace('command = ["uv", *arguments]', f"command = {probe_args!r} + arguments")
             (root / "justfile").write_bytes(recipe.encode())
+            uv_version = subprocess.check_output([resolve_executable("uv"), "--version"], text=True).split()[1]
+            (root / "pyproject.toml").write_bytes(f'[tool.uv]\nrequired-version="=={uv_version}"\n'.encode())
             result = subprocess.run(
-                [resolve_executable("just"), "_release-command", value, python, launcher, ""],
+                [resolve_executable("just"), "release-run", "--exec-uv", value, python, launcher, ""],
                 cwd=root,
                 capture_output=True,
                 encoding="utf-8",
