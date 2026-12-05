@@ -2,9 +2,22 @@
 
 import os
 import shlex
+import shutil
 import tomllib
 from collections.abc import Mapping
 from pathlib import Path
+
+
+def workflow_bash() -> str:
+    """Find the Bash and jq used to execute release workflow steps in tests."""
+    bash = shutil.which("bash")
+    if os.name == "nt":
+        # Use Git for Windows Bash, excluding the WSL launcher.
+        sh = shutil.which("sh")
+        bash = str(Path(sh).with_name("bash.exe")) if sh else None
+    assert bash is not None and Path(bash).is_file(), "Install Bash (Git for Windows on Windows); see CONTRIBUTING.md."
+    assert shutil.which("jq") is not None, "Install jq and add it to PATH; see CONTRIBUTING.md."
+    return bash
 
 
 def justfile_with_uv_launcher(source: str, python: str, launcher: str) -> str:

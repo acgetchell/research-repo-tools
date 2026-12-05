@@ -61,6 +61,7 @@ from research_repo_tools.release_validation import (
     verify_attestation,
     verify_distributions,
 )
+from tests.fixture_environment import workflow_bash
 from tests.fixtures import release_evidence
 from tests.fixtures.release_evidence import (
     COMMIT,
@@ -228,6 +229,21 @@ class TestEvidenceConsumer(unittest.TestCase):
                     with self.subTest(invalid=invalid), self.assertRaises(error):
                         cargo_handoff.prepare_cargo_handoff(config_at_checkout, validated, output, invalid)
                     self.assertFalse(output.exists())
+                with self.subTest(command_file="symlink to a separate regular file"):
+                    link = work / "linked-output"
+                    outputs.write_bytes(b"original\n")
+                    try:
+                        link.symlink_to(outputs)
+                    except OSError as error:
+                        if getattr(error, "winerror", None) == 1314:
+                            self.skipTest("Windows account lacks file symlink privilege")
+                        raise
+                    self.assertTrue(link.samefile(outputs))
+                    with self.assertRaisesRegex(ValueError, "must not be a symlink"):
+                        cargo_handoff.prepare_cargo_handoff(config_at_checkout, validated, output, link)
+                    self.assertEqual(outputs.read_bytes(), b"original\n")
+                    self.assertFalse(output.exists())
+                outputs.unlink()
                 archive = validated / package
                 alternate = validated.with_name(validated.name.upper()) / package
                 if alternate.exists() and alternate.samefile(archive):
@@ -317,8 +333,7 @@ class TestEvidenceConsumer(unittest.TestCase):
             )
             (work / "123.json").write_bytes(encode(provider.run))
             (work / "42.json").write_bytes(encode(artifact))
-            shell = shutil.which("bash") if os.name != "nt" else str(Path(shutil.which("sh") or "").with_name("bash.exe"))
-            assert shell is not None
+            shell = workflow_bash()
             capture = steps[2]["run"]
             prefix = 'gh() { cat "$RESPONSE_DIR/${2##*/}.json"; }\n'
 
@@ -3765,16 +3780,11 @@ git() {
 }
 """
             env["FIXTURE_TAG_COMMIT"] = COMMIT
-            shell = shutil.which("bash")
-            if os.name == "nt":
-                # Resolve Git for Windows Bash, excluding the WSL launcher.
-                sh = shutil.which("sh")
-                shell = str(Path(sh).with_name("bash.exe")) if sh else None
-            self.assertIsNotNone(shell, "supported workflow tests require bash (Git for Windows supplies it)")
+            shell = workflow_bash()
 
             def execute(block, *, cwd, environment=env):
                 return subprocess.run(
-                    [str(shell), "-euo", "pipefail"],
+                    [shell, "-euo", "pipefail"],
                     input=(prefix + block).encode("utf-8"),
                     cwd=cwd,
                     env=environment,
