@@ -1443,6 +1443,10 @@ def _separate_entry_details(lines: list[str]) -> list[str]:
 def postprocess_text(text: str, *, keep_heading_targets: bool = False) -> str:
     """Apply one common Markdown policy, preserving fenced code and reference links."""
     text = text.replace("\r\n", "\n").replace("\r", "\n")
+    if not keep_heading_targets and "]:" in text:
+        # Capture reference-based navigation before literal-block protection
+        # temporarily removes multiline definitions from the document.
+        keep_heading_targets = _has_local_fragment_link(text.split("\n"))
     text, code_blocks = _protect_literal_blocks(text)
     text = _strip_dependabot_metadata(text)
     text = _normalize_inline_prose(text)

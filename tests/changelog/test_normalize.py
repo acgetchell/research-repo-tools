@@ -854,6 +854,14 @@ class TestSquashHeadingNormalization:
         assert f"- **Verify**\n\n  - Then publish.\n\n---\n\n{wrapped}\n" in result
         assert postprocess_text(result) == result
 
+    def test_multiline_fragment_reference_preserves_navigable_headings(self) -> None:
+        source = "# Changelog\n\n## [1.0.0]\n\n### Added\n\n[Jump][jump]\n\n#### Details\n\nFirst.\n\n#### Details\n\nSecond.\n\n[jump]:\n  #details\n"
+        result = postprocess_text(source)
+        assert "#### Details\n" in result
+        assert "#### Details (1)\n" in result
+        assert "[Jump][jump]" in result and "[jump]:\n  #details" in result
+        assert postprocess_text(result) == result
+
     def test_repeated_subsection_keeps_prose_after_local_definitions_and_preserves_footer(self) -> None:
         source = (
             "# Changelog\n\n## [Unreleased]\n\n### Added\n\n#### Verify\n\nSee the [guide].\n\n"
