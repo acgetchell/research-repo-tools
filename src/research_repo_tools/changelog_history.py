@@ -11,7 +11,7 @@ from markdown_it.common.utils import normalizeReference
 
 from research_repo_tools import archive_changelog as archive
 from research_repo_tools import changelog_notes
-from research_repo_tools.markdown import heading_documents, referenced_labels, relocate_destination, relocate_links
+from research_repo_tools.markdown import checked_references, heading_documents, reference_blocks, referenced_labels, relocate_destination, relocate_links
 from research_repo_tools.source_exports import _git
 
 
@@ -111,6 +111,18 @@ def _heading_identity(line: str, definitions: dict[str, tuple[str, str]]):
     return heading.version, heading.date, links
 
 
+def _restore_introduction(path: Path, original: str, introduction: str, releases: str) -> str:
+    """Keep an existing introduction and its reference links when an archive grows."""
+    available = checked_references(reference_blocks(original))
+    used = referenced_labels(introduction, available)
+    text = introduction + releases
+    if used:
+        text = archive._append_link_defs(text, {label: available[label].standalone for label in used})
+    if referenced_labels(introduction, {block.label for block in reference_blocks(text)}) != used:
+        raise ValueError(f"conflicting published reference in archive introduction: {path}")
+    return text
+
+
 def preserve(root: Path, commit: str, retained: dict[Path, bytes], outputs: dict[Path, bytes]) -> dict[Path, bytes]:
     """Verify both sides against reviewed history and splice back the authored bytes."""
     reviewed = _reviewed(root, commit)
@@ -143,17 +155,16 @@ def preserve(root: Path, commit: str, retained: dict[Path, bytes], outputs: dict
                 outputs[path] = current_archive
                 continue
         text = outputs[path].decode("utf-8")
-        if path != root / "CHANGELOG.md" and path in retained:
-            # A newly archived patch can grow an existing archive. Keep the
-            # introduction the maintainer already has, including its line endings.
-            existing_start = min((item.start for item in current.values() if item.path == path), default=len(retained[path].decode("utf-8")))
-            incoming_start = min(item.start for item in rendered.values() if item.path == path)
-            edits.append((0, incoming_start, retained[path].decode("utf-8")[:existing_start]))
         for start, end, body in sorted(edits, reverse=True):
             if body and not body.endswith(("\n", "\r")) and end < len(text):
                 # A section originally at EOF may now precede another heading.
                 body += "\r\n" if text.endswith("\r\n", start, end) else "\n"
             text = text[:start] + body + text[end:]
+        if path != root / "CHANGELOG.md" and path in retained:
+            original = retained[path].decode("utf-8")
+            existing_start = min((item.start for item in current.values() if item.path == path), default=len(original))
+            incoming_start = min(item.start for item in rendered.values() if item.path == path)
+            text = _restore_introduction(path, original, original[:existing_start], text[incoming_start:])
         outputs[path] = text.encode("utf-8")
     # Restoring an archive introduction can introduce a definition that binds a
     # previously literal label in a release moved from the root changelog.

@@ -252,6 +252,55 @@ class TestCitationDates(unittest.TestCase):
                     self.assertEqual(path.read_bytes(), previous)
                     self.assertEqual(archive.read_bytes(), older)
 
+    def test_growing_archive_keeps_links_used_only_by_its_introduction(self):
+        from markdown_it import MarkdownIt
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            path = root / "CHANGELOG.md"
+            archive = root / "docs/archives/changelog/1.0.md"
+            archive.parent.mkdir(parents=True)
+            introduction = b"# Archived notes\r\n\r\nSee [policy]. Keep [literal] and `[example]`.\r\n\r\n"
+            definition = b"[policy]:\r\n  <https://example.org/policy>\r\n  'Policy guide'"
+            old = introduction + b"## [1.0.0]\r\n\r\nOlder.\r\n\r\n" + definition + b"\r\n[example]: unused.md\r\n"
+            previous = b"# Changelog\n\n## [1.0.1]\n\nPatch.\n"
+            originals = {path: previous, archive: old}
+            settings = reviewed_changelog(root)
+
+            def generate(new_patch, footer, *, dry_run=False):
+                rendered = f"# Changelog\n\n## [1.1.0]\n\nNext.\n\n## [1.0.2]\n\n{new_patch}\n\n## [1.0.1]\n\nPatch.\n\n## [1.0.0]\n\nOlder.\n\n{footer}\n"
+                with patch.object(changelog, "_run_cliff", return_value=rendered):
+                    return changelog.generate(settings, dry_run=dry_run)
+
+            with patch("research_repo_tools.changelog_history._reviewed", return_value=originals):
+                path.write_bytes(previous)
+                archive.write_bytes(old)
+                for label, footer, diagnostic in (
+                    ("policy", "[policy]: https://example.org/other 'Policy guide'", "Conflicting reference definitions"),
+                    ("policy", "[policy]: https://example.org/policy 'Other title'", "Conflicting reference definitions"),
+                    ("literal", "[literal]: https://example.org/new", "conflicting published reference in archive introduction"),
+                ):
+                    for dry_run in (True, False):
+                        with self.subTest(footer=footer, dry_run=dry_run), self.assertRaisesRegex(ValueError, diagnostic):
+                            generate(f"Use [{label}].", footer, dry_run=dry_run)
+                        self.assertEqual({file: file.read_bytes() for file in originals}, originals)
+
+                for new_patch, footer in (("New patch.", ""), ("Use [policy].", '[POLICY]: https://example.org/policy "Policy guide"')):
+                    with self.subTest(new_patch=new_patch):
+                        path.write_bytes(previous)
+                        archive.write_bytes(old)
+                        generate(new_patch, footer)
+                        published = archive.read_bytes()
+                        self.assertTrue(published.startswith(introduction))
+                        self.assertEqual(published.lower().count(b"[policy]:"), 1)
+                        self.assertNotIn(b"unused.md", published)
+                        html = MarkdownIt("commonmark").render(published.decode())
+                        self.assertIn(
+                            '<p>See <a href="https://example.org/policy" title="Policy guide">policy</a>. Keep [literal] and <code>[example]</code>.</p>', html
+                        )
+                        generate(new_patch, footer)
+                        self.assertEqual(archive.read_bytes(), published)
+
     def test_linked_image_references_survive_rotation_and_reject_destination_drift(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
