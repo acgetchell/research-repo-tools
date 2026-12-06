@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from research_repo_tools import archive_changelog, changelog, changelog_issues, cli, config, postprocess_changelog, update_release
-from research_repo_tools.markdown import relocate_links
+from research_repo_tools.markdown import reference_blocks, relocate_links
 from research_repo_tools.process import run_git_command, run_safe_command
 
 
@@ -228,6 +228,23 @@ def test_relocation_resolves_entity_encoded_dot_segments_beside_malformed_links(
     text = '[guide](dir/&#46;&#46;/guide.md "Guide") and [example](<unfinished)'
     result = relocate_links(text, "../../..")
     assert MarkdownIt("commonmark").render(result) == '<p><a href="../../../guide.md" title="Guide">guide</a> and [example](&lt;unfinished)</p>\n'
+
+
+@pytest.mark.parametrize("intro,indent,top_level", [("Intro", "", True), ("- Intro", "  ", False), ("> Intro", "  ", False)])
+def test_legacy_references_keep_their_original_container(tmp_path, intro, indent, top_level):
+    from markdown_it import MarkdownIt
+
+    tail = f"{intro}\n{indent}[guide]: docs/guide.md\n"
+    (block,) = reference_blocks(tail)
+    assert block.legacy and block.top_level == top_level
+    assert reference_blocks(tail, top_level_only=True) == ([block] if top_level else [])
+    path = tmp_path / "CHANGELOG.md"
+    path.write_bytes(("# Changelog\n\n## [1.1.0]\n\nNew.\n\n## [1.0.0]\n\nSee [guide].\n\n" + tail).encode())
+    archive_changelog.archive_changelog(path)
+    archived = (tmp_path / "docs/archives/changelog/1.0.md").read_text(encoding="utf-8")
+    assert '<p>See <a href="../../../docs/guide.md">guide</a>.</p>' in MarkdownIt("commonmark").render(archived)
+    if not top_level:
+        assert tail.replace("docs/guide.md", "../../../docs/guide.md") in archived
 
 
 def test_final_formatter_validation_preserves_original_on_unfixable_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

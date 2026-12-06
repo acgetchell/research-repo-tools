@@ -173,6 +173,9 @@ def _reference_tokens(text: str, lines: list[str]) -> tuple[list[Token], list[To
                         if definition.type == "definition":
                             definition.meta["legacy"] = True
                             definition.map = [row, row + 1]
+                            # Re-parsing one line loses its container. The inline
+                            # token sits one level below the original paragraph.
+                            definition.level = token.level - 1
                             definitions.append(definition)
     return tokens, definitions
 
