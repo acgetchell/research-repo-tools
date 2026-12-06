@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from research_repo_tools import changelog, cli, config
 from research_repo_tools.process import run_git_bytes
+from tests.fixture_environment import git_environment
 
 
 class TestCitationDates(unittest.TestCase):
@@ -245,6 +246,28 @@ class TestCitationDates(unittest.TestCase):
                     self.assertEqual(path.read_bytes(), previous)
                     self.assertEqual(archive.read_bytes(), older)
 
+    def test_preserved_final_paragraph_stays_separate_from_a_following_release(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            path = root / "CHANGELOG.md"
+            original = b"# Changelog\n\n## [1.0.1]\n\n- Reviewed paragraph."
+            path.write_bytes(original)
+            (root / "cliff.toml").write_bytes(b"[changelog]\n")
+            settings = config.parse({"changelog": {"cliff-config": "cliff.toml", "published-history": "a" * 40}}, root=root)
+            older = "## [1.0.0]\n\n- Earlier history.\n"
+            generated = original.decode().replace("Reviewed paragraph.", "Updated rendering.") + "\n" + older
+            with (
+                patch("research_repo_tools.changelog_history._reviewed", return_value={path: original}),
+                patch.object(changelog, "_run_cliff", return_value=generated),
+            ):
+                preview = changelog.generate(settings, dry_run=True)
+                self.assertEqual(path.read_bytes(), original)
+                self.assertIn("- Reviewed paragraph.\n\n" + older, preview)
+                for _ in range(2):
+                    self.assertEqual(changelog.generate(settings), preview)
+                    self.assertEqual(path.read_bytes(), preview.encode())
+                    self.assertIn("Earlier history.", changelog.notes(settings, "v1.0.0")[0])
+
     def test_history_compares_heading_destinations_and_ignores_code_examples(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
@@ -319,8 +342,7 @@ class TestCitationDates(unittest.TestCase):
 
     @unittest.skipIf(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", "disposable Git mutations disabled")
     def test_published_history_checks_real_ancestor_and_preserves_checkout_bytes(self):
-        environment = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
-        environment.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        environment = git_environment()
         with tempfile.TemporaryDirectory(prefix="changelog café ") as temporary:
             root = Path(temporary).resolve()
 

@@ -26,8 +26,10 @@ class Section:
         return {label: self.definitions[label] for label in changelog_notes._required_references(body) & self.definitions.keys()}
 
     def matches(self, body: str, references: dict[str, str]) -> bool:
-        """Compare Markdown content across Git's LF and CRLF checkout representations."""
-        return self.body.replace("\r\n", "\n") == body.replace("\r\n", "\n") and self.references_for(self.body) == references
+        """Compare prose independently of checkout EOLs and the delimiter before the next section."""
+        retained = self.body.replace("\r\n", "\n").removesuffix("\n")
+        expected = body.replace("\r\n", "\n").removesuffix("\n")
+        return retained == expected and self.references_for(self.body) == references
 
 
 def _sections(files: dict[Path, bytes]) -> dict[str, Section]:
@@ -135,11 +137,17 @@ def preserve(root: Path, commit: str, retained: dict[Path, bytes], outputs: dict
             incoming_start = min(item.start for item in rendered.values() if item.path == path)
             edits.append((0, incoming_start, retained[path].decode("utf-8")[:existing_start]))
         for start, end, body in sorted(edits, reverse=True):
+            if body and not body.endswith(("\n", "\r")) and end < len(text):
+                # A section originally at EOF may now precede another heading.
+                body += "\r\n" if text.endswith("\r\n", start, end) else "\n"
             text = text[:start] + body + text[end:]
         outputs[path] = text.encode("utf-8")
     # Restoring an archive introduction can introduce a definition that binds a
     # previously literal label in a release moved from the root changelog.
-    for version, section in _sections(outputs).items():
+    preserved = _sections(outputs)
+    if missing := rendered.keys() - preserved.keys():
+        raise ValueError(f"missing published releases after restoring history: {', '.join(sorted(missing))}")
+    for version, section in preserved.items():
         if section.references_for(section.body) != rendered[version].references_for(section.body):
             raise ValueError(f"conflicting published reference for {version} in {section.path}")
     return outputs

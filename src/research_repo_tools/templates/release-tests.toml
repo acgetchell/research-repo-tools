@@ -4,7 +4,8 @@ schema = 1
 [release-tests]
 ordinary = ["unit"]
 slow = ["stress"]
-inputs = ["Cargo.toml", "Cargo.lock", "src/**/*.rs", "tests/**/*.rs", "rust-toolchain.toml"]
+# Use the crate's actual build script and its input files. Remove build.rs for a crate without a build script.
+inputs = ["Cargo.toml", "Cargo.lock", "build.rs", "src/**/*.rs", "tests/**/*.rs", "rust-toolchain.toml"]
 environment = ["RUSTFLAGS", "CARGO_BUILD_TARGET"]
 probes = [["rustc", "-Vv"], ["cargo", "--version"]]
 

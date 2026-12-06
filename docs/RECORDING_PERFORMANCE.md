@@ -27,6 +27,8 @@ Use matching templates from a verified published tooling release before replacin
 Export the correctness declaration with `just templates release-tests.toml --output tooling/release-tests.toml`.
 Put each correctness check in exactly one of `ordinary` and `slow`. Declare the commands and features the consumer actually uses,
 source and harness glob patterns, compiler and runner version probes, and environment variables that affect results.
+Include each Cargo build script and the files it reads. Replace the template's `build.rs` entry when
+`package.build` selects another path, or remove it for a crate without a build script.
 Ignore `target/` in Git.
 Include `just test-all` in ordinary PR validation. The packaged `ci` recipe runs it when
 `tooling/release-tests.toml` exists. Run both suites on the candidate before acquiring benchmarks.
