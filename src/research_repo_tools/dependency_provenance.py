@@ -43,7 +43,7 @@ from research_repo_tools._dependency_limits import (
 from research_repo_tools._dependency_observation import retain_guard
 from research_repo_tools._dependency_probe import inspect_selected_installations
 from research_repo_tools._git_checkout import _in_checkout
-from research_repo_tools._venv_config import environment_site_packages, isolated_configuration
+from research_repo_tools._venv_config import environment_python, environment_scripts, environment_site_packages, isolated_configuration
 from research_repo_tools._wheel_archive import check_deadline, member_digest, open_wheel
 from research_repo_tools._wheel_tags import bounded_wheel_filename, wheel_tags
 from research_repo_tools.dependency_progress import DependencyProgress, report, reporting
@@ -190,7 +190,7 @@ def _installations(root: Path, limits: dict[str, int]) -> dict[str, tuple[dict[s
             raise ValueError(f"{PACKAGE}: executing checker does not belong to the observed installed distribution; remove source import overrides")
     environment = root / os.environ.get("UV_PROJECT_ENVIRONMENT", ".venv")
     if environment.exists():
-        python = environment / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+        python = environment_python(environment)
         if not python.is_file():
             raise ValueError("normal .venv interpreter is missing; sync the declared lock")
         if not environment.samefile(sys.prefix):
@@ -558,7 +558,7 @@ def _check_build_installations(
         else:
             builds.clear()
     if len(installed) == 2:
-        builds.append((installed[1], normal / ("Scripts" if os.name == "nt" else "bin")))
+        builds.append((installed[1], environment_scripts(normal)))
     if not builds:
         return
     source = locked_source_archive(locked)

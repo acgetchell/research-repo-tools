@@ -1,10 +1,10 @@
 """Initialize a checkout using an existing uv installation."""
 
-import os
 import tomllib
 from importlib.metadata import version
 from pathlib import Path
 
+from research_repo_tools._venv_config import environment_python
 from research_repo_tools.dependencies import _group_requirements
 from research_repo_tools.process import run_safe_command
 from research_repo_tools.toolchain import INSTALL_TIMEOUT, Runtime, _probe, report
@@ -70,6 +70,6 @@ def setup(runtime: Runtime, *, semgrep: bool = False) -> None:
         environment = Path(project_env.get("UV_PROJECT_ENVIRONMENT", ".venv"))
         if not environment.is_absolute():
             environment = root / environment
-        scanner = semgrep_tool.verify(root, python=executable(environment / ("Scripts" if os.name == "nt" else "bin"), "python"), uv=uv.path)
+        scanner = semgrep_tool.verify(root, python=environment_python(environment), uv=uv.path)
         _print(f"Semgrep {scanner.version}: {scanner.path}")
     print("Setup complete. Open a new terminal if PATH changed, then run just help.")

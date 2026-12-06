@@ -52,12 +52,13 @@ def add_commands(groups) -> None:
     assemble.add_argument("--saved-sample")
     add_command(commands, "assets")
     add_command(commands, "baseline")
-    calibration = commands.add_parser("calibrate", help="collect an independent Criterion calibration session or report retained evidence")
+    calibration = commands.add_parser("calibrate", help="collect a Criterion calibration session or series, or report retained evidence")
     calibration.add_argument("configuration")
     calibration.add_argument("--checkpoint", required=True)
     mode = calibration.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--session", help="predeclared reference-N or trial-N session")
     mode.add_argument("--report", action="store_true", help="regenerate the JSON report from retained sessions")
+    mode.add_argument("--series", action="store_true", help="collect remaining references and admitted trials and emit the final report")
+    mode.add_argument("--session", help="predeclared reference-N or trial-N session")
     calibration.add_argument("--resume", action="store_true", help="continue an existing calibration checkpoint")
     add_command(commands, "capture")
     command_timing = commands.add_parser("command-time", help="acquire exploratory external-command wall timings, separate from Criterion")
@@ -143,7 +144,7 @@ def run(args: argparse.Namespace, settings: Config) -> int:
     if args.action == "calibrate":
         from research_repo_tools.calibration import calibrate
 
-        _write_stdout(calibrate(settings.root, args.configuration, args.checkpoint, session=args.session, resume=args.resume))
+        _write_stdout(calibrate(settings.root, args.configuration, args.checkpoint, session=args.session, resume=args.resume, series=args.series))
         return 0
     if args.action in performance_workflows.COMMANDS:
         return performance_workflows.run(args, settings)

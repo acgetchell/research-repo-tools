@@ -367,10 +367,14 @@ in an isolated build environment.
 A Python project's [index source declarations](UPDATING_DEPENDENCIES.md#verified-dependency-sources)
 authorize the exact uv index URL, package, canonical version, source marker and
 HTTPS artifact authorities. A named index must set `explicit = true`. A
-marker-split package with multiple index sources must have distinct, matching
-resolution markers for each locked variant. Use one declaration per distinct
-package/version/index combination. More complex uv resolution forks require
-an explicit reconciliation before release. The verifier reads the package's
+marker-split package with multiple index sources needs one declaration per
+distinct package/version/index combination. For each variant, the locked
+resolution markers together must select exactly the environments authorized
+by its source marker. For example, uv may partition macOS into PyPy and
+non-PyPy branches. The verifier checks categorical `==` and `!=` conditions
+across platforms, including values absent from the lock. Missing coverage,
+additional environments and splits whose equivalence cannot be proved fail
+verification. The verifier reads the package's
 Simple HTML or JSON project page with a 1 MiB limit and checks each locked
 wheel's URL, filename, package, version, non-yanked status and SHA-256.
 Simple JSON can identify a wheel by its declared filename at an opaque download URL.

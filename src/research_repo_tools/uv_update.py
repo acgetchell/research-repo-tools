@@ -12,7 +12,7 @@ from typing import Any
 
 from packaging.version import Version
 
-from research_repo_tools._venv_config import configuration_fields
+from research_repo_tools._venv_config import configuration_fields, environment_scripts
 from research_repo_tools.files import replace_if_unchanged
 from research_repo_tools.process import run_safe_command
 from research_repo_tools.tool_pins import STABLE, check_uv, parse_tool_version
@@ -120,7 +120,7 @@ def _uv_tool_installation(executable: Path) -> _ToolInstallation | None:
     if len(matches) != 1 or not isinstance(installed := matches[0].get("install-path"), str) or not Path(installed).is_absolute():
         raise ValueError(f"uv tool receipt requires one absolute uv entrypoint: {receipt}")
     owned = Path(installed)
-    binary = environment / ("Scripts" if os.name == "nt" else "bin") / ("uv.exe" if os.name == "nt" else "uv")
+    binary = environment_scripts(environment) / ("uv.exe" if os.name == "nt" else "uv")
     if not owned.is_file() or not binary.is_file() or owned.resolve() != executable.resolve():
         return None
     if binary.read_bytes() != executable.read_bytes():

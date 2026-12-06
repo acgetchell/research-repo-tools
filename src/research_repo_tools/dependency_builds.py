@@ -20,6 +20,7 @@ from typing import override
 from urllib.parse import urlsplit
 
 from research_repo_tools import _dependency_probe
+from research_repo_tools._venv_config import environment_python
 from research_repo_tools.dependency_build_policy import ExternalBuildInput, SourceBuildPolicy, native_platform
 from research_repo_tools.dependency_build_receipts import MAX_WHEEL_BYTES, VerifiedBuild, _publish_build_receipt, canonical, context, digest, read_regular
 from research_repo_tools.dependency_graphs import DependencyGraph, inspect_project, verify_graph
@@ -115,7 +116,7 @@ def _build_environment(root: Path, temporary: Path, policy: SourceBuildPolicy, u
     run_safe_command(
         str(uv), ["venv", "--no-config", "--no-python-downloads", "--python", sys.executable, str(build_env)], cwd=temporary, env=environment, timeout=120
     )
-    python = build_env / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    python = environment_python(build_env)
     requirements = temporary / "requirements.txt"
     # uv checks the entire lock before filtering the build group. Preserve the
     # source mappings already authenticated by verify_graph for that check.
@@ -291,7 +292,7 @@ def prepare_dependency_builds(root: Path, *, directory: Path | None = None, prov
         target = root / os.environ.get("UV_PROJECT_ENVIRONMENT", ".venv")
         if target.is_symlink() or not target.resolve().is_relative_to(root):
             raise ValueError("source-build installation must use the normal contained environment")
-        target_python = target / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        target_python = environment_python(target)
         run_safe_command(
             str(uv),
             [

@@ -17,11 +17,8 @@ from research_repo_tools.postprocess_changelog import (
     _inject_summary_sections,
     _is_isolated_body_heading,
     _max_pr_number,
-    _normalize_entry_heading,
-    _normalize_indented_heading,
     _normalize_list_continuation_indent,
     _normalize_squash_heading,
-    _plain_summary,
     _process_code_fence,
     _reflow_line,
     _squash_heading_parts,
@@ -108,49 +105,24 @@ def test_prose_escaping_preserves_markdown_syntax_and_literal_code() -> None:
 
 
 class TestStripTrailingBlanks:
-    def test_strips_trailing_blank_lines(self, tmp_path: Path) -> None:
-        f = tmp_path / "CHANGELOG.md"
-        f.write_text("# Changelog\n\n- Item\n\n\n\n", encoding="utf-8", newline="\n")
-        postprocess(f)
-        assert f.read_text(encoding="utf-8") == "# Changelog\n\n- Item\n"
-
-    def test_preserves_single_trailing_newline(self, tmp_path: Path) -> None:
-        f = tmp_path / "CHANGELOG.md"
-        f.write_text("# Changelog\n\n- Item\n", encoding="utf-8", newline="\n")
-        postprocess(f)
-        assert f.read_text(encoding="utf-8") == "# Changelog\n\n- Item\n"
-
-    def test_adds_trailing_newline_if_missing(self, tmp_path: Path) -> None:
-        f = tmp_path / "CHANGELOG.md"
-        f.write_text("# Changelog\n\n- Item", encoding="utf-8", newline="\n")
-        postprocess(f)
-        assert f.read_text(encoding="utf-8") == "# Changelog\n\n- Item\n"
-
-    def test_preserves_internal_blank_lines(self, tmp_path: Path) -> None:
-        content = "# Changelog\n\n## [1.0.0]\n\n### Added\n\n- Item\n\n\n\n"
-        f = tmp_path / "CHANGELOG.md"
-        f.write_text(content, encoding="utf-8", newline="\n")
-        postprocess(f)
-        result = f.read_text(encoding="utf-8")
-        assert result == "# Changelog\n\n## [1.0.0]\n\n### Added\n\n- Item\n"
-
-    def test_single_newline_file(self, tmp_path: Path) -> None:
-        f = tmp_path / "CHANGELOG.md"
-        f.write_text("\n", encoding="utf-8", newline="\n")
-        postprocess(f)
-        assert f.read_text(encoding="utf-8") == "\n"
-
-    def test_empty_file(self, tmp_path: Path) -> None:
-        """
-                Verifies that processing an empty changelog file results in a file containing exactly one newline.
-
-                Creates an empty CHANGELOG.md at the provided temporary path, runs postprocess on it, and asserts the file's contents are "
-        ".
-        """
-        f = tmp_path / "CHANGELOG.md"
-        f.write_text("", encoding="utf-8", newline="\n")
-        postprocess(f)
-        assert f.read_text(encoding="utf-8") == "\n"
+    @pytest.mark.parametrize(
+        ("content", "expected"),
+        [
+            pytest.param("# Changelog\n\n- Item\n\n\n\n", "# Changelog\n\n- Item\n", id="extra-trailing-lines"),
+            pytest.param("# Changelog\n\n- Item\n", "# Changelog\n\n- Item\n", id="single-trailing-newline"),
+            pytest.param("# Changelog\n\n- Item", "# Changelog\n\n- Item\n", id="missing-newline"),
+            pytest.param(
+                "# Changelog\n\n## [1.0.0]\n\n### Added\n\n- Item\n\n\n\n", "# Changelog\n\n## [1.0.0]\n\n### Added\n\n- Item\n", id="internal-blanks"
+            ),
+            pytest.param("\n", "\n", id="newline-only"),
+            pytest.param("", "\n", id="empty"),
+        ],
+    )
+    def test_trailing_newline(self, tmp_path: Path, content: str, expected: str) -> None:
+        path = tmp_path / "CHANGELOG.md"
+        path.write_text(content, encoding="utf-8", newline="\n")
+        postprocess(path)
+        assert path.read_text(encoding="utf-8") == expected
 
     @pytest.mark.parametrize("failure_point", ["stage", "fsync", "replace"])
     def test_atomic_write_failure_preserves_original(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_point: str) -> None:
@@ -650,46 +622,37 @@ class TestBlankLineBeforeList:
 
 
 class TestIndentedHeadingNormalization:
-    def test_indented_atx_heading_becomes_bold_prose(self) -> None:
-        assert _normalize_indented_heading("  ## Correctness Fixes") == "#### Correctness Fixes"
+    @pytest.mark.parametrize(
+        ("line", "expected"),
+        [
+            ("  ## Correctness Fixes", "#### Correctness Fixes"),
+            ("  ### API Design ###", "#### API Design"),
+            ("### Added", "### Added"),
+            ("  **Title**", "  **Title**"),
+        ],
+    )
+    def test_indented_heading(self, line: str, expected: str) -> None:
+        result = postprocess_text(line)
+        assert result == f"{expected}\n"
+        assert postprocess_text(result) == result
 
-    def test_indented_atx_closing_sequence_becomes_bold_prose(self) -> None:
-        assert _normalize_indented_heading("  ### API Design ###") == "#### API Design"
-
-    def test_column_zero_changelog_heading_is_preserved(self) -> None:
-        assert _normalize_indented_heading("### Added") == "### Added"
-
-    def test_column_zero_entry_heading_becomes_level_four(self) -> None:
-        assert _normalize_entry_heading("## Duplicate Item Handling", "parent") == "#### Duplicate Item Handling"
-
-    def test_column_zero_category_heading_is_preserved(self) -> None:
-        assert _normalize_entry_heading("### Fixed", "parent") == "### Fixed"
-
-    def test_padded_column_zero_category_heading_is_preserved(self) -> None:
-        assert _normalize_entry_heading("### Fixed ###", "parent") == "### Fixed ###"
-
-    def test_archives_heading_is_preserved(self) -> None:
-        assert _normalize_entry_heading("## Archives", "parent") == "## Archives"
-
-    def test_bracketed_entry_heading_becomes_level_four(self) -> None:
-        assert _normalize_entry_heading("## [Notes]", "parent") == "#### [Notes]"
-
-    def test_bracketed_version_like_entry_heading_becomes_level_four(self) -> None:
-        assert _normalize_entry_heading("## [1.2.3 Notes]", "parent") == "#### [1.2.3 Notes]"
-
-    def test_release_heading_is_preserved(self) -> None:
-        assert _normalize_entry_heading("## [v1.2.3] - 2026-05-22", "parent") == "## [v1.2.3] - 2026-05-22"
-
-    def test_prerelease_heading_is_preserved(self) -> None:
-        assert _normalize_entry_heading("## [1.2.3-rc.1+build.7]", "parent") == "## [1.2.3-rc.1+build.7]"
-
-    def test_contextual_category_heading_becomes_level_four(self) -> None:
-        assert _normalize_entry_heading("### Fixed: Add rollback", "parent") == "#### Fixed: Add rollback"
-
-    def test_normalized_heading_is_idempotent(self) -> None:
-        assert _normalize_indented_heading("  **Title**") == "  **Title**"
-        once = _normalize_indented_heading("  ## Correctness Fixes")
-        assert _normalize_indented_heading(once) == once
+    @pytest.mark.parametrize(
+        ("heading", "expected"),
+        [
+            ("## Duplicate Item Handling", "#### Duplicate Item Handling"),
+            ("### Fixed", "### Fixed"),
+            ("### Fixed ###", "### Fixed ###"),
+            ("## Archives", "## Archives"),
+            ("## [Notes]", "#### [Notes]"),
+            ("## [1.2.3 Notes]", "#### [1.2.3 Notes]"),
+            ("## [v1.2.3] - 2026-05-22", "## [v1.2.3] - 2026-05-22"),
+            ("## [1.2.3-rc.1+build.7]", "## [1.2.3-rc.1+build.7]"),
+            ("### Fixed: Add rollback", "#### Fixed: Add rollback"),
+        ],
+    )
+    def test_archive_heading_with_and_without_parent(self, heading: str, expected: str) -> None:
+        assert normalize_entry_headings_text(heading) == expected
+        assert normalize_entry_headings_text(f"- Parent entry\n\n{heading}") == f"- Parent entry\n\n{expected}"
 
     def test_full_pipeline_normalizes_commit_body_headings(self, tmp_path: Path) -> None:
         f = tmp_path / "CHANGELOG.md"
@@ -763,30 +726,6 @@ class TestIndentedHeadingNormalization:
         assert "- **Performance Optimization**\n\n  - First set of changes" in result
         assert "- **Performance Optimization**\n\n  - Additional changes" in result
 
-    def test_column_zero_entry_heading_becomes_level_four_without_parent(self) -> None:
-        assert _normalize_entry_heading("## Duplicate Item Handling") == "#### Duplicate Item Handling"
-
-    def test_column_zero_category_heading_is_preserved_without_parent(self) -> None:
-        assert _normalize_entry_heading("### Fixed") == "### Fixed"
-
-    def test_archives_heading_is_preserved_without_parent(self) -> None:
-        assert _normalize_entry_heading("## Archives") == "## Archives"
-
-    def test_bracketed_entry_heading_becomes_level_four_without_parent(self) -> None:
-        assert _normalize_entry_heading("## [Notes]") == "#### [Notes]"
-
-    def test_bracketed_version_like_entry_heading_becomes_level_four_without_parent(self) -> None:
-        assert _normalize_entry_heading("## [1.2.3 Notes]") == "#### [1.2.3 Notes]"
-
-    def test_release_heading_is_preserved_without_parent(self) -> None:
-        assert _normalize_entry_heading("## [v1.2.3] - 2026-05-22") == "## [v1.2.3] - 2026-05-22"
-
-    def test_prerelease_heading_is_preserved_without_parent(self) -> None:
-        assert _normalize_entry_heading("## [1.2.3-rc.1+build.7]") == "## [1.2.3-rc.1+build.7]"
-
-    def test_contextual_category_heading_becomes_level_four_without_parent(self) -> None:
-        assert _normalize_entry_heading("### Fixed: Add rollback") == "#### Fixed: Add rollback"
-
     def test_existing_archive_normalization_preserves_fenced_headings(self) -> None:
         text = "# Changelog - 0.5.x\n\n## [0.5.3] - 2025-10-31\n\n### Fixed\n\n```markdown\n## Example Heading\n### Fixed: Example\n```\n\n## Duplicate Item Handling\n"
         result = normalize_entry_headings_text(text)
@@ -801,13 +740,12 @@ class TestIndentedHeadingNormalization:
 
 
 class TestSquashHeadingNormalization:
-    def test_plain_summary_removes_links_and_conventional_prefix(self) -> None:
-        line = f"- fix: Improve benchmark output {_pr(42)} {_commit()}"
-        assert _plain_summary(line) == "improve benchmark output"
-
-    def test_plain_summary_removes_breaking_marker(self) -> None:
-        line = f"- [**breaking**] feat!: Remove old API {_pr(42)} {_commit()}"
-        assert _plain_summary(line) == "remove old api"
+    @pytest.mark.parametrize("summary", ["fix: Improve benchmark output", "[**breaking**] feat!: Remove old API", ""])
+    def test_linked_entry_starts_a_body(self, summary: str) -> None:
+        line = f"- {summary} {_pr(42)} {_commit()}"
+        result = postprocess_text(f"# Changelog\n\n## [1.0.0]\n\n### Fixed\n\n{line}\n\n  **Detail heading**\n\n  - Detail body\n")
+        assert _pr(42) in result and _commit() in result
+        assert "\n#### Detail heading\n\n- Detail body\n" in result
 
     def test_squash_heading_parts_maps_kind_to_changelog_label(self) -> None:
         assert _squash_heading_parts("  - perf(core): speed up predicates") == ("  ", "perf(core)", "speed up predicates")
@@ -818,8 +756,8 @@ class TestSquashHeadingNormalization:
     def test_conventional_squash_heading_becomes_bold_prose(self) -> None:
         assert _normalize_squash_heading("- fix: close the 4D retry collapse") == "#### fix: close the 4D retry collapse"
 
-    def test_nested_squash_heading_is_indented(self) -> None:
-        assert _normalize_squash_heading("- Changed: harden flip diagnostics", nested=True) == "#### Changed: harden flip diagnostics"
+    def test_changed_squash_heading_preserves_wording(self) -> None:
+        assert _normalize_squash_heading("- Changed: harden flip diagnostics") == "#### Changed: harden flip diagnostics"
 
     def test_commit_entry_is_preserved(self) -> None:
         line = f"- fix: actual commit {_commit()}"

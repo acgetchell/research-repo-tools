@@ -492,8 +492,8 @@ def check(dist: Path, *, changelog_only: bool = False) -> None:
                 target.write_bytes(source.read_bytes())
                 return target
 
-            publishing_suite = copy_suite("releases/public_publishing_consumer.py")
             if changelog_only:
+                publishing_suite = copy_suite("releases/public_publishing_consumer.py")
                 run_consumer_suite(
                     python,
                     [str(publishing_suite), "TestPublishingConsumer.test_installed_cli_generation_with_real_external_generator"],
@@ -513,6 +513,7 @@ def check(dist: Path, *, changelog_only: bool = False) -> None:
             run_consumer_suite(python, [str(notebook_suite), *NOTEBOOK_BASE_TESTS], cwd=consumer, env=local_env)
             # Run the same consumer suite against each installed artifact, using
             # only documented imports and no source checkout or pytest dependency.
+            shutil.copytree(ROOT / "tests/dependencies/fixtures", tests / "dependencies/fixtures")
             for suite in (
                 "notebooks/public_workflows_consumer.py",
                 "utilities/public_api_consumer.py",
@@ -529,32 +530,18 @@ def check(dist: Path, *, changelog_only: bool = False) -> None:
                 "utilities/public_path_identity_consumer.py",
                 "review/public_review_consumer.py",
                 "releases/public_release_consumer.py",
-            ):
-                run_consumer_suite(python, [str(copy_suite(suite))], cwd=consumer, env=local_env)
-            validation_release_suite = copy_suite("releases/public_validation_consumer.py")
-            run_consumer_suite(python, [str(validation_release_suite)], cwd=consumer, env=local_env)
-            dependency_suite = copy_suite("releases/public_dependency_provenance_consumer.py")
-            run_consumer_suite(python, [str(dependency_suite)], cwd=consumer, env=local_env)
-            source_suite = copy_suite("dependencies/public_sources_consumer.py")
-            shutil.copytree(ROOT / "tests/dependencies/fixtures", source_suite.parent / "fixtures")
-            run_consumer_suite(python, [str(source_suite)], cwd=consumer, env=local_env)
-            for suite in (
+                "releases/public_validation_consumer.py",
+                "releases/public_dependency_provenance_consumer.py",
+                "dependencies/public_sources_consumer.py",
                 "dependencies/public_builds_consumer.py",
                 "dependencies/public_runtime_policy_consumer.py",
                 "toolchain/public_tooling_runtime_consumer.py",
                 "changelog/public_dates_consumer.py",
-            ):
-                run_consumer_suite(python, [str(copy_suite(suite))], cwd=consumer, env=local_env)
-            evidence_suite = copy_suite("releases/public_evidence_consumer.py")
-            receipts_suite = copy_suite("releases/public_receipts_consumer.py")
-            run_consumer_suite(python, [str(receipts_suite)], cwd=consumer, env=local_env)
-            run_consumer_suite(python, [str(evidence_suite)], cwd=consumer, env=local_env)
-            host_suite = copy_suite("performance/public_host_consumer.py")
-            run_consumer_suite(python, [str(host_suite)], cwd=consumer, env=local_env)
-            reuse_suite = copy_suite("releases/public_reuse_consumer.py")
-            run_consumer_suite(python, [str(reuse_suite)], cwd=consumer, env=local_env)
-            run_consumer_suite(python, [str(publishing_suite)], cwd=consumer, env=local_env)
-            for suite in (
+                "releases/public_receipts_consumer.py",
+                "releases/public_evidence_consumer.py",
+                "performance/public_host_consumer.py",
+                "releases/public_reuse_consumer.py",
+                "releases/public_publishing_consumer.py",
                 "performance/public_preparation_consumer.py",
                 "performance/public_report_inventory_consumer.py",
                 "performance/public_performance_consumer.py",
@@ -722,7 +709,6 @@ def check(dist: Path, *, changelog_only: bool = False) -> None:
             # build backend exists. A full installation of this project would fail.
             setup_consumer = consumer / "setup consumer"
             setup_consumer.mkdir()
-            uv_version = run([uv, "--version"], cwd=consumer, env=local_env).split()[1]
             (setup_consumer / ".python-version").write_text("3.15\n", encoding="utf-8", newline="\n")
             (setup_consumer / "pyproject.toml").write_text(
                 '[project]\nname="setup-consumer"\nversion="0.1.0"\nrequires-python=">=3.15"\n'
@@ -740,7 +726,7 @@ def check(dist: Path, *, changelog_only: bool = False) -> None:
             assert "setup" in run([*setup, "--help"], cwd=setup_consumer, env=setup_env)
             # Exercise the installed command's prerequisite failure without
             # installing user tools or modifying shell startup files.
-            setup_scripts = setup_consumer / ".venv" / ("Scripts" if os.name == "nt" else "bin")
+            setup_scripts = setup_consumer / ".venv" / scripts.name
             prerequisite_env = {**setup_env, "PATH": str(setup_scripts)}
             result = subprocess.run(setup, cwd=setup_consumer, env=prerequisite_env, capture_output=True, encoding="utf-8", timeout=TIMEOUT)
             assert result.returncode == 1, result.stderr

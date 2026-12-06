@@ -4,9 +4,12 @@ import base64
 import json
 import os
 import platform
+import shutil
 import tempfile
 import time
 import tomllib
+from collections.abc import Callable
+from contextlib import ExitStack
 from datetime import UTC, datetime
 from importlib.metadata import distribution
 from pathlib import Path
@@ -22,7 +25,7 @@ from research_repo_tools.dependency_provenance import PACKAGE, check_development
 from research_repo_tools.dependency_sources import locked_packages
 from research_repo_tools.evidence import _load_json, _object, deterministic_json, sha256
 from research_repo_tools.host_metadata import capture_host, serialize_host
-from research_repo_tools.measurement_checkpoints import open_checkpoint
+from research_repo_tools.measurement_checkpoints import Checkpoint, open_checkpoint
 from research_repo_tools.process import resolve_executable
 from research_repo_tools.publication import _path
 
@@ -43,20 +46,39 @@ def _supplier(root: Path) -> dict[str, object]:
     return {"name": PACKAGE, "version": dist.version, "revision": None}
 
 
-def _environment() -> dict[str, str]:
+def _environment(*, cargo: bool) -> dict[str, str]:
     # Give separate invocations the same explicit environment. In particular,
     # a cargo-criterion connection or a caller's result directory cannot leak in.
     keys = {"PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "HOME", "USERPROFILE", "TEMP", "TMP", "TMPDIR", "RUSTUP_HOME", "CARGO_HOME"}
+    if cargo:
+        # Rustup selects the compiler. MSVC discovery locates Visual Studio via
+        # Program Files and reads the registered installations from ProgramData.
+        keys.update(("RUSTUP_TOOLCHAIN", "RUSTUP_AUTO_INSTALL", "RUSTUP_NO_UPDATE_CHECK", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMDATA"))
     return {k: v for k, v in os.environ.items() if k.upper() in keys} | {"LC_ALL": "C", "LANG": "C"}
 
 
+def _sources(root: Path, study: Study) -> dict[str, object]:
+    names = set(study.inputs)
+    if study.cargo:
+        names.update(("Cargo.toml", "Cargo.lock"))
+        if (root / "rust-toolchain.toml").exists():
+            names.add("rust-toolchain.toml")
+    return {name: _file(_path(root, name)) for name in names}
+
+
 def _inputs(root: Path, study: Study, env: dict[str, str]) -> dict[str, object]:
-    commands = [study.toolchain, study.control, *(argv for case in study.cases for argv in (case.baseline, case.slowdown))]
+    commands = [study.toolchain, *(argv for case in study.cases for argv in (case.baseline, case.slowdown))]
+    if study.control:
+        commands.append(study.control)
+    if study.series:
+        commands.extend(probe.command for probe in study.series.probes)
+    if study.cargo:
+        commands.extend([("cargo",), ("rustc",)])
     executables = {}
     for name in sorted({cmd[0] for cmd in commands}):
         path = resolve_executable(name, cwd=root, env=env)
         executables[name] = {"path": str(path), **_file(path)}
-    return {"executables": executables, "inputs": {name: _file(_path(root, name)) for name in study.inputs}}
+    return {"executables": executables, "inputs": _sources(root, study)}
 
 
 def _controls(root: Path, study: Study, schedule: list[Pair], env: dict[str, str]) -> dict[str, str]:
@@ -65,7 +87,14 @@ def _controls(root: Path, study: Study, schedule: list[Pair], env: dict[str, str
     for case in study.cases:
         if case.id not in scheduled:
             continue
-        outputs = [capture(root, (*study.control, case.id, json.dumps(command)), env, study.timeout) for command in (case.baseline, case.slowdown)]
+        outputs = []
+        for command in (case.baseline, case.slowdown):
+            if study.native:
+                executable = resolve_executable(command[0], cwd=root, env=env)
+                output = capture(root, (str(executable), *command[1:], *study.native.args, case.id), env | study.native.env, study.timeout)
+                outputs.append(study.native.result(output, case.id))
+            else:
+                outputs.append(capture(root, (*study.control, case.id, json.dumps(command)), env, study.timeout))
         if not outputs[0].strip() or outputs[0] != outputs[1]:
             raise ValueError(f"calibration control did not preserve the result for {case.id}")
         proofs[case.id] = base64.b64encode(outputs[0]).decode("ascii")
@@ -109,72 +138,124 @@ def _collect(root: Path, study: Study, schedule: list[Pair], env: dict[str, str]
     return observations
 
 
-def calibrate(root: Path, configuration: str, checkpoint: str, *, session: str | None, resume: bool) -> bytes:
-    """Collect one explicitly selected session or regenerate a report from retained bytes."""
+def _run_sessions(
+    root: Path,
+    study: Study,
+    env: dict[str, str],
+    journal: Checkpoint,
+    fingerprint: str,
+    session: str | None,
+    series: bool,
+    verify_inputs: Callable[[], None],
+) -> dict[str, object]:
+    accepted = journal.read()
+    completed = [name for name in study.sessions if name in accepted]
+    if completed != list(study.sessions[: len(completed)]):
+        raise ValueError("missing earlier independent calibration session")
+    selected = list(study.sessions) if series else completed.copy()
+    if session is not None and session not in accepted:
+        if session != study.sessions[len(completed)]:
+            raise ValueError(f"next independent session is {study.sessions[len(completed)]}")
+        selected.append(session)
+    rows: list[Result] = []
+    first_controls = None
+    trial_families = None
+    for name in selected:
+        if name.startswith("trial-") and trial_families is None:
+            trial_families = qualify(study, rows).eligible
+            if not trial_families:
+                if series and name not in accepted:
+                    break
+                raise ValueError("longer reference sessions did not verify the declared slowdown and stability required for trial admission")
+        schedule = study.schedule(name, trial_families=trial_families)
+        record: dict[str, object]
+        if name in accepted:
+            record = accepted[name]
+            proofs = verify_controls(record.get("control_outputs"), schedule, first_controls)
+        else:
+            record = {"session": name, "identity": fingerprint}
+            if study.series:
+                record["host_readiness"] = study.series.prepare(root, name, env)
+            proofs = verify_controls(_controls(root, study, schedule, env), schedule, first_controls)
+            record.update(control_outputs=proofs, observations=_collect(root, study, schedule, env))
+        if study.series:
+            study.series.verify(record.get("host_readiness"))
+        rows.extend(results(study, name, record, fingerprint, schedule))
+        if first_controls is None:
+            first_controls = proofs
+        if name not in accepted:
+            verify_inputs()
+            journal.accept(name, record)
+            completed.append(name)
+    return report(study, rows, completed)
+
+
+def calibrate(root: Path, configuration: str, checkpoint: str, *, session: str | None, resume: bool, series: bool = False) -> bytes:
+    """Acquire the selected session or series, or replay accepted evidence offline."""
     root = root.resolve(strict=True)
-    supplier = _supplier(root)
     config = _path(root, configuration)
     declaration = config.read_bytes()
     study = parse(declaration)
     path = _path(root, checkpoint, directory=True)
-    if session is not None and session not in study.sessions:
-        raise ValueError(f"unknown session; select one of {', '.join(study.sessions)}")
+    if session is not None and (series or session not in study.sessions):
+        raise ValueError(f"unknown or conflicting session; select one of {', '.join(study.sessions)}")
+    reporting = session is None and not series
+    supplier = _supplier(root)
     common = {"schema": SCHEMA, "plan": tomllib.loads(declaration.decode("utf-8")), "plan_sha256": sha256(declaration), "supplier": supplier}
-    env = _environment()
-    inputs = {}
-    if session is None:
-        # Reporting verifies the installed supplier and plan without executing the
-        # consumer's probes, validators or benchmark binaries.
+    env = _environment(cargo=study.cargo is not None)
+    identity = {}
+    if reporting or resume:
         header = _object(_load_json(_path(root, f"{checkpoint}/header.json").read_bytes(), "checkpoint header"), "checkpoint header")
         identity = _object(header.get("identity"), "calibration identity")
         if any(identity.get(k) != v for k, v in common.items()):
-            raise ValueError("calibration plan or supplier differs from checkpoint")
-    else:
-        inputs = _inputs(root, study, env)
-        version = capture(root, study.toolchain, env, study.timeout)
-        if not version.strip():
-            raise ValueError("toolchain probe must identify the effective toolchain")
-        identity = (
-            common
-            | inputs
-            | {
-                "host": json.loads(serialize_host(capture_host(root, env=env))),
-                "node": platform.node(),
-                "toolchain_output": base64.b64encode(version).decode("ascii"),
-                "environment_sha256": sha256(deterministic_json(env)),
-            }
-        )
-    fingerprint = sha256(deterministic_json(identity))
-    with open_checkpoint(path, identity, study.sessions, resume=resume or session is None) as journal:
-        accepted = journal.read()
-        completed = [name for name in study.sessions if name in accepted]
-        if completed != list(study.sessions[: len(completed)]):
-            raise ValueError("missing earlier independent calibration session")
-        if session is not None and session not in accepted:
-            if session != study.sessions[len(completed)]:
-                raise ValueError(f"next independent session is {study.sessions[len(completed)]}")
-            completed.append(session)
-        rows: list[Result] = []
-        first_controls = None
-        trial_families = None
-        for name in completed:
-            if name.startswith("trial-") and trial_families is None:
-                trial_families = qualify(study, rows).eligible
-                if not trial_families:
-                    raise ValueError("longer reference sessions did not verify the declared slowdown and stability required for trial admission")
-            schedule = study.schedule(name, trial_families=trial_families)
-            record: dict[str, object]
-            if name in accepted:
-                record = accepted[name]
-                proofs = verify_controls(record.get("control_outputs"), schedule, first_controls)
+            raise ValueError("checkpoint identity changed: calibration plan or supplier differs from checkpoint")
+    elif path.exists():
+        raise ValueError("checkpoint already exists; use --resume or a new path for a fresh run")
+    elif session is not None and session != study.sessions[0]:
+        raise ValueError(f"next independent session is {study.sessions[0]}")
+
+    with ExitStack() as cleanup:
+        inputs = {}
+        build_sources = None
+        if study.cargo:
+            if reporting or resume:
+                artifacts = identity.get("cargo_artifacts")
             else:
-                proofs = verify_controls(_controls(root, study, schedule, env), schedule, first_controls)
-                record = {"session": name, "identity": fingerprint, "control_outputs": proofs, "observations": _collect(root, study, schedule, env)}
-            rows.extend(results(study, name, record, fingerprint, schedule))
-            if first_controls is None:
-                first_controls = proofs
-            if name not in accepted:
-                if config.read_bytes() != declaration or _inputs(root, study, env) != inputs or _supplier(root) != supplier:
-                    raise ValueError("calibration inputs changed during the session")
-                journal.accept(name, record)
-        return deterministic_json({"schema": SCHEMA, "identity": identity, **report(study, rows, completed)})
+                build_sources = _sources(root, study)
+                directory = Path(tempfile.mkdtemp(prefix=f"{path.name}.cargo-", dir=path.parent))
+                cleanup.callback(shutil.rmtree, directory)
+                artifacts = study.cargo.build(root, directory, env, study.targets)
+            study = study.bind_artifacts(artifacts)
+            common["cargo_artifacts"] = artifacts
+        if not reporting:
+            inputs = _inputs(root, study, env)
+            if build_sources is not None and inputs["inputs"] != build_sources:
+                raise ValueError("calibration inputs changed during the Cargo build")
+            version = capture(root, study.toolchain, env, study.timeout)
+            if not version.strip():
+                raise ValueError("toolchain probe must identify the effective toolchain")
+            if study.cargo:
+                common["cargo_version"] = capture(root, ("cargo", "--version", "--verbose"), env, study.timeout).decode().strip()
+                common["rustc_version"] = capture(root, ("rustc", "--version", "--verbose"), env, study.timeout).decode().strip()
+            identity = (
+                common
+                | inputs
+                | {
+                    "host": json.loads(serialize_host(capture_host(root, env=env))),
+                    "node": platform.node(),
+                    "toolchain_output": base64.b64encode(version).decode("ascii"),
+                    "environment_sha256": sha256(deterministic_json(env)),
+                }
+            )
+
+        def verify_inputs() -> None:
+            if config.read_bytes() != declaration or _inputs(root, study, env) != inputs or _supplier(root) != supplier:
+                raise ValueError("calibration inputs changed during the session")
+
+        fingerprint = sha256(deterministic_json(identity))
+        with open_checkpoint(path, identity, study.sessions, resume=resume or reporting) as journal:
+            # The durable header now owns the fresh build directory, including
+            # when a later control, workload or host check interrupts the series.
+            cleanup.pop_all()
+            outcome = _run_sessions(root, study, env, journal, fingerprint, session, series, verify_inputs)
+            return deterministic_json({"schema": SCHEMA, "identity": identity, **outcome})

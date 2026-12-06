@@ -15,7 +15,7 @@ from packaging.tags import sys_tags
 from research_repo_tools import release_credentials
 from research_repo_tools._dependency_probe import _metadata_headers, distribution_inventory, inspect_distribution
 from research_repo_tools._git_checkout import _in_checkout
-from research_repo_tools._venv_config import isolated_configuration, matches_running_python
+from research_repo_tools._venv_config import environment_python, environment_scripts, isolated_configuration, matches_running_python
 from research_repo_tools._wheel_tags import bounded_wheel_filename, wheel_tags
 from research_repo_tools.dependency_artifacts import _active_indexes
 from research_repo_tools.dependency_build_receipts import _entry, build_store, read_regular, verify_build_receipt
@@ -83,7 +83,7 @@ def install_runtime(policy: RuntimePolicy, directory: Path, *, artifacts: Path, 
         requirements = cwd / "requirements.txt"
         requirements.write_bytes(runtime_requirements(policy))
         run_command(executable, ["venv", "--no-config", "--no-python-downloads", "--python", sys.executable, str(directory)], cwd=cwd, env=environment)
-        python = directory / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        python = environment_python(directory)
         run_command(
             executable,
             [
@@ -282,7 +282,7 @@ def record_runtime_policy(
             raise ValueError("runtime wheels exceed the aggregate byte limit")
         if not bounded_wheel_filename(filename)[3].intersection(sys_tags()):
             raise ValueError("runtime wheel is incompatible with the executing Python/platform")
-        verify_wheel_payload(name, payload, observed, scripts=environment / ("Scripts" if os.name == "nt" else "bin"), limit=MAX_NATIVE_BYTES)
+        verify_wheel_payload(name, payload, observed, scripts=environment_scripts(environment), limit=MAX_NATIVE_BYTES)
         metadata[name] = _wheel_metadata(payload, name, version)
         packages.append({"name": name, "version": version, "filename": filename, "sha256": sha256(payload), "size": len(payload), "provenance": provenance})
         updates[destination / filename] = payload

@@ -1,6 +1,7 @@
 """Pinned Python migration, stale plans, and Windows-compatible rollback boundaries."""
 
 import json
+import os
 import subprocess
 import tomllib
 from pathlib import Path
@@ -12,6 +13,19 @@ from research_repo_tools import config, python_baseline, toolchain
 from research_repo_tools import python_adoption as adoption
 from tests.toolchain.adoption_support import consumer as consumer
 from tests.toolchain.adoption_support import snapshot
+
+
+def test_adoption_sets_up_semgrep_with_each_projects_interpreter(consumer):
+    root, calls = consumer
+    manifest = root / "pyproject.toml"
+    manifest.write_bytes(manifest.read_bytes().replace(b"research-repo-tools==", b"research-repo-tools[semgrep]=="))
+    plan = adoption.plan_python_adoption(config.load(root=root))
+    adoption.apply_python_adoption(plan)
+    candidate, installed = [(Path(command), cwd) for command, args, cwd, _ in calls if args[:2] == ["-I", "-c"] and "semgrep_tool" in args[2]]
+    assert candidate[1] != root and installed[1] == root
+    executable = "Scripts/python.exe" if os.name == "nt" else "bin/python"
+    for python, project in (candidate, installed):
+        assert python == project / ".venv" / executable
 
 
 def test_314_to_315_preview_preserves_sources_and_applies_complete_migration(consumer, monkeypatch):

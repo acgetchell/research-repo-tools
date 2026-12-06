@@ -26,7 +26,7 @@ from packaging.version import Version
 
 from research_repo_tools._dependency_limits import buffered_limits
 from research_repo_tools._dependency_probe import MAX_NATIVE_BYTES, distribution_inventory, inspect_distribution
-from research_repo_tools._venv_config import environment_site_packages, isolated_configuration, matches_running_python
+from research_repo_tools._venv_config import environment_scripts, environment_site_packages, isolated_configuration, matches_running_python
 from research_repo_tools._wheel_archive import open_wheel
 from research_repo_tools._wheel_tags import bounded_wheel_filename
 from research_repo_tools.dependency_build_receipts import read_regular
@@ -339,7 +339,7 @@ def verify_runtime(policy: RuntimePolicy, *, environment: Path, artifacts: Path)
         if not bounded_wheel_filename(item["filename"])[3].intersection(sys_tags()):
             raise ValueError("runtime wheel is incompatible with the executing Python/platform")
         _native_evidence(item, artifacts, data["inputs"])
-        verify_wheel_payload(name, payload, observed[name], scripts=environment / ("Scripts" if os.name == "nt" else "bin"), limit=MAX_NATIVE_BYTES)
+        verify_wheel_payload(name, payload, observed[name], scripts=environment_scripts(environment), limit=MAX_NATIVE_BYTES)
         metadata[name] = _wheel_metadata(payload, name, item["version"])
     _closure(data["requirements"], metadata)
     if _inventory(environment)[1] != observed or read_regular(environment / "pyvenv.cfg", 65536) != configuration:

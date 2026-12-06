@@ -108,8 +108,6 @@ _ENTRY_ATX_HEADING_RE = re.compile(r"^#{2,3}\s+(?P<title>.*?)(?:\s+#+\s*)?$")
 # ATX headings after normalization. Used for final heading-specific cleanup.
 _ATX_HEADING_RE = re.compile(r"^(?P<level>#{1,6})\s+(?P<title>.*?)(?:\s+#+\s*)?$")
 
-# Markdown code spans used in generated text.
-
 # Bare glob-like identifiers can be parsed as emphasis by Markdown linters.
 # Match complete slash-delimited paths and Rust paths so suffixes are never
 # wrapped in isolation; the inline-span scanner below excludes real emphasis.
@@ -278,16 +276,6 @@ def _markdown_tokens(text: str) -> list[str]:
     return tokens
 
 
-def _plain_summary(text: str) -> str:
-    """Return a normalized comparison key for changelog entry text."""
-    text = _BREAKING_MARKER_RE.sub("", text)
-    text = _COMMIT_LINK_RE.sub("", text)
-    text = _PR_LINK_RE.sub("", text)
-    text = re.sub(r"^\s*(?:[-*]|•)\s+", "", text)
-    text = re.sub(r"^[A-Za-z]+(?:\([^)]+\))?!?:\s+", "", text)
-    return re.sub(r"\s+", " ", text).strip().casefold()
-
-
 def _is_top_level_list_item(line: str) -> bool:
     """Return true for supported column-zero Markdown list markers."""
     return line.startswith(_TOP_LEVEL_LIST_MARKERS)
@@ -314,7 +302,7 @@ def _squash_heading_parts(line: str) -> tuple[str, str, str] | None:
     return cast("str", match.group("indent")), raw_prefix, title
 
 
-def _normalize_squash_heading(line: str, *, nested: bool = False) -> str:
+def _normalize_squash_heading(line: str) -> str:
     """
     Convert squash-merge pseudo-commit bullets into level-4 headings.
 
@@ -338,11 +326,11 @@ def _is_isolated_body_heading(lines: list[str], idx: int) -> bool:
 
 def _is_squash_heading_candidate(lines: list[str], idx: int) -> bool:
     """Return true when an original body line will become bold prose."""
-    return _squash_heading_parts(_squash_heading_line(lines[idx])) is not None and _is_isolated_body_heading(lines, idx)
+    return _squash_heading_parts(_normalize_list_marker(lines[idx])) is not None and _is_isolated_body_heading(lines, idx)
 
 
-def _squash_heading_line(line: str) -> str:
-    """Normalize list syntax enough to recognize squash-body headings."""
+def _normalize_list_marker(line: str) -> str:
+    """Normalize historical bullets and excess space after list markers."""
     line = _BULLET_SYMBOL_RE.sub(r"\1- ", line)
     line = _STAR_LIST_RE.sub(r"\1- ", line)
     return _LIST_MARKER_SPACE_RE.sub(r"\1 ", line)
@@ -732,45 +720,12 @@ def _needs_blank_before(line: str, result: list[str]) -> bool:
     return not _has_previous_peer_list_item(result, len(result), current_indent)
 
 
-def _normalize_indented_heading(line: str) -> str:
-    """
-    Convert indented commit-body headings into level-4 headings.
-
-    git-cliff indents commit bodies under each changelog entry. If a historical
-    commit body contains an ATX heading such as ``## Correctness Fixes``, the
-    rendered changelog contains ``  ## Correctness Fixes``. Rumdl treats
-    emphasis-only headings as MD036 violations, so internal commit-body headings
-    become real level-4 headings below the release category heading.
-    """
-    match = _INDENTED_ATX_HEADING_RE.match(line)
-    if match is None:
-        return line
-
-    title = match.group("title").strip()
-    if not title:
-        return line
-
-    return f"#### {title}"
-
-
-def _normalize_indented_bold_heading(
-    line: str,
-    current_entry_summary: str | None,
-    is_isolated_body_heading: bool,
-) -> str:
-    """Convert isolated indented bold commit-body headings into level-4 headings."""
-    if current_entry_summary is None or not is_isolated_body_heading:
-        return line
-
-    match = _INDENTED_BOLD_HEADING_RE.match(line)
-    if match is None:
-        return line
-
-    title = match.group("title").strip()
-    if not title:
-        return line
-
-    return f"#### {title}"
+def _body_heading(line: str, pattern: re.Pattern[str]) -> str:
+    """Demote a matching commit-body heading beneath its release category."""
+    match = pattern.match(line)
+    if match and (title := match.group("title").strip()):
+        return f"#### {title}"
+    return line
 
 
 def _is_changelog_boundary_heading(line: str) -> bool:
@@ -786,20 +741,11 @@ def _is_changelog_boundary_heading(line: str) -> bool:
     return cast("str", match.group("level")) == "###" and title in _CHANGELOG_SECTION_HEADINGS
 
 
-def _normalize_entry_heading(line: str, current_entry_summary: str | None = None) -> str:
-    """Demote column-zero headings that belong to the active changelog entry."""
+def _normalize_entry_heading(line: str) -> str:
+    """Demote column-zero headings except release, archive, and category headings."""
     if _is_changelog_boundary_heading(line):
         return line
-
-    match = _ENTRY_ATX_HEADING_RE.match(line)
-    if match is None:
-        return line
-
-    title = match.group("title").strip()
-    if not title:
-        return line
-
-    return f"#### {title}"
+    return _body_heading(line, _ENTRY_ATX_HEADING_RE)
 
 
 def _code_span_wildcard_identifiers(line: str) -> str:
@@ -834,13 +780,8 @@ def _code_span_wildcard_identifiers(line: str) -> str:
 def normalize_entry_headings_text(text: str) -> str:
     """Demote entry-local headings without applying broader changelog cleanup."""
     lines = text.split("\n")
-    current_entry_summary: str | None = None
     for index, line in _changelog_prose(lines):
-        current_entry_summary = _update_entry_summary(line, current_entry_summary)
-        line = _normalize_entry_heading(line, current_entry_summary)
-        line = _code_span_wildcard_identifiers(line)
-        lines[index] = line
-
+        lines[index] = _code_span_wildcard_identifiers(_normalize_entry_heading(line))
     return "\n".join(lines)
 
 
@@ -915,31 +856,28 @@ def _process_code_fence(
     return True, None
 
 
-def _update_entry_summary(line: str, current_entry_summary: str | None) -> str | None:
-    """Track the active changelog entry summary for squash-body cleanup."""
-    if _squash_heading_parts(line) is not None:
-        return current_entry_summary
-    if _is_top_level_list_item(line):
-        return _plain_summary(line)
-    if _is_changelog_boundary_heading(line):
-        return None
-    return current_entry_summary
+def _in_entry(line: str, previous: bool) -> bool:
+    """A top-level entry starts its body and a changelog boundary ends it."""
+    if _is_top_level_list_item(line) and _squash_heading_parts(line) is None:
+        return True
+    return previous and not _is_changelog_boundary_heading(line)
 
 
 def _normalize_body_line(
     line: str,
     result: list[str],
-    current_entry_summary: str | None,
+    in_entry: bool,
     is_isolated_body_heading: bool,
 ) -> str:
     """Apply markdown hygiene transforms to a non-code line."""
-    line = _normalize_indented_heading(line)
-    line = _normalize_indented_bold_heading(line, current_entry_summary, is_isolated_body_heading)
-    line = _normalize_entry_heading(line, current_entry_summary)
+    line = _body_heading(line, _INDENTED_ATX_HEADING_RE)
+    if in_entry and is_isolated_body_heading:
+        line = _body_heading(line, _INDENTED_BOLD_HEADING_RE)
+    line = _normalize_entry_heading(line)
     line = _normalize_horizontal_rule(line, result)
 
     if is_isolated_body_heading:
-        line = _normalize_squash_heading(line, nested=current_entry_summary is not None)
+        line = _normalize_squash_heading(line)
 
     line = _code_span_wildcard_identifiers(line)
 
@@ -1469,7 +1407,7 @@ def postprocess_text(text: str, *, keep_heading_targets: bool = False) -> str:
     table_lines = _table_line_indices(lines)
     result: list[str] = []
     active_fence: _CodeFence | None = None
-    current_entry_summary: str | None = None
+    in_entry = False
 
     for idx, line in enumerate(lines):
         if idx in table_lines:
@@ -1486,19 +1424,13 @@ def postprocess_text(text: str, *, keep_heading_targets: bool = False) -> str:
             result.append(line)
             continue
 
-        # --- MD004: normalise historical and ``* `` list markers to ``- `` ---
-        line = _BULLET_SYMBOL_RE.sub(r"\1- ", line)
-        line = _STAR_LIST_RE.sub(r"\1- ", line)
-
-        # --- MD030: normalise spaces after list marker ---
-        line = _LIST_MARKER_SPACE_RE.sub(r"\1 ", line)
-
-        current_entry_summary = _update_entry_summary(line, current_entry_summary)
+        line = _normalize_list_marker(line)
+        in_entry = _in_entry(line, in_entry)
         is_isolated_body_heading = _is_isolated_body_heading(lines, idx)
 
         line = _deindent_orphan(line, lines, idx)
         line = _normalize_list_continuation_indent(line, lines, idx)
-        normalized = _normalize_body_line(line, result, current_entry_summary, is_isolated_body_heading)
+        normalized = _normalize_body_line(line, result, in_entry, is_isolated_body_heading)
         result.append(normalized)
         if normalized == "---" and next_line is not None and next_line.strip():
             result.append("")

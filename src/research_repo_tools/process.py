@@ -366,6 +366,12 @@ def _text_command_args(executable: str, args: Sequence[str]) -> list[str]:
     return [executable, *args]
 
 
+def _run_text_command(command: str, args: Sequence[str], cwd: Path | None, caller: str, kwargs: dict[str, Any]) -> subprocess.CompletedProcess[str | None]:
+    executable = get_safe_executable(command)
+    run_kwargs = _build_run_kwargs(caller, **kwargs)
+    return cast("subprocess.CompletedProcess[str | None]", subprocess.run(_text_command_args(executable, args), cwd=cwd, **run_kwargs))  # noqa: S603,PLW1510
+
+
 @overload
 def run_git_command(
     args: Sequence[str], cwd: Path | None = None, *, capture_output: Literal[True] = True, **kwargs: Any
@@ -398,16 +404,7 @@ def run_git_command(
         subprocess.CalledProcessError: If command fails and check=True
         subprocess.TimeoutExpired: If command times out
     """
-    git_path = get_safe_executable("git")
-    run_kwargs = _build_run_kwargs("run_git_command", **kwargs)
-    return cast(
-        "subprocess.CompletedProcess[str | None]",
-        subprocess.run(  # noqa: S603,PLW1510
-            _text_command_args(git_path, args),
-            cwd=cwd,
-            **run_kwargs,
-        ),
-    )
+    return _run_text_command("git", args, cwd, "run_git_command", kwargs)
 
 
 @overload
@@ -442,16 +439,7 @@ def run_cargo_command(
         subprocess.CalledProcessError: If command fails and check=True
         subprocess.TimeoutExpired: If command times out
     """
-    cargo_path = get_safe_executable("cargo")
-    run_kwargs = _build_run_kwargs("run_cargo_command", **kwargs)
-    return cast(
-        "subprocess.CompletedProcess[str | None]",
-        subprocess.run(  # noqa: S603,PLW1510
-            _text_command_args(cargo_path, args),
-            cwd=cwd,
-            **run_kwargs,
-        ),
-    )
+    return _run_text_command("cargo", args, cwd, "run_cargo_command", kwargs)
 
 
 @overload
@@ -488,16 +476,7 @@ def run_safe_command(
         subprocess.CalledProcessError: If command fails and check=True
         subprocess.TimeoutExpired: If command times out
     """
-    command_path = get_safe_executable(command)
-    run_kwargs = _build_run_kwargs(f"run_safe_command for {command}", **kwargs)
-    return cast(
-        "subprocess.CompletedProcess[str | None]",
-        subprocess.run(  # noqa: S603,PLW1510
-            _text_command_args(command_path, args),
-            cwd=cwd,
-            **run_kwargs,
-        ),
-    )
+    return _run_text_command(command, args, cwd, f"run_safe_command for {command}", kwargs)
 
 
 def _darwin_cpu_model() -> str:

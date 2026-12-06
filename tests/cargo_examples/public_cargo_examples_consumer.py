@@ -53,89 +53,54 @@ class TestLiveProcess(unittest.TestCase):
                 self.assertEqual(result.stdout, payload)
                 self.assertEqual(result.stderr, b"err\xff\r\n")
 
-    def test_live_output_arrives_before_child_can_finish(self) -> None:
+    def assert_live_output(self, stream: str) -> None:
         # A handshake proves liveness without guessing how quickly a host starts
-        # Python. The child cannot finish until the observer receives its stdout.
+        # Python. The child cannot finish until the observer receives the selected stream.
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             release = root / "release"
             child = (
-                "import pathlib,sys,time\nprint('visible',flush=True)\n"
-                "while not pathlib.Path(sys.argv[1]).exists(): time.sleep(0.01)\nprint('finished',flush=True)\n"
+                f"import pathlib,sys,time\nprint('visible',file=sys.{stream},flush=True)\n"
+                f"while not pathlib.Path(sys.argv[1]).exists(): time.sleep(0.01)\nprint('finished',file=sys.{stream},flush=True)\n"
             )
             for markers in ((), (b"visible", b"finished")):
                 with self.subTest(markers=markers):
                     release.unlink(missing_ok=True)
                     body = (
                         "import sys\nfrom research_repo_tools.process import run_command_live\n"
-                        f"run_command_live(sys.executable,['-I','-c',{child!r},{str(release)!r}],timeout=8,stdout_markers={markers!r})"
-                    )
-                    with subprocess.Popen([sys.executable, "-I", "-c", body], stdout=subprocess.PIPE, stderr=subprocess.PIPE) as runner:
-                        observed: list[bytes] = []
-                        ready = threading.Event()
-
-                        def read_line() -> None:
-                            assert runner.stdout is not None
-                            observed.append(runner.stdout.readline())
-                            ready.set()
-
-                        reader = threading.Thread(target=read_line)
-                        reader.start()
-                        try:
-                            self.assertTrue(ready.wait(12), "no stdout before child deadline")
-                            self.assertEqual(observed, [b"visible\r\n" if os.name == "nt" else b"visible\n"])
-                            self.assertIsNone(runner.poll())
-                            release.touch()
-                            stdout, stderr = runner.communicate(timeout=12)
-                            self.assertEqual(runner.returncode, 0, stderr)
-                            self.assertIn(b"finished", stdout)
-                        finally:
-                            if runner.poll() is None:
-                                runner.kill()
-                            runner.wait(timeout=5)
-                            reader.join(timeout=5)
-
-    def test_stderr_arrives_before_child_can_finish(self) -> None:
-        # A handshake proves liveness without guessing how quickly a host starts
-        # Python. The child cannot finish until the observer receives its stderr.
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            release = root / "release"
-            child = (
-                "import pathlib,sys,time\nprint('visible',file=sys.stderr,flush=True)\n"
-                "while not pathlib.Path(sys.argv[1]).exists(): time.sleep(0.01)\nprint('finished',file=sys.stderr,flush=True)\n"
-            )
-            for markers in ((), (b"visible", b"finished")):
-                with self.subTest(markers=markers):
-                    release.unlink(missing_ok=True)
-                    body = (
-                        "import sys\nfrom research_repo_tools.process import run_command_live\n"
-                        f"run_command_live(sys.executable,['-I','-c',{child!r},{str(release)!r}],timeout=8,stderr_markers={markers!r})"
+                        f"run_command_live(sys.executable,['-I','-c',{child!r},{str(release)!r}],timeout=8,{stream}_markers={markers!r})"
                     )
                     with subprocess.Popen([sys.executable, "-I", "-c", body], stderr=subprocess.PIPE, stdout=subprocess.PIPE) as runner:
                         observed: list[bytes] = []
                         ready = threading.Event()
 
                         def read_line() -> None:
-                            assert runner.stderr is not None
-                            observed.append(runner.stderr.readline())
+                            pipe = runner.stdout if stream == "stdout" else runner.stderr
+                            assert pipe is not None
+                            observed.append(pipe.readline())
                             ready.set()
 
                         reader = threading.Thread(target=read_line)
                         reader.start()
                         try:
-                            self.assertTrue(ready.wait(12), "no stderr before child deadline")
+                            self.assertTrue(ready.wait(12), f"no {stream} before child deadline")
                             self.assertEqual(observed, [b"visible\r\n" if os.name == "nt" else b"visible\n"])
                             self.assertIsNone(runner.poll())
                             release.touch()
                             stdout, stderr = runner.communicate(timeout=12)
                             self.assertEqual(runner.returncode, 0, stderr)
-                            self.assertIn(b"finished", stderr)
+                            self.assertIn(b"finished", stdout if stream == "stdout" else stderr)
                         finally:
                             if runner.poll() is None:
                                 runner.kill()
                             runner.wait(timeout=5)
                             reader.join(timeout=5)
+
+    def test_live_output_arrives_before_child_can_finish(self) -> None:
+        self.assert_live_output("stdout")
+
+    def test_stderr_arrives_before_child_can_finish(self) -> None:
+        self.assert_live_output("stderr")
 
     def test_markers_span_chunks_without_rewriting_output(self) -> None:
         payload = b"x" * 65534 + b"boundary\r\n" + b"y" * 65540
@@ -171,16 +136,16 @@ class TestLiveProcess(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(b"missing expected stdout markers", result.stderr)
 
-    def test_timeout_reaps_child_and_cleans_spool(self) -> None:
+    def assert_timeout_cleanup(self, stream: str) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            child = "import pathlib,sys,time;print('started',flush=True);time.sleep(3);pathlib.Path(sys.argv[1]).touch()"
+            child = f"import pathlib,sys,time;print('started',file=sys.{stream},flush=True);time.sleep(3);pathlib.Path(sys.argv[1]).touch()"
             body = (
                 "import subprocess,sys,tempfile\nfrom research_repo_tools.process import run_command_live\n"
                 f"tempfile.tempdir={temporary!r}\n"
                 "try:\n"
-                f" run_command_live(sys.executable,['-I','-c',{child!r},{str(root / 'survived')!r}],timeout=1,stdout_markers=(b'absent',))\n"
-                "except subprocess.TimeoutExpired as e:\n assert e.timeout == 1 and e.stdout is None\n"
+                f" run_command_live(sys.executable,['-I','-c',{child!r},{str(root / 'survived')!r}],timeout=1,{stream}_markers=(b'absent',))\n"
+                f"except subprocess.TimeoutExpired as e:\n assert e.timeout == 1 and e.{stream} is None\n"
                 "else: raise AssertionError('timeout was lost')\n"
             )
             result = self.timeout_probe(body, root / "survived")
@@ -188,22 +153,11 @@ class TestLiveProcess(unittest.TestCase):
             self.assertEqual(list(root.iterdir()), [])
             self.assertFalse((root / "survived").exists())
 
+    def test_timeout_reaps_child_and_cleans_spool(self) -> None:
+        self.assert_timeout_cleanup("stdout")
+
     def test_stderr_timeout_reaps_child_and_cleans_spool(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            child = "import pathlib,sys,time;print('started',file=sys.stderr,flush=True);time.sleep(3);pathlib.Path(sys.argv[1]).touch()"
-            body = (
-                "import subprocess,sys,tempfile\nfrom research_repo_tools.process import run_command_live\n"
-                f"tempfile.tempdir={temporary!r}\n"
-                "try:\n"
-                f" run_command_live(sys.executable,['-I','-c',{child!r},{str(root / 'survived')!r}],timeout=1,stderr_markers=(b'absent',))\n"
-                "except subprocess.TimeoutExpired as e:\n assert e.timeout == 1 and e.stderr is None\n"
-                "else: raise AssertionError('timeout was lost')\n"
-            )
-            result = self.timeout_probe(body, root / "survived")
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertEqual(list(root.iterdir()), [])
-            self.assertFalse((root / "survived").exists())
+        self.assert_timeout_cleanup("stderr")
 
     def test_invalid_marker_options_never_launch(self) -> None:
         result = self.probe(
@@ -215,103 +169,61 @@ class TestLiveProcess(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_stdout_backpressure_cannot_block_the_deadline(self) -> None:
-        child = "import sys,time;sys.stdout.buffer.write(b'x'*1000000);sys.stdout.flush();time.sleep(30)"
+    def assert_probe_deadline(self, body: str, failure: str) -> None:
+        with subprocess.Popen([sys.executable, "-I", "-c", body], stdout=subprocess.PIPE, stderr=subprocess.PIPE) as runner:
+            try:
+                # Wait without reading, so a full pipe exercises the deadline.
+                runner.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                # Drain before reporting failure so the command and child can exit.
+                runner.communicate(timeout=10)
+                self.fail(failure)
+            stdout, stderr = runner.communicate(timeout=5)
+            self.assertEqual(runner.returncode, 0, (stdout[-2000:], stderr[-2000:]))
+
+    def assert_backpressure_deadline(self, stream: str) -> None:
+        child = f"import sys,time;sys.{stream}.buffer.write(b'x'*1000000);sys.{stream}.flush();time.sleep(30)"
         body = (
             "import subprocess,sys\nfrom research_repo_tools.process import run_command_live\n"
             "try:\n"
-            f" run_command_live(sys.executable,['-I','-c',{child!r}],timeout=1,stdout_markers=(b'x',))\n"
+            f" run_command_live(sys.executable,['-I','-c',{child!r}],timeout=1,{stream}_markers=(b'x',))\n"
             "except subprocess.TimeoutExpired as e:\n assert e.timeout == 1 and e.cmd[0] == sys.executable\n"
             "else: raise AssertionError('lost deadline')\n"
         )
-        with subprocess.Popen([sys.executable, "-I", "-c", body], stdout=subprocess.PIPE, stderr=subprocess.PIPE) as runner:
-            try:
-                # Deliberately do not read: the forwarding sink must fill up.
-                runner.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                # Drain to release an old blocked implementation and its child
-                # before reporting the regression; never leave a child behind.
-                runner.communicate(timeout=10)
-                self.fail("stdout backpressure bypassed the configured deadline")
-            _stdout, stderr = runner.communicate(timeout=5)
-            self.assertEqual(runner.returncode, 0, stderr)
+        self.assert_probe_deadline(body, f"{stream} backpressure bypassed the configured deadline")
+
+    def test_stdout_backpressure_cannot_block_the_deadline(self) -> None:
+        self.assert_backpressure_deadline("stdout")
 
     def test_stderr_backpressure_cannot_block_the_deadline(self) -> None:
-        child = "import sys,time;sys.stderr.buffer.write(b'x'*1000000);sys.stderr.flush();time.sleep(30)"
+        self.assert_backpressure_deadline("stderr")
+
+    def assert_buffered_caller_deadline(self, stream: str) -> None:
         body = (
-            "import subprocess,sys\nfrom research_repo_tools.process import run_command_live\n"
+            "import os,subprocess,sys\nfrom research_repo_tools.process import run_command_live\n"
+            f"stream=sys.{stream}\nfd=stream.fileno()\nos.set_blocking(fd,False)\n"
             "try:\n"
-            f" run_command_live(sys.executable,['-I','-c',{child!r}],timeout=1,stderr_markers=(b'x',))\n"
-            "except subprocess.TimeoutExpired as e:\n assert e.timeout == 1 and e.cmd[0] == sys.executable\n"
-            "else: raise AssertionError('lost deadline')\n"
+            " while True: os.write(fd,b'x'*4096)\n"
+            "except BlockingIOError: pass\n"
+            "os.set_blocking(fd,True)\n"
+            "stream.write('caller buffered bytes')\n"
+            "try:\n"
+            f" run_command_live(sys.executable,['-I','-c','import time;time.sleep(30)'],timeout=1,{stream}_markers=(b'absent',))\n"
+            "except subprocess.TimeoutExpired as e:\n"
+            " assert e.timeout == 1 and e.cmd[0] == sys.executable\n"
+            " os._exit(0)\n"
+            "os._exit(1)\n"
         )
-        with subprocess.Popen([sys.executable, "-I", "-c", body], stderr=subprocess.PIPE, stdout=subprocess.PIPE) as runner:
-            try:
-                # Deliberately do not read: the forwarding sink must fill up.
-                runner.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                # Drain to release an old blocked implementation and its child
-                # before reporting the regression; never leave a child behind.
-                runner.communicate(timeout=10)
-                self.fail("stderr backpressure bypassed the configured deadline")
-            _stdout, stderr = runner.communicate(timeout=5)
-            self.assertEqual(runner.returncode, 0, stderr)
+        self.assert_probe_deadline(body, f"buffered caller {stream} bypassed the configured deadline")
 
     def test_pending_caller_output_cannot_block_the_deadline(self) -> None:
-        body = (
-            "import os,subprocess,sys\nfrom research_repo_tools.process import run_command_live\n"
-            "os.set_blocking(1,False)\n"
-            "try:\n"
-            " while True: os.write(1,b'x'*4096)\n"
-            "except BlockingIOError: pass\n"
-            "os.set_blocking(1,True)\n"
-            "sys.stdout.write('caller buffered bytes')\n"
-            "try:\n"
-            " run_command_live(sys.executable,['-I','-c','import time;time.sleep(30)'],timeout=1,stdout_markers=(b'absent',))\n"
-            "except subprocess.TimeoutExpired as e:\n"
-            " assert e.timeout == 1 and e.cmd[0] == sys.executable\n"
-            " os._exit(0)\n"
-            "os._exit(1)\n"
-        )
-        with subprocess.Popen([sys.executable, "-I", "-c", body], stdout=subprocess.PIPE, stderr=subprocess.PIPE) as runner:
-            try:
-                runner.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                # Draining lets the defective synchronous flush return, then
-                # its command's own timeout reaps the child before failure.
-                runner.communicate(timeout=10)
-                self.fail("caller-buffer flush bypassed the configured deadline")
-            _stdout, stderr = runner.communicate(timeout=5)
-            self.assertEqual(runner.returncode, 0, stderr)
+        self.assert_buffered_caller_deadline("stdout")
 
     def test_pending_caller_stderr_cannot_block_the_deadline(self) -> None:
-        body = (
-            "import os,subprocess,sys\nfrom research_repo_tools.process import run_command_live\n"
-            "os.set_blocking(2,False)\n"
-            "try:\n"
-            " while True: os.write(2,b'x'*4096)\n"
-            "except BlockingIOError: pass\n"
-            "os.set_blocking(2,True)\n"
-            "sys.stderr.write('caller buffered bytes')\n"
-            "try:\n"
-            " run_command_live(sys.executable,['-I','-c','import time;time.sleep(30)'],timeout=1,stderr_markers=(b'absent',))\n"
-            "except subprocess.TimeoutExpired as e:\n"
-            " assert e.timeout == 1 and e.cmd[0] == sys.executable\n"
-            " os._exit(0)\n"
-            "os._exit(1)\n"
-        )
-        with subprocess.Popen([sys.executable, "-I", "-c", body], stderr=subprocess.PIPE, stdout=subprocess.PIPE) as runner:
-            try:
-                runner.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                # Draining lets the defective synchronous flush return, then
-                # its command's own timeout reaps the child before failure.
-                runner.communicate(timeout=10)
-                self.fail("caller-buffer flush bypassed the configured deadline")
-            _stdout, stderr = runner.communicate(timeout=5)
-            self.assertEqual(runner.returncode, 0, stderr)
+        self.assert_buffered_caller_deadline("stderr")
 
-    def test_descendant_stdout_handle_preserves_result_and_eventual_cleanup(self) -> None:
+    def assert_descendant_cleanup(self, stream: str) -> None:
+        other_stream = "stderr" if stream == "stdout" else "stdout"
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             spools = root / "spools"
@@ -321,7 +233,7 @@ class TestLiveProcess(unittest.TestCase):
                 "import os,pathlib,sys,time\n"
                 f"pathlib.Path({str(ready)!r}).touch()\n"
                 f"while not pathlib.Path({str(release)!r}).exists(): time.sleep(0.01)\n"
-                "os.close(1)\n"
+                f"os.close(sys.{stream}.fileno())\n"
                 f"pathlib.Path({str(closed)!r}).touch()\n"
             )
             for mode in ("success", "failure", "timeout"):
@@ -330,16 +242,17 @@ class TestLiveProcess(unittest.TestCase):
                         signal.unlink(missing_ok=True)
                     child = (
                         "import pathlib,subprocess,sys,time\n"
-                        f"subprocess.Popen([sys.executable,'-I','-c',{descendant!r}],stdin=subprocess.DEVNULL,stderr=subprocess.DEVNULL)\n"
+                        f"subprocess.Popen([sys.executable,'-I','-c',{descendant!r}],stdin=subprocess.DEVNULL,{other_stream}=subprocess.DEVNULL)\n"
                         f"while not pathlib.Path({str(ready)!r}).exists(): time.sleep(0.01)\n"
-                        "print('marker',flush=True)\n" + ("time.sleep(30)\n" if mode == "timeout" else f"raise SystemExit({19 if mode == 'failure' else 0})\n")
+                        f"print('marker',file=sys.{stream},flush=True)\n"
+                        + ("time.sleep(30)\n" if mode == "timeout" else f"raise SystemExit({19 if mode == 'failure' else 0})\n")
                     )
                     body = (
                         "import pathlib,subprocess,sys,tempfile,time\nfrom research_repo_tools.process import run_command_live\n"
                         f"tempfile.tempdir={str(spools)!r}\n"
                         "try:\n"
                         " try:\n"
-                        f"  r=run_command_live(sys.executable,['-I','-c',{child!r}],timeout=2,stdout_markers=(b'marker',))\n"
+                        f"  r=run_command_live(sys.executable,['-I','-c',{child!r}],timeout=2,{stream}_markers=(b'marker',))\n"
                         f"  assert {mode == 'success'!r} and r.returncode == 0\n"
                         " except subprocess.CalledProcessError as e:\n"
                         f"  assert {mode == 'failure'!r} and e.returncode == 19\n"
@@ -351,15 +264,17 @@ class TestLiveProcess(unittest.TestCase):
                         f" pathlib.Path({str(release)!r}).touch()\n"
                         " deadline=time.monotonic()+8\n"
                         f" while not pathlib.Path({str(closed)!r}).exists() and time.monotonic()<deadline: time.sleep(0.01)\n"
-                        f" assert pathlib.Path({str(closed)!r}).exists(), 'descendant did not close stdout'\n"
+                        f" assert pathlib.Path({str(closed)!r}).exists(), 'descendant did not close {stream}'\n"
                         # Windows venv launchers retain duplicate standard handles
-                        # until interpreter exit. The marker proves close(1), not
-                        # the last handle's closure; observe deletion itself.
+                        # until interpreter exit. Wait for actual spool deletion.
                         f" while any(pathlib.Path({str(spools)!r}).iterdir()) and time.monotonic()<deadline: time.sleep(0.01)\n"
                     )
                     result = self.probe(body)
-                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
                     self.assertEqual(list(spools.iterdir()), [])
+
+    def test_descendant_stdout_handle_preserves_result_and_eventual_cleanup(self) -> None:
+        self.assert_descendant_cleanup("stdout")
 
     def test_separate_stream_markers_large_chunks_and_exact_bytes(self) -> None:
         child = "import sys;sys.stdout.buffer.write(b'out\\xff\\r\\n');sys.stderr.buffer.write(b'x'*65534+b'boundary\\r\\n'+b'y'*1000000)"
@@ -414,55 +329,7 @@ class TestLiveProcess(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_descendant_stderr_handle_preserves_result_and_eventual_cleanup(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            spools = root / "spools"
-            spools.mkdir()
-            ready, release, closed = (root / name for name in ("ready", "release", "closed"))
-            descendant = (
-                "import os,pathlib,sys,time\n"
-                f"pathlib.Path({str(ready)!r}).touch()\n"
-                f"while not pathlib.Path({str(release)!r}).exists(): time.sleep(0.01)\n"
-                "os.close(2)\n"
-                f"pathlib.Path({str(closed)!r}).touch()\n"
-            )
-            for mode in ("success", "failure", "timeout"):
-                with self.subTest(mode=mode):
-                    for signal in (ready, release, closed):
-                        signal.unlink(missing_ok=True)
-                    child = (
-                        "import pathlib,subprocess,sys,time\n"
-                        f"subprocess.Popen([sys.executable,'-I','-c',{descendant!r}],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL)\n"
-                        f"while not pathlib.Path({str(ready)!r}).exists(): time.sleep(0.01)\n"
-                        "print('marker',file=sys.stderr,flush=True)\n"
-                        + ("time.sleep(30)\n" if mode == "timeout" else f"raise SystemExit({19 if mode == 'failure' else 0})\n")
-                    )
-                    body = (
-                        "import pathlib,subprocess,sys,tempfile,time\nfrom research_repo_tools.process import run_command_live\n"
-                        f"tempfile.tempdir={str(spools)!r}\n"
-                        "try:\n"
-                        " try:\n"
-                        f"  r=run_command_live(sys.executable,['-I','-c',{child!r}],timeout=2,stderr_markers=(b'marker',))\n"
-                        f"  assert {mode == 'success'!r} and r.returncode == 0\n"
-                        " except subprocess.CalledProcessError as e:\n"
-                        f"  assert {mode == 'failure'!r} and e.returncode == 19\n"
-                        " except subprocess.TimeoutExpired as e:\n"
-                        f"  assert {mode == 'timeout'!r} and e.timeout == 2\n"
-                        f" assert pathlib.Path({str(ready)!r}).exists()\n"
-                        f" assert not pathlib.Path({str(closed)!r}).exists()\n"
-                        "finally:\n"
-                        f" pathlib.Path({str(release)!r}).touch()\n"
-                        " deadline=time.monotonic()+8\n"
-                        f" while not pathlib.Path({str(closed)!r}).exists() and time.monotonic()<deadline: time.sleep(0.01)\n"
-                        f" assert pathlib.Path({str(closed)!r}).exists(), 'descendant did not close stderr'\n"
-                        # As with stdout, close(2) does not close the Windows venv
-                        # launcher's duplicate. Keep the same bounded deadline and
-                        # require an empty spool directory after actual cleanup.
-                        f" while any(pathlib.Path({str(spools)!r}).iterdir()) and time.monotonic()<deadline: time.sleep(0.01)\n"
-                    )
-                    result = self.probe(body)
-                    self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
-                    self.assertEqual(list(spools.iterdir()), [])
+        self.assert_descendant_cleanup("stderr")
 
 
 class TestNativeCargo(unittest.TestCase):
@@ -510,6 +377,12 @@ class TestNativeCargo(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8", newline="\n")
 
+    def run_and_capture_builds(self) -> list[list[str]]:
+        with patch("subprocess.run", wraps=subprocess.run) as execute:
+            run_examples(self.root, "examples.toml")
+        commands = (call.args[0] for call in execute.call_args_list)
+        return [command for command in commands if command[1:2] == ["build"]]
+
     def test_native_discovery_feature_builds_and_actual_artifact_paths(self) -> None:
         examples = discover_examples(self.root)
         self.assertEqual([item.name for item in examples], ["diagnostics", "flat", "gated", "nested"])
@@ -524,16 +397,7 @@ class TestNativeCargo(unittest.TestCase):
             '[examples.diagnostics]\nfeatures=["diagnostics"]\nexpect=["real diagnostics"]\n'
             '[examples.gated]\nfeatures=["gated"]\nno-default-features=true\nexpect=["gated"]\n',
         )
-        original = subprocess.run
-        commands: list[list[str]] = []
-
-        def record(*args, **kwargs):
-            commands.append(args[0])
-            return original(*args, **kwargs)
-
-        with patch("subprocess.run", side_effect=record):
-            run_examples(self.root, "examples.toml")
-        builds = [command for command in commands if len(command) > 1 and command[1] == "build"]
+        builds = self.run_and_capture_builds()
         self.assertEqual(len(builds), 3)
         self.assertEqual(sum("--examples" in command for command in builds), 1)
         self.assertNotIn("--features", builds[0])
@@ -611,16 +475,7 @@ class TestNativeCargo(unittest.TestCase):
             'schema=1\nprofile="dev"\ninclude=["diagnostics","gated"]\nexclude=["diagnostics"]\n'
             '[examples.gated]\nfeatures=["gated"]\nno-default-features=true\nexpect=["gated"]\n',
         )
-        original = subprocess.run
-        commands: list[list[str]] = []
-
-        def record(*args, **kwargs):
-            commands.append(args[0])
-            return original(*args, **kwargs)
-
-        with patch("subprocess.run", side_effect=record):
-            run_examples(self.root, "examples.toml")
-        builds = [command for command in commands if len(command) > 1 and command[1] == "build"]
+        builds = self.run_and_capture_builds()
         self.assertEqual(len(builds), 1)
         self.assertNotIn("--examples", builds[0])
         self.assertEqual(builds[0][builds[0].index("--example") + 1], "gated")

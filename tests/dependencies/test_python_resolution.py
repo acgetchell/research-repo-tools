@@ -213,6 +213,16 @@ def test_single_version_can_split_into_complementary_platform_branches(tmp_path)
     python_locks.require_no_downgrades(lock(("2", "")), path)
 
 
+def test_marker_equivalence_fails_closed_when_the_partition_is_too_large():
+    selector = str(Marker("sys_platform == 'darwin'"))
+    partitions = []
+    for field in ("platform_machine", "platform_system", "platform_python_implementation", "implementation_name", "os_name"):
+        values = " or ".join(f"{field} == '{value}'" for value in ("a", "b", "c", "d"))
+        partitions.append(f"({values} or {field} != 'a')")
+    assert python_locks.equivalent_resolution_markers([f"{selector} and {partitions[0]}"], selector)
+    assert not python_locks.equivalent_resolution_markers([f"{selector} and " + " and ".join(partitions)], selector)
+
+
 def test_higher_version_must_still_cover_every_former_platform(tmp_path):
     path = tmp_path / "uv.lock"
     original = lock(("1", "sys_platform == 'win32'"), ("2", "sys_platform != 'win32'"))

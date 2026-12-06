@@ -34,6 +34,7 @@ from research_repo_tools.release_assets import (
 from research_repo_tools.release_publishing import publish_reviewed_release
 from research_repo_tools.release_staging import stage_release_assets
 from tests.fixture_environment import git_environment
+from tests.fixtures import directory_alias
 from tests.fixtures.receipts import Provider
 
 REPOSITORY = "example/project"
@@ -719,17 +720,7 @@ with (
         sentinel = checkout / "retained.bin"
         sentinel.write_bytes(PAYLOAD)
         alias = self.root / "CHECKOUT"
-        native = alias.exists()
-        if native:
-            self.assertTrue(alias.samefile(checkout))
-        else:
-            alias.mkdir()
-        samefile = Path.samefile
-
-        def identity(path, other):
-            return (path == alias and Path(other) == checkout) or samefile(path, other)
-
-        with contextlib.nullcontext() if native else patch.object(Path, "samefile", identity):
+        with directory_alias(checkout, alias):
             for journal, destination in ((alias / "journal.json", self.destination), (self.journal, alias / "transfer.json")):
                 with self.subTest(journal=journal, destination=destination), self.assertRaisesRegex(ValueError, "outside the observed source checkout"):
                     stage_release_assets(self.root, self.target, self.assets, journal=journal, destination=destination, approve=True, checkout=checkout)
@@ -1068,23 +1059,13 @@ class TestReleaseTargetConsumer(unittest.TestCase):
         checker = checkout / "checker.py"
         checker.write_bytes(b"# inert checker identity\n")
         alias = root / "OBSERVED"
-        native = alias.exists()
-        if native:
-            self.assertTrue(alias.samefile(checkout))
-        else:
-            alias.mkdir()
-        samefile = Path.samefile
-
-        def identity(path, other):
-            return (path == alias and Path(other) == checkout) or samefile(path, other)
-
         (root / "assets.toml").write_bytes(b'schema=1\nrepository="example/project"\nexpected-title="tag"\n')
         target = root / "captured.json"
         target.write_bytes(serialize_release_target(ReleaseTarget(REPOSITORY, TAG, 9, SHA, TAG)))
         output, journal = root / "output.json", root / "journal.json"
         assertions = ["assets.toml", "--checkout", str(checkout), "--commit", SHA, "--tag", TAG, "--output", str(output)]
         with (
-            contextlib.nullcontext() if native else patch.object(Path, "samefile", identity),
+            directory_alias(checkout, alias),
             patch("research_repo_tools.release_interfaces.__file__", str(alias / checker.name)),
             patch("research_repo_tools.dependency_provenance.check_release_dependencies"),
             patch("research_repo_tools.release_interfaces.resolve_revision", side_effect=AssertionError("checkout must not be inspected")),

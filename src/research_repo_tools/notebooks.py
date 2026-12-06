@@ -21,6 +21,7 @@ from threading import Event
 from typing import Any, Literal
 
 from research_repo_tools import files, toolchain, toolchain_config
+from research_repo_tools._venv_config import environment_python
 from research_repo_tools.config import Config, notebook_output_policy
 from research_repo_tools.process import format_exception_diagnostics, run_safe_command
 
@@ -246,7 +247,7 @@ def sync(settings: Config) -> None:
         timeout=3600,
         capture_output=False,
     )
-    python = toolchain_config.executable(environment / ("Scripts" if os.name == "nt" else "bin"), "python")
+    python = environment_python(environment)
     run_safe_command(
         str(python),
         ["-m", "ipykernel", "install", "--prefix", str(environment), "--name", KERNEL, "--display-name", "Research project (locked Python)"],

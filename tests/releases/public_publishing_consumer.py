@@ -173,6 +173,19 @@ class TestPublishingConsumer(unittest.TestCase):
             self.assertEqual(cli.main(["--root", str(self.root), "release", "publish", "v1.2.3", "--target", "captured.json", "--approve"]), 0)
         self.assertEqual(publish.call_args.kwargs["target"], target)
 
+    def published_event_environment(self):
+        event = self.root / "event.json"
+        event.write_bytes(
+            b'{"action":"published","repository":{"full_name":"example/project"},"release":{"id":9,"tag_name":"v1.2.3","draft":false,"prerelease":false}}'
+        )
+        return {
+            "GITHUB_EVENT_NAME": "release",
+            "GITHUB_REPOSITORY": "example/project",
+            "GITHUB_EVENT_PATH": str(event),
+            "GITHUB_SHA": "a" * 40,
+            "GITHUB_REF": "refs/tags/v1.2.3",
+        }
+
     def test_cli_target_reads_are_bounded_before_parsing_or_release_effects(self):
         target = self.root / "large target café.json"
         target.write_bytes(b" " * (2 * 1024 * 1024))
@@ -197,17 +210,7 @@ class TestPublishingConsumer(unittest.TestCase):
                 else:
                     yield stream
 
-        event = self.root / "event.json"
-        event.write_bytes(
-            b'{"action":"published","repository":{"full_name":"example/project"},"release":{"id":9,"tag_name":"v1.2.3","draft":false,"prerelease":false}}'
-        )
-        environment = {
-            "GITHUB_EVENT_NAME": "release",
-            "GITHUB_REPOSITORY": "example/project",
-            "GITHUB_EVENT_PATH": str(event),
-            "GITHUB_SHA": "a" * 40,
-            "GITHUB_REF": "refs/tags/v1.2.3",
-        }
+        environment = self.published_event_environment()
         commands = []
         for action, handler in (("gate", "check_reviewed_release"), ("publish", "publish_reviewed_release"), ("verify", "verify_publication")):
             arguments = ["release", action, "v1.2.3", "--target", target.name]
@@ -259,17 +262,7 @@ class TestPublishingConsumer(unittest.TestCase):
     def test_cli_release_handlers_preserve_optional_and_maximum_size_targets(self):
         target = ReleaseTarget("example/project", "v1.2.3", 9, "a" * 40, "v1.2.3")
         (self.root / "captured.json").write_bytes(serialize_release_target(target).ljust(1024 * 1024, b" "))
-        event = self.root / "event.json"
-        event.write_bytes(
-            b'{"action":"published","repository":{"full_name":"example/project"},"release":{"id":9,"tag_name":"v1.2.3","draft":false,"prerelease":false}}'
-        )
-        environment = {
-            "GITHUB_EVENT_NAME": "release",
-            "GITHUB_REPOSITORY": "example/project",
-            "GITHUB_EVENT_PATH": str(event),
-            "GITHUB_SHA": "a" * 40,
-            "GITHUB_REF": "refs/tags/v1.2.3",
-        }
+        environment = self.published_event_environment()
         for action, handler in (("gate", "check_reviewed_release"), ("publish", "publish_reviewed_release"), ("verify", "verify_publication")):
             for selected in (False, True):
                 arguments = ["release", action, "v1.2.3"]

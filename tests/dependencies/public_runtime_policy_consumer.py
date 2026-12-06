@@ -18,10 +18,14 @@ from types import SimpleNamespace
 from typing import get_args, get_type_hints, override
 from unittest.mock import patch
 
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
 from research_repo_tools import cli, runtime_policy, runtime_policy_build
 from research_repo_tools.evidence import deterministic_json, sha256
 from research_repo_tools.runtime_policy import RuntimePolicy, parse_runtime_policy, runtime_requirements, verify_runtime
 from research_repo_tools.runtime_policy_build import install_runtime, record_runtime_policy, resolve_runtime
+from tests.fixtures import directory_alias
 
 
 class Registry:
@@ -107,20 +111,9 @@ class TestRuntimePolicy(unittest.TestCase):
     def test_recording_rejects_project_alias_before_acquisition_or_writes(self) -> None:
         root = self.project.resolve()
         alias = root.with_name(root.name.upper())
-        native = alias.exists()
-        if native:
-            self.assertTrue(alias.samefile(root))
-        else:
-            alias.mkdir()
-        samefile = Path.samefile
-
-        def identity(path, other):
-            return (path == alias and Path(other) == root) or samefile(path, other)
-
         before = {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()}
-        # Model only the filesystem identity when the host has no native alias.
         with (
-            contextlib.nullcontext() if native else patch.object(Path, "samefile", identity),
+            directory_alias(root, alias),
             patch.object(self.provider, "read", side_effect=AssertionError("unexpected acquisition")),
             self.assertRaisesRegex(ValueError, "outside the runtime project"),
         ):

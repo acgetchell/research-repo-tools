@@ -86,22 +86,12 @@ def _format_exception_diagnostics(error: BaseException) -> str:
 
     if isinstance(error, subprocess.CalledProcessError):
         parts = [f"command failed with exit status {error.returncode}: {_diagnostic_command(error.cmd)}"]
-        stdout = _diagnostic_stream(error.stdout)
-        stderr = _diagnostic_stream(error.stderr)
-        if stdout:
-            parts.append(f"stdout:\n{stdout}")
-        if stderr:
-            parts.append(f"stderr:\n{stderr}")
-        return "\n".join(parts)
-
-    if isinstance(error, subprocess.TimeoutExpired):
+    elif isinstance(error, subprocess.TimeoutExpired):
         parts = [f"command timed out after {error.timeout} seconds: {_diagnostic_command(error.cmd)}"]
-        stdout = _diagnostic_stream(error.stdout)
-        stderr = _diagnostic_stream(error.stderr)
-        if stdout:
-            parts.append(f"stdout:\n{stdout}")
-        if stderr:
-            parts.append(f"stderr:\n{stderr}")
-        return "\n".join(parts)
+    else:
+        return str(error)
 
-    return str(error)
+    for label, stream in (("stdout", error.stdout), ("stderr", error.stderr)):
+        if detail := _diagnostic_stream(stream):
+            parts.append(f"{label}:\n{detail}")
+    return "\n".join(parts)
