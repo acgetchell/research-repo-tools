@@ -63,6 +63,24 @@ def validate_git_sources(document: dict[str, object]) -> None:
                 raise ValueError(f"unsupported tool.uv.sources.{name}: {error}") from error
 
 
+def constraint_requirements(uv: Mapping[str, object], field: str) -> list[str]:
+    """Read the requirement strings without altering uv's artifact hash constraints."""
+    entries = uv.get(field, [])
+    if not isinstance(entries, list):
+        raise ValueError(f"tool.uv.{field} must be a requirement array")
+    requirements = []
+    for entry in entries:
+        if field == "build-constraint-dependencies" and isinstance(entry, dict):
+            hashes = entry.get("hashes")
+            if not isinstance(hashes, list) or not all(isinstance(digest, str) for digest in hashes):
+                raise ValueError(f"tool.uv.{field} tables require a hashes array of strings")
+            entry = entry.get("requirement")
+        if not isinstance(entry, str):
+            raise ValueError(f"tool.uv.{field} contains an invalid requirement entry")
+        requirements.append(entry)
+    return requirements
+
+
 def policy(text: str, root: Path, *, repository: Path | None = None) -> dict[str, object]:
     """Validate sources before writes; retain index and fixed-source identity."""
     data = tomllib.loads(text)
@@ -104,14 +122,6 @@ def policy(text: str, root: Path, *, repository: Path | None = None) -> dict[str
             # temporary script. URLs (including embedded auth) remain intact.
             if not urlsplit(url).scheme or Path(url).is_absolute():
                 entry["url"] = (root / url).resolve().as_uri()
-    for name in ("constraint-dependencies", "override-dependencies", "build-constraint-dependencies"):
-        entries = result.get(name, [])
-        if not isinstance(entries, list):
-            raise ValueError(f"tool.uv.{name} must be an array")
-        for entry in entries:
-            if not isinstance(entry, str):
-                raise ValueError(f"unsupported tool.uv.{name}: pin updates require requirement strings")
-            require_registry_requirement(entry)
     from research_repo_tools import dependency_inventory
 
     dependency_inventory.requirement_fields(data, independent=True)

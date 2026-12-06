@@ -197,8 +197,10 @@ can check the source before uv expands environment variables. This check also co
 
 Candidate resolution retains named uv indexes, marker-split
 package source mappings, explicit-index isolation, overrides, constraints, build
-constraints and supported native resolver/build/authentication settings. Current
-managed versions are lower bounds, including when an override selects a version.
+constraints and supported native resolver/build/authentication settings. The updater retains artifact hashes declared
+on build constraints through resolution and synchronization. The inventory reports these constraints against the
+isolated build, which can use a different version from the project lock. Current managed versions are lower bounds,
+including when an override selects a version.
 Runtime pins and group inclusion relationships remain consumer-owned. Named-index
 credentials continue to use uv's environment/keyring configuration; they are not
 converted into requirements or printed by the updater. Relative local index

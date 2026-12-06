@@ -11,6 +11,7 @@ from packaging.version import Version
 
 from research_repo_tools.config import _table
 from research_repo_tools.python_baseline import PACKAGE, package_groups
+from research_repo_tools.python_resolution import constraint_requirements
 from research_repo_tools.toml_source import replace_array_strings
 
 EXTRA = "python-tools"
@@ -64,7 +65,7 @@ def _external_constraints(document: dict[str, Any]) -> None:
     for name, entries in _table(project.get("optional-dependencies", {}), "project.optional-dependencies").items():
         constraints.extend(_requirements(entries, f"project.optional-dependencies.{name}"))
     for name in ("constraint-dependencies", "override-dependencies", "build-constraint-dependencies"):
-        constraints.extend(_requirements(uv.get(name, []), f"tool.uv.{name}"))
+        constraints.extend(Requirement(raw) for raw in constraint_requirements(uv, name))
     for item in constraints:
         if canonicalize_name(item.name) in TOOLS:
             raise ValueError(

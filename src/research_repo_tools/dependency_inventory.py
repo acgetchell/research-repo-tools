@@ -52,8 +52,9 @@ def verify_build_members(policy: DependencyPolicy, lock: bytes, original: bytes 
 
 
 def _uv_requirement_fields(uv):
-    for name in ("constraint-dependencies", "override-dependencies", "build-constraint-dependencies", "dev-dependencies"):
-        yield "tool.uv", name, uv.get(name, []), "resolver policy"
+    for name in ("constraint-dependencies", "override-dependencies", "build-constraint-dependencies"):
+        yield "tool.uv", name, python_resolution.constraint_requirements(uv, name), "resolver policy"
+    yield "tool.uv", "dev-dependencies", uv.get("dev-dependencies", []), "resolver policy"
     metadata = uv.get("dependency-metadata", [])
     if not isinstance(metadata, list):
         raise ValueError("tool.uv.dependency-metadata must be an array of tables")
@@ -152,7 +153,7 @@ def declarations(manifest: Path, locked: python_locks.LockVersions, owners: dict
                 authority += f", tool.uv.sources.{sources[name]}"
             if req.url is not None:
                 authority += ", direct source"
-            if field == "build-system.requires":
+            if field in {"build-system.requires", "tool.uv.build-constraint-dependencies"}:
                 selected = str(req.specifier) or "backend resolver"
             extras = "[" + ",".join(sorted(req.extras)) + "]" if req.extras else ""
             requirement = f"{req.name}{extras}{req.specifier}" + (f"; {req.marker}" if req.marker else "")

@@ -1,5 +1,6 @@
 """Real uv source-policy and monotonic update contracts for installed consumers."""
 
+import hashlib
 import io
 import json
 import os
@@ -708,6 +709,21 @@ class TestPythonUpdates(unittest.TestCase):
         self.assertEqual(self.installed_version(root, "research-repo-tools"), "1.2.3")
         self.assertEqual(rust.read_bytes(), pin)
         self.assertEqual(member.read_bytes(), member_bytes)
+
+    def test_aggregate_reports_build_constraint_and_preserves_its_artifact_hash(self):
+        artifact = self.wheels / "fixture_tool-1.0-py3-none-any.whl"
+        digest = "sha256:" + hashlib.sha256(artifact.read_bytes()).hexdigest()
+        constraint = f'build-constraint-dependencies=[{{requirement="fixture-tool==1.0", hashes=["{digest}"]}}]\n'.encode()
+        self.manifest.write_bytes(self.manifest.read_bytes().replace(b"[tool.uv]\n", b"[tool.uv]\n" + constraint))
+        wheel(self.wheels, "fixture-tool", "2.0")
+        self.aggregate_recipe()
+        result = subprocess.run(["just", "update"], cwd=self.project, env=self.env, capture_output=True, encoding="utf-8", timeout=120)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("tool.uv.build-constraint-dependencies: fixture-tool==1.0 [resolver policy] -> ==1.0", result.stdout)
+        self.assertEqual(self.installed_version(self.project, "fixture-tool"), "2.0")
+        self.assertIn(constraint, self.manifest.read_bytes())
+        lock = tomllib.loads((self.project / "uv.lock").read_text(encoding="utf-8"))
+        self.assertEqual(lock["manifest"]["build-constraints"], [{"name": "fixture-tool", "specifier": "==1.0", "hashes": [digest]}])
 
     def test_aggregate_advances_build_and_audit_pins_on_successive_updates(self):
         declarations = (

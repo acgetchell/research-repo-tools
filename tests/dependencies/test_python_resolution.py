@@ -122,6 +122,29 @@ def test_named_index_options_and_authentication_policy_are_retained(tmp_path):
     assert result["build-constraint-dependencies"] == ["builder==2"]
 
 
+def test_script_preserves_hashed_build_constraints(tmp_path):
+    digest = "sha256:" + "a" * 64
+    source = f'[tool.uv]\nbuild-constraint-dependencies=[{{requirement="builder==2",hashes=["{digest}"]}}]\n'
+    script = python_resolution.script_metadata(source, tmp_path, ">=3.15", [])
+    data = tomllib.loads("\n".join(line.removeprefix("# ") for line in script.splitlines()[1:-1]))
+    assert data["tool"]["uv"]["build-constraint-dependencies"] == [{"requirement": "builder==2", "hashes": [digest]}]
+
+
+@pytest.mark.parametrize(
+    "entries",
+    (
+        '{requirement="builder==2",hashes=[]}',
+        '[{requirement="builder==2"}]',
+        '[{requirement="builder==2",hashes="sha256:value"}]',
+        "[{hashes=[]}]",
+        '[{requirement="builder @ git+https://example.invalid/build@main",hashes=[]}]',
+    ),
+)
+def test_invalid_or_direct_build_constraint_fails_in_preflight(tmp_path, entries):
+    with pytest.raises(ValueError, match="tool.uv.build-constraint-dependencies"):
+        python_resolution.policy(f"[tool.uv]\nbuild-constraint-dependencies={entries}\n", tmp_path)
+
+
 def lock(*packages: tuple[str, str]) -> bytes:
     return (
         "version=1\n"

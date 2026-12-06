@@ -58,6 +58,7 @@ from research_repo_tools.dependency_sources import (
 )
 from research_repo_tools.evidence import _load_json, deterministic_json, sha256
 from research_repo_tools.path_identity import PathObservationError, _regular_file_digest
+from research_repo_tools.python_resolution import constraint_requirements
 from research_repo_tools.release_policy import dependency_names
 
 __all__ = ["DependencyIdentity", "check_development_dependency", "check_release_dependencies"]
@@ -169,9 +170,7 @@ def _requirements(document: dict[str, Any], name: str) -> tuple[Requirement, ...
     if not selected or len({item.specifier for item in selected}) != 1:
         raise ValueError(f"{name}: missing or inconsistent exact dependency declarations")
     for key in ("constraint-dependencies", "override-dependencies", "build-constraint-dependencies"):
-        entries = _uv(document).get(key, [])
-        if not isinstance(entries, list) or any(not isinstance(raw, str) for raw in entries):
-            raise ValueError(f"tool.uv.{key} must be requirements")
+        entries = constraint_requirements(_uv(document), key)
         if any(canonicalize_name(Requirement(raw).name) == name for raw in entries):
             raise ValueError(f"{name}: competing tool.uv.{key} is unsupported")
     return tuple(selected)
