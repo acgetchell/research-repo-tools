@@ -8,10 +8,14 @@ lockfiles and pinned `uv` from preparation through registry verification.
 
 - [Step 1: Prepare the release PR](#step-1-prepare-the-release-pr)
   - [1. Prepare the environment](#1-prepare-the-environment)
-  - [2. Prepare metadata and notes](#2-prepare-metadata-and-notes)
-  - [3. Run the release checks and commit](#3-run-the-release-checks-and-commit)
-  - [4. Validate the candidate](#4-validate-the-candidate)
-  - [5. Open and merge the release PR](#5-open-and-merge-the-release-pr)
+  - [2. Prepare the release branch and metadata](#2-prepare-the-release-branch-and-metadata)
+  - [3. Run the release checks](#3-run-the-release-checks)
+  - [4. Run the slow scientific test](#4-run-the-slow-scientific-test)
+  - [5. Acquire benchmarks and update the README](#5-acquire-benchmarks-and-update-the-readme)
+  - [6. Commit the candidate](#6-commit-the-candidate)
+  - [7. Validate the release commit](#7-validate-the-release-commit)
+  - [8. Run the push gates](#8-run-the-push-gates)
+  - [9. Open and merge the release PR](#9-open-and-merge-the-release-pr)
 - [Step 2: Publish after the PR is merged](#step-2-publish-after-the-pr-is-merged)
   - [1. Synchronize main and wait for CI](#1-synchronize-main-and-wait-for-ci)
   - [2. Accept the evidence and push the annotated tag](#2-accept-the-evidence-and-push-the-annotated-tag)
@@ -38,7 +42,7 @@ registry environment and required assets before preparing the release.
 [Publication configuration](https://github.com/acgetchell/research-repo-tools/blob/main/docs/publishing-api.md)
 [Recover the release environment](RECOVERING_RELEASES.md#recover-the-release-environment).
 
-### 2. Prepare metadata and notes
+### 2. Prepare the release branch and metadata
 
 ```bash
 git switch -c "release/$TAG" &&
@@ -49,7 +53,7 @@ just changelog-release "$TAG"
 For the first stable release, use `just release-first "$TAG" YYYY-MM-DD` in place of `update-version`. Review the version, citation date,
 notes and changelog archives. [Recover metadata and notes](RECOVERING_RELEASES.md#recover-metadata-and-notes).
 
-### 3. Run the release checks and commit
+### 3. Run the release checks
 
 For a root Cargo manifest, populate the managed cache with `just release-cargo-fetch` first. For a nested crate, use
 `just release-cargo-fetch --manifest-path "crate/Cargo.toml"` with its configured path. Repeat for each additional locked Cargo root.
@@ -57,12 +61,46 @@ For a root Cargo manifest, populate the managed cache with `just release-cargo-f
 ```bash
 just release-dependency-builds &&
 just release-dependencies &&
-just release-version-check
+just release-version-check &&
+just test-all --reuse
 ```
 
-Run the project's required slow scientific tests. If benchmarks are enabled, run its release-intent acquisition, promote the report,
-and review generated documentation. Retain the acquisition, checkpoints, publication receipt and their independently reviewed digests outside the checkout.
-Keep the original acquisition directory available through approval.
+A trusted ordinary CI receipt can satisfy this step when its revision, declared inputs, commands, environment and toolchain match.
+With no matching receipt, the command runs the ordinary tests.
+
+### 4. Run the slow scientific test
+
+Run the consumer's separately declared stress and property tests after ordinary correctness passes.
+
+```bash
+just test-slow
+```
+
+### 5. Acquire benchmarks and update the README
+
+For releases with published experiments, collect the declared workloads once. Retain the original checkpoint,
+raw samples and acquisition directory through approval.
+
+For the repository's first stable release, use the
+[first-release procedure](https://github.com/acgetchell/research-repo-tools/blob/main/docs/candidate-reuse-api.md#first-stable-release)
+to run `just performance first-release` with an unscheduled suite. Supply `--checkpoint` on the original command
+to enable `--resume` with the same checkpoint after an interruption. If capture or promotion fails after measurement,
+use `--retained` with the original payload, manifest and owner paths, omitting `--checkpoint` and `--resume`.
+Review the current-only report and continue to [commit the candidate](#6-commit-the-candidate).
+
+When the repository already has a published stable release, run the prepared acquisition and README commands.
+An interrupted acquisition can resume with `just performance-release --resume`.
+
+```bash
+just performance-release &&
+just performance-readme --preview &&
+just performance-readme
+```
+
+Review the samples, scientific report and README. To retry a failed report promotion with the retained acquisition, run
+`just performance capture tooling/performance-release.toml --release-intent --promote`, then `just performance-readme`.
+
+### 6. Commit the candidate
 
 Stage the reviewed files, inspect the diff, then commit the candidate.
 
@@ -74,7 +112,20 @@ git commit -m "chore(release): prepare $TAG"
 
 [Recover the release checks and candidate commit](RECOVERING_RELEASES.md#recover-the-release-checks-and-candidate-commit).
 
-### 4. Validate the candidate
+### 7. Validate the release commit
+
+For a Cargo release, verify the committed candidate and its publishable crate.
+
+```bash
+just release-preflight &&
+just publish-check
+```
+
+For a Python release, run `just release-preflight`, then build and validate the wheel and sdist with the project's packaging recipes.
+
+### 8. Run the push gates
+
+Every release-branch and corrective push runs these gates against the outgoing commit, including its generated reports and README.
 
 ```bash
 just security &&
@@ -86,7 +137,7 @@ For projects with an archived benchmark payload assigned to offline preflight, r
 [Archived payload review](https://github.com/acgetchell/research-repo-tools/blob/main/docs/REUSING_BENCHMARKS.md#reviewing-a-large-archived-payload)
 [Recover the push gates](RECOVERING_RELEASES.md#recover-the-push-gates).
 
-### 5. Open and merge the release PR
+### 9. Open and merge the release PR
 
 ```bash
 git push -u origin "release/$TAG"

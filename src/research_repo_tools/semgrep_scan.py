@@ -8,7 +8,7 @@ import sys
 import tempfile
 import uuid
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePath, PureWindowsPath
@@ -130,7 +130,7 @@ class _RetainReports(Exception):
 
 
 @contextmanager
-def _report_generation(destination: Path, policy: config.SemgrepSettings, attempt: dict[str, Any]) -> Iterator[Path]:
+def _report_generation(destination: Path, policy: config.SemgrepSettings, attempt: dict[str, Any]) -> Generator[Path]:
     try:
         with publish_directory(destination) as candidate:
             yield candidate

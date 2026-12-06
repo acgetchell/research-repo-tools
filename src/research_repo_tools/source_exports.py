@@ -12,7 +12,7 @@ import re
 import shutil
 import stat
 import unicodedata
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -223,7 +223,7 @@ def capture_source(root: Path, reference: str = "HEAD", *, working_tree: bool = 
 
 
 @contextmanager
-def export_source(source: CapturedSource, destination: Path) -> Iterator[Path]:
+def export_source(source: CapturedSource, destination: Path) -> Generator[Path]:
     """Materialize and verify an absent private directory; own cleanup/recovery."""
     destination = destination.absolute()
     if destination.exists() or any(p.is_symlink() or p.is_junction() for p in (destination, *destination.parents)):

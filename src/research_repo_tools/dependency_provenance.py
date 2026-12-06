@@ -8,6 +8,7 @@ Neither operation resolves, installs, changes pins, or mutates the checkout.
 import http.client
 import io
 import os
+import posixpath
 import re
 import subprocess
 import sys
@@ -110,7 +111,7 @@ def _git(source: object) -> tuple[str, str]:
     parsed = urlsplit(url)
     if (
         parsed.scheme != "https"
-        or not parsed.hostname
+        or parsed.hostname in (None, "")
         or parsed.username is not None
         or parsed.password is not None
         or parsed.query
@@ -127,6 +128,22 @@ def validate_development_source(document: dict[str, Any], name: str = PACKAGE) -
     source = _source(document, name)
     if source is not None:
         _git(source)
+
+
+def validate_git_reference(reference: str) -> None:
+    """Require a fixed commit when uv interprets a direct requirement as a Git repository."""
+    if "${" in reference:
+        raise ValueError("direct requirement URLs must be literal so their source can be verified before resolution")
+    parsed = urlsplit(reference)
+    # uv recognizes a .git suffix after URL path normalization, including encoded dot segments.
+    path = posixpath.normpath(re.sub("(?i)%2e", ".", parsed.path.replace("\\", "/")))
+    if not (parsed.scheme.startswith("git+") or parsed.scheme == "git" or path.lower().endswith(".git")):
+        return
+    repository, separator, revision = parsed.path.rpartition("@")
+    if parsed.scheme != "git+https" or not separator or not repository.rstrip("/") or "@" in repository:
+        raise ValueError("direct Git requirements need a git+https repository URL with a full lowercase 40-character commit")
+    remote = parsed._replace(scheme="https", path=repository, fragment="").geturl()
+    _git({"git": remote, "rev": revision})
 
 
 def _requirements(document: dict[str, Any], name: str) -> tuple[Requirement, ...]:
@@ -146,7 +163,7 @@ def _requirements(document: dict[str, Any], name: str) -> tuple[Requirement, ...
             item = Requirement(raw)
             if canonicalize_name(item.name) == name:
                 specs = list(item.specifier)
-                if item.url or item.marker or len(specs) != 1 or specs[0].operator != "==" or "*" in specs[0].version:
+                if item.url is not None or item.marker or len(specs) != 1 or specs[0].operator != "==" or "*" in specs[0].version:
                     raise ValueError(f"{name}: requires unmarked exact ==version declarations")
                 selected.append(item)
     if not selected or len({item.specifier for item in selected}) != 1:
@@ -198,7 +215,7 @@ def _check_lock(root: Path, *, python: str = sys.executable, checkout: Path | No
     """Check uv lock freshness offline using an external executable and a separate project environment."""
     from research_repo_tools.process import ExecutableNotFoundError, resolve_executable, run_command
 
-    if os.environ.get("UV_CONFIG_FILE") or os.environ.get("UV_NO_CONFIG", "").lower() not in {"", "0", "false"}:
+    if os.environ.get("UV_CONFIG_FILE", "") or os.environ.get("UV_NO_CONFIG", "").lower() not in {"", "0", "false"}:
         raise ValueError("published dependency proof requires the observed project's uv configuration")
     checkout = (checkout or root).resolve()
     environment = {key: value for key, value in os.environ.items() if key.upper() not in {"PATH", "UV_FROZEN"}}
@@ -584,7 +601,7 @@ def _check_release_dependencies(root: Path, *, packages: tuple[str, ...] | None)
     try:
         report("started", "local prerequisites")
         manifest = root / "pyproject.toml"
-        if not manifest.is_file() and not packages:
+        if not manifest.is_file() and (packages is None or not packages):
             return _policy_identities(root)
         original = manifest.read_bytes()
         document = tomllib.loads(original.decode("utf-8"))

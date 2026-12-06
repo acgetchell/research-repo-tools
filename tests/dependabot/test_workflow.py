@@ -149,7 +149,7 @@ def run_script(tmp_path, script, scenario="fresh", extra_env=None):
     if os.name == "nt":
         # Select the Bash beside the required Git for Windows sh, not a WSL shim.
         sh = shutil.which("sh")
-        bash = str(Path(sh).with_name("bash.exe")) if sh else None
+        bash = str(Path(sh).with_name("bash.exe")) if sh is not None else None
     assert bash is not None and Path(bash).is_file(), "Install Bash (Git for Windows on Windows); see CONTRIBUTING.md."
     assert shutil.which("jq") is not None, "Install jq and add it to PATH; see CONTRIBUTING.md."
     script_path = tmp_path / "workflow-step.sh"

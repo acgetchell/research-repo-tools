@@ -38,7 +38,7 @@ class DocumentationEvidence:
 def _configuration_digest(root: Path, env: dict[str, str]) -> str:
     # Include both discovered config files and inherited compiler/doc flags in
     # the evidence without disclosing registry credentials or config contents.
-    cargo_home = (root / env["CARGO_HOME"]).resolve() if env.get("CARGO_HOME") else Path.home() / ".cargo"
+    cargo_home = (root / env["CARGO_HOME"]).resolve() if env.get("CARGO_HOME", "") else Path.home() / ".cargo"
     directories = [cargo_home, *(parent / ".cargo" for parent in (*reversed(root.parents), root))]
     files = []
     for directory in directories:

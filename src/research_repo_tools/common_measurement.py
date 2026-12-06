@@ -511,6 +511,8 @@ def _prepare_phases(
         or any(left in right.parents for left, right in ((roots["baseline"], roots["current"]), (roots["current"], roots["baseline"])))
     ):
         raise ValueError("measurement checkouts must be distinct and nonoverlapping")
+    checked_executables = checked_executables or {}
+    compilation = compilation or {}
     if plan.schema == 4 and (plan.backend == "export") != (captured_sources is not None):
         raise ValueError("prepared sources must match the declared export/worktree backend")
     if captured_sources is not None:
@@ -576,7 +578,7 @@ def _prepare_phases(
             getattr(pair, phase),
             mode="working-tree" if phase == "current" and working_tree else "tag",
             env=environments[phase],
-            source=captured_sources[phase] if captured_sources else None,
+            source=captured_sources[phase] if captured_sources is not None else None,
         )
         declared[phase] = replace(
             before[phase],
@@ -613,7 +615,7 @@ def _prepare_phases(
                 getattr(pair, phase),
                 mode=dict(source.context)["mode"],
                 env=environments[phase],
-                source=captured_sources[phase] if captured_sources else None,
+                source=captured_sources[phase] if captured_sources is not None else None,
             )
             != source
         ):

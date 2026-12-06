@@ -312,7 +312,7 @@ def publish_evidence(
     for (path, data), resolved in zip(writes, paths, strict=True):
         if any(_paths_alias(resolved, protected) for protected in protected_paths) and path.exists() and path.read_bytes() != data:
             raise ValueError(f"immutable evidence already exists with different bytes: {path}")
-    replace_many(dict(writes), **({"verify": verify} if verify is not None else {}))
+    replace_many(dict(writes), verify=verify)
 
 
 def fingerprint_files(root: Path, paths: Iterable[Path]) -> str:

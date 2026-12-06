@@ -467,7 +467,7 @@ def _registry_inputs(
     root: Path, policy: PublishedEventPolicy, tag: str, state: Path, transfer: bytes, selected: PublishedEventSelection | _RecoveredEvent
 ) -> dict[str, str]:
     proof = {**asdict(selected), "transfer": sha256(transfer)}
-    if policy.benchmark_asset:
+    if policy.benchmark_asset is not None:
         owner = acquisition_directory(root, policy.validation.repository, tag)
         proof.update(
             acceptance=sha256(_read(state / "acceptance.json", 1024 * 1024)),
@@ -490,7 +490,7 @@ def check_upload_capacity(settings: Config, target: ReleaseTarget, state: Path, 
 def recover_event(settings: Config, target: ReleaseTarget, state: Path, *, run: int, target_dir: Path) -> None:
     """Reconstruct the original published event from provider records and the reviewed signed Cargo candidate."""
     policy = _policy(settings, target.commit)
-    if _settings(settings).registry != "crates-io" or not policy.benchmark_asset:
+    if _settings(settings).registry != "crates-io" or policy.benchmark_asset is None:
         raise ValueError("event recovery requires an immutable Cargo release with frozen benchmark and signed native acceptance")
     transfer = _read(state / "transfer.json", 1024 * 1024)
     verify_published_inventory(settings.root, target, transfer, transfer_sha256=_digest_file(state / "reviewed.sha256"))
@@ -578,7 +578,7 @@ def upload(settings: Config, target: ReleaseTarget, state: Path, *, failed_run: 
     if recovery.exists():
         original = _read(recovery, 1024 * 1024)
         selected = _event_selection(_object(parse_release_json(original), "recovered event proof"))
-        if not isinstance(selected, _RecoveredEvent) or not policy.benchmark_asset or registry != "crates-io":
+        if not isinstance(selected, _RecoveredEvent) or policy.benchmark_asset is None or registry != "crates-io":
             raise ValueError("invalid recovered Cargo event")
         _recheck_recovery(policy, target, selected, partial(api, repository=target.repository))()
         inputs = _registry_inputs(settings.root, policy, target.tag, state, transfer, selected)
@@ -589,7 +589,11 @@ def upload(settings: Config, target: ReleaseTarget, state: Path, *, failed_run: 
         inputs = _registry_inputs(settings.root, policy, target.tag, state, transfer, selected)
     _retain(state / "published-event.json", deterministic_json(asdict(selected)))
     _dispatch(
-        settings, target, _registry_workflow(settings, target.commit), inputs, state / (f"dispatch-after-{failed_run}.json" if failed_run else "dispatch.json")
+        settings,
+        target,
+        _registry_workflow(settings, target.commit),
+        inputs,
+        state / (f"dispatch-after-{failed_run}.json" if failed_run is not None else "dispatch.json"),
     )
 
 
@@ -667,7 +671,7 @@ def _verify_hosted(settings: Config, args: argparse.Namespace) -> int | None:
         receipt = dict(
             repository=publishing.repository, tag=source.tag, commit=commit, release_id=source.release_id, run=os.environ["GITHUB_RUN_ID"], attempt="1"
         )
-        if policy.benchmark_asset:
+        if policy.benchmark_asset is not None:
             digests = {name: digest for name, _, _, digest in observed.assets}
             receipt.update(
                 crate_sha256=_digest(digests.get(f"{publishing.package}-{source.tag[1:]}.crate"), "published crate"),
@@ -690,7 +694,7 @@ def _verify_hosted(settings: Config, args: argparse.Namespace) -> int | None:
     raw = _object(parse_release_json(selected), "registry dispatch proof")
     fields = {"run", "attempt", "transfer"}
     fields.update({"recovery"} if "recovery" in raw else {"artifact", "digest"})
-    fields.update(("acceptance", "acquisition", "publication") if policy.benchmark_asset else ("native",))
+    fields.update(("acceptance", "acquisition", "publication") if policy.benchmark_asset is not None else ("native",))
     proof = _object(raw, "registry dispatch proof", fields)
     selection = _event_selection(proof)
     digest = _digest(proof.get("transfer"), "reviewed transfer digest")
@@ -701,7 +705,7 @@ def _verify_hosted(settings: Config, args: argparse.Namespace) -> int | None:
             raise ValueError("registry approval requires the exact Cargo packaging directory")
         archive = _compare_crate(settings, target.tag, args.target_dir)
     files: dict[str, bytes] = {}
-    if policy.benchmark_asset:
+    if policy.benchmark_asset is not None:
         if archive is None:
             raise ValueError("benchmark candidate approval requires reproduced crate bytes")
         _, recheck_event = _check_candidate(settings, policy, target, transfer, proof, archive)

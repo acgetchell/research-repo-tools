@@ -1,6 +1,7 @@
 """Installed citation date parsing and transactional generation contracts."""
 
 import io
+import os
 import subprocess
 import tempfile
 import unittest
@@ -9,6 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from research_repo_tools import changelog, cli, config
+from research_repo_tools.process import run_git_bytes
 
 
 class TestCitationDates(unittest.TestCase):
@@ -148,6 +150,156 @@ class TestCitationDates(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     changelog.resolve_date(settings, tag="v1.2.3", released=value)
 
+    def test_generate_preserves_reviewed_history_for_preview_and_release(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            path = root / "CHANGELOG.md"
+            archive = root / "docs/archives/changelog/1.0.md"
+            archive.parent.mkdir(parents=True)
+            original = b"## [1.1.0] - 2026-01-08\r\n\r\n- Reviewed text.\r\n\r\n  A second paragraph.\r\n"
+            path.write_bytes(b"# Changelog\r\n\r\n" + original)
+            archive.write_bytes(b"# Archived notes\n\n## [1.0.0] - 2025-12-30\n\n- Old layout.\n\n[1.0.0]: https://example.org/release\n")
+            baseline = {path: path.read_bytes(), archive: archive.read_bytes()}
+            settings = config.parse({"changelog": {"cliff-config": "cliff.toml", "published-history": "a" * 40}}, root=root)
+            (root / "cliff.toml").write_bytes(b"[changelog]\n")
+            generated = (
+                "## [1.1.0] - 2026-01-08\n\n- More squash commit detail.\n\n## [1.0.0] - 2025-12-30\n\n- New layout.\n\n[1.0.0]: https://example.org/release\n"
+            )
+            with patch("research_repo_tools.changelog_history._reviewed", return_value=baseline):
+                for heading, tag, released in (("Unreleased", None, None), ("1.1.1", "v1.1.1", "2026-01-10")):
+                    incoming = f"# Changelog\n\n## [{heading}]" + (" - 2026-01-10" if tag is not None else "") + "\n\n- New work.\n\n" + generated
+                    with patch.object(changelog, "_run_cliff", return_value=incoming):
+                        preview = changelog.generate(settings, dry_run=True, tag=tag, released=released).encode()
+                        self.assertIn(original, preview)
+                        self.assertIn(b"- New work.", preview)
+                        self.assertEqual({f: f.read_bytes() for f in baseline}, baseline)
+                        if tag is not None:
+                            self.assertEqual(changelog.generate(settings, tag=tag, released=released).encode(), preview)
+                            self.assertEqual(path.read_bytes(), preview)
+                            self.assertEqual(archive.read_bytes(), baseline[archive])
+                            for old, new in ((b"Old layout", b"Edited layout"), (b"2025-12-30", b"2025-12-29"), (b".org/release", b".org/edited")):
+                                archive.write_bytes(baseline[archive].replace(old, new))
+                                with self.assertRaisesRegex(ValueError, "conflicting retained release"):
+                                    changelog.generate(settings, tag=tag, released=released)
+                                self.assertEqual(path.read_bytes(), preview)
+
+    def test_generation_preserves_undefined_references_in_reviewed_headings_and_prose(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            path = root / "CHANGELOG.md"
+            original = b"# Changelog\n\n## [1.1.0] - 2026-01-08\n\n- Reviewed [manual].\n"
+            path.write_bytes(original)
+            (root / "cliff.toml").write_bytes(b"[changelog]\n")
+            settings = config.parse({"changelog": {"cliff-config": "cliff.toml", "published-history": "a" * 40}}, root=root)
+            generated = (
+                "# Changelog\n\n## [1.1.1] - 2026-01-10\n\n- See [manual] and [new guide].\n\n"
+                "## [1.1.0] - 2026-01-08\n\n- Rendered prose.\n\n[new guide]: https://example.org/guide\n"
+            )
+            with patch("research_repo_tools.changelog_history._reviewed", return_value={path: original}):
+                for label in ("1.1.0", "manual"):
+                    candidate = generated + f"[{label}]: https://example.org/changed\n"
+                    with self.subTest(label=label), patch.object(changelog, "_run_cliff", return_value=candidate):
+                        for preview in (True, False):
+                            with self.assertRaisesRegex(ValueError, "conflicting published reference for 1.1.0"):
+                                changelog.generate(settings, dry_run=preview)
+                            self.assertEqual(path.read_bytes(), original)
+                with patch.object(changelog, "_run_cliff", return_value=generated):
+                    preview = changelog.generate(settings, dry_run=True).encode()
+                    self.assertEqual(path.read_bytes(), original)
+                    self.assertIn(b"- Reviewed [manual].", preview)
+                    self.assertIn(b"[new guide]: https://example.org/guide", preview)
+                    for _ in range(2):
+                        self.assertEqual(changelog.generate(settings).encode(), preview)
+                        self.assertEqual(path.read_bytes(), preview)
+
+    @unittest.skipIf(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", "disposable Git mutations disabled")
+    def test_published_history_checks_real_ancestor_and_preserves_checkout_bytes(self):
+        environment = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+        environment.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        with tempfile.TemporaryDirectory(prefix="changelog café ") as temporary:
+            root = Path(temporary).resolve()
+
+            def git(*args: str) -> bytes:
+                return run_git_bytes(
+                    ["--no-pager", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", *args],
+                    cwd=root,
+                    env=environment,
+                ).stdout
+
+            git("init", "--template=", "--object-format=sha1")
+            (root / ".gitattributes").write_bytes(b"*.md text eol=crlf filter=changelog\n")
+            path = root / "CHANGELOG.md"
+            archive = root / "docs/archives/changelog/1.0.md"
+            archive.parent.mkdir(parents=True)
+            body = b"## [1.1.0] - 2026-01-08\n\n- Reviewed [guide](README.md).\n"
+            root_blob = b"# Changelog\n\n" + body
+            archive_blob = b"# Archived notes\n\n## [1.0.0] - 2025-12-30\n\n- Archived text.\n"
+            path.write_bytes(root_blob)
+            archive.write_bytes(archive_blob)
+            git("add", ".")
+            git("commit", "-m", "Published notes")
+            reviewed = git("rev-parse", "HEAD").decode("ascii").strip()
+            git("commit", "--allow-empty", "-m", "Next release")
+            divergent = git("commit-tree", "HEAD^{tree}", "-m", "Independent history").decode("ascii").strip()
+            for target, blob in ((path, root_blob), (archive, archive_blob)):
+                name = target.relative_to(root).as_posix()
+                self.assertEqual(git("cat-file", "blob", f"{reviewed}:{name}"), blob)
+                target.unlink()
+                git("checkout-index", "--", name)
+                self.assertEqual(target.read_bytes(), blob.replace(b"\n", b"\r\n"))
+            # Preview and publication must read stored blobs without executing checkout filters.
+            git("config", "filter.changelog.required", "true")
+            git("config", "filter.changelog.smudge", "false")
+            (root / "cliff.toml").write_bytes(b"[changelog]\n")
+            settings = config.parse({"changelog": {"cliff-config": "cliff.toml", "published-history": reviewed}}, root=root)
+            generated = (
+                "# Changelog\n\n## [1.1.1] - 2026-01-10\n\n- New work.\n\n## [1.1.0] - 2026-01-08\n\n- New rendering.\n\n"
+                "## [1.0.0] - 2025-12-30\n\n- New archive rendering.\n"
+            )
+            with patch.object(changelog, "_run_cliff", return_value=generated):
+                before = {target: target.read_bytes() for target in (path, archive)}
+                preview = changelog.generate(settings, dry_run=True).encode()
+                self.assertIn(body.replace(b"\n", b"\r\n"), preview)
+                self.assertIn(b"- New work.", preview)
+                self.assertEqual({target: target.read_bytes() for target in before}, before)
+                self.assertEqual(changelog.generate(settings).encode(), preview)
+                self.assertEqual(path.read_bytes(), preview)
+                self.assertEqual(archive.read_bytes(), before[archive])
+
+                edited = preview.replace(b"- Reviewed", b"- Edited")
+                path.write_bytes(edited)
+                with self.assertRaisesRegex(ValueError, "conflicting retained release 1.1.0"):
+                    changelog.generate(settings)
+                self.assertEqual(path.read_bytes(), edited)
+                path.write_bytes(preview)
+                unrelated = config.parse({"changelog": {"cliff-config": "cliff.toml", "published-history": divergent}}, root=root)
+                with self.assertRaisesRegex(ValueError, "must be an ancestor of HEAD"):
+                    changelog.generate(unrelated)
+                self.assertEqual(path.read_bytes(), preview)
+                self.assertEqual(archive.read_bytes(), before[archive])
+
+    def test_generation_rechecks_concurrent_edits_when_candidates_are_unchanged(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            settings = config.parse({"changelog": {"cliff-config": "cliff.toml"}}, root=root)
+            (root / "cliff.toml").write_bytes(b"[changelog]\n")
+            path = root / "CHANGELOG.md"
+            generated = "# Changelog\n\n## [1.2.0]\n\n- Original.\n"
+            with patch.object(changelog, "_run_cliff", return_value=generated):
+                retained = changelog.generate(settings, dry_run=True).encode()
+            edited = retained.replace(b"- Original.", b"- Concurrent edit.")
+            self.assertNotEqual(edited, retained)
+
+            def render(*args, **kwargs):
+                path.write_bytes(edited)
+                return generated
+
+            for dry_run in (False, True):
+                path.write_bytes(retained)
+                with patch.object(changelog, "_run_cliff", side_effect=render), self.assertRaisesRegex(ValueError, "changed during generation"):
+                    changelog.generate(settings, dry_run=dry_run)
+                self.assertEqual(path.read_bytes(), edited)
+
     def test_rebuild_reviews_changes_before_replacing_retained_history(self):
         from research_repo_tools import files
 
@@ -181,7 +333,7 @@ class TestCitationDates(unittest.TestCase):
                     patch("research_repo_tools.changelog._run_cliff", return_value=generated),
                     self.assertRaisesRegex(ValueError, "conflicting retained release"),
                 ):
-                    changelog.generate(settings, **({"tag": "v1.2.0", "released": "2020-04-01"} if prospective else {}))
+                    changelog.generate(settings, tag="v1.2.0" if prospective else None, released="2020-04-01" if prospective else None)
             with patch("research_repo_tools.changelog._run_cliff", return_value=generated):
                 preview = io.StringIO()
                 with redirect_stdout(preview):

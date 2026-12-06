@@ -187,16 +187,16 @@ class TestNotebookProject(unittest.TestCase):
         original = self.write_notebook("print('successful retry')\n")
         processes = []
 
-        class FailedStartup(AsyncKernelManager):
-            @override
-            async def start_kernel(self, **kwargs):
-                await super().start_kernel(**kwargs)
-                assert isinstance(self.provisioner, LocalProvisioner) and self.provisioner.process is not None
-                processes.append(self.provisioner.process)
-                raise RuntimeError("failure after native kernel launch")
+        start_kernel = AsyncKernelManager.start_kernel
+
+        async def fail_after_start(self: AsyncKernelManager, **kwargs):
+            await start_kernel(self, **kwargs)
+            assert isinstance(self.provisioner, LocalProvisioner) and self.provisioner.process is not None
+            processes.append(self.provisioner.process)
+            raise RuntimeError("failure after native kernel launch")
 
         with self.project() as project:
-            with patch("jupyter_client.manager.AsyncKernelManager", FailedStartup):
+            with patch.object(AsyncKernelManager, "start_kernel", fail_after_start):
                 result = project.execute(self.relative)
             self.assertEqual(result.returncode, 1)
             self.assertEqual(result.report["error"]["message"], "failure after native kernel launch")
@@ -315,13 +315,13 @@ class TestNotebookProject(unittest.TestCase):
         started = threading.Event()
         processes = []
 
-        class StartedKernel(AsyncKernelManager):
-            @override
-            async def start_kernel(self, **kwargs):
-                await super().start_kernel(**kwargs)
-                assert isinstance(self.provisioner, LocalProvisioner) and self.provisioner.process is not None
-                processes.append(self.provisioner.process)
-                started.set()
+        start_kernel = AsyncKernelManager.start_kernel
+
+        async def signal_after_start(self: AsyncKernelManager, **kwargs):
+            await start_kernel(self, **kwargs)
+            assert isinstance(self.provisioner, LocalProvisioner) and self.provisioner.process is not None
+            processes.append(self.provisioner.process)
+            started.set()
 
         class InterruptedSubmission(ThreadPoolExecutor):
             @override
@@ -334,7 +334,7 @@ class TestNotebookProject(unittest.TestCase):
         with self.project() as project:
             workspace = project.root.parent
             with (
-                patch("jupyter_client.manager.AsyncKernelManager", StartedKernel),
+                patch.object(AsyncKernelManager, "start_kernel", signal_after_start),
                 patch("research_repo_tools.notebooks.ThreadPoolExecutor", InterruptedSubmission),
                 self.assertRaises(KeyboardInterrupt),
             ):

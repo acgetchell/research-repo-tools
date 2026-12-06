@@ -248,7 +248,7 @@ def inspect_project(checkout: Path, project: DependencyProject, *, release: bool
                 raise ValueError("Python release proof does not support implicit indexes or metadata overrides")
             declared_indexes.update(_index_declarations(uv, project))
             for requirement in _requirements(document):
-                if requirement.url and release:
+                if requirement.url is not None and release:
                     raise ValueError("Python release dependency declarations cannot use direct URLs, Git or paths")
             source_names = set()
             for name, raw in table(uv.get("sources", {}), "uv sources").items():
@@ -378,7 +378,7 @@ def _resolve_cargo(*, cwd: Path, environment: dict[str, str], checkouts: tuple[P
         try:
             rustup = resolve_executable("rustup", cwd=cwd, env=environment)
         except ExecutableNotFoundError as error:
-            if environment.get("RUSTUP_TOOLCHAIN") or environment.get("RUSTUP_HOME"):
+            if environment.get("RUSTUP_TOOLCHAIN", "") or environment.get("RUSTUP_HOME", ""):
                 raise ValueError("cannot verify the selected Rust toolchain without rustup") from error
             return cargo
     # Package managers can wrap Cargo and rustup in distinct launchers. Different

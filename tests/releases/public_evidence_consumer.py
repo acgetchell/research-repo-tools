@@ -31,7 +31,7 @@ from unittest.mock import patch
 
 import yaml
 
-if not __package__:
+if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from research_repo_tools import cli, release_validation
@@ -450,8 +450,11 @@ class TestEvidenceConsumer(unittest.TestCase):
                         "id": ("id", True),
                     }[damage]
                     provider.jobs[2][field] = value
-                with self.assertRaises(ValueError):
+                with self.assertRaises(ValueError) as rejected:
                     self.verify(provider)
+                if damage == "failed":
+                    self.assertIn("windows: expected completed/success", str(rejected.exception))
+                    self.assertIn("original main-push CI run", str(rejected.exception))
                 self.assertEqual(provider.commands, [])
 
     def test_wrong_context_and_artifact_rejected_before_download(self):

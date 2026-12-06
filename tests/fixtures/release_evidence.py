@@ -68,7 +68,7 @@ def interface_policy(root, policy=SOURCE):
     for name, steps in policy.validation.required_steps:
         text += f"\n[[jobs]]\nname={json.dumps(name)}\nsteps={json.dumps(steps)}\n"
         labels = dict(policy.validation.runner_labels).get(name)
-        if labels:
+        if labels is not None and labels:
             text += f"runner-labels={json.dumps(labels)}\n"
     if policy.signing_job:
         name, steps = policy.signing_job
@@ -459,7 +459,7 @@ def workflow_fixture(arguments):
     handoff = root / "runner temp" / "handoff" / "handoff.json"
     if handoff.exists():
         provider.handoff(handoff.read_bytes())
-    if os.environ.get("FIXTURE_DOWNLOAD_DRIFT"):
+    if os.environ.get("FIXTURE_DOWNLOAD_DRIFT", ""):
         provider.handoff_artifact["digest"] = "sha256:" + "f" * 64
     provider.recovery_run.update(path=provider.tag_workflow["path"], name=provider.tag_workflow["name"])
     with (

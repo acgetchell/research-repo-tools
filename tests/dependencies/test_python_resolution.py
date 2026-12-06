@@ -139,6 +139,9 @@ def lock(*packages: tuple[str, str]) -> bytes:
         (("2", ""), ("1", ""), False),
         (("2", "sys_platform == 'win32'"), ("1", "sys_platform == 'win32'"), False),
         (("2", "sys_platform == 'win32'"), ("1", "sys_platform != 'darwin'"), False),
+        (("2", ""), ("3", "sys_platform == 'win32'"), False),
+        (("2", "sys_platform == 'win32'"), ("2", "sys_platform == 'linux'"), False),
+        (("2", "sys_platform == 'win32'"), ("3", "sys_platform != 'linux'"), True),
     ],
 )
 def test_guard_compares_inactive_platform_versions_too(tmp_path: Path, before, after, allowed):
@@ -155,6 +158,32 @@ def test_distinct_forks_upgrade_independently(tmp_path):
     path = tmp_path / "uv.lock"
     path.write_bytes(lock(("2", "sys_platform == 'win32'"), ("4", "sys_platform != 'win32'")))
     python_locks.require_no_downgrades(lock(("1", "sys_platform == 'win32'"), ("3", "sys_platform != 'win32'")), path)
+
+
+def test_single_version_can_split_into_complementary_platform_branches(tmp_path):
+    path = tmp_path / "uv.lock"
+    path.write_bytes(lock(("3", "sys_platform == 'win32'"), ("3", "sys_platform != 'win32'")))
+    python_locks.require_no_downgrades(lock(("2", "")), path)
+
+
+def test_higher_version_must_still_cover_every_former_platform(tmp_path):
+    path = tmp_path / "uv.lock"
+    original = lock(("1", "sys_platform == 'win32'"), ("2", "sys_platform != 'win32'"))
+    path.write_bytes(lock(("3", "sys_platform == 'win32'")))
+    with pytest.raises(ValueError, match="ambiguous branch change"):
+        python_locks.require_no_downgrades(original, path)
+    path.write_bytes(lock(("3", "")))
+    python_locks.require_no_downgrades(original, path)
+
+
+def test_unconditional_upgrade_can_merge_python_version_forks(tmp_path):
+    path = tmp_path / "uv.lock"
+    original = lock(("1", "python_full_version < '3.15'"), ("2", "python_full_version >= '3.15'"))
+    path.write_bytes(lock(("3", "")))
+    python_locks.require_no_downgrades(original, path)
+    path.write_bytes(lock(("1", "")))
+    with pytest.raises(ValueError, match="refusing dependency downgrade"):
+        python_locks.require_no_downgrades(original, path)
 
 
 def test_overrides_cannot_force_managed_pin_below_its_floor():

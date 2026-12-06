@@ -18,7 +18,7 @@ from research_repo_tools.common_measurement import CompleteMeasurementPlan, Disc
 from research_repo_tools.complete_runs import CompletePolicy, CompleteSample, _integer, serialize_policy
 from research_repo_tools.evidence import Evidence, Provenance, _object, _string, deterministic_json, sha256
 from research_repo_tools.measurement import MeasurementConfig, _strings
-from research_repo_tools.measurement_checkpoints import open_checkpoint
+from research_repo_tools.measurement_checkpoints import GatedCheckpoint, open_checkpoint
 from research_repo_tools.performance_progress import ProgressReporter
 from research_repo_tools.prepared_measurement import is_export_executable, retained_size
 from research_repo_tools.publication_config import _table
@@ -135,6 +135,13 @@ class SuiteMeasurementPlan:
     def schema(self) -> int:
         """Return the acquisition schema selected by the presence of a trial schedule."""
         return 6 if self.schedule is not None else 5
+
+    def _checkpoint_units(self) -> tuple[str, ...]:
+        """Select the stored suite units or the start and completion units for each trial."""
+        if self.schedule is None:
+            return tuple(suite.name for suite in self.suites)
+        names = (f"trial-{index}" for index in range(1, self.schedule.trials + 1))
+        return tuple(unit for name in names for unit in (f"started-{name}", name))
 
     @property
     def backend(self) -> str:
@@ -290,7 +297,7 @@ def measure_suites(
     pair: ReleasePair,
     *,
     working_tree: bool = False,
-    checkpoint: Path | None = None,
+    checkpoint: Path | GatedCheckpoint | None = None,
     resume: bool = False,
     progress: ProgressReporter | None = None,
     verify: Callable[[], None] | None = None,
@@ -314,7 +321,7 @@ def _measure_suites(
     pair: ReleasePair | FirstRelease | SeriesBaseline,
     *,
     working_tree: bool = False,
-    checkpoint: Path | None = None,
+    checkpoint: Path | GatedCheckpoint | None = None,
     resume: bool = False,
     progress: ProgressReporter | None = None,
     verify: Callable[[], None] | None = None,
@@ -398,7 +405,7 @@ def _measure_suites(
         retained: dict[str, dict[str, object]] = {}
         if checkpoint is not None:
             with reporter.stage("checkpoint"):
-                journal = stack.enter_context(open_checkpoint(checkpoint, identity, tuple(s.name for s in plan.suites), resume=resume))
+                journal = stack.enter_context(open_checkpoint(checkpoint, identity, plan._checkpoint_units(), resume=resume))
                 retained = journal.read()
         if retained_units:
             if journal is not None or reuse_assertions:
@@ -482,7 +489,7 @@ def _measure_suites(
                     required = dict(plan.benchmark_series.workloads)[suite.name]
                     if any(tuple(sorted(policy.expected)) != required for policy in policies.values()):
                         raise ValueError(f"series workload inventory differs for {suite.name}")
-                if suite.name not in retained and checked.get(suite.name) and remaining_storage:
+                if suite.name not in retained and checked.get(suite.name, "") and remaining_storage:
                     used = 0
                     for phase in captures:
                         directory = exports_root / f"{suite.name}-{phase}"

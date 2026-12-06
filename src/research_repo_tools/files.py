@@ -9,7 +9,7 @@ import shutil
 import stat
 import tempfile
 import unicodedata
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -166,7 +166,7 @@ def _transaction_temporary_paths(staged_writes: Sequence[_StagedWrite]) -> list[
 
 
 @contextmanager
-def _staged_new_file(path: Path, payload: bytes) -> Iterator[Callable[[], None]]:
+def _staged_new_file(path: Path, payload: bytes) -> Generator[Callable[[], None]]:
     """Exclusively create the target and roll it back on failure.
 
     Creators may compete for an absent target. Once published, the entry must
@@ -374,7 +374,7 @@ def _validate_targets(targets: Sequence[Path]) -> tuple[Path, ...]:
 
 
 @contextmanager
-def preserve_files(paths: Iterable[Path]) -> Iterator[Mapping[Path, bytes | None]]:
+def preserve_files(paths: Iterable[Path]) -> Generator[Mapping[Path, bytes | None]]:
     """Back up files before external mutation and restore them on caught failures.
 
     Yield the original bytes (None for absent files). Backups are fully written
@@ -528,7 +528,7 @@ def _cleanup_directory(path: Path) -> None:
 
 
 @contextmanager
-def publish_directory(destination: Path) -> Iterator[Path]:
+def publish_directory(destination: Path) -> Generator[Path]:
     """Generate an entire owned directory privately, then replace its contents.
 
     Yield an empty sibling staging directory. The caller writes or copies the

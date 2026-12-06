@@ -12,7 +12,7 @@ from research_repo_tools.complete_runs import run_identity
 from research_repo_tools.evidence import parse_evidence, sha256
 from research_repo_tools.files import _directory_target, _validate_distinct_paths, replace_many
 from research_repo_tools.measurement import load_measurement
-from research_repo_tools.performance_release import PerformanceRelease, load_preparation, serialize_preparation
+from research_repo_tools.performance_release import PerformanceRelease, _protect_publication, load_preparation, serialize_preparation
 from research_repo_tools.publication import PublicationPlan, _path, _verify_plan
 from research_repo_tools.release_discovery import require_first_release_history
 from research_repo_tools.release_metadata import read_package_info
@@ -89,6 +89,7 @@ def capture_candidate_handoff(
         ),
         verify=unchanged,
         preparation=preparation_bytes,
+        correctness=settings.correctness,
         producer=producer,
     )
 
@@ -146,6 +147,7 @@ def _freeze_handoff(
     *,
     verify: Callable[[], None],
     preparation: bytes | None = None,
+    correctness: str | None = None,
     producer: AcquisitionProducer | None = None,
 ) -> tuple[PublicationPlan, str, str]:
     """Capture handoff records in the owner directory and reject conflicting bytes on retries."""
@@ -159,6 +161,7 @@ def _freeze_handoff(
         plan = _resume_candidate_publication(root, payload_name, manifest_name, policy, receipt)
     else:
         plan, receipt = plan_candidate_publication(root, payload_name, manifest_name, policy, acquisition_sha256=acquisition)
+    plan = _protect_publication(root, correctness, plan)
     originals = dict(plan.originals)
     if (originals[payload_name], originals[manifest_name]) != (payload, manifest):
         raise ValueError("retained evidence changed during handoff capture")

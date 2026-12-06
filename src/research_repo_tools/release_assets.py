@@ -314,7 +314,11 @@ def require_release_checkout(checkout: Path, commit: str, *, offline: bool = Fal
     for publication. This does not authenticate the checkout's repository remote.
     Offline verification requires the Git objects to be available locally.
     """
-    commit = _sha(commit)
+    _require_local_checkout(checkout, _sha(commit), offline=offline)
+
+
+def _require_local_checkout(checkout: Path, commit: str, *, offline: bool = False) -> None:
+    """Observe a checkout at an already validated local Git object ID of either supported width."""
     executable, environment = git_context(checkout)
     if offline:
         environment["GIT_NO_LAZY_FETCH"] = "1"
@@ -499,7 +503,7 @@ def download_release_asset(
     payload = _download(root, release.repository, identifier, limits.archive_bytes)
     if len(payload) != size:
         raise ValueError("downloaded release asset size differs from its metadata")
-    if digest:
+    if digest not in (None, ""):
         verify_sha256(payload, digest)
     if expected_sha256 is not None:
         verify_sha256(payload, expected_sha256)

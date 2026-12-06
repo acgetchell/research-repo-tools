@@ -10,7 +10,7 @@ import sys
 import tempfile
 import time
 import zipfile
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from email.message import Message
@@ -20,6 +20,7 @@ from importlib.machinery import PathFinder
 from importlib.metadata import Distribution, DistributionFinder, MetadataNotFound, PathDistribution
 from itertools import chain
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from sys import modules
 from typing import BinaryIO, cast
 
 from research_repo_tools._dependency_limits import (
@@ -59,7 +60,7 @@ def _metadata_path(dist: Distribution) -> Path:
 
 
 @contextmanager
-def _open_regular(path: Path, diagnostic: str, *, missing: str | None = None) -> Iterator[BinaryIO]:
+def _open_regular(path: Path, diagnostic: str, *, missing: str | None = None) -> Generator[BinaryIO]:
     """Read the regular file identified by the path, through one checked descriptor."""
     try:
         before = path.stat()
@@ -143,7 +144,7 @@ def _identity(directory: Path) -> tuple[str, str]:
     if len(headers.get_all("Name", [])) != 1 or len(headers.get_all("Version", [])) != 1:
         raise ValueError("installed distribution requires a package name and version, each declared exactly once")
     name, version = headers.get("Name"), headers.get("Version")
-    if not name or not version or re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?", name) is None:
+    if name in (None, "") or version in (None, "") or re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?", name) is None:
         raise ValueError("installed distribution requires a package name and version")
     return _normalized(name), version
 
@@ -376,7 +377,12 @@ def _runtime_distributions(requested: frozenset[str], search_path: Iterable[obje
             break
     # Keep contributions from trusted runtime finders visible to the same
     # identity and filesystem checks; an opaque provider cannot establish proof.
+    # The optional backport registers an instance of its own MetadataPathFinder
+    # over the same sys.path roots. The bounded scan above already covers them.
+    backport_finder = getattr(modules.get("importlib_metadata"), "MetadataPathFinder", None)
     for finder in sys.meta_path:
+        if type(finder) is backport_finder:
+            continue
         discover = getattr(finder, "find_distributions", None)
         if finder is not PathFinder and discover is not None:
             for dist in discover(DistributionFinder.Context()):

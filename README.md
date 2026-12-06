@@ -158,16 +158,19 @@ returns a nonzero status and identifies the cell. [Notebook setup and execution]
 ### Performance
 
 For a release with a published predecessor, configure the measurement, archive
-and report paths in `tooling/performance-release.toml`. Prepare the release
-pair, measure it, then preview and publish the README section.
+and report paths in `tooling/performance-release.toml`. Declare ordinary and slow correctness suites in
+`tooling/release-tests.toml`. Run the suites, acquire the published experiment, then render its README section.
 
 ```sh
-just performance-prepare tooling/performance-release.toml
-just performance-release tooling/performance-release.toml
-just performance-readme tooling/performance-release.toml --preview
-just performance-readme tooling/performance-release.toml
+just test-all --reuse &&
+just test-slow &&
+just performance-release &&
+just performance-readme --preview &&
+just performance-readme
 ```
 
+If report promotion fails, correct the release configuration and retry with
+`just performance promote tooling/performance-release.toml --from-release`.
 If only the README step fails, fix the presentation and retry it using retained
 evidence. For a [first stable release][first-release], record current timings.
 If published releases predate the workload, follow the [benchmark series

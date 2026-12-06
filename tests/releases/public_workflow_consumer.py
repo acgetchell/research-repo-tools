@@ -18,7 +18,7 @@ from unittest.mock import patch
 
 import tomli_w
 
-if not __package__:
+if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from research_repo_tools import cli
@@ -693,7 +693,7 @@ class MaintainerWorkflowCase(unittest.TestCase):
             return out.getvalue() + err.getvalue() if status else out.getvalue()
 
         def workflow(*arguments, status=0):
-            if arguments[0] in {"stage", "inspect", "benchmarks"}:
+            if arguments[0] in {"stage", "inspect", "benchmarks", "preflight"}:
                 # Capture exactly what Just hands the isolated controller, then run
                 # that installed command against the fixture's GitHub transport.
                 launcher = shlex.join([Path(sys.executable).as_posix(), "-I", "-c", "import json,sys; print(json.dumps(sys.argv[1:]))"])
@@ -736,6 +736,7 @@ class MaintainerWorkflowCase(unittest.TestCase):
                 self.assertIn(str(Path(crate_path) / "Cargo.lock"), preview)
                 self.assertNotIn("pyproject.toml", preview)
                 self.assertIn(commit, workflow("status"))
+            workflow("preflight")
             cli_command("release", "evidence", "accept")
             state = work / "release-handoffs" / "example" / "project" / TAG / commit
             selection = (state / "evidence" / "selection.json").read_bytes()

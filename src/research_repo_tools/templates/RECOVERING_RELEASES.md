@@ -25,7 +25,7 @@ A TLS handshake timeout or a missing `draft/target.json` during staging points t
 Inspect `git status --short --branch`, the reviewed `uv --version` and `gh auth status`.
 Restore the pinned tools and run `just setup` from the release checkout. If setup or authentication is incomplete,
 resume at [prepare the environment](RELEASING.md#1-prepare-the-environment). When both pass, continue with
-[metadata and notes](RELEASING.md#2-prepare-metadata-and-notes).
+[metadata and notes](RELEASING.md#2-prepare-the-release-branch-and-metadata).
 
 ## Recover after an unintended update
 
@@ -47,9 +47,9 @@ Resume at the first unfinished [preparation action](RELEASING.md#step-1-prepare-
 ## Recover metadata and notes
 
 Inspect `git status --short --branch` and the prepared manifest, lock, citation and changelog. Reuse the existing `release/$TAG` branch after
-confirming its base. If metadata is incomplete, resume [metadata preparation](RELEASING.md#2-prepare-metadata-and-notes). If only notes remain,
+confirming its base. If metadata is incomplete, resume [metadata preparation](RELEASING.md#2-prepare-the-release-branch-and-metadata). If only notes remain,
 rerun `just changelog-release "$TAG"` with the prepared citation date. When the diff is complete, continue with
-[release checks](RELEASING.md#3-run-the-release-checks-and-commit).
+[release checks](RELEASING.md#3-run-the-release-checks).
 
 ## Recover the release checks and candidate commit
 
@@ -57,19 +57,20 @@ Read the failed build, source-verification or metadata diagnostic. Restore the r
 rerun `just release-dependency-builds`, `just release-dependencies` and `just release-version-check` for any affected inputs.
 For Cargo, fetch the same locked dependencies with `just release-cargo-fetch`, passing `--manifest-path PATH` for a nested crate.
 For a failed scientific check, correct the reported cause and rerun
-the original workload. Resume an interrupted benchmark with its saved acquisition owner and checkpoint. Revalidate and render its report before
+`just test-all --reuse` and `just test-slow`. Resume an interrupted experiment with `just performance-release --resume` and its original checkpoint and acquisition owner. Revalidate and render its report before
 committing.
 [Benchmark recovery decisions](https://github.com/acgetchell/research-repo-tools/blob/main/docs/REUSING_BENCHMARKS.md#release-recovery-decisions)
 
 Use `git status --short`, `git diff --cached --check` and `git log -1 --stat` to see whether the candidate commit succeeded.
-Complete the first unfinished [check or commit](RELEASING.md#3-run-the-release-checks-and-commit).
-If HEAD already contains the complete reviewed candidate and the tree is clean, proceed to [local gates](RELEASING.md#4-validate-the-candidate).
+Complete the first unfinished [check or commit](RELEASING.md#3-run-the-release-checks).
+If HEAD already contains the complete reviewed candidate and the tree is clean, [validate the release commit](RELEASING.md#7-validate-the-release-commit),
+then run the [push gates](RELEASING.md#8-run-the-push-gates).
 
 ## Recover the push gates
 
 Inspect the diagnostic and compare HEAD with the commit covered by security, CI and branch review. Fix valid findings, repeat affected release checks,
-and rerun [the gates on the final candidate](RELEASING.md#4-validate-the-candidate). Once all three pass on that content,
-continue to [the release branch push](RELEASING.md#5-open-and-merge-the-release-pr).
+and rerun [the gates on the final candidate](RELEASING.md#8-run-the-push-gates). Once all three pass on that content,
+continue to [the release branch push](RELEASING.md#9-open-and-merge-the-release-pr).
 
 ## Recover the release PR
 
@@ -79,7 +80,7 @@ git ls-remote --heads origin "refs/heads/release/$TAG"
 gh pr list --head "release/$TAG" --base main --state all --json number,state,url,headRefOid,mergeCommit
 ```
 
-- If a successful lookup confirms no branch or PR, [push the reviewed branch](RELEASING.md#5-open-and-merge-the-release-pr).
+- If a successful lookup confirms no branch or PR, [push the reviewed branch](RELEASING.md#9-open-and-merge-the-release-pr).
 - If the remote branch matches HEAD and no PR exists, [open the PR](RELEASING.md#open-the-pr).
 - If its PR is open, [wait for hosted checks and merge](RELEASING.md#wait-for-hosted-checks-and-merge).
 - If it merged, retain its merge SHA and [wait for main CI](RELEASING.md#1-synchronize-main-and-wait-for-ci).

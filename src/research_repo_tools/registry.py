@@ -35,7 +35,7 @@ def pypi_destination(url: str) -> str:
         raise ValueError("PyPI destination requires a valid HTTPS authority and port") from None
     if (
         parsed.scheme != "https"
-        or not parsed.hostname
+        or parsed.hostname in (None, "")
         or parsed.username is not None
         or parsed.password is not None
         or "?" in url

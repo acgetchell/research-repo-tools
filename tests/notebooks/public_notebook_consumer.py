@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, override
 from unittest.mock import patch
 
-if not __package__:
+if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from research_repo_tools.cli import main

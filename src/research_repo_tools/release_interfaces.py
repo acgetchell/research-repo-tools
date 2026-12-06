@@ -265,7 +265,7 @@ def write_release_outputs(
             pass  # Require the existing command file itself to be writable.
         if before and not before.endswith(b"\n"):
             raise ValueError("existing Actions output must end with a newline")
-        if not values:
+        if values is None or not values:
             raise ValueError("Actions output requires verified identity values")
         with tempfile.TemporaryDirectory(prefix="research-release-output-") as temporary:
             command_file = Path(temporary) / "output"
@@ -665,7 +665,7 @@ def run_evidence(args: argparse.Namespace, settings: Config) -> None:
             reproduced_archive=args.reproduced_archive,
             reproduced_tools=tools,
             distributions=args.distributions,
-            **({"collect_crate": partial(retained.__setitem__, archive_output)} if archive_output is not None else {}),
+            collect_crate=partial(retained.__setitem__, archive_output) if archive_output is not None else None,
         )
         if args.operation == "published":
             assert policy.distributions is not None

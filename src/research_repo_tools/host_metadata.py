@@ -114,14 +114,14 @@ def _linux_counts(cpuinfo: str, meminfo: str) -> tuple[int | None, int | None]:
         fields = {key.strip(): value.strip() for key, value in fields.items()}
         if "processor" not in fields:
             continue
-        if not fields.get("physical id") or not fields.get("core id"):
+        if not fields.get("physical id", "") or not fields.get("core id", ""):
             complete = False
         else:
             cores.add((fields["physical id"], fields["core id"]))
     memory = None
     for line in meminfo.splitlines():
         parts = line.split()
-        if len(parts) == 3 and parts[0] == "MemTotal:" and parts[2] == "kB" and (count := _count(parts[1])):
+        if len(parts) == 3 and parts[0] == "MemTotal:" and parts[2] == "kB" and ((count := _count(parts[1])) is not None):
             memory = count * 1024
     return (len(cores) if cores and complete else None), memory
 

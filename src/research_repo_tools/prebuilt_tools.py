@@ -52,7 +52,7 @@ def release_metadata(name: str, tag: str) -> dict[str, Any]:
     requested = tag.removeprefix("v") if name == "dprint" else tag
     suffix = "latest" if tag == "latest" else f"tags/{requested}"
     headers = {"Accept": "application/vnd.github+json", "User-Agent": "research-repo-tools"}
-    if token := os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN"):
+    if token := os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN", ""):
         headers["Authorization"] = f"Bearer {token}"
     request = urllib.request.Request(f"https://api.github.com/repos/{REPOSITORIES[name]}/releases/{suffix}", headers=headers)
     try:

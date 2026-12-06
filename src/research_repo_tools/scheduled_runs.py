@@ -19,7 +19,7 @@ from research_repo_tools.benchmark_series import SeriesPair
 from research_repo_tools.complete_runs import RUN_SCHEMA_V5, _array, _integer, run_identity
 from research_repo_tools.criterion import _markdown_text
 from research_repo_tools.evidence import Evidence, Provenance, _load_json, _object, deterministic_json, parse_evidence, serialize_evidence
-from research_repo_tools.measurement_checkpoints import open_checkpoint
+from research_repo_tools.measurement_checkpoints import GatedCheckpoint, open_checkpoint
 from research_repo_tools.performance_progress import ProgressReporter
 from research_repo_tools.release_pairs import ReleasePair
 from research_repo_tools.source_exports import capture_source
@@ -182,7 +182,7 @@ def measure_schedule(
     pair: ReleasePair,
     *,
     working_tree: bool,
-    checkpoint: Path | None,
+    checkpoint: Path | GatedCheckpoint | None,
     resume: bool,
     progress: ProgressReporter,
     verify: Callable[[], None] | None,
@@ -215,8 +215,8 @@ def measure_schedule(
         if _environment_digest() != ambient:
             raise ValueError("scheduled acquisition environment changed")
 
-    names = tuple(f"trial-{index + 1}" for index in range(plan.schedule.trials))
-    keys = tuple(key for name in names for key in (f"started-{name}", name))
+    keys = plan._checkpoint_units()
+    names = tuple(key for key in keys if key.startswith("trial-"))
     context = open_checkpoint(checkpoint, identity, keys, resume=resume, events=True) if checkpoint else nullcontext(None)
     with context as journal:
         with progress.stage("checkpoint"):

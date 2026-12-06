@@ -27,7 +27,7 @@ __all__ = ["VerifiedScanner", "command", "setup", "verify"]
 def _supported_versions() -> SpecifierSet:
     requirements = [Requirement(raw) for raw in metadata(python_baseline.PACKAGE).get_all("Requires-Dist", [])]
     selected = [item for item in requirements if canonicalize_name(item.name) == "semgrep" and item.marker and item.marker.evaluate({"extra": "semgrep"})]
-    if len(selected) != 1 or selected[0].url or not selected[0].specifier:
+    if len(selected) != 1 or selected[0].url is not None or not selected[0].specifier:
         raise ValueError("installed semgrep extra must declare a scanner version requirement")
     return selected[0].specifier
 

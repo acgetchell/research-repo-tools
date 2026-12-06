@@ -1,0 +1,18 @@
+# Replace the commands, inputs, feature selections and probes with the consumer inventory.
+schema = 1
+
+[release-tests]
+ordinary = ["unit"]
+slow = ["stress"]
+inputs = ["Cargo.toml", "Cargo.lock", "src/**/*.rs", "tests/**/*.rs", "rust-toolchain.toml"]
+environment = ["RUSTFLAGS", "CARGO_BUILD_TARGET"]
+probes = [["rustc", "-Vv"], ["cargo", "--version"]]
+
+[[checks]]
+name = "unit"
+command = ["cargo", "test", "--locked", "--lib"]
+
+[[checks]]
+name = "stress"
+command = ["cargo", "test", "--locked", "--test", "stress", "--features", "slow-tests"]
+timeout = 1800

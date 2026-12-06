@@ -25,7 +25,7 @@ from typing import override
 from unittest.mock import patch
 from urllib.parse import unquote
 
-if not __package__:
+if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from research_repo_tools import process
@@ -1406,7 +1406,9 @@ ratio-suffix="×"
                     description = svg.find("{http://www.w3.org/2000/svg}desc")
                     assert description is not None and description.text is not None
                     self.assertIn(digest, description.text)
-                    legends = [element.text for element in svg.iter("{http://www.w3.org/2000/svg}text") if element.text and "working tree" in element.text]
+                    legends = [
+                        element.text for element in svg.iter("{http://www.w3.org/2000/svg}text") if element.text is not None and "working tree" in element.text
+                    ]
                     self.assertEqual(len(legends), 3)
                     self.assertTrue(all(len(text) < 120 and digest not in text for text in legends))
                     ratio_svg = ET.fromstring(dict(plan.outputs)["figures/ratios.svg"])

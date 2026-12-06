@@ -1574,7 +1574,7 @@ def check_markdown(text: str, path: Path, config: Path, candidates: Mapping[Path
     # Some fixers return success after making only fixable corrections. Check the
     # completed candidate without --fix before replacing the existing artifact.
     try:
-        if candidates:
+        if candidates is not None and candidates:
             _check_markdown_candidates(text, path, config, candidates)
         else:
             run_safe_command(

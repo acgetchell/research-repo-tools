@@ -7,7 +7,7 @@ temporary workspace is owned and removed by the context manager.
 
 import sys
 import tempfile
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -95,7 +95,7 @@ def isolated_project(
     *,
     parent: Path,
     environment: Path,
-) -> Iterator[NotebookProject]:
+) -> Generator[NotebookProject]:
     """Copy explicit files into a new temporary project under an existing parent.
 
     Copies pyproject.toml, uv.lock and .python-version byte-for-byte, plus paths

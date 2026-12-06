@@ -22,17 +22,48 @@ have separate homes.
 
 ## Prepared performance releases
 
-Merge the packaged `performance-prepare`, `performance-release`, and
-`performance-readme` recipes and declare one `tooling/performance-release.toml`.
-Export `performance-release.toml` with `just templates`, set the repository and
-measurement/report/publication paths, and ignore the declared scratch directory
-in Git. Use matching installed configuration/templates from a verified published
-supplying release before replacing a working consumer adapter.
+Merge the packaged `performance`, `test-all` and `test-slow` recipes.
+Use matching templates from a verified published tooling release before replacing a working consumer adapter.
+Export the correctness declaration with `just templates release-tests.toml --output tooling/release-tests.toml`.
+Put each correctness check in exactly one of `ordinary` and `slow`. Declare the commands and features the consumer actually uses,
+source and harness glob patterns, compiler and runner version probes, and environment variables that affect results.
+Ignore `target/` in Git.
+Include `just test-all` in ordinary PR validation. The packaged `ci` recipe runs it when
+`tooling/release-tests.toml` exists. Run both suites on the candidate before acquiring benchmarks.
 
-For paired releases, run the stages below. If published releases predate this
-workload, follow [starting a benchmark series](REUSING_BENCHMARKS.md#starting-a-benchmark-series-after-earlier-releases)
-to record a current-only baseline. For a repository's first stable release, use
-the [first-release procedure](candidate-reuse-api.md#first-stable-release).
+```sh
+just test-all --reuse &&
+just test-slow
+```
+
+The correctness checks can reuse a successful receipt from
+`target/rrt-release-tests/` for the same revision, configuration, input bytes, host architecture, environment and tool probes.
+Only restore receipts from a trusted CI run for that candidate. Correctness inputs must cover local edits and generated test inputs.
+An experiment belongs in the measurement declaration. A short public-interface smoke test can stay in the ordinary suite.
+
+**First stable release.** Follow the [first-release procedure](candidate-reuse-api.md#first-stable-release)
+to run `just performance first-release` with an unscheduled suite and publish the current-only report.
+For resumable acquisition, supply `--checkpoint` on the original command and add `--resume` with the same path after an interruption.
+If capture or promotion fails after measurement, use `--retained` with the original payload, manifest and owner paths, omitting
+`--checkpoint` and `--resume`. Review the resulting report. The paired README workflow below requires a different evidence format.
+
+**After a stable release has been published.** Merge the packaged `performance-prepare`, `performance-release` and
+`performance-readme` recipes. Export `performance-release.toml` with `just templates` to `tooling/performance-release.toml`.
+Set the repository, measurement, report and publication paths, set `correctness = "tooling/release-tests.toml"`,
+and ignore the declared scratch directory in Git. If published releases predate this workload, follow
+[starting a benchmark series](REUSING_BENCHMARKS.md#starting-a-benchmark-series-after-earlier-releases) to record its current-only baseline.
+
+```sh
+just performance-release &&
+just performance-readme --preview
+```
+
+Resume an interrupted acquisition with `just performance-release --resume`. The checkpoint verifies the original samples
+and the identity of the ordinary and slow checks that passed before measurement. If the checkpoint predates those checks
+or their inputs have changed, start a fresh acquisition with a new checkpoint path. README preview, rendering and
+publication use the retained evidence.
+
+For explicit configuration paths or development rehearsals, run the stages below.
 
 ```sh
 just performance-prepare tooling/performance-release.toml
@@ -49,8 +80,9 @@ backend requires `--allow-git-mutations` on the measurement step separately.
 
 Successful measurements survive README errors. Repair the README/view or source
 assertions and retry only `performance-readme`. A failed report promotion can be
-retried using `just performance promote REPORT --payload PAYLOAD --manifest MANIFEST`
-with the declared retained raw paths. README publication never measures, promotes,
+retried using `just performance promote tooling/performance-release.toml --from-release`.
+This uses the declared raw evidence and protects the correctness declaration and fixtures during publication.
+README publication never measures, promotes,
 fetches tags or changes Git refs. For paired measurements, supply both phase
 identities when retrying without the saved preparation.
 

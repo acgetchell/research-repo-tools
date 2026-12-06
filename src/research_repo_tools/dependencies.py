@@ -9,7 +9,7 @@ import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.specifiers import SpecifierSet
@@ -17,9 +17,14 @@ from packaging.version import InvalidVersion, Version
 
 from research_repo_tools import config, python_locks, python_resolution
 from research_repo_tools._diagnostics import workflow_diagnostic
+from research_repo_tools.dependency_policy import project_manifests
 from research_repo_tools.files import preserve_files, replace_if_unchanged
 from research_repo_tools.process import ExecutableNotFoundError, format_exception_diagnostics, run_safe_command
 from research_repo_tools.toml_source import replace_array_strings
+
+if TYPE_CHECKING:
+    from research_repo_tools.dependency_policy import DependencyPolicy
+
 
 RESOLVED_REQUIREMENT = re.compile(
     r"^(?P<name>[A-Za-z0-9][A-Za-z0-9._-]*)==(?P<version>[^;\s]+)(?:\s*;\s*.+)?$",
@@ -326,7 +331,7 @@ def _conventional_manifest(pyproject: Path) -> Path:
         data = tomllib.loads(candidate.read_text(encoding="utf-8"))
         tool = data.get("tool")
         uv = tool.get("uv") if isinstance(tool, dict) else None
-        if isinstance(uv, dict) and isinstance(uv.get("workspace"), dict):
+        if isinstance(uv, dict) and isinstance(uv.get("workspace"), dict) and resolved in project_manifests(ancestor, "python"):
             msg = f"--pyproject must not select a uv workspace member; use the workspace-root manifest instead: {resolved}"
             raise TypeError(msg)
     return resolved
@@ -393,86 +398,127 @@ def update_dev_pins(
     toolchain: config.ToolchainSettings | None = None,
     env: Mapping[str, str] | None = None,
     preserve: frozenset[str] = frozenset(),
+    policy_root: Path | None = None,
 ) -> dict[str, tuple[str, str]]:
     """Resolve and apply all changed exact direct pins in one uv transaction."""
+    from research_repo_tools.dependency_inventory import verified_owners
+    from research_repo_tools.dependency_policy import load_policy
+
     manifest = _conventional_manifest(pyproject)
+    root = policy_root.resolve() if policy_root is not None else manifest.parent
+    if not manifest.is_relative_to(root):
+        root = manifest.parent  # An explicitly external project owns its own policy.
+    policy = load_policy(root)
+    if policy is None and root != manifest.parent:
+        root = manifest.parent
+        policy = load_policy(root)
+    directory = manifest.parent.relative_to(root).as_posix()
+    preserve = preserve.union(verified_owners(policy, directory))
     uv_lock = manifest.parent / "uv.lock"
     if uv_lock.is_symlink():
         msg = f"uv.lock must not be a symbolic link: {uv_lock}"
         raise ValueError(msg)
-    requires_python, current = parse_project(manifest.read_text(encoding="utf-8"), toolchain=toolchain, preserve=preserve)
-    python_resolution.policy(manifest.read_text(encoding="utf-8"), manifest.parent)
+    text = manifest.read_text(encoding="utf-8")
+    requires_python, current = parse_project(text, toolchain=toolchain, preserve=preserve)
+    python_resolution.policy(text, manifest.parent)
     python_locks.versions(uv_lock.read_bytes() if uv_lock.exists() else None)
     if not current:
         return {}
     latest = resolve_latest_pins(current, requires_python, manifest.parent, uv=uv, env=env)
-    return _apply_dev_pins(manifest, current, latest, uv=uv, env=env, toolchain=toolchain, preserve=preserve)
+    return _apply_dev_pins(manifest, current, latest, uv=uv, env=env, toolchain=toolchain, preserve=preserve, policy=policy if directory == "." else None)
 
 
 def update_project_groups(
-    manifest: Path, *, uv: str, env: Mapping[str, str], toolchain: config.ToolchainSettings, preserve: frozenset[str] = frozenset()
+    manifest: Path,
+    *,
+    uv: str,
+    env: Mapping[str, str],
+    toolchain: config.ToolchainSettings,
+    preserve: frozenset[str] = frozenset(),
+    members: tuple[Path, ...] = (),
+    owners: Mapping[Path, Mapping[str, str]] | None = None,
 ) -> dict[str, tuple[str, str]]:
     """Advance root group pins together within the enclosing project update transaction."""
-    from research_repo_tools import python_tools
+    from research_repo_tools import dependency_inventory, python_tools
 
-    original = manifest.read_bytes()
-    text = original.decode("utf-8")
-    document = tomllib.loads(text)
-    groups = _required_table(document, "dependency-groups")
-    fixed = python_resolution.fixed_source_names(text) | {canonicalize_name(name) for name in preserve}
-    if toolchain.inherit_python_tools:
-        fixed.update(python_tools.TOOLS)
-    if toolchain.inherit_python or toolchain.inherit_python_tools:
-        fixed.add(python_tools.PACKAGE)
-
-    selected = {}
-    candidate = text
-    for normalized, group in python_resolution.group_names(groups).items():
-        # The shared supplier in auxiliary groups has its own verified adoption workflow.
-        excluded = fixed if normalized == "dev" else fixed | {python_tools.PACKAGE}
-        pins = {raw: pin for raw, pin in _group_pins(groups, group).items() if canonicalize_name(pin.name) not in excluded}
-        if pins:
-            selected[group] = pins
-            candidate = replace_array_strings(candidate, "dependency-groups", group, {raw: f"{pin.name}>={pin.version}" for raw, pin in pins.items()})
-    if not selected:
+    workspace_sources: set[str] = set()
+    documents = {}
+    for path in dict.fromkeys((manifest, *members)):
+        original = path.read_bytes()
+        text = original.decode("utf-8")
+        document = tomllib.loads(text)
+        groups = config._table(document.get("dependency-groups", {}), "dependency-groups")
+        local_sources = python_resolution.fixed_source_names(text)
+        if path == manifest:
+            workspace_sources = local_sources
+        fixed = workspace_sources | local_sources | {canonicalize_name(name) for name in preserve}
+        if owners is not None:
+            fixed.update(owners[path])
+        if toolchain.inherit_python_tools:
+            fixed.update(python_tools.TOOLS)
+        if toolchain.inherit_python or toolchain.inherit_python_tools:
+            fixed.add(python_tools.PACKAGE)
+        fields = {}
+        supplier = canonicalize_name(document.get("project", {}).get("name", "")) == python_tools.PACKAGE
+        for table, key, requirements, _ in dependency_inventory.requirement_fields(document):
+            if table == "dependency-groups":
+                pins = _group_pins(groups, key)
+                excluded = fixed if canonicalize_name(key) == "dev" else fixed | {python_tools.PACKAGE}
+            elif supplier and (table, key) == ("project.optional-dependencies", python_tools.EXTRA):
+                pins = {raw: pin for raw in requirements if (pin := _upgradeable_pin(Requirement(raw)))}
+                excluded = fixed
+            else:
+                continue
+            fields[table, key] = {raw: pin for raw, pin in pins.items() if canonicalize_name(pin.name) not in excluded}
+        selected = {key: pins for key, pins in fields.items() if pins}
+        if selected:
+            candidate = text
+            for (table, key), pins in selected.items():
+                candidate = replace_array_strings(candidate, table, key, {raw: f"{pin.name}>={pin.version}" for raw, pin in pins.items()})
+            documents[path] = (original, candidate.encode("utf-8"), document, selected)
+    if not documents:
         return {}
 
     root = manifest.parent
     target = ["--directory", str(root), "--project", str(root)]
-    floors = candidate.encode("utf-8")
-    replace_if_unchanged(manifest, original, floors)
+    for path, (original, floors, _, _) in documents.items():
+        replace_if_unchanged(path, original, floors)
     run_safe_command(uv, ["lock", "--upgrade", *target], cwd=root, env=env, timeout=UV_RESOLVE_TIMEOUT_SECONDS)
     changes = {}
-    updated = text
-    build_upgrades: dict[tuple[str, Version], str] = {}
-    for group, pins in selected.items():
-        result = run_safe_command(
-            uv,
-            ["export", "--frozen", "--only-group", group, "--format", "requirements-txt", "--no-hashes", "--no-annotate", "--no-header", *target],
-            cwd=root,
-            env=env,
-            timeout=UV_RESOLVE_TIMEOUT_SECONDS,
-        )
-        latest = parse_resolution(result.stdout, list(pins.values()))
-        replacements = {}
-        for (raw, old), new in zip(pins.items(), latest, strict=True):
-            if old.version != new.version:
-                replacements[raw] = f"{old.name}=={new.version}"
-                label = old.name if group == "dev" else f"{group}.{old.name}"
-                changes[label] = (old.version, new.version)
-                if canonicalize_name(group) == "build":
-                    build_upgrades[canonicalize_name(old.name), Version(old.version)] = new.version
-        if replacements:
-            updated = replace_array_strings(updated, "dependency-groups", group, replacements)
-    if build_upgrades:
+    for path, (original, floors, document, selected) in documents.items():
+        updated = original.decode("utf-8")
+        build_upgrades = {}
+        scope = ["--package", document["project"]["name"]] if members else []
+        for (table, key), pins in selected.items():
+            selection = ["--only-group", key] if table == "dependency-groups" else ["--no-default-groups", "--extra", key]
+            result = run_safe_command(
+                uv,
+                ["export", "--frozen", *scope, *selection, "--format", "requirements-txt", "--no-hashes", "--no-annotate", "--no-header", *target],
+                cwd=root,
+                env=env,
+                timeout=UV_RESOLVE_TIMEOUT_SECONDS,
+            )
+            latest = parse_resolution(result.stdout, list(pins.values()))
+            replacements = {}
+            for (raw, old), new in zip(pins.items(), latest, strict=True):
+                if old.version != new.version:
+                    replacements[raw] = f"{old.name}=={new.version}"
+                    label = old.name if key == "dev" else f"{key}.{old.name}"
+                    if path != manifest:
+                        label = f"{path.relative_to(root).as_posix()} {label}"
+                    changes[label] = (old.version, new.version)
+                    if table == "dependency-groups" and canonicalize_name(key) == "build":
+                        build_upgrades[canonicalize_name(old.name), Version(old.version)] = new.version
+            if replacements:
+                updated = replace_array_strings(updated, table, key, replacements)
         backend_replacements = {}
         for raw in document.get("build-system", {}).get("requires", []):
             pin = _upgradeable_pin(Requirement(raw))
-            if pin and (version := build_upgrades.get((canonicalize_name(pin.name), Version(pin.version)))):
+            if pin and ((version := build_upgrades.get((canonicalize_name(pin.name), Version(pin.version)))) is not None):
                 backend_replacements[raw] = f"{pin.name}=={version}"
         if backend_replacements:
             updated = replace_array_strings(updated, "build-system", "requires", backend_replacements)
-    replace_if_unchanged(manifest, floors, updated.encode("utf-8"))
+        replace_if_unchanged(path, floors, updated.encode("utf-8"))
     return changes
 
 
@@ -485,6 +531,7 @@ def _apply_dev_pins(
     env: Mapping[str, str] | None,
     toolchain: config.ToolchainSettings | None,
     preserve: frozenset[str],
+    policy: DependencyPolicy | None,
 ) -> dict[str, tuple[str, str]]:
     for old, new in zip(current, latest, strict=True):
         if canonicalize_name(old.name) != canonicalize_name(new.name) or Version(new.version) < Version(old.version):
@@ -513,6 +560,10 @@ def _apply_dev_pins(
         )
         _require_applied_pins(manifest, latest, snapshots[manifest] or b"", toolchain=toolchain, preserve=preserve)
         python_locks.require_no_downgrades(snapshots[uv_lock], uv_lock)
+        if policy is not None:
+            from research_repo_tools.dependency_inventory import verify_build_members
+
+            verify_build_members(policy, uv_lock.read_bytes(), snapshots[uv_lock])
     return changes
 
 
@@ -536,7 +587,9 @@ def _subprocess_detail(error: subprocess.CalledProcessError) -> str:
     return cast("str", stderr or stdout or str(error))
 
 
-def main(argv: list[str] | None = None, *, toolchain: config.ToolchainSettings | None = None, env: Mapping[str, str] | None = None) -> int:
+def main(
+    argv: list[str] | None = None, *, toolchain: config.ToolchainSettings | None = None, env: Mapping[str, str] | None = None, policy_root: Path | None = None
+) -> int:
     """Advance exact development-tool pins without touching other requirements."""
     args = parse_args(argv)
     try:
@@ -546,7 +599,7 @@ def main(argv: list[str] | None = None, *, toolchain: config.ToolchainSettings |
         if not pins:
             print("No exact direct Python development-tool pins to update.")
             return 0
-        changes = update_dev_pins(args.pyproject, uv=args.uv_executable, toolchain=toolchain, env=env)
+        changes = update_dev_pins(args.pyproject, uv=args.uv_executable, toolchain=toolchain, env=env, policy_root=policy_root)
     except ExceptionGroup as error:
         expected, unexpected = error.split((ExecutableNotFoundError, OSError, RuntimeError, subprocess.SubprocessError, TypeError, ValueError))
         if expected is not None:

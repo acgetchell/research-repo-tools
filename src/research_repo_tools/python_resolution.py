@@ -63,7 +63,7 @@ def validate_git_sources(document: dict[str, object]) -> None:
                 raise ValueError(f"unsupported tool.uv.sources.{name}: {error}") from error
 
 
-def policy(text: str, root: Path) -> dict[str, object]:
+def policy(text: str, root: Path, *, repository: Path | None = None) -> dict[str, object]:
     """Validate sources before writes; retain index and fixed-source identity."""
     data = tomllib.loads(text)
     uv = _table(_table(data.get("tool", {}), "tool").get("uv", {}), "tool.uv")
@@ -112,6 +112,10 @@ def policy(text: str, root: Path) -> dict[str, object]:
             if not isinstance(entry, str):
                 raise ValueError(f"unsupported tool.uv.{name}: pin updates require requirement strings")
             require_registry_requirement(entry)
+    from research_repo_tools import dependency_inventory
+
+    dependency_inventory.requirement_fields(data, independent=True)
+    dependency_inventory.check_uv_configuration(root, repository or root, data, independent=True)
     return result
 
 

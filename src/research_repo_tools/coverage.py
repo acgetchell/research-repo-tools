@@ -112,7 +112,7 @@ def coverage_entries(root: ET.Element) -> Iterable[CoverageEntry]:
     files: dict[str, dict[int, int]] = {}
     for class_element in root.findall(".//class"):
         raw_path = class_element.get("filename")
-        if not raw_path:
+        if raw_path in (None, ""):
             continue
 
         lines = class_element.findall("./lines/line")

@@ -133,7 +133,7 @@ def _uv_tool_installation(executable: Path) -> _ToolInstallation | None:
         for key, value in configuration_fields(configuration.read_text(encoding="utf-8")).items()
         if key in {"home", "implementation", "version_info", "executable", "include-system-site-packages"}
     }
-    if not interpreter.get("home"):
+    if not interpreter.get("home", ""):
         raise ValueError("uv tool environment has no interpreter home")
     return _ToolInstallation(receipt, tool, tuple(sorted(interpreter.items())))
 

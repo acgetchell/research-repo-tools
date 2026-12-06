@@ -12,6 +12,7 @@ from pathlib import Path
 from research_repo_tools.criterion import COMPARISON_SCHEMA, Sample, Statistic, Unit, _statistic, _unit, collect_sample, compare_samples, serialize_comparison
 from research_repo_tools.evidence import Evidence, Provenance, _object, _string, compare_provenance, fingerprint_files
 from research_repo_tools.host_metadata import capture_host, serialize_host
+from research_repo_tools.measurement_checkpoints import GatedCheckpoint
 from research_repo_tools.performance_progress import ProgressReporter
 from research_repo_tools.process import run_command_live, run_git_bytes
 from research_repo_tools.publication import _inventory, _path, _publication_name
@@ -268,7 +269,7 @@ def measure_pair(
     allow_git_mutations: bool = False,
     backend: str | None = None,
     verify: Callable[[], None] | None = None,
-    checkpoint: Path | None = None,
+    checkpoint: Path | GatedCheckpoint | None = None,
     resume: bool = False,
     progress: ProgressReporter | None = None,
 ) -> Evidence:
@@ -314,10 +315,14 @@ def measure_pair(
                     apply_snapshot(current, snapshot)
             if isinstance(configuration, MeasurementConfig):
                 baseline_sample, baseline_source = measure_checkout(
-                    baseline, configuration, pair.baseline, mode="tag", source=captures["baseline"] if captures else None
+                    baseline, configuration, pair.baseline, mode="tag", source=captures["baseline"] if captures is not None else None
                 )
                 current_sample, current_source = measure_checkout(
-                    current, configuration, pair.current, mode="working-tree" if working_tree else "tag", source=captures["current"] if captures else None
+                    current,
+                    configuration,
+                    pair.current,
+                    mode="working-tree" if working_tree else "tag",
+                    source=captures["current"] if captures is not None else None,
                 )
                 if pair.current == pair.baseline and baseline_source.source_sha256 == current_source.source_sha256:
                     raise ValueError("same-release comparisons require distinct source identities")
@@ -335,7 +340,7 @@ def measure_pair(
                 retained = measure_prepared_pair(
                     baseline, current, configuration, pair, working_tree=working_tree, captured_sources=captures, verify=verify, progress=progress
                 )
-            if captures:
+            if captures is not None:
                 for capture in captures.values():
                     capture.verify()
         if snapshot and snapshot != capture_snapshot(root):

@@ -64,7 +64,9 @@ class TestRuntimePolicy(unittest.TestCase):
         info = f"{name}-{version}.dist-info"
         contents = {
             f"{name}.py": b'raise RuntimeError("fixture packages must never be imported")\r\n',
-            f"{info}/METADATA": (f"Metadata-Version: 2.4\nName: {name}\nVersion: {version}\n" + (f"Requires-Dist: {requires}\n" if requires else "")).encode(),
+            f"{info}/METADATA": (
+                f"Metadata-Version: 2.4\nName: {name}\nVersion: {version}\n" + (f"Requires-Dist: {requires}\n" if requires not in (None, "") else "")
+            ).encode(),
             f"{info}/WHEEL": f"Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: {tag}\n".encode(),
         }
         record = f"{info}/RECORD"

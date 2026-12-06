@@ -3,7 +3,7 @@
 import json
 import sys
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import TextIO
@@ -61,7 +61,8 @@ class DependencyProgress:
             if self.mode == "json"
             else (
                 f"Dependencies {event}: {phase} {graph or ''}; {checked}/{total if total is not None else 'unknown'} checked; "
-                f"elapsed {data['elapsed_seconds']:.1f}s; {self.requests} requests, {self.retries} retries" + (f"; {detail}" if detail else "")
+                f"elapsed {data['elapsed_seconds']:.1f}s; {self.requests} requests, {self.retries} retries"
+                + (f"; {detail}" if detail not in (None, "") else "")
             )
         )
         encoding = self.stream.encoding or "utf-8"
@@ -79,7 +80,7 @@ def report(event: str, phase: str, *, graph: str | None = None, checked: int = 0
 
 
 @contextmanager
-def reporting(progress: DependencyProgress | None, phase: str) -> Iterator[None]:
+def reporting(progress: DependencyProgress | None, phase: str) -> Generator[None]:
     """Bind a reporter for the duration of a phase and restore the previous reporter on exit."""
     token = _CURRENT.set(progress if progress is not None else _CURRENT.get())
     try:

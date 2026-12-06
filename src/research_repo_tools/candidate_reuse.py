@@ -648,7 +648,7 @@ def _verify_candidate_release(
         policy.tag.removeprefix("v"),
         commit,
         read,
-        expected=deterministic_json(pinned["native"]) if pinned else None,
+        expected=deterministic_json(pinned["native"]) if pinned is not None else None,
         collect_crate=compare_staged if staged_crate_sha256 is not None else None,
         reproduced_archive=reproduced_archive,
         reproduced_tools=reproduced_tools,

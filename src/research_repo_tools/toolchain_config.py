@@ -218,7 +218,7 @@ def host_target() -> str:
 def home() -> Path:
     """Locate the shared cache for managed Rust and Cargo installations."""
     override = os.environ.get("RESEARCH_REPO_TOOLS_HOME")
-    if override:
+    if override not in (None, ""):
         result = Path(override).expanduser()
         if not result.is_absolute():
             raise ValueError("RESEARCH_REPO_TOOLS_HOME must be absolute")

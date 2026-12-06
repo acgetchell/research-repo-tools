@@ -33,7 +33,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import quote
 
-if __package__:
+if __package__ not in (None, ""):
     from research_repo_tools._archive_paths import ArchivePaths
     from research_repo_tools._console import console_text, write_stdout
     from research_repo_tools._diagnostics import format_exception_diagnostics
@@ -87,8 +87,8 @@ _DEFAULT_WAIT_ATTEMPTS = 241
 _DEFAULT_WAIT_INTERVAL = 30
 _MAX_WAIT_ATTEMPTS = 721
 _GH_EXECUTABLE = ContextVar("release_gh_executable", default="gh")
-RECOVERY = (
-    "Rerun ALL jobs of the original main-push Package checks run for this exact commit within GitHub's 30-day rerun window, then retry preparation. "
+_RECOVERY = (
+    "Rerun ALL jobs of the original main-push {workflow} run for this exact commit within GitHub's 30-day rerun window, then retry preparation. "
     "After that window, land a new reviewed commit on main and follow the explicitly authorized unpublished-candidate correction procedure; preserve published releases. "
     "Do not dispatch, rebuild locally, or substitute PR artifacts or another commit silently."
 )
@@ -433,9 +433,9 @@ def validate_run(policy: ValidationPolicy, run: dict[str, Any], commit: str, wor
         or run.get("head_sha") != commit
         or run.get("pull_requests", []) != []
     ):
-        raise ValueError("expected the exact commit's trusted main-push Package checks run")
+        raise ValueError(f"expected the exact commit's trusted main-push {policy.workflow_name} run")
     if completed and (run.get("status") != "completed" or run.get("conclusion") != "success"):
-        raise ValueError(f"validation run {run['id']} attempt {run['run_attempt']} is not successful; {RECOVERY}")
+        raise ValueError(f"validation run {run['id']} attempt {run['run_attempt']} is not successful; {_RECOVERY.format(workflow=policy.workflow_name)}")
 
 
 def select_main_run(
@@ -472,7 +472,7 @@ def select_main_run(
             raise ValueError(f"ambiguous successful main-push validation runs for {commit}; inspect duplicate runs before retrying")
         if not pending:
             if len(successful) != 1:
-                raise ValueError(f"missing or failed main-push validation for {commit}; {RECOVERY}")
+                raise ValueError(f"missing or failed main-push validation for {commit}; {_RECOVERY.format(workflow=policy.workflow_name)}")
             return successful[0]
         if index + 1 < attempts:
             print(f"Waiting for exact main validation of {commit} ({index + 1}/{attempts}).", file=sys.stderr)
@@ -490,7 +490,7 @@ def validate_jobs(policy: ValidationPolicy, run: dict[str, Any], jobs: list[dict
     A failed-jobs-only or individual-job rerun omits the original producer and is
     rejected. A full rerun produces a new artifact and evidence for the new attempt.
     """
-    return _validate_jobs(policy.required_steps, policy.runner_labels, run, jobs, recovery=RECOVERY)
+    return _validate_jobs(policy.required_steps, policy.runner_labels, run, jobs, recovery=_RECOVERY.format(workflow=policy.workflow_name))
 
 
 def _validate_jobs(
@@ -539,14 +539,14 @@ def _validate_jobs(
     return result
 
 
-def artifact_identity(data: object, run: dict[str, Any], name: str, *, max_bytes: int = MAX_BYTES) -> dict[str, Any]:
+def artifact_identity(data: object, run: dict[str, Any], name: str, *, max_bytes: int = MAX_BYTES, workflow: str = "Package checks") -> dict[str, Any]:
     """Bind an immutable artifact ID/digest to its exact repository/run/ref/SHA.
 
     GitHub does not report an artifact's attempt. Callers must use an
     attempt-specific name and verify the attempt inside its retained manifest.
     max_bytes bounds the original ZIP; pass the same bound to download_artifact.
     """
-    return _artifact_identity(data, run, name, max_bytes=max_bytes, recovery=RECOVERY)
+    return _artifact_identity(data, run, name, max_bytes=max_bytes, recovery=_RECOVERY.format(workflow=workflow))
 
 
 def _artifact_identity(data: object, run: dict[str, Any], name: str, *, max_bytes: int, recovery: str) -> dict[str, Any]:
@@ -581,7 +581,7 @@ _artifact = artifact_identity
 def _find_artifact(run: dict[str, Any], name: str) -> dict[str, Any]:
     matches = [data for data in _pages(api, f"actions/runs/{run['id']}/artifacts", "artifacts") if data.get("name") == name]
     if len(matches) != 1:
-        raise ValueError(f"missing or ambiguous {name}; {RECOVERY}")
+        raise ValueError(f"missing or ambiguous {name}; {_RECOVERY.format(workflow=POLICY.workflow_name)}")
     return _artifact(matches[0], run, name)
 
 
@@ -595,7 +595,7 @@ def _available_artifact(identifier: object) -> dict[str, Any]:
     except subprocess.CalledProcessError as error:
         detail = _diagnostic(error.stderr or error.stdout or str(error))
         raise ValueError(
-            f"immutable artifact {identifier} is unavailable (missing, expired or access denied): {detail}; inspect GitHub access/retention. {RECOVERY}"
+            f"immutable artifact {identifier} is unavailable (missing, expired or access denied): {detail}; inspect GitHub access/retention. {_RECOVERY.format(workflow=POLICY.workflow_name)}"
         ) from error
 
 
@@ -874,7 +874,9 @@ def verify_attestation(
     _repository(repository)
     _commit(commit)
     valid_ref = (
-        ref.startswith(("refs/heads/", "refs/tags/")) if event == "push" else event == "pull_request" and re.fullmatch(r"refs/pull/[1-9][0-9]*/merge", ref)
+        ref.startswith(("refs/heads/", "refs/tags/"))
+        if event == "push"
+        else event == "pull_request" and re.fullmatch(r"refs/pull/[1-9][0-9]*/merge", ref) is not None
     )
     if re.fullmatch(r"\.github/workflows/[A-Za-z0-9_-]+\.yml", workflow) is None or not valid_ref:
         raise ValueError("attestation requires an explicit workflow and source ref")

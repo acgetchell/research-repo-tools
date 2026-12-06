@@ -123,7 +123,7 @@ def _pin_python_requirements(text: str, document: dict[str, object], package: st
             requirement = Requirement(value)
             if canonicalize_name(requirement.name) != package:
                 continue
-            if not source_transition and (requirement.url or path[0] not in {"project", "dependency-groups"}):
+            if not source_transition and (requirement.url is not None or path[0] not in {"project", "dependency-groups"}):
                 location = ".".join((*path, key))
                 raise ValueError(f"{package}: adoption cannot repin the source or constraint in {location}; reconcile it explicitly before adoption")
             found = True

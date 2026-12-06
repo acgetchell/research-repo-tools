@@ -8,7 +8,7 @@ import struct
 import time
 import zipfile
 import zlib
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from typing import BinaryIO
 
@@ -117,7 +117,7 @@ def preflight(package: str, stream: BinaryIO, limits: WheelLimits, deadline: flo
 
 
 @contextmanager
-def open_zip_index(package: str, stream: BinaryIO, limits: WheelLimits, deadline: float, *, allow_prefix: bool = False) -> Iterator[zipfile.ZipFile]:
+def open_zip_index(package: str, stream: BinaryIO, limits: WheelLimits, deadline: float, *, allow_prefix: bool = False) -> Generator[zipfile.ZipFile]:
     """Open a bounded ZIP index on the same file descriptor that passed preflight."""
     preflight(package, stream, limits, deadline, allow_prefix=allow_prefix)
     check_deadline(package, deadline)
@@ -129,7 +129,7 @@ def open_zip_index(package: str, stream: BinaryIO, limits: WheelLimits, deadline
 
 
 @contextmanager
-def open_wheel(package: str, stream: BinaryIO, limits: WheelLimits, *, deadline: float | None = None) -> Iterator[zipfile.ZipFile]:
+def open_wheel(package: str, stream: BinaryIO, limits: WheelLimits, *, deadline: float | None = None) -> Generator[zipfile.ZipFile]:
     if deadline is None:
         deadline = time.monotonic() + ARCHIVE_SECONDS
     with open_zip_index(package, stream, limits, deadline) as archive:

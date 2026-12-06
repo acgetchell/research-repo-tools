@@ -7,12 +7,12 @@ acceptance, interpretation and deployment remain consumer decisions.
 
 | Public interface | Contract |
 | --- | --- |
-| `PerformanceRelease` | Immutable repository, measurement/report/publication paths, ignored preparation path, raw output paths, selection mode/order and optional explicit pair |
+| `PerformanceRelease` | Immutable repository, measurement/report/publication paths, ignored preparation path, raw output paths, selection mode/order optional explicit pair and optional correctness declaration |
 | `Preparation` | Immutable independent release labels and full commits, source mode, package version, selection policy and measurement declaration SHA-256 |
 | `load_performance_release(root, configuration)` | Strict schema-1 declaration with root-relative portable paths; rejects unknown fields and path aliases |
 | `load_preparation(root, settings)` | Require a complete supported record and recheck local package/declaration/reference identity; never reads evidence to supply assertions |
 | `load_readme_plan(root, settings, *, identities=None)` | Plan README publication from saved preparation or an explicit release and revision for each measured phase |
-| `measure_release(root, settings, *, allow_git_mutations=False, before_promotion=None, owner=None, ...)` | Acquire the prepared pair, retain raw evidence, optionally capture trusted handoffs, then promote the report; README is independent |
+| `measure_release(root, settings, *, allow_git_mutations=False, before_promotion=None, owner=None, ...)` | Verify configured ordinary and slow suites, acquire the prepared pair, retain raw evidence, optionally capture trusted handoffs, then promote the report; README is independent |
 | `parse_preparation(payload)`, `serialize_preparation(record)` | Strict deterministic UTF-8 JSON with v1 for ordinary pairs and v2 for a declared series and its published history |
 | `prepare_performance(root, settings, *, fetch_tags=False, allow_git_mutations=False, release_intent=False, dependencies=())` | Independently select/resolve and atomically save all assertions; no acquisition or README publication |
 | `select_measurement_pair(root, configuration, *, repository=None, mode="infer-release", order="published", current=None, baseline=None)` | Return the selected release pair or inaugural series baseline and a working-tree flag, enforcing the applicable measurement release floors |
@@ -35,6 +35,10 @@ promotion. Recover capture/promotion failures from retained evidence with
 The schema-1 workflow declaration is illustrated by the packaged
 `performance-release.toml`. Required fields are `schema`, `repository`,
 `measurement`, `report`, `publication`, `preparation`, `payload`, and `manifest`.
+Set `correctness` to a root-relative release-test declaration to require successful
+ordinary and slow suites before acquisition. Prospective releases test the prepared
+working tree. Tagged pairs require a clean checkout at the selected current commit.
+Declarations that omit `correctness` keep their existing acquisition workflow.
 Optional `mode` selects `infer-release` (default), `explicit`, or
 `current-vs-latest`; explicit mode requires both `current` and `baseline`.
 `order` is `published` by default or explicitly `version`; it selects release
@@ -75,8 +79,9 @@ current and baseline pairs. Formatting/README configuration repairs do not
 invalidate independent preparation.
 
 Report-promotion failure leaves successful raw acquisition available at the
-declared payload/manifest paths. Retry `performance promote` with those explicit
-paths. Calling `performance release` deliberately starts acquisition again;
+declared payload/manifest paths. Retry with `performance promote RELEASE --from-release`
+to preserve the release's correctness declaration and inputs during offline promotion.
+Calling `performance release` deliberately starts acquisition again;
 README publication never does. Select new raw paths to keep multiple acquisitions.
 
 ## First-use report inventory

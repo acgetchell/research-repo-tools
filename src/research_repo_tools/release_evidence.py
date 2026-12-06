@@ -415,11 +415,11 @@ def _snapshot(policy: EvidencePolicy, version: str, run: dict[str, Any], read: C
     if len(matches) != 1:
         raise ValueError("missing or ambiguous evidence artifact; inspect retention and the complete original attempt")
     max_bytes = MAX_BYTES if policy.distributions is None else policy.distributions.max_artifact_bytes
-    artifact = artifact_identity(matches[0], run, name, max_bytes=max_bytes)
+    artifact = artifact_identity(matches[0], run, name, max_bytes=max_bytes, workflow=policy.validation.workflow_name)
     if pinned is not None and artifact != _object(pinned.get("artifact")):
         raise ValueError("approved artifact identity changed")
     detail = _object(read(f"actions/artifacts/{artifact['id']}"))
-    if artifact_identity(detail, run, name, max_bytes=max_bytes) != artifact:
+    if artifact_identity(detail, run, name, max_bytes=max_bytes, workflow=policy.validation.workflow_name) != artifact:
         raise ValueError("artifact identity changed during verification")
     result = {**_manifest(policy, version, run), "schema": SELECTION_SCHEMA, "jobs": _jobs(policy, run, read, signing=True), "artifact": artifact}
     if policy.distributions is not None:
@@ -491,7 +491,7 @@ def verify_release_evidence(
             names,
             max_bytes=max_bytes,
             max_expanded_bytes=expanded,
-            **({"backup": backup} if backup is not None else {}),
+            backup=backup,
         )
         manifest_bytes = _bounded_file(directory / MANIFEST, MAX_METADATA_BYTES)
         document = _object(parse_release_json(manifest_bytes))

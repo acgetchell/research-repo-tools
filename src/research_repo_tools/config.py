@@ -41,7 +41,7 @@ FIELDS = {
         "counts",
     },
     "release": {"date-policy", "final-changelog", "required-files", "exclude", "rules", "tag-policy", "published-dependencies"},
-    "changelog": {"formatter", "cliff-config", "owner", "repository", "dependency-bodies", "date-source", "citation"},
+    "changelog": {"formatter", "cliff-config", "owner", "repository", "dependency-bodies", "date-source", "citation", "published-history"},
     "publishing": {
         "expected-title",
         "generated-notes",
@@ -275,8 +275,11 @@ class ChangelogSettings:
     dependency_bodies: Literal["concise", "preserve"] = "concise"
     date_source: Literal["explicit", "citation"] = "explicit"
     citation: str = "CITATION.cff"
+    published_history: str | None = None
 
     def __post_init__(self) -> None:
+        if self.published_history is not None and not re.fullmatch(r"[0-9a-f]{40}", self.published_history):
+            raise ValueError("changelog.published-history requires a full reviewed Git commit SHA")
         if self.date_source not in ("explicit", "citation"):
             raise ValueError("changelog.date-source must be explicit or citation")
         from research_repo_tools.release_policy import relative_path
@@ -649,6 +652,7 @@ def parse(value: object, *, root: Path) -> Config:
             repository=_optional_string(changelog, "repository", "changelog"),
             dependency_bodies=cast(Literal["concise", "preserve"], changelog.get("dependency-bodies", "concise")),
             date_source=cast(Literal["explicit", "citation"], changelog.get("date-source", "explicit")),
+            published_history=_optional_string(changelog, "published-history", "changelog"),
             citation=_string(changelog.get("citation", "CITATION.cff"), "changelog.citation"),
         ),
         publishing=parse_publishing(_section(data, "publishing")) if "publishing" in data else None,

@@ -292,7 +292,7 @@ update: update-tools update-dependencies
 # Update Python dependencies without upgrading uv, then audit the final lock.
 update-dependencies: update-python-dependencies audit
 
-# Update main dependency-group pins, then upgrade and sync all declared Python projects.
+# Update eligible dependency pins, then upgrade and sync all declared Python projects.
 update-python-dependencies:
     uv run --locked research-repo-tools deps update-python --all-projects
 

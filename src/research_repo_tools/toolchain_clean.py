@@ -95,7 +95,7 @@ def _venv_interpreters(directory: Path) -> tuple[Path, ...]:
     values = configuration_fields(path.read_text(encoding="utf-8"))
     result = []
     for key in ("home", "executable", "base-executable"):
-        if value := values.get(key):
+        if value := values.get(key, ""):
             path = Path(value)
             if not path.is_absolute():
                 raise ValueError(f"{directory}: cannot establish the virtual environment's interpreter ownership")
@@ -128,7 +128,7 @@ def _python_removals(runtime: toolchain.Runtime, plans: list[toolchain_config.To
     for plan in plans:
         protected.extend(_venv_interpreters(plan.root / ".venv"))
     for value in (os.environ.get("VIRTUAL_ENV"), os.environ.get("UV_PROJECT_ENVIRONMENT")):
-        if value:
+        if value not in (None, ""):
             path = Path(value)
             protected.extend(_venv_interpreters(path if path.is_absolute() else runtime.plan.root / path))
     # User-level Just and other uv tools can reference a private interpreter.

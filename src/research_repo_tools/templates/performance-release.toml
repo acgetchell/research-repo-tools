@@ -7,6 +7,8 @@ publication = "tooling/performance-publication.toml"
 preparation = "scratch/preparation.json"
 payload = "scratch/performance/run.json"
 manifest = "scratch/performance/evidence.json"
+# Declare the ordinary and slow checks that qualify the prepared working tree.
+correctness = "tooling/release-tests.toml"
 mode = "infer-release"
 # Use "version" with an explicitly declared benchmark-series in the measurement file.
 order = "published"

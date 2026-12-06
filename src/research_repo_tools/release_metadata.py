@@ -805,7 +805,7 @@ def _version_references(root: Path, package: PackageInfo, policy: ReleasePolicy 
     if (root / "CITATION.cff").is_file():
         references.append(_citation_reference(root / "CITATION.cff"))
     references.extend(_changelog_comparison_references(changelog_path, package.version))
-    if package.name and cargo:
+    if package.name is not None and cargo:
         for path in _iter_markdown_files(root, policy):
             references.extend(_dependency_references(path, package.name))
             references.extend(_cargo_add_references(path, package.name))

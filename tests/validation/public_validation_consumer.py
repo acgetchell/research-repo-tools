@@ -312,9 +312,9 @@ class TestPythonPolicy(unittest.TestCase):
 
     def test_ty_warning_is_an_error_and_cannot_be_relaxed_by_consumer(self) -> None:
         self.write("warn.py", "import nonexistent_module\n")
-        self.write("ty.toml", '[rules]\nunresolved-import="warn"\n')
+        self.write("ty.toml", '[rules]\nimport-not-found="warn"\n')
         self.assertEqual(self.check("typecheck"), 1)
-        self.assertIn("error[unresolved-import]", "\n".join(self.diagnostics))
+        self.assertIn("error[import-not-found]", "\n".join(self.diagnostics))
         self.assertIn("--error", self.commands[-1])
         self.assertIn("all", self.commands[-1])
 
@@ -360,6 +360,112 @@ class TestGitDiscovery(unittest.TestCase):
 
 
 class TestSelectionPreflight(unittest.TestCase):
+    def test_release_test_receipts_are_separate_from_inputs_before_probes_or_checks(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            receipts = root / "target/rrt-release-tests"
+            receipts.mkdir(parents=True)
+            (root / "source").write_bytes(b"original")
+            git_result = subprocess.CompletedProcess([], 0, b"", b"")
+            with (
+                patch("research_repo_tools.performance_release.run_git_bytes", return_value=git_result),
+                patch("research_repo_tools.validation.run_command") as run,
+            ):
+                for stage in ("ordinary", "slow"):
+                    path = receipts / f"{stage}.json"
+                    peer = receipts / ("ordinary.json" if stage == "slow" else "slow.json")
+                    for role in ("configuration", "existing input", "future glob", "unrelated file"):
+                        with self.subTest(stage=stage, role=role):
+                            inputs = ["source"]
+                            configuration = root / "checks.toml"
+                            if role == "configuration":
+                                configuration = path
+                            elif role == "existing input":
+                                path.write_bytes(b"original receipt path input")
+                                inputs.append(path.relative_to(root).as_posix())
+                            elif role == "future glob":
+                                inputs.append(f"target/rrt-release-tests/{stage[0]}*.json")
+                            else:
+                                path.write_bytes(b'{"schema":"original-provenance"}\n')
+                            declaration = (
+                                f'schema=1\n[release-tests]\nordinary=["a"]\nslow=["b"]\ninputs={json.dumps(inputs)}\nprobes=[["tool","version"]]\n'
+                                '[[checks]]\nname="a"\ncommand=["tool","ordinary"]\n[[checks]]\nname="b"\ncommand=["tool","slow"]\n'
+                            ).encode()
+                            configuration.write_bytes(declaration)
+                            before = path.read_bytes() if path.exists() else None
+                            with contextlib.redirect_stderr(io.StringIO()) as error:
+                                self.assertEqual(
+                                    main(["--root", str(root), "validation", "release-tests", configuration.relative_to(root).as_posix(), "ordinary"]), 1
+                                )
+                            self.assertRegex(error.getvalue(), "duplicate target|inputs must exclude|contains unrelated data")
+                            run.assert_not_called()
+                            self.assertEqual(configuration.read_bytes(), declaration)
+                            self.assertEqual(path.read_bytes() if path.exists() else None, before)
+                            self.assertFalse(peer.exists())
+                            path.unlink(missing_ok=True)
+
+    def test_malformed_prerequisites_preserve_the_previous_success_before_any_probe(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            (root / "fixture").write_bytes(b"tested")
+            command = f'[{json.dumps(sys.executable)}, "--version"]'
+            declaration = (
+                f'schema=1\n[release-tests]\nordinary=["unit"]\nslow=["stress"]\ninputs=["fixture"]\nprobes=[{command}]\n'
+                + "".join(f'[[checks]]\nname="{name}"\ncommand={command}\n' for name in ("unit", "stress"))
+            ).encode()
+            settings = root / "checks.toml"
+            settings.write_bytes(declaration)
+            args = ["--root", str(root), "validation", "release-tests", "checks.toml", "ordinary"]
+            with (
+                patch("research_repo_tools.performance_release.run_git_bytes", return_value=subprocess.CompletedProcess([], 0, b"", b"")),
+                patch("research_repo_tools.validation.resolve_revision", return_value="a" * 40),
+            ):
+                self.assertEqual(main(args), 0)
+                receipt = root / "target/rrt-release-tests/ordinary.json"
+                passed = receipt.read_bytes()
+                settings.write_bytes(b"prerequisites=42\n" + declaration)
+                errors = io.StringIO()
+                with patch("research_repo_tools.validation.run_command") as run, contextlib.redirect_stderr(errors):
+                    self.assertEqual(main(args), 1)
+                run.assert_not_called()
+                self.assertIn("prerequisites", errors.getvalue())
+                self.assertEqual(receipt.read_bytes(), passed)
+
+    def test_release_test_cache_tracks_native_executability(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            runner = root / "check.py"
+            runner.write_bytes(
+                b"import os, sys\nfrom pathlib import Path\n"
+                b"with Path('calls').open('ab') as out:\n    out.write(b'checked\\n')\n"
+                b"sys.exit(os.name != 'nt' and not os.access(__file__, os.X_OK))\n"
+            )
+            runner.chmod(0o755)
+            executable = json.dumps(sys.executable)
+            (root / "checks.toml").write_bytes(
+                (
+                    f'schema=1\n[release-tests]\nordinary=["a"]\nslow=["b"]\ninputs=["check.py"]\nprobes=[[{executable}, "--version"]]\n'
+                    + "".join(f'[[checks]]\nname="{name}"\ncommand=[{executable}, "check.py"]\n' for name in ("a", "b"))
+                ).encode()
+            )
+            args = ["--root", str(root), "validation", "release-tests", "checks.toml", "ordinary", "--reuse"]
+            with (
+                patch("research_repo_tools.performance_release.run_git_bytes", return_value=subprocess.CompletedProcess([], 0, b"", b"")),
+                patch("research_repo_tools.validation.resolve_revision", return_value="a" * 40),
+            ):
+                self.assertEqual(main(args), 0)
+                self.assertEqual(main(args), 0)
+                self.assertEqual((root / "calls").read_bytes(), b"checked\n")
+                runner.chmod(0o644)
+                if os.name == "nt":
+                    self.assertEqual(main(args), 0)
+                    self.assertEqual((root / "calls").read_bytes(), b"checked\n")
+                else:
+                    self.assertFalse(os.access(runner, os.X_OK))
+                    self.assertEqual(main(args), 1)
+                    self.assertEqual((root / "calls").read_bytes(), b"checked\nchecked\n")
+                    self.assertFalse((root / "target/rrt-release-tests/ordinary.json").exists())
+
     def test_cargo_package_retains_only_the_common_dry_run_bytes(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()

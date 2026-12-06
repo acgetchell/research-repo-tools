@@ -33,9 +33,7 @@ def select_files(root: Path, *, include: Iterable[str] = (), exclude: Iterable[s
     """
     root = root.resolve(strict=True)
     include, exclude = _patterns(include), _patterns(exclude)
-    result = run_git_bytes(
-        ["--no-pager", "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", *include], cwd=root, **({"env": env} if env is not None else {})
-    )
+    result = run_git_bytes(["--no-pager", "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", *include], cwd=root, env=env)
     if result.stdout and not result.stdout.endswith(b"\0"):
         raise ValueError("Git file inventory is not NUL terminated")
     selected = []

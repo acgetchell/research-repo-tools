@@ -26,7 +26,7 @@ def versions() -> dict[str, str]:
         if name not in TOOLS or item.marker is None or not item.marker.evaluate({"extra": EXTRA}):
             continue
         specs = list(item.specifier)
-        if item.url or item.extras or len(specs) != 1 or specs[0].operator != "==" or "*" in specs[0].version or name in result:
+        if item.url is not None or item.extras or len(specs) != 1 or specs[0].operator != "==" or "*" in specs[0].version or name in result:
             raise ValueError(f"installed {PACKAGE}[{EXTRA}] must provide one exact pin for {name}")
         result[name] = str(Version(specs[0].version))
     if result.keys() != TOOLS:
@@ -98,7 +98,7 @@ def adopt_manifest(text: str) -> str:
             elif name in TOOLS:
                 specs = list(item.specifier)
                 stale_pin = len(specs) == 1 and specs[0].operator == "==" and "*" not in specs[0].version
-                if item.url or item.marker or item.extras or not stale_pin and authority[name] not in item.specifier:
+                if item.url is not None or item.marker or item.extras or not stale_pin and authority[name] not in item.specifier:
                     raise ValueError(f"{group}: {raw} conflicts with shared {name}=={authority[name]}; reconcile the constraint before adoption")
                 replacements[raw] = item.name
         if replacements:
@@ -118,7 +118,7 @@ def check_declarations(document: dict[str, Any]) -> None:
     for group, entries in groups.items():
         for raw in entries:
             item = Requirement(raw)
-            if canonicalize_name(item.name) in TOOLS and (item.specifier or item.url or item.extras or item.marker):
+            if canonicalize_name(item.name) in TOOLS and (item.specifier or item.url is not None or item.extras or item.marker):
                 raise ValueError(f"{group}: {raw} competes with the installed python-tools extra; use an unversioned requirement")
 
 

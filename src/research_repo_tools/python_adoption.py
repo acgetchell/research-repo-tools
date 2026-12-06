@@ -7,7 +7,7 @@ import shutil
 import sys
 import tempfile
 import tomllib
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from io import StringIO
@@ -208,7 +208,9 @@ def plan_python_adoption(settings: config.Config) -> PythonAdoptionPlan:
     notebook_group = settings.notebooks.group if settings.notebooks.group in declared_groups else None
     groups = tuple(
         sorted(
-            set(python_baseline.package_groups(document)) | ({"dev"} if "dev" in declared_groups else set()) | ({notebook_group} if notebook_group else set())
+            set(python_baseline.package_groups(document))
+            | ({"dev"} if "dev" in declared_groups else set())
+            | ({notebook_group} if notebook_group is not None else set())
         )
     )
     tracked = select_files(root, exclude=(".venv/**", "target/**", "dist/**", "build/**", "node_modules/**"))
@@ -250,7 +252,7 @@ def plan_python_adoption(settings: config.Config) -> PythonAdoptionPlan:
         replacements["uv.lock"] = (candidate / "uv.lock").read_bytes()
         _sync(uv, candidate, tools.python_request, groups, environment=toolchain.Runtime(tools).environment())
         _check_tools(candidate, settings.toolchain.inherit_python_tools)
-        if notebook_group:
+        if notebook_group is not None:
             python = toolchain_config.executable(candidate / ".venv" / ("Scripts" if os.name == "nt" else "bin"), "python")
             run_safe_command(str(python), ["-c", "import ipykernel"], cwd=candidate, env=_environment(candidate), timeout=30)
     return PythonAdoptionPlan(
@@ -315,8 +317,8 @@ def apply_python_adoption(plan: PythonAdoptionPlan) -> None:
         raise ValueError("run adoption through standalone uvx outside the consumer environment, especially on Windows")
     uv = get_safe_executable("uv")
     kernel = environment / "share/jupyter/kernels/research-repo-tools/kernel.json"
-    kernel_current = not plan.notebook_group
-    if plan.notebook_group and kernel.is_file():
+    kernel_current = plan.notebook_group is None
+    if plan.notebook_group is not None and kernel.is_file():
         try:
             argv = json.loads(kernel.read_bytes()).get("argv", [])
             python = toolchain_config.executable(environment / ("Scripts" if os.name == "nt" else "bin"), "python")
@@ -334,7 +336,7 @@ def apply_python_adoption(plan: PythonAdoptionPlan) -> None:
         files.replace_many({root / name: payload for name, payload in plan.replacements})
         _sync(uv, root, plan.tools.python_request, plan.groups, environment=toolchain.Runtime(plan.tools).environment())
         _check_tools(root, plan.inherit_tools)
-        if plan.notebook_group:
+        if plan.notebook_group is not None:
             python = toolchain_config.executable(environment / ("Scripts" if os.name == "nt" else "bin"), "python")
             run_safe_command(
                 str(python),
@@ -356,7 +358,7 @@ def apply_python_adoption(plan: PythonAdoptionPlan) -> None:
 
 
 @contextmanager
-def _rebuild_environment(environment: Path) -> Iterator[None]:
+def _rebuild_environment(environment: Path) -> Generator[None]:
     """Build at the final path while retaining the exact previous environment."""
     backup = environment.with_name(f"{environment.name}.rrt-backup-{secrets.token_hex(8)}")
     saved = False

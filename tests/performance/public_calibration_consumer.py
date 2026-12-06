@@ -177,7 +177,7 @@ class TestCalibration(unittest.TestCase):
                 self.assertFalse((self.root / "calls").exists())
 
     def test_trials_resume_and_offline_report(self):
-        git_project = os.environ.get("RRT_TEST_CALIBRATION_PROJECT")
+        git_project = os.environ.get("RRT_TEST_CALIBRATION_PROJECT", "")
         if git_project:
             # Use the real, installed tooling environment with private declarations
             # and evidence. No test writes to the original Git-pinned consumer.

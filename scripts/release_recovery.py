@@ -86,7 +86,7 @@ def _record(root: Path, tag: str, ref: str, old: str, path: Path) -> str:
     commit = release_assets._sha(_git(root, "rev-parse", f"{old}^{{commit}}"))
     draft = _draft(root, tag)
     _save(path, {"repository": REPOSITORY, "tag": tag, "object": old, "commit": commit, "draft": draft})
-    return f"Original {tag} at {commit}, draft {draft['id'] if draft else 'none'}. Saved {path}"
+    return f"Original {tag} at {commit}, draft {draft['id'] if draft is not None else 'none'}. Saved {path}"
 
 
 def _reviewed_head(root: Path, tag: str, head: str) -> None:

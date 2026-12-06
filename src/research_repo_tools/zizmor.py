@@ -48,7 +48,7 @@ def _scanner(settings: Config, environment: dict[str, str]) -> tuple[Path, str, 
     else:
         requirement = pins[0]
         specifiers = list(requirement.specifier)
-        if requirement.marker or requirement.url or requirement.extras or len(specifiers) != 1 or specifiers[0].operator != "==":
+        if requirement.marker or requirement.url is not None or requirement.extras or len(specifiers) != 1 or specifiers[0].operator != "==":
             raise ValueError("zizmor requires an unconditional exact X.Y.Z pin")
         required = specifiers[0].version
         path = resolve_executable("zizmor", cwd=settings.root, env=environment)
@@ -133,7 +133,7 @@ def check(settings: Config, paths: Sequence[str], *, output_format: str = "plain
     if not inputs:
         raise ValueError("zizmor requires at least one local input path")
     environment = dict(os.environ)
-    secrets = [environment[name] for name in _CREDENTIALS if environment.get(name)]
+    secrets = [environment[name] for name in _CREDENTIALS if environment.get(name, "")]
     try:
         scanner, required, environment = _scanner(settings, environment)
     except _FAILURES:

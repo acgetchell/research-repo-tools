@@ -112,7 +112,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 def _read(url: str) -> bytes:
     headers = {"User-Agent": "research-repo-tools-bootstrap"}
     token = os.environ.get("RRT_GITHUB_LOOKUP_TOKEN") or os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
-    if token and url.startswith("https://api.github.com/"):
+    if token not in (None, "") and url.startswith("https://api.github.com/"):
         # http.client includes invalid header values in its exceptions.
         if re.fullmatch(r"[\x21-\x7e]+", token) is None:
             raise ValueError("GitHub lookup credential must contain only visible ASCII without whitespace")

@@ -1,6 +1,6 @@
 """Resource policies for installed-distribution and authenticated wheel observations."""
 
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -77,7 +77,7 @@ _totals: ContextVar[_Totals | None] = ContextVar("wheel_verification_totals", de
 
 
 @contextmanager
-def verification_budget() -> Iterator[None]:
+def verification_budget() -> Generator[None]:
     """Share aggregate bounds across nested checks, resetting them for a fresh run."""
     if _totals.get() is not None:
         yield

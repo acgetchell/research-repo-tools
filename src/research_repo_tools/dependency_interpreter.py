@@ -42,7 +42,7 @@ def project_interpreter(graph: DependencyGraph, configuration: bytes | None) -> 
     # must never choose which interpreter executes in the release verifier.
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("UV_") and k.upper() not in {"VIRTUAL_ENV", "CONDA_PREFIX"}}
     env["PATH"] = os.pathsep.join(p for p in os.get_exec_path() if Path(p).is_absolute() and not _in_checkout(Path(p), graph.checkout))
-    if store := os.environ.get("UV_PYTHON_INSTALL_DIR"):
+    if store := os.environ.get("UV_PYTHON_INSTALL_DIR", ""):
         if not Path(store).is_absolute() or _in_checkout(Path(store), graph.checkout):
             raise ValueError("managed Python installations must be outside the checkout")
         env["UV_PYTHON_INSTALL_DIR"] = store

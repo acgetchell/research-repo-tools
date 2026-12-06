@@ -11,7 +11,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
@@ -288,7 +288,7 @@ def _retry_after(value: str | None) -> float:
 @contextmanager
 def _response(
     url: str, timeout: float, remaining: Callable[[], float], *, accept: str = "application/json", resume: tuple[int, str] | None = None
-) -> Iterator[http.client.HTTPResponse]:
+) -> Generator[http.client.HTTPResponse]:
     headers = {"Accept": accept, "Accept-Encoding": "identity", "User-Agent": "research-repo-tools"}
     if resume is not None:
         offset, validator = resume
@@ -386,7 +386,7 @@ class _WheelDownload:
         extent = _wheel_header(response, "Content-Range", package)
         etag = _wheel_header(response, "ETag", package)
         encoding = _wheel_header(response, "Content-Encoding", package)
-        if encoding and encoding.lower() != "identity":
+        if encoding not in (None, "") and encoding.lower() != "identity":
             raise ValueError(f"{package}: encoded wheel response does not represent the requested identity bytes")
         if response.status == 206:
             match = re.fullmatch(r"bytes ([0-9]{1,20})-([0-9]{1,20})/([0-9]{1,20})", extent or "", re.IGNORECASE | re.ASCII)

@@ -345,7 +345,7 @@ def _render_archive(
     text = "\n".join(parts)
 
     # Append only the reference-style link definitions for this archive.
-    if link_defs:
+    if link_defs is not None and link_defs:
         versions = _referenced_labels(text)
         defs_text = _format_link_defs(link_defs, versions)
         if defs_text:
@@ -427,7 +427,7 @@ def _merge_archive(
         raise IsADirectoryError(f"output path exists but is not a file: {path}")
     original, retained_definitions = _extract_link_defs(path.read_text(encoding="utf-8"))
     retained = parse_changelog(original)
-    if retained.unreleased or any(_minor_key(version) != minor for version, _ in retained.version_blocks):
+    if retained.unreleased is not None or any(_minor_key(version) != minor for version, _ in retained.version_blocks):
         raise ValueError(f"archive contains releases outside its minor series: {path}")
     # Compare complete documents through the same formatter, with the same
     # introduction and output path. Formatting isolated blocks loses context
@@ -492,7 +492,7 @@ def build_root(
     """
     parts: list[str] = [preamble]
 
-    if unreleased:
+    if unreleased is not None:
         parts.append(unreleased)
 
     for _ver, block in active_blocks:
@@ -507,7 +507,7 @@ def build_root(
         parts.append("\n".join(archive_lines))
 
     text = "\n".join(parts)
-    if link_defs and (definitions := _format_link_defs(link_defs, _referenced_labels(text))):
+    if link_defs is not None and link_defs and (definitions := _format_link_defs(link_defs, _referenced_labels(text))):
         text = text.rstrip("\n") + "\n\n" + definitions + "\n"
     return postprocess_text(text, keep_heading_targets=keep_heading_targets)
 

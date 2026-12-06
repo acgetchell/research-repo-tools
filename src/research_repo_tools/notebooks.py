@@ -10,7 +10,7 @@ import re
 import sys
 import tempfile
 import tomllib
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Generator, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
@@ -258,7 +258,7 @@ def sync(settings: Config) -> None:
 
 
 @contextmanager
-def _kernel_socket_directory() -> Iterator[str]:
+def _kernel_socket_directory() -> Generator[str]:
     """Choose a private directory whose five Jupyter channel names fit a Unix socket address."""
     limit = dependency("zmq").IPC_PATH_MAX_LEN
     parents = dict.fromkeys((tempfile.gettempdir(), "/tmp"))

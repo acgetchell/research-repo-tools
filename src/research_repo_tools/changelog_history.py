@@ -1,0 +1,115 @@
+"""Preserve published release sections from a maintainer-selected Git commit."""
+
+import re
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+
+from research_repo_tools import archive_changelog as archive
+from research_repo_tools.markdown import relocate_links
+from research_repo_tools.source_exports import _git
+
+
+@dataclass(frozen=True, slots=True)
+class Section:
+    path: Path
+    start: int
+    end: int
+    body: str
+    definitions: dict[str, str]
+
+    def references_for(self, body: str) -> dict[str, str]:
+        """Resolve the labels in the supplied body against this file's definitions."""
+        return {label: self.definitions[label] for label in archive._referenced_labels(body) & self.definitions.keys()}
+
+    def matches(self, body: str, references: dict[str, str]) -> bool:
+        """Compare Markdown content across Git's LF and CRLF checkout representations."""
+        return self.body.replace("\r\n", "\n") == body.replace("\r\n", "\n") and self.references_for(self.body) == references
+
+
+def _sections(files: dict[Path, bytes]) -> dict[str, Section]:
+    result = {}
+    for path, payload in files.items():
+        text = payload.decode("utf-8")
+        # Keep character offsets in the original text, including CRLF and Unicode prose.
+        offsets = [0, *(match.end() for match in re.finditer(r"\r\n|\r|\n", text)), len(text)]
+        cleaned, definitions = archive._extract_link_defs(text.replace("\r\n", "\n").replace("\r", "\n"))
+        parsed = archive.parse_changelog(cleaned)
+        for heading, (version, block) in zip(parsed.release_headings, parsed.version_blocks, strict=True):
+            if version in result:
+                raise ValueError(f"duplicate published release {version} in {path}")
+            start = offsets[heading.line - 1]
+            count = len(block.rstrip("\n").split("\n"))
+            end = min(offsets[heading.line - 1 + count], len(text))
+            result[version] = Section(path, start, end, text[start:end], definitions)
+    return result
+
+
+def _reviewed(root: Path, commit: str) -> dict[Path, bytes]:
+    try:
+        _git(root, "merge-base", "--is-ancestor", commit, "HEAD")
+    except subprocess.CalledProcessError as error:
+        if error.returncode != 1:
+            raise
+        raise ValueError(f"changelog.published-history commit {commit} must be an ancestor of HEAD") from error
+    listing = _git(root, "ls-tree", "-rz", commit, "--", "CHANGELOG.md", "docs/archives/changelog")
+    files = {}
+    for entry in listing.split(b"\0")[:-1]:
+        metadata, name = entry.split(b"\t", 1)
+        path = root / name.decode("utf-8")
+        if path != root / "CHANGELOG.md" and (path.parent != root / "docs/archives/changelog" or not archive.MINOR_ARCHIVE.fullmatch(path.name)):
+            continue
+        mode, kind, blob = metadata.split()
+        if kind != b"blob" or mode not in (b"100644", b"100755"):
+            raise ValueError(f"reviewed changelog must be a regular file: {path}")
+        files[path] = _git(root, "cat-file", "blob", blob.decode("ascii"))
+    if root / "CHANGELOG.md" not in files:
+        raise ValueError(f"no reviewed CHANGELOG.md at {commit}")
+    return files
+
+
+def _located(section: Section, target: Path) -> tuple[str, dict[str, str]]:
+    references = section.references_for(section.body)
+    if section.path == target:
+        return section.body, references
+    if section.path.name != "CHANGELOG.md" or not archive.MINOR_ARCHIVE.fullmatch(target.name):
+        raise ValueError(f"unexpected published release relocation from {section.path} to {target}")
+    prefix = archive._archive_dir_link_prefix(section.path.parent, target.parent, warn_outside=False)
+    return relocate_links(section.body, prefix), {label: relocate_links(line, prefix) for label, line in references.items()}
+
+
+def preserve(root: Path, commit: str, retained: dict[Path, bytes], outputs: dict[Path, bytes]) -> dict[Path, bytes]:
+    """Verify both sides against reviewed history and splice back the authored bytes."""
+    reviewed = _reviewed(root, commit)
+    baseline, current, rendered = _sections(reviewed), _sections(retained), _sections(outputs)
+    if not baseline:
+        raise ValueError("reviewed changelog contains no published releases")
+    replacements: dict[Path, list[tuple[int, int, str]]] = {}
+    for version in sorted(baseline.keys() | current.keys()):
+        if version not in current or version not in rendered:
+            raise ValueError(f"missing retained or generated release {version}")
+        existing, incoming = current[version], rendered[version]
+        if version in baseline and not existing.matches(*_located(baseline[version], existing.path)):
+            raise ValueError(f"conflicting retained release {version} in {existing.path} against reviewed commit {commit}")
+        body, refs = _located(existing, incoming.path)
+        if version not in baseline and not incoming.matches(body, refs):
+            raise ValueError(f"conflicting retained release {version} in {existing.path}")
+        if body.splitlines()[0] != incoming.body.splitlines()[0]:
+            raise ValueError(f"conflicting published heading for {version}")
+        if incoming.references_for(body) != refs:
+            raise ValueError(f"conflicting published reference for {version} in {incoming.path}")
+        replacements.setdefault(incoming.path, []).append((incoming.start, incoming.end, body))
+
+    for path, edits in replacements.items():
+        if path != root / "CHANGELOG.md" and path in reviewed:
+            if {v for v, item in rendered.items() if item.path == path} == {v for v, item in baseline.items() if item.path == path}:
+                current_archive = retained[path]
+                if current_archive.replace(b"\r\n", b"\n") != reviewed[path].replace(b"\r\n", b"\n"):
+                    raise ValueError(f"conflicting retained archive against reviewed commit {commit}: {path}")
+                outputs[path] = current_archive
+                continue
+        text = outputs[path].decode("utf-8")
+        for start, end, body in sorted(edits, reverse=True):
+            text = text[:start] + body + text[end:]
+        outputs[path] = text.encode("utf-8")
+    return outputs
