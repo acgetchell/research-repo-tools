@@ -108,6 +108,9 @@ def add_command(commands, name: str) -> None:
     if name == "export":
         command.add_argument("output")
     if name == "promote":
+        command.add_argument(
+            "--from-release", action="store_true", help="use the report, raw evidence and protected correctness inputs from a release declaration"
+        )
         command.add_argument("--payload")
         command.add_argument("--manifest")
         mode = command.add_mutually_exclusive_group()
@@ -148,7 +151,7 @@ def _outputs(
             else render_report(retained)
         )
         reports[_path(root, args.report)] = report
-    evidence.publish_evidence(retained, targets[0], targets[1], reports=reports, **({"verify": verify} if verify is not None else {}))
+    evidence.publish_evidence(retained, targets[0], targets[1], reports=reports, verify=verify)
 
 
 def _asset_pair(args: argparse.Namespace, settings: Config) -> evidence.Evidence:
@@ -348,13 +351,20 @@ def run(args: argparse.Namespace, settings: Config) -> int:
         from research_repo_tools.performance_reports import load_report_plan
         from research_repo_tools.publication import preview_publication, publish_publication
 
-        if args.check and args.payload is None and args.manifest is None:
+        if args.from_release:
+            from research_repo_tools.performance_release import _release_report_plan, load_performance_release
+
+            if args.payload is not None or args.manifest is not None:
+                raise ValueError("--from-release uses the declared payload and manifest; omit --payload and --manifest")
+            plan = _release_report_plan(root, load_performance_release(root, args.configuration))
+        elif args.check and args.payload is None and args.manifest is None:
             from research_repo_tools.report_inventory import check_report
 
             checked = check_report(root, args.configuration)
             print(f"Report inventory: {checked.status}.")
             return int(checked.status == "stale")
-        plan = load_report_plan(root, args.configuration, payload=args.payload, manifest=args.manifest)
+        else:
+            plan = load_report_plan(root, args.configuration, payload=args.payload, manifest=args.manifest)
         if args.preview:
             _write_stdout(preview_publication(plan).encode("utf-8"))
         elif args.check:

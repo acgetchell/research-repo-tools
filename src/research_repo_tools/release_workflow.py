@@ -442,6 +442,33 @@ def run_workflow(settings: Config, args: argparse.Namespace, *, prepared: tuple[
             print(f"{'retained' if (state / entry).is_file() else 'missing '}  {entry}")
         return
     require_release_checkout(settings.root, commit)
+    if action == "preflight":
+        if "benchmark-asset" in _configuration(settings, commit=commit):
+            from research_repo_tools.release_backup import acquisition_directory
+
+            owner = acquisition_directory(settings.root, publishing.repository, tag)
+            _run(
+                settings,
+                "evidence",
+                "candidate-preflight",
+                "--checkout",
+                str(settings.root),
+                "--commit",
+                commit,
+                "--policy",
+                str(owner / "policy.json"),
+                "--payload",
+                str(owner / "run.json"),
+                "--manifest",
+                str(owner / "evidence.json"),
+                "--publication-receipt",
+                str(owner / "publication.json"),
+                "--acquisition-sha256",
+                _digest_file(owner / "acquisition.sha256"),
+                "--publication-sha256",
+                _digest_file(owner / "publication.sha256"),
+            )
+        return
     if action != "stage":
         required = ["draft/target.json", "transfer.json"]
         if action in {"benchmarks", "review", "inspect"}:
@@ -531,6 +558,7 @@ def add_commands(release) -> None:
         "check-dispatch",
         "event-receipt",
         "inspect",
+        "preflight",
         "publish",
         "receive-benchmark",
         "recover-event",
@@ -559,7 +587,7 @@ def add_commands(release) -> None:
                 )
             command.add_argument("--target-dir", type=Path)
             continue
-        command.add_argument("tag", nargs="?" if action in {"stage", "status"} else None)
+        command.add_argument("tag", nargs="?" if action in {"preflight", "stage", "status"} else None)
         if action == "recover-event":
             command.add_argument("--run-id", type=int, required=True, help="original failed published event run")
             command.add_argument("--target-dir", type=Path, required=True, help="Cargo target directory containing the exact reproduced archive")

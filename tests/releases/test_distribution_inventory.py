@@ -1,6 +1,6 @@
 """Reject stale or incomplete publication inputs before installation begins."""
 
-import importlib.util
+import importlib
 import io
 import os
 import subprocess
@@ -17,16 +17,14 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.fixtures import load_script
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
 @pytest.fixture
 def install_checker():
-    spec = importlib.util.spec_from_file_location("check_install", ROOT / "scripts/check_install.py")
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return load_script(ROOT / "scripts/check_install.py")
 
 
 def discovered_consumer_classes(suite: str) -> set[str]:

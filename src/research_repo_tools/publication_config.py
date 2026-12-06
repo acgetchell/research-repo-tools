@@ -472,7 +472,7 @@ def _load_publication(
     def link(name: str, *, image: bool = False) -> str:
         _path(root, name)
         link_paths.append(name)
-        if repository:
+        if repository not in (None, ""):
             repo = repository.removeprefix("https://github.com/")
             base = (
                 f"https://raw.githubusercontent.com/{repo}/{quote(releases['current'], safe='')}/"
@@ -512,7 +512,7 @@ def _load_publication(
     for name in link_paths:
         if name not in figures and name != document and name not in inputs:
             inputs[name] = _path(root, name).read_bytes()
-    if repository:
+    if repository not in (None, ""):
         # Verify every retained artifact/reference and generated figure, whether
         # linked directly or used to establish a link's release identity.
         paths = tuple(dict.fromkeys([*(name for name in inputs if name != configuration), *(rule.path for rule in references), *link_paths]))

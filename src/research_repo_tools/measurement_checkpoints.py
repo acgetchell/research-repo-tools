@@ -3,14 +3,35 @@
 import json
 import os
 import re
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 from research_repo_tools.evidence import _load_json, _object, deterministic_json, sha256
 from research_repo_tools.files import _sibling_temporary_stem, replace_many
 
-__all__ = ["Checkpoint", "open_checkpoint"]
+__all__ = ["Checkpoint", "GatedCheckpoint", "open_checkpoint"]
+
+
+def _checkpoint_entries(units: tuple[str, ...], *, events: bool) -> tuple[str, ...]:
+    """Return the writer lock and all journal files for these acquisition units."""
+    entries = (".writer", "header.json")
+    if events:
+        entries += ("events.jsonl",)
+    return (*entries, *(f"unit-{name}.json" for name in units))
+
+
+@dataclass(frozen=True, slots=True)
+class GatedCheckpoint:
+    """A journal location bound to the release correctness checks completed before acquisition."""
+
+    path: Path
+    correctness_sha256: str
+
+    def __post_init__(self) -> None:
+        if re.fullmatch(r"[0-9a-f]{64}", self.correctness_sha256) is None:
+            raise ValueError("release checkpoint requires a SHA-256 correctness identity")
 
 
 class Checkpoint:
@@ -32,10 +53,8 @@ class Checkpoint:
         """Read accepted checkpoint units after verifying writer ownership and the on-disk layout."""
         self._require_owner()
         accepted = {}
-        allowed = {"header.json", ".writer", *(f"unit-{name}.json" for name in self.units)}
+        allowed = set(_checkpoint_entries(self.units, events=self.events_enabled))
         unit_stems = {_sibling_temporary_stem(f"unit-{name}.json") for name in self.units}
-        if self.events_enabled:
-            allowed.add("events.jsonl")
         for path in self.root.iterdir():
             if path.is_symlink() or path.is_junction():
                 raise ValueError("checkpoint contains a link or junction")
@@ -118,7 +137,9 @@ class Checkpoint:
 
 
 @contextmanager
-def open_checkpoint(path: Path, identity: dict[str, object], units: tuple[str, ...], *, resume: bool, events: bool = False) -> Iterator[Checkpoint]:
+def open_checkpoint(
+    path: Path | GatedCheckpoint, identity: dict[str, object], units: tuple[str, ...], *, resume: bool, events: bool = False
+) -> Generator[Checkpoint]:
     """Never steal locks or reinterpret corruption as unfinished work.
 
     File data is fsynced before atomic replacement. Directory-entry persistence
@@ -126,6 +147,9 @@ def open_checkpoint(path: Path, identity: dict[str, object], units: tuple[str, .
     header or corrupt final unit is rejected. Missing units are recollected.
     A hard-kill lock requires operator recovery; handles expire on context exit.
     """
+    if isinstance(path, GatedCheckpoint):
+        identity = {**identity, "release-tests-sha256": path.correctness_sha256}
+        path = path.path
     path = path.absolute()
     from research_repo_tools.publication import _publication_name
 

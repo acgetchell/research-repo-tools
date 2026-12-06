@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 import urllib.request
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
@@ -118,7 +118,7 @@ class Runtime:
         self._selected = tools is not None
         self.base = home()
         build_home = os.environ.get("RESEARCH_REPO_TOOLS_CARGO_BUILD_HOME")
-        self.build_home = Path(build_home).expanduser() if build_home else self.base / "cargo-build"
+        self.build_home = Path(build_home).expanduser() if build_home not in (None, "") else self.base / "cargo-build"
         if not self.build_home.is_absolute():
             raise ValueError("RESEARCH_REPO_TOOLS_CARGO_BUILD_HOME must be absolute")
         self.host = host_target()
@@ -127,7 +127,7 @@ class Runtime:
         self._probes: ContextVar[dict[str, tuple[tuple[object, ...], Status]] | None] = ContextVar("toolchain_probes", default=None)
 
     @contextmanager
-    def _operation(self) -> Iterator[None]:
+    def _operation(self) -> Generator[None]:
         """Share probes only within this operation, including nested helpers."""
         if self._probes.get() is not None:
             yield
@@ -246,7 +246,9 @@ class Runtime:
         # uv is an external prerequisite, never installed or replaced by setup.
         selected = shutil.which("uv", path=os.environ.get("PATH", ""))
         return self._cached_probe(
-            "uv", [Path(selected)] if selected else [], lambda: _probe("uv", "uv", self.plan.uv, env=release_credentials.environment(), cwd=self.plan.root)
+            "uv",
+            [Path(selected)] if selected is not None else [],
+            lambda: _probe("uv", "uv", self.plan.uv, env=release_credentials.environment(), cwd=self.plan.root),
         )
 
     def python_status(self, uv: Status) -> Status:

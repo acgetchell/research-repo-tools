@@ -10,6 +10,7 @@ from contextlib import ExitStack
 from dataclasses import replace
 from io import TextIOWrapper
 from pathlib import Path
+from typing import TypedDict
 
 from research_repo_tools import __version__
 from research_repo_tools._console import write_json_stdout
@@ -373,8 +374,12 @@ def parser() -> argparse.ArgumentParser:
     validation.add_parser("cargo-examples", help="discover, build and run Cargo examples with consumer policy").add_argument("configuration")
     validation.add_parser("cargo-metadata").add_argument("--package")
     cargo_package = validation.add_parser("cargo-package", help="verify clean locked Cargo publish dry runs with default and all features")
-    cargo_package.add_argument("--package", required=True)
+    cargo_package.add_argument("--package", help="Cargo package name (defaults to the release evidence policy)")
     cargo_package.add_argument("--output", type=Path, help="retain the common verified .crate in this directory")
+    command = validation.add_parser("release-tests", help="run the declared ordinary or slow correctness inventory")
+    command.add_argument("configuration")
+    command.add_argument("stage", choices=("ordinary", "slow"))
+    command.add_argument("--reuse", action="store_true", help="accept a passed suite with matching candidate and inputs")
     validation.add_parser("require").add_argument("names", nargs="+")
     command = validation.add_parser("run")
     command.add_argument("configuration")
@@ -412,6 +417,14 @@ def _reuse_payload(args: argparse.Namespace, settings: config.Config) -> bytes |
     return payload
 
 
+class _TargetOptions(TypedDict, total=False):
+    target: "ReleaseTarget"
+
+
+def _target_options(target: ReleaseTarget | None) -> _TargetOptions:
+    return {} if target is None else {"target": target}
+
+
 def _publish(
     args: argparse.Namespace, settings: config.Config, target: ReleaseTarget | None, *, expected_assets: frozenset[tuple[str, int, int, str]] | None = None
 ) -> None:
@@ -432,8 +445,7 @@ def _publish(
     if expected_assets is not None:
         release_publishing.publish_reviewed_release(settings, args.tag, reuse_evidence=reuse_payload, target=target, expected_assets=expected_assets)
     else:
-        target_options = {"target": target} if target is not None else {}
-        release_publishing.publish_reviewed_release(settings, args.tag, reuse_evidence=reuse_payload, **target_options)
+        release_publishing.publish_reviewed_release(settings, args.tag, reuse_evidence=reuse_payload, **_target_options(target))
 
 
 def run(args: argparse.Namespace, settings: config.Config) -> int:
@@ -502,7 +514,18 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
         elif args.action == "cargo-package":
             from research_repo_tools.validation import check_cargo_package
 
-            check_cargo_package(settings.root, args.package, output=settings.path(str(args.output)) if args.output is not None else None)
+            root = settings.root
+            package = args.package
+            if package is None:
+                from research_repo_tools.release_workflow import cargo_target
+
+                manifest, package = cargo_target(settings)
+                root = (root / manifest).parent
+            check_cargo_package(root, package, output=settings.path(str(args.output)) if args.output is not None else None)
+        elif args.action == "release-tests":
+            from research_repo_tools.validation import release_tests
+
+            release_tests(settings.root, args.configuration, args.stage, reuse=args.reuse)
         elif args.action == "require":
             require_executables(settings.root, tuple(args.names))
         else:
@@ -512,7 +535,7 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
         from research_repo_tools.ci import export_environment
 
         destination = settings.path(str(args.file)) if args.file is not None else os.environ.get("GITHUB_ENV")
-        if not destination:
+        if destination in (None, ""):
             raise ValueError("ci export requires --file or GITHUB_ENV")
         export_environment(Path(destination), args.names)
         return 0
@@ -588,7 +611,7 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
             from research_repo_tools.ci import export_environment
 
             destination = settings.path(str(args.file)) if args.file is not None else os.environ.get("GITHUB_ENV")
-            if not destination:
+            if destination in (None, ""):
                 raise ValueError("tectonic export requires --file or GITHUB_ENV")
             export_environment(Path(destination), sorted(environment), environment=environment)
         elif args.format == "json":
@@ -708,7 +731,7 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
             return 0 if toolchain.report(runtime.sync_binaries()) else 1
         if args.action == "export":
             destination = settings.path(str(args.file)) if args.file is not None else os.environ.get("GITHUB_ENV")
-            if not destination:
+            if destination in (None, ""):
                 raise ValueError("toolchain export requires --file or GITHUB_ENV")
             runtime.export_environment(Path(destination))
             return 0
@@ -888,11 +911,14 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
             if args.all_projects or args.adopt_supplier is not None or args.promote is not None:
                 from research_repo_tools.python_updates import update
 
-                if args.adopt_supplier is not None:
-                    return update(settings, adopt_supplier=args.adopt_supplier)
-                if args.promote is None:
-                    return update(settings)
-                return update(settings, promote=args.promote, versions=args.promotion_versions, prereleases=args.promotion_prereleases)
+                return update(
+                    settings,
+                    adopt_supplier=args.adopt_supplier,
+                    promote=args.promote,
+                    versions=args.promotion_versions,
+                    prereleases=args.promotion_prereleases,
+                    config_path=args.config,
+                )
             if settings.toolchain.inherit_python_tools:
                 from research_repo_tools.python_tools import check
 
@@ -905,6 +931,7 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
                     settings.executable(deps.uv),
                 ],
                 toolchain=settings.toolchain,
+                policy_root=settings.root,
             )
         from research_repo_tools.tool_pins import check_uv, update
 
@@ -1016,7 +1043,6 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
             from research_repo_tools.release_assets import _read_target
 
             target = _read_target(settings.path(str(args.target)))
-        target_options = {"target": target} if target is not None else {}
         if args.action == "compare-crate":
             release_publishing._compare_crate(settings, args.tag, settings.path(str(args.target_dir)))
             return 0
@@ -1026,7 +1052,7 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
             if os.environ.get("GITHUB_EVENT_NAME") != "release" or os.environ.get("GITHUB_REPOSITORY") != release_publishing._settings(settings).repository:
                 raise ValueError("release gate requires the configured repository's GitHub release event")
             event_file = os.environ.get("GITHUB_EVENT_PATH")
-            if not event_file:
+            if event_file in (None, ""):
                 raise ValueError("release gate requires GITHUB_EVENT_PATH")
             with Path(event_file).open("rb") as stream:
                 payload = stream.read(1024 * 1024 + 1)
@@ -1036,7 +1062,12 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
                 _load_json(payload, "GitHub release event"), os.environ["GITHUB_REPOSITORY"], os.environ.get("GITHUB_SHA", ""), os.environ.get("GITHUB_REF", "")
             )
             release_publishing.check_reviewed_release(
-                settings, args.tag, event=event, reuse_evidence=_reuse_payload(args, settings), require_crate_asset=args.require_crate_asset, **target_options
+                settings,
+                args.tag,
+                event=event,
+                reuse_evidence=_reuse_payload(args, settings),
+                require_crate_asset=args.require_crate_asset,
+                **_target_options(target),
             )
             return 0
         if args.action == "publish":

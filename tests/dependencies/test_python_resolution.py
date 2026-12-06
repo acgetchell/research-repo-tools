@@ -44,6 +44,8 @@ def test_script_metadata_preserves_unicode_inside_index_urls(tmp_path):
         '{git="http://example.invalid/lib", rev="' + "a" * 40 + '"}',
         '{git="https://user@example.invalid/lib", rev="' + "a" * 40 + '"}',
         '{git="https://example.invalid/lib", rev="' + "a" * 40 + '", branch="main"}',
+        '{git="https://example.invalid/lib", rev="' + "a" * 40 + '", subdirectory="../escape"}',
+        '{git="https://example.invalid/lib", rev="' + "a" * 40 + '", subdirectory="tools", branch="main"}',
         '{git="https://example.invalid/lib", rev="' + "a" * 40 + '", marker="sys_platform == \'win32\'"}',
         '[{git="https://example.invalid/lib", rev="' + "a" * 40 + '"}]',
         "{workspace=true}",
@@ -66,6 +68,28 @@ def test_unsupported_source_policy_fails_before_uv_or_writes(tmp_path, monkeypat
     assert dependencies.main(["--pyproject", str(manifest)]) == 1
     assert manifest.read_bytes() == original
     assert not (tmp_path / "uv.lock").exists()
+
+
+@pytest.mark.parametrize("requirement", ["tool==2", "tool>=2"])
+@pytest.mark.parametrize("filename", ["uv.toml", "pyproject.toml"])
+def test_nested_pin_updates_reject_inherited_direct_sources_before_uv(tmp_path, monkeypatch, capsys, requirement, filename):
+    project = tmp_path / "tools"
+    project.mkdir()
+    manifest = project / "pyproject.toml"
+    original = f'[project]\nname="nested"\nversion="1"\nrequires-python=">=3.15"\n[dependency-groups]\ndev=["{requirement}"]\n'.encode()
+    manifest.write_bytes(original)
+    lock = project / "uv.lock"
+    lock.write_bytes(b"version = 1\n")
+    table = "extra-build-dependencies" if filename == "uv.toml" else "tool.uv.extra-build-dependencies"
+    (tmp_path / filename).write_bytes(f'[{table}]\nexample=["tool @ https://example.invalid/tool.whl"]\n'.encode())
+    monkeypatch.setattr(dependencies, "run_safe_command", lambda *args, **kwargs: pytest.fail("uv ran with an inherited direct source"))
+    error = f"{filename}: tool.uv.extra-build-dependencies.example: tool: Python pin updates do not support direct"
+    with pytest.raises(ValueError) as caught:
+        dependencies.update_dev_pins(manifest, policy_root=tmp_path)
+    assert error in str(caught.value)
+    assert dependencies.main(["--pyproject", str(manifest)], policy_root=tmp_path) == 1
+    assert error in capsys.readouterr().err
+    assert (manifest.read_bytes(), lock.read_bytes()) == (original, b"version = 1\n")
 
 
 @pytest.mark.parametrize("included", [False, True])
@@ -122,6 +146,29 @@ def test_named_index_options_and_authentication_policy_are_retained(tmp_path):
     assert result["build-constraint-dependencies"] == ["builder==2"]
 
 
+def test_script_preserves_hashed_build_constraints(tmp_path):
+    digest = "sha256:" + "a" * 64
+    source = f'[tool.uv]\nbuild-constraint-dependencies=[{{requirement="builder==2",hashes=["{digest}"]}}]\n'
+    script = python_resolution.script_metadata(source, tmp_path, ">=3.15", [])
+    data = tomllib.loads("\n".join(line.removeprefix("# ") for line in script.splitlines()[1:-1]))
+    assert data["tool"]["uv"]["build-constraint-dependencies"] == [{"requirement": "builder==2", "hashes": [digest]}]
+
+
+@pytest.mark.parametrize(
+    "entries",
+    (
+        '{requirement="builder==2",hashes=[]}',
+        '[{requirement="builder==2"}]',
+        '[{requirement="builder==2",hashes="sha256:value"}]',
+        "[{hashes=[]}]",
+        '[{requirement="builder @ git+https://example.invalid/build@main",hashes=[]}]',
+    ),
+)
+def test_invalid_or_direct_build_constraint_fails_in_preflight(tmp_path, entries):
+    with pytest.raises(ValueError, match="tool.uv.build-constraint-dependencies"):
+        python_resolution.policy(f"[tool.uv]\nbuild-constraint-dependencies={entries}\n", tmp_path)
+
+
 def lock(*packages: tuple[str, str]) -> bytes:
     return (
         "version=1\n"
@@ -139,6 +186,9 @@ def lock(*packages: tuple[str, str]) -> bytes:
         (("2", ""), ("1", ""), False),
         (("2", "sys_platform == 'win32'"), ("1", "sys_platform == 'win32'"), False),
         (("2", "sys_platform == 'win32'"), ("1", "sys_platform != 'darwin'"), False),
+        (("2", ""), ("3", "sys_platform == 'win32'"), False),
+        (("2", "sys_platform == 'win32'"), ("2", "sys_platform == 'linux'"), False),
+        (("2", "sys_platform == 'win32'"), ("3", "sys_platform != 'linux'"), True),
     ],
 )
 def test_guard_compares_inactive_platform_versions_too(tmp_path: Path, before, after, allowed):
@@ -155,6 +205,32 @@ def test_distinct_forks_upgrade_independently(tmp_path):
     path = tmp_path / "uv.lock"
     path.write_bytes(lock(("2", "sys_platform == 'win32'"), ("4", "sys_platform != 'win32'")))
     python_locks.require_no_downgrades(lock(("1", "sys_platform == 'win32'"), ("3", "sys_platform != 'win32'")), path)
+
+
+def test_single_version_can_split_into_complementary_platform_branches(tmp_path):
+    path = tmp_path / "uv.lock"
+    path.write_bytes(lock(("3", "sys_platform == 'win32'"), ("3", "sys_platform != 'win32'")))
+    python_locks.require_no_downgrades(lock(("2", "")), path)
+
+
+def test_higher_version_must_still_cover_every_former_platform(tmp_path):
+    path = tmp_path / "uv.lock"
+    original = lock(("1", "sys_platform == 'win32'"), ("2", "sys_platform != 'win32'"))
+    path.write_bytes(lock(("3", "sys_platform == 'win32'")))
+    with pytest.raises(ValueError, match="ambiguous branch change"):
+        python_locks.require_no_downgrades(original, path)
+    path.write_bytes(lock(("3", "")))
+    python_locks.require_no_downgrades(original, path)
+
+
+def test_unconditional_upgrade_can_merge_python_version_forks(tmp_path):
+    path = tmp_path / "uv.lock"
+    original = lock(("1", "python_full_version < '3.15'"), ("2", "python_full_version >= '3.15'"))
+    path.write_bytes(lock(("3", "")))
+    python_locks.require_no_downgrades(original, path)
+    path.write_bytes(lock(("1", "")))
+    with pytest.raises(ValueError, match="refusing dependency downgrade"):
+        python_locks.require_no_downgrades(original, path)
 
 
 def test_overrides_cannot_force_managed_pin_below_its_floor():

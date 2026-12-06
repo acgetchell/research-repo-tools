@@ -1065,8 +1065,8 @@ def _changelog_prose(lines: list[str], *, require_closed: bool = False) -> Itera
         raise ValueError("unclosed changelog fence makes release boundaries ambiguous")
 
 
-def _protect_code_blocks(text: str) -> tuple[str, dict[str, _ProtectedCode]]:
-    """Keep code opaque to document-wide prose transforms, including examples of releases.
+def _protect_literal_blocks(text: str) -> tuple[str, dict[str, _ProtectedCode]]:
+    """Keep code and multiline reference definitions opaque to document-wide prose transforms.
 
     Tokens are collision-free within this input. Restoring them after all prose
     transforms also protects code from summary injection and deduplication.
@@ -1078,6 +1078,11 @@ def _protect_code_blocks(text: str) -> tuple[str, dict[str, _ProtectedCode]]:
     result: list[str] = []
     blocks: dict[str, _ProtectedCode] = {}
     examples = _indented_code_blocks(text)
+    from research_repo_tools.markdown import reference_blocks
+
+    for definition in reference_blocks(text):
+        if definition.end > definition.start + 1:
+            examples[definition.start] = (definition.end, _ProtectedCode(definition.source, _indent_columns(lines[definition.start])))
     index = 0
     while index < len(lines):
         if index in examples:
@@ -1274,17 +1279,12 @@ def _nest_subsection_body(body: list[str]) -> list[str]:
     return nested
 
 
-def _number_navigable_headings(lines: list[str], repeated: set[int]) -> None:
-    """Keep real heading targets in documents with local fragment navigation.
-
-    Use the original document order for suffixes, including headings outside
-    the repeated category and collisions with pre-existing numbered titles.
-    """
+def heading_anchors(text: str) -> Iterator[tuple[int, int, str, int]]:
+    """Yield each heading's source line, level, document anchor and duplicate suffix."""
     from markdown_it import MarkdownIt
 
-    tokens = MarkdownIt("commonmark").parse("\n".join(lines))
+    tokens = MarkdownIt("commonmark").parse(text)
     used: set[str] = set()
-    siblings: set[str] = set()
     for position, heading in enumerate(tokens):
         if heading.type != "heading_open" or heading.map is None:
             continue
@@ -1297,11 +1297,20 @@ def _number_navigable_headings(lines: list[str], repeated: set[int]) -> None:
             suffix += 1
             anchor = f"{base}-{suffix}"
         used.add(anchor)
-        level = int(heading.tag[1:])
+        yield heading.map[0], int(heading.tag[1:]), anchor, suffix
+
+
+def _number_navigable_headings(lines: list[str], repeated: set[int]) -> None:
+    """Keep real heading targets in documents with local fragment navigation.
+
+    Use the original document order for suffixes, including headings outside
+    the repeated category and collisions with pre-existing numbered titles.
+    """
+    siblings: set[str] = set()
+    for index, level, _, suffix in heading_anchors("\n".join(lines)):
         if level < 4:
             siblings.clear()
         elif level == 4:
-            index = heading.map[0]
             if (source := _ATX_HEADING_RE.match(lines[index])) is None:
                 continue
             title = source["title"].strip()
@@ -1438,7 +1447,11 @@ def _separate_entry_details(lines: list[str]) -> list[str]:
 def postprocess_text(text: str, *, keep_heading_targets: bool = False) -> str:
     """Apply one common Markdown policy, preserving fenced code and reference links."""
     text = text.replace("\r\n", "\n").replace("\r", "\n")
-    text, code_blocks = _protect_code_blocks(text)
+    if not keep_heading_targets and "]:" in text:
+        # Capture reference-based navigation before literal-block protection
+        # temporarily removes multiline definitions from the document.
+        keep_heading_targets = _has_local_fragment_link(text.split("\n"))
+    text, code_blocks = _protect_literal_blocks(text)
     text = _strip_dependabot_metadata(text)
     text = _normalize_inline_prose(text)
     lines = text.split("\n")
@@ -1574,7 +1587,7 @@ def check_markdown(text: str, path: Path, config: Path, candidates: Mapping[Path
     # Some fixers return success after making only fixable corrections. Check the
     # completed candidate without --fix before replacing the existing artifact.
     try:
-        if candidates:
+        if candidates is not None and candidates:
             _check_markdown_candidates(text, path, config, candidates)
         else:
             run_safe_command(

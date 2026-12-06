@@ -85,8 +85,10 @@ def violations(source: str | bytes, filename: str, *, embedded: bool = False) ->
     imports: dict[str, str] = {}
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            imports.update({alias.asname or alias.name.split(".")[0]: alias.name if alias.asname else alias.name.split(".")[0] for alias in node.names})
-        elif isinstance(node, ast.ImportFrom) and node.module:
+            imports.update(
+                {alias.asname or alias.name.split(".")[0]: alias.name if alias.asname is not None else alias.name.split(".")[0] for alias in node.names}
+            )
+        elif isinstance(node, ast.ImportFrom) and node.module is not None:
             imports.update({alias.asname or alias.name: f"{node.module}.{alias.name}" for alias in node.names})
     result: list[str] = []
     lines = _physical_lines(source)

@@ -1,12 +1,14 @@
 """Acquisition and retained outputs shared by direct and prepared measurement."""
 
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 
 from research_repo_tools.benchmark_series import SeriesBaseline, SeriesPair, select_series
 from research_repo_tools.evidence import publish_evidence
 from research_repo_tools.files import _validate_distinct_paths
 from research_repo_tools.measurement import MeasurementConfig, _measurement_backend, load_measurement, measure_pair
+from research_repo_tools.measurement_checkpoints import GatedCheckpoint
 from research_repo_tools.performance_progress import ProgressReporter
 from research_repo_tools.performance_reports import render_report
 from research_repo_tools.publication import _inventory, _path
@@ -30,6 +32,7 @@ def measure_and_retain(
     backend: str | None = None,
     verify: Callable[[], None] | None = None,
     checkpoint: str | None = None,
+    correctness_sha256: str | None = None,
     resume: bool = False,
     progress: ProgressReporter | None = None,
     read_release: Callable[[str], object] | None = None,
@@ -104,8 +107,8 @@ def measure_and_retain(
             captured.verify()
 
     verify_controller()
-    checkpoint_path = _path(root, checkpoint, directory=True) if checkpoint else None
-    targets = tuple(_path(root, name) for name in (payload, manifest, *([report] if report else [])))
+    checkpoint_path = _path(root, checkpoint, directory=True) if checkpoint not in (None, "") else None
+    targets = tuple(_path(root, name) for name in (payload, manifest, *([report] if report not in (None, "") else [])))
     if checkpoint_path is not None:
         targets = (*targets, checkpoint_path)
     protected = tuple(dict.fromkeys((configuration_path, *_inventory(root, controller_patterns))))
@@ -115,11 +118,10 @@ def measure_and_retain(
         # even use the same path kinds/spellings across independently valid trees.
         for capture in captured_references.values():
             _validate_distinct_paths((*targets, *(root / name for name, _, _ in capture.files)))
+    journal = GatedCheckpoint(checkpoint_path, correctness_sha256) if checkpoint_path is not None and correctness_sha256 is not None else checkpoint_path
     if not isinstance(pair, ReleasePair):
         assert isinstance(configuration, SuiteMeasurementPlan) and read_release is not None
-        retained = _measure_suites(
-            root, configuration, pair, working_tree=True, checkpoint=checkpoint_path, resume=resume, progress=reporter, verify=verify_controller
-        )
+        retained = _measure_suites(root, configuration, pair, working_tree=True, checkpoint=journal, resume=resume, progress=reporter, verify=verify_controller)
     else:
         retained = measure_pair(
             root,
@@ -129,13 +131,15 @@ def measure_and_retain(
             allow_git_mutations=allow_git_mutations,
             backend=backend,
             verify=verify_controller,
-            checkpoint=checkpoint_path,
+            checkpoint=journal,
             resume=resume,
             progress=reporter,
         )
     verify_history()
     reports = {}
-    if report:
+    if correctness_sha256 is not None:
+        retained = replace(retained, correctness_sha256=correctness_sha256)
+    if report not in (None, ""):
         from research_repo_tools.complete_runs import RUN_SCHEMAS, render_run
 
         if retained.payload_schema in RUN_SCHEMAS:

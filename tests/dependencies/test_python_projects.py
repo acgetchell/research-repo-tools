@@ -66,6 +66,15 @@ def test_workspace_member_is_not_updated_as_an_independent_project(tmp_path, cap
         ("[dependency-groups]\ndev=[]\n", "[project] table"),
         ("[project]\nrequires-python=42\n", "must be a string"),
         ('[project]\nrequires-python=">=3.16,<3.15"\n', "no matching versions"),
+        ("[project]\noptional-dependencies=[]\n", "project.optional-dependencies must be a table"),
+        ("build-system=[]\n[project]\n", "build-system must be a table"),
+        ('[project.optional-dependencies]\nprofile="package==1"\n', "project.optional-dependencies.profile must be a requirement array"),
+        ('[project]\n[build-system]\nrequires=[{include-group="dev"}]\n', "build-system.requires contains an invalid requirement entry"),
+        ('[project]\ndependencies=["example @ git+https://example.invalid/repository@main"]\n', "project.dependencies: example: Python pin updates"),
+        (
+            f'[project]\n[dependency-groups]\nbuild=["example @ git+https://example.invalid/repository@{"a" * 40}"]\n',
+            "dependency-groups.build: example: Python pin updates",
+        ),
     ],
 )
 def test_invalid_independent_manifest_identifies_project_before_update(tmp_path, monkeypatch, capsys, source, diagnostic):
@@ -90,7 +99,19 @@ def test_invalid_main_manifest_keeps_original_diagnostic(tmp_path, capsys):
     assert capsys.readouterr().err == "research-repo-tools: project.requires-python must be a string\n"
 
 
-@pytest.mark.parametrize("failure", [None, "pins", "root-lock", "scanner-lock"])
+def test_invalid_requirement_reports_its_field_without_disclosing_source_credentials(tmp_path, capsys):
+    manifest(tmp_path, projects=("scanner",))
+    scanner = manifest(tmp_path / "scanner")
+    requirement = 'backend @ git+ssh://user:fixture-secret@example.invalid/backend.git ; python_version => "3"'
+    scanner.write_bytes(f"[project]\ndependencies={json.dumps([requirement])}\n".encode())
+    assert cli.main(["--root", str(tmp_path), "deps", "update-python", "--all-projects"]) == 1
+    diagnostic = capsys.readouterr().err
+    assert "scanner: project.dependencies contains an invalid requirement" in diagnostic
+    assert "fixture-secret" not in diagnostic
+    assert not (tmp_path / "uv.lock").exists()
+
+
+@pytest.mark.parametrize("failure", [None, "root-pins", "root-lock", "scanner-pins", "scanner-lock"])
 def test_update_isolates_environments_and_stops_on_failure(tmp_path, monkeypatch, failure):
     manifest(tmp_path, projects=("tooling/scanner", "tooling/later"))
     for name in ("scanner", "later"):
@@ -110,10 +131,11 @@ def test_update_isolates_environments_and_stops_on_failure(tmp_path, monkeypatch
     )
     calls = []
 
-    def pins(*args, **kwargs):
+    def pins(path, **kwargs):
         assert kwargs["env"] == {"UV_OFFLINE": "1", "PATH": "managed-tools"}
-        calls.append("pins")
-        if failure == "pins":
+        label = ("root" if path.parent == tmp_path else path.parent.name) + "-pins"
+        calls.append(label)
+        if failure == label:
             raise ValueError("injected candidate failure")
         return {}
 
@@ -138,7 +160,7 @@ def test_update_isolates_environments_and_stops_on_failure(tmp_path, monkeypatch
     monkeypatch.setattr(python_updates.dependencies, "update_project_groups", pins)
     monkeypatch.setattr(python_updates, "run_command_live", run)
     assert cli.main(["--root", str(tmp_path), "deps", "update-python", "--all-projects"]) == (0 if failure is None else 1)
-    expected = ["pins", "root-lock", "scanner-lock", "later-lock", "root-sync", "scanner-sync", "later-sync"]
+    expected = ["root-pins", "root-lock", "scanner-pins", "scanner-lock", "later-pins", "later-lock", "root-sync", "scanner-sync", "later-sync"]
     assert calls == (expected if failure is None else expected[: expected.index(failure) + 1])
 
 

@@ -25,7 +25,7 @@ from unittest.mock import Mock, patch
 
 import tomli_w
 
-if not __package__:
+if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from research_repo_tools import (
@@ -273,7 +273,7 @@ class TestSourceBuilds(unittest.TestCase):
         )
         (wheel,) = self.build()
         interpreter, support = sys.executable, ">=3.15"
-        if store := os.environ.get("RRT_TEST_NESTED_PYTHON_STORE"):
+        if store := os.environ.get("RRT_TEST_NESTED_PYTHON_STORE", ""):
             self.enterContext(patch.dict(os.environ, {"UV_PYTHON_INSTALL_DIR": store}))
             interpreter, support = "3.14", ">=3.14,<3.15"
         manifest = ui / "pyproject.toml"
@@ -296,7 +296,7 @@ class TestSourceBuilds(unittest.TestCase):
                 config.write_bytes(b"\n".join([*fields, b"version_info = " + claim, b""]))
                 self.assertNotEqual(main(command), 0)
                 self.assertIn(diagnostic, errors.getvalue())
-        if store:
+        if store not in (None, ""):
             # The nested lock selects 3.14. A copied environment can still
             # claim the verifier's 3.15 installation as its base.
             verifier_home = Path(getattr(sys, "_base_executable", sys.executable)).resolve().parent

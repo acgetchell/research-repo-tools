@@ -57,6 +57,7 @@ TEMPLATES = (
     "release-assets.toml",
     "release-benchmarks.yml",
     "release-evidence.toml",
+    "release-tests.toml",
     "research-repo-tools.toml",
     "rumdl.toml",
     "semgrep-constraints.txt",
@@ -122,6 +123,8 @@ def _paths(config: Config) -> tuple[Path, Path, Path | None]:
 
 def _retained_files(path: Path, archives: Path) -> dict[Path, bytes]:
     """Snapshot the original bytes for date authority, preview, and publication checks."""
+    if any(parent.is_symlink() or parent.is_junction() for parent in (archives, *archives.parents) if parent.is_relative_to(path.parent)):
+        raise ValueError("changelog archive directory must not contain links")
     retained = {}
     for source in (path, *sorted(archives.glob("*.md"))):
         if source.is_symlink():
@@ -139,7 +142,7 @@ def _retained_versions(retained: dict[Path, bytes]) -> dict[str, str | None]:
         parsed = archive.parse_changelog(archive._extract_link_defs(text)[0])
         for heading in parsed.release_headings:
             previous = versions.get(heading.version)
-            if previous and heading.date and previous != heading.date:
+            if previous is not None and heading.date is not None and previous != heading.date:
                 raise ValueError(f"conflicting declared dates for {heading.version} in {source}")
             versions[heading.version] = heading.date or previous
     return versions
@@ -217,9 +220,18 @@ def generate(config: Config, *, tag: str | None = None, released: str | None = N
     without creating directories or replacing root/archive files.
     """
     path, archives, _formatter = _paths(config)
-    outputs = _generate_candidates(config, tag, released, _retained_files(path, archives), rebuild=False)
-    if not dry_run:
-        replace_many(outputs)
+    retained = _retained_files(path, archives)
+    outputs = _generate_candidates(config, tag, released, retained, rebuild=False)
+
+    def verify() -> None:
+        if _retained_files(path, archives) != retained:
+            raise ValueError("retained changelogs changed during generation")
+
+    updates = {target: data for target, data in outputs.items() if retained.get(target) != data}
+    if updates and not dry_run:
+        replace_many(updates, verify=verify)
+    else:
+        verify()
     return outputs[path].decode("utf-8")
 
 
@@ -230,12 +242,7 @@ def rebuild(config: Config, *, tag: str | None = None, released: str | None = No
         raise ValueError("changelog rebuild requires full Git history; use a non-shallow checkout (fetch-depth: 0 in GitHub Actions)")
     path, archives, _formatter = _paths(config)
 
-    def snapshot() -> dict[Path, bytes]:
-        if any(parent.is_symlink() or parent.is_junction() for parent in (archives, *archives.parents) if parent.is_relative_to(config.root)):
-            raise ValueError("rebuild archive directory must not contain links")
-        return _retained_files(path, archives)
-
-    before = snapshot()
+    before = _retained_files(path, archives)
     outputs = _generate_candidates(config, tag, released, before, rebuild=True)
     removed = sorted(target for target in before.keys() - outputs.keys() if archive.MINOR_ARCHIVE.fullmatch(target.name))
     updates = {target: data for target, data in outputs.items() if before.get(target) != data}
@@ -255,7 +262,7 @@ def rebuild(config: Config, *, tag: str | None = None, released: str | None = No
         with ExitStack() as rollback:
 
             def verify_and_remove() -> None:
-                if snapshot() != before:
+                if _retained_files(path, archives) != before:
                     raise ValueError("retained changelogs changed during rebuild")
                 if removed:
                     rollback.enter_context(preserve_files(removed))
@@ -277,7 +284,7 @@ def _generate_candidates(config: Config, tag: str | None, released: str | None, 
     versions = _retained_versions(retained)
     dates = {version: value for version, value in versions.items() if value is not None}
     released = resolve_date(config, tag=tag, released=released)
-    if tag:
+    if tag not in (None, ""):
         validate_semver(tag)
         assert released is not None
         if tag.removeprefix("v") in dates and dates[tag.removeprefix("v")] != released:
@@ -292,7 +299,11 @@ def _generate_candidates(config: Config, tag: str | None, released: str | None, 
     args = ["--tag", tag] if tag is not None else []
     # Both historic representations must describe the same commits and tags.
     shared = section.cliff_config is None
-    context = _run_cliff(config.root, rendered, [*args, "--context"]) if shared and not rebuild and any(archives.glob("*.md")) else None
+    context = (
+        _run_cliff(config.root, rendered, [*args, "--context"])
+        if shared and not rebuild and section.published_history is None and any(archives.glob("*.md"))
+        else None
+    )
     generated = _run_cliff(config.root, rendered, args if context is None else [], context=context)
     if not generated.strip():
         raise ValueError("git-cliff returned empty changelog output")
@@ -304,7 +315,7 @@ def _generate_candidates(config: Config, tag: str | None, released: str | None, 
     def prepare(raw: str, notes: dict[str, str]) -> str:
         if notes:
             raw = changelog_issues.add_closing_notes(raw, notes, repository)
-        if tag:
+        if tag not in (None, ""):
             assert released is not None
             raw = archive.replace_release_date(raw, tag.removeprefix("v"), released, required=True)
         return _preserve_declared_dates(raw, dates)
@@ -350,7 +361,7 @@ def _generate_candidates(config: Config, tag: str | None, released: str | None, 
             result,
             archives,
             formatter=format_candidate if formatter is not None else None,
-            rebuild=rebuild,
+            rebuild=rebuild or section.published_history is not None,
             retained_histories=retained_histories if context is not None else None,
         )
     )
@@ -358,8 +369,12 @@ def _generate_candidates(config: Config, tag: str | None, released: str | None, 
         candidates[path] = postprocess_text(result)
     candidates = {target: format_candidate(candidate, target) for target, candidate in candidates.items()}
     outputs = {target: candidate.encode("utf-8") for target, candidate in candidates.items()}
+    if section.published_history is not None and not rebuild:
+        from research_repo_tools.changelog_history import preserve
+
+        outputs = preserve(config.root, section.published_history, retained, outputs)
     if formatter is not None:
-        check_markdown(candidates[path], path, formatter, outputs)
+        check_markdown(outputs[path].decode("utf-8"), path, formatter, outputs)
     if rebuild:
         seen = set()
         # Include untouched, non-series Markdown files in the final inventory.
@@ -453,7 +468,7 @@ def tag(config: Config, version: str, *, commit: str | None = None, force: bool 
 
         section = config.changelog
         owner, repository = section.owner, section.repository
-        if not owner or not repository:
+        if owner in (None, "") or repository in (None, ""):
             raise ValueError("oversized tag notes require explicit changelog.owner and changelog.repository")
         template("cliff.toml", owner=owner, repository=repository)
         url = _github_repo_url(f"{owner}/{repository}")

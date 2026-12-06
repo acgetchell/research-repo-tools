@@ -7,6 +7,7 @@ import pytest
 
 from research_repo_tools import python_adoption as adoption
 from research_repo_tools import python_baseline, toolchain
+from tests.fixtures import snapshot as snapshot
 
 
 @pytest.fixture
@@ -62,7 +63,3 @@ python-version = "3.14"
 
     monkeypatch.setattr(adoption, "run_safe_command", execute)
     return root, calls
-
-
-def snapshot(root):
-    return {path.relative_to(root).as_posix(): path.read_bytes() for path in root.rglob("*") if path.is_file()}

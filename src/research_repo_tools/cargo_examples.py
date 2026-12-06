@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
+from research_repo_tools._parsed_values import positive_integer
 from research_repo_tools.evidence import _load_json, _object, _string
 from research_repo_tools.measurement import _strings
 from research_repo_tools.process import run_command, run_command_live
@@ -47,12 +48,6 @@ def _names(value: object, context: str, *, nonempty: bool = False) -> tuple[str,
     return values
 
 
-def _budget(value: object, context: str) -> int:
-    if type(value) is not int or value <= 0:
-        raise ValueError(f"{context} must be a positive integer")
-    return value
-
-
 def _literals(value: object, context: str, *, allow_empty: bool = False) -> tuple[str, ...]:
     if not isinstance(value, list) or any(not isinstance(item, str) or "\x00" in item or (not allow_empty and not item) for item in value):
         raise ValueError(f"{context} must be an array of {'possibly empty ' if allow_empty else 'nonempty '}strings without NUL")
@@ -81,7 +76,7 @@ def discover_examples(root: Path, *, package: str | None = None, timeout: int = 
     Empty, ambiguous or malformed inventories fail before building anything.
     Library examples are outside this executable runner's supported inventory.
     """
-    _budget(timeout, "metadata timeout")
+    positive_integer(timeout, "metadata timeout")
     if package is not None:
         _string(package, "Cargo package selection")
     result = run_command("cargo", ["metadata", "--locked", "--no-deps", "--format-version=1"], cwd=root, timeout=timeout)
@@ -139,7 +134,7 @@ def _policy(value: object, timeout: int) -> _Policy:
         tuple(item.encode("utf-8") for item in expected),
         features,
         no_default,
-        _budget(table.get("timeout", timeout), "example timeout"),
+        positive_integer(table.get("timeout", timeout), "example timeout"),
         tuple(item.encode("utf-8") for item in expected_stderr),
     )
 
@@ -205,9 +200,9 @@ def run_examples(root: Path, configuration: str) -> None:
     profile = _string(raw.get("profile", "release"), "Cargo profile")
     include = _names(raw["include"], "included examples", nonempty=True) if "include" in raw else None
     exclude = _names(raw.get("exclude", []), "excluded examples")
-    timeout = _budget(raw.get("timeout", 300), "example timeout")
-    build_timeout = _budget(raw.get("build-timeout", 1800), "build timeout")
-    metadata_timeout = _budget(raw.get("metadata-timeout", 300), "metadata timeout")
+    timeout = positive_integer(raw.get("timeout", 300), "example timeout")
+    build_timeout = positive_integer(raw.get("build-timeout", 1800), "build timeout")
+    metadata_timeout = positive_integer(raw.get("metadata-timeout", 300), "metadata timeout")
     policies = {name: _policy(value, timeout) for name, value in _object(raw.get("examples", {}), "example policies").items()}
     discovered = discover_examples(root, package=package, timeout=metadata_timeout)
     available = {example.name for example in discovered}

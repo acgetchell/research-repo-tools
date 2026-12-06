@@ -1,19 +1,24 @@
 """Configured command checks and reusable executable/package preflights."""
 
 import os
+import platform
 import re
 import sys
 import tempfile
 import tomllib
-from pathlib import Path
+from collections.abc import Callable
+from pathlib import Path, PurePosixPath
 
-from research_repo_tools.evidence import _load_json, _object, _string
-from research_repo_tools.measurement import _strings
+from research_repo_tools.evidence import _load_json, _object, _string, deterministic_json, fingerprint_files, sha256
+from research_repo_tools.files import _validate_distinct_paths, replace_many
+from research_repo_tools.measurement import _strings, resolve_revision
 from research_repo_tools.process import resolve_executable, run_command
-from research_repo_tools.publication import _path
+from research_repo_tools.publication import _inventory, _path
 from research_repo_tools.publication_config import _table
 
 __all__ = ["check_cargo_metadata", "check_cargo_package", "require_executables", "run_checks"]
+
+_RELEASE_TEST_RECEIPTS = {stage: f"target/rrt-release-tests/{stage}.json" for stage in ("ordinary", "slow")}
 
 
 def require_executables(root: Path, names: tuple[str, ...]) -> tuple[Path, ...]:
@@ -29,7 +34,12 @@ def run_checks(root: Path, configuration: str, names: tuple[str, ...] = ()) -> N
     stdout/stderr with a deadline; echo them and fail on a nonzero status or
     absent marker. Explicit binary paths use platform executable discovery.
     """
-    raw = _table(tomllib.loads(_path(root.resolve(), configuration).read_bytes().decode("utf-8")), "validation", {"schema", "checks"}, {"prerequisites"})
+    _, prerequisites, checks = _read_checks(_path(root.resolve(), configuration).read_bytes())
+    _run_selected(root, prerequisites, checks, names)
+
+
+def _read_checks(declaration: bytes):
+    raw = _table(tomllib.loads(declaration.decode("utf-8")), "validation", {"schema", "checks"}, {"prerequisites", "release-tests"})
     if type(raw["schema"]) is not int or raw["schema"] != 1:
         raise ValueError("validation schema must be integer 1")
     if not isinstance(raw["checks"], list) or not raw["checks"]:
@@ -44,10 +54,17 @@ def run_checks(root: Path, configuration: str, names: tuple[str, ...] = ()) -> N
         if type(timeout) is not int or timeout <= 0:
             raise ValueError("check timeout must be a positive integer")
         checks.append((name, command, expected, timeout))
-    available = {check[0] for check in checks}
-    if len(available) != len(checks) or len(set(names)) != len(names) or set(names) - available:
+    if len({check[0] for check in checks}) != len(checks):
         raise ValueError("validation check names must be unique and select known entries")
-    require_executables(root, _strings(raw.get("prerequisites", []), "prerequisites", nonempty=False))
+    prerequisites = _strings(raw.get("prerequisites", []), "prerequisites", nonempty=False)
+    return raw, prerequisites, checks
+
+
+def _run_selected(root, prerequisites, checks, names):
+    available = {check[0] for check in checks}
+    if len(set(names)) != len(names) or set(names) - available:
+        raise ValueError("validation check names must be unique and select known entries")
+    require_executables(root, prerequisites)
     for name, command, expected, timeout in checks:
         if names and name not in names:
             continue
@@ -57,6 +74,129 @@ def run_checks(root: Path, configuration: str, names: tuple[str, ...] = ()) -> N
         for marker in expected:
             if marker not in result.stdout:
                 raise ValueError(f"check {name} is missing expected output marker {marker!r}")
+
+
+def _release_test_policy(raw: dict[str, object]) -> dict[str, object]:
+    return _table(raw.get("release-tests"), "release-tests", {"ordinary", "slow", "inputs", "probes"}, {"environment"})
+
+
+def check_release_test_outputs(root: Path, configuration: str, outputs: tuple[Path, ...], *, checkpoint_entries: tuple[Path, ...] = ()) -> bytes:
+    """Check release writes against protected paths and return the declaration that selected them."""
+    declaration = _path(root, configuration).read_bytes()
+    raw, _, _ = _read_checks(declaration)
+    patterns = _strings(_release_test_policy(raw)["inputs"], "correctness inputs")
+    protected = dict.fromkeys((configuration, *_RELEASE_TEST_RECEIPTS.values(), *_inventory(root, patterns)))
+    _validate_distinct_paths((*outputs, *(_path(root, name) for name in protected)))
+    # The checkpoint directory in outputs already protects existing inputs beneath it.
+    # Its future journal entries can also enter the inventory through a glob.
+    for path in (*outputs, *checkpoint_entries):
+        name = PurePosixPath(path.relative_to(root).as_posix())
+        if any(name.full_match(pattern, case_sensitive=False) for pattern in patterns):
+            raise ValueError(f"release output matches a correctness input pattern: {name}")
+    return declaration
+
+
+def release_tests(root: Path, configuration: str, stage: str, *, reuse: bool = True) -> Callable[[], None]:
+    """Run or reuse the selected suites and return a verifier for their tested inputs."""
+    verify, _ = _passed_release_tests(root, configuration, stage, reuse=reuse)
+    return verify
+
+
+def _correctness_observer(root: Path, configuration: str, declaration: bytes, policy: dict[str, object]) -> Callable[[], dict[str, object]]:
+    """Capture the identity used by both acquisition and offline promotion."""
+    inputs = _strings(policy["inputs"], "correctness inputs")
+    # A future receipt can match a glob even before the first run creates it.
+    if any(PurePosixPath(name).full_match(pattern, case_sensitive=False) for name in _RELEASE_TEST_RECEIPTS.values() for pattern in inputs):
+        raise ValueError("correctness inputs must exclude the release-test receipt paths")
+    variables = _strings(policy.get("environment", []), "correctness environment", nonempty=False)
+    if not isinstance(policy["probes"], list) or not policy["probes"]:
+        raise ValueError("release-tests requires version probes for the selected toolchain")
+    probes = [_strings(command, "tool version probe") for command in policy["probes"]]
+
+    def identity() -> dict[str, object]:
+        if _path(root, configuration).read_bytes() != declaration:
+            raise ValueError("correctness declaration changed during validation")
+        files = _inventory(root, inputs)
+        _validate_distinct_paths((*(root / name for name in _RELEASE_TEST_RECEIPTS.values()), *(root / name for name in files)))
+        versions = [run_command(cmd[0], cmd[1:], cwd=root, timeout=30) for cmd in probes]
+        if any(not (v.stdout + v.stderr).strip() for v in versions):
+            raise ValueError("tool version probe returned no output")
+        observed = {
+            "schema": "research-repo-tools/release-tests/v2",
+            "revision": resolve_revision(root, "HEAD"),
+            "configuration": sha256(declaration),
+            "inputs": fingerprint_files(root, tuple(map(Path, files))),
+            "execute_bits": [(name, bits) for name in files if os.name != "nt" and (bits := (root / name).stat().st_mode & 0o111)],
+            "platform": [sys.platform, platform.machine()],
+            "environment": sha256(deterministic_json({key: os.environ.get(key) for key in variables})),
+            "tools": [[p, v.stdout, v.stderr] for p, v in zip(probes, versions, strict=True)],
+        }
+        if _path(root, configuration).read_bytes() != declaration:
+            raise ValueError("correctness declaration changed during validation")
+        if _inventory(root, inputs) != files:
+            raise ValueError("correctness input inventory changed during validation")
+        return observed
+
+    return identity
+
+
+def verify_acquired_correctness(root: Path, configuration: str, expected: str) -> None:
+    """Reject stale evidence without running any correctness suites or measurements."""
+    declaration = _path(root, configuration).read_bytes()
+    raw, _, _ = _read_checks(declaration)
+    observe = _correctness_observer(root, configuration, declaration, _release_test_policy(raw))
+    if _passed_identity(observe(), "slow") != expected:
+        raise ValueError("retained measurements do not match the current release correctness inputs")
+
+
+def _passed_identity(candidate: dict[str, object], stage: str) -> str:
+    return sha256(deterministic_json({**candidate, "passed-through": stage}))
+
+
+def _passed_release_tests(root: Path, configuration: str, stage: str, *, reuse: bool = True) -> tuple[Callable[[], None], str]:
+    """Return a freshness check and the identity of the checks passed before acquisition."""
+    from research_repo_tools.performance_release import _scratch
+
+    root = root.resolve(strict=True)
+    if stage not in ("ordinary", "slow"):
+        raise ValueError("select ordinary or slow release tests")
+    config_path = _path(root, configuration)
+    receipts = {suite: _scratch(root, name) for suite, name in _RELEASE_TEST_RECEIPTS.items()}
+    _validate_distinct_paths((config_path, *receipts.values()))
+    declaration = config_path.read_bytes()
+    raw, prerequisites, checks = _read_checks(declaration)
+    policy = _release_test_policy(raw)
+    suites = {name: _strings(policy[name], name) for name in ("ordinary", "slow")}
+    inventory = (*suites["ordinary"], *suites["slow"])
+    if len(set(inventory)) != len(inventory) or sorted(inventory) != sorted(check[0] for check in checks):
+        raise ValueError("ordinary and slow must partition the declared correctness checks exactly once")
+    identity = _correctness_observer(root, configuration, declaration, policy)
+    for suite, receipt in receipts.items():
+        if receipt.exists():
+            prior = _object(_load_json(receipt.read_bytes(), str(receipt)), "release-test receipt")
+            if prior.get("schema") not in ("research-repo-tools/release-tests/v1", "research-repo-tools/release-tests/v2") or prior.get("suite") != suite:
+                raise ValueError(f"release-test receipt path contains unrelated data: {receipt}")
+
+    candidate = identity()
+
+    def verify() -> None:
+        if identity() != candidate:
+            raise ValueError("correctness inputs changed since release validation")
+
+    for suite in suites:
+        receipt = receipts[suite]
+        expected = deterministic_json({**candidate, "suite": suite, "checks": [check for check in checks if check[0] in suites[suite]]})
+        if (reuse or suite != stage) and receipt.exists() and receipt.read_bytes() == expected:
+            print(f"Reusing passed {suite} checks for the prepared source.")
+        else:
+            receipt.unlink(missing_ok=True)
+            print(f"Running {suite} checks: {', '.join(suites[suite])}", flush=True)
+            _run_selected(root, prerequisites, checks, suites[suite])
+            replace_many({receipt: expected}, verify=verify)
+        if suite == stage:
+            break
+    verify()
+    return verify, _passed_identity(candidate, stage)
 
 
 def check_cargo_metadata(root: Path, *, package: str | None = None) -> None:

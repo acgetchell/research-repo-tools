@@ -55,11 +55,14 @@ class PerformanceRelease:
     order: ReleaseOrder = "published"
     current: str | None = None
     baseline: str | None = None
+    correctness: str | None = None
 
     def __post_init__(self) -> None:
         _repository(self.repository)
         for name in ("measurement", "report", "publication", "preparation", "payload", "manifest"):
             _publication_name(getattr(self, name))
+        if self.correctness is not None:
+            _publication_name(self.correctness)
         if self.mode not in ("infer-release", "explicit", "current-vs-latest") or self.order not in ("published", "version"):
             raise ValueError("invalid performance release mode/order")
         if self.mode == "explicit":
@@ -67,11 +70,30 @@ class PerformanceRelease:
         elif self.current is not None or self.baseline is not None:
             raise ValueError("current/baseline require explicit mode")
 
-    def verify_paths(self, root: Path) -> None:
+    def verify_paths(self, root: Path, *, configuration: str | None = None, checkpoint: str | None = None) -> None:
         """Reject aliases even when settings were constructed through Python."""
-        _validate_distinct_paths(
-            tuple(_path(root, getattr(self, field)) for field in ("measurement", "report", "publication", "preparation", "payload", "manifest"))
-        )
+        names = (configuration, self.measurement, self.report, self.publication, self.correctness, self.preparation, self.payload, self.manifest)
+        paths = [_path(root, name) for name in names if name is not None]
+        if self.correctness is not None:
+            from research_repo_tools.validation import _RELEASE_TEST_RECEIPTS
+
+            paths.extend(_path(root, name) for name in _RELEASE_TEST_RECEIPTS.values())
+            if checkpoint is not None:
+                paths.append(_path(root, checkpoint, directory=True))
+        _validate_distinct_paths(paths)
+        if self.correctness is not None:
+            from research_repo_tools.validation import check_release_test_outputs
+
+            writes: tuple[str, ...] = (self.preparation, self.payload, self.manifest)
+            entries = ()
+            if checkpoint is not None:
+                from research_repo_tools.measurement_checkpoints import _checkpoint_entries
+
+                writes += (checkpoint,)
+                plan = load_measurement(root, self.measurement)
+                if isinstance(plan, SuiteMeasurementPlan):
+                    entries = tuple(root / checkpoint / name for name in _checkpoint_entries(plan._checkpoint_units(), events=plan.schedule is not None))
+            check_release_test_outputs(root, self.correctness, tuple(root / name for name in writes), checkpoint_entries=entries)
 
 
 def load_performance_release(root: Path, configuration: str) -> PerformanceRelease:
@@ -81,7 +103,7 @@ def load_performance_release(root: Path, configuration: str) -> PerformanceRelea
         tomllib.loads(_path(root, configuration).read_bytes().decode("utf-8")),
         "performance release",
         {"schema", "repository", "measurement", "report", "publication", "preparation", "payload", "manifest"},
-        {"mode", "order", "current", "baseline"},
+        {"mode", "order", "current", "baseline", "correctness"},
     )
     schema = raw.pop("schema")
     if type(schema) is not int or schema != 1:
@@ -100,13 +122,9 @@ def load_performance_release(root: Path, configuration: str) -> PerformanceRelea
         order=cast(ReleaseOrder, values.get("order", "published")),
         current=values.get("current"),
         baseline=values.get("baseline"),
+        correctness=values.get("correctness"),
     )
-    _validate_distinct_paths(
-        tuple(
-            _path(root, name)
-            for name in (configuration, result.measurement, result.report, result.publication, result.preparation, result.payload, result.manifest)
-        )
-    )
+    result.verify_paths(root, configuration=configuration)
     return result
 
 
@@ -127,7 +145,7 @@ def select_measurement_pair(
     measurement = load_measurement(root, configuration)
     package_tag = "v" + read_package_info(root).version
     if isinstance(measurement, SuiteMeasurementPlan) and measurement.benchmark_series is not None:
-        if not repository or mode != "infer-release" or order != "version" or current is not None:
+        if repository in (None, "") or mode != "infer-release" or order != "version" or current is not None:
             raise ValueError("series selection requires a repository, infer-release mode and numeric version order")
         selection = select_series(root, configuration, measurement, package_tag, _series_reader(repository))
         if isinstance(selection, SeriesBaseline) != (measurement.schedule is None):
@@ -332,6 +350,7 @@ def prepare_performance(
         check_release_dependencies(root, packages=dependencies)
     if isinstance(settings, str):
         settings = load_performance_release(root, settings)
+    settings.verify_paths(root, checkpoint=checkpoint)
     if release_intent or owner is not None or checkpoint is not None:
         existing = [_path(root, name) for name in (settings.payload, settings.manifest)]
         existing.append(_acquisition_owner(root, settings, owner))
@@ -342,7 +361,6 @@ def prepare_performance(
     if fetch_tags and not allow_git_mutations:
         raise ValueError("fetching tags requires --allow-git-mutations; omit --fetch-tags to use reviewed local tags")
     destination = _scratch(root, settings.preparation)
-    settings.verify_paths(root)
     if destination.exists():
         parse_preparation(destination.read_bytes())
     if fetch_tags:
@@ -377,13 +395,15 @@ def prepare_performance(
 def load_readme_plan(root: Path, settings: PerformanceRelease, *, identities: Mapping[str, tuple[str, str]] | None = None) -> PublicationPlan:
     """Plan only README/figure publication from retained evidence; never acquire it."""
     root = root.resolve(strict=True)
-    if identities is not None:
-        return _load_publication(root, settings.publication, identities=identities, require_all_phases=True)
-    record = load_preparation(root, settings)
+    record = None if identities is not None else load_preparation(root, settings)
+    expected = record.identities if record is not None else identities
+    plan = _load_publication(root, settings.publication, identities=expected, require_all_phases=True)
+    plan = _protect_publication(root, settings.correctness, plan)
+    if record is None:
+        return plan
     original = _path(root, settings.preparation).read_bytes()
     if parse_preparation(original) != record:
         raise ValueError("preparation changed while planning README publication")
-    plan = _load_publication(root, settings.publication, identities=record.identities, require_all_phases=True)
     _validate_distinct_paths(tuple(_path(root, name) for name in (settings.preparation, settings.measurement, *(name for name, _ in plan.outputs))))
     originals = dict(plan.originals)
     for name, value in ((settings.preparation, original), (settings.measurement, _path(root, settings.measurement).read_bytes())):
@@ -396,6 +416,40 @@ def load_readme_plan(root: Path, settings: PerformanceRelease, *, identities: Ma
         originals=tuple(originals.items()),
         preparation_checks=(*plan.preparation_checks, settings.preparation),
     )
+
+
+def _protect_publication(root: Path, correctness: str | None, plan: PublicationPlan, *, evidence_files: tuple[str, str] | None = None) -> PublicationPlan:
+    """Protect correctness inputs and bind report promotion to the checks recorded at acquisition."""
+    originals = dict(plan.originals)
+    if correctness is not None:
+        from research_repo_tools.validation import check_release_test_outputs
+
+        declaration = check_release_test_outputs(root, correctness, tuple(_path(root, name) for name, _ in plan.outputs))
+        if originals.setdefault(correctness, declaration) != declaration:
+            raise ValueError("correctness declaration changed while planning publication")
+        plan = replace(plan, originals=tuple(originals.items()))
+    if evidence_files is not None:
+        from research_repo_tools.evidence import parse_evidence
+        from research_repo_tools.validation import verify_acquired_correctness
+
+        payload, manifest = (originals[name] for name in evidence_files)
+        if payload is None or manifest is None:
+            raise ValueError("release promotion requires the retained payload and manifest")
+        identity = parse_evidence(payload, manifest).correctness_sha256
+        if (correctness is None) != (identity is None):
+            raise ValueError("release correctness declaration and retained measurement evidence must both identify the acquisition gates")
+        if correctness is not None and identity is not None:
+            verify_acquired_correctness(root, correctness, identity)
+            plan = replace(plan, correctness_check=(correctness, identity))
+    return plan
+
+
+def _release_report_plan(root: Path, settings: PerformanceRelease) -> PublicationPlan:
+    """Plan offline promotion of the declared raw evidence with the release's output protections."""
+    from research_repo_tools.performance_reports import load_report_plan
+
+    plan = load_report_plan(root, settings.report, payload=settings.payload, manifest=settings.manifest)
+    return _protect_publication(root, settings.correctness, plan, evidence_files=(settings.payload, settings.manifest))
 
 
 def measure_release(
@@ -426,7 +480,6 @@ def measure_release(
     with selections from standalone controller configuration.
     """
     from research_repo_tools.performance_acquisition import measure_and_retain
-    from research_repo_tools.performance_reports import load_report_plan
     from research_repo_tools.publication import publish_publication
 
     root = root.resolve(strict=True)
@@ -436,6 +489,7 @@ def measure_release(
         check_release_dependencies(root, packages=dependencies)
     if isinstance(settings, str):
         settings = load_performance_release(root, settings)
+    settings.verify_paths(root, checkpoint=checkpoint)
     if release_intent or owner is not None:
         owner = _acquisition_owner(root, settings, owner)
     if owner is not None:
@@ -464,6 +518,22 @@ def measure_release(
     record = load_preparation(root, settings)
     if isinstance(record.pair, (SeriesPair, SeriesBaseline)) and owner is None:
         raise ValueError("series release acquisition requires an external --owner handoff")
+    verify_correctness = None
+    correctness_sha256 = None
+    if settings.correctness is not None:
+        from research_repo_tools.validation import _passed_release_tests
+
+        if not record.working_tree:
+            from research_repo_tools.release_assets import _require_local_checkout
+
+            _require_local_checkout(root, record.current_revision)
+        verify_correctness, correctness_sha256 = _passed_release_tests(root, settings.correctness, "slow")
+
+    def verify() -> None:
+        record.verify(root)
+        if verify_correctness is not None:
+            verify_correctness()
+
     reporter = ProgressReporter() if progress is None else progress
     measure_and_retain(
         root,
@@ -473,11 +543,12 @@ def measure_release(
         manifest=settings.manifest,
         working_tree=record.working_tree,
         allow_git_mutations=allow_git_mutations,
-        verify=lambda: record.verify(root),
+        verify=verify,
         checkpoint=checkpoint,
+        correctness_sha256=correctness_sha256,
         resume=resume,
         progress=reporter,
-        **({"read_release": _series_reader(settings.repository)} if isinstance(record.pair, (SeriesPair, SeriesBaseline)) else {}),
+        read_release=_series_reader(settings.repository) if isinstance(record.pair, (SeriesPair, SeriesBaseline)) else None,
     )
     if before_promotion is not None:
         before_promotion()
@@ -486,8 +557,9 @@ def measure_release(
             from research_repo_tools.candidate_handoff import capture_candidate_handoff
 
             plan, _, _ = capture_candidate_handoff(root, settings, owner)
-            return publish_publication(plan)
-        return publish_publication(load_report_plan(root, settings.report, payload=settings.payload, manifest=settings.manifest))
+        else:
+            plan = _release_report_plan(root, settings)
+        return publish_publication(plan)
 
 
 def _series_reader(repository: str) -> Callable[[str], object]:

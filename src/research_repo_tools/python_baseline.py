@@ -14,6 +14,7 @@ from packaging.version import Version
 
 from research_repo_tools.config import _table
 from research_repo_tools.python_resolution import group_names
+from research_repo_tools.toml_source import uv_settings
 
 DEVELOPMENT_PYTHON = "3.15"
 PACKAGE = "research-repo-tools"
@@ -125,7 +126,7 @@ def check_minimum(root: Path, document: dict[str, Any] | None = None) -> None:
 def baseline() -> PythonBaseline:
     """Read runtime support from installed distribution metadata, never a checkout."""
     requires = metadata(PACKAGE).get("Requires-Python")
-    if not requires:
+    if requires in (None, ""):
         raise ValueError("installed shared package has no Requires-Python metadata")
     return PythonBaseline(requires, DEVELOPMENT_PYTHON, version(PACKAGE))
 
@@ -157,7 +158,7 @@ def package_groups(document: dict[str, Any]) -> dict[str, list[Requirement]]:
         raise ValueError("shared Python inheritance requires an exact research-repo-tools pin in a dependency group")
     for requirements in result.values():
         for item in requirements:
-            if item.url or item.marker or len(item.specifier) != 1 or next(iter(item.specifier)).operator != "==" or "*" in str(item.specifier):
+            if item.url is not None or item.marker or len(item.specifier) != 1 or next(iter(item.specifier)).operator != "==" or "*" in str(item.specifier):
                 raise ValueError("shared Python inheritance requires unmarked exact package pins in dependency groups")
     from research_repo_tools.dependency_provenance import validate_development_source
 
@@ -176,7 +177,7 @@ def drift(root: Path, document: dict[str, Any] | None = None) -> tuple[str, ...]
     selector = root / ".python-version"
     if not selector.is_file() or selector.read_text(encoding="utf-8").strip() != authority.selected:
         problems.append(f".python-version must mirror shared development Python {authority.selected}")
-    uv = document.get("tool", {}).get("uv", {})
+    uv = uv_settings(document)
     problems.extend(target_problems(document, authority.selected))
     if uv.get("package") is not False:
         constraints = _table(uv.get("dependency-groups", {}), "tool.uv.dependency-groups")

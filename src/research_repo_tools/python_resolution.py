@@ -15,7 +15,7 @@ from packaging.utils import canonicalize_name
 from packaging.version import Version
 
 from research_repo_tools.config import _table
-from research_repo_tools.toml_source import string_literal
+from research_repo_tools.toml_source import string_literal, uv_settings
 
 # Other uv resolver/build/authentication settings are read from the selected
 # project's configuration by --directory/--project. These project metadata
@@ -52,21 +52,44 @@ def _literal(value: object) -> str:
 
 def validate_git_sources(document: dict[str, object]) -> None:
     """Reject moving or ambiguous Git sources before any project or workspace update."""
-    from research_repo_tools.dependency_provenance import validate_development_source
+    from research_repo_tools.dependency_provenance import _git, _source
+    from research_repo_tools.dependency_sources import relative_directory
 
-    uv = _table(_table(document.get("tool", {}), "tool").get("uv", {}), "tool.uv")
+    uv = uv_settings(document)
     for name, entries in _table(uv.get("sources", {}), "tool.uv.sources").items():
         if any(isinstance(entry, dict) and "git" in entry for entry in (entries if isinstance(entries, list) else [entries])):
             try:
-                validate_development_source(document, canonicalize_name(name))
+                source = _source(document, canonicalize_name(name))
+                if isinstance(source, dict) and "subdirectory" in source:
+                    source = source.copy()
+                    relative_directory(source.pop("subdirectory"))
+                _git(source)
             except ValueError as error:
                 raise ValueError(f"unsupported tool.uv.sources.{name}: {error}") from error
 
 
-def policy(text: str, root: Path) -> dict[str, object]:
+def constraint_requirements(uv: Mapping[str, object], field: str) -> list[str]:
+    """Read the requirement strings without altering uv's artifact hash constraints."""
+    entries = uv.get(field, [])
+    if not isinstance(entries, list):
+        raise ValueError(f"tool.uv.{field} must be a requirement array")
+    requirements = []
+    for entry in entries:
+        if field == "build-constraint-dependencies" and isinstance(entry, dict):
+            hashes = entry.get("hashes")
+            if not isinstance(hashes, list) or not all(isinstance(digest, str) for digest in hashes):
+                raise ValueError(f"tool.uv.{field} tables require a hashes array of strings")
+            entry = entry.get("requirement")
+        if not isinstance(entry, str):
+            raise ValueError(f"tool.uv.{field} contains an invalid requirement entry")
+        requirements.append(entry)
+    return requirements
+
+
+def policy(text: str, root: Path, *, repository: Path | None = None) -> dict[str, object]:
     """Validate sources before writes; retain index and fixed-source identity."""
     data = tomllib.loads(text)
-    uv = _table(_table(data.get("tool", {}), "tool").get("uv", {}), "tool.uv")
+    uv = uv_settings(data)
     for name in ("workspace", "conflicts", "dev-dependencies"):
         if uv.get(name):
             raise ValueError(f"Python pin updates do not support tool.uv.{name}; update this project explicitly with uv")
@@ -104,21 +127,18 @@ def policy(text: str, root: Path) -> dict[str, object]:
             # temporary script. URLs (including embedded auth) remain intact.
             if not urlsplit(url).scheme or Path(url).is_absolute():
                 entry["url"] = (root / url).resolve().as_uri()
-    for name in ("constraint-dependencies", "override-dependencies", "build-constraint-dependencies"):
-        entries = result.get(name, [])
-        if not isinstance(entries, list):
-            raise ValueError(f"tool.uv.{name} must be an array")
-        for entry in entries:
-            if not isinstance(entry, str):
-                raise ValueError(f"unsupported tool.uv.{name}: pin updates require requirement strings")
-            require_registry_requirement(entry)
+    from research_repo_tools import dependency_inventory
+
+    dependency_inventory.requirement_fields(data, independent=True)
+    project = root.resolve()
+    dependency_inventory.check_uv_configuration(project, repository.resolve() if repository is not None else project, data, independent=True)
     return result
 
 
 def fixed_source_names(text: str) -> set[str]:
     """Collect packages with any Git, path, URL, or workspace source instead of an upgrade index."""
     data = tomllib.loads(text)
-    uv = _table(_table(data.get("tool", {}), "tool").get("uv", {}), "tool.uv")
+    uv = uv_settings(data)
     sources = _table(uv.get("sources", {}), "tool.uv.sources")
     return {
         canonicalize_name(name)
@@ -142,7 +162,7 @@ def group_names(groups: Mapping[str, object]) -> dict[str, str]:
 def group_constraints(text: str) -> dict[str, str]:
     """Retain per-group Python support when flattening the dev include closure."""
     data = tomllib.loads(text)
-    uv = _table(_table(data.get("tool", {}), "tool").get("uv", {}), "tool.uv")
+    uv = uv_settings(data)
     groups = _table(uv.get("dependency-groups", {}), "tool.uv.dependency-groups")
     result = {}
     for group, name in group_names(groups).items():

@@ -31,6 +31,7 @@ __all__ = [
 ]
 
 _SCHEMA = "research-repo-tools/evidence/v1"
+_GATED_SCHEMA = "research-repo-tools/evidence/v2"
 
 
 def _string(value: object, context: str) -> str:
@@ -218,11 +219,14 @@ class Evidence:
     payload: bytes
     payload_schema: str
     sources: tuple[tuple[str, Provenance], ...]
+    correctness_sha256: str | None = None
     _original_manifest: bytes | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         sha256(self.payload)
         _string(self.payload_schema, "payload schema")
+        if self.correctness_sha256 is not None:
+            _digest(self.correctness_sha256, "correctness_sha256")
         sources = tuple((name, source) for name, source in self.sources)
         if not sources or len(dict(sources)) != len(sources):
             raise ValueError("evidence requires unique named sources")
@@ -243,7 +247,8 @@ def serialize_evidence(evidence: Evidence) -> tuple[bytes, bytes]:
     }
     return evidence.payload, deterministic_json(
         {
-            "schema": _SCHEMA,
+            "schema": _SCHEMA if evidence.correctness_sha256 is None else _GATED_SCHEMA,
+            **({"correctness_sha256": evidence.correctness_sha256} if evidence.correctness_sha256 is not None else {}),
             "payload_schema": evidence.payload_schema,
             "payload_sha256": sha256(evidence.payload),
             "sources": sources,
@@ -255,9 +260,15 @@ def parse_evidence(payload: bytes, manifest: bytes) -> Evidence:
     """Validate the versioned sidecar and exact payload hash before returning."""
     if not isinstance(manifest, bytes):
         raise TypeError("evidence manifest must be bytes")
-    document = _object(_load_json(manifest, "evidence manifest"), "evidence manifest", {"schema", "payload_schema", "payload_sha256", "sources"})
-    if document["schema"] != _SCHEMA:
-        raise ValueError(f"unsupported evidence schema: {document['schema']!r}")
+    document = _object(_load_json(manifest, "evidence manifest"), "evidence manifest")
+    schema = document.get("schema")
+    fields = {"schema", "payload_schema", "payload_sha256", "sources"}
+    if schema == _GATED_SCHEMA:
+        fields.add("correctness_sha256")
+    elif schema != _SCHEMA:
+        raise ValueError(f"unsupported evidence schema: {schema!r}")
+    _object(document, "evidence manifest", fields)
+    correctness = _digest(document["correctness_sha256"], "correctness_sha256") if schema == _GATED_SCHEMA else None
     verify_sha256(payload, _digest(document["payload_sha256"], "payload_sha256"))
     sources = []
     for name, raw in _object(document["sources"], "sources").items():
@@ -274,7 +285,7 @@ def parse_evidence(payload: bytes, manifest: bytes) -> Evidence:
                 ),
             )
         )
-    result = Evidence(payload, _string(document["payload_schema"], "payload_schema"), tuple(sources))
+    result = Evidence(payload, _string(document["payload_schema"], "payload_schema"), tuple(sources), correctness)
     object.__setattr__(result, "_original_manifest", manifest)
     return result
 
@@ -312,7 +323,7 @@ def publish_evidence(
     for (path, data), resolved in zip(writes, paths, strict=True):
         if any(_paths_alias(resolved, protected) for protected in protected_paths) and path.exists() and path.read_bytes() != data:
             raise ValueError(f"immutable evidence already exists with different bytes: {path}")
-    replace_many(dict(writes), **({"verify": verify} if verify is not None else {}))
+    replace_many(dict(writes), verify=verify)
 
 
 def fingerprint_files(root: Path, paths: Iterable[Path]) -> str:

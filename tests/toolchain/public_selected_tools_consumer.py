@@ -392,7 +392,7 @@ def cargo_workflow_fixture(arguments):
         assert arguments[:4] == ["run", "--locked", "--no-sync", "research-repo-tools"]
         request = arguments[4:]
     fixture = SelectedTools(root, workflow_manifest=root / os.environ["FIXTURE_CARGO_MANIFEST"])
-    fixture.fail = "publish" if os.environ.get("FIXTURE_UPLOAD_TIMEOUT") else None
+    fixture.fail = "publish" if os.environ.get("FIXTURE_UPLOAD_TIMEOUT", "") else None
     sha = "a" * 40
     retained_crate = b"fixture crate bytes"
     checksum = hashlib.sha256(retained_crate).hexdigest()

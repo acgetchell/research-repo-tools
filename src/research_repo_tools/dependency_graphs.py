@@ -34,7 +34,7 @@ from research_repo_tools.dependency_sources import (
     verify_source,
 )
 from research_repo_tools.evidence import _load_json
-from research_repo_tools.toml_source import inherits_workspace
+from research_repo_tools.toml_source import inherits_workspace, uv_settings
 
 PYPI = "https://pypi.org/simple"
 CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
@@ -70,8 +70,10 @@ def _records(value: object, context: str) -> tuple[dict[str, object], ...]:
 
 
 def _requirements(document: dict[str, object]) -> Iterator[Requirement]:
+    from research_repo_tools.python_resolution import constraint_requirements
+
     project = table(document.get("project", {}), "project")
-    uv = table(table(document.get("tool", {}), "tool").get("uv", {}), "uv")
+    uv = uv_settings(document)
     groups = table(document.get("dependency-groups", {}), "dependency-groups")
     optional = table(project.get("optional-dependencies", {}), "optional-dependencies")
     arrays = [
@@ -80,7 +82,8 @@ def _requirements(document: dict[str, object]) -> Iterator[Requirement]:
         *optional.values(),
         table(document.get("build-system", {}), "build-system").get("requires", []),
     ]
-    arrays.extend(uv.get(key, []) for key in ("dev-dependencies", "constraint-dependencies", "override-dependencies", "build-constraint-dependencies"))
+    arrays.append(uv.get("dev-dependencies", []))
+    arrays.extend(constraint_requirements(uv, key) for key in ("constraint-dependencies", "override-dependencies", "build-constraint-dependencies"))
     for entries in arrays:
         if not isinstance(entries, list):
             raise ValueError("Python dependency declarations must be arrays")
@@ -222,11 +225,7 @@ def inspect_project(checkout: Path, project: DependencyProject, *, release: bool
         name = package_name(project.ecosystem, string(data.get("name"), "owned package name"))
         pin = RegistryRelease(project.ecosystem, name, string(version, "owned package version"))
         if owned:
-            private = (
-                data.get("publish") is False
-                if project.ecosystem == "cargo"
-                else table(table(documents[path].get("tool", {}), "tool").get("uv", {}), "uv").get("package") is False
-            )
+            private = data.get("publish") is False if project.ecosystem == "cargo" else uv_settings(documents[path]).get("package") is False
             if not private:
                 raise ValueError(
                     "separately published workspace members require registry dependencies and upstream-first publication; only one published package is release-owned"
@@ -243,12 +242,12 @@ def inspect_project(checkout: Path, project: DependencyProject, *, release: bool
     mapped_packages: set[str] = set()
     for manifest, document in documents.items():
         if project.ecosystem == "python":
-            uv = table(table(document.get("tool", {}), "tool").get("uv", {}), "uv")
+            uv = uv_settings(document)
             if set(uv) & {"index-url", "extra-index-url", "find-links", "no-index", "dependency-metadata", "override-dependency-metadata"}:
                 raise ValueError("Python release proof does not support implicit indexes or metadata overrides")
             declared_indexes.update(_index_declarations(uv, project))
             for requirement in _requirements(document):
-                if requirement.url and release:
+                if requirement.url is not None and release:
                     raise ValueError("Python release dependency declarations cannot use direct URLs, Git or paths")
             source_names = set()
             for name, raw in table(uv.get("sources", {}), "uv sources").items():
@@ -378,7 +377,7 @@ def _resolve_cargo(*, cwd: Path, environment: dict[str, str], checkouts: tuple[P
         try:
             rustup = resolve_executable("rustup", cwd=cwd, env=environment)
         except ExecutableNotFoundError as error:
-            if environment.get("RUSTUP_TOOLCHAIN") or environment.get("RUSTUP_HOME"):
+            if environment.get("RUSTUP_TOOLCHAIN", "") or environment.get("RUSTUP_HOME", ""):
                 raise ValueError("cannot verify the selected Rust toolchain without rustup") from error
             return cargo
     # Package managers can wrap Cargo and rustup in distinct launchers. Different

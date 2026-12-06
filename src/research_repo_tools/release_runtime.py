@@ -3,7 +3,7 @@
 import os
 import sys
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -36,7 +36,7 @@ def _prepare(settings: Config, checkout: Path) -> tuple[dict[str, str], Path]:
         raise ValueError("RESEARCH_REPO_TOOLS_HOME must be outside the observed checkout")
     env, managed = runtime._managed_environment()
     for name in ("UV_PYTHON_INSTALL_DIR", "CARGO_HOME", "RUSTUP_HOME"):
-        if env.get(name) and not _external(Path(env[name]), checkout):
+        if env.get(name, "") and not _external(Path(env[name]), checkout):
             raise ValueError(f"{name} must be an absolute managed location outside the observed checkout")
     if any(not _external(path, checkout) for path in managed):
         raise ValueError("managed executable directories must be outside the observed checkout")
@@ -76,7 +76,7 @@ def _prepare(settings: Config, checkout: Path) -> tuple[dict[str, str], Path]:
 @contextmanager
 def isolated_release_runtime(
     settings: Config, *, checkout: Path | None = None, policy: RuntimePolicy | None = None, artifacts: Path | None = None
-) -> Iterator[None]:
+) -> Generator[None]:
     """Scope managed tool selection around a single-threaded release entry point.
 
     Call from Python -I launched in a trusted installed environment outside the

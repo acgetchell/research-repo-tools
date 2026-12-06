@@ -172,7 +172,7 @@ Update launchers synchronize only `tooling` and retain installed consumer
 dependencies, so they can start before a native consumer is ready to rebuild.
 
 `just update-python-dependencies` advances simple exact registry pins in every
-dependency group of the main project, including `build`, `audit`, and groups
+dependency group of the main project, workspace members and declared independent projects, including `build`, `audit`, and groups
 included by `dev`. It resolves them together, writes each pin back to its declaring
 group, and synchronizes `dev`, even with `default-groups = []`. Use standalone
 array assignments for groups the updater edits, such as `dev = ["ruff==0.16.9"]`
@@ -182,19 +182,25 @@ the update advances both declarations together. The final sync runs
 with checked managed tools so native Python builds can find Rust. To advance the shared package pin
 in `tooling`, opt in to [automatic supplier adoption](#automatically-adopting-a-published-supplier).
 
-For a uv workspace with `inherit-rust = true` and supplier discovery disabled, the ordinary update
-resolves root group pins against the shared lock and every member's constraints. Workspace members keep their
-declared requirements. The installed shared package supplies the Rust channel. If the root environment
+A uv workspace resolves eligible root and member group pins together against its shared lock. Runtime compatibility ranges
+and optional consumer profiles retain their declared constraints. With `inherit-rust = true` and supplier discovery disabled,
+the installed shared package supplies the Rust channel. If the root environment
 does not include it, the updater synchronizes the root with a member that declares the supplier as a
 dependency, in a dependency group, or in an extra. Unrelated workspace members stay outside that sync.
 When groups conflict, uv checks which supplier scope can be installed alongside `dev`. For an editable
 workspace supplier the updater reads the compiler from that member's `rust-toolchain.toml`.
-Git sources in root and member manifests must select an exact commit.
+Git sources in root and member manifests must select an exact commit. For direct Git requirements in a workspace,
+use `name @ git+https://host/repository.git@<full-lowercase-commit>`. A branch, tag or bare `.git` URL can move
+between updates. The updater checks these references before changing a manifest or lockfile, including requirements
+in optional profiles, dependency groups, resolver metadata and build dependencies. Use literal direct URLs so the updater
+can check the source before uv expands environment variables. The same check covers the nearest `uv.toml` or `[tool.uv]` configuration inherited from a parent directory.
 
 Candidate resolution retains named uv indexes, marker-split
 package source mappings, explicit-index isolation, overrides, constraints, build
-constraints and supported native resolver/build/authentication settings. Current
-managed versions are lower bounds, including when an override selects a version.
+constraints and supported native resolver/build/authentication settings. The updater retains artifact hashes declared
+on build constraints through resolution and synchronization. The inventory reports these constraints against the
+isolated build, which can use a different version from the project lock. Current managed versions are lower bounds,
+including when an override selects a version.
 Runtime pins and group inclusion relationships remain consumer-owned. Named-index
 credentials continue to use uv's environment/keyring configuration; they are not
 converted into requirements or printed by the updater. Relative local index
@@ -203,10 +209,11 @@ URLs and `find-links` remain relative to the consumer project.
 Pin discovery supports registry requirements and named-index sources with
 optional platform markers. Absolute local wheel/sdist source files are also
 retained for isolated artifact evaluation; their fixed pins are not upgrade
-targets. Exact development Git sources use the same declaration accepted during
-adoption: one uncredentialed HTTPS repository URL and a full lowercase
-40-character `rev`, with no branch, tag, marker, group or extra scope. These
-packages retain their version requirements, extras and exact repository/commit
+targets. Exact development Git sources require an uncredentialed HTTPS repository
+URL and a full lowercase 40-character `rev`. A package below the repository root
+can also specify a normalized, relative POSIX `subdirectory`. Branches, tags,
+markers, groups and extra scopes are unsupported. These packages retain their
+version requirements, extras, repository, commit and package directory
 through candidate resolution, full-lock refresh and synchronization, including
 when inherited through `tooling`. They are not registry upgrade targets, even
 when the registry has the same version. Development Git pins remain prohibited
@@ -311,9 +318,26 @@ requires a published version. Keep the source policy under the release
 controller's trust boundary, and preserve independently supplied release
 assertions and the existing provenance gates.
 
+### Reading the aggregate update report
+
+After all Python locks and environments succeed, the report lists each manifest path, field, requirement and
+selected lock versions, including inactive platform branches. Use the entries for a package across groups, extras,
+`tool.uv` constraints and overrides to find its controlling declarations. Included groups name their declaration site.
+An isolated build backend has its own requirement. An exact backend matching a `build` group pin advances with it.
+Other backend constraints apply during isolated builds. In RRT itself, the update also advances the exact tool versions
+in the published `python-tools` profile. Consumers inheriting that profile take its versions from their installed supplier.
+
+The narrow `deps update-python` command updates simple exact registry pins declared directly in `dev`.
+The recipe uses `--all-projects` to apply the broader inventory and synchronize the environments. Both respect fixed sources
+and externally verified pins. The aggregate reports the owner of a retained verified pin in `dependency-sources.toml`.
+An incompatible versioned wheel member requires reviewed external-build evidence before the environment can be updated.
+The tool-update stage reconciles uv through its installation owner. A resolved lock and successful environment sync precede
+the advisory audit. An advisory identifies an affected package and version. A failed advisory service or incomplete scan
+leaves the audit outstanding even when the update completed.
+
 ### Updating independent Python projects
 
-Relative paths, source directories, workspace, floating or conditional Git, direct URL, group/extra-scoped
+For independently locked projects, relative paths, source directories, nested workspaces, floating or conditional Git, direct URL, group/extra-scoped
 sources, scoped override tables, dynamic dependencies, legacy uv dev dependencies
 and conflicting-group policies are rejected before writes. Use explicit uv
 maintenance for those forms; the updater never falls back to PyPI to bypass them.
@@ -321,7 +345,8 @@ maintenance for those forms; the updater never falls back to PyPI to bypass them
 Every retained lock package, including transitive dependencies and inactive
 platform branches, is checked for decreases before synchronization. Changed
 marker partitions reject when an upgrade cannot be proved; intentional downgrades
-or branch restructuring need separate maintainer review through uv. All selected
+need separate maintainer review through uv. The guard accepts subdivisions of categorical platform and implementation markers
+when the new branches cover every former platform at the same or a higher version. All selected
 Python manifests and locks roll back on candidate, apply, lock or sync failure.
 If synchronization had started, the updater restores existing environments from
 their original locks and removes newly created environments. Recovery failures
@@ -338,8 +363,8 @@ python-projects = ["tooling/scanner"]
 
 The shared `deps update-python --all-projects` command upgrades each declared
 project's lock, validates all locks, then synchronizes each project's own `.venv`.
-Additional projects keep their manifest requirements, including exact tool pins,
-and use their own Python version and default dependency groups. Give each one a
+Additional projects update their eligible group pins and keep their runtime requirements.
+They use their own Python version and default dependency groups. Give each one a
 compatible `.python-version`; uv workspace members share their workspace lock
 and must not be listed as independent projects. No directories are discovered
 automatically. To adopt this workflow in an existing repository, upgrade its
@@ -472,7 +497,7 @@ update-cargo-tools:
     cargo install-update --all --locked
     uv run --locked --only-group tooling --inexact research-repo-tools deps update-tools
 
-# Advance main dependency-group pins, then upgrade and sync all declared Python projects.
+# Advance eligible dependency pins, then upgrade and sync all declared Python projects.
 update-python-dependencies:
     uv run --locked --only-group tooling --inexact research-repo-tools deps update-python --all-projects
 ```

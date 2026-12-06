@@ -1,6 +1,5 @@
 """Measurement provenance and failure boundaries using small independent fixtures."""
 
-import importlib.util
 import json
 import os
 import subprocess
@@ -9,16 +8,14 @@ from pathlib import Path
 
 import pytest
 
+from tests.fixtures import load_script
+
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts/measure_python_workflows.py"
 
 
 @pytest.fixture
 def harness():
-    spec = importlib.util.spec_from_file_location("python_workflow_measurements", SCRIPT)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return load_script(SCRIPT)
 
 
 def test_failed_child_reports_both_streams_and_case_context(harness):

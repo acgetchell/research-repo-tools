@@ -12,13 +12,14 @@ import tomllib
 import urllib.error
 from dataclasses import InitVar, asdict, dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal, Protocol, TypeIs, override
+from typing import Any, Literal, Protocol, override
 from urllib.parse import quote, unquote, urlsplit
 
 from packaging.markers import Marker
 from packaging.utils import canonicalize_name, parse_sdist_filename
 from packaging.version import InvalidVersion, Version
 
+from research_repo_tools._parsed_values import table as table
 from research_repo_tools._wheel_tags import bounded_wheel_filename
 from research_repo_tools.evidence import _load_json
 from research_repo_tools.release_policy import _relative_path, relative_path
@@ -225,17 +226,6 @@ class GitCommit:
 
 
 type Source = RegistryRelease | GitCommit
-
-
-def _is_table(value: object) -> TypeIs[dict[str, object]]:
-    return isinstance(value, dict) and all(isinstance(key, str) for key in value)
-
-
-def table(value: object, context: str) -> dict[str, object]:
-    """Require a mapping with string keys and identify the field in diagnostics."""
-    if not _is_table(value):
-        raise ValueError(f"{context} must be a table")
-    return value
 
 
 def string(value: object, context: str) -> str:

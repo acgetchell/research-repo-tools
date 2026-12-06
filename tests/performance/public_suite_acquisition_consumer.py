@@ -13,7 +13,7 @@ import tempfile
 import time
 import unicodedata
 import unittest
-from contextlib import ExitStack, chdir, contextmanager
+from contextlib import ExitStack, chdir, contextmanager, redirect_stderr
 from dataclasses import replace
 from pathlib import Path, PureWindowsPath
 from threading import TIMEOUT_MAX, Event
@@ -22,7 +22,7 @@ from unittest.mock import patch
 
 import tomli_w
 
-if not __package__:
+if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from research_repo_tools.archives import ArchiveLimits, extract_archive
@@ -1259,6 +1259,75 @@ sys.exit(status)
 
     def test_cli_scheduled_measurement_report_and_explicit_trial_readme(self) -> None:
         self._cli_checkpoint_offline_promotion_and_readme_retry(scheduled=True)
+
+    def test_release_resume_requires_correctness_before_suite_measurement(self) -> None:
+        self._check_release_checkpoint(scheduled=False)
+
+    def test_release_resume_requires_correctness_before_scheduled_measurement(self) -> None:
+        self._check_release_checkpoint(scheduled=True)
+
+    def _check_release_checkpoint(self, *, scheduled: bool) -> None:
+        from research_repo_tools.performance_release import measure_release, prepare_performance
+        from tests.performance.public_preparation_consumer import add_correctness_fixture, fixture
+
+        settings = replace(fixture(self.root), mode="explicit", current=PAIR.current, baseline=PAIR.baseline, correctness="checks.toml")
+        add_correctness_fixture(self.root)
+        # A glob can span the checkpoint tree while selecting only an unrelated reference file.
+        reference = "unit-shared.json" if scheduled else "events.jsonl"
+        (self.root / "scratch").mkdir()
+        (self.root / "scratch" / reference).write_bytes(b"reference")
+        checks = self.root / "checks.toml"
+        checks.write_bytes(checks.read_bytes().replace(b'"source.py"', b'"source.py",' + json.dumps(f"scratch/**/{reference}").encode()))
+        declaration = plan(self.log, ("shared",)).document()
+        if scheduled:
+            declaration.update(schema=6, schedule={"order": "sequential", "trials": 1})
+        (self.root / settings.measurement).write_bytes(tomli_w.dumps(declaration).encode())
+        selected = load_measurement(self.root, settings.measurement)
+        assert isinstance(selected, SuiteMeasurementPlan)
+        (self.root / settings.report).write_bytes(b'schema=2\ncurrent="report.md"\narchive="history"\ntitle="Timings"\n')
+        revisions = {PAIR.current: "b" * 40, PAIR.baseline: "a" * 40, "HEAD": "b" * 40}
+        for module in ("performance_release", "validation"):
+            self.enterContext(patch(f"research_repo_tools.{module}.resolve_revision", side_effect=lambda root, ref: revisions[ref]))
+        self.enterContext(patch("research_repo_tools.performance_release.run_git_bytes", return_value=subprocess.CompletedProcess([], 0, b"")))
+        self.enterContext(patch("research_repo_tools.release_assets._require_local_checkout"))
+        prepare_performance(self.root, settings)
+
+        def measured_phases():
+            return [line for line in self.log.read_bytes().splitlines() if b" measure " in line]
+
+        def journal(name):
+            return {path.name: path.read_bytes() for path in (self.root / name).iterdir()}
+
+        ungated, gated = "scratch/ungated", "scratch/gated"
+        measure_pair(self.root, selected, PAIR, checkpoint=self.root / ungated, progress=self.quiet)
+        original = journal(ungated)
+        phases = [b"shared measure old", b"shared measure new"]
+        self.assertEqual(measured_phases(), phases)
+        with self.assertRaisesRegex(ValueError, "checkpoint identity changed"):
+            measure_release(self.root, settings, checkpoint=ungated, resume=True, progress=self.quiet)
+        self.assertEqual(measured_phases(), phases)
+        self.assertEqual(journal(ungated), original)
+        self.assertFalse((self.root / settings.payload).exists())
+
+        # Interrupt after sampling so that the next release must recover the original observations.
+        with patch("research_repo_tools.performance_acquisition.publish_evidence", side_effect=InterruptedError), self.assertRaises(InterruptedError):
+            measure_release(self.root, settings, checkpoint=gated, progress=self.quiet)
+        original = journal(gated)
+        self.assertEqual(measured_phases(), phases * 2)
+        source = self.root / "source.py"
+        tested = source.read_bytes()
+        source.write_bytes(tested + b"# changed correctness fixture\n")
+        with self.assertRaisesRegex(ValueError, "checkpoint identity changed"):
+            measure_release(self.root, settings, checkpoint=gated, resume=True, progress=self.quiet)
+        self.assertEqual(journal(gated), original)
+        self.assertEqual(measured_phases(), phases * 2)
+        self.assertFalse((self.root / settings.payload).exists())
+        source.write_bytes(tested)
+        measure_release(self.root, settings, checkpoint=gated, resume=True, progress=self.quiet)
+        self.assertEqual(journal(gated), original)
+        self.assertEqual(measured_phases(), phases * 2)
+        retained = parse_evidence((self.root / settings.payload).read_bytes(), (self.root / settings.manifest).read_bytes())
+        validate_run_policy(retained, selected, release=True)
 
     def test_first_release_retains_one_acquisition_and_reuses_exact_archive(self) -> None:
         from research_repo_tools.complete_runs import RUN_SCHEMA_V6
@@ -2880,7 +2949,24 @@ class TestCandidatePublication(AcquisitionCase):
                         patch("research_repo_tools.candidate_handoff.load_measurement", return_value=selected),
                         patch.dict(os.environ, environment),
                     ):
-                        self.assertEqual(main(cli), 0)
+                        (self.root / "correctness.toml").write_bytes(
+                            b'schema=1\n[release-tests]\nordinary=["unit"]\nslow=["stress"]\ninputs=["docs/performance.md"]\nprobes=[["tool","--version"]]\n'
+                            b'[[checks]]\nname="unit"\ncommand=["tool"]\n[[checks]]\nname="stress"\ncommand=["tool"]\n'
+                        )
+                        (self.root / "conflicting.toml").write_bytes((self.root / "release.toml").read_bytes() + b'correctness="correctness.toml"\n')
+                        conflict = ["conflicting.toml" if arg == "release.toml" else arg for arg in cli]
+                        protected = self.root / "docs/performance.md"
+                        previous_report = protected.read_bytes()
+                        for captured in (False, True):
+                            with self.subTest(existing_handoff=captured):
+                                errors = io.StringIO()
+                                with redirect_stderr(errors):
+                                    self.assertEqual(main([*conflict, "--promote"]), 1)
+                                self.assertIn("duplicate target", errors.getvalue())
+                                self.assertEqual(protected.read_bytes(), previous_report)
+                                self.assertEqual((owner / "publication.json").exists(), captured)
+                                if not captured:
+                                    self.assertEqual(main(cli), 0)
                         self.assertEqual((owner / "policy.json").read_bytes(), pending_bytes)
                         self.assertEqual((owner / "publication.json").read_bytes(), receipt)
                         self.assertEqual((owner / "run.json").read_bytes(), self.original_evidence_bytes[0])
@@ -2940,7 +3026,8 @@ class TestCandidatePublication(AcquisitionCase):
             native,
             lambda endpoint: {},
             acquisition_sha256=acquisition_assertion_digest(policy),
-            **({"publication_receipt": self.publication_receipt, "publication_sha256": self.publication_digest} if generated else {}),
+            publication_receipt=self.publication_receipt if generated else None,
+            publication_sha256=self.publication_digest if generated else None,
         )
         self.assertEqual(before, self.log.read_bytes())
         return evidence, policy, native, provider, accepted, mapping
@@ -3402,6 +3489,16 @@ class TestCandidatePublication(AcquisitionCase):
                 ),
                 patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("unexpected benchmark acquisition")),
             ):
+                with (
+                    patch.object(release_workflow, "run_git_command", return_value=subprocess.CompletedProcess([], 0, commit, "")),
+                    patch.object(release_workflow, "require_release_checkout") as checked,
+                    patch("sys.stdout", new_callable=io.StringIO) as output,
+                ):
+                    release_workflow.run_workflow(settings, parser().parse_args(["release", "workflow", "preflight"]))
+                checked.assert_called_once_with(self.root, commit)
+                preflight = json.loads(output.getvalue())
+                self.assertEqual((preflight["identity"], preflight["commit"]), (policy.identity, commit))
+                self.assertEqual(preflight["changed_paths"], json.loads(accepted)["binding"]["changed"])
                 with self.assertRaisesRegex(ValueError, "accept the benchmark acquisition"):
                     release_workflow.accept_benchmarks(settings, tag, commit, selection, require_saved=True)
                 different = json.loads(selection)

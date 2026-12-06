@@ -55,6 +55,27 @@ it agrees with prepared citation metadata; an explicit override does not perform
 citation lookup or rewrite that metadata.
 Standalone `research-repo-tools changelog generate` runs the same complete workflow.
 
+## Preserving published notes when changing renderers
+
+Choose a reviewed ancestor containing the published root changelog and its minor-series archives.
+Inspect those files at the release, then record its full commit ID from `git rev-parse 'vX.Y.Z^{commit}'`.
+In a project's `pyproject.toml`, set the following value to that ID.
+
+```toml
+[tool.research-repo-tools.changelog]
+published-history = "0123456789abcdef0123456789abcdef01234567"
+```
+
+Run `just changelog-preview` for the untagged history. With a citation-owned date, preview the release with
+`just changelog-preview --tag "$TAG"`. With the default explicit date policy, set `RELEASE_DATE` to the prepared
+ISO date and run `just changelog-preview --tag "$TAG" --date "$RELEASE_DATE"`.
+Generation compares the working files with that commit, verifies the corresponding generated release headings and references,
+and keeps the reviewed text when the renderer changes its presentation. It preserves existing archives and relocates relative
+links when a published series moves from the root into a new archive. Independently edited published entries must be reconciled.
+Review the new entry, then run `just changelog-release "$TAG"` for a citation-owned date or
+`just changelog-release "$TAG" "$RELEASE_DATE"` for the same explicit date. A subsequent maintenance change can advance the reviewed
+commit after newer notes have been published. To review regeneration of the entire history, use the explicit rebuild below.
+
 ## Rebuilding retained history
 
 When updated rendering rules affect archived notes, run `just changelog-rebuild`

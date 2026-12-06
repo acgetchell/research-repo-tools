@@ -58,7 +58,7 @@ class ArchiveLimits:
 
 def _https(url: str) -> str:
     parsed = urllib.parse.urlsplit(url)
-    if parsed.scheme != "https" or not parsed.hostname or parsed.username is not None or parsed.password is not None or parsed.fragment:
+    if parsed.scheme != "https" or parsed.hostname in (None, "") or parsed.username is not None or parsed.password is not None or parsed.fragment:
         raise ValueError("asset URL must be HTTPS without credentials or a fragment")
     return url
 

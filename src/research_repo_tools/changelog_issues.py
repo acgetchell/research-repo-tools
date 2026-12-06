@@ -80,7 +80,7 @@ def _commit_lines(lines: list[str], repository: str) -> Iterator[tuple[int, str]
             in_title = True
         elif not line.startswith("  ") or not index or not lines[index - 1].strip():
             in_title = False
-        if in_title and (oid := _entry_oid(line, repository)):
+        if in_title and ((oid := _entry_oid(line, repository)) is not None):
             yield index, oid
             in_title = False
 
@@ -116,7 +116,7 @@ def strip_linked_directives(text: str, notes: dict[str, str], repository: str) -
 def _strip_release_directives(release: str, notes: dict[str, str], repository: str) -> str:
     lines = release.split("\n")
     prose = list(_changelog_prose(lines))
-    entries = {i: notes[oid].casefold() for i, line in prose if line.startswith("- ") and (oid := _entry_oid(line, repository)) and oid in notes}
+    entries = {i: notes[oid].casefold() for i, line in prose if line.startswith("- ") and ((oid := _entry_oid(line, repository)) is not None) and oid in notes}
     if not entries:
         return release
     # Breaking descriptions precede the categorized entries that carry their
@@ -149,7 +149,9 @@ def read_closing_notes(text: str, root: Path, repository: str) -> dict[str, str]
     # At this point git-cliff emits the title and hash on a single line.
     # Every body line is indented, including any example commit links.
     commits = dict.fromkeys(
-        oid for _, line in _changelog_prose(text.replace("\r\n", "\n").split("\n")) if line.startswith("- ") and (oid := _entry_oid(line, repository))
+        oid
+        for _, line in _changelog_prose(text.replace("\r\n", "\n").split("\n"))
+        if line.startswith("- ") and ((oid := _entry_oid(line, repository)) is not None)
     )
     if not commits:
         return {}

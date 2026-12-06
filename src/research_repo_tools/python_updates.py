@@ -11,14 +11,27 @@ from pathlib import Path
 
 from packaging.utils import canonicalize_name
 
-from research_repo_tools import config, dependencies, files, python_baseline, python_locks, python_resolution, python_tools, toolchain, toolchain_config
+from research_repo_tools import (
+    config,
+    dependencies,
+    dependency_inventory,
+    files,
+    python_baseline,
+    python_locks,
+    python_resolution,
+    python_tools,
+    toolchain,
+    toolchain_config,
+)
+from research_repo_tools._console import console_text
 from research_repo_tools._venv_config import environment_site_packages
-from research_repo_tools.dependency_policy import project_manifests
+from research_repo_tools.dependency_policy import load_policy, project_manifests
 from research_repo_tools.process import run_command_live, run_safe_command
 from research_repo_tools.release_policy import relative_path
+from research_repo_tools.toml_source import uv_settings
 
 
-def _projects(settings: config.Config, *, adopt_supplier: bool) -> tuple[tuple[Path, ...], tuple[Path, ...]]:
+def _projects(settings: config.Config) -> tuple[tuple[Path, ...], tuple[Path, ...]]:
     """Identify independent lock roots and manifests sharing the supplier workspace lock."""
     root = settings.root.resolve()
     main = settings.path(settings.deps.pyproject)
@@ -51,29 +64,36 @@ def _projects(settings: config.Config, *, adopt_supplier: bool) -> tuple[tuple[P
             if path.is_symlink() or path.is_junction():
                 raise ValueError(f"Python update target must not be a link: {path}")
         try:
-            manifest = dependencies._conventional_manifest(project / "pyproject.toml")
+            manifest = dependencies._conventional_manifest(main if project == main.parent else project / "pyproject.toml")
             text = manifest.read_text(encoding="utf-8")
             data = tomllib.loads(text)
             dependencies._python_constraints(dependencies._required_table(data, "project"))
             tool = config._table(data.get("tool", {}), "tool")
             uv = config._table(tool.get("uv", {}), "tool.uv")
-            if (adopt_supplier or settings.toolchain.inherit_rust) and project == main.parent and "workspace" in uv:
+            if project == main.parent and "workspace" in uv:
+                dependency_inventory.check_uv_configuration(project, root, data, independent=False)
                 workspace = project_manifests(project, "python")
+                if any(member.parent in projects[1:] for member in workspace):
+                    raise ValueError("workspace members must not be declared as independent projects")
                 for member in workspace:
-                    python_resolution.validate_git_sources(data if member == manifest else tomllib.loads(member.read_text(encoding="utf-8")))
+                    member_data = data if member == manifest else tomllib.loads(member.read_text(encoding="utf-8"))
+                    try:
+                        python_resolution.validate_git_sources(member_data)
+                        dependency_inventory.requirement_fields(member_data)
+                    except ValueError as error:
+                        raise ValueError(f"{member.relative_to(root).as_posix()}: {error}") from error
             else:
-                python_resolution.policy(text, project)
+                python_resolution.policy(text, project, repository=root)
             lock = project / "uv.lock"
             python_locks.versions(lock.read_bytes() if lock.exists() else None)
             if (project / ".venv").exists() and not lock.exists():
                 raise ValueError("an existing .venv requires uv.lock for recoverable updates")
+            if project == main.parent:
+                dependencies.parse_project(text, toolchain=settings.toolchain)
         except (TypeError, ValueError) as error:
             if project == main.parent:
                 raise
             raise ValueError(f"{project.relative_to(root).as_posix()}: {error}") from error
-    # Preserve the existing main-manifest and development-group contracts.
-    dependencies._conventional_manifest(main)
-    dependencies.parse_project(main.read_text(encoding="utf-8"), toolchain=settings.toolchain)
     return tuple(projects), workspace
 
 
@@ -81,7 +101,7 @@ def _rust_sync_scopes(project: Path, workspace: tuple[Path, ...]) -> Iterator[tu
     """Yield root and supplier scopes, marking alternatives that uv must check for conflicts."""
     root = project / "pyproject.toml"
     document = tomllib.loads(root.read_text(encoding="utf-8"))
-    conflicts = bool(document.get("tool", {}).get("uv", {}).get("conflicts"))
+    conflicts = bool(uv_settings(document).get("conflicts"))
     groups = {"dev"}
     if not conflicts:
         groups.update(python_baseline.declaring_groups(document))
@@ -128,7 +148,15 @@ def _installed_rust_supplier(project: Path, workspace: tuple[Path, ...]) -> Path
     return package if package.is_dir() else None
 
 
-def update(settings: config.Config, *, adopt_supplier: str | None = None, promote: str | None = None, versions: str = "", prereleases: bool = False) -> int:
+def update(
+    settings: config.Config,
+    *,
+    adopt_supplier: str | None = None,
+    promote: str | None = None,
+    versions: str = "",
+    prereleases: bool = False,
+    config_path: Path | None = None,
+) -> int:
     """Validate all new locks, then sync; restore original declarations on failure."""
     from research_repo_tools.python_promotion import NoSupplyingRelease, check_promoted_installation, check_promoted_lock, plan_promotion, plan_supplier
 
@@ -140,7 +168,7 @@ def update(settings: config.Config, *, adopt_supplier: str | None = None, promot
     runtime_settings = (
         settings if promote is None else replace(settings, toolchain=replace(settings.toolchain, inherit_python=False, inherit_python_tools=False))
     )
-    projects, workspace = _projects(runtime_settings, adopt_supplier=adopt_supplier is not None)
+    projects, workspace = _projects(runtime_settings)
     promotion = None
     promotion_root = None
     selection = adopt_supplier if adopt_supplier is not None else promote
@@ -221,27 +249,51 @@ def update(settings: config.Config, *, adopt_supplier: str | None = None, promot
             if promotion is not None:
                 files.replace_many(dict(promotion.writes), verify=promotion.verify_inputs)
             changes = {}
-            # Explicit promotion and workspace supplier adoption only own supplier declarations.
-            if promote is None and not (workspace and adopt_supplier is not None):
-                manifest = settings.path(settings.deps.pyproject)
-                pin_toolchain = settings.toolchain
-                preserve = set()
-                if adopt_supplier is not None:
-                    preserve.add(python_baseline.PACKAGE)
-                    if settings.toolchain.inherit_python_tools:
-                        preserve.update(python_tools.TOOLS)
-                    if promotion is not None:
-                        pin_toolchain = replace(pin_toolchain, inherit_python=False, inherit_python_tools=False)
-                changes = dependencies.update_project_groups(manifest, uv=uv, env=env, toolchain=pin_toolchain, preserve=frozenset(preserve))
-                if workspace and changes:
-                    planned[manifest] = manifest.read_bytes()
+            policy = load_policy(settings.root)
+            inventory = list(dependency_inventory.mapped_tools(settings))
             for project in active_projects:
+                manifest = project / "pyproject.toml"
+                directory = project.relative_to(settings.root).as_posix()
+                project_owners = dependency_inventory.verified_owners(policy, directory)
+                members = workspace if project == projects[0] else ()
+                manifests = tuple(dict.fromkeys((manifest, *members)))
+                owners = {manifest: project_owners}
+                for path in manifests[1:]:
+                    owners[path] = project_owners | dependency_inventory.verified_owners(policy, path.parent.relative_to(settings.root).as_posix())
+                project_toolchain = settings.toolchain if project == projects[0] else config.load(root=project).toolchain
+                # A verified workspace supplier promotion owns only its selected declarations.
+                if promote is None and not (members and adopt_supplier is not None):
+                    pin_toolchain = project_toolchain
+                    preserve: set[str] = set()
+                    if adopt_supplier is not None:
+                        preserve.add(python_baseline.PACKAGE)
+                    if promotion is not None and project == promotion_root:
+                        if pin_toolchain.inherit_python_tools:
+                            preserve.update(python_tools.TOOLS)
+                        pin_toolchain = replace(pin_toolchain, inherit_python=False, inherit_python_tools=False)
+                    updated_pins = dependencies.update_project_groups(
+                        manifest, uv=uv, env=env, toolchain=pin_toolchain, preserve=frozenset(preserve), members=members, owners=owners
+                    )
+                    changes.update({(key if project == projects[0] else f"{directory} {key}"): value for key, value in updated_pins.items()})
+                    if members and updated_pins:
+                        planned.update({path: path.read_bytes() for path in members})
                 if promote is None:
                     print(f"Updating Python project: {project}", flush=True)
                     project_env = env | {"UV_PROJECT_ENVIRONMENT": str(project / ".venv")}
                     target = ["--directory", str(project), "--project", str(project)]
                     run_command_live(uv, ["lock", "--upgrade", *target], cwd=project, env=project_env, timeout=300)
                 python_locks.require_no_downgrades(originals[project / "uv.lock"], project / "uv.lock")
+                lock = (project / "uv.lock").read_bytes()
+                if directory == "." and policy is not None:
+                    dependency_inventory.verify_build_members(policy, lock, originals[project / "uv.lock"])
+                locked = python_locks.versions(lock, include_local=True)
+                for path in manifests:
+                    inventory.extend(
+                        f"{path.relative_to(settings.root).as_posix()} {line}" for line in dependency_inventory.declarations(path, locked, owners[path])
+                    )
+                    tool_settings = project_toolchain if path == manifest else config.load(root=path.parent).toolchain
+                    source = (config_path or settings.root / "pyproject.toml").resolve() if path == projects[0] / "pyproject.toml" else path
+                    inventory.extend(dependency_inventory.toolchain_declarations(tool_settings, source, settings.root, locked))
             if promotion is not None and promotion_root is not None:
                 check_promoted_lock(promotion, promotion_root)
             rust_package = None
@@ -293,8 +345,11 @@ def update(settings: config.Config, *, adopt_supplier: str | None = None, promot
         if recovery_errors:
             raise BaseExceptionGroup("Python update failed; environment recovery also failed", [error, *recovery_errors]) from None
         raise
+    for line in inventory:
+        print(console_text(line, sys.stdout))
     for name, (old, new) in changes.items():
-        print(f"Updated {name}: {old} -> {new}")
+        print(console_text(f"Updated {name}: {old} -> {new}", sys.stdout))
+    print("Python dependency resolution and environment synchronization completed.")
     if promotion is not None:
         print(f"{'Adopted' if adopt_supplier is not None else 'Promoted'} {selection} to verified PyPI release {promotion.verified.version}")
     return 0

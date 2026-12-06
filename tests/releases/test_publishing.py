@@ -481,9 +481,22 @@ def test_common_release_recipes_and_guides_share_argument_contracts(tmp_path):
         return [line for line in text.splitlines() if line.startswith("just ")]
 
     common = commands(changelog.template("RELEASING.md"))
+    cargo_steps = [
+        "just test-all --reuse",
+        "just test-slow",
+        "just performance-release &&",
+        "just performance-readme --preview &&",
+        "just performance-readme",
+        "just release-preflight &&",
+        "just publish-check",
+    ]
+    assert [command for command in common if command in cargo_steps] == cargo_steps
+    for command in cargo_steps:
+        assert command.split()[1] in packaged.recipes
+    common = [command.removesuffix(" &&") for command in common if command not in cargo_steps]
     shared_recipes = {command.split()[1] for command in common}
     documented = commands((root / "docs/RELEASING.md").read_text(encoding="utf-8"))
-    shared = [command for command in documented if command.split()[1] in shared_recipes]
+    shared = [command.removesuffix(" &&") for command in documented if command.split()[1] in shared_recipes]
     # Package-specific setup and checks may extend the guide, but shared recipe
     # arguments and workflow order must agree.
     # Read-only notes may be repeated.

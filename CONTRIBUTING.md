@@ -298,9 +298,10 @@ manifest and lock available for review. Review those changes, then validate them
 with `just ci`. The recipe preserves exact runtime pins in `project.dependencies`.
 Ruff, ty, and pytest are pinned
 once in the published `python-tools` extra; the maintainer dev group selects that
-extra through a self dependency. Advance those three pins deliberately together
-for a tested shared release, refresh the lock, and validate with `just ci`.
-The generic dev-pin updater retains this release-owned profile. See the
+extra through a self dependency. The aggregate update advances eligible pins
+in that extra. Review the resulting versions together and validate them with
+`just ci` before publishing the profile. The narrow `deps update-python`
+command updates direct dev pins only. See the
 [dependency and tool updates](docs/UPDATING_DEPENDENCIES.md#dependency-and-tool-updates) guidance for
 declaring and updating independent consumer projects.
 

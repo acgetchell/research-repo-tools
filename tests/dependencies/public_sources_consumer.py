@@ -33,7 +33,7 @@ from packaging.specifiers import SpecifierSet
 from packaging.tags import sys_tags
 from packaging.version import Version
 
-if not __package__:
+if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from research_repo_tools import (
@@ -950,25 +950,28 @@ class TestSourceWorkflows(unittest.TestCase):
     def snapshot(self) -> dict[str, bytes]:
         return {path.relative_to(self.root).as_posix(): path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
 
-    def policy(self, ecosystem: str, *, git: bool = False) -> None:
+    def policy(self, ecosystem: str, *, git: bool = False, directory: str = ".") -> None:
         name = "sample-pkg" if ecosystem == "python" else "sample-crate"
         selector = f'github="example/upstream"\ncommit="{COMMIT}"' if git else 'version="1.2.3"'
+        if directory != ".":
+            selector += f'\ndirectory="{directory}"'
         (self.root / "dependency-sources.toml").write_bytes(
             (f'schema=1\n[projects.main]\necosystem="{ecosystem}"\n[sources.upstream]\nproject="main"\npackage="{name}"\n{selector}\n').encode()
         )
 
-    def python(self, *, git: bool = False) -> None:
-        self.policy("python", git=git)
+    def python(self, *, git: bool = False, directory: str = ".") -> None:
+        self.policy("python", git=git, directory=directory)
         (self.root / "pyproject.toml").write_bytes(
             b'# keep caf\xc3\xa9\r\n[project]\r\nname="consumer"\r\nversion="0.1.0"\r\nrequires-python=">=3.15"\r\n'
             b"dependencies=[\"sample-pkg[feature]==1.2.3; python_version >= '3.15'\"] # keep\r\n"
             b"[tool.uv]\r\npackage=false\r\n"
         )
-        self.python_lock(git=git)
-        self.provider.git("python")
+        self.python_lock(git=git, directory=directory)
+        self.provider.git("python", directory=directory)
 
-    def python_lock(self, *, git: bool = False, root: Path | None = None) -> None:
-        source = f'git="https://github.com/example/upstream.git?rev={COMMIT}#{COMMIT}"' if git else 'registry="https://pypi.org/simple"'
+    def python_lock(self, *, git: bool = False, root: Path | None = None, directory: str = ".") -> None:
+        query = f"&subdirectory={directory}" if directory != "." else ""
+        source = f'git="https://github.com/example/upstream.git?rev={COMMIT}{query}#{COMMIT}"' if git else 'registry="https://pypi.org/simple"'
         artifacts = "" if git else f'wheels=[{{url="{PYTHON_URL}",hash="sha256:{DIGEST}",size=12}}]\n'
         (root or self.root).joinpath("uv.lock").write_bytes(
             (
@@ -1005,6 +1008,21 @@ class TestSourceWorkflows(unittest.TestCase):
                 )
                 self.assertEqual(self.snapshot(), before)
                 self.native.assert_called()
+
+    def test_release_dependency_recheck_accepts_hashed_build_constraints(self) -> None:
+        self.python()
+        manifest = self.root / "pyproject.toml"
+        original = manifest.read_bytes()
+        constraint = f'build-constraint-dependencies=["sample-pkg>=1",{{requirement="sample-pkg==1.2.3",hashes=["sha256:{DIGEST}"]}}]\n'
+        manifest.write_bytes(original + constraint.encode())
+        before = self.snapshot()
+        self.assertEqual([p.version for p in check_dependency_policy(self.root, provider=self.provider)], ["1.2.3"])
+        self.assertEqual(self.snapshot(), before)
+        self.native.reset_mock()
+        manifest.write_bytes(original + constraint.replace(f'["sha256:{DIGEST}"]', '"invalid"').encode())
+        with self.assertRaisesRegex(ValueError, "hashes array of strings"):
+            check_dependency_policy(self.root, provider=self.provider)
+        self.native.assert_not_called()
 
     def test_equivalent_pypi_version_retains_locked_cuda_wheel_identity(self) -> None:
         version = "13.4.1.0"
@@ -1983,12 +2001,19 @@ class TestSourceWorkflows(unittest.TestCase):
                 python_promotion._candidates(self.provider, "sample-pkg", Version("1.2.3"), SpecifierSet(), False)
 
     def test_promotion_binds_artifacts_to_pin_and_rolls_back_failed_sync(self) -> None:
-        self.python(git=True)
+        self.assert_promotion(".")
+
+    def test_promotion_from_a_git_subdirectory(self) -> None:
+        self.assert_promotion("packages/sample-pkg")
+
+    def assert_promotion(self, directory: str) -> None:
+        self.python(git=True, directory=directory)
+        subdirectory = f',subdirectory="{directory}"' if directory != "." else ""
         manifest = self.root / "pyproject.toml"
         manifest.write_bytes(
             manifest.read_bytes()
             + (
-                f'[tool.uv.sources]\nsample-pkg={{git="https://github.com/example/upstream.git",rev="{COMMIT}"}}\n'
+                f'[tool.uv.sources]\nsample-pkg={{git="https://github.com/example/upstream.git",rev="{COMMIT}"{subdirectory}}}\n'
                 '[dependency-groups]\ntooling=["sample-pkg[feature]==1.2.3"]\ndev=[{include-group="tooling"}]\n'
                 "[tool.research-repo-tools.toolchain]\ninherit-python=true\ninherit-python-tools=true\n"
             ).encode()
@@ -2018,7 +2043,7 @@ class TestSourceWorkflows(unittest.TestCase):
             },
         )
         built = "d" * 40
-        self.provider.git("python", commit=built)
+        self.provider.git("python", commit=built, directory=directory)
         self.provider.put("https://api.github.com/repos/example/upstream", {"id": 42, "full_name": "example/upstream"})
         comparison = f"https://api.github.com/repos/example/upstream/compare/{COMMIT}...{built}?per_page=1"
 

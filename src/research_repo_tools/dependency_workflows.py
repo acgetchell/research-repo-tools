@@ -31,6 +31,7 @@ from research_repo_tools.dependency_policy import (
 )
 from research_repo_tools.dependency_sources import GitCommit, RegistryRelease, Source, SourceProvider, VerifiedSource, table, verify_source
 from research_repo_tools.files import _text_diff, replace_many
+from research_repo_tools.toml_source import uv_settings
 
 __all__ = ["SourcePlan", "apply_source", "check_dependency_policy", "plan_source"]
 
@@ -93,7 +94,7 @@ def _python_arrays(document: dict[str, object]) -> Iterator[tuple[tuple[str, ...
     project = table(document.get("project", {}), "project")
     groups = table(document.get("dependency-groups", {}), "dependency-groups")
     optional = table(project.get("optional-dependencies", {}), "optional dependencies")
-    uv = table(table(document.get("tool", {}), "tool").get("uv", {}), "uv")
+    uv = uv_settings(document)
     for path, values in (
         (("project",), {"dependencies": project.get("dependencies", [])}),
         (("dependency-groups",), groups),
@@ -123,7 +124,7 @@ def _pin_python_requirements(text: str, document: dict[str, object], package: st
             requirement = Requirement(value)
             if canonicalize_name(requirement.name) != package:
                 continue
-            if not source_transition and (requirement.url or path[0] not in {"project", "dependency-groups"}):
+            if not source_transition and (requirement.url is not None or path[0] not in {"project", "dependency-groups"}):
                 location = ".".join((*path, key))
                 raise ValueError(f"{package}: adoption cannot repin the source or constraint in {location}; reconcile it explicitly before adoption")
             found = True
@@ -141,7 +142,7 @@ def _python_selection(text: str, verified: VerifiedSource) -> str:
     text, found = _pin_python_requirements(text, document, source.package, verified.version, source_transition=True)
     if not found:
         return text
-    uv = table(table(document.get("tool", {}), "tool").get("uv", {}), "uv")
+    uv = uv_settings(document)
     sources = table(uv.get("sources", {}), "sources")
     matches = [key for key in sources if canonicalize_name(key) == source.package]
     if len(matches) > 1:
@@ -546,7 +547,7 @@ def _require_dependency_free(root: Path) -> None:
         if ecosystem == "python" and isinstance(owned_name, str):
             owned_name = canonicalize_name(owned_name)
         if ecosystem == "python":
-            uv = table(table(data.get("tool", {}), "tool").get("uv", {}), "uv")
+            uv = uv_settings(data)
             configured = bool(tuple(_requirements(data))) or bool(
                 set(uv) & {"sources", "index", "index-url", "extra-index-url", "find-links", "no-index", "dependency-metadata"}
             )

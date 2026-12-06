@@ -1,6 +1,5 @@
 """Verify the native install harness cannot run against an ordinary user account."""
 
-import importlib.util
 import io
 import os
 import stat
@@ -12,16 +11,14 @@ from pathlib import Path
 
 import pytest
 
+from tests.fixtures import load_script
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
 @pytest.fixture
 def harness():
-    spec = importlib.util.spec_from_file_location("check_setup", ROOT / "scripts/check_setup.py")
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return load_script(ROOT / "scripts/check_setup.py")
 
 
 def generator_pin(harness, command, cwd, env):

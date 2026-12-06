@@ -314,7 +314,7 @@ def _check_observation(run: dict[str, object]) -> str:
         if isinstance(value, str):
             try:
                 url = urlsplit(value)
-                if url.scheme == "https" and url.hostname == "github.com" and not url.username and not url.password:
+                if url.scheme == "https" and url.hostname == "github.com" and url.username in (None, "") and url.password in (None, ""):
                     return detail + f", https://github.com{url.path}"
             except ValueError:
                 pass

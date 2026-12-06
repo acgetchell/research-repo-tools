@@ -1,6 +1,5 @@
 """Detection and false-positive evidence for the portable newline guard."""
 
-import importlib.util
 import io
 import re
 import subprocess
@@ -9,6 +8,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.fixtures import load_script
+
 ROOT = Path(__file__).resolve().parents[2]
 CHECKER = ROOT / "scripts/check_newlines.py"
 CASES = re.split(r"^# (reject|accept): (.+)\n", (Path(__file__).parent / "fixtures/newlines.txt").read_text(encoding="utf-8"), flags=re.MULTILINE)
@@ -16,11 +17,7 @@ CASES = re.split(r"^# (reject|accept): (.+)\n", (Path(__file__).parent / "fixtur
 
 @pytest.fixture
 def checker():
-    spec = importlib.util.spec_from_file_location("check_newlines", CHECKER)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return load_script(CHECKER)
 
 
 @pytest.mark.parametrize("expectation,label,source", list(zip(CASES[1::3], CASES[2::3], CASES[3::3], strict=True)), ids=CASES[2::3])

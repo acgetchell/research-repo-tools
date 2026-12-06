@@ -3,7 +3,7 @@
 import os
 import re
 import stat
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -100,7 +100,7 @@ def apply_snapshot(checkout: Path, snapshot: TreeSnapshot) -> None:
 
 
 @contextmanager
-def temporary_worktree(root: Path, destination: Path, revision: str, *, allow_git_mutations: bool = False) -> Iterator[Path]:
+def temporary_worktree(root: Path, destination: Path, revision: str, *, allow_git_mutations: bool = False) -> Generator[Path]:
     """Create/remove a detached measurement checkout only with explicit opt-in.
 
     The caller supplies an absent destination and retains its parent on cleanup

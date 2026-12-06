@@ -4,7 +4,7 @@ import json
 import math
 import sys
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from threading import TIMEOUT_MAX, Event, Thread
 from typing import TextIO
@@ -192,7 +192,7 @@ class ProgressReporter:
             print(message.encode(encoding, errors="backslashreplace").decode(encoding), file=self.stream, flush=True)
 
     @contextmanager
-    def stage(self, state: str, *, suite: str | None = None, phase: str | None = None) -> Iterator[None]:
+    def stage(self, state: str, *, suite: str | None = None, phase: str | None = None) -> Generator[None]:
         """Announce states and bounded heartbeats, reporting failures/interruption."""
         self.state, self.suite, self.phase = state, suite, phase
         self.emit("started", force=True)

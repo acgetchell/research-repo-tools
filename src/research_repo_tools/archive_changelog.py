@@ -29,10 +29,16 @@ from functools import partial
 from pathlib import Path
 
 from research_repo_tools.files import _write_text_atomic, _write_texts_transactionally
-from research_repo_tools.markdown import relocate_links
-from research_repo_tools.postprocess_changelog import _changelog_prose, _has_local_fragment_link, normalize_entry_headings_text, postprocess_text
+from research_repo_tools.markdown import checked_references, heading_documents, reference_blocks, referenced_labels, relocate_links
+from research_repo_tools.postprocess_changelog import (
+    _changelog_prose,
+    _has_local_fragment_link,
+    normalize_entry_headings_text,
+    postprocess_text,
+)
 from research_repo_tools.process import format_exception_diagnostics
 from research_repo_tools.release_tags import SEMVER_PATTERN
+from research_repo_tools.text_lines import _physical_lines
 
 # Includes malformed version-like headings so they cannot become silent prose.
 _VERSION_HEADING_CANDIDATE_RE = re.compile(r"^##\s+(?:\[|v?[0-9])")
@@ -42,7 +48,6 @@ _RELEASE_HEADING_RE = re.compile(rf"^## \[v?(?P<version>{SEMVER_PATTERN})\](?:\(
 _UNRELEASED_HEADING_RE = re.compile(r"^## \[Unreleased\](?:\([^\s]+\))?\s*$")
 
 # Matches a reference-style link definition: ``[label]: URL``
-_LINK_DEF_RE = re.compile(r"^\[([^\]]+)\]:\s+\S+")
 
 # Archive directory relative to the repository root.
 _DEFAULT_ARCHIVE_DIR = "docs/archives/changelog"
@@ -149,19 +154,22 @@ def _extract_link_defs(text: str) -> tuple[str, dict[str, str]]:
     lines = text.rstrip("\n").split("\n")
     link_defs: dict[str, str] = {}
 
-    # Walk backwards from the end, collecting link-def and blank lines.
+    # Keep interior definitions with their original sections and detach complete
+    # trailing definitions, including a destination or title on a subsequent line.
+    blocks = reference_blocks(text)
+    # Labels are document-wide until rotation separates the release sections.
+    checked_references(blocks)
+    ending_at = {block.end - 1: block for block in blocks if block.top_level}
     i = len(lines) - 1
     while i >= 0:
         line = lines[i]
-        m = _LINK_DEF_RE.match(line)
-        if m:
-            label = m.group(1).casefold()
-            if label in link_defs and link_defs[label] != line:
-                raise ValueError(f"Conflicting reference definitions for {label!r}")
-            link_defs[label] = line
-            i -= 1
+        if i in ending_at:
+            block = ending_at[i]
+            link_defs[block.label] = block.source
+            i = block.start - 1
         elif line.strip() == "":
             i -= 1
+            continue
         else:
             break
 
@@ -329,6 +337,20 @@ def _format_link_defs(link_defs: dict[str, str], labels: set[str]) -> str:
     return "\n".join(relevant) if relevant else ""
 
 
+def _append_link_defs(text: str, footer: dict[str, str] | None) -> str:
+    """Supply a real CommonMark definition for each retained reference that still needs one."""
+    blocks = reference_blocks(text)
+    legacy = {block.start: block for block in blocks if block.legacy}
+    supplied = reference_blocks("\n\n".join((footer or {}).values()))
+    definitions = checked_references([*supplied, *blocks])
+    # A legacy line is prose to CommonMark; its own label cannot justify a footer.
+    body = "\n".join(line for row, line in enumerate(_physical_lines(text)) if row not in legacy) if legacy else text
+    required = referenced_labels(body, definitions)
+    required.difference_update(block.label for block in blocks if not block.legacy)
+    footer_text = _format_link_defs({label: block.standalone for label, block in definitions.items()}, required)
+    return text.rstrip("\n") + "\n\n" + footer_text + "\n" if footer_text else text
+
+
 def _render_archive(
     minor: str,
     blocks: Sequence[tuple[str, str]],
@@ -342,23 +364,11 @@ def _render_archive(
     for _ver, block in blocks:
         parts.append(block)
 
-    text = "\n".join(parts)
-
-    # Append only the reference-style link definitions for this archive.
-    if link_defs:
-        versions = _referenced_labels(text)
-        defs_text = _format_link_defs(link_defs, versions)
-        if defs_text:
-            text = text.rstrip("\n") + "\n\n" + defs_text
+    text = _append_link_defs("\n".join(parts), link_defs)
 
     # Normalize archive output too; archived blocks can preserve historical
     # commit-body indentation that no longer appears in the trimmed root file.
     return postprocess_text(text, keep_heading_targets=keep_heading_targets)
-
-
-def _referenced_labels(text: str) -> set[str]:
-    """Keep reference definitions used by headings or release-note bodies."""
-    return {match.casefold() for match in re.findall(r"\[([^\]\n]+)\]", text)}
 
 
 def write_archive(
@@ -427,7 +437,7 @@ def _merge_archive(
         raise IsADirectoryError(f"output path exists but is not a file: {path}")
     original, retained_definitions = _extract_link_defs(path.read_text(encoding="utf-8"))
     retained = parse_changelog(original)
-    if retained.unreleased or any(_minor_key(version) != minor for version, _ in retained.version_blocks):
+    if retained.unreleased is not None or any(_minor_key(version) != minor for version, _ in retained.version_blocks):
         raise ValueError(f"archive contains releases outside its minor series: {path}")
     # Compare complete documents through the same formatter, with the same
     # introduction and output path. Formatting isolated blocks loses context
@@ -457,7 +467,7 @@ def _merge_archive(
     for version, block in blocks:
         if version in changed or version not in merged:
             merged[version] = block
-    used = _referenced_labels("\n".join(block for _, block in blocks))
+    used = referenced_labels("\n".join(block for _, block in blocks), definitions)
     for label in used & definitions.keys():
         if label in existing_definitions and existing_definitions[label] != incoming_definitions.get(label):
             raise ValueError(f"conflicting retained reference {label!r} in {path}")
@@ -492,7 +502,7 @@ def build_root(
     """
     parts: list[str] = [preamble]
 
-    if unreleased:
+    if unreleased not in (None, ""):
         parts.append(unreleased)
 
     for _ver, block in active_blocks:
@@ -506,9 +516,7 @@ def build_root(
         archive_lines.append("")
         parts.append("\n".join(archive_lines))
 
-    text = "\n".join(parts)
-    if link_defs and (definitions := _format_link_defs(link_defs, _referenced_labels(text))):
-        text = text.rstrip("\n") + "\n\n" + definitions + "\n"
+    text = _append_link_defs("\n".join(parts), link_defs)
     return postprocess_text(text, keep_heading_targets=keep_heading_targets)
 
 
@@ -586,6 +594,15 @@ def plan_archives(
     groups = group_by_minor(parsed.version_blocks)
     minor_keys = list(groups.keys())
 
+    def definitions_for_archive(preamble: str, footer: dict[str, str]) -> dict[str, str]:
+        if "]:" not in preamble:
+            return footer
+        from research_repo_tools.changelog_notes import reference_definitions
+
+        return reference_definitions(preamble + "\n\n" + "\n".join(footer.values()))
+
+    archive_definitions = definitions_for_archive(parsed.preamble, link_defs) if len(minor_keys) > 1 else link_defs
+
     # Active minor = first minor that appears (newest release).
     active_minor = minor_keys[0]
 
@@ -594,22 +611,23 @@ def plan_archives(
     planned_writes: list[tuple[Path, str]] = []
     relocation = _archive_dir_link_prefix(changelog_path.parent, archive_dir, warn_outside=False)
 
-    def relocate(blocks: list[tuple[str, str]], links: dict[str, str]) -> tuple[list[tuple[str, str]], dict[str, str]]:
-        return [(version, relocate_links(block, relocation)) for version, block in blocks], {
-            label: relocate_links(line, relocation) for label, line in links.items()
-        }
+    def relocate(blocks: list[tuple[str, str]], links: dict[str, str], preamble: str) -> tuple[list[tuple[str, str]], dict[str, str]]:
+        documents = heading_documents(preamble, changelog_path.name)
+        rebase = partial(relocate_links, prefix=relocation, fragment_documents=documents)
+        return [(version, rebase(block)) for version, block in blocks], {label: rebase(line) for label, line in links.items()}
 
     def retained_archives(minor: str, preamble: str, existing: str) -> Iterator[str]:
         assert retained_histories is not None
         for history in retained_histories(existing):
             old_text, links = _extract_link_defs(history)
-            grouped = group_by_minor(parse_changelog(old_text).version_blocks)
-            old_blocks, old_links = relocate(grouped.get(minor, []), links)
+            old = parse_changelog(old_text)
+            grouped = group_by_minor(old.version_blocks)
+            old_blocks, old_links = relocate(grouped.get(minor, []), definitions_for_archive(old.preamble, links), old.preamble)
             yield _render_archive(minor, old_blocks, old_links, preamble=preamble, keep_heading_targets=keep_heading_targets)
 
     for minor in minor_keys[1:]:
         archive_path = archive_dir / f"{minor}.md"
-        blocks, definitions = relocate(groups[minor], link_defs)
+        blocks, definitions = relocate(groups[minor], archive_definitions, parsed.preamble)
         candidate = (
             _render_archive(minor, blocks, definitions, keep_heading_targets=keep_heading_targets)
             if rebuild

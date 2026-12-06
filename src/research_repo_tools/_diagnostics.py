@@ -54,7 +54,7 @@ def redact_credentials(value: str | bytes) -> str:
     def url(match: re.Match[str]) -> str:
         try:
             parsed = urlsplit(match[0])
-            if not parsed.hostname:
+            if parsed.hostname in (None, ""):
                 return "<redacted-url>"
             if not (parsed.query or parsed.fragment or parsed.username is not None or parsed.password is not None):
                 return match[0]

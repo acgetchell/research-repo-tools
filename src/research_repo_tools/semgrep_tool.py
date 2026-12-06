@@ -19,7 +19,7 @@ from research_repo_tools import python_baseline, python_locks, release_credentia
 from research_repo_tools._semgrep_launcher import command as command
 from research_repo_tools._semgrep_launcher import command_for_python
 from research_repo_tools.process import ExecutableNotFoundError, resolve_executable, run_command_bytes
-from research_repo_tools.toml_source import set_value
+from research_repo_tools.toml_source import set_value, uv_settings
 
 __all__ = ["VerifiedScanner", "command", "setup", "verify"]
 
@@ -27,7 +27,7 @@ __all__ = ["VerifiedScanner", "command", "setup", "verify"]
 def _supported_versions() -> SpecifierSet:
     requirements = [Requirement(raw) for raw in metadata(python_baseline.PACKAGE).get_all("Requires-Dist", [])]
     selected = [item for item in requirements if canonicalize_name(item.name) == "semgrep" and item.marker and item.marker.evaluate({"extra": "semgrep"})]
-    if len(selected) != 1 or selected[0].url or not selected[0].specifier:
+    if len(selected) != 1 or selected[0].url is not None or not selected[0].specifier:
         raise ValueError("installed semgrep extra must declare a scanner version requirement")
     return selected[0].specifier
 
@@ -78,7 +78,7 @@ def adopt_manifest(text: str) -> str:
     groups = python_baseline.package_groups(document)
     if not any("semgrep" in item.extras for entries in groups.values() for item in entries):
         return text
-    uv = document.get("tool", {}).get("uv", {})
+    uv = uv_settings(document)
     existing = uv.get("override-dependencies", [])
     if not isinstance(existing, list) or any(not isinstance(item, str) for item in existing):
         raise ValueError("tool.uv.override-dependencies must be requirement strings")

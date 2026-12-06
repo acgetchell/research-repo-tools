@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from research_repo_tools import archive_changelog, changelog, changelog_issues, cli, config, postprocess_changelog, update_release
-from research_repo_tools.markdown import relocate_links
+from research_repo_tools.markdown import reference_blocks, relocate_links
 from research_repo_tools.process import run_git_command, run_safe_command
 
 
@@ -205,6 +205,46 @@ def test_markdown_relocation_preserves_url_titles_escapes_and_code() -> None:
         text.replace("docs/a(b).md", "../../../docs/a(b).md").replace("docs/a b.svg", "../../../docs/a b.svg").replace("docs/ref.md", "../../../docs/ref.md")
     )
     assert relocate_links(text, "../../..") == expected
+
+
+def test_reference_relocation_uses_commonmark_destinations_and_keeps_their_spelling():
+    from markdown_it import MarkdownIt
+
+    text = "[site]:\n  <&#47;guide.md>\n  'Site guide'\n[relative]: <docs/a&amp;b.md>\n[guide]:\N{NO-BREAK SPACE}"
+    result = relocate_links(text, "../../..")
+    assert result == text.replace("<docs/a&amp;b.md>", "<../../../docs/a&amp;b.md>")
+    env = {}
+    MarkdownIt("commonmark").parse(result, env)
+    assert {label: (ref["href"], ref["title"]) for label, ref in env["references"].items()} == {
+        "SITE": ("/guide.md", "Site guide"),
+        "RELATIVE": ("../../../docs/a&b.md", ""),
+        "GUIDE": ("", ""),
+    }
+
+
+def test_relocation_resolves_entity_encoded_dot_segments_beside_malformed_links():
+    from markdown_it import MarkdownIt
+
+    text = '[guide](dir/&#46;&#46;/guide.md "Guide") and [example](<unfinished)'
+    result = relocate_links(text, "../../..")
+    assert MarkdownIt("commonmark").render(result) == '<p><a href="../../../guide.md" title="Guide">guide</a> and [example](&lt;unfinished)</p>\n'
+
+
+@pytest.mark.parametrize("intro,indent,top_level", [("Intro", "", True), ("- Intro", "  ", False), ("> Intro", "  ", False)])
+def test_legacy_references_keep_their_original_container(tmp_path, intro, indent, top_level):
+    from markdown_it import MarkdownIt
+
+    tail = f"{intro}\n{indent}[guide]: docs/guide.md\n"
+    (block,) = reference_blocks(tail)
+    assert block.legacy and block.top_level == top_level
+    assert reference_blocks(tail, top_level_only=True) == ([block] if top_level else [])
+    path = tmp_path / "CHANGELOG.md"
+    path.write_bytes(("# Changelog\n\n## [1.1.0]\n\nNew.\n\n## [1.0.0]\n\nSee [guide].\n\n" + tail).encode())
+    archive_changelog.archive_changelog(path)
+    archived = (tmp_path / "docs/archives/changelog/1.0.md").read_text(encoding="utf-8")
+    assert '<p>See <a href="../../../docs/guide.md">guide</a>.</p>' in MarkdownIt("commonmark").render(archived)
+    if not top_level:
+        assert tail.replace("docs/guide.md", "../../../docs/guide.md") in archived
 
 
 def test_final_formatter_validation_preserves_original_on_unfixable_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

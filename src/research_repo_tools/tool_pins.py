@@ -69,6 +69,15 @@ def _homebrew_version(output: str, tool: str) -> str:
     return version
 
 
+def pin_assignment(text: str, pin: str) -> re.Match[str]:
+    """Locate the unique literal Just version controlled by this mapping."""
+    assignment = re.compile(rf'^(?P<prefix>{re.escape(pin)}[ \t]*:=[ \t]*")(?P<version>[^"\r\n]+)(?P<suffix>"[ \t]*(?:#[^\r\n]*)?\r?$)', re.MULTILINE)
+    matches = list(assignment.finditer(text))
+    if len(matches) != 1:
+        raise ValueError(f"expected exactly one {pin} assignment, found {len(matches)}")
+    return matches[0]
+
+
 def update_text(text: str, installed: Mapping[str, str], mapping: Mapping[str, str]) -> tuple[str, dict[str, tuple[str, str]]]:
     """Update mapped Just pins in memory and return the old and new versions for edits."""
     changes: dict[str, tuple[str, str]] = {}
@@ -79,13 +88,10 @@ def update_text(text: str, installed: Mapping[str, str], mapping: Mapping[str, s
         if version is None:
             raise ValueError(f"managed tool is not installed: {tool}")
         _version(version, tool, stable=tool == "uv")
-        assignment = re.compile(rf'^(?P<prefix>{re.escape(pin)}[ \t]*:=[ \t]*")(?P<version>[^"\r\n]+)(?P<suffix>"[ \t]*(?:#[^\r\n]*)?\r?$)', re.MULTILINE)
-        matches = list(assignment.finditer(text))
-        if len(matches) != 1:
-            raise ValueError(f"expected exactly one {pin} assignment, found {len(matches)}")
-        old = matches[0].group("version")
+        assignment = pin_assignment(text, pin)
+        old = assignment["version"]
         if old != version:
-            text = assignment.sub(lambda match: match.group("prefix") + version + match.group("suffix"), text, count=1)
+            text = text[: assignment.start("version")] + version + text[assignment.end("version") :]
             changes[pin] = (old, version)
     return text, changes
 

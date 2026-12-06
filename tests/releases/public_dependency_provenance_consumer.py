@@ -717,6 +717,19 @@ class TestDependencyProvenance(unittest.TestCase):
         with patch.object(os, "scandir", side_effect=unreadable), self.assertRaisesRegex(PermissionError, "cannot inspect runtime search root"):
             _dependency_probe.inspect_installation(PACKAGE)
 
+    def test_backport_filesystem_finder_shares_the_bounded_runtime_scan(self):
+        class BackportFinder:
+            def find_distributions(self, context):
+                raise AssertionError("duplicate unbounded filesystem scan")
+
+        with (
+            patch.dict(sys.modules, {"importlib_metadata": SimpleNamespace(MetadataPathFinder=BackportFinder)}),
+            patch.object(_dependency_probe.sys, "meta_path", [PathFinder, BackportFinder()]),
+        ):
+            self.assertEqual(
+                _dependency_probe.inspect_installation(PACKAGE)["version"], _dependency_probe.inspect_installation(PACKAGE, paths=(self.installed,))["version"]
+            )
+
     def test_runtime_finder_contributes_to_duplicate_identity_checks(self):
         dist = PathDistribution(self.installed / DIST)
         provider = SimpleNamespace(find_distributions=lambda _context: [dist])

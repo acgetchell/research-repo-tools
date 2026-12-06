@@ -259,7 +259,7 @@ def scan_osv(settings: config.Config, lockfiles: tuple[str, ...], *, output: str
                 "--lockfile",
                 ":" + str(path),
             ]
-            if configuration:
+            if configuration not in (None, ""):
                 args += ["--config", str(settings.path(configuration))]
             status = _report_run(
                 binary,

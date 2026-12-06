@@ -59,6 +59,7 @@ check: python-check semgrep-check zizmor-check
 
 # Local and CI use the same complete validation gate.
 ci: check
+    if [ -f tooling/release-tests.toml ]; then just --justfile {{ quote(justfile()) }} test-all; fi
 
 # Preview obsolete tool installs and retained coverage; pass --apply to remove them.
 clean *args:
@@ -138,12 +139,19 @@ performance-prepare configuration *args:
     uv run --locked --group dev research-repo-tools performance prepare "$@"
 
 # Publish retained results using saved or four explicit assertions; never measure.
-performance-readme configuration *args:
-    uv run --locked --group dev research-repo-tools performance readme "$@"
+performance-readme *args:
+    case "${1-}" in ''|-*) set -- tooling/performance-release.toml "$@";; esac; uv run --locked --group dev research-repo-tools performance readme "$@"
 
 # Measure the prepared pair and retain/promote its report; README is independent.
-performance-release configuration *args:
-    uv run --locked --group dev research-repo-tools performance release "$@"
+performance-release *args:
+    case "${1-}" in \
+        '') uv run --locked --group dev research-repo-tools performance prepare tooling/performance-release.toml --release-intent --checkpoint target/release-trials && set -- tooling/performance-release.toml --release-intent --checkpoint target/release-trials || exit $? ;; \
+        --resume) shift; set -- tooling/performance-release.toml --release-intent --checkpoint target/release-trials --resume "$@" ;; \
+    esac; uv run --locked --group dev research-repo-tools performance release "$@"
+
+# Verify default and all-feature packages for the configured Cargo release target.
+publish-check:
+    uv run --locked --group dev research-repo-tools toolchain run --tool cargo -- research-repo-tools validation cargo-package
 
 # Check every tracked/nonignored Python file, including deliberate negative fixtures.
 python-check:
@@ -200,6 +208,10 @@ release-inspect tag:
 # Print release notes from the root changelog or an archive.
 release-notes tag:
     {{ release_uv }} run --locked --group dev research-repo-tools changelog notes {{ quote(tag) }}
+
+# Verify retained candidate evidence against the clean release commit.
+release-preflight:
+    {{ release_controller }} {{ release_tooling }}release workflow preflight
 
 # Publish the reviewed GitHub draft using its frozen full inventory.
 release-publish tag *args:
@@ -354,6 +366,14 @@ tectonic +args:
 templates +args:
     uv run --locked --group dev research-repo-tools templates "$@"
 
+# Run the ordinary correctness inventory on pull requests and prepared candidates.
+test-all *args:
+    uv run --locked --group dev research-repo-tools validation release-tests tooling/release-tests.toml ordinary "$@"
+
+# Verify ordinary prerequisites and run the release-only correctness inventory.
+test-slow:
+    uv run --locked --group dev research-repo-tools validation release-tests tooling/release-tests.toml slow
+
 # Verify an exact release or GitHub commit, then run isolated shared tooling.
 tooling-run +args:
     uv run --no-config --no-project --isolated --managed-python --python 3.15 --script python-bootstrap.py "$@"
@@ -401,7 +421,7 @@ update-cargo-tools:
 # Update dependencies without upgrading tools, then audit every selected final lock.
 update-dependencies: update-cargo-dependencies update-python-dependencies audit
 
-# Update main dependency-group pins, then upgrade and sync all declared Python projects.
+# Update eligible dependency pins, then upgrade and sync all declared Python projects.
 update-python-dependencies:
     if [ -n {{ quote(supplier_update) }} ]; then uv run --isolated --locked --only-group tooling research-repo-tools deps update-python --all-projects --adopt-supplier {{ quote(supplier_update) }}; else uv run --locked --only-group tooling --inexact research-repo-tools deps update-python --all-projects; fi
 

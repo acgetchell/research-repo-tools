@@ -1,6 +1,5 @@
 """Exercise the maintainer's coverage merge with real workers and child data."""
 
-import importlib.util
 import json
 import os
 import subprocess
@@ -13,6 +12,7 @@ import pytest
 from coverage import CoverageData
 
 from research_repo_tools import files
+from tests.fixtures import load_script
 
 RUNNER = Path(__file__).resolve().parents[2] / "scripts/run_coverage.py"
 
@@ -47,10 +47,7 @@ def test_project_coverage_measures_owned_roots_without_generated_cache_inventory
 
 @pytest.mark.parametrize("failure", ["render", "publish"])
 def test_failed_coverage_publication_preserves_previous_pair(tmp_path, monkeypatch, failure):
-    spec = importlib.util.spec_from_file_location("run_coverage", RUNNER)
-    assert spec is not None and spec.loader is not None
-    harness = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(harness)
+    harness = load_script(RUNNER)
     monkeypatch.chdir(tmp_path)
     database = tmp_path / ".coverage"
     report = tmp_path / "coverage" / "cobertura.xml"

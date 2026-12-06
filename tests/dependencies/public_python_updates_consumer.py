@@ -1,5 +1,6 @@
 """Real uv source-policy and monotonic update contracts for installed consumers."""
 
+import hashlib
 import io
 import json
 import os
@@ -10,11 +11,15 @@ import tomllib
 import unittest
 import zipfile
 from contextlib import redirect_stderr, redirect_stdout
+from itertools import product
 from pathlib import Path
 from typing import override
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
-if not __package__:
+from packaging.version import Version
+
+if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from research_repo_tools import cli, config, dependencies, python_updates
@@ -115,19 +120,37 @@ class TestPythonUpdates(unittest.TestCase):
         self.assertEqual(self.manifest.read_bytes(), original)
         self.assertFalse((self.project / "uv.lock").exists())
 
-    def exact_git_source(self):
+    def test_narrow_update_uses_root_verified_pins_for_configured_nested_manifest(self):
+        settings = self.root / "research.toml"
+        settings.write_bytes(b'[deps]\npyproject="consumer/pyproject.toml"\n')
+        (self.root / "dependency-sources.toml").write_bytes(
+            b'schema=1\n[projects.nested]\necosystem="python"\ndirectory="consumer"\n'
+            b'[sources.supplier]\nproject="nested"\npackage="fixture-tool"\nversion="1.0"\n'
+        )
+        original = self.manifest.read_bytes().replace(b'"fixture-tool==1.0"', b'"fixture-tool==1.0", "other-tool==1.0"')
+        self.manifest.write_bytes(original)
+        wheel(self.wheels, "fixture-tool", "2.0")
+        for version in ("1.0", "2.0"):
+            wheel(self.wheels, "other-tool", version)
+        with redirect_stderr(io.StringIO()) as errors:
+            result = cli.main(["--root", str(self.root), "--config", str(settings), "deps", "update-python"])
+        self.assertEqual(result, 0, errors.getvalue())
+        manifest = tomllib.loads(self.manifest.read_bytes().decode())
+        self.assertEqual(manifest["dependency-groups"]["dev"], ["fixture-tool==1.0", "other-tool==2.0", {"include-group": "tooling"}])
+
+    def exact_git_source(self, directory="."):
         if os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1":
             self.skipTest("disposable Git mutations disabled")
         upstream = self.root / "Git supplier café"
-        upstream.mkdir()
+        package = upstream / directory
         tools = ("ruff", "ty", "pytest")
-        payload = wheel(upstream, "fixed-tool", "1.0", tuple(f'{name}==1.0; extra == "tools"' for name in tools), extras=("tools",))
-        (upstream / "pyproject.toml").write_bytes(
+        payload = wheel(package, "fixed-tool", "1.0", tuple(f'{name}==1.0; extra == "tools"' for name in tools), extras=("tools",))
+        (package / "pyproject.toml").write_bytes(
             b'[build-system]\nrequires=[]\nbuild-backend="backend"\nbackend-path=["."]\n'
             b'[project]\nname="fixed-tool"\nversion="1.0"\nrequires-python=">=3.15"\n'
             b'[project.optional-dependencies]\ntools=["ruff==1.0","ty==1.0","pytest==1.0"]\n'
         )
-        (upstream / "backend.py").write_text(
+        (package / "backend.py").write_text(
             "import pathlib, shutil\n"
             "def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):\n"
             f"    name = {payload.name!r}\n"
@@ -149,7 +172,7 @@ class TestPythonUpdates(unittest.TestCase):
         author = ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false")
         git(*author, "commit", "--quiet", "-m", "fixture")
         commit = git("--no-pager", "rev-parse", "HEAD")
-        (upstream / "backend.py").write_bytes(b'raise RuntimeError("must not follow the supplier branch")\n')
+        (package / "backend.py").write_bytes(b'raise RuntimeError("must not follow the supplier branch")\n')
         git(*author, "commit", "--quiet", "--all", "-m", "advance branch")
         self.assertNotEqual(git("--no-pager", "rev-parse", "HEAD"), commit)
         # Exercise HTTPS source identity with local, offline Git transport. The
@@ -166,7 +189,8 @@ class TestPythonUpdates(unittest.TestCase):
                 wheel(self.wheels, name, version)
         wheel(self.wheels, "fixed-tool", "1.0")  # Same-version registry impostor.
         source = self.manifest.read_text(encoding="utf-8").replace('tooling=["fixture-tool<3"]', 'tooling=["fixture-tool<3", "fixed-tool[tools]==1.0"]')
-        source += f'[tool.uv.sources]\nfixed-tool={{git="{url}",rev="{commit}"}}\n'
+        subdirectory = f',subdirectory="{directory}"' if directory != "." else ""
+        source += f'[tool.uv.sources]\nfixed-tool={{git="{url}",rev="{commit}"{subdirectory}}}\n'
         self.manifest.write_text(source, encoding="utf-8", newline="\n")
         self.environment.stop()
         self.environment = patch.dict(os.environ, self.env, clear=True)
@@ -174,15 +198,20 @@ class TestPythonUpdates(unittest.TestCase):
         self.addCleanup(self.environment.stop)
         return url, commit
 
-    def assert_git_identity(self, identity):
+    def assert_git_identity(self, identity, directory="."):
         url, commit = identity
+        location = {} if directory == "." else {"subdirectory": directory}
         manifest = tomllib.loads(self.manifest.read_text(encoding="utf-8"))
-        self.assertEqual(manifest["tool"]["uv"]["sources"], {"fixed-tool": {"git": url, "rev": commit}})
+        self.assertEqual(manifest["tool"]["uv"]["sources"], {"fixed-tool": {"git": url, "rev": commit, **location}})
         self.assertEqual(manifest["dependency-groups"]["tooling"], ["fixture-tool<3", "fixed-tool[tools]==1.0"])
         lock = tomllib.loads((self.project / "uv.lock").read_text(encoding="utf-8"))
         fixed = [package for package in lock["package"] if package["name"] == "fixed-tool"]
         self.assertEqual(len(fixed), 1)
-        self.assertEqual(fixed[0]["source"], {"git": f"{url}?rev={commit}#{commit}"})
+        self.assertEqual(set(fixed[0]["source"]), {"git"})
+        locked = urlsplit(fixed[0]["source"]["git"])
+        self.assertEqual(locked._replace(query="", fragment="").geturl(), url)
+        self.assertEqual(locked.fragment, commit)
+        self.assertEqual(parse_qs(locked.query, keep_blank_values=True), {key: [value] for key, value in {"rev": commit, **location}.items()})
         python = self.project / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
         result = subprocess.run(
             [str(python), "-I", "-X", "utf8", "-c", "import importlib.metadata as m; print(m.distribution('fixed-tool').read_text('direct_url.json'))"],
@@ -191,7 +220,7 @@ class TestPythonUpdates(unittest.TestCase):
             check=True,
             timeout=30,
         )
-        self.assertEqual(json.loads(result.stdout), {"url": url, "vcs_info": {"vcs": "git", "requested_revision": commit, "commit_id": commit}})
+        self.assertEqual(json.loads(result.stdout), {"url": url, "vcs_info": {"vcs": "git", "requested_revision": commit, "commit_id": commit}, **location})
         for name in ("ruff", "ty", "pytest"):
             self.assertEqual(self.installed_version(self.project, name), "1.0")
 
@@ -212,17 +241,24 @@ class TestPythonUpdates(unittest.TestCase):
         self.assertEqual(self.installed_version(self.project, "fixture-tool"), "2.0")
         self.assert_git_identity(identity)
 
-    def test_exact_git_source_template_aggregate_keeps_identity(self):
-        identity = self.exact_git_source()
+    def aggregate_recipe(self):
         launcher = self.root / "template launcher.py"
         launcher.write_text(
             "import os, sys\nfrom unittest.mock import patch\n"
             "from research_repo_tools import cli, python_updates\n"
             "args = sys.argv[1:]\n"
+            "if 'update-uv' in args and os.environ.get('FIXTURE_HOMEBREW_AHEAD'):\n"
+            "    from research_repo_tools import uv_update\n"
+            "    from subprocess import CompletedProcess\n"
+            "    def installed(program, arguments, **kwargs):\n"
+            "        assert arguments == ['--version'], 'unexpected package-manager mutation'\n"
+            "        return CompletedProcess(arguments, 0, 'uv ' + os.environ['FIXTURE_HOMEBREW_AHEAD'] + ' (Homebrew)')\n"
+            "    with patch.object(uv_update, 'run_safe_command', installed):\n"
+            "        sys.exit(cli.main(['deps', 'update-uv']))\n"
             "if 'update-python' in args:\n"
             "    with patch.object(python_updates.toolchain.Runtime, 'inspect', return_value=[]), "
             "patch.object(python_updates.toolchain.Runtime, 'project_environment', return_value=dict(os.environ)):\n"
-            "        sys.exit(cli.main(['deps', 'update-python', '--all-projects']))\n"
+            "        sys.exit(cli.main(args[args.index('research-repo-tools') + 1:]))\n"
             "if 'osv' in args:\n"
             "    import tomllib\n"
             "    from pathlib import Path\n"
@@ -232,6 +268,10 @@ class TestPythonUpdates(unittest.TestCase):
         )
         justfile = self.project / "justfile"
         justfile.write_text(justfile_with_uv_launcher(template("justfile"), sys.executable, str(launcher)), encoding="utf-8", newline="\n")
+
+    def test_exact_git_source_template_aggregate_keeps_identity(self):
+        identity = self.exact_git_source()
+        self.aggregate_recipe()
         for version in ("1.0", "2.0"):
             with self.subTest(version=version):
                 wheel(self.wheels, "fixture-tool", version)
@@ -239,6 +279,14 @@ class TestPythonUpdates(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(self.installed_version(self.project, "fixture-tool"), version)
                 self.assert_git_identity(identity)
+
+    def test_update_preserves_exact_git_subdirectory(self):
+        directory = "packages/fixed-tool"
+        identity = self.exact_git_source(directory)
+        wheel(self.wheels, "fixture-tool", "2.0")
+        self.assertEqual(self.all_projects(), (0, ""))
+        self.assertEqual(self.installed_version(self.project, "fixture-tool"), "2.0")
+        self.assert_git_identity(identity, directory)
 
     def test_exact_git_source_survives_failed_resolution_and_multi_project_sync_recovery(self):
         identity = self.exact_git_source()
@@ -467,19 +515,82 @@ class TestPythonUpdates(unittest.TestCase):
         self.manifest.write_bytes(
             self.manifest.read_bytes() + b'[tool.uv.workspace]\nmembers=["member"]\n[tool.research-repo-tools.toolchain]\ninherit-rust=true\n'
         )
-        for target in (self.manifest, member):
-            with self.subTest(target=target):
+        secret = "example-placeholder"
+        cases = (
+            ('[tool.uv.sources]\nfixture-tool={git="https://example.invalid/fixed.git",rev="main"}', "tool.uv.sources.fixture-tool"),
+            ('[project.optional-dependencies]\ncheck=["fixture-tool @ git+https://example.invalid/fixed.git@main"]', "project.optional-dependencies.check"),
+            ('[build-system]\nrequires=["fixture-tool @ https://example.invalid/fixed.GIT/unused/%2e%2e"]', "build-system.requires"),
+            (
+                f'[[tool.uv.dependency-metadata]]\nname="extension"\nrequires-dist=["fixture-tool @ git+https://example.invalid/fixed#subdirectory=@{"a" * 40}"]',
+                "dependency-metadata[0].requires-dist",
+            ),
+            (
+                f'[tool.uv.extra-build-dependencies]\nextension=[{{requirement="fixture-tool @ git+https://user:{secret}@example.invalid/fixed@{"a" * 40}"}}]',
+                "extra-build-dependencies.extension",
+            ),
+        )
+        for target, (source, diagnostic) in product((self.manifest, member), cases):
+            with self.subTest(target=target, field=diagnostic):
                 original = target.read_bytes()
-                candidate = original + b'[tool.uv.sources]\nfixture-tool={git="https://example.invalid/fixed.git",rev="main"}\n'
+                candidate = original + (source + "\n").encode()
                 target.write_bytes(candidate)
                 with patch.object(python_updates, "run_command_live", side_effect=AssertionError("started uv")):
                     result, errors = self.all_projects()
                 self.assertEqual(result, 1)
-                self.assertIn("full lowercase 40-character commit", errors)
+                self.assertIn(f"{target.relative_to(self.project).as_posix()}:", errors)
+                self.assertIn(diagnostic, errors)
+                self.assertIn("HTTPS repository URL" if secret in source else "full lowercase 40-character commit", errors)
+                self.assertNotIn(secret, errors)
                 self.assertEqual(target.read_bytes(), candidate)
                 self.assertFalse((self.project / "uv.lock").exists())
                 self.assertFalse((self.project / ".venv").exists())
                 target.write_bytes(original)
+
+    def test_workspace_update_keeps_direct_git_requirement_at_exact_commit(self):
+        original = self.manifest.read_bytes()
+        url, commit = self.exact_git_source()
+        self.manifest.write_bytes(original + b'[tool.uv.workspace]\nmembers=["member"]\n')
+        member = self.project / "member/pyproject.toml"
+        member.parent.mkdir()
+        declaration = f'[project]\nname="member"\nversion="1.0"\nrequires-python=">=3.15"\ndependencies=["fixed-tool @ git+{url}@{commit}"]\n'.encode()
+        member.write_bytes(declaration)
+        result, errors = self.all_projects()
+        self.assertEqual(result, 0, errors)
+        self.assertEqual(member.read_bytes(), declaration)
+        lock = tomllib.loads((self.project / "uv.lock").read_text(encoding="utf-8"))
+        self.assertEqual([p["source"] for p in lock["package"] if p["name"] == "fixed-tool"], [{"git": f"{url}?rev={commit}#{commit}"}])
+
+    def test_library_update_observes_the_nearest_configuration_without_an_explicit_root(self):
+        project = self.project / "independent"
+        project.mkdir()
+        manifest = project / "pyproject.toml"
+        original = b'[project]\nname="nested"\nversion="1"\nrequires-python=">=3.15"\n[dependency-groups]\ndev=["example>=1"]\n'
+        manifest.write_bytes(original)
+        (self.project / "uv.toml").write_bytes(b'override-dependencies=["example @ https://example.invalid/example.whl"]\n')
+        with patch.object(dependencies, "run_safe_command", side_effect=AssertionError("unexpected uv invocation")):
+            with self.assertRaisesRegex(ValueError, r"uv\.toml: tool\.uv\.override-dependencies: example: Python pin updates do not support direct"):
+                dependencies.update_dev_pins(manifest)
+            self.assertEqual(manifest.read_bytes(), original)
+            (project / "uv.toml").write_bytes(b"")
+            self.assertEqual(dependencies.update_dev_pins(manifest), {})
+        self.assertEqual(manifest.read_bytes(), original)
+        self.assertFalse((project / "uv.lock").exists())
+
+    def test_update_checks_direct_sources_in_uv_configuration_before_resolution(self):
+        with self.manifest.open("ab") as stream:
+            stream.write(b"[tool.uv.workspace]\nmembers=[]\n")
+        path = self.project / "uv.toml"
+        for requirement in ("git+https://example.invalid/repository@release", "${FIXTURE_SOURCE}"):
+            with self.subTest(requirement=requirement):
+                declaration = f'[[dependency-metadata]]\nname="extension"\nrequires-dist=["backend @ {requirement}"]\n'.encode()
+                path.write_bytes(declaration)
+                with patch.object(python_updates.dependencies, "update_project_groups", side_effect=AssertionError("started resolution")):
+                    result, error = self.all_projects()
+                self.assertEqual(result, 1)
+                self.assertIn("uv.toml:", error)
+                self.assertIn("dependency-metadata[0].requires-dist: backend", error)
+                self.assertEqual(path.read_bytes(), declaration)
+                self.assertFalse((self.project / "uv.lock").exists())
 
     def test_workspace_dev_supplier_with_conflicting_tooling_group(self) -> None:
         pin = self.rust_supplier_wheel()
@@ -632,6 +743,35 @@ class TestPythonUpdates(unittest.TestCase):
         self.assertEqual(rust.read_bytes(), pin)
         self.assertEqual(member.read_bytes(), member_bytes)
 
+    def test_aggregate_reports_build_constraint_and_preserves_its_artifact_hash(self):
+        uv_version = Version(self.uv("--version").stdout.split()[1])
+        artifact = self.wheels / "fixture_tool-1.0-py3-none-any.whl"
+        digest = "sha256:" + hashlib.sha256(artifact.read_bytes()).hexdigest()
+        constraint = (
+            f'build-constraint-dependencies=[{{requirement="fixture-tool==1.0", hashes=["{digest}"]}}]\n'
+            'extra-build-dependencies={extension=["fixture-tool==1.0"]}\n'
+        ).encode()
+        original = self.manifest.read_bytes().replace(b"[tool.uv]\n", b"[tool.uv]\n" + constraint)
+        self.manifest.write_bytes(original)
+        wheel(self.wheels, "fixture-tool", "2.0")
+        self.aggregate_recipe()
+        result = subprocess.run(["just", "update"], cwd=self.project, env=self.env, capture_output=True, encoding="utf-8", timeout=120)
+        # uv 0.12.16 introduced requirement tables in build-constraint-dependencies.
+        if uv_version < Version("0.12.16"):
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Failed to parse", result.stderr)
+            self.assertEqual(self.manifest.read_bytes(), original)
+            self.assertFalse((self.project / "uv.lock").exists())
+            self.assertFalse((self.project / ".venv").exists())
+            return
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("tool.uv.build-constraint-dependencies: fixture-tool==1.0 [resolver policy] -> ==1.0", result.stdout)
+        self.assertIn("tool.uv.extra-build-dependencies.extension: fixture-tool==1.0 [isolated build dependency] -> ==1.0", result.stdout)
+        self.assertEqual(self.installed_version(self.project, "fixture-tool"), "2.0")
+        self.assertIn(constraint, self.manifest.read_bytes())
+        lock = tomllib.loads((self.project / "uv.lock").read_text(encoding="utf-8"))
+        self.assertEqual(lock["manifest"]["build-constraints"], [{"name": "fixture-tool", "specifier": "==1.0", "hashes": [digest]}])
+
     def test_aggregate_advances_build_and_audit_pins_on_successive_updates(self):
         declarations = (
             'dev=[{include-group="audit"}]\n'
@@ -653,9 +793,18 @@ class TestPythonUpdates(unittest.TestCase):
         wheel(self.wheels, "fixture-tool", "2.0")
         wheel(self.wheels, "fixture-tool", "3.0")
         wheel(self.wheels, "semver", "4.0")
+        self.aggregate_recipe()
+        current_uv = self.uv("--version").stdout.split()[1]
+        # Even the minimum installed uv (0.12.10) is ahead of this project's old pin.
+        self.manifest.write_bytes(before.replace(f'required-version="=={current_uv}"'.encode(), b'required-version="==0.12.9"'))
+        self.assertNotEqual(self.manifest.read_bytes(), before)
         for version in ("3.1.2", "3.1.3"):
             wheel(self.wheels, "semver", version)
-            self.assertEqual(self.all_projects(), (0, ""))
+            env = self.env | ({"FIXTURE_HOMEBREW_AHEAD": current_uv} if version == "3.1.2" else {})
+            result = subprocess.run(["just", "update"], cwd=self.project, env=env, capture_output=True, encoding="utf-8", timeout=120)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            if version == "3.1.2":
+                self.assertIn(f"Homebrew uv {current_uv} is already newer", result.stdout)
             expected = before.replace(b"semver==3.1.1", f"semver=={version}".encode()).replace(b"fixture-tool==1.0", b"fixture-tool==2.0")
             expected = expected.replace(b"SemVer==3.1.1", f"SemVer=={version}".encode())
             self.assertEqual(self.manifest.read_bytes(), expected)
@@ -663,6 +812,140 @@ class TestPythonUpdates(unittest.TestCase):
             locked = tomllib.loads((self.project / "uv.lock").read_bytes().decode())["package"]
             self.assertEqual([pkg["version"] for pkg in locked if pkg["name"] == "semver"], [version])
         self.uv("lock", "--check")
+
+    def test_aggregate_lists_verified_pin_and_updates_independent_group(self):
+        scanner = self.independent_project()
+        manifest = scanner / "pyproject.toml"
+        with manifest.open("ab") as stream:
+            stream.write(b'\n[dependency-groups]\ndev=["fixture-library==1.0"]\n')
+        policy = self.project / "dependency-sources.toml"
+        policy.write_bytes(
+            b'schema=1\n[projects.main]\necosystem="python"\n[source-builds]\npackages=["fixture-tool"]\ngroup="dev"\n'
+            b'[[source-builds.external]]\npackage="fixture-tool"\nplatform="linux-x86_64"\nmember="tool"\n'
+            b'url="https://github.com/fixture/tool/releases/download/v1/file"\nsha256="' + b"a" * 64 + b'"\nwheel-member="fixture_tool-1.0.data/scripts/tool"\n'
+        )
+        self.aggregate_recipe()
+        with self.manifest.open("ab") as stream:
+            stream.write(
+                b'\n[tool.research-repo-tools.deps.tools]\nformatter_pin="formatter"\n[tool.research-repo-tools.deps.tool-owners]\nformatter="homebrew"\n'
+            )
+        with (self.project / "justfile").open("ab") as stream:
+            stream.write(b'\nformatter_pin := "2.1.0"\n')
+        wheel(self.wheels, "fixture-tool", "2.0")
+        for version in ("2.0", "3.0"):
+            wheel(self.wheels, "fixture-library", version)
+            result = subprocess.run(["just", "update"], cwd=self.project, env=self.env, capture_output=True, encoding="utf-8", timeout=120)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("justfile formatter_pin: formatter==2.1.0 [homebrew, deps.tools.formatter_pin]", result.stdout)
+            self.assertIn("pyproject.toml dependency-groups.dev: fixture-tool==1.0 [dependency-sources.toml source-builds.external", result.stdout)
+            self.assertIn(f"tooling/scanner/pyproject.toml dependency-groups.dev: fixture-library=={version}", result.stdout)
+            self.assertEqual(self.installed_version(scanner, "fixture-library"), version)
+            self.assertEqual(self.installed_version(self.project, "fixture-tool"), "1.0")
+        self.manifest.write_bytes(self.manifest.read_bytes().replace(b"fixture-tool==1.0", b"fixture-tool==2.0"))
+        paths = [p / name for p in (self.project, scanner) for name in ("pyproject.toml", "uv.lock")]
+        snapshot = {p: p.read_bytes() for p in paths}
+        original = policy.read_bytes()
+        for member, diagnostic in (
+            (b"fixture_tool-1.0.data/scripts/tool", "conflicts with verified wheel-member"),
+            (b"fixture_tool/tool", "missing version-specific verified wheel-member evidence"),
+        ):
+            with self.subTest(member=member):
+                policy.write_bytes(original.replace(b"fixture_tool-1.0.data/scripts/tool", member))
+                result = subprocess.run(["just", "update"], cwd=self.project, env=self.env, capture_output=True, encoding="utf-8", timeout=120)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(diagnostic, result.stderr)
+                self.assertEqual({p: p.read_bytes() for p in paths}, snapshot)
+                self.assertEqual(self.installed_version(self.project, "fixture-tool"), "1.0")
+
+    def test_workspace_update_preserves_and_reports_member_owned_pin(self):
+        member = self.project / "member/pyproject.toml"
+        member.parent.mkdir()
+        member.write_bytes(b'[project]\nname="member"\nversion="1.0"\nrequires-python=">=3.15"\n[dependency-groups]\ncustom=["member-tool==1.0"]\n')
+        (self.project / "dependency-sources.toml").write_bytes(
+            b'schema=1\n[projects.member]\necosystem="python"\ndirectory="member"\n'
+            b'[sources.member-tool]\nproject="member"\npackage="member-tool"\nversion="1.0"\n'
+        )
+        with self.manifest.open("ab") as stream:
+            stream.write(b'[tool.uv.workspace]\nmembers=["member"]\n')
+        for version in ("1.0", "2.0"):
+            wheel(self.wheels, "member-tool", version)
+        wheel(self.wheels, "fixture-tool", "2.0")
+        self.aggregate_recipe()
+        result = subprocess.run(["just", "update"], cwd=self.project, env=self.env, capture_output=True, encoding="utf-8", timeout=120)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("member/pyproject.toml dependency-groups.custom: member-tool==1.0 [dependency-sources.toml sources.member-tool]", result.stdout)
+        self.assertEqual(tomllib.loads(member.read_bytes().decode())["dependency-groups"]["custom"], ["member-tool==1.0"])
+        self.assertEqual(self.installed_version(self.project, "fixture-tool"), "2.0")
+
+    def test_aggregate_reports_effective_main_and_independent_tool_configurations(self):
+        scanner = self.independent_project()
+        with self.manifest.open("ab") as stream:
+            stream.write(b'[tool.research-repo-tools.toolchain.binaries]\nrumdl="9.0.0"\n')
+        with (scanner / "pyproject.toml").open("ab") as stream:
+            stream.write(b'[tool.research-repo-tools.toolchain.binaries]\ndprint="2.0.0"\n')
+        selected = self.project / "tools.toml"
+        selected.write_bytes(b'[deps]\npython-projects=["tooling/scanner"]\n[toolchain.binaries]\ngitleaks="1.0.0"\n')
+        with (
+            patch.object(python_updates.toolchain.Runtime, "inspect", return_value=[]),
+            patch.object(python_updates.toolchain.Runtime, "project_environment", return_value=self.env),
+            redirect_stdout(io.StringIO()) as output,
+            redirect_stderr(io.StringIO()) as errors,
+        ):
+            result = cli.main(["--root", str(self.project), "--config", str(selected), "deps", "update-python", "--all-projects"])
+        self.assertEqual(result, 0, errors.getvalue())
+        self.assertIn("tools.toml toolchain.binaries.gitleaks: 1.0.0 [toolchain upgrade]", output.getvalue())
+        self.assertIn("tooling/scanner/pyproject.toml tool.research-repo-tools.toolchain.binaries.dprint: 2.0.0 [toolchain upgrade]", output.getvalue())
+        self.assertNotIn("rumdl", output.getvalue())
+
+    def test_aggregate_refines_intel_macos_lock_and_restores_inactive_downgrade(self):
+        intel = "sys_platform == 'darwin' and platform_machine == 'x86_64'"
+        elsewhere = "sys_platform != 'darwin' or platform_machine != 'x86_64'"
+        constraints = [f"semgrep==1.182.1; {intel}", f"semgrep>=1.186.0; {elsewhere}"]
+        self.manifest.write_bytes(
+            self.manifest.read_bytes().replace(b'tooling=["fixture-tool<3"]', b'tooling=["fixture-tool<3","semgrep"]')
+            + ('no-build-package=["semgrep"]\nconstraint-dependencies=' + json.dumps(constraints) + "\n").encode()
+        )
+        for version in ("1.182.1", "1.186.0"):
+            wheel(self.wheels, "semgrep", version)
+        self.uv("sync", "--group", "dev")
+        lock = self.project / "uv.lock"
+
+        def branches():
+            return {pkg["version"]: pkg["resolution-markers"] for pkg in tomllib.loads(lock.read_text(encoding="utf-8"))["package"] if pkg["name"] == "semgrep"}
+
+        self.assertEqual(set(branches()), {"1.182.1", "1.186.0"})
+        self.assertTrue(all(len(markers) == 1 for markers in branches().values()))
+        for version in ("1", "2"):
+            wheel(self.wheels, "implementation-dependency", version)
+        forks = (
+            'implementation-dependency==1; platform_python_implementation == "PyPy"',
+            'implementation-dependency==2; platform_python_implementation != "PyPy"',
+        )
+        wheel(self.wheels, "fixture-tool", "2.0", forks)
+        wheel(self.wheels, "semgrep", "1.188.0")
+        self.aggregate_recipe()
+
+        def update():
+            return subprocess.run(["just", "update"], cwd=self.project, env=self.env, capture_output=True, encoding="utf-8", timeout=120, check=False)
+
+        result = update()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(set(branches()), {"1.182.1", "1.188.0"})
+        self.assertTrue(all(len(markers) == 2 for markers in branches().values()), branches())
+        self.assertIn("tool.uv.constraint-dependencies: semgrep==1.182.1", result.stdout)
+        original = lock.read_bytes(), self.manifest.read_bytes()
+        result = update()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((lock.read_bytes(), self.manifest.read_bytes()), original)
+        wheel(self.wheels, "semgrep", "1.181.0")
+        self.manifest.write_bytes(original[1].replace(b"semgrep==1.182.1", b"semgrep==1.181.0"))
+        before = self.manifest.read_bytes()
+        installed = self.installed_version(self.project, "semgrep")
+        result = update()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("refusing dependency downgrade", result.stderr)
+        self.assertEqual((lock.read_bytes(), self.manifest.read_bytes()), (original[0], before))
+        self.assertEqual(self.installed_version(self.project, "semgrep"), installed)
 
     def test_aggregate_retains_explicit_local_build_while_upgrading_other_pins(self):
         original = self.manifest.read_bytes().replace(b'tooling=["fixture-tool<3"]', b'tooling=["fixture-tool<3", "engine==1.0+cpu"]')
@@ -723,6 +1006,15 @@ class TestPythonUpdates(unittest.TestCase):
         self.assertEqual((scanner / "pyproject.toml").read_bytes(), original)
         self.assertEqual(self.installed_version(self.project, "fixture-tool"), "2.0")
         self.assertEqual(self.installed_version(scanner, "fixture-library"), "2.0")
+
+    def test_excluded_workspace_project_updates_its_own_lock_and_environment(self):
+        scanner = self.independent_project()
+        with self.manifest.open("a", encoding="utf-8", newline="\n") as stream:
+            stream.write('[tool.uv.workspace]\nmembers=["tooling/*"]\nexclude=["tooling/scanner"]\n')
+        wheel(self.wheels, "fixture-library", "2.0")
+        self.assertEqual(self.all_projects(), (0, ""))
+        self.assertEqual(self.installed_version(scanner, "fixture-library"), "2.0")
+        self.assertNotIn("fixture-library", (self.project / "uv.lock").read_text(encoding="utf-8"))
 
     def test_late_sync_failure_restores_all_projects_and_original_environments(self):
         scanner = self.independent_project()

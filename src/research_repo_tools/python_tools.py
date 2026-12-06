@@ -11,7 +11,8 @@ from packaging.version import Version
 
 from research_repo_tools.config import _table
 from research_repo_tools.python_baseline import PACKAGE, package_groups
-from research_repo_tools.toml_source import replace_array_strings
+from research_repo_tools.python_resolution import constraint_requirements
+from research_repo_tools.toml_source import replace_array_strings, uv_settings
 
 EXTRA = "python-tools"
 TOOLS = frozenset({"pytest", "ruff", "ty"})
@@ -26,7 +27,7 @@ def versions() -> dict[str, str]:
         if name not in TOOLS or item.marker is None or not item.marker.evaluate({"extra": EXTRA}):
             continue
         specs = list(item.specifier)
-        if item.url or item.extras or len(specs) != 1 or specs[0].operator != "==" or "*" in specs[0].version or name in result:
+        if item.url is not None or item.extras or len(specs) != 1 or specs[0].operator != "==" or "*" in specs[0].version or name in result:
             raise ValueError(f"installed {PACKAGE}[{EXTRA}] must provide one exact pin for {name}")
         result[name] = str(Version(specs[0].version))
     if result.keys() != TOOLS:
@@ -59,12 +60,12 @@ def _requirements(value: object, context: str) -> tuple[Requirement, ...]:
 def _external_constraints(document: dict[str, Any]) -> None:
     """Public dependencies and uv overrides cannot silently lose their authority."""
     project = _table(document.get("project", {}), "project")
-    uv = _table(_table(document.get("tool", {}), "tool").get("uv", {}), "tool.uv")
+    uv = uv_settings(document)
     constraints = list(_requirements(project.get("dependencies", []), "project.dependencies"))
     for name, entries in _table(project.get("optional-dependencies", {}), "project.optional-dependencies").items():
         constraints.extend(_requirements(entries, f"project.optional-dependencies.{name}"))
     for name in ("constraint-dependencies", "override-dependencies", "build-constraint-dependencies"):
-        constraints.extend(_requirements(uv.get(name, []), f"tool.uv.{name}"))
+        constraints.extend(Requirement(raw) for raw in constraint_requirements(uv, name))
     for item in constraints:
         if canonicalize_name(item.name) in TOOLS:
             raise ValueError(
@@ -98,7 +99,7 @@ def adopt_manifest(text: str) -> str:
             elif name in TOOLS:
                 specs = list(item.specifier)
                 stale_pin = len(specs) == 1 and specs[0].operator == "==" and "*" not in specs[0].version
-                if item.url or item.marker or item.extras or not stale_pin and authority[name] not in item.specifier:
+                if item.url is not None or item.marker or item.extras or not stale_pin and authority[name] not in item.specifier:
                     raise ValueError(f"{group}: {raw} conflicts with shared {name}=={authority[name]}; reconcile the constraint before adoption")
                 replacements[raw] = item.name
         if replacements:
@@ -118,7 +119,7 @@ def check_declarations(document: dict[str, Any]) -> None:
     for group, entries in groups.items():
         for raw in entries:
             item = Requirement(raw)
-            if canonicalize_name(item.name) in TOOLS and (item.specifier or item.url or item.extras or item.marker):
+            if canonicalize_name(item.name) in TOOLS and (item.specifier or item.url is not None or item.extras or item.marker):
                 raise ValueError(f"{group}: {raw} competes with the installed python-tools extra; use an unversioned requirement")
 
 

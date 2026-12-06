@@ -11,7 +11,7 @@ import stat
 import subprocess
 import sys
 import tomllib
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -38,7 +38,7 @@ def _remove_readonly(function: Callable[..., object], path: str, error: BaseExce
 
 
 @contextmanager
-def native_workspace() -> Iterator[Path]:
+def native_workspace() -> Generator[Path]:
     """Provide the runner-local setup workspace and remove it when the check completes."""
     require_hosted_runner()
     directory = Path(os.environ["RUNNER_TEMP"]).resolve() / "rrt-setup"
@@ -106,7 +106,7 @@ def isolated_environment(directory: Path) -> dict[str, str]:
 
 def release_environment(env: dict[str, str]) -> dict[str, str]:
     """Give only installed-package release operations the parent lookup tokens."""
-    return {**env, **{name: value for name in release_credentials.VARIABLES if (value := os.environ.get(name))}}
+    return {**env, **{name: value for name in release_credentials.VARIABLES if (value := os.environ.get(name, ""))}}
 
 
 def run(command: list[str], *, cwd: Path, env: dict[str, str], expected: int = 0, input: str | None = None) -> str:

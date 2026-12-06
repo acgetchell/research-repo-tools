@@ -132,7 +132,7 @@ class TestCommandTiming(unittest.TestCase):
                     injected += "import time;time.sleep(30)\npathlib.Path('survived').touch()\n"
                     # The Windows venv executable launches a second process.
                     # The base interpreter makes the workload the direct child.
-                    base_python = sys._base_executable  # ty: ignore[unresolved-attribute]  CPython's base interpreter behind the venv.
+                    base_python = sys._base_executable  # ty: ignore[missing-attribute]  CPython's base interpreter behind the venv.
                     self.declare(timeout=0.5, preflight_python=base_python)
                 else:
                     ordinal = {"preflight": 1, "warmup": 2, "sample": 3, "probe": 1}[stage]

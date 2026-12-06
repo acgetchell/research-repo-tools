@@ -150,7 +150,7 @@ class TestWindowsHardware(unittest.TestCase):
                 "memory=(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory} | ConvertTo-Json -Compress"
             )
             started = time.monotonic()
-            shell = "pwsh" if shutil.which("pwsh") else "powershell"
+            shell = "pwsh" if shutil.which("pwsh") is not None else "powershell"
             output = _probe((shell, "-NoProfile", "-NonInteractive", "-Command", script), root, os.environ, 30)
             self.assertIsNotNone(output, "native CI must exercise the comparison query")
             observed = json.loads(output or "null")

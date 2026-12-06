@@ -46,6 +46,7 @@ from research_repo_tools.runtime_policy import (
     runtime_requirements,
     verify_runtime,
 )
+from research_repo_tools.toml_source import uv_settings
 
 __all__ = ["install_runtime", "record_runtime_policy", "resolve_runtime"]
 
@@ -185,7 +186,7 @@ def record_runtime_policy(
     if policy is None or (not consumer and (policy.projects != (DependencyProject("python"),) or policy.selections)):
         raise ValueError("runtime recording requires exactly one dedicated Python project without source overrides")
     document = tomllib.loads(read_regular(root / "pyproject.toml", 4 * 1024 * 1024).decode("utf-8"))
-    uv = table(table(document.get("tool", {}), "tool").get("uv", {}), "uv")
+    uv = uv_settings(document)
     if consumer:
         declaration = declared_requirements(document, PACKAGE)[0]
         requirements = [f"{PACKAGE}{declaration.specifier}"]

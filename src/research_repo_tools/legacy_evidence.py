@@ -141,7 +141,7 @@ def convert_csv(payload: bytes, manifest: bytes, configuration: bytes) -> Eviden
                 continue
             if not fields["point"]:
                 raise ValueError(f"legacy {side} bounds require a point estimate")
-            numbers = [float(fields[part]) if fields.get(part) else None for part in ("point", "lower", "upper", "confidence-level")]
+            numbers = [float(fields[part]) if fields.get(part, "") else None for part in ("point", "lower", "upper", "confidence-level")]
             assert numbers[0] is not None
             samples[side].append((name, Estimate(numbers[0], _parse_interval(numbers[1], numbers[2], numbers[3]))))
             present = True

@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 from research_repo_tools.cli import main
 from research_repo_tools.criterion import COMPARISON_SCHEMA, Estimate, Sample, compare_samples, serialize_comparison
-from research_repo_tools.evidence import Evidence, Provenance, fingerprint_files, serialize_evidence
+from research_repo_tools.evidence import Evidence, Provenance, deterministic_json, fingerprint_files, serialize_evidence, sha256
 from research_repo_tools.performance_release import (
     load_performance_release,
     load_preparation,
@@ -83,6 +83,26 @@ def evidence(root):
             (phase, Provenance(revision, digest, digest, (("release", tag), ("fingerprint-schema", "research-repo-tools/files/v1"))))
             for phase, revision, tag in (("baseline", BASELINE, "v1.0.0"), ("current", CURRENT, "v1.1.0"))
         ),
+    )
+
+
+def add_correctness_fixture(root: Path) -> None:
+    with (root / "release.toml").open("ab") as stream:
+        stream.write(b'correctness="checks.toml"\n')
+    (root / "tool-version").write_bytes(b"fixture 1\n")
+    (root / "check.py").write_bytes(
+        b"import os, sys\nfrom pathlib import Path\nstage = sys.argv[1]\n"
+        b"if stage == 'version':\n    print(Path('tool-version').read_text(encoding='utf-8').strip())\n    sys.exit(0)\n"
+        b"with Path('calls').open('ab') as out:\n    out.write(stage.encode() + b'\\n')\n"
+        b"sys.exit(stage == os.environ.get('FAIL_STAGE'))\n"
+    )
+    cmd = json.dumps(sys.executable, ensure_ascii=False)
+    (root / "checks.toml").write_bytes(
+        (
+            'schema=1\n[release-tests]\nordinary=["unit"]\nslow=["stress"]\ninputs=["source.py","check.py"]\n'
+            f'environment=["RRT_TEST_FEATURE"]\nprobes=[[{cmd},"check.py","version"]]\n'
+            + "".join(f'[[checks]]\nname="{name}"\ncommand=[{cmd}, "check.py", "{name}"]\n' for name in ("unit", "stress"))
+        ).encode()
     )
 
 
@@ -395,6 +415,306 @@ class TestPreparation(unittest.TestCase):
                 {path: path.read_bytes() for path in files if path != root / settings.preparation},
                 {path: value for path, value in files.items() if path != root / settings.preparation},
             )
+
+    def test_candidate_runs_ordinary_then_slow_then_acquisition_and_reuses_exact_success(self):
+        self.models()
+        self.enterContext(patch("research_repo_tools.validation.resolve_revision", side_effect=lambda root, ref: self.refs[ref]))
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            settings = fixture(root)
+            add_correctness_fixture(root)
+            checks = root / "checks.toml"
+            prepare_performance(root, settings)
+            validate = ["--root", str(root), "validation", "release-tests", "checks.toml"]
+            acquire = ["--root", str(root), "performance", "release", "release.toml", "--allow-git-mutations"]
+            log = root / "calls"
+            with patch("research_repo_tools.performance_acquisition.measure_pair", return_value=evidence(root)) as measure:
+                with patch.dict(os.environ, {"FAIL_STAGE": "unit"}):
+                    self.assertEqual(main(acquire), 1)
+                    self.assertEqual(log.read_bytes(), b"unit\n")
+                    measure.assert_not_called()
+                self.assertEqual(main([*validate, "ordinary"]), 0)
+                self.assertEqual(log.read_bytes(), b"unit\nunit\n")
+                with patch.dict(os.environ, {"FAIL_STAGE": "stress"}):
+                    self.assertEqual(main(acquire), 1)
+                    self.assertEqual(log.read_bytes(), b"unit\nunit\nstress\n")
+                    measure.assert_not_called()
+                self.assertEqual(main([*validate, "slow"]), 0)
+                before = log.read_bytes()
+                self.assertEqual(main(acquire), 0)
+                self.assertEqual(log.read_bytes(), before)
+                measure.assert_called_once()
+                (root / "source.py").write_bytes(b"# changed input\n")
+                self.assertEqual(main([*validate, "slow", "--reuse"]), 0)
+                self.assertEqual(log.read_bytes(), before + b"unit\nstress\n")
+                self.refs["HEAD"] = "e" * 40
+                self.assertEqual(main([*validate, "ordinary", "--reuse"]), 0)
+                self.assertEqual(log.read_bytes(), before + b"unit\nstress\nunit\n")
+                checks.write_bytes(checks.read_bytes().replace(b'slow=["stress"]', b'slow=["unit"]'))
+                self.assertEqual(main([*validate, "ordinary"]), 1)
+                self.assertEqual(log.read_bytes(), before + b"unit\nstress\nunit\n")
+
+    def test_acquisition_retains_only_the_source_environment_and_tools_that_passed(self):
+        self.models()
+        self.enterContext(patch("research_repo_tools.validation.resolve_revision", side_effect=lambda root, ref: self.refs[ref]))
+        for change in ("input", "environment", "probe"):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, RRT_TEST_FEATURE="original"):
+                root = Path(temporary).resolve()
+                fixture(root)
+                add_correctness_fixture(root)
+                settings = load_performance_release(root, "release.toml")
+                prepare_performance(root, settings)
+
+                def measure(*args, **kwargs):
+                    self.assertEqual((root / "calls").read_bytes(), b"unit\nstress\n")
+                    if change == "input":
+                        (root / "source.py").write_bytes(b"# different working tree, same HEAD\n")
+                    elif change == "environment":
+                        os.environ["RRT_TEST_FEATURE"] = "changed"
+                    else:
+                        (root / "tool-version").write_bytes(b"fixture 2\n")
+                    return evidence(root)
+
+                with (
+                    patch("research_repo_tools.performance_acquisition.measure_pair", side_effect=measure) as acquisition,
+                    self.assertRaisesRegex(ValueError, "correctness inputs changed"),
+                ):
+                    measure_release(root, settings, allow_git_mutations=True)
+                acquisition.assert_called_once()
+                self.assertFalse((root / settings.payload).exists())
+                self.assertFalse((root / settings.manifest).exists())
+                self.assertFalse((root / "report.md").exists())
+
+    def test_preparation_and_raw_evidence_preserve_correctness_only_inputs(self):
+        self.models()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            fixture(root)
+            add_correctness_fixture(root)
+            settings = load_performance_release(root, "release.toml")
+            prepare_performance(root, settings)
+            fixture_path = root / "check.py"
+            original = fixture_path.read_bytes()
+            for field in ("preparation", "payload", "manifest"):
+                with self.subTest(field=field), self.assertRaisesRegex(ValueError, "duplicate target"):
+                    conflicting = replace(settings, **{field: "check.py"})
+                    if field == "preparation":
+                        prepare_performance(root, conflicting)
+                    else:
+                        measure_release(root, conflicting, allow_git_mutations=True)
+                self.assertEqual(fixture_path.read_bytes(), original)
+            self.assertFalse((root / "calls").exists())
+
+    def test_release_preflights_future_checkpoint_entries_against_correctness_globs(self):
+        self.models()
+        for scheduled in (False, True):
+            with self.subTest(scheduled=scheduled), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary).resolve()
+                suite_fixture(root, scheduled=scheduled)
+                add_correctness_fixture(root)
+                settings = load_performance_release(root, "release.toml")
+                reference = root / "fixtures/expected"
+                reference.mkdir(parents=True)
+                checks = root / "checks.toml"
+                declaration = checks.read_bytes()
+                original = prepare_performance(root, settings)
+                checkpoint = "fixtures/journal"
+                schema_entries = ("events.jsonl", "unit-started-trial-2.json", "unit-trial-2.json") if scheduled else ("unit-shared.json",)
+                for name in ("header.json", ".writer", *schema_entries):
+                    with self.subTest(name=name):
+                        (reference / name).write_bytes(b"reference")
+                        pattern = "fixtures/**/*.json" if name == "header.json" else f"fixtures/**/{name}"
+                        checks.write_bytes(declaration.replace(b'"source.py"', json.dumps(pattern).encode()))
+                        self.assertIn(reference / name, root.glob(pattern))
+                        for operation in (prepare_performance, measure_release):
+                            with self.assertRaisesRegex(ValueError, "release output matches a correctness input pattern") as failure:
+                                operation(root, settings, checkpoint=checkpoint)
+                            self.assertIn(f"{checkpoint}/", str(failure.exception))
+                        self.assertFalse((root / checkpoint).exists())
+                        self.assertFalse((root / "calls").exists())
+                        self.assertFalse((root / "target/rrt-release-tests").exists())
+                        self.assertEqual((reference / name).read_bytes(), b"reference")
+                        self.assertEqual(load_preparation(root, settings), original)
+
+    def test_generated_report_cannot_replace_the_correctness_declaration(self):
+        self.models()
+        self.enterContext(patch("research_repo_tools.validation.resolve_revision", side_effect=lambda root, ref: self.refs[ref]))
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            fixture(root)
+            add_correctness_fixture(root)
+            settings = load_performance_release(root, "release.toml")
+            declaration = root / "history/README.md"
+            declaration.parent.mkdir()
+            (root / "checks.toml").rename(declaration)
+            original = declaration.read_bytes()
+            release = root / "release.toml"
+            release.write_bytes(release.read_bytes().replace(b'correctness="checks.toml"', b'correctness="history/README.md"'))
+            settings = load_performance_release(root, "release.toml")
+            prepare_performance(root, settings)
+            with (
+                patch("research_repo_tools.performance_acquisition.measure_pair", return_value=evidence(root)),
+                self.assertRaisesRegex(ValueError, "duplicate target"),
+            ):
+                measure_release(root, settings, allow_git_mutations=True)
+            self.assertEqual(declaration.read_bytes(), original)
+            retained = {root / name: (root / name).read_bytes() for name in (settings.payload, settings.manifest)}
+            self.assertFalse((root / "report.md").exists())
+            retry = ["--root", str(root), "performance", "promote", "release.toml", "--from-release"]
+            with patch("research_repo_tools.performance_acquisition.measure_pair", side_effect=AssertionError("retry reacquired")):
+                self.assertEqual(main(retry), 1)
+                self.assertEqual(declaration.read_bytes(), original)
+                self.assertFalse((root / "report.md").exists())
+                (root / "report.toml").write_bytes((root / "report.toml").read_bytes().replace(b'archive="history"', b'archive="published"'))
+                self.assertEqual(main(retry), 0)
+            self.assertTrue((root / "report.md").is_file())
+            self.assertEqual(declaration.read_bytes(), original)
+            self.assertEqual({path: path.read_bytes() for path in retained}, retained)
+
+    def test_promotion_requires_the_correctness_identity_that_gated_the_retained_measurements(self):
+        from research_repo_tools import validation
+        from research_repo_tools.performance_release import _release_report_plan
+
+        self.models()
+        self.enterContext(patch("research_repo_tools.validation.resolve_revision", side_effect=lambda root, ref: self.refs[ref]))
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            fixture(root)
+            add_correctness_fixture(root)
+            declaration = root / "checks.toml"
+            policy = declaration.read_bytes().replace(b'"source.py"', b'"source*.py"')
+            declaration.write_bytes(policy)
+            settings = load_performance_release(root, "release.toml")
+            prepare_performance(root, settings)
+
+            def interrupt():
+                raise RuntimeError("retry promotion")
+
+            with patch("research_repo_tools.performance_acquisition.measure_pair", return_value=evidence(root)) as acquire:
+                with self.assertRaisesRegex(RuntimeError, "retry promotion"):
+                    measure_release(root, settings, allow_git_mutations=True, before_promotion=interrupt)
+                saved = _release_report_plan(root, settings)
+                check = root / "check.py"
+                original = check.read_bytes()
+                check.write_bytes(original + b"# edited after acquisition\n")
+                with self.assertRaisesRegex(ValueError, "retained measurements"):
+                    publish_publication(saved)
+                args = ["--root", str(root), "performance", "promote", "release.toml", "--from-release"]
+                self.assertEqual(main(args), 1)
+                self.assertFalse((root / "report.md").exists())
+                check.write_bytes(original)
+                run_probe = validation.run_command
+                extra = root / "source-extra.py"
+                for path, message in ((extra, "input inventory"), (declaration, "declaration")):
+                    with self.subTest(path=path.name):
+
+                        def change_during_probe(*args, **kwargs):
+                            result = run_probe(*args, **kwargs)
+                            path.write_bytes((policy if path == declaration else b"") + b"# changed during probe\n")
+                            return result
+
+                        with patch.object(validation, "run_command", side_effect=change_during_probe), self.assertRaisesRegex(ValueError, message):
+                            _release_report_plan(root, settings)
+                        self.assertFalse((root / "report.md").exists())
+                        if path == declaration:
+                            declaration.write_bytes(policy)
+                        else:
+                            extra.unlink()
+                self.assertEqual(main(args), 0)
+                manifest = root / settings.manifest
+                manifest.write_bytes(serialize_evidence(evidence(root))[1])
+                with self.assertRaisesRegex(ValueError, "acquisition gates"):
+                    _release_report_plan(root, settings)
+                acquire.assert_called_once()
+                self.assertEqual((root / "calls").read_bytes(), b"unit\nstress\n")
+
+    def test_saved_readme_plan_observes_changes_to_the_correctness_declaration(self):
+        self.models()
+        self.enterContext(patch("research_repo_tools.validation.resolve_revision", side_effect=lambda root, ref: self.refs[ref]))
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            fixture(root)
+            add_correctness_fixture(root)
+            settings = load_performance_release(root, "release.toml")
+            prepare_performance(root, settings)
+            with patch("research_repo_tools.performance_acquisition.measure_pair", return_value=evidence(root)):
+                measure_release(root, settings, allow_git_mutations=True)
+            plan = load_readme_plan(root, settings)
+            readme = root / "README.md"
+            original = readme.read_bytes()
+            self.assertIn(readme, plan.changed_paths)
+            declaration = root / "checks.toml"
+            declaration.write_bytes(declaration.read_bytes().replace(b'inputs=["source.py"', b'inputs=["README.md","source.py"'))
+            with self.assertRaisesRegex(ValueError, "changed after planning: checks.toml"):
+                publish_publication(plan)
+            self.assertEqual(readme.read_bytes(), original)
+
+    def test_release_artifacts_cannot_overwrite_either_correctness_receipt(self):
+        self.models()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            fixture(root)
+            add_correctness_fixture(root)
+            settings = load_performance_release(root, "release.toml")
+            original = (root / "release.toml").read_bytes()
+            for stage in ("ordinary", "slow"):
+                receipt = f"target/rrt-release-tests/{stage}.json"
+                for field in ("measurement", "report", "publication", "preparation", "payload", "manifest", "correctness"):
+                    with self.subTest(stage=stage, field=field), self.assertRaisesRegex(ValueError, "duplicate target"):
+                        prepare_performance(root, replace(settings, **{field: receipt.upper()}))
+                with self.assertRaisesRegex(ValueError, "duplicate target"):
+                    prepare_performance(root, settings, checkpoint=receipt)
+                destination = root / receipt
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(original)
+                with self.assertRaisesRegex(ValueError, "duplicate target"):
+                    load_performance_release(root, receipt)
+                self.assertEqual(destination.read_bytes(), original)
+                destination.unlink()
+            self.assertFalse((root / settings.preparation).exists())
+            self.assertFalse((root / "calls").exists())
+
+    @unittest.skipIf(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", "Git-mutating fixture disabled")
+    def test_tagged_correctness_accepts_clean_sha256_checkout_and_rejects_dirty_source(self):
+        from research_repo_tools.process import run_git_bytes
+
+        environment = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+        environment.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        self.enterContext(patch.dict(os.environ, environment, clear=True))
+        with tempfile.TemporaryDirectory(prefix="local sha256 ") as temporary:
+            root = Path(temporary).resolve()
+            fixture(root)
+            add_correctness_fixture(root)
+            (root / ".gitignore").write_bytes(b"target/\nscratch/\ncalls\n")
+            with (root / "release.toml").open("ab") as stream:
+                stream.write(b'mode="explicit"\ncurrent="v1.1.0"\nbaseline="v1.0.0"\n')
+            settings = load_performance_release(root, "release.toml")
+            run_git_bytes(["init", "--template=", "--object-format=sha256"], cwd=root)
+            run_git_bytes(["add", "."], cwd=root)
+            run_git_bytes(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "fixture"], cwd=root)
+            for tag in ("v1.0.0", "v1.1.0"):
+                run_git_bytes(["tag", tag], cwd=root)
+            record = prepare_performance(root, settings)
+            self.assertRegex(record.current_revision, r"^[0-9a-f]{64}$")
+            source = root / "source.py"
+            original = source.read_bytes()
+            source.write_bytes(b"# dirty\n")
+            with self.assertRaisesRegex(ValueError, "checkout is dirty"):
+                measure_release(root, settings, allow_git_mutations=True)
+            self.assertFalse((root / "calls").exists())
+            source.write_bytes(original)
+            measured = evidence(root)
+            measured = replace(measured, sources=tuple((phase, replace(value, revision=record.current_revision)) for phase, value in measured.sources))
+            with patch("research_repo_tools.performance_acquisition.measure_pair", return_value=measured) as acquisition:
+                measure_release(root, settings, allow_git_mutations=True)
+            acquisition.assert_called_once()
+            self.assertEqual((root / "calls").read_bytes(), b"unit\nstress\n")
+            receipt = json.loads((root / "target/rrt-release-tests/slow.json").read_bytes())
+            self.assertEqual(receipt.pop("suite"), "slow")
+            self.assertTrue(receipt.pop("checks"))
+            identity = sha256(deterministic_json({**receipt, "passed-through": "slow"}))
+            payload, manifest = serialize_evidence(replace(measured, correctness_sha256=identity))
+            self.assertEqual(((root / settings.payload).read_bytes(), (root / settings.manifest).read_bytes()), (payload, manifest))
 
     def test_failed_handoff_capture_preserves_raw_evidence_for_offline_promotion_retry(self):
         self.models()

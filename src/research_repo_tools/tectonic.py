@@ -33,7 +33,7 @@ def discover_environment(
         if env.get("TECTONIC_DEP_BACKEND") != "vcpkg" or not root or not (Path(root) / "installed" / triplet).is_dir():
             raise ValueError("configure TECTONIC_DEP_BACKEND=vcpkg and a provisioned VCPKG_ROOT/installed/VCPKGRS_TRIPLET before building Tectonic")
         result = {"TECTONIC_DEP_BACKEND": "vcpkg", "VCPKG_ROOT": str(Path(root).resolve()), "VCPKGRS_TRIPLET": triplet}
-        if env.get("VCPKGRS_DYNAMIC"):
+        if env.get("VCPKGRS_DYNAMIC", ""):
             result["VCPKGRS_DYNAMIC"] = env["VCPKGRS_DYNAMIC"]
     else:
         if env.get("TECTONIC_DEP_BACKEND", "pkg-config") != "pkg-config":
@@ -48,7 +48,7 @@ def discover_environment(
             # These probes only read installation/SDK locations.
             import shutil
 
-            if shutil.which("brew", path=env.get("PATH")) and shutil.which("xcrun", path=env.get("PATH")):
+            if shutil.which("brew", path=env.get("PATH")) is not None and shutil.which("xcrun", path=env.get("PATH")) is not None:
                 repository = run_command("brew", ["--repository"], env=env, timeout=30).stdout.strip()
                 sdk = run_command("xcrun", ["--sdk", "macosx", "--show-sdk-version"], env=env, timeout=30).stdout.strip()
                 if not repository or re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", sdk) is None:
@@ -70,7 +70,7 @@ def discover_environment(
                 missing.append(package)
         if missing:
             raise ValueError(f"pkg-config could not resolve: {', '.join(missing)}; provision native development files or declare PKG_CONFIG_PATH")
-        result = {name: env[name] for name in ("TECTONIC_DEP_BACKEND", "PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR", "PKG_CONFIG_SYSROOT_DIR") if env.get(name)}
+        result = {name: env[name] for name in ("TECTONIC_DEP_BACKEND", "PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR", "PKG_CONFIG_SYSROOT_DIR") if env.get(name, "")}
     if any(any(character in value for character in "\0\r\n") for value in result.values()):
         raise ValueError("native environment values must not contain NUL/CR/LF")
     return result

@@ -2,6 +2,8 @@
 
 from pathlib import Path
 
+from tests.fixtures import snapshot as snapshot
+
 _VERSION = "1.2.3"
 _DOI = "10.5281/zenodo.12345"
 _RELEASE_DATE = "2026-08-04"
@@ -29,7 +31,3 @@ def write_project(
     }
     for filename, content in files.items():
         (root / filename).write_text(content, encoding="utf-8", newline="\n")
-
-
-def snapshot(root: Path) -> dict[str, bytes]:
-    return {path.relative_to(root).as_posix(): path.read_bytes() for path in root.rglob("*") if path.is_file()}

@@ -13,10 +13,11 @@ from dataclasses import dataclass, replace
 from datetime import date
 from enum import StrEnum
 from pathlib import Path
-from typing import Literal, TypeIs, cast
+from typing import Literal, cast
 
 from packaging.utils import canonicalize_name
 
+from research_repo_tools._parsed_values import is_string_mapping
 from research_repo_tools.archive_changelog import ParsedChangelog, parse_changelog
 from research_repo_tools.config import Config, ReleasePolicy, load
 from research_repo_tools.release_tags import SEMVER_PATTERN
@@ -47,14 +48,9 @@ class ReleaseCheckError(ValueError):
     """Raised when release metadata cannot be parsed unambiguously."""
 
 
-def _is_parsed_object(value: object) -> TypeIs[ParsedObject]:
-    """Return true when a parsed TOML value is an object with string keys."""
-    return isinstance(value, dict) and all(isinstance(key, str) for key in value)
-
-
 def _require_parsed_object(value: object, context: str) -> ParsedObject:
     """Return *value* as a TOML object or raise with context."""
-    if not _is_parsed_object(value):
+    if not is_string_mapping(value):
         msg = f"{context} is not a TOML object"
         raise ReleaseCheckError(msg)
     return value
@@ -69,7 +65,7 @@ def _read_toml(path: Path) -> ParsedObject:
 def _require_table(data: ParsedObject, key: str, path: Path) -> ParsedObject:
     """Return a required child TOML table."""
     table = data.get(key)
-    if not _is_parsed_object(table):
+    if not is_string_mapping(table):
         msg = f"{path} is missing a [{key}] table"
         raise ReleaseCheckError(msg)
     return table
@@ -199,7 +195,7 @@ def _cargo_workspace(package: Path, *, checkout: Path | None) -> tuple[Path, lis
     package = selected.parent
     limit = checkout.resolve() if checkout is not None else None
     declaration = _read_toml(selected).get("package", {})
-    explicit = declaration.get("workspace") if _is_parsed_object(declaration) else None
+    explicit = declaration.get("workspace") if is_string_mapping(declaration) else None
     if explicit is not None:
         if not isinstance(explicit, str) or Path(explicit).is_absolute():
             raise ReleaseCheckError(f"{selected}: package.workspace must be a relative path")
@@ -311,7 +307,7 @@ def _local_cargo_dependencies(manifest: Path, root: Path, workspace_deps: Parsed
         base = manifest.parent
         if dependency.get("workspace") is True:
             inherited = workspace_deps.get(name)
-            if not _is_parsed_object(inherited):
+            if not is_string_mapping(inherited):
                 continue
             dependency, base = inherited, root
         path = dependency.get("path")
@@ -501,7 +497,7 @@ def _uv_lock_reference(path: Path, project: PythonProjectInfo, member: str) -> V
         if (
             isinstance(name, str)
             and canonicalize_name(name) == canonicalize_name(project.name)
-            and _is_parsed_object(source)
+            and is_string_mapping(source)
             and (source.get("editable") == member or source.get("virtual") == member)
         ):
             candidates.append(index)
@@ -746,8 +742,8 @@ def _uv_workspace(project: Path, checkout: Path) -> tuple[Path, list[Path]]:
             manifest = _checked_metadata_file(manifest, checkout)
             manifests.append(manifest)
             tool = _read_toml(manifest).get("tool", {})
-            uv = tool.get("uv", {}) if _is_parsed_object(tool) else {}
-            if _is_parsed_object(uv) and "workspace" in uv:
+            uv = tool.get("uv", {}) if is_string_mapping(tool) else {}
+            if is_string_mapping(uv) and "workspace" in uv:
                 return (owner if owner == project or selected in project_manifests(owner, "python") else project), manifests
         if owner == checkout:
             break
@@ -767,8 +763,8 @@ def python_version_references(
     if "project" not in document:
         return []
     tool = document.get("tool", {})
-    uv = tool.get("uv", {}) if _is_parsed_object(tool) else {}
-    packaged = uv.get("package") if _is_parsed_object(uv) else None
+    uv = tool.get("uv", {}) if is_string_mapping(tool) else {}
+    packaged = uv.get("package") if is_string_mapping(uv) else None
     if packaged_only and packaged is not True and "build-system" not in document:
         return []
     if kind != "python" and (packaged_only or (root / "Cargo.toml").is_file()) and packaged is False:
@@ -805,7 +801,7 @@ def _version_references(root: Path, package: PackageInfo, policy: ReleasePolicy 
     if (root / "CITATION.cff").is_file():
         references.append(_citation_reference(root / "CITATION.cff"))
     references.extend(_changelog_comparison_references(changelog_path, package.version))
-    if package.name and cargo:
+    if package.name is not None and cargo:
         for path in _iter_markdown_files(root, policy):
             references.extend(_dependency_references(path, package.name))
             references.extend(_cargo_add_references(path, package.name))

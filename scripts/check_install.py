@@ -369,7 +369,7 @@ def check_git_calibration(consumer: Path, sdist: Path, suite: Path, uv: str, pyt
     (project / "pyproject.toml").write_bytes(
         (
             '[project]\nname="study"\nversion="1"\nrequires-python=">=3.15"\n'
-            f'[dependency-groups]\ntooling=["research-repo-tools=={version}"]\n[tool.uv.sources]\nresearch-repo-tools={{git="{url}", rev="{commit}"}}\n'
+            f'[dependency-groups]\ntooling=["research-repo-tools=={version}", "importlib-metadata==10.2.0"]\n[tool.uv.sources]\nresearch-repo-tools={{git="{url}", rev="{commit}"}}\n'
             '[tool.research-repo-tools.release]\npublished-dependencies=["research-repo-tools"]\n'
         ).encode()
     )
@@ -387,6 +387,17 @@ def check_git_calibration(consumer: Path, sdist: Path, suite: Path, uv: str, pyt
     run([uv, "lock", "--python", str(python)], cwd=project, env=git_env)
     run([uv, "sync", "--locked", "--only-group", "tooling", "--python", str(python)], cwd=project, env=git_env)
     installed = project / ".venv" / python.parent.name / python.name
+    run_isolated(
+        installed,
+        [
+            "-c",
+            "from pathlib import Path\nfrom research_repo_tools.dependency_provenance import check_development_dependency\n"
+            "before = check_development_dependency(Path.cwd())\nimport importlib_metadata\n"
+            "assert before is not None and check_development_dependency(Path.cwd()) == before",
+        ],
+        cwd=project,
+        env=env,
+    )
     run_consumer_suite(
         installed,
         [str(suite), "TestCalibration.test_trials_resume_and_offline_report"],
@@ -765,7 +776,7 @@ def main() -> int:
         console_text = runpy.run_path(str(ROOT / "src/research_repo_tools/_console.py"))["console_text"]
         for failure in command_failures(error):
             for output, stream in ((failure.stdout, sys.stdout), (failure.stderr, sys.stderr)):
-                if output:
+                if output not in (None, "", b""):
                     message = output.decode("utf-8", errors="replace") if isinstance(output, bytes) else output
                     stream.write(console_text(message, stream))
                     stream.flush()
