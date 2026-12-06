@@ -418,14 +418,27 @@ def load_readme_plan(root: Path, settings: PerformanceRelease, *, identities: Ma
     )
 
 
-def _protect_publication(root: Path, correctness: str | None, plan: PublicationPlan) -> PublicationPlan:
-    """Bind the observed correctness declaration so a saved plan can verify it before writing."""
+def _protect_publication(root: Path, correctness: str | None, plan: PublicationPlan, *, evidence_files: tuple[str, str] | None = None) -> PublicationPlan:
+    """Protect correctness inputs and bind report promotion to the checks recorded at acquisition."""
+    originals = dict(plan.originals)
+    if evidence_files is not None:
+        from research_repo_tools.evidence import parse_evidence
+        from research_repo_tools.validation import verify_acquired_correctness
+
+        payload, manifest = (originals[name] for name in evidence_files)
+        if payload is None or manifest is None:
+            raise ValueError("release promotion requires the retained payload and manifest")
+        identity = parse_evidence(payload, manifest).correctness_sha256
+        if (correctness is None) != (identity is None):
+            raise ValueError("release correctness declaration and retained measurement evidence must both identify the acquisition gates")
+        if correctness is not None and identity is not None:
+            verify_acquired_correctness(root, correctness, identity)
+            plan = replace(plan, correctness_check=(correctness, identity))
     if correctness is None:
         return plan
     from research_repo_tools.validation import check_release_test_outputs
 
     declaration = check_release_test_outputs(root, correctness, tuple(_path(root, name) for name, _ in plan.outputs))
-    originals = dict(plan.originals)
     if originals.setdefault(correctness, declaration) != declaration:
         raise ValueError("correctness declaration changed while planning publication")
     return replace(plan, originals=tuple(originals.items()))
@@ -436,7 +449,7 @@ def _release_report_plan(root: Path, settings: PerformanceRelease) -> Publicatio
     from research_repo_tools.performance_reports import load_report_plan
 
     plan = load_report_plan(root, settings.report, payload=settings.payload, manifest=settings.manifest)
-    return _protect_publication(root, settings.correctness, plan)
+    return _protect_publication(root, settings.correctness, plan, evidence_files=(settings.payload, settings.manifest))
 
 
 def measure_release(

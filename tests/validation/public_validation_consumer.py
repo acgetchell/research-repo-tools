@@ -431,6 +431,43 @@ class TestSelectionPreflight(unittest.TestCase):
                 self.assertIn("prerequisites", errors.getvalue())
                 self.assertEqual(receipt.read_bytes(), passed)
 
+    def test_release_tests_stop_before_slow_checks_when_the_tool_or_declaration_cannot_be_verified(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            settings = root / "checks.toml"
+            (root / "check.py").write_bytes(
+                b"import sys\nfrom pathlib import Path\n"
+                b"stage = sys.argv[1]\n"
+                b"with Path('calls').open('ab') as stream:\n    stream.write((stage + '\\n').encode())\n"
+                b"if stage == 'version':\n    print(Path('version').read_text(encoding='utf-8'))\n"
+                b"elif stage == 'ordinary':\n    with Path('checks.toml').open('ab') as stream:\n        stream.write(b'# changed\\n')\n"
+            )
+            python = json.dumps(sys.executable)
+            settings.write_bytes(
+                (
+                    f'schema=1\n[release-tests]\nordinary=["ordinary"]\nslow=["slow"]\ninputs=["check.py"]\nprobes=[[{python},"check.py","version"]]\n'
+                    + "".join(f'[[checks]]\nname="{stage}"\ncommand=[{python},"check.py","{stage}"]\n' for stage in ("ordinary", "slow"))
+                ).encode()
+            )
+            args = ["--root", str(root), "validation", "release-tests", "checks.toml", "slow"]
+            for version, calls, diagnostic in (
+                (b"", b"version\n", "tool version probe returned no output"),
+                (b"1.0", b"version\nordinary\n", "correctness declaration changed during validation"),
+            ):
+                with self.subTest(version=version):
+                    (root / "version").write_bytes(version)
+                    (root / "calls").write_bytes(b"")
+                    with (
+                        patch("research_repo_tools.performance_release.run_git_bytes", return_value=subprocess.CompletedProcess([], 0, b"", b"")),
+                        patch("research_repo_tools.validation.resolve_revision", return_value="a" * 40),
+                        contextlib.redirect_stderr(io.StringIO()) as errors,
+                    ):
+                        self.assertEqual(main(args), 1)
+                    self.assertIn(diagnostic, errors.getvalue())
+                    self.assertEqual((root / "calls").read_bytes(), calls)
+                    for stage in ("ordinary", "slow"):
+                        self.assertFalse((root / "target/rrt-release-tests" / f"{stage}.json").exists())
+
     def test_release_test_cache_tracks_native_executability(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()

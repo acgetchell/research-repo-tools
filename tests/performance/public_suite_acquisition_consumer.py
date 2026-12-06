@@ -3489,6 +3489,16 @@ class TestCandidatePublication(AcquisitionCase):
                 ),
                 patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("unexpected benchmark acquisition")),
             ):
+                with (
+                    patch.object(release_workflow, "run_git_command", return_value=subprocess.CompletedProcess([], 0, commit, "")),
+                    patch.object(release_workflow, "require_release_checkout") as checked,
+                    patch("sys.stdout", new_callable=io.StringIO) as output,
+                ):
+                    release_workflow.run_workflow(settings, parser().parse_args(["release", "workflow", "preflight"]))
+                checked.assert_called_once_with(self.root, commit)
+                preflight = json.loads(output.getvalue())
+                self.assertEqual((preflight["identity"], preflight["commit"]), (policy.identity, commit))
+                self.assertEqual(preflight["changed_paths"], json.loads(accepted)["binding"]["changed"])
                 with self.assertRaisesRegex(ValueError, "accept the benchmark acquisition"):
                     release_workflow.accept_benchmarks(settings, tag, commit, selection, require_saved=True)
                 different = json.loads(selection)

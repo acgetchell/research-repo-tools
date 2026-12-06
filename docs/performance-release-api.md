@@ -79,8 +79,11 @@ current and baseline pairs. Formatting/README configuration repairs do not
 invalidate independent preparation.
 
 Report-promotion failure leaves successful raw acquisition available at the
-declared payload/manifest paths. Retry with `performance promote RELEASE --from-release`
-to preserve the release's correctness declaration and inputs during offline promotion.
+declared payload/manifest paths. Retry report promotion with `performance promote RELEASE --from-release`.
+For a release-intent acquisition, `performance capture RELEASE --release-intent --promote` completes the original owner handoff first.
+Gated acquisitions record the digest of the passed correctness checks in the v2 evidence envelope. Promotion verifies the
+current declaration, input bytes, executable modes, selected environment and tool versions against that digest.
+Matching inputs allow a retry without collecting further samples. Earlier v1 envelopes remain usable for ungated acquisitions.
 Calling `performance release` deliberately starts acquisition again;
 README publication never does. Select new raw paths to keep multiple acquisitions.
 

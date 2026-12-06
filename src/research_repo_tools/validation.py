@@ -102,6 +102,52 @@ def release_tests(root: Path, configuration: str, stage: str, *, reuse: bool = T
     return verify
 
 
+def _correctness_observer(root: Path, configuration: str, declaration: bytes, policy: dict[str, object]) -> Callable[[], dict[str, object]]:
+    """Capture the identity used by both acquisition and offline promotion."""
+    inputs = _strings(policy["inputs"], "correctness inputs")
+    # A future receipt can match a glob even before the first run creates it.
+    if any(PurePosixPath(name).full_match(pattern, case_sensitive=False) for name in _RELEASE_TEST_RECEIPTS.values() for pattern in inputs):
+        raise ValueError("correctness inputs must exclude the release-test receipt paths")
+    variables = _strings(policy.get("environment", []), "correctness environment", nonempty=False)
+    if not isinstance(policy["probes"], list) or not policy["probes"]:
+        raise ValueError("release-tests requires version probes for the selected toolchain")
+    probes = [_strings(command, "tool version probe") for command in policy["probes"]]
+
+    def identity() -> dict[str, object]:
+        if _path(root, configuration).read_bytes() != declaration:
+            raise ValueError("correctness declaration changed during validation")
+        files = _inventory(root, inputs)
+        _validate_distinct_paths((*(root / name for name in _RELEASE_TEST_RECEIPTS.values()), *(root / name for name in files)))
+        versions = [run_command(cmd[0], cmd[1:], cwd=root, timeout=30) for cmd in probes]
+        if any(not (v.stdout + v.stderr).strip() for v in versions):
+            raise ValueError("tool version probe returned no output")
+        return {
+            "schema": "research-repo-tools/release-tests/v2",
+            "revision": resolve_revision(root, "HEAD"),
+            "configuration": sha256(declaration),
+            "inputs": fingerprint_files(root, tuple(map(Path, files))),
+            "execute_bits": [(name, bits) for name in files if os.name != "nt" and (bits := (root / name).stat().st_mode & 0o111)],
+            "platform": [sys.platform, platform.machine()],
+            "environment": sha256(deterministic_json({key: os.environ.get(key) for key in variables})),
+            "tools": [[p, v.stdout, v.stderr] for p, v in zip(probes, versions, strict=True)],
+        }
+
+    return identity
+
+
+def verify_acquired_correctness(root: Path, configuration: str, expected: str) -> None:
+    """Reject stale evidence without running any correctness suites or measurements."""
+    declaration = _path(root, configuration).read_bytes()
+    raw, _, _ = _read_checks(declaration)
+    observe = _correctness_observer(root, configuration, declaration, _release_test_policy(raw))
+    if _passed_identity(observe(), "slow") != expected:
+        raise ValueError("retained measurements do not match the current release correctness inputs")
+
+
+def _passed_identity(candidate: dict[str, object], stage: str) -> str:
+    return sha256(deterministic_json({**candidate, "passed-through": stage}))
+
+
 def _passed_release_tests(root: Path, configuration: str, stage: str, *, reuse: bool = True) -> tuple[Callable[[], None], str]:
     """Return a freshness check and the identity of the checks passed before acquisition."""
     from research_repo_tools.performance_release import _scratch
@@ -119,38 +165,12 @@ def _passed_release_tests(root: Path, configuration: str, stage: str, *, reuse: 
     inventory = (*suites["ordinary"], *suites["slow"])
     if len(set(inventory)) != len(inventory) or sorted(inventory) != sorted(check[0] for check in checks):
         raise ValueError("ordinary and slow must partition the declared correctness checks exactly once")
-    inputs = _strings(policy["inputs"], "correctness inputs")
-    # A future receipt can match a glob even before the first run creates it.
-    if any(PurePosixPath(name).full_match(pattern, case_sensitive=False) for name in _RELEASE_TEST_RECEIPTS.values() for pattern in inputs):
-        raise ValueError("correctness inputs must exclude the release-test receipt paths")
-    variables = _strings(policy.get("environment", []), "correctness environment", nonempty=False)
-    if not isinstance(policy["probes"], list) or not policy["probes"]:
-        raise ValueError("release-tests requires version probes for the selected toolchain")
-    probes = [_strings(command, "tool version probe") for command in policy["probes"]]
+    identity = _correctness_observer(root, configuration, declaration, policy)
     for suite, receipt in receipts.items():
         if receipt.exists():
             prior = _object(_load_json(receipt.read_bytes(), str(receipt)), "release-test receipt")
             if prior.get("schema") not in ("research-repo-tools/release-tests/v1", "research-repo-tools/release-tests/v2") or prior.get("suite") != suite:
                 raise ValueError(f"release-test receipt path contains unrelated data: {receipt}")
-
-    def identity() -> dict[str, object]:
-        if _path(root, configuration).read_bytes() != declaration:
-            raise ValueError("correctness declaration changed during validation")
-        files = _inventory(root, inputs)
-        _validate_distinct_paths((*receipts.values(), *(root / name for name in files)))
-        versions = [run_command(cmd[0], cmd[1:], cwd=root, timeout=30) for cmd in probes]
-        if any(not (v.stdout + v.stderr).strip() for v in versions):
-            raise ValueError("tool version probe returned no output")
-        return {
-            "schema": "research-repo-tools/release-tests/v2",
-            "revision": resolve_revision(root, "HEAD"),
-            "configuration": sha256(declaration),
-            "inputs": fingerprint_files(root, tuple(map(Path, files))),
-            "execute_bits": [(name, bits) for name in files if os.name != "nt" and (bits := (root / name).stat().st_mode & 0o111)],
-            "platform": [sys.platform, platform.machine()],
-            "environment": sha256(deterministic_json({key: os.environ.get(key) for key in variables})),
-            "tools": [[p, v.stdout, v.stderr] for p, v in zip(probes, versions, strict=True)],
-        }
 
     candidate = identity()
 
@@ -171,7 +191,7 @@ def _passed_release_tests(root: Path, configuration: str, stage: str, *, reuse: 
         if suite == stage:
             break
     verify()
-    return verify, sha256(deterministic_json({**candidate, "passed-through": stage}))
+    return verify, _passed_identity(candidate, stage)
 
 
 def check_cargo_metadata(root: Path, *, package: str | None = None) -> None:

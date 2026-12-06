@@ -716,7 +716,10 @@ class TestPythonUpdates(unittest.TestCase):
         uv_version = Version(self.uv("--version").stdout.split()[1])
         artifact = self.wheels / "fixture_tool-1.0-py3-none-any.whl"
         digest = "sha256:" + hashlib.sha256(artifact.read_bytes()).hexdigest()
-        constraint = f'build-constraint-dependencies=[{{requirement="fixture-tool==1.0", hashes=["{digest}"]}}]\n'.encode()
+        constraint = (
+            f'build-constraint-dependencies=[{{requirement="fixture-tool==1.0", hashes=["{digest}"]}}]\n'
+            'extra-build-dependencies={extension=["fixture-tool==1.0"]}\n'
+        ).encode()
         original = self.manifest.read_bytes().replace(b"[tool.uv]\n", b"[tool.uv]\n" + constraint)
         self.manifest.write_bytes(original)
         wheel(self.wheels, "fixture-tool", "2.0")
@@ -732,6 +735,7 @@ class TestPythonUpdates(unittest.TestCase):
             return
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("tool.uv.build-constraint-dependencies: fixture-tool==1.0 [resolver policy] -> ==1.0", result.stdout)
+        self.assertIn("tool.uv.extra-build-dependencies.extension: fixture-tool==1.0 [isolated build dependency] -> ==1.0", result.stdout)
         self.assertEqual(self.installed_version(self.project, "fixture-tool"), "2.0")
         self.assertIn(constraint, self.manifest.read_bytes())
         lock = tomllib.loads((self.project / "uv.lock").read_text(encoding="utf-8"))
@@ -809,11 +813,18 @@ class TestPythonUpdates(unittest.TestCase):
         self.manifest.write_bytes(self.manifest.read_bytes().replace(b"fixture-tool==1.0", b"fixture-tool==2.0"))
         paths = [p / name for p in (self.project, scanner) for name in ("pyproject.toml", "uv.lock")]
         snapshot = {p: p.read_bytes() for p in paths}
-        result = subprocess.run(["just", "update"], cwd=self.project, env=self.env, capture_output=True, encoding="utf-8", timeout=120)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("conflicts with verified wheel-member", result.stderr)
-        self.assertEqual({p: p.read_bytes() for p in paths}, snapshot)
-        self.assertEqual(self.installed_version(self.project, "fixture-tool"), "1.0")
+        original = policy.read_bytes()
+        for member, diagnostic in (
+            (b"fixture_tool-1.0.data/scripts/tool", "conflicts with verified wheel-member"),
+            (b"fixture_tool/tool", "missing version-specific verified wheel-member evidence"),
+        ):
+            with self.subTest(member=member):
+                policy.write_bytes(original.replace(b"fixture_tool-1.0.data/scripts/tool", member))
+                result = subprocess.run(["just", "update"], cwd=self.project, env=self.env, capture_output=True, encoding="utf-8", timeout=120)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(diagnostic, result.stderr)
+                self.assertEqual({p: p.read_bytes() for p in paths}, snapshot)
+                self.assertEqual(self.installed_version(self.project, "fixture-tool"), "1.0")
 
     def test_workspace_update_preserves_and_reports_member_owned_pin(self):
         member = self.project / "member/pyproject.toml"

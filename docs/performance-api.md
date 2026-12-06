@@ -77,7 +77,7 @@ Import from `research_repo_tools.evidence`:
 | --- | --- |
 | `Compatibility` | Requested `fields`, `differences`, and a `compatible` property |
 | `Difference` | A requested `field` with `baseline` and `current` values; `None` means unknown |
-| `Evidence(payload, payload_schema, sources)` | Immutable bytes, schema ID, and named provenance pairs |
+| `Evidence(payload, payload_schema, sources, correctness_sha256=None)` | Immutable bytes, schema ID, named provenance pairs, and an optional digest of the release checks that gated acquisition |
 | `Provenance(revision, source_sha256=None, harness_sha256=None, context=())` | Full lowercase Git commit ID, optional source/harness SHA-256 digests, sorted unique string context pairs |
 | `compare_provenance(baseline, current, *, fields)` | Compare a nonempty explicit field selection and report missing or unequal values |
 | `deterministic_json(value)` | UTF-8, sorted keys, two-space indentation, LF and final newline; finite JSON only |
@@ -89,8 +89,9 @@ Import from `research_repo_tools.evidence`:
 | `sha256(payload)` | Hash bytes without transformations |
 | `verify_sha256(payload, expected)` | Raise on malformed digest or an exact-byte mismatch |
 
-The envelope schema is `research-repo-tools/evidence/v1`. Its exact root fields
-are `schema`, `payload_schema`, `payload_sha256`, and `sources`. Each named source
+The `research-repo-tools/evidence/v1` envelope contains `schema`, `payload_schema`, `payload_sha256`, and `sources`.
+Acquisitions with release correctness gates use `research-repo-tools/evidence/v2`, which adds the required `correctness_sha256` digest.
+Each named source
 contains `revision`, `source_sha256`, `harness_sha256`, and `context`.
 Unknown/missing fields and duplicate keys fail. At least one named source is
 required. Digests are lowercase 64-digit hexadecimal values. A revision is a

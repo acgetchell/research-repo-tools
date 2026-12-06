@@ -5,7 +5,10 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from markdown_it import MarkdownIt
+
 from research_repo_tools import archive_changelog as archive
+from research_repo_tools import changelog_notes
 from research_repo_tools.markdown import relocate_links
 from research_repo_tools.source_exports import _git
 
@@ -20,7 +23,7 @@ class Section:
 
     def references_for(self, body: str) -> dict[str, str]:
         """Resolve the labels in the supplied body against this file's definitions."""
-        return {label: self.definitions[label] for label in archive._referenced_labels(body) & self.definitions.keys()}
+        return {label: self.definitions[label] for label in changelog_notes._required_references(body) & self.definitions.keys()}
 
     def matches(self, body: str, references: dict[str, str]) -> bool:
         """Compare Markdown content across Git's LF and CRLF checkout representations."""
@@ -33,7 +36,9 @@ def _sections(files: dict[Path, bytes]) -> dict[str, Section]:
         text = payload.decode("utf-8")
         # Keep character offsets in the original text, including CRLF and Unicode prose.
         offsets = [0, *(match.end() for match in re.finditer(r"\r\n|\r|\n", text)), len(text)]
-        cleaned, definitions = archive._extract_link_defs(text.replace("\r\n", "\n").replace("\r", "\n"))
+        normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+        definitions = changelog_notes.reference_definitions(normalized)
+        cleaned, _ = archive._extract_link_defs(normalized)
         parsed = archive.parse_changelog(cleaned)
         for heading, (version, block) in zip(parsed.release_headings, parsed.version_blocks, strict=True):
             if version in result:
@@ -78,6 +83,19 @@ def _located(section: Section, target: Path) -> tuple[str, dict[str, str]]:
     return relocate_links(section.body, prefix), {label: relocate_links(line, prefix) for label, line in references.items()}
 
 
+def _heading_identity(line: str, definitions: dict[str, str]):
+    heading = archive._parse_release_heading(line, 1)
+    tokens = MarkdownIt("commonmark").parse(line + "\n\n" + "\n".join(definitions.values()))
+    links = [
+        (child.attrGet("href"), child.attrGet("title"))
+        for token in tokens
+        if token.type == "inline"
+        for child in token.children or ()
+        if child.type == "link_open"
+    ]
+    return heading.version, heading.date, links
+
+
 def preserve(root: Path, commit: str, retained: dict[Path, bytes], outputs: dict[Path, bytes]) -> dict[Path, bytes]:
     """Verify both sides against reviewed history and splice back the authored bytes."""
     reviewed = _reviewed(root, commit)
@@ -94,7 +112,8 @@ def preserve(root: Path, commit: str, retained: dict[Path, bytes], outputs: dict
         body, refs = _located(existing, incoming.path)
         if version not in baseline and not incoming.matches(body, refs):
             raise ValueError(f"conflicting retained release {version} in {existing.path}")
-        if body.splitlines()[0] != incoming.body.splitlines()[0]:
+        heading, generated = body.splitlines()[0], incoming.body.splitlines()[0]
+        if heading != generated and _heading_identity(heading, refs) != _heading_identity(generated, incoming.references_for(generated)):
             raise ValueError(f"conflicting published heading for {version}")
         if incoming.references_for(body) != refs:
             raise ValueError(f"conflicting published reference for {version} in {incoming.path}")
@@ -109,6 +128,12 @@ def preserve(root: Path, commit: str, retained: dict[Path, bytes], outputs: dict
                 outputs[path] = current_archive
                 continue
         text = outputs[path].decode("utf-8")
+        if path != root / "CHANGELOG.md" and path in retained:
+            # A newly archived patch can grow an existing archive. Keep the
+            # introduction the maintainer already has, including its line endings.
+            existing_start = min((item.start for item in current.values() if item.path == path), default=len(retained[path].decode("utf-8")))
+            incoming_start = min(item.start for item in rendered.values() if item.path == path)
+            edits.append((0, incoming_start, retained[path].decode("utf-8")[:existing_start]))
         for start, end, body in sorted(edits, reverse=True):
             text = text[:start] + body + text[end:]
         outputs[path] = text.encode("utf-8")

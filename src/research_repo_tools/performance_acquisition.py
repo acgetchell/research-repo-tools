@@ -1,6 +1,7 @@
 """Acquisition and retained outputs shared by direct and prepared measurement."""
 
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 
 from research_repo_tools.benchmark_series import SeriesBaseline, SeriesPair, select_series
@@ -136,6 +137,8 @@ def measure_and_retain(
         )
     verify_history()
     reports = {}
+    if correctness_sha256 is not None:
+        retained = replace(retained, correctness_sha256=correctness_sha256)
     if report not in (None, ""):
         from research_repo_tools.complete_runs import RUN_SCHEMAS, render_run
 

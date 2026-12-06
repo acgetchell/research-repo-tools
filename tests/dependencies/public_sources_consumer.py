@@ -1006,6 +1006,21 @@ class TestSourceWorkflows(unittest.TestCase):
                 self.assertEqual(self.snapshot(), before)
                 self.native.assert_called()
 
+    def test_release_dependency_recheck_accepts_hashed_build_constraints(self) -> None:
+        self.python()
+        manifest = self.root / "pyproject.toml"
+        original = manifest.read_bytes()
+        constraint = f'build-constraint-dependencies=["sample-pkg>=1",{{requirement="sample-pkg==1.2.3",hashes=["sha256:{DIGEST}"]}}]\n'
+        manifest.write_bytes(original + constraint.encode())
+        before = self.snapshot()
+        self.assertEqual([p.version for p in check_dependency_policy(self.root, provider=self.provider)], ["1.2.3"])
+        self.assertEqual(self.snapshot(), before)
+        self.native.reset_mock()
+        manifest.write_bytes(original + constraint.replace(f'["sha256:{DIGEST}"]', '"invalid"').encode())
+        with self.assertRaisesRegex(ValueError, "hashes array of strings"):
+            check_dependency_policy(self.root, provider=self.provider)
+        self.native.assert_not_called()
+
     def test_equivalent_pypi_version_retains_locked_cuda_wheel_identity(self) -> None:
         version = "13.4.1.0"
         filename = f"cuda_toolkit-{version}-py2.py3-none-any.whl"

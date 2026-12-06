@@ -116,7 +116,7 @@ def _prepare_updates(root: Path, tag: str, previous: str | None, release_date: s
     package_root = root / policy.package_path if policy else root
     kind = policy.package_kind if policy else "auto"
     package = read_package_info(package_root, kind=kind, checkout=root)
-    allowed = frozenset({version, previous.removeprefix("v") if previous is not None else package.version})
+    allowed = frozenset({version, previous.removeprefix("v") if previous not in (None, "") else package.version})
     references = [
         package_version_reference(package_root, package, kind=kind, checkout=root),
         *((reference.path, reference.line) for reference in (cargo_lock_references(package_root, package, checkout=root) if kind != "python" else ())),

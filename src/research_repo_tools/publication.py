@@ -350,6 +350,7 @@ class PublicationPlan:
     glob_checks: tuple[GlobCheck, ...] = ()
     run_checks: tuple[RunSelectionCheck, ...] = ()
     preparation_checks: tuple[str, ...] = ()
+    correctness_check: tuple[str, str] | None = None
 
     @property
     def changed_paths(self) -> tuple[Path, ...]:
@@ -481,6 +482,10 @@ def _verify_snapshots(plan: PublicationPlan) -> None:
         actual = path.read_bytes() if path.exists() else None
         if actual != expected:
             raise ValueError(f"publication input or output changed after planning: {name}")
+    if plan.correctness_check is not None:
+        from research_repo_tools.validation import verify_acquired_correctness
+
+        verify_acquired_correctness(plan.root, *plan.correctness_check)
 
 
 def _verify_plan(plan: PublicationPlan) -> None:

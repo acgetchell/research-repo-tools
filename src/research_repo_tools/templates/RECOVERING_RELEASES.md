@@ -57,8 +57,9 @@ Read the failed build, source-verification or metadata diagnostic. Restore the r
 rerun `just release-dependency-builds`, `just release-dependencies` and `just release-version-check` for any affected inputs.
 For Cargo, fetch the same locked dependencies with `just release-cargo-fetch`, passing `--manifest-path PATH` for a nested crate.
 For a failed scientific check, correct the reported cause and rerun
-`just test-all --reuse` and `just test-slow`. Resume an interrupted experiment with `just performance-release --resume` and its original checkpoint and acquisition owner. Revalidate and render its report before
-committing.
+`just test-all --reuse` and `just test-slow`. For a paired acquisition, resume with `just performance-release --resume` and its original
+checkpoint and acquisition owner. For a first stable release, repeat the original `just performance first-release` command with the same
+`--checkpoint` path and `--resume`. Revalidate and render the report before committing.
 [Benchmark recovery decisions](https://github.com/acgetchell/research-repo-tools/blob/main/docs/REUSING_BENCHMARKS.md#release-recovery-decisions)
 
 Use `git status --short`, `git diff --cached --check` and `git log -1 --stat` to see whether the candidate commit succeeded.

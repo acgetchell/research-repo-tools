@@ -153,7 +153,7 @@ def declarations(manifest: Path, locked: python_locks.LockVersions, owners: dict
                 authority += f", tool.uv.sources.{sources[name]}"
             if req.url is not None:
                 authority += ", direct source"
-            if field in {"build-system.requires", "tool.uv.build-constraint-dependencies"}:
+            if table == "tool.uv.extra-build-dependencies" or field in {"build-system.requires", "tool.uv.build-constraint-dependencies"}:
                 selected = str(req.specifier) or "backend resolver"
             extras = "[" + ",".join(sorted(req.extras)) + "]" if req.extras else ""
             requirement = f"{req.name}{extras}{req.specifier}" + (f"; {req.marker}" if req.marker else "")

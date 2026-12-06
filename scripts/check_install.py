@@ -776,7 +776,7 @@ def main() -> int:
         console_text = runpy.run_path(str(ROOT / "src/research_repo_tools/_console.py"))["console_text"]
         for failure in command_failures(error):
             for output, stream in ((failure.stdout, sys.stdout), (failure.stderr, sys.stderr)):
-                if output is not None:
+                if output not in (None, "", b""):
                     message = output.decode("utf-8", errors="replace") if isinstance(output, bytes) else output
                     stream.write(console_text(message, stream))
                     stream.flush()

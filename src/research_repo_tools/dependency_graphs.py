@@ -70,6 +70,8 @@ def _records(value: object, context: str) -> tuple[dict[str, object], ...]:
 
 
 def _requirements(document: dict[str, object]) -> Iterator[Requirement]:
+    from research_repo_tools.python_resolution import constraint_requirements
+
     project = table(document.get("project", {}), "project")
     uv = table(table(document.get("tool", {}), "tool").get("uv", {}), "uv")
     groups = table(document.get("dependency-groups", {}), "dependency-groups")
@@ -80,7 +82,8 @@ def _requirements(document: dict[str, object]) -> Iterator[Requirement]:
         *optional.values(),
         table(document.get("build-system", {}), "build-system").get("requires", []),
     ]
-    arrays.extend(uv.get(key, []) for key in ("dev-dependencies", "constraint-dependencies", "override-dependencies", "build-constraint-dependencies"))
+    arrays.append(uv.get("dev-dependencies", []))
+    arrays.extend(constraint_requirements(uv, key) for key in ("constraint-dependencies", "override-dependencies", "build-constraint-dependencies"))
     for entries in arrays:
         if not isinstance(entries, list):
             raise ValueError("Python dependency declarations must be arrays")

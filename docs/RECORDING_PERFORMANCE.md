@@ -53,6 +53,9 @@ Set the repository, measurement, report and publication paths, set `correctness 
 and ignore the declared scratch directory in Git. If published releases predate this workload, follow
 [starting a benchmark series](REUSING_BENCHMARKS.md#starting-a-benchmark-series-after-earlier-releases) to record its current-only baseline.
 
+The bare release recipe captures a candidate handoff. Configure a scheduled suite or a declared benchmark series baseline,
+a schema-2 complete-run report, and `repository` and `acquisition-owner = "local"` in each suite's context.
+
 ```sh
 just performance-release &&
 just performance-readme --preview
@@ -63,7 +66,7 @@ and the identity of the ordinary and slow checks that passed before measurement.
 or their inputs have changed, start a fresh acquisition with a new checkpoint path. README preview, rendering and
 publication use the retained evidence.
 
-For explicit configuration paths or development rehearsals, run the stages below.
+For development rehearsals, the explicit prepare and release commands below omit `--release-intent` and skip candidate capture.
 
 ```sh
 just performance-prepare tooling/performance-release.toml
@@ -81,7 +84,8 @@ backend requires `--allow-git-mutations` on the measurement step separately.
 Successful measurements survive README errors. Repair the README/view or source
 assertions and retry only `performance-readme`. A failed report promotion can be
 retried using `just performance promote tooling/performance-release.toml --from-release`.
-This uses the declared raw evidence and protects the correctness declaration and fixtures during publication.
+If the release-intent handoff is incomplete, retry `just performance capture tooling/performance-release.toml --release-intent --promote`
+with the original owner. For gated measurements, both commands check that the current correctness inputs still match the retained evidence.
 README publication never measures, promotes,
 fetches tags or changes Git refs. For paired measurements, supply both phase
 identities when retrying without the saved preparation.

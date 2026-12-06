@@ -62,8 +62,11 @@ def test_audit_handoff_requires_nonempty_locked_export_including_extras(requirem
     "packages, status, expected",
     [
         (None, 1, 2),
+        ({}, 0, 2),
         ([{"name": "sample", "version": "1", "vulns": []}], 1, 2),
         ([{"name": "sample", "version": "1", "vulns": []}], 0, 0),
+        ([{"name": "sample", "version": "1", "vulns": []}, {"name": "Sample", "version": "1.0", "vulns": []}], 0, 2),
+        ([{"name": "sample", "version": "1", "vulns": [{"id": " "}]}], 1, 2),
         ([{"name": "sample", "version": "1", "vulns": [{"id": "GHSA-example"}]}], 1, 1),
         ([{"name": "sample", "version": "1", "vulns": [{"id": "GHSA-example"}]}], 0, 2),
         ([{"vulns": []}], 0, 2),

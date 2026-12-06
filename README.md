@@ -169,8 +169,9 @@ just performance-readme --preview &&
 just performance-readme
 ```
 
-If report promotion fails, correct the release configuration and retry with
-`just performance promote tooling/performance-release.toml --from-release`.
+If candidate handoff capture or report promotion fails, correct the cause and run
+`just performance capture tooling/performance-release.toml --release-intent --promote` with the original acquisition owner.
+This retains the handoff before promoting the report from the existing measurements.
 If only the README step fails, fix the presentation and retry it using retained
 evidence. For a [first stable release][first-release], record current timings.
 If published releases predate the workload, follow the [benchmark series

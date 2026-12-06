@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 from research_repo_tools.cli import main
 from research_repo_tools.criterion import COMPARISON_SCHEMA, Estimate, Sample, compare_samples, serialize_comparison
-from research_repo_tools.evidence import Evidence, Provenance, fingerprint_files, serialize_evidence
+from research_repo_tools.evidence import Evidence, Provenance, deterministic_json, fingerprint_files, serialize_evidence, sha256
 from research_repo_tools.performance_release import (
     load_performance_release,
     load_preparation,
@@ -571,6 +571,42 @@ class TestPreparation(unittest.TestCase):
             self.assertEqual(declaration.read_bytes(), original)
             self.assertEqual({path: path.read_bytes() for path in retained}, retained)
 
+    def test_promotion_requires_the_correctness_identity_that_gated_the_retained_measurements(self):
+        from research_repo_tools.performance_release import _release_report_plan
+
+        self.models()
+        self.enterContext(patch("research_repo_tools.validation.resolve_revision", side_effect=lambda root, ref: self.refs[ref]))
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            fixture(root)
+            add_correctness_fixture(root)
+            settings = load_performance_release(root, "release.toml")
+            prepare_performance(root, settings)
+
+            def interrupt():
+                raise RuntimeError("retry promotion")
+
+            with patch("research_repo_tools.performance_acquisition.measure_pair", return_value=evidence(root)) as acquire:
+                with self.assertRaisesRegex(RuntimeError, "retry promotion"):
+                    measure_release(root, settings, allow_git_mutations=True, before_promotion=interrupt)
+                saved = _release_report_plan(root, settings)
+                check = root / "check.py"
+                original = check.read_bytes()
+                check.write_bytes(original + b"# edited after acquisition\n")
+                with self.assertRaisesRegex(ValueError, "retained measurements"):
+                    publish_publication(saved)
+                args = ["--root", str(root), "performance", "promote", "release.toml", "--from-release"]
+                self.assertEqual(main(args), 1)
+                self.assertFalse((root / "report.md").exists())
+                check.write_bytes(original)
+                self.assertEqual(main(args), 0)
+                manifest = root / settings.manifest
+                manifest.write_bytes(serialize_evidence(evidence(root))[1])
+                with self.assertRaisesRegex(ValueError, "acquisition gates"):
+                    _release_report_plan(root, settings)
+                acquire.assert_called_once()
+                self.assertEqual((root / "calls").read_bytes(), b"unit\nstress\n")
+
     def test_saved_readme_plan_observes_changes_to_the_correctness_declaration(self):
         self.models()
         self.enterContext(patch("research_repo_tools.validation.resolve_revision", side_effect=lambda root, ref: self.refs[ref]))
@@ -652,7 +688,12 @@ class TestPreparation(unittest.TestCase):
                 measure_release(root, settings, allow_git_mutations=True)
             acquisition.assert_called_once()
             self.assertEqual((root / "calls").read_bytes(), b"unit\nstress\n")
-            self.assertEqual((root / settings.manifest).read_bytes(), serialize_evidence(measured)[1])
+            receipt = json.loads((root / "target/rrt-release-tests/slow.json").read_bytes())
+            self.assertEqual(receipt.pop("suite"), "slow")
+            self.assertTrue(receipt.pop("checks"))
+            identity = sha256(deterministic_json({**receipt, "passed-through": "slow"}))
+            payload, manifest = serialize_evidence(replace(measured, correctness_sha256=identity))
+            self.assertEqual(((root / settings.payload).read_bytes(), (root / settings.manifest).read_bytes()), (payload, manifest))
 
     def test_failed_handoff_capture_preserves_raw_evidence_for_offline_promotion_retry(self):
         self.models()

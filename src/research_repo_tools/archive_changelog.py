@@ -492,7 +492,7 @@ def build_root(
     """
     parts: list[str] = [preamble]
 
-    if unreleased is not None:
+    if unreleased not in (None, ""):
         parts.append(unreleased)
 
     for _ver, block in active_blocks:

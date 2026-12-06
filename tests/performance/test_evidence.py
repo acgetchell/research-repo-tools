@@ -44,6 +44,9 @@ def test_corruption_unknown_schema_and_provenance_fail_before_use() -> None:
     raw = json.loads(manifest)
     for document in (
         {**raw, "schema": "unknown/v1"},
+        {**raw, "schema": "research-repo-tools/evidence/v2"},
+        {**raw, "schema": "research-repo-tools/evidence/v2", "correctness_sha256": "invalid"},
+        {**raw, "correctness_sha256": "a" * 64},
         {**raw, "sources": {}},
         {**raw, "payload_sha256": "A" * 64},
         {**raw, "unexpected": None},

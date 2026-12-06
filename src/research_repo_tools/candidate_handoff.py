@@ -161,7 +161,7 @@ def _freeze_handoff(
         plan = _resume_candidate_publication(root, payload_name, manifest_name, policy, receipt)
     else:
         plan, receipt = plan_candidate_publication(root, payload_name, manifest_name, policy, acquisition_sha256=acquisition)
-    plan = _protect_publication(root, correctness, plan)
+    plan = _protect_publication(root, correctness, plan, evidence_files=(payload_name, manifest_name))
     originals = dict(plan.originals)
     if (originals[payload_name], originals[manifest_name]) != (payload, manifest):
         raise ValueError("retained evidence changed during handoff capture")

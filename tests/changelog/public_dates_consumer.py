@@ -183,6 +183,80 @@ class TestCitationDates(unittest.TestCase):
                                     changelog.generate(settings, tag=tag, released=released)
                                 self.assertEqual(path.read_bytes(), preview)
 
+    def test_minor_rotation_preserves_reviewed_prose_and_rebases_its_links_once(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            path = root / "CHANGELOG.md"
+            archive = root / "docs/archives/changelog/1.0.md"
+            published = (
+                b"# Changelog\r\n\r\n## [1.0.0] - 2025-12-01\r\n\r\n- Previously [published](README.md) with [detail].\r\n\r\n[detail]: docs/design.md\r\n"
+            )
+            path.write_bytes(published)
+            (root / "cliff.toml").write_bytes(b"[changelog]\n")
+            settings = config.parse({"changelog": {"cliff-config": "cliff.toml", "published-history": "a" * 40}}, root=root)
+            rendered = "# Changelog\n\n## [1.1.0] - 2025-12-10\n\n- New work.\n\n## [1.0.0] - 2025-12-01\n\n- Rewritten [detail].\n\n[detail]: docs/design.md\n"
+            with (
+                patch("research_repo_tools.changelog_history._reviewed", return_value={path: published}),
+                patch.object(changelog, "_run_cliff", return_value=rendered),
+            ):
+                preview = changelog.generate(settings, dry_run=True)
+                self.assertIn("(docs/archives/changelog/1.0.md)", preview)
+                self.assertEqual(path.read_bytes(), published)
+                self.assertFalse(archive.exists())
+                self.assertEqual(changelog.generate(settings), preview)
+                moved = archive.read_bytes()
+                self.assertIn(b"## [1.0.0] - 2025-12-01\r\n\r\n- Previously [published](../../../README.md) with [detail].\r\n", moved)
+                self.assertIn(b"[detail]: ../../../docs/design.md\n", moved)
+                self.assertEqual(changelog.generate(settings), preview)
+                self.assertEqual(archive.read_bytes(), moved)
+                edited = moved.replace(b"# Changelog - 1.0.x", b"# Published archive\r\n\r\nMaintainer's introduction.")
+                archive.write_bytes(edited)
+                self.assertEqual(changelog.generate(settings), preview)
+                self.assertEqual(archive.read_bytes(), edited)
+
+    def test_history_compares_heading_destinations_and_ignores_code_examples(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            path = root / "CHANGELOG.md"
+            prose = "- Reviewed `[manual]`.\n\n```text\n[fenced]\n```\n"
+            previous = "# Changelog\n\n## [v1.1.0] - 2026-01-08\n\n" + prose
+            path.write_bytes(previous.encode())
+            (root / "cliff.toml").write_bytes(b"[changelog]\n")
+            settings = config.parse({"changelog": {"cliff-config": "cliff.toml", "published-history": "a" * 40}}, root=root)
+            generated = (
+                "# Changelog\n\n## [1.1.1] - 2026-01-09\n\n- Use [manual] and [fenced].\n\n## [1.1.0] - 2026-01-08\n\n- Rewritten.\n\n"
+                "[manual]: docs/manual.md\n[fenced]: docs/example.md\n"
+            )
+            with patch("research_repo_tools.changelog_history._reviewed", return_value={path: previous.encode()}):
+                with patch.object(changelog, "_run_cliff", return_value=generated):
+                    result = changelog.generate(settings, dry_run=True)
+                    self.assertIn("## [v1.1.0] - 2026-01-08\n\n" + prose, result)
+                    self.assertIn("[manual]: docs/manual.md", result)
+                for target in ("[1.1.0](https://example.org/edited)", "[1.1.0]"):
+                    incoming = generated.replace("## [1.1.0]", "## " + target)
+                    if target == "[1.1.0]":
+                        incoming += "[1.1.0]: https://example.org/edited\n"
+                    with self.subTest(target=target), patch.object(changelog, "_run_cliff", return_value=incoming):
+                        with self.assertRaisesRegex(ValueError, "conflicting published heading"):
+                            changelog.generate(settings)
+                        self.assertEqual(path.read_bytes(), previous.encode())
+
+    def test_changed_preamble_reference_cannot_redirect_published_notes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            path = root / "CHANGELOG.md"
+            published = "# Changelog\n\n[manual]: https://example.org/original\n\n## [1.1.0]\n\n- See [manual].\n"
+            edited = published.replace("/original", "/edited")
+            (root / "cliff.toml").write_bytes(b"[changelog]\n")
+            settings = config.parse({"changelog": {"cliff-config": "cliff.toml", "published-history": "a" * 40}}, root=root)
+            with patch("research_repo_tools.changelog_history._reviewed", return_value={path: published.encode()}):
+                for retained, rendered in ((edited, published), (published, edited)):
+                    path.write_bytes(retained.encode())
+                    with self.subTest(retained=retained), patch.object(changelog, "_run_cliff", return_value=rendered):
+                        with self.assertRaisesRegex(ValueError, "conflicting (retained release|published reference)"):
+                            changelog.generate(settings)
+                        self.assertEqual(path.read_bytes(), retained.encode())
+
     def test_generation_preserves_undefined_references_in_reviewed_headings_and_prose(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
