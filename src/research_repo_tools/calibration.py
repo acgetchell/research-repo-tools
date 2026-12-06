@@ -46,10 +46,14 @@ def _supplier(root: Path) -> dict[str, object]:
     return {"name": PACKAGE, "version": dist.version, "revision": None}
 
 
-def _environment() -> dict[str, str]:
+def _environment(*, cargo: bool) -> dict[str, str]:
     # Give separate invocations the same explicit environment. In particular,
     # a cargo-criterion connection or a caller's result directory cannot leak in.
     keys = {"PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "HOME", "USERPROFILE", "TEMP", "TMP", "TMPDIR", "RUSTUP_HOME", "CARGO_HOME"}
+    if cargo:
+        # Rustup selects the compiler. MSVC discovery locates Visual Studio via
+        # Program Files and reads the registered installations from ProgramData.
+        keys.update(("RUSTUP_TOOLCHAIN", "RUSTUP_AUTO_INSTALL", "RUSTUP_NO_UPDATE_CHECK", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMDATA"))
     return {k: v for k, v in os.environ.items() if k.upper() in keys} | {"LC_ALL": "C", "LANG": "C"}
 
 
@@ -198,7 +202,7 @@ def calibrate(root: Path, configuration: str, checkpoint: str, *, session: str |
     reporting = session is None and not series
     supplier = _supplier(root)
     common = {"schema": SCHEMA, "plan": tomllib.loads(declaration.decode("utf-8")), "plan_sha256": sha256(declaration), "supplier": supplier}
-    env = _environment()
+    env = _environment(cargo=study.cargo is not None)
     identity = {}
     if reporting or resume:
         header = _object(_load_json(_path(root, f"{checkpoint}/header.json").read_bytes(), "checkpoint header"), "checkpoint header")
@@ -214,9 +218,6 @@ def calibrate(root: Path, configuration: str, checkpoint: str, *, session: str |
         inputs = {}
         build_sources = None
         if study.cargo:
-            # Rustup's selected override is part of a native build identity. Older
-            # prebuilt plans retain the exact environment used by their checkpoints.
-            env.update({k: v for k, v in os.environ.items() if k.upper() in {"RUSTUP_TOOLCHAIN", "RUSTUP_AUTO_INSTALL", "RUSTUP_NO_UPDATE_CHECK"}})
             if reporting or resume:
                 artifacts = identity.get("cargo_artifacts")
             else:

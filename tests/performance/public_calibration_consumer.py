@@ -127,6 +127,36 @@ class TestCalibration(unittest.TestCase):
     def study(self, *args, error="", timeout=90):
         return self.cli("performance", "calibrate", "study.toml", "--checkpoint", "sessions", *args, error=error, timeout=timeout)
 
+    def test_native_control_retains_exact_stdout_when_no_prefix_is_declared(self):
+        self.plan.pop("control")
+        self.plan["native-control"] = {"args": ["--answer"]}
+        self.declare()
+        answer = b"\xff42\r\n"
+        for arm in ("base", "slow"):
+            (self.root / f"{arm}.answer").write_bytes(b" \r\n")
+        self.study("--session", "reference-1", error="control did not preserve the result")
+        self.assertFalse((self.root / "calls").exists())
+        for arm in ("base", "slow"):
+            (self.root / f"{arm}.answer").write_bytes(answer)
+        self.study("--session", "reference-1", "--resume")
+        record = json.loads((self.root / "sessions/unit-reference-1.json").read_bytes())["unit"]
+        self.assertEqual({case: base64.b64decode(raw) for case, raw in record["control_outputs"].items()}, {"solver/a": answer, "solver/b": answer})
+
+    def test_native_control_requires_one_result_line_for_the_selected_case(self):
+        self.plan.pop("control")
+        self.plan["native-control"] = {"args": ["--answer"], "result-prefix": "RESULT {case}: "}
+        self.declare()
+        for name, answer, options in (
+            ("different case", b"RESULT solver/b: 42\n", []),
+            ("duplicate", b"RESULT solver/a: 42\nRESULT solver/a: 42\n", ["--resume"]),
+        ):
+            with self.subTest(name=name):
+                for arm in ("base", "slow"):
+                    (self.root / f"{arm}.answer").write_bytes(answer)
+                self.study("--session", "reference-1", *options, error="expected one native result line for solver/a")
+                self.assertFalse((self.root / "calls").exists())
+                self.assertEqual(self.study("--report")["completed_sessions"], [])
+
     def test_result_bytes_must_agree_within_and_between_sessions(self):
         baseline = self.root / "base.answer"
         slowdown = self.root / "slow.answer"
@@ -392,6 +422,23 @@ class TestCalibration(unittest.TestCase):
             self.assertEqual(json.loads(base64.b64decode(case["benchmark"]))["full_id"], "solver/a")
             self.assertEqual(len(json.loads(base64.b64decode(case["sample"]))["iters"]), 10)
             self.assertEqual(json.loads(base64.b64decode(case["estimates"]))["median"]["confidence_interval"]["confidence_level"], 0.93)
+
+    def test_cargo_build_that_changes_an_input_discards_its_artifacts(self):
+        (self.root / "Cargo.toml").write_bytes(b'[package]\nname="fixture"\nversion="0.1.0"\nedition="2024"\n[[bench]]\nname="control"\nharness=false\n')
+        (self.root / "Cargo.lock").write_bytes(b'version = 4\n[[package]]\nname = "fixture"\nversion = "0.1.0"\n')
+        (self.root / "benches").mkdir()
+        (self.root / "benches/control.rs").write_bytes(b"fn main() {}\n")
+        (self.root / "build.rs").write_bytes(b'fn main() { std::fs::write("workload.dat", b"changed").unwrap(); }\n')
+        workload = self.root / "workload.dat"
+        workload.write_bytes(b"original")
+        self.plan["cargo"] = {"targets": {"case": {"package": "fixture", "bench": "control"}}, "profile": "dev", "baseline": {}, "slowdown": {}}
+        self.plan["cases"] = [{"id": "solver/a", "family": "solver", "target": "case"}]
+        self.plan["inputs"] = ["workload.dat"]
+        self.declare()
+        self.study("--series", error="calibration inputs changed during the Cargo build")
+        self.assertEqual(workload.read_bytes(), b"changed")
+        self.assertFalse((self.root / "sessions").exists())
+        self.assertEqual(list(self.root.glob("sessions.cargo-*")), [])
 
     def test_cargo_series_with_two_native_oracles(self):
         from research_repo_tools.changelog import template
