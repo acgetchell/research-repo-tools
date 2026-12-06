@@ -34,6 +34,7 @@ from research_repo_tools.dependency_sources import (
     verify_source,
 )
 from research_repo_tools.evidence import _load_json
+from research_repo_tools.python_locks import equivalent_resolution_markers
 from research_repo_tools.toml_source import inherits_workspace, uv_settings
 
 PYPI = "https://pypi.org/simple"
@@ -310,7 +311,11 @@ def inspect_project(checkout: Path, project: DependencyProject, *, release: bool
                 indexed = index_pins[0]
                 if len(pins) > 1:
                     markers = item.get("resolution-markers")
-                    if not isinstance(markers, list) or [str(Marker(string(value, "resolution marker"))) for value in markers] != [indexed.marker]:
+                    if (
+                        indexed.marker is None
+                        or not isinstance(markers, list)
+                        or not equivalent_resolution_markers([string(value, "resolution marker") for value in markers], indexed.marker)
+                    ):
                         raise ValueError("locked index variant differs from its authorized source marker")
             if set(origin) in ({"editable"}, {"virtual"}):
                 relative = string(next(iter(origin.values())), "workspace path")

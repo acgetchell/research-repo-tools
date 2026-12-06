@@ -20,6 +20,7 @@ from packaging.specifiers import SpecifierSet
 
 from research_repo_tools import release_credentials
 from research_repo_tools._console import console_text, write_json_stdout
+from research_repo_tools._venv_config import environment_python
 from research_repo_tools.process import ExecutableNotFoundError, resolve_executable, run_safe_command
 from research_repo_tools.tool_pins import SEMVER
 from research_repo_tools.toolchain_config import RUSTUP_VERSION, BinaryTool, CargoTool, Toolchain, executable, home, host_target
@@ -256,7 +257,7 @@ class Runtime:
         environment = Path(os.environ.get("UV_PROJECT_ENVIRONMENT") or ".venv")
         if not environment.is_absolute():
             environment = self.plan.root / environment
-        paths = [environment, environment / "pyvenv.cfg", executable(environment / ("Scripts" if os.name == "nt" else "bin"), "python")]
+        paths = [environment, environment / "pyvenv.cfg", environment_python(environment)]
         paths.append(Path(os.environ.get("UV_PYTHON_INSTALL_DIR") or self.base / "python"))
         # Include the uv executable: changing it can change interpreter discovery.
         if uv.path:
@@ -268,7 +269,7 @@ class Runtime:
         if not uv.ok:
             return Status("Python", required, "uv unavailable", "", False)
         if (environment / "pyvenv.cfg").is_file():
-            status = self._python_probe(executable(environment / ("Scripts" if os.name == "nt" else "bin"), "python"))
+            status = self._python_probe(environment_python(environment))
             if status.ok:
                 return status
         try:

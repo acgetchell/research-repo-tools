@@ -110,11 +110,11 @@ class TestCalibration(unittest.TestCase):
     def declare(self):
         (self.root / "study.toml").write_bytes(tomli_w.dumps(self.plan).encode())
 
-    def cli(self, *args, error=""):
+    def cli(self, *args, error="", timeout=90):
         result = subprocess.run(
             [sys.executable, "-I", "-X", "utf8", "-m", "research_repo_tools", "--root", str(self.root), *args],
             capture_output=True,
-            timeout=90,
+            timeout=timeout,
             env=self.runtime_env,
         )
         if error:
@@ -124,8 +124,8 @@ class TestCalibration(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr.decode())
         return json.loads(result.stdout)
 
-    def study(self, *args, error=""):
-        return self.cli("performance", "calibrate", "study.toml", "--checkpoint", "sessions", *args, error=error)
+    def study(self, *args, error="", timeout=90):
+        return self.cli("performance", "calibrate", "study.toml", "--checkpoint", "sessions", *args, error=error, timeout=timeout)
 
     def test_result_bytes_must_agree_within_and_between_sessions(self):
         baseline = self.root / "base.answer"
@@ -392,6 +392,94 @@ class TestCalibration(unittest.TestCase):
             self.assertEqual(json.loads(base64.b64decode(case["benchmark"]))["full_id"], "solver/a")
             self.assertEqual(len(json.loads(base64.b64decode(case["sample"]))["iters"]), 10)
             self.assertEqual(json.loads(base64.b64decode(case["estimates"]))["median"]["confidence_interval"]["confidence_level"], 0.93)
+
+    def test_cargo_series_with_two_native_oracles(self):
+        from research_repo_tools.changelog import template
+
+        source = Path(__file__).resolve().parents[1] / "fixtures" / "criterion-calibration"
+        shutil.copytree(source, self.root, dirs_exist_ok=True)
+        adapter = "benches/support/calibration.rs"
+        (self.root / adapter).parent.mkdir(exist_ok=True)
+        (self.root / adapter).write_bytes(template("criterion-calibration.rs").encode())
+        self.plan.pop("control")
+        self.plan.update(
+            {
+                "cargo": {
+                    "profile": "dev",
+                    "targets": {
+                        "product": {"bench": "control", "package": "calibration-fixture"},
+                        "square": {"bench": "square", "package": "calibration-fixture", "features": ["square"]},
+                    },
+                    "baseline": {"env": {"FIXTURE_ARM": "base"}},
+                    "slowdown": {"env": {"FIXTURE_ARM": "slow"}},
+                },
+                "native-control": {"args": ["--answer"], "env": {"FIXTURE_ORACLE": "1"}, "result-prefix": "RESULT {case} "},
+                "cases": [
+                    {"id": "solver/a", "family": "solver", "target": "product"},
+                    {"id": "square/seven", "family": "square", "target": "square"},
+                ],
+                "inputs": [adapter, "benches/control.rs", "benches/square.rs"],
+                "toolchain": ["rustc", "--version", "--verbose"],
+                "protocols": {"current": {"warmup": 0.005, "measurement": 0.01}, "short": {"warmup": 0.004, "measurement": 0.008}},
+                "reference": {"warmup": 0.007, "measurement": 0.02},
+                "target-slowdown": 1e8,
+            }
+        )
+        self.declare()
+        mismatch = self.root / "mismatch"
+        mismatch.touch()
+        self.study("--series", error="control did not preserve the result for square/seven", timeout=480)
+        self.assertEqual(self.study("--report")["completed_sessions"], [])
+        mismatch.unlink()
+        initial = self.study("--resume", "--session", "reference-1")
+        identity = initial["identity"]
+        paths = [self.root / path for arm in identity["cargo_artifacts"].values() for path in arm.values()]
+        self.assertEqual(len(set(paths)), 4)
+        for path in paths:
+            executable = identity["executables"][path.relative_to(self.root).as_posix()]
+            self.assertEqual(executable["sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
+        unit = self.root / "sessions/unit-reference-1.json"
+        retained = unit.read_bytes()
+        proofs = json.loads(retained)["unit"]["control_outputs"]
+        self.assertEqual({k: base64.b64decode(v) for k, v in proofs.items()}, {"solver/a": b"42", "square/seven": b"49"})
+        binary = paths[0]
+        original = binary.rename(binary.with_suffix(".original"))
+        shutil.copy2(original, binary)
+        with binary.open("ab") as stream:
+            stream.write(b"changed")
+        self.study("--resume", "--series", error="checkpoint identity changed (executables)")
+        original.replace(binary)
+        mismatch.touch()
+        self.study("--resume", "--series", error="control did not preserve the result for square/seven")
+        mismatch.unlink()
+        final = self.study("--resume", "--series")
+        self.assertEqual(unit.read_bytes(), retained)
+        self.assertEqual(final["completed_sessions"], ["reference-1", "reference-2"])
+        self.assertFalse(any(row["eligible"] for row in final["families"].values()))
+        self.assertFalse(list(unit.parent.glob("unit-trial*")))
+        for path in paths:
+            path.unlink()
+        self.assertEqual(self.study("--report"), final)
+
+    def test_series_checks_host_before_each_new_session(self):
+        probe = [sys.executable, "-c", "from pathlib import Path; print(Path('ready').read_bytes())"]
+        self.plan["series"] = {"readiness": [{"command": probe, "matches": "quiet"}], "consecutive": 2, "interval": 0.01, "timeout": 5}
+        self.plan["qualification"] = "family"
+        self.plan["cases"][1]["family"] = "unqualified"
+        (self.root / "failed-cases").write_bytes(b"solver/b\n")
+        self.declare()
+        ready = self.root / "ready"
+        self.study("--series", error="exit status")
+        self.assertFalse((self.root / "calls").exists())
+        ready.write_bytes(b"quiet")
+        report = self.study("--series", "--resume")
+        self.assertEqual(report["completed_sessions"], ["reference-1", "reference-2", "trial-1", "trial-2"])
+        for name in report["completed_sessions"]:
+            record = json.loads((self.root / f"sessions/unit-{name}.json").read_bytes())["unit"]
+            self.assertEqual([[output.strip() for output in reading] for reading in record["host_readiness"]], [["b'quiet'"]] * 2)
+            self.assertEqual(set(record["control_outputs"]), {"solver/a"} if name.startswith("trial-") else {"solver/a", "solver/b"})
+        ready.unlink()
+        self.assertEqual(self.study("--series", "--resume"), report)
 
     def test_effective_settings_and_representable_plan_are_required(self):
         self.plan["min-detection"] = 0

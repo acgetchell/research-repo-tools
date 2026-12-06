@@ -4,7 +4,6 @@ Synthetic timings verify workflow correctness only. Native Git fixtures honor th
 shared opt-out before creating any disposable repository.
 """
 
-import hashlib
 import json
 import os
 import shutil
@@ -18,6 +17,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import patch
 
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
 from research_repo_tools.cli import main
 from research_repo_tools.common_measurement import CompleteMeasurementPlan, measure_prepared_pair, parse_plan, validate_run_policy
 from research_repo_tools.complete_runs import parse_run, ratio_incompatibilities, render_run, validate_run_evidence
@@ -30,6 +32,8 @@ from research_repo_tools.release_discovery import PublishedRelease
 from research_repo_tools.release_pairs import ReleasePair
 from research_repo_tools.run_reports import load_latest_run
 from research_repo_tools.source_exports import capture_source, export_source
+from tests.fixtures import snapshot
+from tests.fixtures.suite_acquisition import git_model
 
 COUNTS = (10, 12, 15, 20, 25, 100)
 PROGRAM = """import json, shutil, sys
@@ -184,28 +188,11 @@ class TestAcquisitionConsumer(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
             fixture(root, "baseline")
-            baseline = {path.relative_to(root).as_posix(): path.read_bytes() for path in root.rglob("*") if path.is_file()}
+            baseline = snapshot(root)
             fixture(root, "current")
             (root / "bench-baseline-only").unlink()
-            current = {path.relative_to(root).as_posix(): path.read_bytes() for path in root.rglob("*") if path.is_file()}
+            git = git_model({"v1.0.0": baseline, "v1.1.0": snapshot(root)})
             declaration(root)
-
-            def git(directory: Path, *args: str, input: bytes | None = None) -> bytes:
-                if args == ("rev-parse", "--show-prefix"):
-                    return b""
-                if args[0] == "rev-parse":
-                    return (b"a" if "v1.0.0" in args[-1] else b"b") * 40 + b"\n"
-                files = baseline if args[-1] == "a" * 40 else current
-
-                def oid(data: bytes) -> bytes:
-                    return hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest().encode()
-
-                if args[0] == "ls-tree":
-                    return b"".join(b"100644 blob " + oid(data) + b"\t" + name.encode() + b"\0" for name, data in files.items())
-                self.assertEqual(args, ("cat-file", "--batch"))
-                assert input is not None
-                blobs = {oid(data): data for data in (*baseline.values(), *current.values())}
-                return b"".join(key + b" blob " + str(len(blobs[key])).encode() + b"\n" + blobs[key] + b"\n" for key in input.splitlines())
 
             def selected(directory: Path, **kwargs) -> tuple[str, ...]:
                 return tuple(
@@ -465,7 +452,7 @@ class TestAcquisitionConsumer(unittest.TestCase):
                 self.assertFalse((exported / "Cargo.toml").exists())
             # Restore package metadata for CLI selection; leave dirty/new input.
             (root / "Cargo.toml").write_bytes(b'[package]\nname="fixture"\nversion="1.1.0"\n')
-            before = {path.relative_to(root).as_posix(): path.read_bytes() for path in root.rglob("*") if path.is_file()}
+            before = snapshot(root)
             # Production export capture must ignore ambient Git redirection too.
             self.enterContext(
                 patch.dict(

@@ -23,6 +23,9 @@ from types import SimpleNamespace
 from typing import Any, BinaryIO, cast, override
 from unittest.mock import Mock, patch
 
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
 from research_repo_tools import (
     _dependency_limits,
     _dependency_probe,
@@ -40,6 +43,7 @@ from research_repo_tools import (
 )
 from research_repo_tools._dependency_observation import DependencyOperation
 from research_repo_tools.dependency_provenance import check_development_dependency, check_release_dependencies
+from tests.fixtures import snapshot
 
 PACKAGE = "research-repo-tools"
 VERSION = "0.2.6"
@@ -130,9 +134,6 @@ class TestDependencyProvenance(unittest.TestCase):
             patch.object(dependency_sources.HttpSourceProvider, "read", side_effect=lambda _url: json.dumps(self.inventory).encode())
         )
 
-    def snapshot(self):
-        return {path.relative_to(self.root).as_posix(): path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
-
     def git(self):
         (self.root / "pyproject.toml").write_bytes((self.manifest + f'[tool.uv.sources]\nresearch-repo-tools={{git="{URL}",rev="{COMMIT}"}}\n').encode())
         (self.root / "uv.lock").write_bytes(self.lock.replace('registry="https://pypi.org/simple"', f'git="{URL}?rev={COMMIT}#{COMMIT}"').encode())
@@ -142,12 +143,12 @@ class TestDependencyProvenance(unittest.TestCase):
         (self.installed / DIST / "direct_url.json").write_bytes(json.dumps(value).encode())
 
     def test_published_pin_checks_artifacts_and_installed_bytes_without_mutation(self):
-        before = self.snapshot()
+        before = snapshot(self.root)
         (identity,) = check_release_dependencies(self.root)
         self.network.assert_called_once()
         self.source_lookup.assert_called_once()
         self.assertEqual((identity.name, identity.version, identity.source, identity.revision), (PACKAGE, VERSION, dependency_provenance.INDEX, None))
-        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(snapshot(self.root), before)
         self.assertIn("--check", self.command.call_args.args[1])
         self.assertIn("--offline", self.command.call_args.args[1])
         output = io.StringIO()
@@ -420,14 +421,14 @@ class TestDependencyProvenance(unittest.TestCase):
         manifest = self.manifest.replace("==0.2.6", "==0.2.6.0.0").replace("[tool.uv]", 'tools=["research-repo-tools==0.2.6"]\n[tool.uv]')
         (self.root / "pyproject.toml").write_bytes(manifest.encode())
         (self.root / "uv.lock").write_bytes(self.lock.replace('version="0.2.6"', 'version="0.2.6.0"').encode())
-        before = self.snapshot()
+        before = snapshot(self.root)
         (identity,) = check_release_dependencies(self.root)
         self.assertEqual((identity.name, identity.version, identity.source), (PACKAGE, "0.2.6.0", dependency_provenance.INDEX))
-        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(snapshot(self.root), before)
 
     def test_exact_git_pin_preserves_baseline_and_tools_without_claiming_publication(self):
         self.git()
-        before = self.snapshot()
+        before = snapshot(self.root)
         authority = python_baseline.PythonBaseline(">=3.15", "3.15", VERSION)
         with patch.object(python_baseline, "baseline", return_value=authority), patch.object(python_tools, "version", return_value=VERSION):
             python_baseline.check(self.root)
@@ -438,7 +439,7 @@ class TestDependencyProvenance(unittest.TestCase):
         self.assertEqual(identity.revision, COMMIT)
         self.network.assert_not_called()
         self.command.assert_not_called()
-        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(snapshot(self.root), before)
         with self.assertRaisesRegex(ValueError, "published registry dependency"):
             check_release_dependencies(self.root)
         self.network.assert_not_called()
@@ -451,10 +452,10 @@ class TestDependencyProvenance(unittest.TestCase):
             for replacement in (b"main", b"c" * 40):
                 with self.subTest(path=path.name, replacement=replacement):
                     path.write_bytes(original.replace(COMMIT.encode(), replacement))
-                    before = self.snapshot()
+                    before = snapshot(self.root)
                     with self.assertRaises(ValueError):
                         check_development_dependency(self.root)
-                    self.assertEqual(self.snapshot(), before)
+                    self.assertEqual(snapshot(self.root), before)
                 path.write_bytes(original)
         self.network.assert_not_called()
 
@@ -1027,7 +1028,7 @@ class TestDependencyProvenance(unittest.TestCase):
         self.network.assert_not_called()
 
     def test_truncated_registry_responses_recommend_retrying_the_same_pins(self):
-        before = self.snapshot()
+        before = snapshot(self.root)
         for stage in ("metadata", "wheel"):
             failure = http.client.IncompleteRead(b"partial", 42)
             self.network.side_effect = failure if stage == "metadata" else None
@@ -1050,11 +1051,11 @@ class TestDependencyProvenance(unittest.TestCase):
                     opener.assert_not_called()
                 else:
                     self.assertEqual(opener.call_count, 6)  # API and CLI each exhaust three transport attempts.
-        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(snapshot(self.root), before)
 
     def test_transient_dns_retries_read_only_and_exhaustion_blocks_evidence_creation(self):
         failure = urllib.error.URLError(socket.gaierror(socket.EAI_AGAIN, "private resolver detail"))
-        before = self.snapshot()
+        before = snapshot(self.root)
         with patch.dict(os.environ, RRT_REGISTRY_TIMEOUT_SECONDS="60"), patch("research_repo_tools._registry_requests.time.sleep") as wait:
             with patch.object(_registry_requests._OPENER, "open", side_effect=[failure, Response(self.wheel)]) as download:
                 self.assertEqual(check_release_dependencies(self.root)[0].version, VERSION)
@@ -1106,7 +1107,7 @@ class TestDependencyProvenance(unittest.TestCase):
             self.assertIn("commit, run and attempt", stderr.getvalue())
         self.assertFalse(output.exists())
         self.assertFalse(github_output.exists())
-        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(snapshot(self.root), before)
 
     def test_selected_packages_share_discovery_and_final_guard_rediscovers_identities(self):
         helper = self.installed / "helper-1.dist-info"
@@ -1158,7 +1159,7 @@ class TestDependencyProvenance(unittest.TestCase):
 
     def test_release_intent_fails_before_reading_campaign_configuration(self):
         self.git()
-        before = self.snapshot()
+        before = snapshot(self.root)
         for command in (
             ("release", "dependencies"),
             ("performance", "prepare", "missing.toml", "--release-intent"),
@@ -1168,7 +1169,7 @@ class TestDependencyProvenance(unittest.TestCase):
             with self.subTest(command=command), contextlib.redirect_stderr(io.StringIO()) as errors:
                 self.assertEqual(cli.main(["--root", str(self.root), *command]), 1)
                 self.assertIn("published registry dependency", errors.getvalue())
-        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(snapshot(self.root), before)
         self.network.assert_not_called()
 
     def test_release_entry_points_reject_development_before_policy_io_or_effects(self):
@@ -1198,12 +1199,12 @@ class TestDependencyProvenance(unittest.TestCase):
             ),
             ("release", "assets", "preflight", "missing.toml", "--checkout", str(self.root), "--commit", COMMIT, "--tag", "v1.0.0", "--output", "target.json"),
         ]
-        before = self.snapshot()
+        before = snapshot(self.root)
         for command in commands:
             with self.subTest(command=command), contextlib.redirect_stderr(io.StringIO()) as errors:
                 self.assertEqual(cli.main(["--root", str(self.root), *command]), 1)
                 self.assertIn("published registry dependency", errors.getvalue())
-        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(snapshot(self.root), before)
         self.command.assert_not_called()
         self.network.assert_not_called()
 
@@ -1236,7 +1237,7 @@ class TestDependencyProvenance(unittest.TestCase):
             (["--output", "candidate.json"], "duplicate target paths"),
             (["--native-output", "manifest.json"], "duplicate target paths"),
         )
-        before = self.snapshot()
+        before = snapshot(self.root)
         with (
             patch.object(dependency_provenance, "check_release_dependencies", side_effect=AssertionError("unexpected dependency pass")) as check,
             patch("research_repo_tools.release_interfaces._read_candidate_input", side_effect=AssertionError("unexpected handoff read")) as read,
@@ -1247,7 +1248,7 @@ class TestDependencyProvenance(unittest.TestCase):
                     self.assertIn(diagnostic, errors.getvalue())
             check.assert_not_called()
             read.assert_not_called()
-        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(snapshot(self.root), before)
 
     def test_public_asset_candidate_and_approval_apis_gate_before_network_or_writes(self):
         from research_repo_tools import candidate_reuse, release_assets, release_publishing
@@ -1262,7 +1263,7 @@ class TestDependencyProvenance(unittest.TestCase):
             lambda: release_publishing.check_reviewed_release(settings, "v1.0.0", draft=True),
             lambda: release_publishing.verify_publication(settings, "v1.0.0"),
         )
-        before = self.snapshot()
+        before = snapshot(self.root)
         for callback in callbacks:
             with self.assertRaisesRegex(ValueError, "published registry dependency"):
                 callback()
@@ -1270,7 +1271,7 @@ class TestDependencyProvenance(unittest.TestCase):
         untrusted: Any = None
         with self.assertRaisesRegex(ValueError, "published registry dependency"):
             candidate_reuse.verify_candidate_release(self.root, untrusted, untrusted, untrusted, untrusted, acquisition_sha256="b" * 64)
-        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(snapshot(self.root), before)
         self.network.assert_not_called()
 
     def test_ordinary_acquisition_does_not_inherit_release_rejection(self):
@@ -1302,28 +1303,28 @@ class TestDependencyProvenance(unittest.TestCase):
                 self.root, untrusted, untrusted, untrusted, untrusted, acquisition_sha256="b" * 64, dependencies=dependencies
             ),
         )
-        before = self.snapshot()
+        before = snapshot(self.root)
         for callback in callbacks:
             with self.assertRaisesRegex(ValueError, "published registry dependency"):
                 callback()
-        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(snapshot(self.root), before)
         self.command.assert_not_called()
         self.network.assert_not_called()
 
     def test_mandatory_python_minimum_preserves_non_inheriting_local_artifact_consumers(self):
         source = self.manifest + '[tool.uv.sources]\nresearch-repo-tools={path="../local package.whl"}\n'
         (self.root / "pyproject.toml").write_bytes(source.encode())
-        before = self.snapshot()
+        before = snapshot(self.root)
         with patch.object(python_baseline, "baseline", return_value=python_baseline.PythonBaseline(">=3.15", "3.15", VERSION)):
             python_baseline.check_minimum(self.root)
         with self.assertRaisesRegex(ValueError, "published registry dependency"):
             check_release_dependencies(self.root)
-        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(snapshot(self.root), before)
         self.network.assert_not_called()
 
     def test_installed_cli_rejects_release_pin_without_mutating_inputs(self):
         self.git()
-        before = self.snapshot()
+        before = snapshot(self.root)
         result = subprocess.run(
             [sys.executable, "-I", "-B", "-X", "utf8", "-m", "research_repo_tools", "--root", str(self.root), "release", "dependencies"],
             cwd=self.root,
@@ -1333,7 +1334,7 @@ class TestDependencyProvenance(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("published registry dependency", result.stderr)
-        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(snapshot(self.root), before)
 
     def normal_environment(self, environment):
         # A fresh native venv exercises Windows Scripts and POSIX bin paths,
@@ -1366,10 +1367,10 @@ class TestDependencyProvenance(unittest.TestCase):
         for payload in (b"home = interpreter\n", b" include-system-site-packages\t=\ttrue\n", b"include-system-site-packages =\n"):
             with self.subTest(configuration=payload):
                 configuration.write_bytes(payload)
-                before = self.snapshot()
+                before = snapshot(self.root)
                 with self.assertRaisesRegex(ValueError, "include-system-site-packages explicitly set to false"):
                     check_release_dependencies(self.root)
-                self.assertEqual(self.snapshot(), before)
+                self.assertEqual(snapshot(self.root), before)
                 self.network.assert_not_called()
         configuration.write_bytes(b" \tINCLUDE-SYSTEM-SITE-PACKAGES\t=\tFaLsE \r\n")
         self.assertTrue(check_release_dependencies(self.root))
@@ -1475,7 +1476,7 @@ class TestDependencyProvenance(unittest.TestCase):
         )
         marker = self.root / "startup.txt"
         (site / "consumer.pth").write_bytes(f"import pathlib; pathlib.Path({str(marker)!r}).write_bytes(b'executed')\n".encode())
-        before = self.snapshot()
+        before = snapshot(self.root)
 
         def execute(command, args, **kwargs):
             return subprocess.run([str(command), *args], **kwargs, check=True, capture_output=True, encoding="utf-8")
@@ -1484,7 +1485,7 @@ class TestDependencyProvenance(unittest.TestCase):
         with patch.dict(os.environ, {"UV_PROJECT": str(self.root / "missing"), "UV_WORKING_DIR": str(self.root / "missing"), "UV_FROZEN": "true"}):
             dependency_provenance._check_lock(self.root)
         self.assertFalse(marker.exists())
-        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(snapshot(self.root), before)
 
     def test_registry_byte_sizes_must_be_integers(self):
         self.inventory["urls"][0]["size"] = float(len(self.wheel))

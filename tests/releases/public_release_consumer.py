@@ -14,6 +14,9 @@ from pathlib import Path
 from typing import Any, cast, override
 from unittest.mock import patch
 
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
 from research_repo_tools.cli import main
 from research_repo_tools.files import RecoveryError
 from research_repo_tools.releases import (
@@ -31,6 +34,7 @@ from research_repo_tools.releases import (
     plan_release,
     published_releases,
 )
+from tests.fixtures import snapshot
 
 DOI = "10.5281/zenodo.20033111"
 
@@ -86,9 +90,6 @@ class TestReleaseConsumer(unittest.TestCase):
             target.write_bytes(text.replace("\n", "\r\n").encode())
         # Rules use end-of-line anchors; tolerate the preserved CRLF bytes.
         self.policy = replace(self.policy, rules=tuple(replace(rule, pattern=rule.pattern.replace("$", r"\r?$")) for rule in self.policy.rules))
-
-    def snapshot(self) -> dict[str, bytes]:
-        return {path.relative_to(self.root).as_posix(): path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
 
     def test_selected_cargo_member_updates_its_version_source_and_shared_lock(self) -> None:
         for inherited in (False, True):
@@ -339,14 +340,14 @@ class TestReleaseConsumer(unittest.TestCase):
         for key in (b'"doi"', b"'doi'", b'"d\\u006fi"'):
             with self.subTest(key=key):
                 citation.write_bytes(original.replace(b"doi: " + DOI.encode(), key + b": 10.5281/zenodo.99999999"))
-                before = self.snapshot()
+                before = snapshot(self.root)
                 result = check_release(self.root, policy=replace(self.policy, rules=()), previous_tag="v1.2.2")
                 self.assertFalse(result.ok)
                 self.assertEqual(len(result.problems), 2)
                 self.assertTrue(any("README.md" in problem for problem in result.problems))
                 self.assertTrue(any("REFERENCES.md" in problem for problem in result.problems))
                 self.assertTrue(all("10.5281/zenodo.99999999" in problem for problem in result.problems))
-                self.assertEqual(self.snapshot(), before)
+                self.assertEqual(snapshot(self.root), before)
 
     def test_rule_replacement_retains_one_valid_alternative_through_copy(self) -> None:
         rule = ReleaseRule("README.md", r"(?P<value>.+)", FixedValue("retained"))
@@ -366,7 +367,7 @@ class TestReleaseConsumer(unittest.TestCase):
             replace(FixedValue("retained"), value="")
 
     def test_release_edits_preserve_unicode_strings_before_real_toml_versions(self) -> None:
-        baseline = self.snapshot()
+        baseline = snapshot(self.root)
         for separator in ("\x85", "\u2028", "\u2029"):
             for newline in ("\n", "\r\n"):
                 with self.subTest(separator=separator, newline=newline):
@@ -389,7 +390,7 @@ class TestReleaseConsumer(unittest.TestCase):
         return plan_release(self.root, "1.2.4", previous_tag="v1.2.3", release_date="2026-09-20", policy=self.policy, **kwargs)
 
     def test_unreadable_active_markdown_fails_discovery_check_and_plan_without_edits(self):
-        before = self.snapshot()
+        before = snapshot(self.root)
         walk = os.walk
 
         def unreadable(root, *args, onerror=None, **kwargs):
@@ -408,10 +409,10 @@ class TestReleaseConsumer(unittest.TestCase):
             with self.subTest(operation=operation), patch("os.walk", side_effect=unreadable):
                 with self.assertRaisesRegex(ValueError, "cannot inspect active Markdown.*docs"):
                     operation()
-            self.assertEqual(self.snapshot(), before)
+            self.assertEqual(snapshot(self.root), before)
 
     def test_git_metadata_aliases_fail_before_planning_or_publication(self) -> None:
-        before = self.snapshot()
+        before = snapshot(self.root)
         for name in (".git/config", ".GIT/config", ".Git/config", ".git./config", ".git /config", "nested/.GIT. /config"):
             with self.subTest(name=name):
                 for construct in (
@@ -423,10 +424,10 @@ class TestReleaseConsumer(unittest.TestCase):
                         construct()
                 with self.assertRaisesRegex(ValueError, "repository-relative"):
                     self.plan(adapter=ReleaseAdapter(prepare=lambda *_: {name: b"changed"}))
-                self.assertEqual(self.snapshot(), before)
+                self.assertEqual(snapshot(self.root), before)
 
     def test_nonportable_release_paths_fail_at_construction(self) -> None:
-        before = self.snapshot()
+        before = snapshot(self.root)
         with self.assertRaisesRegex(ValueError, "sequence of relative paths"):
             ReleaseAdapter(cast(Any, "README.md"))
         for name in ("docs/file.md:stream", "docs/NUL.txt", "docs/CON", "docs/file.", "docs/file ", "docs/bad\0name", "docs/bad\nname", "docs/bad\ud800"):
@@ -438,7 +439,7 @@ class TestReleaseConsumer(unittest.TestCase):
                 ):
                     with self.assertRaisesRegex(ValueError, "repository-relative"):
                         construct()
-        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(snapshot(self.root), before)
         # Exclusions are patterns, while publication inputs are literal files.
         for pattern in ("docs/**", "docs/file?.md", "docs/[ab].md"):
             with self.subTest(pattern=pattern):
@@ -474,7 +475,7 @@ class TestReleaseConsumer(unittest.TestCase):
         changelog = self.root / "CHANGELOG.md"
         body = "- café β → γ.\u2028## still part of the same paragraph.\n"
         changelog.write_bytes(("# Changelog\n\n## [1.2.3] - 2026-09-01\n\n" + body).encode())
-        before = self.snapshot()
+        before = snapshot(self.root)
         for encoding in ("utf-8", "cp1252"):
             for newline in ("\n", "\r\n"):
                 with self.subTest(encoding=encoding, newline=newline):
@@ -483,21 +484,21 @@ class TestReleaseConsumer(unittest.TestCase):
                             self.assertEqual(main(["--root", str(self.root), "changelog", "notes", "v1.2.3"]), 0)
                         stdout.flush()
                         self.assertEqual(buffer.getvalue(), body.encode())
-        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(snapshot(self.root), before)
 
     def test_discovery_and_preview_apply_preserve_historical_bytes(self) -> None:
-        before = self.snapshot()
+        before = snapshot(self.root)
         discovery = discover_release(self.root, policy=self.policy)
         self.assertEqual(discovery.package.version, "1.2.3")
         self.assertNotIn(Path("docs/evidence/measured.md"), discovery.files)
         self.assertTrue(check_release(self.root, policy=self.policy, previous_tag="v1.2.2").ok)
         plan = self.plan()
-        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(snapshot(self.root), before)
         result = apply_release(plan)
         self.assertEqual(result.changed_paths, tuple(edit.path for edit in plan.edits))
         for edit in plan.edits:
             self.assertEqual((self.root / edit.path).read_bytes(), edit.after)
-        after = self.snapshot()
+        after = snapshot(self.root)
         self.assertEqual(after["docs/RELEASING.md"], b"just performance-release v1.2.4 v1.2.3\r\n")
         self.assertEqual(after["docs/evidence/measured.md"], before["docs/evidence/measured.md"])
         self.assertEqual(after["docs/archive/old.md"], before["docs/archive/old.md"])
@@ -532,9 +533,9 @@ class TestReleaseConsumer(unittest.TestCase):
 
         adapter = ConsumerAdapter(("evidence.json",), prepare, validate)
         self.policy = replace(self.policy, final_changelog=True)
-        original = self.snapshot()
+        original = snapshot(self.root)
         preview = self.plan(adapter=adapter)
-        self.assertEqual(self.snapshot(), original)
+        self.assertEqual(snapshot(self.root), original)
         apply_release(preview)
         self.assertTrue(check_release(self.root, policy=self.policy, previous_tag="v1.2.3", adapter=adapter).ok)
         self.assertEqual(calls, ["v1.2.4", "v1.2.4"])
@@ -543,22 +544,22 @@ class TestReleaseConsumer(unittest.TestCase):
         for name in ("CITATION.cff", "README.md", "REFERENCES.md"):
             path = self.root / name
             path.write_bytes(path.read_bytes().replace(DOI.encode(), b"10.5281/zenodo.99999999"))
-        before = self.snapshot()
+        before = snapshot(self.root)
         self.assertFalse(check_release(self.root, policy=self.policy, previous_tag="v1.2.2").ok)
         adapter = ReleaseAdapter(prepare=lambda *_: self.fail("adapter called despite fixed DOI mismatch"))
         with self.assertRaisesRegex(ReleaseValidationError, DOI):
             self.plan(adapter=adapter)
-        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(snapshot(self.root), before)
 
     def test_missing_and_ambiguous_selectors_fail_checks_and_plans(self) -> None:
         target = self.root / "docs/RELEASING.md"
         for payload in (b"no command", target.read_bytes() * 2):
             target.write_bytes(payload)
-            before = self.snapshot()
+            before = snapshot(self.root)
             for action in (lambda: check_release(self.root, policy=self.policy, previous_tag="v1.2.2"), self.plan):
                 with self.assertRaisesRegex(ValueError, "requires exactly 1 matches"):
                     action()
-                self.assertEqual(self.snapshot(), before)
+                self.assertEqual(snapshot(self.root), before)
 
     def test_missing_required_file_and_invalid_metadata_fail_without_writes(self) -> None:
         path = self.root / "uv.lock"
@@ -569,10 +570,10 @@ class TestReleaseConsumer(unittest.TestCase):
         path.write_bytes(before)
         citation = self.root / "CITATION.cff"
         citation.write_bytes(citation.read_bytes().replace(b"version: 1.2.3", b'version: "'))
-        original = self.snapshot()
+        original = snapshot(self.root)
         with self.assertRaisesRegex(ValueError, "version must be"):
             self.plan()
-        self.assertEqual(self.snapshot(), original)
+        self.assertEqual(snapshot(self.root), original)
 
     def test_adapter_rejection_and_invalid_edits_never_publish(self) -> None:
         adapters = (
@@ -581,21 +582,21 @@ class TestReleaseConsumer(unittest.TestCase):
             ReleaseAdapter(prepare=lambda *_: {"unselected.json": b"bad"}),
             ReleaseAdapter(prepare=lambda *_: {"README.md": b"removed required references"}),
         )
-        before = self.snapshot()
+        before = snapshot(self.root)
         for adapter in adapters:
             with self.assertRaises(ValueError):
                 self.plan(adapter=adapter)
-            self.assertEqual(self.snapshot(), before)
+            self.assertEqual(snapshot(self.root), before)
 
     def test_adapter_cannot_mutate_candidate_behind_validation(self) -> None:
         def mutate(candidate: Path, _context: ReleaseContext) -> tuple[str, ...]:
             (candidate / "Cargo.toml").write_bytes(b"bad")
             return ()
 
-        before = self.snapshot()
+        before = snapshot(self.root)
         with self.assertRaisesRegex(ValueError, "must not mutate"):
             self.plan(adapter=ReleaseAdapter(validate=mutate))
-        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(snapshot(self.root), before)
 
     def test_adapter_junction_is_rejected_before_traversal(self) -> None:
         def mutate(candidate: Path, _context: ReleaseContext) -> tuple[str, ...]:
@@ -621,21 +622,21 @@ class TestReleaseConsumer(unittest.TestCase):
                     return
                 yield entry
 
-        before = self.snapshot()
+        before = snapshot(self.root)
         with patch.object(Path, "is_junction", lambda path: path.name == "linked" or original_junction(path)), patch.object(Path, "walk", walk):
             with self.assertRaisesRegex(ValueError, "junction"):
                 self.plan(adapter=ReleaseAdapter(validate=mutate))
-        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(snapshot(self.root), before)
 
     def test_stale_sources_and_new_active_files_reject_apply(self) -> None:
         plan = self.plan()
         target = self.root / "README.md"
         original = target.read_bytes()
         target.write_bytes(original + b"concurrent edit")
-        before = self.snapshot()
+        before = snapshot(self.root)
         with self.assertRaises(StaleReleasePlanError):
             apply_release(plan)
-        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(snapshot(self.root), before)
         target.write_bytes(original)
         (self.root / "new.md").write_bytes(b"new active document")
         with self.assertRaises(StaleReleasePlanError):
@@ -643,7 +644,7 @@ class TestReleaseConsumer(unittest.TestCase):
 
     def test_failed_replacement_rolls_back_all_candidate_edits(self) -> None:
         plan = self.plan()
-        before = self.snapshot()
+        before = snapshot(self.root)
         replace_path = Path.replace
         calls = 0
 
@@ -656,7 +657,7 @@ class TestReleaseConsumer(unittest.TestCase):
 
         with patch.object(Path, "replace", fail_once), self.assertRaisesRegex(OSError, "publication failure"):
             apply_release(plan)
-        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(snapshot(self.root), before)
 
     def test_failed_rollback_retains_recovery_bytes(self) -> None:
         plan = self.plan()
@@ -692,10 +693,10 @@ class TestReleaseConsumer(unittest.TestCase):
         args = ["--root", str(self.root), "--config", str(config), "release"]
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(main([*args, "check", "--previous-release", "v1.2.2"]), 0)
-            before = self.snapshot()
+            before = snapshot(self.root)
             update = [*args, "update", "1.2.4", "--previous-release", "v1.2.3", "--date", "2026-09-20"]
             self.assertEqual(main([*update, "--dry-run"]), 0)
-            self.assertEqual(self.snapshot(), before)
+            self.assertEqual(snapshot(self.root), before)
             preview = self.plan()
             self.assertEqual(main(update), 0)
             for edit in preview.edits:

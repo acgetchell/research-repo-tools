@@ -325,6 +325,19 @@ def _acquisition_owner(root: Path, settings: PerformanceRelease, owner: Path | N
     return acquisition_directory(root, settings.repository, tag, owner)
 
 
+def _acquisition_settings(
+    root: Path, settings: PerformanceRelease | str, *, checkpoint: str | None, release_checks: bool, dependencies: tuple[str, ...]
+) -> PerformanceRelease:
+    if release_checks:
+        from research_repo_tools.dependency_provenance import check_release_dependencies
+
+        check_release_dependencies(root, packages=dependencies)
+    if isinstance(settings, str):
+        settings = load_performance_release(root, settings)
+    settings.verify_paths(root, checkpoint=checkpoint)
+    return settings
+
+
 def prepare_performance(
     root: Path,
     settings: PerformanceRelease | str,
@@ -344,14 +357,9 @@ def prepare_performance(
     with selections from standalone controller configuration.
     """
     root = root.resolve(strict=True)
-    if release_intent or owner is not None:
-        from research_repo_tools.dependency_provenance import check_release_dependencies
-
-        check_release_dependencies(root, packages=dependencies)
-    if isinstance(settings, str):
-        settings = load_performance_release(root, settings)
-    settings.verify_paths(root, checkpoint=checkpoint)
-    if release_intent or owner is not None or checkpoint is not None:
+    release_checks = release_intent or owner is not None
+    settings = _acquisition_settings(root, settings, checkpoint=checkpoint, release_checks=release_checks, dependencies=dependencies)
+    if release_checks or checkpoint is not None:
         existing = [_path(root, name) for name in (settings.payload, settings.manifest)]
         existing.append(_acquisition_owner(root, settings, owner))
         if checkpoint is not None:
@@ -483,14 +491,9 @@ def measure_release(
     from research_repo_tools.publication import publish_publication
 
     root = root.resolve(strict=True)
-    if release_intent or owner is not None:
-        from research_repo_tools.dependency_provenance import check_release_dependencies
-
-        check_release_dependencies(root, packages=dependencies)
-    if isinstance(settings, str):
-        settings = load_performance_release(root, settings)
-    settings.verify_paths(root, checkpoint=checkpoint)
-    if release_intent or owner is not None:
+    release_checks = release_intent or owner is not None
+    settings = _acquisition_settings(root, settings, checkpoint=checkpoint, release_checks=release_checks, dependencies=dependencies)
+    if release_checks:
         owner = _acquisition_owner(root, settings, owner)
     if owner is not None:
         from research_repo_tools.report_inventory import report_configuration

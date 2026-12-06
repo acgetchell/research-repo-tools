@@ -17,6 +17,7 @@ from packaging.specifiers import SpecifierSet
 from packaging.utils import canonicalize_name
 
 from research_repo_tools import config, files, python_baseline, python_tools, toolchain, toolchain_config
+from research_repo_tools._venv_config import environment_python
 from research_repo_tools.config import _table
 from research_repo_tools.dependency_workflows import _pin_python_requirements
 from research_repo_tools.process import get_safe_executable, run_safe_command
@@ -253,7 +254,7 @@ def plan_python_adoption(settings: config.Config) -> PythonAdoptionPlan:
         _sync(uv, candidate, tools.python_request, groups, environment=toolchain.Runtime(tools).environment())
         _check_tools(candidate, settings.toolchain.inherit_python_tools)
         if notebook_group is not None:
-            python = toolchain_config.executable(candidate / ".venv" / ("Scripts" if os.name == "nt" else "bin"), "python")
+            python = environment_python(candidate / ".venv")
             run_safe_command(str(python), ["-c", "import ipykernel"], cwd=candidate, env=_environment(candidate), timeout=30)
     return PythonAdoptionPlan(
         root,
@@ -270,7 +271,7 @@ def plan_python_adoption(settings: config.Config) -> PythonAdoptionPlan:
 
 def _check_tools(root: Path, inherited: bool) -> None:
     if inherited:
-        python = toolchain_config.executable(root / ".venv" / ("Scripts" if os.name == "nt" else "bin"), "python")
+        python = environment_python(root / ".venv")
         env = _environment(root)
         env["PATH"] = str(python.parent) + os.pathsep + env.get("PATH", "")
         # Use the plan's opt-in even when settings came from a separate --config
@@ -285,7 +286,7 @@ def _check_tools(root: Path, inherited: bool) -> None:
     document = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
     groups = python_baseline.package_groups(document)
     if any("semgrep" in item.extras for entries in groups.values() for item in entries):
-        python = toolchain_config.executable(root / ".venv" / ("Scripts" if os.name == "nt" else "bin"), "python")
+        python = environment_python(root / ".venv")
         run_safe_command(
             str(python),
             ["-I", "-c", "from pathlib import Path; from research_repo_tools.semgrep_tool import setup; setup(Path.cwd())"],
@@ -321,7 +322,7 @@ def apply_python_adoption(plan: PythonAdoptionPlan) -> None:
     if plan.notebook_group is not None and kernel.is_file():
         try:
             argv = json.loads(kernel.read_bytes()).get("argv", [])
-            python = toolchain_config.executable(environment / ("Scripts" if os.name == "nt" else "bin"), "python")
+            python = environment_python(environment)
             kernel_current = bool(argv) and Path(argv[0]) == python and "ipykernel_launcher" in argv
         except OSError, ValueError, TypeError, AttributeError:
             kernel_current = False
@@ -337,7 +338,7 @@ def apply_python_adoption(plan: PythonAdoptionPlan) -> None:
         _sync(uv, root, plan.tools.python_request, plan.groups, environment=toolchain.Runtime(plan.tools).environment())
         _check_tools(root, plan.inherit_tools)
         if plan.notebook_group is not None:
-            python = toolchain_config.executable(environment / ("Scripts" if os.name == "nt" else "bin"), "python")
+            python = environment_python(environment)
             run_safe_command(
                 str(python),
                 [

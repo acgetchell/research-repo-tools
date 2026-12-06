@@ -712,6 +712,18 @@ def _prepare_phases(
 
     in_progress: tuple[str, int] | None = None
 
+    def check_saved_sample(phase: str, criterion: Path) -> None:
+        if plan.saved_sample is not None:
+            from research_repo_tools.criterion_baselines import validate_saved_sample
+
+            validate_saved_sample(
+                criterion,
+                plan.saved_sample,
+                policies[phase],
+                fresh_sample=plan.measurement.sample,
+                raw_files=("benchmark.json", "estimates.json", "sample.json", *plan.raw_files),
+            )
+
     def collect() -> tuple[tuple[tuple[str, CompleteSample], ...], tuple[tuple[str, Provenance], ...]]:
         nonlocal in_progress
         samples: list[tuple[str, CompleteSample]] = []
@@ -743,16 +755,7 @@ def _prepare_phases(
             if result.returncode:
                 raise ValueError(f"{phase} measurement failed")
             criterion = root / plan.measurement.criterion_dir
-            if plan.saved_sample is not None:
-                from research_repo_tools.criterion_baselines import validate_saved_sample
-
-                validate_saved_sample(
-                    criterion,
-                    plan.saved_sample,
-                    policies[phase],
-                    fresh_sample=plan.measurement.sample,
-                    raw_files=("benchmark.json", "estimates.json", "sample.json", *plan.raw_files),
-                )
+            check_saved_sample(phase, criterion)
             samples.append((phase, collect_complete_sample(criterion, plan.measurement.sample, policies[phase], raw_files=plan.raw_files)))
             unchanged(phase)
             source = declared[phase]
@@ -771,16 +774,7 @@ def _prepare_phases(
             retained_sample = dict(samples)[phase]
             if collect_complete_sample(criterion, plan.measurement.sample, policies[phase], raw_files=plan.raw_files) != retained_sample:
                 raise ValueError(f"{phase} raw observations changed before retention")
-            if plan.saved_sample is not None:
-                from research_repo_tools.criterion_baselines import validate_saved_sample
-
-                validate_saved_sample(
-                    criterion,
-                    plan.saved_sample,
-                    policies[phase],
-                    fresh_sample=plan.measurement.sample,
-                    raw_files=("benchmark.json", "estimates.json", "sample.json", *plan.raw_files),
-                )
+            check_saved_sample(phase, criterion)
         return tuple(samples), tuple(sources)
 
     def acquire() -> tuple[tuple[tuple[str, CompleteSample], ...], tuple[tuple[str, Provenance], ...]]:

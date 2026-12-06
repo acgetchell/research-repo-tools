@@ -11,15 +11,18 @@ import threading
 import unittest
 import warnings
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
 from pathlib import Path
 from typing import override
 from unittest.mock import AsyncMock, patch
 
 import psutil
 
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
 from research_repo_tools.notebook_testing import isolated_project
 from research_repo_tools.process import run_command
+from tests.fixtures import directory_alias
 
 
 class TestNotebookProject(unittest.TestCase):
@@ -384,20 +387,9 @@ class TestNotebookProject(unittest.TestCase):
         original = self.write_notebook("pass\n")
         environment = Path(sys.prefix).resolve()
         for root, alias in ((self.source, self.parent / "SOURCE"), (environment, self.parent / "borrowed environment alias")):
-            with self.subTest(root=root):
-                native = alias.exists()
-                if native:
-                    self.assertTrue(alias.samefile(root))
-                else:
-                    alias.mkdir()
-                samefile = Path.samefile
-
-                def identity(path, other):
-                    return (path == alias and Path(other) == root) or samefile(path, other)
-
+            with self.subTest(root=root), directory_alias(root, alias):
                 before = set(alias.iterdir())
                 with (
-                    nullcontext() if native else patch.object(Path, "samefile", identity),
                     self.assertRaisesRegex(ValueError, "outside the source project and borrowed environment"),
                     isolated_project(self.source, [self.relative], parent=alias, environment=environment),
                 ):

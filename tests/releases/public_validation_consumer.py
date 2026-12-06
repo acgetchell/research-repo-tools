@@ -48,6 +48,13 @@ def run():
     }
 
 
+def workflow_reader(candidate):
+    def read(endpoint):
+        return WORKFLOW if endpoint == "actions/workflows/package.yml" else {"workflow_runs": [candidate]}
+
+    return read
+
+
 class TestValidationConsumer(unittest.TestCase):
     def test_malformed_artifact_detail_has_a_provider_diagnostic(self):
         for detail in (None, [], "unavailable"):
@@ -59,11 +66,8 @@ class TestValidationConsumer(unittest.TestCase):
             with self.subTest(status=status):
                 candidate = {**run(), "status": status, "conclusion": None}
 
-                def read(endpoint):
-                    return WORKFLOW if endpoint == "actions/workflows/package.yml" else {"workflow_runs": [candidate]}
-
                 with self.assertRaisesRegex(ValueError, "invalid validation run status"):
-                    select_main_run(POLICY, COMMIT, read, sleep=lambda _: self.fail("malformed status must not wait"))
+                    select_main_run(POLICY, COMMIT, workflow_reader(candidate), sleep=lambda _: self.fail("malformed status must not wait"))
 
     def test_wait_accepts_supported_pending_states_and_budget_endpoints(self):
         for status in ("queued", "in_progress", "waiting", "requested", "pending"):
@@ -71,16 +75,13 @@ class TestValidationConsumer(unittest.TestCase):
                 candidate = {**run(), "status": status, "conclusion": None}
                 waits = []
 
-                def read(endpoint):
-                    return WORKFLOW if endpoint == "actions/workflows/package.yml" else {"workflow_runs": [candidate]}
-
                 def sleep(seconds):
                     waits.append(seconds)
                     candidate.update(status="completed", conclusion="success")
 
-                self.assertEqual(select_main_run(POLICY, COMMIT, read, attempts=721, interval=30, sleep=sleep), run())
+                self.assertEqual(select_main_run(POLICY, COMMIT, workflow_reader(candidate), attempts=721, interval=30, sleep=sleep), run())
                 self.assertEqual(waits, [30])
-                self.assertEqual(select_main_run(POLICY, COMMIT, read, attempts=1, interval=0, sleep=sleep), run())
+                self.assertEqual(select_main_run(POLICY, COMMIT, workflow_reader(candidate), attempts=1, interval=0, sleep=sleep), run())
                 self.assertEqual(waits, [30])
 
     def test_wait_rejects_invalid_budgets_before_provider_reads(self):
@@ -100,9 +101,6 @@ class TestValidationConsumer(unittest.TestCase):
         elapsed = 0
         candidate = {**run(), "status": "in_progress", "conclusion": None}
 
-        def read(endpoint):
-            return WORKFLOW if endpoint == "actions/workflows/package.yml" else {"workflow_runs": [candidate]}
-
         def sleep(seconds):
             nonlocal elapsed
             elapsed += seconds
@@ -110,7 +108,7 @@ class TestValidationConsumer(unittest.TestCase):
             if elapsed >= 95 * 60:
                 candidate.update(status="completed", conclusion="success")
 
-        selected = select_main_run(POLICY, COMMIT, read, sleep=sleep)
+        selected = select_main_run(POLICY, COMMIT, workflow_reader(candidate), sleep=sleep)
         self.assertEqual((selected["id"], selected["run_attempt"]), (123, 2))
         self.assertGreaterEqual(elapsed, 95 * 60)
         self.assertLessEqual(elapsed, 96 * 60)
@@ -118,11 +116,8 @@ class TestValidationConsumer(unittest.TestCase):
     def test_pending_timeout_keeps_the_original_run_without_requesting_a_rerun(self):
         candidate = {**run(), "status": "in_progress", "conclusion": None}
 
-        def read(endpoint):
-            return WORKFLOW if endpoint == "actions/workflows/package.yml" else {"workflow_runs": [candidate]}
-
         with self.assertRaisesRegex(ValueError, "bounded wait") as caught:
-            select_main_run(POLICY, COMMIT, read, attempts=1, interval=0)
+            select_main_run(POLICY, COMMIT, workflow_reader(candidate), attempts=1, interval=0)
         message = str(caught.exception)
         self.assertIn("https://github.com/example/package/actions/runs/123", message)
         self.assertIn("retry preparation", message)
@@ -133,15 +128,12 @@ class TestValidationConsumer(unittest.TestCase):
         candidate = {**run(), "status": "in_progress", "conclusion": None}
         waits = []
 
-        def read(endpoint):
-            return WORKFLOW if endpoint == "actions/workflows/package.yml" else {"workflow_runs": [candidate]}
-
         def sleep(seconds):
             waits.append(seconds)
             candidate.update(status="completed", conclusion="failure")
 
         with self.assertRaisesRegex(ValueError, "missing or failed"):
-            select_main_run(POLICY, COMMIT, read, attempts=721, interval=30, sleep=sleep)
+            select_main_run(POLICY, COMMIT, workflow_reader(candidate), attempts=721, interval=30, sleep=sleep)
         self.assertEqual(waits, [30])
 
     def test_repository_api_root_and_nested_endpoints(self):
@@ -201,11 +193,8 @@ class TestValidationConsumer(unittest.TestCase):
             with self.subTest(field=field, value=value):
                 candidate = {**run(), field: value}
 
-                def read(endpoint):
-                    return WORKFLOW if endpoint == "actions/workflows/package.yml" else {"workflow_runs": [candidate]}
-
                 with self.assertRaises(ValueError):
-                    select_main_run(POLICY, COMMIT, read, attempts=1, interval=0)
+                    select_main_run(POLICY, COMMIT, workflow_reader(candidate), attempts=1, interval=0)
 
     def test_custom_run_name_is_distinct_from_the_static_workflow(self):
         selected = dict(run(), name="Validate release commit", display_title="Validate release commit")

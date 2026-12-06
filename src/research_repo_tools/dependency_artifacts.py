@@ -15,7 +15,7 @@ from packaging.tags import Tag
 from research_repo_tools._archive_paths import ArchivePaths
 from research_repo_tools._dependency_limits import NATIVE_INSTALLATION, NATIVE_WHEEL, RECEIPT_INSTALLATION, verification_budget
 from research_repo_tools._dependency_observation import retain_guard
-from research_repo_tools._venv_config import environment_site_packages, isolated_configuration, matches_running_python
+from research_repo_tools._venv_config import environment_scripts, environment_site_packages, isolated_configuration, matches_running_python
 from research_repo_tools.dependency_policy import MAX_SNAPSHOT_FILE_BYTES, MAX_SNAPSHOT_FILES, InputSnapshot, _read_input
 from research_repo_tools.dependency_progress import report
 from research_repo_tools.dependency_sources import (
@@ -330,7 +330,7 @@ def verify_python_environment(
     observations = []
     source_wheels = []
     relocated_checks = []
-    scripts = layout.directory / ("Scripts" if os.name == "nt" else "bin")
+    scripts = environment_scripts(layout.directory)
     scope = f"python:{graph.project.directory}"
     report("started", "installed bytes", graph=scope, total=len(installed - owned))
     for index, name in enumerate(sorted(set(installed) - owned)):

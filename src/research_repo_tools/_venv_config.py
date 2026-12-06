@@ -1,4 +1,4 @@
-"""Parse unambiguous pyvenv.cfg fields without executing the interpreter."""
+"""Inspect native virtual environment paths and configuration without running the interpreter."""
 
 import io
 import os
@@ -8,6 +8,16 @@ import sys
 from pathlib import Path
 
 from packaging.version import InvalidVersion, Version
+
+
+def environment_scripts(environment: Path) -> Path:
+    """Return the native virtual environment's executable directory."""
+    return environment / ("Scripts" if os.name == "nt" else "bin")
+
+
+def environment_python(environment: Path) -> Path:
+    """Locate the interpreter inside the environment without following its symlink."""
+    return environment_scripts(environment) / ("python.exe" if os.name == "nt" else "python")
 
 
 def environment_site_packages(environment: Path) -> Path:

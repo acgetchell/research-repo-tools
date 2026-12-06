@@ -47,6 +47,7 @@ from research_repo_tools.dependency_builds import prepare_dependency_builds
 from research_repo_tools.dependency_policy import DependencyProject, load_policy, parse_policy
 from research_repo_tools.dependency_provenance import verify_wheel_payload
 from research_repo_tools.process import run_safe_command
+from tests.fixtures import directory_alias
 from tests.fixtures.wheels import fixture_wheel
 
 SOURCE_URL = "https://files.pythonhosted.org/packages/fixture/sample_pkg-1.2.3.tar.gz"
@@ -346,19 +347,9 @@ class TestSourceBuilds(unittest.TestCase):
     def test_signing_store_rejects_checkout_aliases_in_both_directions(self) -> None:
         root = self.root.resolve()
         alias = root.with_name(root.name.upper())
-        native = alias.exists()
-        if native:
-            self.assertTrue(alias.samefile(root))
-        else:
-            alias.mkdir()
-        samefile = Path.samefile
-
-        def identity(path, other):
-            return (path == alias and Path(other) == root) or (path == root and Path(other) == alias) or samefile(path, other)
-
         before = {path.name: path.read_bytes() for path in root.iterdir()}
         with (
-            nullcontext() if native else patch.object(Path, "samefile", identity),
+            directory_alias(root, alias),
             patch.object(dependency_build_receipts, "_key", side_effect=AssertionError("signing store must not be opened")),
         ):
             for checkout, store in ((root, alias / "private store"), (root / "nested checkout", alias)):

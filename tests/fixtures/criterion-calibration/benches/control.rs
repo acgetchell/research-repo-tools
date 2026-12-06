@@ -26,7 +26,14 @@ fn register(criterion: &mut Criterion) {
 
 fn main() {
     if env::args().nth(1).as_deref() == Some("--answer") {
-        println!("{}", answer());
+        let case = env::args().nth(2).expect("exact case");
+        assert!(matches!(case.as_str(), "solver/a" | "solver/another"));
+        assert_eq!(answer(), 42);
+        if env::var_os("FIXTURE_ORACLE").is_some() {
+            println!("RESULT {case} {}", answer());
+        } else {
+            println!("{}", answer());
+        }
         return;
     }
     register(&mut Criterion::default().configure_from_args());

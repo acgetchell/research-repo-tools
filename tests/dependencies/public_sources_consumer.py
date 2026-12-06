@@ -8,7 +8,6 @@ import io
 import json
 import os
 import re
-import runpy
 import shutil
 import socket
 import ssl
@@ -61,6 +60,8 @@ from research_repo_tools.dependency_progress import DependencyProgress, reportin
 from research_repo_tools.dependency_provenance import check_release_dependencies
 from research_repo_tools.dependency_sources import GitCommit, RegistryRelease, VerifiedSource, parse_source, verify_source
 from research_repo_tools.dependency_workflows import apply_source, check_dependency_policy, plan_source
+from tests.fixture_environment import git_environment
+from tests.fixtures import directory_alias, snapshot
 from tests.fixtures.wheels import WheelResponse, fixture_wheel
 
 COMMIT = "a" * 40
@@ -947,9 +948,6 @@ class TestSourceWorkflows(unittest.TestCase):
         for module in (dependency_graphs, dependency_workflows):
             self.enterContext(patch.object(module, "configuration_paths", side_effect=fixture_configuration_paths))
 
-    def snapshot(self) -> dict[str, bytes]:
-        return {path.relative_to(self.root).as_posix(): path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
-
     def policy(self, ecosystem: str, *, git: bool = False, directory: str = ".") -> None:
         name = "sample-pkg" if ecosystem == "python" else "sample-crate"
         selector = f'github="example/upstream"\ncommit="{COMMIT}"' if git else 'version="1.2.3"'
@@ -1000,13 +998,13 @@ class TestSourceWorkflows(unittest.TestCase):
         for ecosystem in ("python", "cargo"):
             with self.subTest(ecosystem=ecosystem):
                 (self.python if ecosystem == "python" else self.cargo)()
-                before = self.snapshot()
+                before = snapshot(self.root)
                 proofs = check_dependency_policy(self.root, provider=self.provider)
                 self.assertEqual(
                     [(p.source.ecosystem, p.source.package, p.version) for p in proofs],
                     [(ecosystem, "sample-pkg" if ecosystem == "python" else "sample-crate", "1.2.3")],
                 )
-                self.assertEqual(self.snapshot(), before)
+                self.assertEqual(snapshot(self.root), before)
                 self.native.assert_called()
 
     def test_release_dependency_recheck_accepts_hashed_build_constraints(self) -> None:
@@ -1015,9 +1013,9 @@ class TestSourceWorkflows(unittest.TestCase):
         original = manifest.read_bytes()
         constraint = f'build-constraint-dependencies=["sample-pkg>=1",{{requirement="sample-pkg==1.2.3",hashes=["sha256:{DIGEST}"]}}]\n'
         manifest.write_bytes(original + constraint.encode())
-        before = self.snapshot()
+        before = snapshot(self.root)
         self.assertEqual([p.version for p in check_dependency_policy(self.root, provider=self.provider)], ["1.2.3"])
-        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(snapshot(self.root), before)
         self.native.reset_mock()
         manifest.write_bytes(original + constraint.replace(f'["sha256:{DIGEST}"]', '"invalid"').encode())
         with self.assertRaisesRegex(ValueError, "hashes array of strings"):
@@ -1145,6 +1143,32 @@ class TestSourceWorkflows(unittest.TestCase):
             parsed = load_policy(self.root)
             assert parsed is not None
             graph = dependency_graphs.inspect_project(self.root, parsed.projects[0])
+            original_lock = lock.read_bytes()
+            mac = "sys_platform == 'darwin'"
+            other = "sys_platform != 'darwin'"
+            partitions = ["platform_python_implementation == 'PyPy'", "platform_python_implementation != 'PyPy'"]
+            mac_branches = [f"{implementation} and {mac}" for implementation in partitions]
+            other_branches = [
+                f"{implementation} and {platform}"
+                for implementation in partitions
+                for platform in (
+                    "sys_platform == 'win32'",
+                    "sys_platform == 'emscripten'",
+                    f"{other} and sys_platform != 'win32' and sys_platform != 'emscripten'",
+                )
+            ]
+            split_lock = original_lock.replace(json.dumps([other]).encode(), json.dumps(other_branches).encode())
+            self.assertNotEqual(original_lock, split_lock)
+            with contextlib.ExitStack() as restore:
+                restore.callback(lock.write_bytes, original_lock)
+                for branches in (mac_branches, mac_branches[:1], [*mac_branches, "sys_platform == 'linux'"], [f"{mac} and python_version >= '3'"], []):
+                    with self.subTest(branches=branches):
+                        lock.write_bytes(split_lock.replace(json.dumps([mac]).encode(), json.dumps(branches).encode()))
+                        if branches == mac_branches:
+                            self.assertEqual(dependency_graphs.inspect_project(self.root, parsed.projects[0]).dependencies, graph.dependencies)
+                        else:
+                            with self.assertRaisesRegex(ValueError, "authorized source marker"):
+                                dependency_graphs.inspect_project(self.root, parsed.projects[0])
             runtime = runtime_policy_build._consumer_graph(graph, {"torch"}, configuration.read_bytes())
             runtime_sources = dependency_graphs.verify_graph(runtime, provider=self.provider)
             self.assertEqual(len(runtime_sources), 1)
@@ -1290,7 +1314,7 @@ class TestSourceWorkflows(unittest.TestCase):
         linked = self.root / "linked source"
         linked.mkdir()
         (linked / "module.py").write_bytes(b"external source\r\n")
-        before = self.snapshot()
+        before = snapshot(self.root)
         original = Path.is_junction
 
         def junction(path: Path) -> bool:
@@ -1305,13 +1329,13 @@ class TestSourceWorkflows(unittest.TestCase):
             plan_source(self.root, "upstream", provider=self.provider)
         capture.assert_not_called()
         resolve.assert_not_called()
-        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(snapshot(self.root), before)
 
     @unittest.skipUnless(os.name == "nt", "native Windows junction contract")
     def test_source_plan_rejects_native_junction_into_external_directory(self) -> None:
         self.python()
         self.policy("python", git=True)
-        before = self.snapshot()
+        before = snapshot(self.root)
         with tempfile.TemporaryDirectory(prefix="external source ") as temporary:
             target = Path(temporary)
             source = target / "module.py"
@@ -1331,7 +1355,7 @@ class TestSourceWorkflows(unittest.TestCase):
                 self.assertEqual(source.read_bytes(), b"external source\r\n")
             finally:
                 link.rmdir()
-        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(snapshot(self.root), before)
 
     def test_two_graphs_share_one_observation_per_pass_but_check_each_lock(self) -> None:
         self.cargo()
@@ -1342,7 +1366,7 @@ class TestSourceWorkflows(unittest.TestCase):
         (self.root / "dependency-sources.toml").write_bytes(
             b'schema=1\n[projects.main]\necosystem="cargo"\n[projects.fixture]\necosystem="cargo"\ndirectory="fixture space"\n'
         )
-        original = self.snapshot()
+        original = snapshot(self.root)
         proofs = check_dependency_policy(self.root, provider=self.provider)
         self.assertEqual(len(proofs), 2)
         self.assertEqual(self.provider.calls, [CARGO_API])
@@ -1351,7 +1375,7 @@ class TestSourceWorkflows(unittest.TestCase):
         self.provider.cargo(yanked=True)
         with self.assertRaisesRegex(ValueError, "yanked"):
             check_dependency_policy(self.root, provider=self.provider)
-        self.assertEqual(self.snapshot(), original)
+        self.assertEqual(snapshot(self.root), original)
         self.provider.cargo()
         (fixture / "Cargo.lock").write_bytes((fixture / "Cargo.lock").read_bytes().replace(DIGEST.encode(), b"c" * 64))
         self.provider.calls.clear()
@@ -1426,10 +1450,10 @@ class TestSourceWorkflows(unittest.TestCase):
         ):
             with self.subTest(configuration=text):
                 configuration.write_bytes(text.encode("utf-8"))
-                before = self.snapshot()
+                before = snapshot(self.root)
                 with self.assertRaisesRegex(ValueError, "site-packages|duplicate"):
                     check_dependency_policy(self.root, provider=self.provider)
-                self.assertEqual(self.snapshot(), before)
+                self.assertEqual(snapshot(self.root), before)
                 self.assertEqual(self.provider.calls, [])
                 self.native.assert_not_called()
 
@@ -1477,12 +1501,12 @@ class TestSourceWorkflows(unittest.TestCase):
             with self.subTest(ecosystem=ecosystem):
                 (self.python if ecosystem == "python" else self.cargo)()
                 (self.root / "dependency-sources.toml").unlink()
-                before = self.snapshot()
+                before = snapshot(self.root)
                 with self.assertRaisesRegex(ValueError, "requires dependency-sources.toml"):
                     check_dependency_policy(self.root, provider=self.provider)
                 with self.assertRaisesRegex(ValueError, "requires dependency-sources.toml"):
                     check_release_dependencies(self.root)
-                self.assertEqual(self.snapshot(), before)
+                self.assertEqual(snapshot(self.root), before)
                 self.assertEqual(self.provider.calls, [])
                 self.native.assert_not_called()
                 for filename in ("pyproject.toml", "uv.lock", "Cargo.toml", "Cargo.lock"):
@@ -1519,9 +1543,9 @@ class TestSourceWorkflows(unittest.TestCase):
         (self.root / "Cargo.toml").write_bytes(b'[package]\nname="consumer"\nversion.workspace=true\n[workspace.package]\nversion="1.2.3"\n')
         lock = self.root / "Cargo.lock"
         lock.write_bytes(b'version=4\n[[package]]\nname="consumer"\nversion="1.2.3"\n')
-        before = self.snapshot()
+        before = snapshot(self.root)
         self.assertEqual(check_release_dependencies(self.root), ())
-        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(snapshot(self.root), before)
         manifest = self.root / "Cargo.toml"
         valid = manifest.read_bytes()
         for value in (b"1", b"1.0"):
@@ -1563,13 +1587,13 @@ class TestSourceWorkflows(unittest.TestCase):
 
     def test_registry_provider_rejections_start_no_process_and_mutate_nothing(self) -> None:
         self.python()
-        before = self.snapshot()
+        before = snapshot(self.root)
         for payload in (b"{}", b'{"info":null}', b'{"info":{},"info":{}}'):
             self.provider.responses[PYTHON_API] = payload
             with self.subTest(payload=payload), self.assertRaises(ValueError):
                 check_dependency_policy(self.root, provider=self.provider)
             self.native.assert_not_called()
-            self.assertEqual(self.snapshot(), before)
+            self.assertEqual(snapshot(self.root), before)
         self.provider.python()
         check_dependency_policy(self.root, provider=self.provider)
         self.native.assert_called_once()
@@ -1588,10 +1612,10 @@ class TestSourceWorkflows(unittest.TestCase):
         ]
         for addition in additions:
             manifest.write_bytes(original + addition.encode())
-            before = self.snapshot()
+            before = snapshot(self.root)
             with self.subTest(addition=addition), self.assertRaises(ValueError):
                 check_dependency_policy(self.root, provider=self.provider)
-            self.assertEqual(self.snapshot(), before)
+            self.assertEqual(snapshot(self.root), before)
             self.native.assert_not_called()
         manifest.write_bytes(original)
         lock = self.root / "Cargo.lock"
@@ -1599,10 +1623,10 @@ class TestSourceWorkflows(unittest.TestCase):
             lock.read_bytes()
             + f'\n[[package]]\nname="transitive"\nversion="1.0.0"\nsource="git+https://github.com/example/repo?rev={COMMIT}#{COMMIT}"\n'.encode()
         )
-        before = self.snapshot()
+        before = snapshot(self.root)
         with self.assertRaisesRegex(ValueError, "every external Cargo"):
             check_dependency_policy(self.root, provider=self.provider)
-        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(snapshot(self.root), before)
         self.assertEqual(self.provider.calls, [])
         self.native.assert_not_called()
 
@@ -1617,30 +1641,30 @@ class TestSourceWorkflows(unittest.TestCase):
             '[[tool.uv.index]]\nurl="https://private.example/simple"\n',
         ):
             manifest.write_bytes(original + addition.encode())
-            before = self.snapshot()
+            before = snapshot(self.root)
             with self.subTest(addition=addition), self.assertRaises(ValueError):
                 check_dependency_policy(self.root, provider=self.provider)
-            self.assertEqual(self.snapshot(), before)
+            self.assertEqual(snapshot(self.root), before)
             self.native.assert_not_called()
         manifest.write_bytes(original)
         lock = self.root / "uv.lock"
         lock.write_bytes(lock.read_bytes() + b'\n[[package]]\nname="hidden"\nversion="1.0.0"\nsource={directory="vendor/hidden"}\n')
-        before = self.snapshot()
+        before = snapshot(self.root)
         with self.assertRaisesRegex(ValueError, "every external Python"):
             check_dependency_policy(self.root, provider=self.provider)
-        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(snapshot(self.root), before)
         self.assertEqual(self.provider.calls, [])
 
     def test_version_identical_commit_policy_rejects_even_with_registry_lock(self) -> None:
         self.python()
         self.policy("python", git=True)
-        before = self.snapshot()
+        before = snapshot(self.root)
         with self.assertRaisesRegex(ValueError, "development commit"):
             check_dependency_policy(self.root, provider=self.provider)
         with patch.object(dependency_sources, "HttpSourceProvider", return_value=self.provider):
             with self.assertRaisesRegex(ValueError, "development commit"):
                 check_release_dependencies(self.root)
-        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(snapshot(self.root), before)
         self.assertEqual(self.provider.calls, [])
         self.native.assert_not_called()
 
@@ -1756,7 +1780,7 @@ class TestSourceWorkflows(unittest.TestCase):
                 self.assertTrue(link.samefile(environment), link)
 
         assert_cache_links()
-        before = self.snapshot()
+        before = snapshot(self.root)
         arguments = ["--root", str(self.root), "deps", "update-python", "--all-projects", "--adopt-supplier", "tooling"]
 
         def resolve(root: Path, verified, **_options) -> None:
@@ -1820,13 +1844,13 @@ class TestSourceWorkflows(unittest.TestCase):
             self.assertEqual(cli.main(arguments), 1)
             self.assertIn("artifact size must be an integer", errors.getvalue())
             resolver.assert_not_called()
-            self.assertEqual(self.snapshot(), before)
+            self.assertEqual(snapshot(self.root), before)
             self.provider.put(yanked_api, {"info": {"name": name, "version": "2.4.0"}, "urls": yanked_uploads})
             self.provider.calls.clear()
             self.assertEqual(cli.main(arguments), 1)
             self.assertIn("installed bytes differ", errors.getvalue())
             self.assertEqual(self.provider.calls.count(narrowed_api), 1)
-            self.assertEqual(self.snapshot(), before)
+            self.assertEqual(snapshot(self.root), before)
             assert_cache_links()
             installed.side_effect = original_install
             with (
@@ -1837,7 +1861,7 @@ class TestSourceWorkflows(unittest.TestCase):
                     sync_tools.side_effect = RuntimeError("new compiler unavailable")
                     self.assertEqual(cli.main(arguments), 1, errors.getvalue())
                     self.assertIn("new compiler unavailable", errors.getvalue())
-                    self.assertEqual(self.snapshot(), before)
+                    self.assertEqual(snapshot(self.root), before)
                     self.assertEqual(rust.read_bytes(), original_rust)
                     sync_tools.side_effect = None
                 retained = None if workspace else self.retained_run()
@@ -2075,7 +2099,7 @@ class TestSourceWorkflows(unittest.TestCase):
         environment.mkdir()
         (environment / "pyvenv.cfg").write_bytes(b"original interpreter")
         (environment / "user-file").write_bytes(b"original environment bytes")
-        before = self.snapshot()
+        before = snapshot(self.root)
 
         def resolve(root, _verified, **_kwargs):
             self.python_lock(root=root)
@@ -2100,11 +2124,11 @@ class TestSourceWorkflows(unittest.TestCase):
             self.assertNotIn("https://api.github.com/repos/example/upstream/releases/tags/v1.3.0", self.provider.calls)
             verify.assert_not_called()
             resolve_lock.assert_not_called()
-            self.assertEqual(self.snapshot(), before)
+            self.assertEqual(snapshot(self.root), before)
             comparison_result("ahead", 0, COMMIT)
             self.provider.put(PYTHON_API, {"info": info, "urls": [upload | {"yanked": True} for upload in uploads]})
             self.assertEqual(python_updates.update(settings, promote="upstream"), 0)
-            self.assertEqual(self.snapshot(), before)
+            self.assertEqual(snapshot(self.root), before)
             verify.assert_not_called()
             resolve_lock.assert_not_called()
             self.provider.put(PYTHON_API, {"info": info, "urls": uploads})
@@ -2112,7 +2136,7 @@ class TestSourceWorkflows(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "signature mismatch"):
                 python_updates.update(settings, promote="upstream")
             verify.side_effect = None
-            self.assertEqual(self.snapshot(), before)
+            self.assertEqual(snapshot(self.root), before)
             resolve_lock.assert_not_called()
             verify.reset_mock()
 
@@ -2126,7 +2150,7 @@ class TestSourceWorkflows(unittest.TestCase):
 
             with patch.object(python_updates, "run_command_live", side_effect=fail_sync), self.assertRaisesRegex(ValueError, "injected install failure"):
                 python_updates.update(settings, promote="upstream")
-            self.assertEqual(self.snapshot(), before)
+            self.assertEqual(snapshot(self.root), before)
             self.assertEqual(verify.call_count, 2)
             with (
                 patch.object(python_updates, "run_command_live") as sync,
@@ -2159,7 +2183,7 @@ class TestSourceWorkflows(unittest.TestCase):
                 self.policy(ecosystem, git=True)
                 evidence = self.root / "rehearsal.json"
                 evidence.write_bytes(b'{"old":"retained"}\r\n')
-                original = self.snapshot()
+                original = snapshot(self.root)
 
                 def resolve(root: Path, verified: VerifiedSource, *, checkout: Path, candidate_checkout: Path) -> None:
                     self.assertEqual(checkout, self.root)
@@ -2168,7 +2192,7 @@ class TestSourceWorkflows(unittest.TestCase):
 
                 with patch.object(dependency_workflows, "_resolve_candidate", side_effect=resolve):
                     plan = plan_source(self.root, "upstream", provider=self.provider)
-                self.assertEqual(self.snapshot(), original)
+                self.assertEqual(snapshot(self.root), original)
                 self.assertIn(COMMIT, plan.diff())
                 self.assertIn("lock", plan.diff())
                 apply_source(plan, provider=self.provider)
@@ -2205,11 +2229,11 @@ class TestSourceWorkflows(unittest.TestCase):
     def test_failed_resolution_concurrent_change_and_publication_failure_preserve_inputs(self) -> None:
         self.python()
         self.policy("python", git=True)
-        original = self.snapshot()
+        original = snapshot(self.root)
         with patch.object(dependency_workflows, "_resolve_candidate", side_effect=ValueError("resolution failed")):
             with self.assertRaisesRegex(ValueError, "resolution failed"):
                 plan_source(self.root, "upstream", provider=self.provider)
-        self.assertEqual(self.snapshot(), original)
+        self.assertEqual(snapshot(self.root), original)
         with patch.object(dependency_workflows, "_resolve_candidate", side_effect=lambda root, verified, **_kwargs: self.python_lock(root=root, git=True)):
             plan = plan_source(self.root, "upstream", provider=self.provider)
         marker = self.root / "concurrent.txt"
@@ -2234,7 +2258,7 @@ class TestSourceWorkflows(unittest.TestCase):
         with patch.object(files, "_replace_path", side_effect=fail_second):
             with self.assertRaisesRegex(OSError, "publication failed"):
                 apply_source(plan, provider=self.provider)
-        self.assertEqual(self.snapshot(), original | {".uv-cache/entry": original_cache})
+        self.assertEqual(snapshot(self.root), original | {".uv-cache/entry": original_cache})
         cache_file.write_bytes(b"updated cache entry")
         apply_source(plan, provider=self.provider)
         self.assertIn(COMMIT.encode(), (self.root / "uv.lock").read_bytes())
@@ -2287,7 +2311,7 @@ class TestSourceWorkflows(unittest.TestCase):
         self.policy("python", git=True)
         manifest = self.root / "pyproject.toml"
         manifest.write_bytes(manifest.read_bytes() + b"#" * 2049)
-        before = self.snapshot()
+        before = snapshot(self.root)
         for key, limit in (("MAX_SNAPSHOT_FILE_BYTES", 2048), ("MAX_SNAPSHOT_BYTES", sum(map(len, before.values())) - 1)):
             with patch.object(dependency_policy, key, limit), patch.object(dependency_workflows, "_resolve_candidate") as resolve:
                 with self.assertRaisesRegex(ValueError, "byte limit"):
@@ -2295,12 +2319,12 @@ class TestSourceWorkflows(unittest.TestCase):
                 resolve.assert_not_called()
         with patch.object(dependency_workflows, "MAX_SNAPSHOT_FILES", 2), self.assertRaisesRegex(ValueError, "entry-count limit"):
             plan_source(self.root, "upstream", provider=self.provider)
-        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(snapshot(self.root), before)
 
     def test_disappearing_resolver_config_aborts_source_plan_before_resolution(self) -> None:
         self.python()
         self.policy("python", git=True)
-        original = self.snapshot()
+        original = snapshot(self.root)
         config = self.root / "uv.toml"
         config.write_bytes(b"# local resolver settings\n")
         list_files = dependency_workflows._source_files
@@ -2319,7 +2343,7 @@ class TestSourceWorkflows(unittest.TestCase):
                 plan_source(self.root, "upstream", provider=self.provider)
             self.assertIn(str(config), str(caught.exception))
             resolve.assert_not_called()
-        self.assertEqual(self.snapshot(), original)
+        self.assertEqual(snapshot(self.root), original)
 
     def test_source_copy_keeps_declared_workspaces_inside_normally_excluded_directories(self) -> None:
         self.cargo()
@@ -2370,16 +2394,12 @@ class TestSourceWorkflows(unittest.TestCase):
     def test_python_resolver_excludes_checkout_aliases_from_path_and_selection(self) -> None:
         proof = verify_source(RegistryRelease("python", "sample-pkg", "1.2.3"), provider=self.provider)
         checkout, candidate = self.root / "observed", self.root / "candidate"
-        modeled = []
         excluded = []
         for root in (checkout, candidate):
             (root / "bin").mkdir(parents=True)
             alias = root.with_name(root.name.upper())
-            if alias.exists():
-                self.assertTrue(alias.samefile(root))
-            else:
-                (alias / "bin").mkdir(parents=True)
-                modeled.append((alias, root))
+            self.enterContext(directory_alias(root, alias))
+            (alias / "bin").mkdir(exist_ok=True)
             excluded.append(alias / "bin")
         trusted = self.root / "trusted tools"
         trusted.mkdir()
@@ -2388,13 +2408,7 @@ class TestSourceWorkflows(unittest.TestCase):
         manifest = project / "pyproject.toml"
         manifest.write_bytes(b'[project]\nname="candidate"\nversion="1.0"\n')
         original = manifest.read_bytes()
-        samefile = Path.samefile
-
-        def identity(path, other):
-            return any(path == alias and Path(other) == root for alias, root in modeled) or samefile(path, other)
-
         with (
-            patch.object(Path, "samefile", identity),
             patch.dict(os.environ, {"PATH": os.pathsep.join(map(str, (*excluded, trusted)))}),
             patch.object(process, "resolve_executable", return_value=Path(sys.executable)) as resolve,
             patch.object(process, "run_command", return_value=subprocess.CompletedProcess([], 0, "", "")) as run,
@@ -2479,7 +2493,7 @@ class TestSourceWorkflows(unittest.TestCase):
     def test_cli_preview_and_release_gate_share_the_public_policy(self) -> None:
         self.python()
         self.policy("python", git=True)
-        before = self.snapshot()
+        before = snapshot(self.root)
         stdout, stderr = io.StringIO(), io.StringIO()
         with (
             patch.object(dependency_sources, "HttpSourceProvider", return_value=self.provider),
@@ -2491,7 +2505,7 @@ class TestSourceWorkflows(unittest.TestCase):
             self.assertEqual(cli.main(["--root", str(self.root), "release", "dependencies"]), 1)
         self.assertIn(COMMIT, stdout.getvalue())
         self.assertIn("development commit", stderr.getvalue())
-        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(snapshot(self.root), before)
 
     def test_policy_rejects_competing_or_ambiguous_boundaries(self) -> None:
         for data in (
@@ -2528,14 +2542,14 @@ class TestSourceWorkflows(unittest.TestCase):
         main, *projects = parse_policy({"schema": 1, "projects": policy}).projects
         root_graph = dependency_graphs.inspect_project(self.root, main)
         self.assertEqual(root_graph.owned, (("main-crate", "1.2.3", self.root),))
-        before = self.snapshot()
+        before = snapshot(self.root)
         for project in projects:
             with self.subTest(project=project.directory):
                 graph = dependency_graphs.inspect_project(self.root, project)
                 self.assertEqual(graph.owned[-1], root_graph.owned[0])
                 self.assertIn(self.root / "Cargo.toml", dict(graph.snapshot.files))
                 dependency_graphs.check_native_graph(graph)
-                self.assertEqual(self.snapshot(), before)
+                self.assertEqual(snapshot(self.root), before)
                 with self.assertRaisesRegex(ValueError, "external path dependencies"):
                     dependency_graphs.inspect_project(self.root, DependencyProject("cargo", project.directory))
                 manifest = graph.root / "Cargo.toml"
@@ -2581,12 +2595,12 @@ class TestSourceWorkflows(unittest.TestCase):
             "RUSTUP_TOOLCHAIN": toolchain,
             "RUSTUP_HOME": os.environ.get("RUSTUP_HOME", str(Path.home() / ".rustup")),
         }
-        before = self.snapshot()
+        before = snapshot(self.root)
         for ecosystem in ("python", "cargo"):
             with self.subTest(ecosystem=ecosystem), patch.dict(os.environ, launcher), patch.object(process, "run_command", wraps=process.run_command) as run:
                 graph = dependency_graphs.inspect_project(self.root, DependencyProject(ecosystem))
                 dependency_graphs.check_native_graph(graph)
-                self.assertEqual(self.snapshot(), before)
+                self.assertEqual(snapshot(self.root), before)
                 if ecosystem == "cargo":
                     self.assertEqual(run.call_args.kwargs["env"]["RUSTUP_HOME"], launcher["RUSTUP_HOME"])
                     self.assertEqual(run.call_args.kwargs["env"]["RUSTUP_TOOLCHAIN"], toolchain)
@@ -2670,10 +2684,10 @@ class TestSourceWorkflows(unittest.TestCase):
             (cached / "src/lib.rs").write_bytes(b"// unpublished change with identical version\n")
             with self.assertRaisesRegex(ValueError, "dependency inputs changed"):
                 operation.verify()
-            before = self.snapshot()
+            before = snapshot(self.root)
             with self.assertRaisesRegex(ValueError, "differs from published bytes"):
                 dependency_graphs.check_native_graph(graph, sources=verified, provider=self.provider)
-            self.assertEqual(self.snapshot(), before)
+            self.assertEqual(snapshot(self.root), before)
             (cached / "src/lib.rs").write_bytes(content["src/lib.rs"])
             (cached / "unpublished.rs").write_bytes(b"// unlisted source\n")
             with self.assertRaisesRegex(ValueError, "unpublished files"):
@@ -2724,10 +2738,10 @@ class TestSourceWorkflows(unittest.TestCase):
         graph = dependency_graphs.inspect_project(self.root, DependencyProject("cargo", owned=(".", "support")))
         self.assertEqual(tuple(name for name, _, _ in graph.owned), ("consumer", "support"))
         self.assertEqual(tuple(item.source.package for item in graph.dependencies), ("sample-crate",))
-        before = self.snapshot()
+        before = snapshot(self.root)
         with self.assertRaisesRegex(ValueError, "external path"):
             dependency_graphs.inspect_project(self.root, DependencyProject("cargo"))
-        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(snapshot(self.root), before)
         (support / "Cargo.toml").write_bytes(b'[package]\nname="support"\nversion="1.0.0"\n')
         with self.assertRaisesRegex(ValueError, "upstream-first"):
             dependency_graphs.inspect_project(self.root, DependencyProject("cargo", owned=(".", "support")))
@@ -2780,9 +2794,9 @@ class TestSourceWorkflows(unittest.TestCase):
             patch.object(registry, "_json", return_value=json.loads(self.provider.responses[PYTHON_API])) as metadata,
             patch.object(_registry_requests._OPENER, "open", side_effect=lambda *_args, **_kwargs: Response(payload)) as opener,
         ):
-            before = self.snapshot()
+            before = snapshot(self.root)
             dependency_artifacts.verify_python_environment(graph)
-            self.assertEqual(self.snapshot(), before)
+            self.assertEqual(snapshot(self.root), before)
             # The local project is outside the published dependency proof. Its
             # RECORD cannot vouch for additions under a dependency's package root.
             with tempfile.TemporaryDirectory(dir=site, suffix=".dist-info") as owned:
@@ -2797,17 +2811,17 @@ class TestSourceWorkflows(unittest.TestCase):
             legacy = (Path(__file__).parent / "fixtures/uv-0.8.0-virtualenv.txt").read_bytes()
             (site / "_virtualenv.py").write_bytes(legacy)
             (site / "_virtualenv.pth").write_bytes(b"import _virtualenv")
-            before = self.snapshot()
+            before = snapshot(self.root)
             dependency_artifacts.verify_python_environment(graph)
-            self.assertEqual(self.snapshot(), before)
+            self.assertEqual(snapshot(self.root), before)
             for filename, unsafe in (("_virtualenv.py", legacy + b'\nraise RuntimeError("injected")\n'), ("_virtualenv.pth", b"import arbitrary_hook\n")):
                 target = site / filename
                 original = target.read_bytes()
                 target.write_bytes(unsafe)
-                before = self.snapshot()
+                before = snapshot(self.root)
                 with self.subTest(filename=filename), self.assertRaisesRegex(ValueError, "unrecognized legacy uv startup hooks"):
                     dependency_artifacts.verify_python_environment(graph)
-                self.assertEqual(self.snapshot(), before)
+                self.assertEqual(snapshot(self.root), before)
                 target.write_bytes(original)
             metadata.reset_mock()
             opener.reset_mock()
@@ -2873,10 +2887,7 @@ class TestSourceWorkflows(unittest.TestCase):
 
     @unittest.skipIf(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", "disposable Git mutations disabled")
     def test_native_cargo_resolves_registry_to_git_and_git_to_registry(self) -> None:
-        support = Path(__file__).resolve().with_name("fixture_environment.py")
-        if not support.is_file():
-            support = Path(__file__).resolve().parents[1] / "fixture_environment.py"
-        self.enterContext(patch.dict(os.environ, runpy.run_path(str(support))["git_environment"](), clear=True))
+        self.enterContext(patch.dict(os.environ, git_environment(), clear=True))
         upstream = self.root / "upstream"
         vendor = self.root / "vendor/sample-crate"
         consumer = self.root / "consumer"

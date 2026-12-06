@@ -1,14 +1,16 @@
 # Calibrating Criterion protocols
 
 Use `just performance calibrate` to test whether shorter Criterion windows can
-detect a known slowdown for representative workloads. Build the baseline and
-result-preserving slowed binaries with the same toolchain. Choose the cases,
+detect a known slowdown for representative workloads. RRT can build the baseline
+and result-preserving slowdown from a Cargo workspace. Choose the cases,
 families, thresholds, rates, and session counts before collecting data.
 
 ## Declare the study
 
-The example compares two protocols. Durations are seconds. Executables may have
-absolute or checkout-relative paths. Include executable suffixes on Windows.
+The example compares two timing protocols across two native bench targets.
+Durations are seconds. Run from the consumer workspace with its selected Rust
+toolchain on `PATH`. RRT honors the active rustup selection, including a
+workspace toolchain file or a managed `toolchain run --tool cargo` environment.
 
 ```toml
 schema = 1
@@ -26,9 +28,34 @@ max-drift = 0.05
 max-false-alarm = 0.05
 min-detection = 0.90
 timeout = 180
-inputs = ["Cargo.lock", "fixtures/system.bin", "tools/check-result.py"]
+inputs = ["benches/solve.rs", "benches/norm.rs", "benches/support/calibration.rs", "fixtures/system.bin"]
 toolchain = ["rustc", "--version", "--verbose"]
-control = ["python", "tools/check-result.py"]
+
+[cargo]
+profile = "bench"
+timeout = 600
+
+[cargo.targets.solve]
+package = "solver"
+bench = "solve"
+features = ["dense"]
+
+[cargo.targets.norm]
+package = "solver"
+bench = "norm"
+
+[cargo.baseline.env]
+SOLVER_POSITIVE_CONTROL = "0"
+
+[cargo.slowdown.env]
+SOLVER_POSITIVE_CONTROL = "1"
+
+[native-control]
+args = ["--check-result"]
+
+[series]
+reference-cooldown = 45
+trial-cooldown = 30
 
 [protocols.current]
 warmup = 3
@@ -45,18 +72,58 @@ measurement = 15
 [[cases]]
 id = "solve/dense"
 family = "solve"
-baseline = ["./target/release/bench-base"]
-slowdown = ["./target/release/bench-slow"]
+target = "solve"
+
+[[cases]]
+id = "norm/vector"
+family = "norm"
+target = "norm"
 ```
 
-Each benchmark command must accept Criterion's measurement flags, exact case ID
-and `CRITERION_HOME`. List every fixture, wrapper, and build declaration needed
-to identify the workload in `inputs`. For each arm the tool appends the case ID
-and a JSON array containing the benchmark command to the control command. The
-consumer's control must exercise that workload, verify the expected scientific
-result, and write its stable nonempty result to stdout. A nonzero exit or
-different output invalidates the session. Keep subprocesses in their inherited
-process group or Windows job so a timeout stops the entire workload before retry.
+RRT builds each target selected by a case with `cargo build --locked`, selects its
+compiler artifact by workspace package, bench name and target kind, and records
+the executable path and SHA-256 digest. Each fresh checkpoint gets a sibling
+`<checkpoint>.cargo-*` directory with separate compiler storage for each arm.
+Keep that directory for acquisition and resume. Reports need only the checkpoint,
+original plan and compatible RRT supplier. The root manifest, lockfile and
+`rust-toolchain.toml` (when present) are hashed automatically. Include member
+manifests, scientific code, build scripts, Cargo configuration, the calibration
+adapter and fixtures that identify the workload in `inputs`.
+
+Set `cargo.target` to select a native target triple. Each target accepts
+`features` and `default-features`. Each arm accepts additional `features` and
+an `env` table for build-time inputs such as the slowdown switch or `RUSTFLAGS`.
+Run native targets executable on the acquisition host.
+
+Before measuring, RRT invokes each arm as `<benchmark> --check-result <case-id>`
+for the example above. Implement this mode in the benchmark to run the exact
+workload, check its result against an independent expected answer, and write
+the answer to stdout. Both arms must exit successfully and return identical
+nonempty bytes. For a harness that also prints Criterion diagnostics, a
+tagged result line and an environment switch identify the answer.
+
+```toml
+[native-control]
+args = ["--test", "--exact", "--"]
+env = { SOLVER_CHECK_RESULT = "1" }
+result-prefix = "RESULT {case} "
+```
+
+RRT substitutes the exact case ID in the prefix and requires exactly one
+matching line per arm. The bytes following the prefix supply the proof. The
+control runs outside the timed measurements. The two fixture targets show how
+to share the measured operation with its native known-answer check.
+[Product target](../tests/fixtures/criterion-calibration/benches/control.rs) ·
+[Square target](../tests/fixtures/criterion-calibration/benches/square.rs)
+
+Prebuilt studies can continue to specify `baseline` and `slowdown` argv arrays
+on each case in place of the Cargo tables and `target`. Use absolute or
+checkout-relative commands, including executable suffixes on Windows. For
+workloads with a custom oracle, set the top-level `control` command in place
+of `native-control`. RRT appends the case ID and a JSON array containing the
+selected benchmark command. List wrapper sources in `inputs`. Keep subprocesses
+in their inherited process group or Windows job so a timeout stops the entire
+workload before retry.
 
 ## Register native Criterion cases
 
@@ -95,16 +162,46 @@ in the study's declared inputs.
 
 ## Acquire and score
 
+Start a series with an unused checkpoint path in an existing directory:
+
 ```sh
-mkdir -p scratch
-just performance calibrate study.toml --checkpoint scratch/study --session reference-1
-just performance calibrate study.toml --checkpoint scratch/study --resume --session reference-2
-just performance calibrate study.toml --checkpoint scratch/study --resume --session reference-3
-just performance calibrate study.toml --checkpoint scratch/study --resume --session trial-1
+just performance calibrate study.toml --checkpoint study-checkpoint --series
 ```
 
-Schedule the remaining trial invocations as independent sessions under comparable
-host conditions. The predeclared seed determines pair and arm order. The longer
+If the fresh build stops before the checkpoint is created, repeat the fresh
+command. Once the checkpoint exists, resume with the same plan and path.
+
+```sh
+just performance calibrate study.toml --checkpoint study-checkpoint --series --resume
+```
+
+Both invocations write the report to stdout. Each accepted session has its own
+immutable record. The series stops after the last reference when no family is
+admitted. For manual scheduling, select the next session explicitly, for example
+`--session reference-1` for a fresh run or `--resume --session reference-2`.
+
+Cooldowns apply before each new session except the first reference. To require
+a quiet host, declare readiness probes appropriate to the measurement machine.
+For example, add these settings to the `[series]` table on a macOS laptop to
+require AC power and two consecutive final CPU samples at or above 80% idle:
+
+```toml
+consecutive = 2
+interval = 15
+timeout = 600
+readiness = [
+  { command = ["pmset", "-g", "batt"], matches = "AC Power" },
+  { command = ["top", "-l", "2", "-s", "1", "-n", "0"], matches = '(?m)^CPU usage:[^\n]* (?:[89][0-9](?:\.[0-9]+)?|100(?:\.0+)?)% idle[^\n]*$(?![\s\S]*^CPU usage:)' },
+]
+```
+
+RRT runs each command directly and searches its UTF-8 stdout with the declared
+regular expression. A missed condition restarts the consecutive count. A failed
+command or readiness deadline interrupts the pending session. The checkpoint
+retains the passing readings. Explicit sessions and series enforce the same
+policy. With no readiness probes, the operator owns host readiness.
+
+The predeclared seed determines pair and arm order. The longer
 references must reproduce the target median slowdown within the absolute
 tolerance for every case in a family in every reference session. All of its
 reference arms must also meet the stability limit. With `qualification = "family"`,
@@ -117,10 +214,10 @@ Accepted sessions retain ordered arguments, timestamps, binary and input hashes,
 toolchain and host identity, wall times, and original Criterion JSON.
 
 If the first reference fails after the checkpoint is created, retry it with
-`just performance calibrate study.toml --checkpoint scratch/study --resume --session reference-1`.
+`just performance calibrate study.toml --checkpoint study-checkpoint --resume --session reference-1`.
 
 ```sh
-just performance calibrate study.toml --checkpoint scratch/study --report
+just performance calibrate study.toml --checkpoint study-checkpoint --report
 ```
 
 The report reads the original checkpoint and writes JSON to stdout.

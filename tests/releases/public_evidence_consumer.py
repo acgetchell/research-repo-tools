@@ -62,7 +62,7 @@ from research_repo_tools.release_validation import (
     verify_distributions,
 )
 from tests.fixture_environment import workflow_bash
-from tests.fixtures import release_evidence
+from tests.fixtures import directory_alias, release_evidence
 from tests.fixtures.release_evidence import (
     COMMIT,
     SOURCE,
@@ -3178,21 +3178,11 @@ steps=["Prepare draft","Retain journal"]
             b'required-checks=[{name="native", app-id=15368}]\n'
         )
         alias = self.draft.root / "OBSERVED"
-        native = alias.exists()
-        if native:
-            self.assertTrue(alias.samefile(self.draft.checkout))
-        else:
-            alias.mkdir()
-        samefile = Path.samefile
-
-        def identity(path, other):
-            return (path == alias and Path(other) == self.draft.checkout) or samefile(path, other)
-
         before = {path.name: path.read_bytes() for path in self.draft.checkout.iterdir()}
         output = alias / "handoff.json"
         errors = io.StringIO()
         with (
-            contextlib.nullcontext() if native else patch.object(Path, "samefile", identity),
+            directory_alias(self.draft.checkout, alias),
             patch("research_repo_tools.draft_workflow.plan_release_draft", side_effect=AssertionError("planning must not begin")),
             contextlib.redirect_stderr(errors),
         ):

@@ -21,6 +21,7 @@ from research_repo_tools.published_event import PublishedEventPolicy, PublishedE
 from research_repo_tools.release_assets import serialize_release_target
 from research_repo_tools.release_receipts import DiscoverOriginal, FrozenReceipt, OriginalRun, TagSource, retrieve_draft_receipt
 from research_repo_tools.release_validation import ValidationPolicy
+from tests.fixtures import directory_alias
 from tests.fixtures.receipts import COMMIT, POLICY, SOURCE, Provider
 
 
@@ -354,20 +355,10 @@ class TestDraftReceipts(unittest.TestCase):
             )
             original = policy.read_bytes()
             alias = directory / "CONSUMER"
-            native = alias.exists()
-            if native:
-                self.assertTrue(alias.samefile(root))
-            else:
-                alias.mkdir()
-            samefile = Path.samefile
-
-            def identity(path, other):
-                return (path == alias and Path(other) == root) or samefile(path, other)
-
             output = alias / "saved receipt"
             errors = io.StringIO()
             with (
-                contextlib.nullcontext() if native else patch.object(Path, "samefile", identity),
+                directory_alias(root, alias),
                 patch("research_repo_tools.release_interfaces.api", side_effect=AssertionError("unexpected provider request")),
                 contextlib.redirect_stderr(errors),
             ):

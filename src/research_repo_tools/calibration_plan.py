@@ -2,14 +2,18 @@
 
 import random
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 
+from research_repo_tools.calibration_cargo import Cargo, environment
+from research_repo_tools.calibration_series import Series
 from research_repo_tools.command_timing import _argv, _deadline, _integer
 from research_repo_tools.complete_runs import CompletePolicy
 from research_repo_tools.criterion import _positive
 from research_repo_tools.evidence import _object, _string, deterministic_json
 from research_repo_tools.measurement import _strings
+from research_repo_tools.publication_config import _table
+from research_repo_tools.release_policy import _relative_path
 
 
 def _nanoseconds(seconds: float) -> int:
@@ -40,6 +44,23 @@ class Case:
     family: str
     baseline: tuple[str, ...]
     slowdown: tuple[str, ...]
+    target: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class NativeControl:
+    args: tuple[str, ...]
+    env: dict[str, str]
+    prefix: str | None
+
+    def result(self, output: bytes, case: str) -> bytes:
+        if self.prefix is None:
+            return output
+        prefix = self.prefix.replace("{case}", case).encode()
+        matches = [line[len(prefix) :] for line in output.splitlines() if line.startswith(prefix)]
+        if len(matches) != 1:
+            raise ValueError(f"expected one native result line for {case}")
+        return matches[0]
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,6 +93,26 @@ class Study:
     toolchain: tuple[str, ...]
     control: tuple[str, ...]
     qualification: str = "study"
+    cargo: Cargo | None = None
+    native: NativeControl | None = None
+    series: Series | None = None
+
+    @property
+    def targets(self) -> set[str]:
+        return {case.target for case in self.cases if case.target is not None}
+
+    def bind_artifacts(self, artifacts: object) -> Study:
+        arms = _object(artifacts, "Cargo artifacts", {"baseline", "slowdown"})
+        commands = {}
+        for name, targets in arms.items():
+            commands[name] = {
+                key: (_relative_path(_string(path, "Cargo executable")),) for key, path in _object(targets, "built targets", self.targets).items()
+            }
+        cases = []
+        for case in self.cases:
+            assert case.target is not None
+            cases.append(replace(case, baseline=commands["baseline"][case.target], slowdown=commands["slowdown"][case.target]))
+        return replace(self, cases=tuple(cases))
 
     @property
     def families(self) -> frozenset[str]:
@@ -142,6 +183,21 @@ class Study:
 
 def parse(data: bytes) -> Study:
     declaration = tomllib.loads(data.decode("utf-8"))
+    cargo = Cargo.parse(declaration.pop("cargo")) if "cargo" in declaration else None
+    series = Series.parse(declaration.pop("series")) if "series" in declaration else None
+    native = None
+    if "native-control" in declaration:
+        if "control" in declaration:
+            raise ValueError("select one native-control or custom control")
+        settings = _table(declaration.pop("native-control"), "native-control", {"args"}, {"env", "result-prefix"})
+        prefix = settings.get("result-prefix")
+        if "result-prefix" in settings and (not isinstance(prefix, str) or not prefix.strip() or any(ord(char) < 32 for char in prefix)):
+            raise ValueError("native result-prefix must be a nonempty single-line string")
+        native = NativeControl(
+            _strings(settings["args"], "native control arguments", nonempty=False),
+            environment(settings.get("env", {})),
+            prefix if isinstance(prefix, str) else None,
+        )
     qualification = declaration.pop("qualification", "study")
     if qualification not in ("study", "family"):
         raise ValueError("qualification must be study or family")
@@ -168,8 +224,8 @@ def parse(data: bytes) -> Study:
             "cases",
             "inputs",
             "toolchain",
-            "control",
-        },
+        }
+        | (set() if native else {"control"}),
     )
     _integer(raw["schema"], "schema", 1, 1)
     protocols = {_string(k, "protocol name"): Windows.parse(v) for k, v in _object(raw["protocols"], "protocols").items()}
@@ -186,8 +242,15 @@ def parse(data: bytes) -> Study:
     if not isinstance(rows, list):
         raise ValueError("calibration cases must be an array of tables")
     for row in rows:
-        case = _object(row, "case", {"id", "family", "baseline", "slowdown"})
-        cases.append(Case(_string(case["id"], "case ID"), _string(case["family"], "family"), _argv(case["baseline"]), _argv(case["slowdown"])))
+        case = _object(row, "case", {"id", "family"} | ({"target"} if cargo else {"baseline", "slowdown"}))
+        case_id, family = _string(case["id"], "case ID"), _string(case["family"], "family")
+        if cargo:
+            target = _string(case["target"], "Cargo target alias")
+            if target not in cargo.targets:
+                raise ValueError(f"undeclared Cargo target {target}")
+            cases.append(Case(case_id, family, (), (), target))
+        else:
+            cases.append(Case(case_id, family, _argv(case["baseline"]), _argv(case["slowdown"])))
     if not cases or len({case.id for case in cases}) != len(cases):
         raise ValueError("calibration requires unique case IDs")
     target, tolerance = (_positive(raw[key], key) for key in ("target-slowdown", "reference-tolerance"))
@@ -218,6 +281,9 @@ def parse(data: bytes) -> Study:
         tuple(cases),
         _strings(raw["inputs"], "calibration inputs"),
         _argv(raw["toolchain"]),
-        _argv(raw["control"]),
+        () if native else _argv(raw["control"]),
         qualification,
+        cargo,
+        native,
+        series,
     )

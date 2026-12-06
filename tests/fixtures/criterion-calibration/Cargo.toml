@@ -8,6 +8,14 @@ publish = false
 name = "control"
 harness = false
 
+[[bench]]
+name = "square"
+harness = false
+required-features = ["square"]
+
+[features]
+square = []
+
 [dev-dependencies]
 criterion = { version = "=0.8.2", default-features = false }
 serde = { version = "1", features = ["derive"] }

@@ -3,6 +3,7 @@
 import math
 import re
 import tomllib
+from collections.abc import Iterator
 from itertools import product
 from pathlib import Path
 
@@ -47,25 +48,44 @@ _CATEGORY = re.compile(
 )
 
 
-def _safe_refinement(old: dict[tuple[str, ...], set[Version]], new: dict[tuple[str, ...], set[Version]]) -> bool:
+def _matching_branches(branches: set[tuple[str, ...]]) -> Iterator[set[tuple[str, ...]]] | None:
+    """Enumerate the branches active in each provably distinct environment."""
     categories: dict[str, set[str]] = {}
     parsed = {}
-    for branch in old.keys() | new.keys():
+    for branch in branches:
         parsed[branch] = tuple(Marker(marker) for marker in branch)
         for marker in branch:
             position = 0
             while position < len(marker):
                 match = _CATEGORY.match(marker, position)
                 if match is None:
-                    return False
+                    return None
                 if key := match["key"]:
                     categories.setdefault(key, {""}).add(match["value"])
                 position = match.end()
     if math.prod(map(len, categories.values())) > 4096:
+        return None
+    environments = (dict(zip(categories, combination, strict=True)) for combination in product(*categories.values()))
+    return ({branch for branch, markers in parsed.items() if not markers or any(marker.evaluate(env) for marker in markers)} for env in environments)
+
+
+def equivalent_resolution_markers(locked: list[str], selector: str) -> bool:
+    """Prove that the union of the lock markers selects exactly the authorized environments."""
+    branch = tuple(sorted({str(Marker(marker)) for marker in locked}))
+    authorized = (selector,)
+    if branch == authorized:
+        return True
+    if not branch:
         return False
-    for combination in product(*categories.values()):
-        environment = dict(zip(categories, combination, strict=True))
-        matching = [branch for branch, markers in parsed.items() if not markers or any(marker.evaluate(environment) for marker in markers)]
+    matches = _matching_branches({branch, authorized})
+    return matches is not None and all((branch in active) == (authorized in active) for active in matches)
+
+
+def _safe_refinement(old: dict[tuple[str, ...], set[Version]], new: dict[tuple[str, ...], set[Version]]) -> bool:
+    matches = _matching_branches(old.keys() | new.keys())
+    if matches is None:
+        return False
+    for matching in matches:
         before = {version for branch in matching for version in old.get(branch, ())}
         after = {version for branch in matching for version in new.get(branch, ())}
         if before and (not after or min(after) < max(before)):
