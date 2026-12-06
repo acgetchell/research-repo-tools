@@ -1,13 +1,12 @@
 """Read-only first-use report inventory; initialized reports retain strict checks."""
 
 import tomllib
-import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
 from research_repo_tools.evidence import _string
-from research_repo_tools.files import _paths_alias, _validate_distinct_paths
+from research_repo_tools.files import _paths_alias, _validate_distinct_paths, portable_spelling
 from research_repo_tools.publication import _path, _publication_name
 from research_repo_tools.publication_config import _table
 
@@ -45,8 +44,8 @@ def _portable_observation(root: Path, name: str) -> None:
     for part in Path(name).parts:
         if not parent.is_dir():
             return
-        key = unicodedata.normalize("NFC", part).casefold()
-        if any(child.name != part and unicodedata.normalize("NFC", child.name).casefold() == key for child in parent.iterdir()):
+        key = portable_spelling(part)
+        if any(child.name != part and portable_spelling(child.name) == key for child in parent.iterdir()):
             raise ValueError(f"inventory path has a case/Unicode alias: {name}")
         parent = parent / part
 

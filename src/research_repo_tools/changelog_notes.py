@@ -1,7 +1,6 @@
 """Release-scoped extraction without weakening whole-document validation."""
 
 import re
-from dataclasses import replace
 
 from research_repo_tools import archive_changelog as archive
 from research_repo_tools.markdown import ReferenceDefinition, reference_blocks, referenced_labels
@@ -25,12 +24,6 @@ def _scan(text: str) -> tuple[list[str], list[int], dict[str, list[ReferenceDefi
             boundaries.append(index)
         elif re.match(r"^ {0,3}##\[", line):
             raise ValueError(f"ambiguous changelog section boundary at line {index + 1}")
-        elif index not in definition_lines and re.match(r"^ {0,3}\[[^\]\n]+\]:[ \t]+\S", line):
-            # Older renderers omitted the paragraph break before a definition.
-            # Parse that line independently, with the same URL and title rules.
-            for item in reference_blocks(line):
-                definitions.setdefault(item.label, []).append(replace(item, start=index, end=index + 1))
-                definition_lines.add(index)
     return lines, boundaries, definitions, definition_lines
 
 

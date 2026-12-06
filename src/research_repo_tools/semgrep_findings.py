@@ -6,8 +6,8 @@ import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TypeIs
 
+from research_repo_tools._parsed_values import is_string_mapping
 from research_repo_tools.evidence import _load_json
 from research_repo_tools.semgrep_docs import _source_lines
 
@@ -32,10 +32,6 @@ class SemgrepResults:
     """Validated subset of Semgrep JSON needed by fixture checks."""
 
     results: tuple[Finding, ...]
-
-
-def _is_parsed_object(value: object) -> TypeIs[ParsedObject]:
-    return isinstance(value, dict) and all(isinstance(key, str) for key in value)
 
 
 def _path_argument(argv: list[str]) -> Path | None:
@@ -69,7 +65,7 @@ def _semgrep_results() -> SemgrepResults | None:
 
 
 def _finding_line(value: object, field: str, errors: list[str]) -> int | None:
-    line = value.get("line") if _is_parsed_object(value) else None
+    line = value.get("line") if is_string_mapping(value) else None
     if type(line) is not int or line < 1:
         errors.append(f"missing positive integer field '{field}.line'")
         return None
@@ -77,7 +73,7 @@ def _finding_line(value: object, field: str, errors: list[str]) -> int | None:
 
 
 def _parse_finding(value: object, index: int) -> Finding:
-    if not _is_parsed_object(value):
+    if not is_string_mapping(value):
         raise ValueError(f"result {index} is not an object")
     errors: list[str] = []
     check_id = value.get("check_id")
@@ -100,7 +96,7 @@ def _parse_finding(value: object, index: int) -> Finding:
 def parse_results(text: str) -> SemgrepResults:
     """Reject malformed or incomplete scan output before trusting its findings."""
     data = _load_json(text.encode("utf-8"), "Semgrep output")
-    if not _is_parsed_object(data):
+    if not is_string_mapping(data):
         raise ValueError("expected a JSON object")
     errors = data.get("errors", [])
     if not isinstance(errors, list) or errors:

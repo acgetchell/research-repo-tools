@@ -121,7 +121,7 @@ def _correctness_observer(root: Path, configuration: str, declaration: bytes, po
         versions = [run_command(cmd[0], cmd[1:], cwd=root, timeout=30) for cmd in probes]
         if any(not (v.stdout + v.stderr).strip() for v in versions):
             raise ValueError("tool version probe returned no output")
-        return {
+        observed = {
             "schema": "research-repo-tools/release-tests/v2",
             "revision": resolve_revision(root, "HEAD"),
             "configuration": sha256(declaration),
@@ -131,6 +131,11 @@ def _correctness_observer(root: Path, configuration: str, declaration: bytes, po
             "environment": sha256(deterministic_json({key: os.environ.get(key) for key in variables})),
             "tools": [[p, v.stdout, v.stderr] for p, v in zip(probes, versions, strict=True)],
         }
+        if _path(root, configuration).read_bytes() != declaration:
+            raise ValueError("correctness declaration changed during validation")
+        if _inventory(root, inputs) != files:
+            raise ValueError("correctness input inventory changed during validation")
+        return observed
 
     return identity
 

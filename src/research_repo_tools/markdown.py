@@ -6,6 +6,7 @@ import re
 from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 from urllib.parse import unquote
 
 from research_repo_tools.postprocess_changelog import (
@@ -14,6 +15,11 @@ from research_repo_tools.postprocess_changelog import (
     _balanced_delimiter_end,
     _reflow_line,
 )
+from research_repo_tools.text_lines import _physical_lines
+
+if TYPE_CHECKING:
+    from markdown_it import MarkdownIt
+    from markdown_it.token import Token
 
 
 class _GeneratedLinks:
@@ -109,21 +115,53 @@ class ReferenceDefinition:
     source: str
 
 
-def reference_blocks(text: str, *, top_level_only: bool = False) -> list[ReferenceDefinition]:
-    """Read CommonMark definitions with their original lines and resolved link meaning."""
+def _literal_reference_line(parser: MarkdownIt, token: Token, row: int) -> bool:
+    """Check a legacy definition's position in inline code or HTML using the same Markdown parser."""
+    if not any(child.type in {"code_inline", "html_inline"} for child in token.children or []):
+        return False
+    marker = "RRTREFERENCE"
+    while marker in token.content:
+        marker += "X"
+    lines = token.content.split("\n")
+    lines[row] = lines[row].replace("[", "[" + marker, 1)
+    inline = parser.parseInline("\n".join(lines))[0]
+    return any(child.type in {"code_inline", "html_inline"} and marker in child.content for child in inline.children or [])
+
+
+def _reference_tokens(text: str, lines: list[str]) -> tuple[list[Token], list[Token]]:
+    """Read CommonMark blocks and recognize the one-line references used by older changelogs."""
     from markdown_it import MarkdownIt
 
+    parser = MarkdownIt("commonmark", {"inline_definitions": True})
+    tokens = parser.parse(text)
+    definitions = []
+    for token in tokens:
+        if token.type == "definition" and token.map is not None:
+            definitions.append(token)
+        elif token.type == "inline" and token.map is not None:
+            # A definition immediately after prose is a lazy paragraph continuation
+            # in CommonMark. Only retry a candidate prose line, never a code block.
+            for row in range(*token.map):
+                if re.match(r"^ {0,3}\[[^\]\n]+\]:[ \t]*\S", lines[row]) and not _literal_reference_line(parser, token, row - token.map[0]):
+                    for definition in parser.parse(lines[row]):
+                        if definition.type == "definition":
+                            definition.map = [row, row + 1]
+                            definitions.append(definition)
+    return tokens, definitions
+
+
+def reference_blocks(text: str, *, top_level_only: bool = False) -> list[ReferenceDefinition]:
+    """Read reference definitions with their original lines and resolved link meaning."""
     if "]:" not in text:
         return []
-    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    definitions = []
-    for token in MarkdownIt("commonmark", {"inline_definitions": True}).parse(text):
-        if token.type == "definition" and token.map is not None and (not top_level_only or token.level == 0):
+    lines = _physical_lines(text)
+    _, definitions = _reference_tokens(text, lines)
+    result = []
+    for token in definitions:
+        if token.map is not None and (not top_level_only or token.level == 0):
             start, end = token.map
-            definitions.append(
-                ReferenceDefinition(token.meta["id"].casefold(), token.meta["url"], token.meta["title"], start, end, "\n".join(lines[start:end]))
-            )
-    return definitions
+            result.append(ReferenceDefinition(token.meta["id"].casefold(), token.meta["url"], token.meta["title"], start, end, "\n".join(lines[start:end])))
+    return result
 
 
 def referenced_labels(text: str, available: Collection[str]) -> set[str]:
@@ -203,18 +241,16 @@ def _map_link_destinations(text: str, destination: Callable[[str], str]) -> str:
         match = re.match(r"(?:\\.|[^\s])+", value)
         return destination(match[0]) + value[match.end() :] if match else value
 
-    from markdown_it import MarkdownIt
-
     # CommonMark block parsing distinguishes nested/continued list content
     # from indented code. Its line maps count physical CR, LF and CRLF only.
-    tokens = MarkdownIt("commonmark", {"inline_definitions": True}).parse(text)
-    code_lines = {index for token in tokens if token.type in {"fence", "code_block"} and token.map is not None for index in range(*token.map)}
     lines = re.split(r"(?<=\n)|(?<=\r)(?!\n)", text)
+    tokens, definitions = _reference_tokens(text, lines)
+    code_lines = {index for token in tokens if token.type in {"fence", "code_block"} and token.map is not None for index in range(*token.map)}
     # Rebase only the destination of a definition. Labels and titles may span
     # lines and contain text that resembles another Markdown link.
     definition_targets: dict[int, int | None] = {}
-    for token in tokens:
-        if token.type != "definition" or token.map is None:
+    for token in definitions:
+        if token.map is None:
             continue
         definition_targets.update(dict.fromkeys(range(*token.map)))
         label_lines = token.meta["label"].split("\n")
@@ -236,12 +272,6 @@ def _map_link_destinations(text: str, destination: Callable[[str], str]) -> str:
         if index in definition_targets:
             column = definition_targets[index]
             output.append(line if column is None else line[:column] + target(line[column:]))
-            continue
-        # Some older generated changelogs placed a one-line definition directly
-        # after prose, without the blank line CommonMark needs to end the paragraph.
-        if inline_definition := re.match(r"( {0,3}\[[^\]\n]+\]:[ \t]*)(.*)", line):
-            start = inline_definition.start(2)
-            output.append(line[:start] + target(line[start:]))
             continue
         pieces = []
         position = 0

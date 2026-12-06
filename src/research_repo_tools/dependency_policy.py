@@ -13,6 +13,7 @@ from pathlib import Path, PurePosixPath
 
 from research_repo_tools.dependency_build_policy import SourceBuildPolicy, parse_build_policy
 from research_repo_tools.dependency_sources import Ecosystem, IndexedRelease, Source, parse_source, relative_directory, string, table
+from research_repo_tools.toml_source import uv_settings
 
 POLICY_FILE = "dependency-sources.toml"
 MAX_SNAPSHOT_FILES = 10000
@@ -181,10 +182,6 @@ def inside(root: Path, relative: str) -> Path:
     return path
 
 
-def _uv_settings(document: dict[str, object]) -> dict[str, object]:
-    return table(table(document.get("tool", {}), "tool").get("uv", {}), "tool.uv")
-
-
 def project_manifests(root: Path, ecosystem: Ecosystem) -> tuple[Path, ...]:
     """Enumerate declared workspace membership without executing consumer code."""
     name = "pyproject.toml" if ecosystem == "python" else "Cargo.toml"
@@ -192,7 +189,7 @@ def project_manifests(root: Path, ecosystem: Ecosystem) -> tuple[Path, ...]:
     if manifest.is_symlink():
         raise ValueError("workspace manifest must be a regular file, not a symlink")
     document = tomllib.loads(manifest.read_text(encoding="utf-8"))
-    owner = _uv_settings(document) if ecosystem == "python" else document
+    owner = uv_settings(document) if ecosystem == "python" else document
     workspace = table(owner.get("workspace", {}), "workspace")
     members, excludes = workspace.get("members", []), workspace.get("exclude", [])
     if not isinstance(members, list) or not isinstance(excludes, list) or any(not isinstance(item, str) for item in (*members, *excludes)):
@@ -211,7 +208,7 @@ def project_manifests(root: Path, ecosystem: Ecosystem) -> tuple[Path, ...]:
     root_manifest = manifest.resolve()
     member_manifests = paths - omitted - {root_manifest}
     if ecosystem == "python":
-        member_manifests = {path for path in member_manifests if _uv_settings(tomllib.loads(path.read_text(encoding="utf-8"))).get("managed") is not False}
+        member_manifests = {path for path in member_manifests if uv_settings(tomllib.loads(path.read_text(encoding="utf-8"))).get("managed") is not False}
     return tuple(sorted({root_manifest, *member_manifests}, key=str))
 
 

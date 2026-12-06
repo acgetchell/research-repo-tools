@@ -34,7 +34,7 @@ from research_repo_tools.dependency_sources import (
     verify_source,
 )
 from research_repo_tools.evidence import _load_json
-from research_repo_tools.toml_source import inherits_workspace
+from research_repo_tools.toml_source import inherits_workspace, uv_settings
 
 PYPI = "https://pypi.org/simple"
 CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
@@ -73,7 +73,7 @@ def _requirements(document: dict[str, object]) -> Iterator[Requirement]:
     from research_repo_tools.python_resolution import constraint_requirements
 
     project = table(document.get("project", {}), "project")
-    uv = table(table(document.get("tool", {}), "tool").get("uv", {}), "uv")
+    uv = uv_settings(document)
     groups = table(document.get("dependency-groups", {}), "dependency-groups")
     optional = table(project.get("optional-dependencies", {}), "optional-dependencies")
     arrays = [
@@ -225,11 +225,7 @@ def inspect_project(checkout: Path, project: DependencyProject, *, release: bool
         name = package_name(project.ecosystem, string(data.get("name"), "owned package name"))
         pin = RegistryRelease(project.ecosystem, name, string(version, "owned package version"))
         if owned:
-            private = (
-                data.get("publish") is False
-                if project.ecosystem == "cargo"
-                else table(table(documents[path].get("tool", {}), "tool").get("uv", {}), "uv").get("package") is False
-            )
+            private = data.get("publish") is False if project.ecosystem == "cargo" else uv_settings(documents[path]).get("package") is False
             if not private:
                 raise ValueError(
                     "separately published workspace members require registry dependencies and upstream-first publication; only one published package is release-owned"
@@ -246,7 +242,7 @@ def inspect_project(checkout: Path, project: DependencyProject, *, release: bool
     mapped_packages: set[str] = set()
     for manifest, document in documents.items():
         if project.ecosystem == "python":
-            uv = table(table(document.get("tool", {}), "tool").get("uv", {}), "uv")
+            uv = uv_settings(document)
             if set(uv) & {"index-url", "extra-index-url", "find-links", "no-index", "dependency-metadata", "override-dependency-metadata"}:
                 raise ValueError("Python release proof does not support implicit indexes or metadata overrides")
             declared_indexes.update(_index_declarations(uv, project))

@@ -14,6 +14,7 @@ from packaging.version import Version
 
 from research_repo_tools.config import _table
 from research_repo_tools.python_resolution import group_names
+from research_repo_tools.toml_source import uv_settings
 
 DEVELOPMENT_PYTHON = "3.15"
 PACKAGE = "research-repo-tools"
@@ -176,7 +177,7 @@ def drift(root: Path, document: dict[str, Any] | None = None) -> tuple[str, ...]
     selector = root / ".python-version"
     if not selector.is_file() or selector.read_text(encoding="utf-8").strip() != authority.selected:
         problems.append(f".python-version must mirror shared development Python {authority.selected}")
-    uv = document.get("tool", {}).get("uv", {})
+    uv = uv_settings(document)
     problems.extend(target_problems(document, authority.selected))
     if uv.get("package") is not False:
         constraints = _table(uv.get("dependency-groups", {}), "tool.uv.dependency-groups")

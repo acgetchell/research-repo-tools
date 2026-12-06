@@ -2,7 +2,6 @@
 
 import re
 import tomllib
-import unicodedata
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -10,6 +9,7 @@ from research_repo_tools.complete_runs import CompletePolicy, CompleteSample, _i
 from research_repo_tools.criterion import _positive, _statistic, _unit
 from research_repo_tools.criterion_inventory import CriterionInventory, parse_inventory
 from research_repo_tools.evidence import _load_json, _object, _string
+from research_repo_tools.files import portable_spelling
 from research_repo_tools.measurement import _strings
 from research_repo_tools.publication import _path, _publication_name
 from research_repo_tools.publication_config import _table
@@ -32,7 +32,7 @@ def _raw_files(values: tuple[str, ...]) -> tuple[str, ...]:
         _publication_name(name)
         if "/" in name or not name.endswith(".json"):
             raise ValueError("raw files must be single JSON filenames")
-    keys = {unicodedata.normalize("NFC", name).casefold() for name in files}
+    keys = {portable_spelling(name) for name in files}
     if len(keys) != len(files) or not set(_CORE_FILES) <= set(files):
         raise ValueError("raw files must be unique and include benchmark.json, estimates.json and sample.json")
     return tuple(sorted(files))
@@ -61,7 +61,7 @@ class SavedSamplePlan:
         paths = tuple((_string(identity, "storage ID"), _publication_name(path)) for identity, path in self.storage_paths)
         if len(dict(paths)) != len(paths) or not dict(paths).keys() <= set(self.policy.expected):
             raise ValueError("storage paths must name unique expected IDs")
-        keys = {tuple(unicodedata.normalize("NFC", part).casefold() for part in path.split("/")) for _, path in paths}
+        keys = {tuple(portable_spelling(part) for part in path.split("/")) for _, path in paths}
         if len(keys) != len(paths):
             raise ValueError("storage paths must not contain duplicate paths (including case/Unicode aliases)")
         if any(key[:end] in keys for key in keys for end in range(1, len(key))):

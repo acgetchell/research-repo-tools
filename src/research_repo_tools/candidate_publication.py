@@ -6,12 +6,12 @@ through the acquisition owner's separate trusted handoff, never the final tree.
 
 import json
 import tomllib
-import unicodedata
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 from research_repo_tools.evidence import _digest, _load_json, _object, _string, deterministic_json, parse_evidence, sha256
+from research_repo_tools.files import portable_spelling
 from research_repo_tools.publication import PublicationPlan, _path, _verify_plan
 from research_repo_tools.run_reports import _targets, load_run_report_plan
 from research_repo_tools.source_exports import _names
@@ -90,17 +90,14 @@ def _parse_publication(payload: bytes, policy: CandidatePolicy) -> _PublicationR
                 inputs.update(json.loads(dict(source.context)[key]))
     inputs.add(policy.report)
 
-    def canonical(name: str) -> str:
-        return unicodedata.normalize("NFC", name).casefold()
-
     patterns = (*policy.measurement.sources, *policy.measurement.harness, *policy.measurement.measurement.workloads)
-    canonical_inputs = {canonical(path) for path in inputs}
+    canonical_inputs = {portable_spelling(path) for path in inputs}
     digests = {}
     for name, value in outputs.items():
         item = _object(value, "generated output", {"role", "sha256", "size", "executable"})
         if item["role"] != roles[name] or item["executable"] is not False or type(item["size"]) is not int or item["size"] < 0:
             raise ValueError("invalid generated output role, size or mode")
-        if canonical(name) in canonical_inputs or any(PurePosixPath(canonical(name)).full_match(canonical(p)) for p in patterns):
+        if portable_spelling(name) in canonical_inputs or any(PurePosixPath(portable_spelling(name)).full_match(portable_spelling(p)) for p in patterns):
             raise ValueError(f"generated output overlaps acquisition inputs: {name}")
         if original.get(name, (None, False))[1]:
             raise ValueError("generated output was an executable acquisition input")

@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, cast
 
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.specifiers import SpecifierSet
+from packaging.utils import canonicalize_name as canonicalize_name
 from packaging.version import InvalidVersion, Version
 
 from research_repo_tools import config, python_locks, python_resolution
@@ -42,11 +43,6 @@ class DevPin:
 
     name: str
     version: str
-
-
-def canonicalize_name(name: str) -> str:
-    """Return the normalized distribution name used for comparisons."""
-    return re.sub(r"[-_.]+", "-", name).casefold()
 
 
 def _required_table(data: dict[str, object], name: str) -> dict[str, object]:
@@ -420,7 +416,7 @@ def update_dev_pins(
         raise ValueError(msg)
     text = manifest.read_text(encoding="utf-8")
     requires_python, current = parse_project(text, toolchain=toolchain, preserve=preserve)
-    python_resolution.policy(text, manifest.parent)
+    python_resolution.policy(text, manifest.parent, repository=policy_root)
     python_locks.versions(uv_lock.read_bytes() if uv_lock.exists() else None)
     if not current:
         return {}
@@ -595,8 +591,8 @@ def main(
     try:
         text = args.pyproject.read_text(encoding="utf-8")
         _requires_python, pins = parse_project(text, toolchain=toolchain)
-        python_resolution.policy(text, args.pyproject.parent)
         if not pins:
+            python_resolution.policy(text, args.pyproject.parent, repository=policy_root)
             print("No exact direct Python development-tool pins to update.")
             return 0
         changes = update_dev_pins(args.pyproject, uv=args.uv_executable, toolchain=toolchain, env=env, policy_root=policy_root)

@@ -18,6 +18,11 @@ from research_repo_tools.process import run_git_bytes
 from tests.fixture_environment import git_environment
 
 
+def reviewed_changelog(root: Path) -> config.Config:
+    (root / "cliff.toml").write_bytes(b"[changelog]\n")
+    return config.parse({"changelog": {"cliff-config": "cliff.toml", "published-history": "a" * 40}}, root=root)
+
+
 class TestCitationDates(unittest.TestCase):
     def test_tag_checks_configured_and_root_citation_dates(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -165,8 +170,7 @@ class TestCitationDates(unittest.TestCase):
             path.write_bytes(b"# Changelog\r\n\r\n" + original)
             archive.write_bytes(b"# Archived notes\n\n## [1.0.0] - 2025-12-30\n\n- Old layout.\n\n[1.0.0]: https://example.org/release\n")
             baseline = {path: path.read_bytes(), archive: archive.read_bytes()}
-            settings = config.parse({"changelog": {"cliff-config": "cliff.toml", "published-history": "a" * 40}}, root=root)
-            (root / "cliff.toml").write_bytes(b"[changelog]\n")
+            settings = reviewed_changelog(root)
             generated = (
                 "## [1.1.0] - 2026-01-08\n\n- More squash commit detail.\n\n## [1.0.0] - 2025-12-30\n\n- New layout.\n\n[1.0.0]: https://example.org/release\n"
             )
@@ -205,8 +209,7 @@ class TestCitationDates(unittest.TestCase):
                 b"# Changelog\r\n\r\n## [1.0.0] - 2025-12-01\r\n\r\n- Previously [published](README.md) with [detail].\r\n\r\n[detail]: docs/design.md\r\n"
             )
             path.write_bytes(published)
-            (root / "cliff.toml").write_bytes(b"[changelog]\n")
-            settings = config.parse({"changelog": {"cliff-config": "cliff.toml", "published-history": "a" * 40}}, root=root)
+            settings = reviewed_changelog(root)
             rendered = "# Changelog\n\n## [1.1.0] - 2025-12-10\n\n- New work.\n\n## [1.0.0] - 2025-12-01\n\n- Rewritten [detail].\n\n[detail]: docs/design.md\n"
             with (
                 patch("research_repo_tools.changelog_history._reviewed", return_value={path: published}),
@@ -237,8 +240,7 @@ class TestCitationDates(unittest.TestCase):
             older = b"# Archived notes\n\n[manual]: https://example.org/archive-manual\n\n## [1.0.0]\n\n- Older patch.\n"
             path.write_bytes(previous)
             archive.write_bytes(older)
-            (root / "cliff.toml").write_bytes(b"[changelog]\n")
-            settings = config.parse({"changelog": {"cliff-config": "cliff.toml", "published-history": "a" * 40}}, root=root)
+            settings = reviewed_changelog(root)
             rendered = "# Changelog\n\n## [1.1.0]\n\n- Next series.\n\n## [1.0.1]\n\n- Literal [manual] in released notes.\n\n## [1.0.0]\n\n- Older patch.\n"
             with (
                 patch("research_repo_tools.changelog_history._reviewed", return_value={path: previous, archive: older}),
@@ -258,8 +260,7 @@ class TestCitationDates(unittest.TestCase):
             prose = "- [![Build][badge]](https://example.org/build) and [![status]](https://example.org/status)."
             published = f"# Changelog\n\n## [1.0.0]\n\n{prose}\n\n[badge]: images/build.svg\n[status]: images/status.svg\n"
             path.write_bytes(published.encode())
-            (root / "cliff.toml").write_bytes(b"[changelog]\n")
-            settings = config.parse({"changelog": {"cliff-config": "cliff.toml", "published-history": "a" * 40}}, root=root)
+            settings = reviewed_changelog(root)
             rendered = published.replace("## [1.0.0]", "## [1.1.0]\n\n- New series.\n\n## [1.0.0]")
             with patch("research_repo_tools.changelog_history._reviewed", return_value={path: published.encode()}):
                 for image in ("build", "status"):
@@ -284,8 +285,7 @@ class TestCitationDates(unittest.TestCase):
             definition = '[guide]:\n  <docs/guide.md>\n  "User guide"'
             previous = f"# Changelog\n\n{definition}\n\n## [1.0.0]\n\n- Follow the [guide].\n"
             path.write_bytes(previous.encode())
-            (root / "cliff.toml").write_bytes(b"[changelog]\n")
-            settings = config.parse({"changelog": {"cliff-config": "cliff.toml", "published-history": "a" * 40}}, root=root)
+            settings = reviewed_changelog(root)
             rendered = "# Changelog\n\n## [1.1.0]\n\n- New.\n\n## [1.0.0]\n\n- Follow the [guide].\n"
             self.assertIn(definition, changelog.notes(settings, "v1.0.0")[0])
             with patch("research_repo_tools.changelog_history._reviewed", return_value={path: previous.encode()}):
@@ -313,8 +313,7 @@ class TestCitationDates(unittest.TestCase):
             older = b"# Archived notes\n\n## [1.0.0]\n\n- Earlier prose.\n"
             path.write_bytes(current)
             archive.write_bytes(older)
-            (root / "cliff.toml").write_bytes(b"[changelog]\n")
-            settings = config.parse({"changelog": {"cliff-config": "cliff.toml", "published-history": "a" * 40}}, root=root)
+            settings = reviewed_changelog(root)
             reviewed = {p: p.read_bytes().replace(b"\n", b"\r") for p in (path, archive)}
             rendered = "# Changelog\n\n## [1.1.1]\n\n- Latest.\n\n## [1.1.0]\n\n- Regenerated.\n\n## [1.0.0]\n\n- Older rendering.\n"
             with patch("research_repo_tools.changelog_history._reviewed", return_value=reviewed), patch.object(changelog, "_run_cliff", return_value=rendered):
@@ -329,8 +328,7 @@ class TestCitationDates(unittest.TestCase):
             path = root / "CHANGELOG.md"
             original = b"# Changelog\n\n## [1.0.1]\n\n- Reviewed paragraph."
             path.write_bytes(original)
-            (root / "cliff.toml").write_bytes(b"[changelog]\n")
-            settings = config.parse({"changelog": {"cliff-config": "cliff.toml", "published-history": "a" * 40}}, root=root)
+            settings = reviewed_changelog(root)
             older = "## [1.0.0]\n\n- Earlier history.\n"
             generated = original.decode().replace("Reviewed paragraph.", "Updated rendering.") + "\n" + older
             with (
@@ -352,8 +350,7 @@ class TestCitationDates(unittest.TestCase):
             prose = "- Reviewed `[manual]`.\n\n```text\n[fenced]\n```\n"
             previous = "# Changelog\n\n## [v1.1.0] - 2026-01-08\n\n" + prose
             path.write_bytes(previous.encode())
-            (root / "cliff.toml").write_bytes(b"[changelog]\n")
-            settings = config.parse({"changelog": {"cliff-config": "cliff.toml", "published-history": "a" * 40}}, root=root)
+            settings = reviewed_changelog(root)
             generated = (
                 "# Changelog\n\n## [1.1.1] - 2026-01-09\n\n- Use [manual] and [fenced].\n\n## [1.1.0] - 2026-01-08\n\n- Rewritten.\n\n"
                 "[manual]: docs/manual.md\n[fenced]: docs/example.md\n"
@@ -378,8 +375,7 @@ class TestCitationDates(unittest.TestCase):
             path = root / "CHANGELOG.md"
             published = "# Changelog\n\n[manual]: https://example.org/original\n\n## [1.1.0]\n\n- See [manual].\n"
             edited = published.replace("/original", "/edited")
-            (root / "cliff.toml").write_bytes(b"[changelog]\n")
-            settings = config.parse({"changelog": {"cliff-config": "cliff.toml", "published-history": "a" * 40}}, root=root)
+            settings = reviewed_changelog(root)
             with patch("research_repo_tools.changelog_history._reviewed", return_value={path: published.encode()}):
                 for retained, rendered in ((edited, published), (published, edited)):
                     path.write_bytes(retained.encode())
@@ -394,8 +390,7 @@ class TestCitationDates(unittest.TestCase):
             path = root / "CHANGELOG.md"
             original = b"# Changelog\n\n## [1.1.0] - 2026-01-08\n\n- Reviewed [manual].\n"
             path.write_bytes(original)
-            (root / "cliff.toml").write_bytes(b"[changelog]\n")
-            settings = config.parse({"changelog": {"cliff-config": "cliff.toml", "published-history": "a" * 40}}, root=root)
+            settings = reviewed_changelog(root)
             generated = (
                 "# Changelog\n\n## [1.1.1] - 2026-01-10\n\n- See [manual] and [new guide].\n\n"
                 "## [1.1.0] - 2026-01-08\n\n- Rendered prose.\n\n[new guide]: https://example.org/guide\n"

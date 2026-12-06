@@ -158,10 +158,6 @@ def _extract_link_defs(text: str) -> tuple[str, dict[str, str]]:
             block = ending_at[i]
             label, source = block.label, block.source
             i = block.start - 1
-        elif match := re.match(r"^\[([^\]]+)\]:\s+\S+", line):
-            # Older generators also emitted trailing definitions without a paragraph break.
-            label, source = match[1].casefold(), line
-            i -= 1
         elif line.strip() == "":
             i -= 1
             continue

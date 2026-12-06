@@ -60,6 +60,7 @@ from research_repo_tools.evidence import _load_json, deterministic_json, sha256
 from research_repo_tools.path_identity import PathObservationError, _regular_file_digest
 from research_repo_tools.python_resolution import constraint_requirements
 from research_repo_tools.release_policy import dependency_names
+from research_repo_tools.toml_source import uv_settings
 
 __all__ = ["DependencyIdentity", "check_development_dependency", "check_release_dependencies"]
 
@@ -92,12 +93,8 @@ def _table(value: object, context: str) -> dict[str, Any]:
     return value
 
 
-def _uv(document: dict[str, Any]) -> dict[str, Any]:
-    return _table(_table(document.get("tool", {}), "tool").get("uv", {}), "tool.uv")
-
-
 def _source(document: dict[str, Any], name: str) -> object:
-    matches = [value for key, value in _table(_uv(document).get("sources", {}), "tool.uv.sources").items() if canonicalize_name(key) == name]
+    matches = [value for key, value in _table(uv_settings(document).get("sources", {}), "tool.uv.sources").items() if canonicalize_name(key) == name]
     if len(matches) > 1:
         raise ValueError(f"{name}: ambiguous source aliases")
     return matches[0] if matches else None
@@ -170,7 +167,7 @@ def _requirements(document: dict[str, Any], name: str) -> tuple[Requirement, ...
     if not selected or len({item.specifier for item in selected}) != 1:
         raise ValueError(f"{name}: missing or inconsistent exact dependency declarations")
     for key in ("constraint-dependencies", "override-dependencies", "build-constraint-dependencies"):
-        entries = constraint_requirements(_uv(document), key)
+        entries = constraint_requirements(uv_settings(document), key)
         if any(canonicalize_name(Requirement(raw).name) == name for raw in entries):
             raise ValueError(f"{name}: competing tool.uv.{key} is unsupported")
     return tuple(selected)

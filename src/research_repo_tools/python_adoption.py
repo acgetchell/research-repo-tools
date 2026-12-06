@@ -23,7 +23,7 @@ from research_repo_tools.process import get_safe_executable, run_safe_command
 from research_repo_tools.python_resolution import group_names
 from research_repo_tools.release_policy import relative_path
 from research_repo_tools.selection import select_files
-from research_repo_tools.toml_source import key_line, set_value, string_literal
+from research_repo_tools.toml_source import key_line, set_value, string_literal, uv_settings
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,7 +129,7 @@ def _manifest(text: str, authority: python_baseline.PythonBaseline, old_selector
         raise ValueError("; ".join(problems))
     groups = python_baseline.package_groups(document)
     text, _ = _pin_python_requirements(text, document, python_baseline.PACKAGE, authority.package_version)
-    uv = _table(_table(document.get("tool", {}), "tool").get("uv", {}), "tool.uv")
+    uv = uv_settings(document)
     group_constraints = _table(uv.get("dependency-groups", {}), "tool.uv.dependency-groups")
     names = group_names(group_constraints)
     text = set_value(text, "project", "requires-python", string_literal(requirement))

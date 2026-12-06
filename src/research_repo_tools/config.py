@@ -6,8 +6,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import Literal, TypeIs, cast
+from typing import Literal, cast
 
+from research_repo_tools._parsed_values import positive_integer
+from research_repo_tools._parsed_values import table as _table
 from research_repo_tools.paper_pdf import PdfPolicy
 from research_repo_tools.release_policy import ReleasePolicy as ReleasePolicy
 from research_repo_tools.release_policy import ReleaseRule, _parse_rule_replacement, dependency_names
@@ -67,7 +69,7 @@ class TextSettings:
 
     def __post_init__(self) -> None:
         if self.line_limit is not None:
-            _positive_integer(self.line_limit, "text.line-limit")
+            positive_integer(self.line_limit, "text.line-limit")
         for name in ("include", "exclude"):
             object.__setattr__(self, name, _path_entries(getattr(self, name), f"text.{name}"))
 
@@ -170,7 +172,7 @@ class NotebookSettings:
         _string(self.group, "notebooks.group")
         _string(self.cwd, "notebooks.cwd")
         _string(self.output_dir, "notebooks.output-dir")
-        _positive_integer(self.timeout, "notebooks.timeout")
+        positive_integer(self.timeout, "notebooks.timeout")
         object.__setattr__(self, "outputs", notebook_output_policy(self.outputs))
         _boolean(self.prohibit_installs, "notebooks.prohibit-installs")
         notebook_id_pattern(self.id_pattern)
@@ -301,7 +303,7 @@ class ZizmorSettings:
     def __post_init__(self) -> None:
         if self.persona is not None and self.persona not in ("regular", "pedantic", "auditor"):
             raise ValueError("zizmor.persona must be regular, pedantic, or auditor")
-        _positive_integer(self.timeout, "zizmor.timeout")
+        positive_integer(self.timeout, "zizmor.timeout")
 
 
 @dataclass(frozen=True, slots=True)
@@ -334,16 +336,6 @@ class Config:
         return str(self.path(value)) if "/" in value or "\\" in value else value
 
 
-def _is_table(value: object) -> TypeIs[dict[str, object]]:
-    return isinstance(value, dict) and all(isinstance(key, str) for key in value)
-
-
-def _table(value: object, context: str) -> dict[str, object]:
-    if not _is_table(value):
-        raise ValueError(f"{context} must be a table")
-    return value
-
-
 def _section(data: dict[str, object], name: str) -> dict[str, object]:
     value = _table(data.get(name, {}), name)
     if value.keys() - FIELDS[name]:
@@ -354,12 +346,6 @@ def _section(data: dict[str, object], name: str) -> dict[str, object]:
 def _string(value: object, context: str) -> str:
     if not isinstance(value, str) or not value:
         raise ValueError(f"invalid value for {context}: {value!r}; expected a nonempty string")
-    return value
-
-
-def _positive_integer(value: object, context: str) -> int:
-    if type(value) is not int or value <= 0:
-        raise ValueError(f"{context} must be a positive integer")
     return value
 
 
@@ -533,7 +519,7 @@ def _papers(section: dict[str, object]) -> dict[str, PaperDocument]:
             pdf=_string(document.get("pdf"), "paper pdf"),
             identity=_string(document.get("identity"), "paper identity"),
             policy=PdfPolicy(
-                _positive_integer(document.get("min-pages", 1), "paper min-pages"),
+                positive_integer(document.get("min-pages", 1), "paper min-pages"),
                 _release_paths(document.get("require-text", []), "paper require-text"),
                 _release_paths(document.get("forbid-text", []), "paper forbid-text"),
             ),
@@ -597,7 +583,7 @@ def parse(value: object, *, root: Path) -> Config:
     return Config(
         root=root,
         text=TextSettings(
-            _positive_integer(text["line-limit"], "text.line-limit") if "line-limit" in text else None,
+            positive_integer(text["line-limit"], "text.line-limit") if "line-limit" in text else None,
             _release_paths(text.get("include", []), "text.include"),
             _release_paths(text.get("exclude", []), "text.exclude"),
         ),
@@ -625,12 +611,12 @@ def parse(value: object, *, root: Path) -> Config:
             timeout=timeout,
             cwd=_string(semgrep.get("cwd", "."), "semgrep.cwd"),
             counts=_counts(semgrep.get("counts", {}), root),
-            batch_size=_positive_integer(semgrep.get("batch-size", 100), "semgrep.batch-size"),
+            batch_size=positive_integer(semgrep.get("batch-size", 100), "semgrep.batch-size"),
             inline_suppressions=_boolean(semgrep.get("inline-suppressions", False), "semgrep.inline-suppressions"),
-            jobs=_positive_integer(semgrep.get("jobs", 1), "semgrep.jobs"),
+            jobs=positive_integer(semgrep.get("jobs", 1), "semgrep.jobs"),
             report_category=_string(semgrep.get("report-category", "semgrep"), "semgrep.report-category"),
             report_layout=_report_layout(semgrep.get("report-layout", "aggregate")),
-            target_timeout=_positive_integer(semgrep.get("target-timeout", 120), "semgrep.target-timeout"),
+            target_timeout=positive_integer(semgrep.get("target-timeout", 120), "semgrep.target-timeout"),
             failure_reports=cast(Literal["clear", "retain"], semgrep.get("failure-reports", "clear")),
             rustdoc_include=cast(tuple[str, ...], semgrep.get("rustdoc-include", ("**",))),
             rustdoc_exclude=cast(tuple[str, ...], semgrep.get("rustdoc-exclude", ())),

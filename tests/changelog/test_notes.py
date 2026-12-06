@@ -142,6 +142,15 @@ def test_full_and_collapsed_reference_links_keep_only_their_definitions(consumer
     assert "[display]:" not in body
 
 
+def test_reference_examples_in_multiline_code_stay_literal_during_notes_and_archive_relocation(consumer):
+    from research_repo_tools.markdown import relocate_links
+
+    body = "One `literal\n[guide]: guide.md\nexample`.\nSee [guide]."
+    (consumer.root / "CHANGELOG.md").write_bytes(("# Changelog\n\n## [1.2.0]\n\n" + body + "\n").encode())
+    assert changelog.notes(consumer, "v1.2.0")[0] == body + "\n"
+    assert relocate_links(body, "../..") == body
+
+
 def test_legacy_definition_immediately_after_prose_is_emitted_with_the_notes(consumer):
     path = consumer.root / "CHANGELOG.md"
     path.write_bytes(b'# Changelog\n\n## [1.2.0]\n\n- See [guide].\n[guide]: guide.md "Guide"\n')

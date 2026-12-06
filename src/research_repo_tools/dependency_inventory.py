@@ -10,6 +10,7 @@ from packaging.utils import canonicalize_name
 from research_repo_tools import config, python_locks, python_resolution, python_tools, tool_pins
 from research_repo_tools.dependency_policy import DependencyPolicy
 from research_repo_tools.dependency_provenance import validate_git_reference
+from research_repo_tools.toml_source import uv_settings
 
 
 def verified_owners(policy: DependencyPolicy | None, directory: str) -> dict[str, str]:
@@ -74,7 +75,7 @@ def requirement_fields(data, *, independent: bool = False):
     extras = config._table(project.get("optional-dependencies", {}), "project.optional-dependencies")
     groups = config._table(data.get("dependency-groups", {}), "dependency-groups")
     build = config._table(data.get("build-system", {}), "build-system")
-    uv = config._table(config._table(data.get("tool", {}), "tool").get("uv", {}), "tool.uv")
+    uv = uv_settings(data)
     fields = [
         ("project", "dependencies", project.get("dependencies", []), "runtime compatibility"),
         *(("project.optional-dependencies", name, entries, "optional profile") for name, entries in extras.items()),
@@ -134,8 +135,8 @@ def check_uv_configuration(project: Path, root: Path, document: dict[str, object
 
 def declarations(manifest: Path, locked: python_locks.LockVersions, owners: dict[str, str]) -> Iterator[str]:
     data = tomllib.loads(manifest.read_bytes().decode("utf-8"))
-    uv = data.get("tool", {}).get("uv", {})
-    sources = {canonicalize_name(key): key for key in uv.get("sources", {})}
+    uv = uv_settings(data)
+    sources = {canonicalize_name(key): key for key in config._table(uv.get("sources", {}), "tool.uv.sources")}
     for table, key, requirements, owner in requirement_fields(data):
         field = f"{table}.{key}"
         for raw in requirements:

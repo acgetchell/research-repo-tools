@@ -1,6 +1,5 @@
 """PyPI checks reject stale artifacts and real Twine warnings without publication."""
 
-import importlib.util
 import io
 import os
 import subprocess
@@ -13,17 +12,14 @@ import yaml
 
 from research_repo_tools.just_inspect import dry_run
 from research_repo_tools.process import get_safe_executable
+from tests.fixtures import load_script
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
 @pytest.fixture
 def checker():
-    spec = importlib.util.spec_from_file_location("check_publish", ROOT / "scripts/check_publish.py")
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return load_script(ROOT / "scripts/check_publish.py")
 
 
 def project(

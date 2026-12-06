@@ -7,6 +7,8 @@ from io import StringIO
 
 import tomli_w
 
+from research_repo_tools._parsed_values import table
+
 KEY_PATTERN = r"""(?:[A-Za-z0-9_-]+|"(?:[^"\\]|\\.)*"|'[^']*')(?:\s*\.\s*(?:[A-Za-z0-9_-]+|"(?:[^"\\]|\\.)*"|'[^']*'))*"""
 _KEY = re.compile(rf"(?P<key>{KEY_PATTERN})\s*=")
 _STRING = re.compile(
@@ -17,6 +19,11 @@ _STRING = re.compile(
 )
 _INVALID_LITERAL = re.compile(r"['\x00-\x08\x0a-\x1f\x7f]")
 _FIELD_TOKEN = re.compile(rf"#[^\n]*|{_KEY.pattern}[ \t]*|{_STRING.pattern}")
+
+
+def uv_settings(document: dict[str, object]) -> dict[str, object]:
+    """Read the optional [tool.uv] table from a project manifest."""
+    return table(table(document.get("tool", {}), "tool").get("uv", {}), "tool.uv")
 
 
 def inherits_workspace(value: object) -> bool:

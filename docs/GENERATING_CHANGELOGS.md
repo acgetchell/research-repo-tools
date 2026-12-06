@@ -66,11 +66,14 @@ In a project's `pyproject.toml`, set the following value to that ID.
 published-history = "0123456789abcdef0123456789abcdef01234567"
 ```
 
-Run both `just changelog-preview` and `just changelog-preview --tag "$TAG"` with the normal release date policy.
+Run `just changelog-preview` for the untagged history. With a citation-owned date, preview the release with
+`just changelog-preview --tag "$TAG"`. With the default explicit date policy, set `RELEASE_DATE` to the prepared
+ISO date and run `just changelog-preview --tag "$TAG" --date "$RELEASE_DATE"`.
 Generation compares the working files with that commit, verifies the corresponding generated release headings and references,
 and keeps the reviewed text when the renderer changes its presentation. It preserves existing archives and relocates relative
 links when a published series moves from the root into a new archive. Independently edited published entries must be reconciled.
-Review the new entry, then use the usual `just changelog-release "$TAG"`. A subsequent maintenance change can advance the reviewed
+Review the new entry, then run `just changelog-release "$TAG"` for a citation-owned date or
+`just changelog-release "$TAG" "$RELEASE_DATE"` for the same explicit date. A subsequent maintenance change can advance the reviewed
 commit after newer notes have been published. To review regeneration of the entire history, use the explicit rebuild below.
 
 ## Rebuilding retained history

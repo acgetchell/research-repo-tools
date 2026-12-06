@@ -68,6 +68,26 @@ def test_unsupported_source_policy_fails_before_uv_or_writes(tmp_path, monkeypat
     assert not (tmp_path / "uv.lock").exists()
 
 
+@pytest.mark.parametrize("requirement", ["tool==2", "tool>=2"])
+def test_nested_pin_updates_reject_inherited_direct_sources_before_uv(tmp_path, monkeypatch, capsys, requirement):
+    project = tmp_path / "tools"
+    project.mkdir()
+    manifest = project / "pyproject.toml"
+    original = f'[project]\nname="nested"\nversion="1"\nrequires-python=">=3.15"\n[dependency-groups]\ndev=["{requirement}"]\n'.encode()
+    manifest.write_bytes(original)
+    lock = project / "uv.lock"
+    lock.write_bytes(b"version = 1\n")
+    (tmp_path / "uv.toml").write_bytes(b'[extra-build-dependencies]\nexample=["tool @ https://example.invalid/tool.whl"]\n')
+    monkeypatch.setattr(dependencies, "run_safe_command", lambda *args, **kwargs: pytest.fail("uv ran with an inherited direct source"))
+    error = "uv.toml: tool.uv.extra-build-dependencies.example: tool: Python pin updates do not support direct"
+    with pytest.raises(ValueError) as caught:
+        dependencies.update_dev_pins(manifest, policy_root=tmp_path)
+    assert error in str(caught.value)
+    assert dependencies.main(["--pyproject", str(manifest)], policy_root=tmp_path) == 1
+    assert error in capsys.readouterr().err
+    assert (manifest.read_bytes(), lock.read_bytes()) == (original, b"version = 1\n")
+
+
 @pytest.mark.parametrize("included", [False, True])
 def test_exact_git_source_stays_fixed_in_disposable_resolution(tmp_path, monkeypatch, included):
     source = {"git": "https://github.com/example/tool.git", "rev": "a" * 40}

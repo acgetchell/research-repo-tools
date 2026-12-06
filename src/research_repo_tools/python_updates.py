@@ -28,6 +28,7 @@ from research_repo_tools._venv_config import environment_site_packages
 from research_repo_tools.dependency_policy import load_policy, project_manifests
 from research_repo_tools.process import run_command_live, run_safe_command
 from research_repo_tools.release_policy import relative_path
+from research_repo_tools.toml_source import uv_settings
 
 
 def _projects(settings: config.Config) -> tuple[tuple[Path, ...], tuple[Path, ...]]:
@@ -100,7 +101,7 @@ def _rust_sync_scopes(project: Path, workspace: tuple[Path, ...]) -> Iterator[tu
     """Yield root and supplier scopes, marking alternatives that uv must check for conflicts."""
     root = project / "pyproject.toml"
     document = tomllib.loads(root.read_text(encoding="utf-8"))
-    conflicts = bool(document.get("tool", {}).get("uv", {}).get("conflicts"))
+    conflicts = bool(uv_settings(document).get("conflicts"))
     groups = {"dev"}
     if not conflicts:
         groups.update(python_baseline.declaring_groups(document))

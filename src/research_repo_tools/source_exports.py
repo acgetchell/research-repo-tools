@@ -11,14 +11,13 @@ import os
 import re
 import shutil
 import stat
-import unicodedata
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Self
 
-from research_repo_tools.files import _validate_distinct_paths
+from research_repo_tools.files import _validate_distinct_paths, portable_spelling
 from research_repo_tools.process import run_git_bytes
 from research_repo_tools.publication import _path, _publication_name
 from research_repo_tools.selection import select_files
@@ -57,14 +56,14 @@ def _resolve(root: Path, reference: str) -> str:
 
 
 def _names(root: Path | None, names: tuple[str, ...]) -> None:
-    selected = {unicodedata.normalize("NFC", name).casefold() for name in names}
+    selected = {portable_spelling(name) for name in names}
     if len(selected) != len(names) or any("/".join(name.split("/")[:end]) in selected for name in selected for end in range(1, len(name.split("/")))):
         raise ValueError("source paths contain duplicates or overlapping files")
     spellings: dict[str, str] = {}
     for name in names:
         for end in range(1, len(name.split("/")) + 1):
             spelling = "/".join(name.split("/")[:end])
-            key = unicodedata.normalize("NFC", spelling).casefold()
+            key = portable_spelling(spelling)
             if key in spellings and spellings[key] != spelling:
                 raise ValueError("source paths contain portable directory aliases")
             spellings[key] = spelling

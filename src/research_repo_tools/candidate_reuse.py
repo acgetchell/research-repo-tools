@@ -6,7 +6,6 @@ Neither a self-authored policy nor this integrity receipt authenticates a run.
 
 import json
 import tempfile
-import unicodedata
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -30,7 +29,7 @@ from research_repo_tools.evidence import (
     serialize_evidence,
     sha256,
 )
-from research_repo_tools.files import _validate_distinct_paths, replace_many
+from research_repo_tools.files import _validate_distinct_paths, portable_spelling, replace_many
 from research_repo_tools.publication import PublicationPlan, _path, plan_outputs
 from research_repo_tools.release_assets import ReleaseTarget, _repository, _sha, _stable_tag, require_release_checkout
 from research_repo_tools.release_discovery import require_first_release_history
@@ -291,11 +290,8 @@ def _binding(policy: CandidatePolicy, final: str, publication: _PublicationRecei
             if key in context:
                 inputs.update(_string(name, key) for name in _array(_load_json(context[key].encode("utf-8"), key), key))
 
-    def canonical(name: str) -> str:
-        return unicodedata.normalize("NFC", name).casefold()
-
-    input_keys = {canonical(name) for name in inputs}
-    if overlaps := sorted(name for name in outputs if canonical(name) in input_keys):
+    input_keys = {portable_spelling(name) for name in inputs}
+    if overlaps := sorted(name for name in outputs if portable_spelling(name) in input_keys):
         raise ValueError(f"output exception overlaps independently observed acquisition inputs: {overlaps}")
     for name in outputs:
         if before.get(name, (None, False))[1] or after.get(name, (None, False))[1]:

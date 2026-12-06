@@ -20,6 +20,11 @@ LOGGER = logging.getLogger(__name__)
 __all__ = ["RecoveryError", "publish_directory", "replace_many"]
 
 
+def portable_spelling(name: str) -> str:
+    """Compare path spellings across case- and normalization-insensitive filesystems."""
+    return unicodedata.normalize("NFC", name).casefold()
+
+
 def _text_diff(before: bytes | None, after: bytes, *, fromfile: str, tofile: str) -> str:
     """Preview a UTF-8 file change, including an empty creation or a missing final LF."""
     if before == after:
@@ -317,13 +322,13 @@ class _PathIdentities:
         return self.entries[name]
 
     def _keys(self, resolved: Path) -> frozenset[_PathKey]:
-        spelling = tuple(unicodedata.normalize("NFC", part).casefold() for part in resolved.parts)
+        spelling = tuple(portable_spelling(part) for part in resolved.parts)
         parent = resolved.parent
         suffix = [spelling[-1]]
         while (metadata := self.directory(parent)) is None:
             if parent == parent.parent:
                 return frozenset((spelling,))
-            suffix.append(unicodedata.normalize("NFC", parent.name).casefold())
+            suffix.append(portable_spelling(parent.name))
             parent = parent.parent
         return frozenset((spelling, (metadata.st_dev, metadata.st_ino, tuple(reversed(suffix)))))
 

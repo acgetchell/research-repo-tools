@@ -5,7 +5,6 @@ import os
 import re
 import tempfile
 import time
-import unicodedata
 import uuid
 from collections.abc import Callable
 from contextlib import ExitStack
@@ -17,6 +16,7 @@ from research_repo_tools.benchmark_series import BenchmarkSeries, SeriesBaseline
 from research_repo_tools.common_measurement import CompleteMeasurementPlan, DiscoveryPolicy, _plan_document, _prepare_phases, parse_plan
 from research_repo_tools.complete_runs import CompletePolicy, CompleteSample, _integer, serialize_policy
 from research_repo_tools.evidence import Evidence, Provenance, _object, _string, deterministic_json, sha256
+from research_repo_tools.files import portable_spelling
 from research_repo_tools.measurement import MeasurementConfig, _strings
 from research_repo_tools.measurement_checkpoints import GatedCheckpoint, open_checkpoint
 from research_repo_tools.performance_progress import ProgressReporter
@@ -124,7 +124,7 @@ class SuiteMeasurementPlan:
             if PurePosixPath(name).suffix.casefold() not in {".md", ".rst", ".csv", ".svg"}:
                 raise ValueError("output exceptions require Markdown, reStructuredText, CSV, or SVG report/document files")
             if any(
-                PurePosixPath(unicodedata.normalize("NFC", name).casefold()).full_match(unicodedata.normalize("NFC", pattern).casefold())
+                PurePosixPath(portable_spelling(name)).full_match(portable_spelling(pattern))
                 for suite in suites
                 for pattern in (*suite.measurement.phase_sources("current"), *suite.measurement.harness, *suite.measurement.measurement.workloads)
             ):

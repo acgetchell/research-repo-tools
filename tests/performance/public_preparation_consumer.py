@@ -572,6 +572,7 @@ class TestPreparation(unittest.TestCase):
             self.assertEqual({path: path.read_bytes() for path in retained}, retained)
 
     def test_promotion_requires_the_correctness_identity_that_gated_the_retained_measurements(self):
+        from research_repo_tools import validation
         from research_repo_tools.performance_release import _release_report_plan
 
         self.models()
@@ -580,6 +581,9 @@ class TestPreparation(unittest.TestCase):
             root = Path(temporary).resolve()
             fixture(root)
             add_correctness_fixture(root)
+            declaration = root / "checks.toml"
+            policy = declaration.read_bytes().replace(b'"source.py"', b'"source*.py"')
+            declaration.write_bytes(policy)
             settings = load_performance_release(root, "release.toml")
             prepare_performance(root, settings)
 
@@ -599,6 +603,23 @@ class TestPreparation(unittest.TestCase):
                 self.assertEqual(main(args), 1)
                 self.assertFalse((root / "report.md").exists())
                 check.write_bytes(original)
+                run_probe = validation.run_command
+                extra = root / "source-extra.py"
+                for path, message in ((extra, "input inventory"), (declaration, "declaration")):
+                    with self.subTest(path=path.name):
+
+                        def change_during_probe(*args, **kwargs):
+                            result = run_probe(*args, **kwargs)
+                            path.write_bytes((policy if path == declaration else b"") + b"# changed during probe\n")
+                            return result
+
+                        with patch.object(validation, "run_command", side_effect=change_during_probe), self.assertRaisesRegex(ValueError, message):
+                            _release_report_plan(root, settings)
+                        self.assertFalse((root / "report.md").exists())
+                        if path == declaration:
+                            declaration.write_bytes(policy)
+                        else:
+                            extra.unlink()
                 self.assertEqual(main(args), 0)
                 manifest = root / settings.manifest
                 manifest.write_bytes(serialize_evidence(evidence(root))[1])

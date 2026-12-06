@@ -12,7 +12,7 @@ from packaging.version import Version
 from research_repo_tools.config import _table
 from research_repo_tools.python_baseline import PACKAGE, package_groups
 from research_repo_tools.python_resolution import constraint_requirements
-from research_repo_tools.toml_source import replace_array_strings
+from research_repo_tools.toml_source import replace_array_strings, uv_settings
 
 EXTRA = "python-tools"
 TOOLS = frozenset({"pytest", "ruff", "ty"})
@@ -60,7 +60,7 @@ def _requirements(value: object, context: str) -> tuple[Requirement, ...]:
 def _external_constraints(document: dict[str, Any]) -> None:
     """Public dependencies and uv overrides cannot silently lose their authority."""
     project = _table(document.get("project", {}), "project")
-    uv = _table(_table(document.get("tool", {}), "tool").get("uv", {}), "tool.uv")
+    uv = uv_settings(document)
     constraints = list(_requirements(project.get("dependencies", []), "project.dependencies"))
     for name, entries in _table(project.get("optional-dependencies", {}), "project.optional-dependencies").items():
         constraints.extend(_requirements(entries, f"project.optional-dependencies.{name}"))
