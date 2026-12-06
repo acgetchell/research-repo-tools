@@ -99,6 +99,18 @@ def test_invalid_main_manifest_keeps_original_diagnostic(tmp_path, capsys):
     assert capsys.readouterr().err == "research-repo-tools: project.requires-python must be a string\n"
 
 
+def test_invalid_requirement_reports_its_field_without_disclosing_source_credentials(tmp_path, capsys):
+    manifest(tmp_path, projects=("scanner",))
+    scanner = manifest(tmp_path / "scanner")
+    requirement = 'backend @ git+ssh://user:fixture-secret@example.invalid/backend.git ; python_version => "3"'
+    scanner.write_bytes(f"[project]\ndependencies={json.dumps([requirement])}\n".encode())
+    assert cli.main(["--root", str(tmp_path), "deps", "update-python", "--all-projects"]) == 1
+    diagnostic = capsys.readouterr().err
+    assert "scanner: project.dependencies contains an invalid requirement" in diagnostic
+    assert "fixture-secret" not in diagnostic
+    assert not (tmp_path / "uv.lock").exists()
+
+
 @pytest.mark.parametrize("failure", [None, "root-pins", "root-lock", "scanner-pins", "scanner-lock"])
 def test_update_isolates_environments_and_stops_on_failure(tmp_path, monkeypatch, failure):
     manifest(tmp_path, projects=("tooling/scanner", "tooling/later"))

@@ -93,8 +93,8 @@ def requirement_fields(data, *, independent: bool = False):
                 raise ValueError(f"{table}.{key} contains an invalid requirement entry")
             try:
                 requirement = Requirement(entry)
-            except ValueError as error:
-                raise ValueError(f"{table}.{key} contains an invalid requirement: {entry!r}") from error
+            except ValueError:
+                raise ValueError(f"{table}.{key} contains an invalid requirement") from None
             if requirement.url is not None:
                 if independent:
                     raise ValueError(f"{table}.{key}: {requirement.name}: Python pin updates do not support direct URL/path/Git requirements")

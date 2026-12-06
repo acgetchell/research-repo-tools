@@ -222,6 +222,29 @@ class TestCitationDates(unittest.TestCase):
                 self.assertEqual(changelog.generate(settings), preview)
                 self.assertEqual(archive.read_bytes(), edited)
 
+    def test_archive_introduction_cannot_turn_a_relocated_literal_into_a_link(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            path = root / "CHANGELOG.md"
+            archive = root / "docs/archives/changelog/1.0.md"
+            archive.parent.mkdir(parents=True)
+            previous = b"# Changelog\n\n## [1.0.1]\n\n- Literal [manual] in released notes.\n"
+            older = b"# Archived notes\n\n[manual]: https://example.org/archive-manual\n\n## [1.0.0]\n\n- Older patch.\n"
+            path.write_bytes(previous)
+            archive.write_bytes(older)
+            (root / "cliff.toml").write_bytes(b"[changelog]\n")
+            settings = config.parse({"changelog": {"cliff-config": "cliff.toml", "published-history": "a" * 40}}, root=root)
+            rendered = "# Changelog\n\n## [1.1.0]\n\n- Next series.\n\n## [1.0.1]\n\n- Literal [manual] in released notes.\n\n## [1.0.0]\n\n- Older patch.\n"
+            with (
+                patch("research_repo_tools.changelog_history._reviewed", return_value={path: previous, archive: older}),
+                patch.object(changelog, "_run_cliff", return_value=rendered),
+            ):
+                for dry_run in (True, False):
+                    with self.assertRaisesRegex(ValueError, "conflicting published reference for 1.0.1"):
+                        changelog.generate(settings, dry_run=dry_run)
+                    self.assertEqual(path.read_bytes(), previous)
+                    self.assertEqual(archive.read_bytes(), older)
+
     def test_history_compares_heading_destinations_and_ignores_code_examples(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()

@@ -96,7 +96,7 @@ def add_correctness_fixture(root: Path) -> None:
         b"with Path('calls').open('ab') as out:\n    out.write(stage.encode() + b'\\n')\n"
         b"sys.exit(stage == os.environ.get('FAIL_STAGE'))\n"
     )
-    cmd = json.dumps(sys.executable)
+    cmd = json.dumps(sys.executable, ensure_ascii=False)
     (root / "checks.toml").write_bytes(
         (
             'schema=1\n[release-tests]\nordinary=["unit"]\nslow=["stress"]\ninputs=["source.py","check.py"]\n'

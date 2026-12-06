@@ -408,7 +408,7 @@ class TestSelectionPreflight(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
             (root / "fixture").write_bytes(b"tested")
-            command = f'[{json.dumps(sys.executable)}, "--version"]'
+            command = f'[{json.dumps(sys.executable, ensure_ascii=False)}, "--version"]'
             declaration = (
                 f'schema=1\n[release-tests]\nordinary=["unit"]\nslow=["stress"]\ninputs=["fixture"]\nprobes=[{command}]\n'
                 + "".join(f'[[checks]]\nname="{name}"\ncommand={command}\n' for name in ("unit", "stress"))
@@ -442,7 +442,7 @@ class TestSelectionPreflight(unittest.TestCase):
                 b"if stage == 'version':\n    print(Path('version').read_text(encoding='utf-8'))\n"
                 b"elif stage == 'ordinary':\n    with Path('checks.toml').open('ab') as stream:\n        stream.write(b'# changed\\n')\n"
             )
-            python = json.dumps(sys.executable)
+            python = json.dumps(sys.executable, ensure_ascii=False)
             settings.write_bytes(
                 (
                     f'schema=1\n[release-tests]\nordinary=["ordinary"]\nslow=["slow"]\ninputs=["check.py"]\nprobes=[[{python},"check.py","version"]]\n'
@@ -478,7 +478,7 @@ class TestSelectionPreflight(unittest.TestCase):
                 b"sys.exit(os.name != 'nt' and not os.access(__file__, os.X_OK))\n"
             )
             runner.chmod(0o755)
-            executable = json.dumps(sys.executable)
+            executable = json.dumps(sys.executable, ensure_ascii=False)
             (root / "checks.toml").write_bytes(
                 (
                     f'schema=1\n[release-tests]\nordinary=["a"]\nslow=["b"]\ninputs=["check.py"]\nprobes=[[{executable}, "--version"]]\n'

@@ -137,4 +137,9 @@ def preserve(root: Path, commit: str, retained: dict[Path, bytes], outputs: dict
         for start, end, body in sorted(edits, reverse=True):
             text = text[:start] + body + text[end:]
         outputs[path] = text.encode("utf-8")
+    # Restoring an archive introduction can introduce a definition that binds a
+    # previously literal label in a release moved from the root changelog.
+    for version, section in _sections(outputs).items():
+        if section.references_for(section.body) != rendered[version].references_for(section.body):
+            raise ValueError(f"conflicting published reference for {version} in {section.path}")
     return outputs

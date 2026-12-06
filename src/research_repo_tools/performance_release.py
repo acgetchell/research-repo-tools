@@ -421,6 +421,13 @@ def load_readme_plan(root: Path, settings: PerformanceRelease, *, identities: Ma
 def _protect_publication(root: Path, correctness: str | None, plan: PublicationPlan, *, evidence_files: tuple[str, str] | None = None) -> PublicationPlan:
     """Protect correctness inputs and bind report promotion to the checks recorded at acquisition."""
     originals = dict(plan.originals)
+    if correctness is not None:
+        from research_repo_tools.validation import check_release_test_outputs
+
+        declaration = check_release_test_outputs(root, correctness, tuple(_path(root, name) for name, _ in plan.outputs))
+        if originals.setdefault(correctness, declaration) != declaration:
+            raise ValueError("correctness declaration changed while planning publication")
+        plan = replace(plan, originals=tuple(originals.items()))
     if evidence_files is not None:
         from research_repo_tools.evidence import parse_evidence
         from research_repo_tools.validation import verify_acquired_correctness
@@ -434,14 +441,7 @@ def _protect_publication(root: Path, correctness: str | None, plan: PublicationP
         if correctness is not None and identity is not None:
             verify_acquired_correctness(root, correctness, identity)
             plan = replace(plan, correctness_check=(correctness, identity))
-    if correctness is None:
-        return plan
-    from research_repo_tools.validation import check_release_test_outputs
-
-    declaration = check_release_test_outputs(root, correctness, tuple(_path(root, name) for name, _ in plan.outputs))
-    if originals.setdefault(correctness, declaration) != declaration:
-        raise ValueError("correctness declaration changed while planning publication")
-    return replace(plan, originals=tuple(originals.items()))
+    return plan
 
 
 def _release_report_plan(root: Path, settings: PerformanceRelease) -> PublicationPlan:
