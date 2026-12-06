@@ -3,7 +3,7 @@
 import os
 import posixpath
 import re
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -116,6 +116,19 @@ class ReferenceDefinition:
     source: str
     standalone: str
     legacy: bool
+    top_level: bool = True
+
+
+def checked_references(blocks: Iterable[ReferenceDefinition], required: set[str] | None = None) -> dict[str, ReferenceDefinition]:
+    """Select the first spelling for each label and reject conflicting destinations or titles."""
+    selected = {}
+    for block in blocks:
+        if required is not None and block.label not in required:
+            continue
+        previous = selected.setdefault(block.label, block)
+        if (previous.href, previous.title) != (block.href, block.title):
+            raise ValueError(f"Conflicting reference definitions for {block.label!r}")
+    return selected
 
 
 def _literal_reference_line(parser: MarkdownIt, token: Token, row: int) -> bool:
@@ -184,6 +197,7 @@ def reference_blocks(text: str, *, top_level_only: bool = False) -> list[Referen
                     "\n".join(lines[start:end]),
                     token.meta["standalone"],
                     token.meta.get("legacy", False),
+                    token.level == 0,
                 )
             )
     return result

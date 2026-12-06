@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from markdown_it import MarkdownIt
+from markdown_it.common.normalize_url import normalizeLink
 from markdown_it.common.utils import normalizeReference
 
 from research_repo_tools import archive_changelog as archive
@@ -91,7 +92,8 @@ def _located(section: Section, target: Path) -> tuple[str, dict[str, tuple[str, 
     prefix = archive._archive_dir_link_prefix(section.path.parent, target.parent, warn_outside=False)
     body = relocate_links(section.body, prefix, fragment_documents=section.fragment_documents)
     return body, {
-        label: (relocate_destination(href, prefix, fragment_documents=section.fragment_documents), title) for label, (href, title) in references.items()
+        label: (normalizeLink(relocate_destination(href, prefix, fragment_documents=section.fragment_documents)), title)
+        for label, (href, title) in references.items()
     }
 
 

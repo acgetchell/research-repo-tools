@@ -29,7 +29,7 @@ from functools import partial
 from pathlib import Path
 
 from research_repo_tools.files import _write_text_atomic, _write_texts_transactionally
-from research_repo_tools.markdown import heading_documents, reference_blocks, referenced_labels, relocate_links
+from research_repo_tools.markdown import checked_references, heading_documents, reference_blocks, referenced_labels, relocate_links
 from research_repo_tools.postprocess_changelog import (
     _changelog_prose,
     _has_local_fragment_link,
@@ -156,22 +156,22 @@ def _extract_link_defs(text: str) -> tuple[str, dict[str, str]]:
 
     # Keep interior definitions with their original sections and detach complete
     # trailing definitions, including a destination or title on a subsequent line.
-    ending_at = {block.end - 1: block for block in reference_blocks(text, top_level_only=True)}
+    blocks = reference_blocks(text)
+    # Labels are document-wide until rotation separates the release sections.
+    checked_references(blocks)
+    ending_at = {block.end - 1: block for block in blocks if block.top_level}
     i = len(lines) - 1
     while i >= 0:
         line = lines[i]
         if i in ending_at:
             block = ending_at[i]
-            label, source = block.label, block.source
+            link_defs[block.label] = block.source
             i = block.start - 1
         elif line.strip() == "":
             i -= 1
             continue
         else:
             break
-        if label in link_defs and link_defs[label] != source:
-            raise ValueError(f"Conflicting reference definitions for {label!r}")
-        link_defs[label] = source
 
     cleaned = "\n".join(lines[: i + 1])
     return cleaned.rstrip("\n") + "\n", link_defs
@@ -341,14 +341,14 @@ def _append_link_defs(text: str, footer: dict[str, str] | None) -> str:
     """Supply a real CommonMark definition for each retained reference that still needs one."""
     blocks = reference_blocks(text)
     legacy = {block.start: block for block in blocks if block.legacy}
-    available = {block.label: block.standalone for block in legacy.values()}
-    available.update(footer or {})
+    supplied = reference_blocks("\n\n".join((footer or {}).values()))
+    definitions = checked_references([*supplied, *blocks])
     # A legacy line is prose to CommonMark; its own label cannot justify a footer.
     body = "\n".join(line for row, line in enumerate(_physical_lines(text)) if row not in legacy) if legacy else text
-    required = referenced_labels(body, available)
+    required = referenced_labels(body, definitions)
     required.difference_update(block.label for block in blocks if not block.legacy)
-    definitions = _format_link_defs(available, required)
-    return text.rstrip("\n") + "\n\n" + definitions + "\n" if definitions else text
+    footer_text = _format_link_defs({label: block.standalone for label, block in definitions.items()}, required)
+    return text.rstrip("\n") + "\n\n" + footer_text + "\n" if footer_text else text
 
 
 def _render_archive(

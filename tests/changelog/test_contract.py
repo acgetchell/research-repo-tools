@@ -222,6 +222,14 @@ def test_reference_relocation_uses_commonmark_destinations_and_keeps_their_spell
     }
 
 
+def test_relocation_resolves_entity_encoded_dot_segments_beside_malformed_links():
+    from markdown_it import MarkdownIt
+
+    text = '[guide](dir/&#46;&#46;/guide.md "Guide") and [example](<unfinished)'
+    result = relocate_links(text, "../../..")
+    assert MarkdownIt("commonmark").render(result) == '<p><a href="../../../guide.md" title="Guide">guide</a> and [example](&lt;unfinished)</p>\n'
+
+
 def test_final_formatter_validation_preserves_original_on_unfixable_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     path = tmp_path / "CHANGELOG.md"
     path.write_bytes(b"# Changelog\r\n\r\n- Existing note\r\n")

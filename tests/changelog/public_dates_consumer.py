@@ -322,6 +322,51 @@ class TestCitationDates(unittest.TestCase):
                     self.assertNotIn("UNUSED", env["references"])
                     self.assertIn(f'<p>See <a href="{target}">guide</a>.</p>', rendered)
 
+    def test_rotation_checks_interior_references_before_deduplicating_the_footer(self):
+        from markdown_it import MarkdownIt
+
+        from research_repo_tools.archive_changelog import archive_changelog
+
+        definition = '[guide]: docs/guide.md "User guide"'
+        body = definition + "\n\nSee [guide]."
+        for version in ("1.0.0", "1.1.0"):
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                path = root / "CHANGELOG.md"
+                archive = root / "docs/archives/changelog/1.0.md"
+                releases = "".join(f"## [{v}]\n\n{body if version == v else 'Other release.'}\n\n" for v in ("1.1.0", "1.0.0"))
+                for footer in (definition.replace("guide.md", "old.md"), definition.replace("User guide", "Old guide")):
+                    for conflicting in (releases + footer, releases.replace("Other release.", f"> {footer}\n\nOther release.")):
+                        original = ("# Changelog\n\n" + conflicting + "\n").encode()
+                        path.write_bytes(original)
+                        with self.assertRaisesRegex(ValueError, "Conflicting reference definitions for 'guide'"):
+                            archive_changelog(path)
+                        self.assertEqual(path.read_bytes(), original)
+                        self.assertFalse(archive.parent.exists())
+                path.write_bytes(("# Changelog\n\n" + releases + "[GUIDE]: <docs/guide.md> 'User guide'\n").encode())
+                archive_changelog(path)
+                recent = version == "1.1.0"
+                document = (path if recent else archive).read_text(encoding="utf-8")
+                self.assertEqual(document.casefold().count("[guide]:"), 1)
+                href = "docs/guide.md" if recent else "../../../docs/guide.md"
+                self.assertIn(f'<a href="{href}" title="User guide">guide</a>', MarkdownIt("commonmark").render(document))
+
+    def test_preserved_external_archive_accepts_equivalent_unicode_destinations(self):
+        from research_repo_tools import changelog_history
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "café"
+            path, archive = root / "CHANGELOG.md", root.parent / "history" / "1.0.md"
+            original = b"# Changelog\n\n## [1.0.0]\n\nSee [guide].\n\n[guide]: docs/guide.md 'Guide'\n"
+            with patch.object(changelog_history, "_reviewed", return_value={path: original}):
+                for prefix in ("../café", "../caf%C3%A9"):
+                    with self.subTest(prefix=prefix):
+                        retained = {archive: original.replace(b"docs/guide.md", f"{prefix}/docs/guide.md".encode())}
+                        self.assertEqual(changelog_history.preserve(root, "a" * 40, retained, retained.copy()), retained)
+                        drift = {archive: retained[archive].replace(b"guide.md", b"other.md")}
+                        with self.assertRaisesRegex(ValueError, "conflicting retained release 1.0.0"):
+                            changelog_history.preserve(root, "a" * 40, drift, drift.copy())
+
     def test_notes_keep_list_and_quote_definitions_resolvable_after_extraction(self):
         from markdown_it import MarkdownIt
 
