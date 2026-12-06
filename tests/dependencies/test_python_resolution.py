@@ -44,6 +44,8 @@ def test_script_metadata_preserves_unicode_inside_index_urls(tmp_path):
         '{git="http://example.invalid/lib", rev="' + "a" * 40 + '"}',
         '{git="https://user@example.invalid/lib", rev="' + "a" * 40 + '"}',
         '{git="https://example.invalid/lib", rev="' + "a" * 40 + '", branch="main"}',
+        '{git="https://example.invalid/lib", rev="' + "a" * 40 + '", subdirectory="../escape"}',
+        '{git="https://example.invalid/lib", rev="' + "a" * 40 + '", subdirectory="tools", branch="main"}',
         '{git="https://example.invalid/lib", rev="' + "a" * 40 + '", marker="sys_platform == \'win32\'"}',
         '[{git="https://example.invalid/lib", rev="' + "a" * 40 + '"}]',
         "{workspace=true}",

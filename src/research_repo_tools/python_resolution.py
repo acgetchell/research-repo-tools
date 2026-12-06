@@ -52,13 +52,18 @@ def _literal(value: object) -> str:
 
 def validate_git_sources(document: dict[str, object]) -> None:
     """Reject moving or ambiguous Git sources before any project or workspace update."""
-    from research_repo_tools.dependency_provenance import validate_development_source
+    from research_repo_tools.dependency_provenance import _git, _source
+    from research_repo_tools.dependency_sources import relative_directory
 
     uv = uv_settings(document)
     for name, entries in _table(uv.get("sources", {}), "tool.uv.sources").items():
         if any(isinstance(entry, dict) and "git" in entry for entry in (entries if isinstance(entries, list) else [entries])):
             try:
-                validate_development_source(document, canonicalize_name(name))
+                source = _source(document, canonicalize_name(name))
+                if isinstance(source, dict) and "subdirectory" in source:
+                    source = source.copy()
+                    relative_directory(source.pop("subdirectory"))
+                _git(source)
             except ValueError as error:
                 raise ValueError(f"unsupported tool.uv.sources.{name}: {error}") from error
 

@@ -15,6 +15,7 @@ from itertools import product
 from pathlib import Path
 from typing import override
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 from packaging.version import Version
 
@@ -137,19 +138,19 @@ class TestPythonUpdates(unittest.TestCase):
         manifest = tomllib.loads(self.manifest.read_bytes().decode())
         self.assertEqual(manifest["dependency-groups"]["dev"], ["fixture-tool==1.0", "other-tool==2.0", {"include-group": "tooling"}])
 
-    def exact_git_source(self):
+    def exact_git_source(self, directory="."):
         if os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1":
             self.skipTest("disposable Git mutations disabled")
         upstream = self.root / "Git supplier café"
-        upstream.mkdir()
+        package = upstream / directory
         tools = ("ruff", "ty", "pytest")
-        payload = wheel(upstream, "fixed-tool", "1.0", tuple(f'{name}==1.0; extra == "tools"' for name in tools), extras=("tools",))
-        (upstream / "pyproject.toml").write_bytes(
+        payload = wheel(package, "fixed-tool", "1.0", tuple(f'{name}==1.0; extra == "tools"' for name in tools), extras=("tools",))
+        (package / "pyproject.toml").write_bytes(
             b'[build-system]\nrequires=[]\nbuild-backend="backend"\nbackend-path=["."]\n'
             b'[project]\nname="fixed-tool"\nversion="1.0"\nrequires-python=">=3.15"\n'
             b'[project.optional-dependencies]\ntools=["ruff==1.0","ty==1.0","pytest==1.0"]\n'
         )
-        (upstream / "backend.py").write_text(
+        (package / "backend.py").write_text(
             "import pathlib, shutil\n"
             "def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):\n"
             f"    name = {payload.name!r}\n"
@@ -171,7 +172,7 @@ class TestPythonUpdates(unittest.TestCase):
         author = ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false")
         git(*author, "commit", "--quiet", "-m", "fixture")
         commit = git("--no-pager", "rev-parse", "HEAD")
-        (upstream / "backend.py").write_bytes(b'raise RuntimeError("must not follow the supplier branch")\n')
+        (package / "backend.py").write_bytes(b'raise RuntimeError("must not follow the supplier branch")\n')
         git(*author, "commit", "--quiet", "--all", "-m", "advance branch")
         self.assertNotEqual(git("--no-pager", "rev-parse", "HEAD"), commit)
         # Exercise HTTPS source identity with local, offline Git transport. The
@@ -188,7 +189,8 @@ class TestPythonUpdates(unittest.TestCase):
                 wheel(self.wheels, name, version)
         wheel(self.wheels, "fixed-tool", "1.0")  # Same-version registry impostor.
         source = self.manifest.read_text(encoding="utf-8").replace('tooling=["fixture-tool<3"]', 'tooling=["fixture-tool<3", "fixed-tool[tools]==1.0"]')
-        source += f'[tool.uv.sources]\nfixed-tool={{git="{url}",rev="{commit}"}}\n'
+        subdirectory = f',subdirectory="{directory}"' if directory != "." else ""
+        source += f'[tool.uv.sources]\nfixed-tool={{git="{url}",rev="{commit}"{subdirectory}}}\n'
         self.manifest.write_text(source, encoding="utf-8", newline="\n")
         self.environment.stop()
         self.environment = patch.dict(os.environ, self.env, clear=True)
@@ -196,15 +198,20 @@ class TestPythonUpdates(unittest.TestCase):
         self.addCleanup(self.environment.stop)
         return url, commit
 
-    def assert_git_identity(self, identity):
+    def assert_git_identity(self, identity, directory="."):
         url, commit = identity
+        location = {} if directory == "." else {"subdirectory": directory}
         manifest = tomllib.loads(self.manifest.read_text(encoding="utf-8"))
-        self.assertEqual(manifest["tool"]["uv"]["sources"], {"fixed-tool": {"git": url, "rev": commit}})
+        self.assertEqual(manifest["tool"]["uv"]["sources"], {"fixed-tool": {"git": url, "rev": commit, **location}})
         self.assertEqual(manifest["dependency-groups"]["tooling"], ["fixture-tool<3", "fixed-tool[tools]==1.0"])
         lock = tomllib.loads((self.project / "uv.lock").read_text(encoding="utf-8"))
         fixed = [package for package in lock["package"] if package["name"] == "fixed-tool"]
         self.assertEqual(len(fixed), 1)
-        self.assertEqual(fixed[0]["source"], {"git": f"{url}?rev={commit}#{commit}"})
+        self.assertEqual(set(fixed[0]["source"]), {"git"})
+        locked = urlsplit(fixed[0]["source"]["git"])
+        self.assertEqual(locked._replace(query="", fragment="").geturl(), url)
+        self.assertEqual(locked.fragment, commit)
+        self.assertEqual(parse_qs(locked.query, keep_blank_values=True), {key: [value] for key, value in {"rev": commit, **location}.items()})
         python = self.project / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
         result = subprocess.run(
             [str(python), "-I", "-X", "utf8", "-c", "import importlib.metadata as m; print(m.distribution('fixed-tool').read_text('direct_url.json'))"],
@@ -213,7 +220,7 @@ class TestPythonUpdates(unittest.TestCase):
             check=True,
             timeout=30,
         )
-        self.assertEqual(json.loads(result.stdout), {"url": url, "vcs_info": {"vcs": "git", "requested_revision": commit, "commit_id": commit}})
+        self.assertEqual(json.loads(result.stdout), {"url": url, "vcs_info": {"vcs": "git", "requested_revision": commit, "commit_id": commit}, **location})
         for name in ("ruff", "ty", "pytest"):
             self.assertEqual(self.installed_version(self.project, name), "1.0")
 
@@ -272,6 +279,14 @@ class TestPythonUpdates(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(self.installed_version(self.project, "fixture-tool"), version)
                 self.assert_git_identity(identity)
+
+    def test_update_preserves_exact_git_subdirectory(self):
+        directory = "packages/fixed-tool"
+        identity = self.exact_git_source(directory)
+        wheel(self.wheels, "fixture-tool", "2.0")
+        self.assertEqual(self.all_projects(), (0, ""))
+        self.assertEqual(self.installed_version(self.project, "fixture-tool"), "2.0")
+        self.assert_git_identity(identity, directory)
 
     def test_exact_git_source_survives_failed_resolution_and_multi_project_sync_recovery(self):
         identity = self.exact_git_source()
