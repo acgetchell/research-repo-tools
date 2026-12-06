@@ -1065,8 +1065,8 @@ def _changelog_prose(lines: list[str], *, require_closed: bool = False) -> Itera
         raise ValueError("unclosed changelog fence makes release boundaries ambiguous")
 
 
-def _protect_code_blocks(text: str) -> tuple[str, dict[str, _ProtectedCode]]:
-    """Keep code opaque to document-wide prose transforms, including examples of releases.
+def _protect_literal_blocks(text: str) -> tuple[str, dict[str, _ProtectedCode]]:
+    """Keep code and multiline reference definitions opaque to document-wide prose transforms.
 
     Tokens are collision-free within this input. Restoring them after all prose
     transforms also protects code from summary injection and deduplication.
@@ -1078,6 +1078,11 @@ def _protect_code_blocks(text: str) -> tuple[str, dict[str, _ProtectedCode]]:
     result: list[str] = []
     blocks: dict[str, _ProtectedCode] = {}
     examples = _indented_code_blocks(text)
+    from research_repo_tools.markdown import reference_blocks
+
+    for definition in reference_blocks(text):
+        if definition.end > definition.start + 1:
+            examples[definition.start] = (definition.end, _ProtectedCode(definition.source, _indent_columns(lines[definition.start])))
     index = 0
     while index < len(lines):
         if index in examples:
@@ -1438,7 +1443,7 @@ def _separate_entry_details(lines: list[str]) -> list[str]:
 def postprocess_text(text: str, *, keep_heading_targets: bool = False) -> str:
     """Apply one common Markdown policy, preserving fenced code and reference links."""
     text = text.replace("\r\n", "\n").replace("\r", "\n")
-    text, code_blocks = _protect_code_blocks(text)
+    text, code_blocks = _protect_literal_blocks(text)
     text = _strip_dependabot_metadata(text)
     text = _normalize_inline_prose(text)
     lines = text.split("\n")

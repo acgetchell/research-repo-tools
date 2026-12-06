@@ -29,7 +29,7 @@ from functools import partial
 from pathlib import Path
 
 from research_repo_tools.files import _write_text_atomic, _write_texts_transactionally
-from research_repo_tools.markdown import referenced_labels, relocate_links
+from research_repo_tools.markdown import reference_blocks, referenced_labels, relocate_links
 from research_repo_tools.postprocess_changelog import _changelog_prose, _has_local_fragment_link, normalize_entry_headings_text, postprocess_text
 from research_repo_tools.process import format_exception_diagnostics
 from research_repo_tools.release_tags import SEMVER_PATTERN
@@ -42,7 +42,6 @@ _RELEASE_HEADING_RE = re.compile(rf"^## \[v?(?P<version>{SEMVER_PATTERN})\](?:\(
 _UNRELEASED_HEADING_RE = re.compile(r"^## \[Unreleased\](?:\([^\s]+\))?\s*$")
 
 # Matches a reference-style link definition: ``[label]: URL``
-_LINK_DEF_RE = re.compile(r"^\[([^\]]+)\]:\s+\S+")
 
 # Archive directory relative to the repository root.
 _DEFAULT_ARCHIVE_DIR = "docs/archives/changelog"
@@ -149,21 +148,28 @@ def _extract_link_defs(text: str) -> tuple[str, dict[str, str]]:
     lines = text.rstrip("\n").split("\n")
     link_defs: dict[str, str] = {}
 
-    # Walk backwards from the end, collecting link-def and blank lines.
+    # Keep interior definitions with their original sections and detach complete
+    # trailing definitions, including a destination or title on a subsequent line.
+    ending_at = {block.end - 1: block for block in reference_blocks(text, top_level_only=True)}
     i = len(lines) - 1
     while i >= 0:
         line = lines[i]
-        m = _LINK_DEF_RE.match(line)
-        if m:
-            label = m.group(1).casefold()
-            if label in link_defs and link_defs[label] != line:
-                raise ValueError(f"Conflicting reference definitions for {label!r}")
-            link_defs[label] = line
+        if i in ending_at:
+            block = ending_at[i]
+            label, source = block.label, block.source
+            i = block.start - 1
+        elif match := re.match(r"^\[([^\]]+)\]:\s+\S+", line):
+            # Older generators also emitted trailing definitions without a paragraph break.
+            label, source = match[1].casefold(), line
             i -= 1
         elif line.strip() == "":
             i -= 1
+            continue
         else:
             break
+        if label in link_defs and link_defs[label] != source:
+            raise ValueError(f"Conflicting reference definitions for {label!r}")
+        link_defs[label] = source
 
     cleaned = "\n".join(lines[: i + 1])
     return cleaned.rstrip("\n") + "\n", link_defs
@@ -347,6 +353,7 @@ def _render_archive(
     # Append only the reference-style link definitions for this archive.
     if link_defs is not None and link_defs:
         versions = referenced_labels(text, link_defs)
+        versions.difference_update(block.label for block in reference_blocks(text))
         defs_text = _format_link_defs(link_defs, versions)
         if defs_text:
             text = text.rstrip("\n") + "\n\n" + defs_text
@@ -580,6 +587,13 @@ def plan_archives(
 
     groups = group_by_minor(parsed.version_blocks)
     minor_keys = list(groups.keys())
+    archive_definitions = link_defs
+    if len(minor_keys) > 1 and "]:" in parsed.preamble:
+        from research_repo_tools.changelog_notes import reference_definitions
+
+        # A published entry can refer to a definition in the root introduction.
+        # Keep that introduction in place and copy the used definitions into the archive.
+        archive_definitions = reference_definitions(parsed.preamble + "\n\n" + "\n".join(link_defs.values()))
 
     # Active minor = first minor that appears (newest release).
     active_minor = minor_keys[0]
@@ -604,7 +618,7 @@ def plan_archives(
 
     for minor in minor_keys[1:]:
         archive_path = archive_dir / f"{minor}.md"
-        blocks, definitions = relocate(groups[minor], link_defs)
+        blocks, definitions = relocate(groups[minor], archive_definitions)
         candidate = (
             _render_archive(minor, blocks, definitions, keep_heading_targets=keep_heading_targets)
             if rebuild

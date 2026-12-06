@@ -6,10 +6,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from markdown_it import MarkdownIt
+from markdown_it.common.utils import normalizeReference
 
 from research_repo_tools import archive_changelog as archive
 from research_repo_tools import changelog_notes
-from research_repo_tools.markdown import referenced_labels, relocate_links
+from research_repo_tools.markdown import referenced_labels, relocate_destination, relocate_links
 from research_repo_tools.source_exports import _git
 
 
@@ -23,13 +24,13 @@ class Section:
     start: int
     end: int
     body: str
-    definitions: dict[str, str]
+    definitions: dict[str, tuple[str, str]]
 
-    def references_for(self, body: str) -> dict[str, str]:
+    def references_for(self, body: str) -> dict[str, tuple[str, str]]:
         """Resolve the labels in the supplied body against this file's definitions."""
         return {label: self.definitions[label] for label in referenced_labels(body, self.definitions)}
 
-    def matches(self, body: str, references: dict[str, str]) -> bool:
+    def matches(self, body: str, references: dict[str, tuple[str, str]]) -> bool:
         """Compare prose independently of checkout EOLs and the delimiter before the next section."""
         retained = _lf(self.body).removesuffix("\n")
         expected = _lf(body).removesuffix("\n")
@@ -43,7 +44,7 @@ def _sections(files: dict[Path, bytes]) -> dict[str, Section]:
         # Keep character offsets in the original text, including CRLF and Unicode prose.
         offsets = [0, *(match.end() for match in re.finditer(r"\r\n|\r|\n", text)), len(text)]
         normalized = _lf(text)
-        definitions = changelog_notes.reference_definitions(normalized)
+        definitions = changelog_notes.reference_targets(normalized)
         cleaned, _ = archive._extract_link_defs(normalized)
         parsed = archive.parse_changelog(cleaned)
         for heading, (version, block) in zip(parsed.release_headings, parsed.version_blocks, strict=True):
@@ -79,19 +80,20 @@ def _reviewed(root: Path, commit: str) -> dict[Path, bytes]:
     return files
 
 
-def _located(section: Section, target: Path) -> tuple[str, dict[str, str]]:
+def _located(section: Section, target: Path) -> tuple[str, dict[str, tuple[str, str]]]:
     references = section.references_for(section.body)
     if section.path == target:
         return section.body, references
     if section.path.name != "CHANGELOG.md" or not archive.MINOR_ARCHIVE.fullmatch(target.name):
         raise ValueError(f"unexpected published release relocation from {section.path} to {target}")
     prefix = archive._archive_dir_link_prefix(section.path.parent, target.parent, warn_outside=False)
-    return relocate_links(section.body, prefix), {label: relocate_links(line, prefix) for label, line in references.items()}
+    return relocate_links(section.body, prefix), {label: (relocate_destination(href, prefix), title) for label, (href, title) in references.items()}
 
 
-def _heading_identity(line: str, definitions: dict[str, str]):
+def _heading_identity(line: str, definitions: dict[str, tuple[str, str]]):
     heading = archive._parse_release_heading(line, 1)
-    tokens = MarkdownIt("commonmark").parse(line + "\n\n" + "\n".join(definitions.values()))
+    references = {normalizeReference(label): {"href": href, "title": title} for label, (href, title) in definitions.items()}
+    tokens = MarkdownIt("commonmark").parse(line, {"references": references})
     links = [
         (child.attrGet("href"), child.attrGet("title"))
         for token in tokens

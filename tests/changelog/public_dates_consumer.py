@@ -276,6 +276,33 @@ class TestCitationDates(unittest.TestCase):
                 self.assertIn("[badge]: ../../../images/build.svg", notes)
                 self.assertIn("[status]: ../../../images/status.svg", notes)
 
+    def test_multiline_reference_definitions_survive_archive_rotation_and_reject_incomplete_output(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            path = root / "CHANGELOG.md"
+            archive = root / "docs/archives/changelog/1.0.md"
+            definition = '[guide]:\n  <docs/guide.md>\n  "User guide"'
+            previous = f"# Changelog\n\n{definition}\n\n## [1.0.0]\n\n- Follow the [guide].\n"
+            path.write_bytes(previous.encode())
+            (root / "cliff.toml").write_bytes(b"[changelog]\n")
+            settings = config.parse({"changelog": {"cliff-config": "cliff.toml", "published-history": "a" * 40}}, root=root)
+            rendered = "# Changelog\n\n## [1.1.0]\n\n- New.\n\n## [1.0.0]\n\n- Follow the [guide].\n"
+            self.assertIn(definition, changelog.notes(settings, "v1.0.0")[0])
+            with patch("research_repo_tools.changelog_history._reviewed", return_value={path: previous.encode()}):
+                for invalid in ("", definition.replace("guide.md", "other.md"), definition.replace("User guide", "Changed title")):
+                    with self.subTest(invalid=invalid), patch.object(changelog, "_run_cliff", return_value=f"{rendered}\n{invalid}\n"):
+                        with self.assertRaisesRegex(ValueError, "conflicting published reference for 1.0.0"):
+                            changelog.generate(settings)
+                        self.assertEqual(path.read_bytes(), previous.encode())
+                        self.assertFalse(archive.exists())
+                for candidate in (f"{rendered}\n{definition}\n", rendered.replace("# Changelog\n", f"# Changelog\n\n{definition}\n")):
+                    with patch.object(changelog, "_run_cliff", return_value=candidate):
+                        preview = changelog.generate(settings, dry_run=True)
+                        self.assertEqual(changelog.generate(settings), preview)
+                        notes = changelog.notes(settings, "v1.0.0")[0]
+                        self.assertIn("- Follow the [guide].", notes)
+                        self.assertIn(definition.replace("docs/guide.md", "../../../docs/guide.md"), notes)
+
     def test_cr_only_reviewed_history_accepts_an_lf_checkout_and_retains_its_bytes(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()

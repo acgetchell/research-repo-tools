@@ -4,6 +4,7 @@ import os
 import posixpath
 import re
 from collections.abc import Callable, Collection
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -98,6 +99,33 @@ def _generated_report_layout(source: list[str]) -> str:
     return "\n".join(result) + "\n"
 
 
+@dataclass(frozen=True, slots=True)
+class ReferenceDefinition:
+    label: str
+    href: str
+    title: str
+    start: int
+    end: int
+    source: str
+
+
+def reference_blocks(text: str, *, top_level_only: bool = False) -> list[ReferenceDefinition]:
+    """Read CommonMark definitions with their original lines and resolved link meaning."""
+    from markdown_it import MarkdownIt
+
+    if "]:" not in text:
+        return []
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    definitions = []
+    for token in MarkdownIt("commonmark", {"inline_definitions": True}).parse(text):
+        if token.type == "definition" and token.map is not None and (not top_level_only or token.level == 0):
+            start, end = token.map
+            definitions.append(
+                ReferenceDefinition(token.meta["id"].casefold(), token.meta["url"], token.meta["title"], start, end, "\n".join(lines[start:end]))
+            )
+    return definitions
+
+
 def referenced_labels(text: str, available: Collection[str]) -> set[str]:
     """Return known reference labels used by Markdown links and images, including nested images."""
     from markdown_it import MarkdownIt
@@ -120,6 +148,14 @@ def referenced_labels(text: str, available: Collection[str]) -> set[str]:
     return used
 
 
+def relocate_destination(value: str, prefix: str) -> str:
+    """Rebase a document-relative Markdown destination while preserving query and fragment."""
+    if not value or value.startswith(("/", "#", "?")) or re.match(r"[A-Za-z][A-Za-z0-9+.-]*:", value):
+        return value
+    path, *suffix = re.split(r"(?=[?#])", value, maxsplit=1)
+    return posixpath.normpath(posixpath.join(prefix, path)) + "".join(suffix)
+
+
 def relocate_links(text: str, prefix: str) -> str:
     """Rebase relative inline/image/reference destinations, keeping code opaque.
 
@@ -127,13 +163,7 @@ def relocate_links(text: str, prefix: str) -> str:
     Escapes, query strings, fragments and optional link titles are preserved.
     """
 
-    def destination(value: str) -> str:
-        if not value or value.startswith(("/", "#", "?")) or re.match(r"[A-Za-z][A-Za-z0-9+.-]*:", value):
-            return value
-        path, *suffix = re.split(r"(?=[?#])", value, maxsplit=1)
-        return posixpath.normpath(posixpath.join(prefix, path)) + "".join(suffix)
-
-    return _map_link_destinations(text, destination)
+    return _map_link_destinations(text, lambda value: relocate_destination(value, prefix))
 
 
 def existing_archive_link_targets(text: str, source: Path) -> set[str]:
@@ -177,20 +207,41 @@ def _map_link_destinations(text: str, destination: Callable[[str], str]) -> str:
 
     # CommonMark block parsing distinguishes nested/continued list content
     # from indented code. Its line maps count physical CR, LF and CRLF only.
-    code_lines = {
-        index
-        for token in MarkdownIt("commonmark").parse(text)
-        if token.type in {"fence", "code_block"} and token.map is not None
-        for index in range(*token.map)
-    }
+    tokens = MarkdownIt("commonmark", {"inline_definitions": True}).parse(text)
+    code_lines = {index for token in tokens if token.type in {"fence", "code_block"} and token.map is not None for index in range(*token.map)}
+    lines = re.split(r"(?<=\n)|(?<=\r)(?!\n)", text)
+    # Rebase only the destination of a definition. Labels and titles may span
+    # lines and contain text that resembles another Markdown link.
+    definition_targets: dict[int, int | None] = {}
+    for token in tokens:
+        if token.type != "definition" or token.map is None:
+            continue
+        definition_targets.update(dict.fromkeys(range(*token.map)))
+        label_lines = token.meta["label"].split("\n")
+        row = token.map[0] + len(label_lines) - 1
+        _, separator, rest = lines[row].partition(label_lines[-1] + "]:")
+        if not separator:
+            raise ValueError("cannot locate the Markdown reference destination")
+        if rest.strip():
+            column = len(lines[row]) - len(rest.lstrip(" \t"))
+        else:
+            row += 1
+            column = len(lines[row]) - len(lines[row].lstrip(" \t>"))
+        definition_targets[row] = column
     output = []
-    for index, line in enumerate(re.split(r"(?<=\n)|(?<=\r)(?!\n)", text)):
+    for index, line in enumerate(lines):
         if index in code_lines:
             output.append(line)
             continue
-        definition = re.match(r"( {0,3}\[[^\]\n]+\]:[ \t]*)(.*)", line)
-        if definition:
-            output.append(definition[1] + target(definition[2]) + line[definition.end() :])
+        if index in definition_targets:
+            column = definition_targets[index]
+            output.append(line if column is None else line[:column] + target(line[column:]))
+            continue
+        # Some older generated changelogs placed a one-line definition directly
+        # after prose, without the blank line CommonMark needs to end the paragraph.
+        if inline_definition := re.match(r"( {0,3}\[[^\]\n]+\]:[ \t]*)(.*)", line):
+            start = inline_definition.start(2)
+            output.append(line[:start] + target(line[start:]))
             continue
         pieces = []
         position = 0
