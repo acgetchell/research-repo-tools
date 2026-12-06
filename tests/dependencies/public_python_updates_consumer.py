@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import override
 from unittest.mock import patch
 
+from packaging.version import Version
+
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
@@ -711,13 +713,23 @@ class TestPythonUpdates(unittest.TestCase):
         self.assertEqual(member.read_bytes(), member_bytes)
 
     def test_aggregate_reports_build_constraint_and_preserves_its_artifact_hash(self):
+        uv_version = Version(self.uv("--version").stdout.split()[1])
         artifact = self.wheels / "fixture_tool-1.0-py3-none-any.whl"
         digest = "sha256:" + hashlib.sha256(artifact.read_bytes()).hexdigest()
         constraint = f'build-constraint-dependencies=[{{requirement="fixture-tool==1.0", hashes=["{digest}"]}}]\n'.encode()
-        self.manifest.write_bytes(self.manifest.read_bytes().replace(b"[tool.uv]\n", b"[tool.uv]\n" + constraint))
+        original = self.manifest.read_bytes().replace(b"[tool.uv]\n", b"[tool.uv]\n" + constraint)
+        self.manifest.write_bytes(original)
         wheel(self.wheels, "fixture-tool", "2.0")
         self.aggregate_recipe()
         result = subprocess.run(["just", "update"], cwd=self.project, env=self.env, capture_output=True, encoding="utf-8", timeout=120)
+        # uv 0.12.16 introduced requirement tables in build-constraint-dependencies.
+        if uv_version < Version("0.12.16"):
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Failed to parse", result.stderr)
+            self.assertEqual(self.manifest.read_bytes(), original)
+            self.assertFalse((self.project / "uv.lock").exists())
+            self.assertFalse((self.project / ".venv").exists())
+            return
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("tool.uv.build-constraint-dependencies: fixture-tool==1.0 [resolver policy] -> ==1.0", result.stdout)
         self.assertEqual(self.installed_version(self.project, "fixture-tool"), "2.0")
@@ -748,7 +760,8 @@ class TestPythonUpdates(unittest.TestCase):
         wheel(self.wheels, "semver", "4.0")
         self.aggregate_recipe()
         current_uv = self.uv("--version").stdout.split()[1]
-        self.manifest.write_bytes(before.replace(f'required-version="=={current_uv}"'.encode(), b'required-version="==0.12.10"'))
+        # Even the minimum installed uv (0.12.10) is ahead of this project's old pin.
+        self.manifest.write_bytes(before.replace(f'required-version="=={current_uv}"'.encode(), b'required-version="==0.12.9"'))
         self.assertNotEqual(self.manifest.read_bytes(), before)
         for version in ("3.1.2", "3.1.3"):
             wheel(self.wheels, "semver", version)
