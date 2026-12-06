@@ -87,7 +87,7 @@ Successful measurements survive README errors. Repair the README/view or source
 assertions and retry only `performance-readme`. A failed report promotion can be
 retried using `just performance promote tooling/performance-release.toml --from-release`.
 If the release-intent handoff is incomplete, retry `just performance capture tooling/performance-release.toml --release-intent --promote`
-with the original owner. For gated measurements, both commands check that the current correctness inputs still match the retained evidence.
+with the original owner. For gated measurements, both commands require the acquisition HEAD and matching correctness inputs.
 README publication never measures, promotes,
 fetches tags or changes Git refs. For paired measurements, supply both phase
 identities when retrying without the saved preparation.

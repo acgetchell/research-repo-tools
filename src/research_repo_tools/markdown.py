@@ -3,7 +3,7 @@
 import os
 import posixpath
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -96,6 +96,28 @@ def _generated_report_layout(source: list[str]) -> str:
         result.append(_reflow_line(line))
         index += 1
     return "\n".join(result) + "\n"
+
+
+def referenced_labels(text: str, available: Collection[str]) -> set[str]:
+    """Return known reference labels used by Markdown links and images, including nested images."""
+    from markdown_it import MarkdownIt
+    from markdown_it.common.utils import normalizeReference
+
+    if not available:
+        return set()
+    labels = {normalizeReference(name): name for name in available}
+    # Only label usage matters here. Give the parser a destination for each
+    # known label so it can distinguish references from code and inline links.
+    references = dict.fromkeys(labels, {"href": "#", "title": ""})
+    tokens = MarkdownIt("commonmark", {"store_labels": True}).parse(text, {"references": references})
+    used = set()
+    while tokens:
+        token = tokens.pop()
+        if token.type in {"link_open", "image"} and (label := token.meta.get("label")) in labels:
+            used.add(labels[label])
+        if token.children is not None:
+            tokens.extend(token.children)
+    return used
 
 
 def relocate_links(text: str, prefix: str) -> str:

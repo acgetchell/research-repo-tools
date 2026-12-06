@@ -250,6 +250,52 @@ class TestCitationDates(unittest.TestCase):
                     self.assertEqual(path.read_bytes(), previous)
                     self.assertEqual(archive.read_bytes(), older)
 
+    def test_linked_image_references_survive_rotation_and_reject_destination_drift(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            path = root / "CHANGELOG.md"
+            archive = root / "docs/archives/changelog/1.0.md"
+            prose = "- [![Build][badge]](https://example.org/build) and [![status]](https://example.org/status)."
+            published = f"# Changelog\n\n## [1.0.0]\n\n{prose}\n\n[badge]: images/build.svg\n[status]: images/status.svg\n"
+            path.write_bytes(published.encode())
+            (root / "cliff.toml").write_bytes(b"[changelog]\n")
+            settings = config.parse({"changelog": {"cliff-config": "cliff.toml", "published-history": "a" * 40}}, root=root)
+            rendered = published.replace("## [1.0.0]", "## [1.1.0]\n\n- New series.\n\n## [1.0.0]")
+            with patch("research_repo_tools.changelog_history._reviewed", return_value={path: published.encode()}):
+                for image in ("build", "status"):
+                    with self.subTest(image=image), patch.object(changelog, "_run_cliff", return_value=rendered.replace(f"{image}.svg", "changed.svg")):
+                        with self.assertRaisesRegex(ValueError, "conflicting published reference for 1.0.0"):
+                            changelog.generate(settings)
+                        self.assertEqual(path.read_bytes(), published.encode())
+                        self.assertFalse(archive.exists())
+                with patch.object(changelog, "_run_cliff", return_value=rendered):
+                    changelog.generate(settings)
+                notes, source, _ = changelog.notes(settings, "v1.0.0")
+                self.assertEqual(source, archive)
+                self.assertIn(prose, notes)
+                self.assertIn("[badge]: ../../../images/build.svg", notes)
+                self.assertIn("[status]: ../../../images/status.svg", notes)
+
+    def test_cr_only_reviewed_history_accepts_an_lf_checkout_and_retains_its_bytes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            path = root / "CHANGELOG.md"
+            archive = root / "docs/archives/changelog/1.0.md"
+            archive.parent.mkdir(parents=True)
+            current = b"# Changelog\n\n## [1.1.0]\n\n- Reviewed prose.\n"
+            older = b"# Archived notes\n\n## [1.0.0]\n\n- Earlier prose.\n"
+            path.write_bytes(current)
+            archive.write_bytes(older)
+            (root / "cliff.toml").write_bytes(b"[changelog]\n")
+            settings = config.parse({"changelog": {"cliff-config": "cliff.toml", "published-history": "a" * 40}}, root=root)
+            reviewed = {p: p.read_bytes().replace(b"\n", b"\r") for p in (path, archive)}
+            rendered = "# Changelog\n\n## [1.1.1]\n\n- Latest.\n\n## [1.1.0]\n\n- Regenerated.\n\n## [1.0.0]\n\n- Older rendering.\n"
+            with patch("research_repo_tools.changelog_history._reviewed", return_value=reviewed), patch.object(changelog, "_run_cliff", return_value=rendered):
+                result = changelog.generate(settings).encode()
+                self.assertIn(b"## [1.1.0]\n\n- Reviewed prose.\n", result)
+                self.assertEqual(path.read_bytes(), result)
+                self.assertEqual(archive.read_bytes(), older)
+
     def test_preserved_final_paragraph_stays_separate_from_a_following_release(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()

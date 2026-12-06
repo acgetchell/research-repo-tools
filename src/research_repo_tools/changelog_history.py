@@ -9,8 +9,12 @@ from markdown_it import MarkdownIt
 
 from research_repo_tools import archive_changelog as archive
 from research_repo_tools import changelog_notes
-from research_repo_tools.markdown import relocate_links
+from research_repo_tools.markdown import referenced_labels, relocate_links
 from research_repo_tools.source_exports import _git
+
+
+def _lf(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,12 +27,12 @@ class Section:
 
     def references_for(self, body: str) -> dict[str, str]:
         """Resolve the labels in the supplied body against this file's definitions."""
-        return {label: self.definitions[label] for label in changelog_notes._required_references(body) & self.definitions.keys()}
+        return {label: self.definitions[label] for label in referenced_labels(body, self.definitions)}
 
     def matches(self, body: str, references: dict[str, str]) -> bool:
         """Compare prose independently of checkout EOLs and the delimiter before the next section."""
-        retained = self.body.replace("\r\n", "\n").removesuffix("\n")
-        expected = body.replace("\r\n", "\n").removesuffix("\n")
+        retained = _lf(self.body).removesuffix("\n")
+        expected = _lf(body).removesuffix("\n")
         return retained == expected and self.references_for(self.body) == references
 
 
@@ -38,7 +42,7 @@ def _sections(files: dict[Path, bytes]) -> dict[str, Section]:
         text = payload.decode("utf-8")
         # Keep character offsets in the original text, including CRLF and Unicode prose.
         offsets = [0, *(match.end() for match in re.finditer(r"\r\n|\r|\n", text)), len(text)]
-        normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+        normalized = _lf(text)
         definitions = changelog_notes.reference_definitions(normalized)
         cleaned, _ = archive._extract_link_defs(normalized)
         parsed = archive.parse_changelog(cleaned)
@@ -125,7 +129,7 @@ def preserve(root: Path, commit: str, retained: dict[Path, bytes], outputs: dict
         if path != root / "CHANGELOG.md" and path in reviewed:
             if {v for v, item in rendered.items() if item.path == path} == {v for v, item in baseline.items() if item.path == path}:
                 current_archive = retained[path]
-                if current_archive.replace(b"\r\n", b"\n") != reviewed[path].replace(b"\r\n", b"\n"):
+                if _lf(current_archive.decode("utf-8")) != _lf(reviewed[path].decode("utf-8")):
                     raise ValueError(f"conflicting retained archive against reviewed commit {commit}: {path}")
                 outputs[path] = current_archive
                 continue

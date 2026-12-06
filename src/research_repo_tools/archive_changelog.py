@@ -29,7 +29,7 @@ from functools import partial
 from pathlib import Path
 
 from research_repo_tools.files import _write_text_atomic, _write_texts_transactionally
-from research_repo_tools.markdown import relocate_links
+from research_repo_tools.markdown import referenced_labels, relocate_links
 from research_repo_tools.postprocess_changelog import _changelog_prose, _has_local_fragment_link, normalize_entry_headings_text, postprocess_text
 from research_repo_tools.process import format_exception_diagnostics
 from research_repo_tools.release_tags import SEMVER_PATTERN
@@ -346,7 +346,7 @@ def _render_archive(
 
     # Append only the reference-style link definitions for this archive.
     if link_defs is not None and link_defs:
-        versions = _referenced_labels(text)
+        versions = referenced_labels(text, link_defs)
         defs_text = _format_link_defs(link_defs, versions)
         if defs_text:
             text = text.rstrip("\n") + "\n\n" + defs_text
@@ -354,11 +354,6 @@ def _render_archive(
     # Normalize archive output too; archived blocks can preserve historical
     # commit-body indentation that no longer appears in the trimmed root file.
     return postprocess_text(text, keep_heading_targets=keep_heading_targets)
-
-
-def _referenced_labels(text: str) -> set[str]:
-    """Keep reference definitions used by headings or release-note bodies."""
-    return {match.casefold() for match in re.findall(r"\[([^\]\n]+)\]", text)}
 
 
 def write_archive(
@@ -457,7 +452,7 @@ def _merge_archive(
     for version, block in blocks:
         if version in changed or version not in merged:
             merged[version] = block
-    used = _referenced_labels("\n".join(block for _, block in blocks))
+    used = referenced_labels("\n".join(block for _, block in blocks), definitions)
     for label in used & definitions.keys():
         if label in existing_definitions and existing_definitions[label] != incoming_definitions.get(label):
             raise ValueError(f"conflicting retained reference {label!r} in {path}")
@@ -507,7 +502,7 @@ def build_root(
         parts.append("\n".join(archive_lines))
 
     text = "\n".join(parts)
-    if link_defs is not None and link_defs and (definitions := _format_link_defs(link_defs, _referenced_labels(text))):
+    if link_defs is not None and link_defs and (definitions := _format_link_defs(link_defs, referenced_labels(text, link_defs))):
         text = text.rstrip("\n") + "\n\n" + definitions + "\n"
     return postprocess_text(text, keep_heading_targets=keep_heading_targets)
 

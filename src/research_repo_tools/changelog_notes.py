@@ -3,7 +3,8 @@
 import re
 
 from research_repo_tools import archive_changelog as archive
-from research_repo_tools.postprocess_changelog import _backtick_span_end, _balanced_delimiter_end, _changelog_prose
+from research_repo_tools.markdown import referenced_labels
+from research_repo_tools.postprocess_changelog import _changelog_prose
 from research_repo_tools.text_lines import _physical_lines
 
 _BOUNDARY = re.compile(r"^ {0,3}#{1,2}(?:[ \t]+|$)")
@@ -43,33 +44,6 @@ def reference_definitions(text: str, required: set[str] | None = None) -> dict[s
     return selected
 
 
-def _required_references(body: str) -> set[str]:
-    """Collect reference labels while keeping literal code and inline links opaque."""
-    text = "\n".join(line for _, line in _changelog_prose(body.split("\n")))
-    labels: set[str] = set()
-    index = 0
-    while index < len(text):
-        if text[index] == "\\":
-            index += 2
-            continue
-        if text[index] == "`" and (end := _backtick_span_end(text, index)) is not None:
-            index = end
-            continue
-        if text[index] == "[" and (end := _balanced_delimiter_end(text, index, "[", "]")) is not None:
-            label = text[index + 1 : end - 1]
-            if end < len(text) and text[end] == "(" and (link_end := _balanced_delimiter_end(text, end, "(", ")")) is not None:
-                index = link_end
-                continue
-            if end < len(text) and text[end] == "[" and (reference_end := _balanced_delimiter_end(text, end, "[", "]")) is not None:
-                label = text[end + 1 : reference_end - 1] or label
-                end = reference_end
-            labels.add(" ".join(label.split()).casefold())
-            index = end
-            continue
-        index += 1
-    return labels
-
-
 def extract(text: str, version: str) -> tuple[str, str] | None:
     """Return the unique requested body and heading, ignoring unrelated defects.
 
@@ -77,7 +51,7 @@ def extract(text: str, version: str) -> tuple[str, str] | None:
     release headings. A malformed requested heading still fails. Unterminated
     fences and missing heading separators cannot establish reliable boundaries.
     """
-    lines, boundaries, _definitions, definition_lines = _scan(text)
+    lines, boundaries, available, definition_lines = _scan(text)
     target = re.compile(rf"^ {{0,3}}##[ \t]+\[?v?{re.escape(version)}(?=$|[\]\s(])")
     matches: list[tuple[str, str]] = []
     for position, start in enumerate(boundaries):
@@ -95,7 +69,7 @@ def extract(text: str, version: str) -> tuple[str, str] | None:
     body, heading = matches[0]
     if not body:
         raise ValueError(f"empty release notes for v{version}")
-    required = _required_references(body)
+    required = referenced_labels(body, available)
     definitions = reference_definitions(text, required)
     links = archive._format_link_defs(definitions, required)
     return body + ("\n\n" + links if links else "") + "\n", heading

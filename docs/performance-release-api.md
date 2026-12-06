@@ -81,9 +81,11 @@ invalidate independent preparation.
 Report-promotion failure leaves successful raw acquisition available at the
 declared payload/manifest paths. Retry report promotion with `performance promote RELEASE --from-release`.
 For a release-intent acquisition, `performance capture RELEASE --release-intent --promote` completes the original owner handoff first.
-Gated acquisitions record the digest of the passed correctness checks in the v2 evidence envelope. Promotion verifies the
-current declaration, input bytes, executable modes, selected environment and tool versions against that digest.
-Matching inputs allow a retry without collecting further samples. Earlier v1 envelopes remain usable for ungated acquisitions.
+Gated acquisitions record the digest of the passed correctness checks in the v2 evidence envelope. Promotion requires the
+acquisition HEAD, declaration, input bytes, executable modes, host platform, selected environment and tool versions to match.
+Even a commit containing only generated reports changes HEAD. To retry with the retained samples, restore the acquisition
+commit and its recorded inputs. To publish measurements for a new HEAD, run the correctness checks and acquire fresh
+samples with new checkpoint and raw output paths. Earlier v1 envelopes remain usable for ungated acquisitions.
 Calling `performance release` deliberately starts acquisition again;
 README publication never does. Select new raw paths to keep multiple acquisitions.
 
