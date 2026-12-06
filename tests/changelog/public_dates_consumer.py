@@ -177,11 +177,19 @@ class TestCitationDates(unittest.TestCase):
                             self.assertEqual(changelog.generate(settings, tag=tag, released=released).encode(), preview)
                             self.assertEqual(path.read_bytes(), preview)
                             self.assertEqual(archive.read_bytes(), baseline[archive])
-                            for old, new in ((b"Old layout", b"Edited layout"), (b"2025-12-30", b"2025-12-29"), (b".org/release", b".org/edited")):
-                                archive.write_bytes(baseline[archive].replace(old, new))
-                                with self.assertRaisesRegex(ValueError, "conflicting retained release"):
-                                    changelog.generate(settings, tag=tag, released=released)
-                                self.assertEqual(path.read_bytes(), preview)
+                            for old, new, conflict in (
+                                (b"Old layout", b"Edited layout", "release"),
+                                (b"2025-12-30", b"2025-12-29", "release"),
+                                (b".org/release", b".org/edited", "release"),
+                                (b"# Archived notes", b"# Maintainer's introduction", "archive"),
+                            ):
+                                with self.subTest(old=old):
+                                    edited = baseline[archive].replace(old, new)
+                                    archive.write_bytes(edited)
+                                    with self.assertRaisesRegex(ValueError, f"conflicting retained {conflict}"):
+                                        changelog.generate(settings, tag=tag, released=released)
+                                    self.assertEqual(archive.read_bytes(), edited)
+                                    self.assertEqual(path.read_bytes(), preview)
 
     def test_minor_rotation_preserves_reviewed_prose_and_rebases_its_links_once(self):
         with tempfile.TemporaryDirectory() as temporary:

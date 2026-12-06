@@ -34,8 +34,15 @@ def test_export_failure_preserves_diagnostics(error, monkeypatch, capsys) -> Non
     assert "fixture-private" not in output.err
 
 
-@pytest.mark.parametrize("requirements", ["# generated\n", "optional-fixture==1.0 --hash=sha256:" + "a" * 64 + "\n"])
-def test_audit_handoff_requires_nonempty_locked_export_including_extras(requirements, monkeypatch, capsys):
+@pytest.mark.parametrize(
+    "requirements, export_error",
+    [
+        ("# generated\n", "no third-party requirements"),
+        ("pinned==1\noptional-fixture>=1\n", "uv exported an unpinned dependency: optional-fixture"),
+        ("optional-fixture==1.0 --hash=sha256:" + "a" * 64 + "\n", None),
+    ],
+)
+def test_audit_handoff_requires_nonempty_locked_export_including_extras(requirements, export_error, monkeypatch, capsys):
     """Pass the actual exported inventory to the auditor and preserve its failure status."""
     audits = []
 
@@ -51,9 +58,9 @@ def test_audit_handoff_requires_nonempty_locked_export_including_extras(requirem
     monkeypatch.setattr(process, "run_safe_command", run)
     with pytest.raises(SystemExit) as caught:
         runpy.run_path(str(Path(__file__).resolve().parents[2] / "scripts/audit_dependencies.py"), run_name="__main__")
-    if requirements.startswith("#"):
+    if export_error is not None:
         assert caught.value.code == 2 and not audits
-        assert "no third-party requirements" in capsys.readouterr().err
+        assert export_error in capsys.readouterr().err
     else:
         assert caught.value.code == 9 and audits == [requirements.encode()]
 
