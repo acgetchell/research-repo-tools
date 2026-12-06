@@ -277,6 +277,42 @@ class TestCitationDates(unittest.TestCase):
                 self.assertIn("[badge]: ../../../images/build.svg", notes)
                 self.assertIn("[status]: ../../../images/status.svg", notes)
 
+    def test_rotation_supplies_real_definitions_for_legacy_paragraph_references(self):
+        from markdown_it import MarkdownIt
+
+        from research_repo_tools.archive_changelog import archive_changelog
+
+        for footer in ("", "\n[guide]: docs/guide.md\n"):
+            with self.subTest(footer=footer), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                path = root / "CHANGELOG.md"
+                body = "Prose\n[guide]: docs/guide.md\n[unused]: unused.md\n\nSee [guide].\n"
+                path.write_bytes(("# Changelog\n\n## [1.1.0]\n\n" + body + "\n## [1.0.0]\n\n" + body + footer).encode())
+                archive_changelog(path)
+                archive = root / "docs/archives/changelog/1.0.md"
+                for output, target in ((path, "docs/guide.md"), (archive, "../../../docs/guide.md")):
+                    env = {}
+                    rendered = MarkdownIt("commonmark").render(output.read_text(encoding="utf-8"), env)
+                    self.assertNotIn("UNUSED", env["references"])
+                    self.assertIn(f'<p>See <a href="{target}">guide</a>.</p>', rendered)
+
+    def test_notes_keep_list_and_quote_definitions_resolvable_after_extraction(self):
+        from markdown_it import MarkdownIt
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            settings = config.parse({}, root=root)
+            for container in ("", "> "):
+                with self.subTest(container=container):
+                    body = "- Read [guide].\n\n    [guide]:\n      <docs/guide.md>\n      'User guide'".split("\n")
+                    document = "# Changelog\n\n## [1.0.0]\n\n" + "\n".join(container + line for line in body) + "\n\nClosing paragraph.\n"
+                    (root / "CHANGELOG.md").write_bytes(document.encode())
+                    notes = changelog.notes(settings, "v1.0.0")[0]
+                    rendered = MarkdownIt("commonmark").render(notes)
+                    self.assertIn('<a href="docs/guide.md" title="User guide">guide</a>', rendered)
+                    self.assertIn("<p>Closing paragraph.</p>", rendered)
+                    self.assertNotIn("<pre>", rendered)
+
     def test_multiline_reference_definitions_survive_archive_rotation_and_reject_incomplete_output(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
@@ -289,9 +325,17 @@ class TestCitationDates(unittest.TestCase):
             rendered = "# Changelog\n\n## [1.1.0]\n\n- New.\n\n## [1.0.0]\n\n- Follow the [guide].\n"
             self.assertIn(definition, changelog.notes(settings, "v1.0.0")[0])
             with patch("research_repo_tools.changelog_history._reviewed", return_value={path: previous.encode()}):
-                for invalid in ("", definition.replace("guide.md", "other.md"), definition.replace("User guide", "Changed title")):
+                changed_target = definition.replace("guide.md", "other.md")
+                changed_title = definition.replace("User guide", "Changed title")
+                history_error = "conflicting published reference for 1.0.0"
+                for invalid, diagnostic in (
+                    ("", history_error),
+                    (changed_target, history_error),
+                    (changed_title, history_error),
+                    (f"{definition}\n\n{changed_target}", "Conflicting reference definitions for 'guide'"),
+                ):
                     with self.subTest(invalid=invalid), patch.object(changelog, "_run_cliff", return_value=f"{rendered}\n{invalid}\n"):
-                        with self.assertRaisesRegex(ValueError, "conflicting published reference for 1.0.0"):
+                        with self.assertRaisesRegex(ValueError, diagnostic):
                             changelog.generate(settings)
                         self.assertEqual(path.read_bytes(), previous.encode())
                         self.assertFalse(archive.exists())

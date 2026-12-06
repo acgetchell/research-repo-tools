@@ -108,10 +108,8 @@ def requirement_fields(data, *, independent: bool = False):
 
 
 def check_uv_configuration(project: Path, root: Path, document: dict[str, object], *, independent: bool) -> None:
-    """Check direct requirements from the nearest repository-owned uv configuration."""
+    """Check the nearest applicable project configuration, including inherited settings."""
     for directory in (project, *project.parents):
-        if not directory.is_relative_to(root):
-            break
         path = directory / "uv.toml"
         if path.is_file():
             settings = tomllib.loads(path.read_text(encoding="utf-8"))
@@ -129,7 +127,8 @@ def check_uv_configuration(project: Path, root: Path, document: dict[str, object
         try:
             requirement_fields({"tool": {"uv": settings}}, independent=independent)
         except ValueError as error:
-            raise ValueError(f"{path.relative_to(root).as_posix()}: {error}") from error
+            location = path.relative_to(root).as_posix() if path.is_relative_to(root) else str(path)
+            raise ValueError(f"{location}: {error}") from error
         return
 
 

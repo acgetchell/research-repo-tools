@@ -42,7 +42,7 @@ def _checked(definitions: dict[str, list[ReferenceDefinition]], required: set[st
 
 def reference_definitions(text: str, required: set[str] | None = None) -> dict[str, str]:
     """Return complete source definitions and reject conflicting destinations or titles."""
-    return {label: item.source for label, item in _checked(_scan(text)[2], required).items()}
+    return {label: item.standalone for label, item in _checked(_scan(text)[2], required).items()}
 
 
 def reference_targets(text: str) -> dict[str, tuple[str, str]]:
@@ -76,6 +76,6 @@ def extract(text: str, version: str) -> tuple[str, str] | None:
     if not body:
         raise ValueError(f"empty release notes for v{version}")
     required = referenced_labels(body, available)
-    definitions = {label: item.source for label, item in _checked(available, required).items()}
+    definitions = {label: item.standalone for label, item in _checked(available, required).items()}
     links = archive._format_link_defs(definitions, required)
     return body + ("\n\n" + links if links else "") + "\n", heading

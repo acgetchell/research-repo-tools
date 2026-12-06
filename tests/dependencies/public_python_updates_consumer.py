@@ -545,6 +545,22 @@ class TestPythonUpdates(unittest.TestCase):
         lock = tomllib.loads((self.project / "uv.lock").read_text(encoding="utf-8"))
         self.assertEqual([p["source"] for p in lock["package"] if p["name"] == "fixed-tool"], [{"git": f"{url}?rev={commit}#{commit}"}])
 
+    def test_library_update_observes_the_nearest_configuration_without_an_explicit_root(self):
+        project = self.project / "independent"
+        project.mkdir()
+        manifest = project / "pyproject.toml"
+        original = b'[project]\nname="nested"\nversion="1"\nrequires-python=">=3.15"\n[dependency-groups]\ndev=["example>=1"]\n'
+        manifest.write_bytes(original)
+        (self.project / "uv.toml").write_bytes(b'override-dependencies=["example @ https://example.invalid/example.whl"]\n')
+        with patch.object(dependencies, "run_safe_command", side_effect=AssertionError("unexpected uv invocation")):
+            with self.assertRaisesRegex(ValueError, r"uv\.toml: tool\.uv\.override-dependencies: example: Python pin updates do not support direct"):
+                dependencies.update_dev_pins(manifest)
+            self.assertEqual(manifest.read_bytes(), original)
+            (project / "uv.toml").write_bytes(b"")
+            self.assertEqual(dependencies.update_dev_pins(manifest), {})
+        self.assertEqual(manifest.read_bytes(), original)
+        self.assertFalse((project / "uv.lock").exists())
+
     def test_update_checks_direct_sources_in_uv_configuration_before_resolution(self):
         with self.manifest.open("ab") as stream:
             stream.write(b"[tool.uv.workspace]\nmembers=[]\n")

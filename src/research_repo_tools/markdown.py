@@ -113,6 +113,8 @@ class ReferenceDefinition:
     start: int
     end: int
     source: str
+    standalone: str
+    legacy: bool
 
 
 def _literal_reference_line(parser: MarkdownIt, token: Token, row: int) -> bool:
@@ -131,8 +133,18 @@ def _literal_reference_line(parser: MarkdownIt, token: Token, row: int) -> bool:
 def _reference_tokens(text: str, lines: list[str]) -> tuple[list[Token], list[Token]]:
     """Read CommonMark blocks and recognize the one-line references used by older changelogs."""
     from markdown_it import MarkdownIt
+    from markdown_it.rules_block import StateBlock, reference
+
+    def capture_source(state: StateBlock, start: int, end: int, silent: bool) -> bool:
+        matched = reference(state, start, end, silent)
+        if matched and not silent:
+            # The parser still has the list/blockquote context here. Keep the
+            # original definition minus its container for use in another block.
+            state.tokens[-1].meta["standalone"] = state.getLines(start, state.line, state.blkIndent, False)
+        return matched
 
     parser = MarkdownIt("commonmark", {"inline_definitions": True})
+    parser.block.ruler.at("reference", capture_source)
     tokens = parser.parse(text)
     definitions = []
     for token in tokens:
@@ -145,6 +157,7 @@ def _reference_tokens(text: str, lines: list[str]) -> tuple[list[Token], list[To
                 if re.match(r"^ {0,3}\[[^\]\n]+\]:[ \t]*\S", lines[row]) and not _literal_reference_line(parser, token, row - token.map[0]):
                     for definition in parser.parse(lines[row]):
                         if definition.type == "definition":
+                            definition.meta["legacy"] = True
                             definition.map = [row, row + 1]
                             definitions.append(definition)
     return tokens, definitions
@@ -160,7 +173,18 @@ def reference_blocks(text: str, *, top_level_only: bool = False) -> list[Referen
     for token in definitions:
         if token.map is not None and (not top_level_only or token.level == 0):
             start, end = token.map
-            result.append(ReferenceDefinition(token.meta["id"].casefold(), token.meta["url"], token.meta["title"], start, end, "\n".join(lines[start:end])))
+            result.append(
+                ReferenceDefinition(
+                    token.meta["id"].casefold(),
+                    token.meta["url"],
+                    token.meta["title"],
+                    start,
+                    end,
+                    "\n".join(lines[start:end]),
+                    token.meta["standalone"],
+                    token.meta.get("legacy", False),
+                )
+            )
     return result
 
 

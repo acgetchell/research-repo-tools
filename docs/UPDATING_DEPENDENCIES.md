@@ -193,7 +193,7 @@ Git sources in root and member manifests must select an exact commit. For direct
 use `name @ git+https://host/repository.git@<full-lowercase-commit>`. A branch, tag or bare `.git` URL can move
 between updates. The updater checks these references before changing a manifest or lockfile, including requirements
 in optional profiles, dependency groups, resolver metadata and build dependencies. Use literal direct URLs so the updater
-can check the source before uv expands environment variables. This check also covers repository-owned `uv.toml` settings.
+can check the source before uv expands environment variables. The same check covers the nearest `uv.toml` or `[tool.uv]` configuration inherited from a parent directory.
 
 Candidate resolution retains named uv indexes, marker-split
 package source mappings, explicit-index isolation, overrides, constraints, build

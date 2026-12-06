@@ -33,6 +33,7 @@ from research_repo_tools.markdown import reference_blocks, referenced_labels, re
 from research_repo_tools.postprocess_changelog import _changelog_prose, _has_local_fragment_link, normalize_entry_headings_text, postprocess_text
 from research_repo_tools.process import format_exception_diagnostics
 from research_repo_tools.release_tags import SEMVER_PATTERN
+from research_repo_tools.text_lines import _physical_lines
 
 # Includes malformed version-like headings so they cannot become silent prose.
 _VERSION_HEADING_CANDIDATE_RE = re.compile(r"^##\s+(?:\[|v?[0-9])")
@@ -331,6 +332,20 @@ def _format_link_defs(link_defs: dict[str, str], labels: set[str]) -> str:
     return "\n".join(relevant) if relevant else ""
 
 
+def _append_link_defs(text: str, footer: dict[str, str] | None) -> str:
+    """Supply a real CommonMark definition for each retained reference that still needs one."""
+    blocks = reference_blocks(text)
+    legacy = {block.start: block for block in blocks if block.legacy}
+    available = {block.label: block.standalone for block in legacy.values()}
+    available.update(footer or {})
+    # A legacy line is prose to CommonMark; its own label cannot justify a footer.
+    body = "\n".join(line for row, line in enumerate(_physical_lines(text)) if row not in legacy) if legacy else text
+    required = referenced_labels(body, available)
+    required.difference_update(block.label for block in blocks if not block.legacy)
+    definitions = _format_link_defs(available, required)
+    return text.rstrip("\n") + "\n\n" + definitions + "\n" if definitions else text
+
+
 def _render_archive(
     minor: str,
     blocks: Sequence[tuple[str, str]],
@@ -344,15 +359,7 @@ def _render_archive(
     for _ver, block in blocks:
         parts.append(block)
 
-    text = "\n".join(parts)
-
-    # Append only the reference-style link definitions for this archive.
-    if link_defs is not None and link_defs:
-        versions = referenced_labels(text, link_defs)
-        versions.difference_update(block.label for block in reference_blocks(text))
-        defs_text = _format_link_defs(link_defs, versions)
-        if defs_text:
-            text = text.rstrip("\n") + "\n\n" + defs_text
+    text = _append_link_defs("\n".join(parts), link_defs)
 
     # Normalize archive output too; archived blocks can preserve historical
     # commit-body indentation that no longer appears in the trimmed root file.
@@ -504,9 +511,7 @@ def build_root(
         archive_lines.append("")
         parts.append("\n".join(archive_lines))
 
-    text = "\n".join(parts)
-    if link_defs is not None and link_defs and (definitions := _format_link_defs(link_defs, referenced_labels(text, link_defs))):
-        text = text.rstrip("\n") + "\n\n" + definitions + "\n"
+    text = _append_link_defs("\n".join(parts), link_defs)
     return postprocess_text(text, keep_heading_targets=keep_heading_targets)
 
 

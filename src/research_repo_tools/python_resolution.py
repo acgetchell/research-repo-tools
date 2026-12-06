@@ -126,10 +126,7 @@ def policy(text: str, root: Path, *, repository: Path | None = None) -> dict[str
 
     dependency_inventory.requirement_fields(data, independent=True)
     project = root.resolve()
-    boundary = repository.resolve() if repository is not None else project
-    # Explicit external projects own their configuration. A nested project
-    # can inherit uv settings anywhere up to the repository root.
-    dependency_inventory.check_uv_configuration(project, boundary if project.is_relative_to(boundary) else project, data, independent=True)
+    dependency_inventory.check_uv_configuration(project, repository.resolve() if repository is not None else project, data, independent=True)
     return result
 
 
