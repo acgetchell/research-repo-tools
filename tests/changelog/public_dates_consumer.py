@@ -277,6 +277,32 @@ class TestCitationDates(unittest.TestCase):
                 self.assertIn("[badge]: ../../../images/build.svg", notes)
                 self.assertIn("[status]: ../../../images/status.svg", notes)
 
+    def test_archived_fragments_target_the_document_that_retains_the_heading(self):
+        from markdown_it import MarkdownIt
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            path = root / "CHANGELOG.md"
+            intro = "# Changelog\n\n### Root only\n\n[guide]: #root-only\n\n"
+            release = "## [1.0.0]\n\n### Entry details\n\nRead [guide] or [details].\n"
+            footer = "\n[details]: #entry-details\n"
+            original = (intro + release + footer).encode()
+            path.write_bytes(original)
+            settings = reviewed_changelog(root)
+            rendered = intro + "## [1.1.0]\n\n- New.\n\n" + release + footer
+            with (
+                patch("research_repo_tools.changelog_history._reviewed", return_value={path: original}),
+                patch.object(changelog, "_run_cliff", return_value=rendered),
+            ):
+                changelog.generate(settings)
+            notes, archive, _ = changelog.notes(settings, "v1.0.0")
+            self.assertEqual(archive, root / "docs/archives/changelog/1.0.md")
+            html = MarkdownIt("commonmark").render(notes)
+            self.assertIn('<a href="../../../CHANGELOG.md#root-only">guide</a>', html)
+            self.assertIn('<a href="#entry-details">details</a>', html)
+            self.assertIn("### Root only", path.read_text(encoding="utf-8"))
+            self.assertIn("### Entry details", archive.read_text(encoding="utf-8"))
+
     def test_rotation_supplies_real_definitions_for_legacy_paragraph_references(self):
         from markdown_it import MarkdownIt
 

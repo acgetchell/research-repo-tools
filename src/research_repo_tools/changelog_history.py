@@ -10,7 +10,7 @@ from markdown_it.common.utils import normalizeReference
 
 from research_repo_tools import archive_changelog as archive
 from research_repo_tools import changelog_notes
-from research_repo_tools.markdown import referenced_labels, relocate_destination, relocate_links
+from research_repo_tools.markdown import heading_documents, referenced_labels, relocate_destination, relocate_links
 from research_repo_tools.source_exports import _git
 
 
@@ -25,6 +25,7 @@ class Section:
     end: int
     body: str
     definitions: dict[str, tuple[str, str]]
+    fragment_documents: dict[str, str]
 
     def references_for(self, body: str) -> dict[str, tuple[str, str]]:
         """Resolve the labels in the supplied body against this file's definitions."""
@@ -47,13 +48,14 @@ def _sections(files: dict[Path, bytes]) -> dict[str, Section]:
         definitions = changelog_notes.reference_targets(normalized)
         cleaned, _ = archive._extract_link_defs(normalized)
         parsed = archive.parse_changelog(cleaned)
+        documents = heading_documents(parsed.preamble, path.name) if path.name == "CHANGELOG.md" else {}
         for heading, (version, block) in zip(parsed.release_headings, parsed.version_blocks, strict=True):
             if version in result:
                 raise ValueError(f"duplicate published release {version} in {path}")
             start = offsets[heading.line - 1]
             count = len(block.rstrip("\n").split("\n"))
             end = min(offsets[heading.line - 1 + count], len(text))
-            result[version] = Section(path, start, end, text[start:end], definitions)
+            result[version] = Section(path, start, end, text[start:end], definitions, documents)
     return result
 
 
@@ -87,7 +89,10 @@ def _located(section: Section, target: Path) -> tuple[str, dict[str, tuple[str, 
     if section.path.name != "CHANGELOG.md" or not archive.MINOR_ARCHIVE.fullmatch(target.name):
         raise ValueError(f"unexpected published release relocation from {section.path} to {target}")
     prefix = archive._archive_dir_link_prefix(section.path.parent, target.parent, warn_outside=False)
-    return relocate_links(section.body, prefix), {label: (relocate_destination(href, prefix), title) for label, (href, title) in references.items()}
+    body = relocate_links(section.body, prefix, fragment_documents=section.fragment_documents)
+    return body, {
+        label: (relocate_destination(href, prefix, fragment_documents=section.fragment_documents), title) for label, (href, title) in references.items()
+    }
 
 
 def _heading_identity(line: str, definitions: dict[str, tuple[str, str]]):

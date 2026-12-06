@@ -29,8 +29,13 @@ from functools import partial
 from pathlib import Path
 
 from research_repo_tools.files import _write_text_atomic, _write_texts_transactionally
-from research_repo_tools.markdown import reference_blocks, referenced_labels, relocate_links
-from research_repo_tools.postprocess_changelog import _changelog_prose, _has_local_fragment_link, normalize_entry_headings_text, postprocess_text
+from research_repo_tools.markdown import heading_documents, reference_blocks, referenced_labels, relocate_links
+from research_repo_tools.postprocess_changelog import (
+    _changelog_prose,
+    _has_local_fragment_link,
+    normalize_entry_headings_text,
+    postprocess_text,
+)
 from research_repo_tools.process import format_exception_diagnostics
 from research_repo_tools.release_tags import SEMVER_PATTERN
 from research_repo_tools.text_lines import _physical_lines
@@ -588,13 +593,15 @@ def plan_archives(
 
     groups = group_by_minor(parsed.version_blocks)
     minor_keys = list(groups.keys())
-    archive_definitions = link_defs
-    if len(minor_keys) > 1 and "]:" in parsed.preamble:
+
+    def definitions_for_archive(preamble: str, footer: dict[str, str]) -> dict[str, str]:
+        if "]:" not in preamble:
+            return footer
         from research_repo_tools.changelog_notes import reference_definitions
 
-        # A published entry can refer to a definition in the root introduction.
-        # Keep that introduction in place and copy the used definitions into the archive.
-        archive_definitions = reference_definitions(parsed.preamble + "\n\n" + "\n".join(link_defs.values()))
+        return reference_definitions(preamble + "\n\n" + "\n".join(footer.values()))
+
+    archive_definitions = definitions_for_archive(parsed.preamble, link_defs) if len(minor_keys) > 1 else link_defs
 
     # Active minor = first minor that appears (newest release).
     active_minor = minor_keys[0]
@@ -604,22 +611,23 @@ def plan_archives(
     planned_writes: list[tuple[Path, str]] = []
     relocation = _archive_dir_link_prefix(changelog_path.parent, archive_dir, warn_outside=False)
 
-    def relocate(blocks: list[tuple[str, str]], links: dict[str, str]) -> tuple[list[tuple[str, str]], dict[str, str]]:
-        return [(version, relocate_links(block, relocation)) for version, block in blocks], {
-            label: relocate_links(line, relocation) for label, line in links.items()
-        }
+    def relocate(blocks: list[tuple[str, str]], links: dict[str, str], preamble: str) -> tuple[list[tuple[str, str]], dict[str, str]]:
+        documents = heading_documents(preamble, changelog_path.name)
+        rebase = partial(relocate_links, prefix=relocation, fragment_documents=documents)
+        return [(version, rebase(block)) for version, block in blocks], {label: rebase(line) for label, line in links.items()}
 
     def retained_archives(minor: str, preamble: str, existing: str) -> Iterator[str]:
         assert retained_histories is not None
         for history in retained_histories(existing):
             old_text, links = _extract_link_defs(history)
-            grouped = group_by_minor(parse_changelog(old_text).version_blocks)
-            old_blocks, old_links = relocate(grouped.get(minor, []), links)
+            old = parse_changelog(old_text)
+            grouped = group_by_minor(old.version_blocks)
+            old_blocks, old_links = relocate(grouped.get(minor, []), definitions_for_archive(old.preamble, links), old.preamble)
             yield _render_archive(minor, old_blocks, old_links, preamble=preamble, keep_heading_targets=keep_heading_targets)
 
     for minor in minor_keys[1:]:
         archive_path = archive_dir / f"{minor}.md"
-        blocks, definitions = relocate(groups[minor], archive_definitions)
+        blocks, definitions = relocate(groups[minor], archive_definitions, parsed.preamble)
         candidate = (
             _render_archive(minor, blocks, definitions, keep_heading_targets=keep_heading_targets)
             if rebuild

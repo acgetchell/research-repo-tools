@@ -207,6 +207,21 @@ def test_markdown_relocation_preserves_url_titles_escapes_and_code() -> None:
     assert relocate_links(text, "../../..") == expected
 
 
+def test_reference_relocation_uses_commonmark_destinations_and_keeps_their_spelling():
+    from markdown_it import MarkdownIt
+
+    text = "[site]:\n  <&#47;guide.md>\n  'Site guide'\n[relative]: <docs/a&amp;b.md>\n[guide]:\N{NO-BREAK SPACE}"
+    result = relocate_links(text, "../../..")
+    assert result == text.replace("<docs/a&amp;b.md>", "<../../../docs/a&amp;b.md>")
+    env = {}
+    MarkdownIt("commonmark").parse(result, env)
+    assert {label: (ref["href"], ref["title"]) for label, ref in env["references"].items()} == {
+        "SITE": ("/guide.md", "Site guide"),
+        "RELATIVE": ("../../../docs/a&b.md", ""),
+        "GUIDE": ("", ""),
+    }
+
+
 def test_final_formatter_validation_preserves_original_on_unfixable_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     path = tmp_path / "CHANGELOG.md"
     path.write_bytes(b"# Changelog\r\n\r\n- Existing note\r\n")

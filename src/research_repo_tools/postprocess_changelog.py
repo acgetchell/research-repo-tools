@@ -1279,17 +1279,12 @@ def _nest_subsection_body(body: list[str]) -> list[str]:
     return nested
 
 
-def _number_navigable_headings(lines: list[str], repeated: set[int]) -> None:
-    """Keep real heading targets in documents with local fragment navigation.
-
-    Use the original document order for suffixes, including headings outside
-    the repeated category and collisions with pre-existing numbered titles.
-    """
+def heading_anchors(text: str) -> Iterator[tuple[int, int, str, int]]:
+    """Yield each heading's source line, level, document anchor and duplicate suffix."""
     from markdown_it import MarkdownIt
 
-    tokens = MarkdownIt("commonmark").parse("\n".join(lines))
+    tokens = MarkdownIt("commonmark").parse(text)
     used: set[str] = set()
-    siblings: set[str] = set()
     for position, heading in enumerate(tokens):
         if heading.type != "heading_open" or heading.map is None:
             continue
@@ -1302,11 +1297,20 @@ def _number_navigable_headings(lines: list[str], repeated: set[int]) -> None:
             suffix += 1
             anchor = f"{base}-{suffix}"
         used.add(anchor)
-        level = int(heading.tag[1:])
+        yield heading.map[0], int(heading.tag[1:]), anchor, suffix
+
+
+def _number_navigable_headings(lines: list[str], repeated: set[int]) -> None:
+    """Keep real heading targets in documents with local fragment navigation.
+
+    Use the original document order for suffixes, including headings outside
+    the repeated category and collisions with pre-existing numbered titles.
+    """
+    siblings: set[str] = set()
+    for index, level, _, suffix in heading_anchors("\n".join(lines)):
         if level < 4:
             siblings.clear()
         elif level == 4:
-            index = heading.map[0]
             if (source := _ATX_HEADING_RE.match(lines[index])) is None:
                 continue
             title = source["title"].strip()

@@ -3,7 +3,7 @@
 import os
 import posixpath
 import re
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -14,6 +14,7 @@ from research_repo_tools.postprocess_changelog import (
     _backtick_span_end,
     _balanced_delimiter_end,
     _reflow_line,
+    heading_anchors,
 )
 from research_repo_tools.text_lines import _physical_lines
 
@@ -210,34 +211,38 @@ def referenced_labels(text: str, available: Collection[str]) -> set[str]:
     return used
 
 
-def relocate_destination(value: str, prefix: str) -> str:
+def heading_documents(preamble: str, filename: str) -> dict[str, str]:
+    """Map the introduction's heading fragments to the document that retains them."""
+    return {anchor: filename for _, _, anchor, _ in heading_anchors(preamble)}
+
+
+def relocate_destination(value: str, prefix: str, *, fragment_documents: Mapping[str, str] | None = None) -> str:
     """Rebase a document-relative Markdown destination while preserving query and fragment."""
+    if value.startswith("#") and fragment_documents is not None and (source := fragment_documents.get(unquote(value[1:]))) is not None:
+        return posixpath.join(prefix, source) + value
     if not value or value.startswith(("/", "#", "?")) or re.match(r"[A-Za-z][A-Za-z0-9+.-]*:", value):
         return value
     path, *suffix = re.split(r"(?=[?#])", value, maxsplit=1)
     return posixpath.normpath(posixpath.join(prefix, path)) + "".join(suffix)
 
 
-def relocate_links(text: str, prefix: str) -> str:
+def relocate_links(text: str, prefix: str, *, fragment_documents: Mapping[str, str] | None = None) -> str:
     """Rebase relative inline/image/reference destinations, keeping code opaque.
 
-    Absolute URLs, site-root paths and fragment-only links retain their meaning.
+    Fragments with an identified source document stay bound to that document.
     Escapes, query strings, fragments and optional link titles are preserved.
     """
 
-    return _map_link_destinations(text, lambda value: relocate_destination(value, prefix))
+    return _map_link_destinations(text, lambda value: relocate_destination(value, prefix, fragment_documents=fragment_documents))
 
 
 def existing_archive_link_targets(text: str, source: Path) -> set[str]:
     """Identify real targets reached through a not-yet-created archive directory."""
-    from markdown_it.common.utils import unescapeAll
-
     targets: set[str] = set()
 
     def record(value: str) -> str:
         if value.startswith("../"):
-            destination = unescapeAll(value)
-            relative = unquote(re.split(r"[?#]", destination, maxsplit=1)[0])
+            relative = unquote(re.split(r"[?#]", value, maxsplit=1)[0])
             parent = source.parent
             while relative.startswith("../") and not parent.is_dir():
                 parent = parent.parent
@@ -256,14 +261,30 @@ def existing_archive_link_targets(text: str, source: Path) -> set[str]:
 
 
 def _map_link_destinations(text: str, destination: Callable[[str], str]) -> str:
+    from html import escape
+
+    from markdown_it.common.normalize_url import normalizeLink
+    from markdown_it.helpers import parseLinkDestination
+
     def target(value: str) -> str:
-        if value.startswith("<"):
-            end = value.find(">")
-            return "<" + destination(value[1:end]) + value[end:] if end >= 0 else value
-        # The outer link delimiter has already been balanced. Spaces after
-        # the destination introduce an optional title, not part of its path.
-        match = re.match(r"(?:\\.|[^\s])+", value)
-        return destination(match[0]) + value[match.end() :] if match else value
+        start = len(value) - len(value.lstrip(" \t"))
+        parsed = parseLinkDestination(value, start, len(value))
+        if not parsed.ok:
+            return value
+        href = normalizeLink(parsed.str)
+        moved = destination(href)
+        if moved == href:
+            return value
+        # Preserve the original escaping and angle delimiters whenever prepending
+        # the path still spells the intended destination.
+        angle = value.startswith("<", start)
+        raw = value[start + 1 : parsed.pos - 1] if angle else value[start : parsed.pos]
+        spelling = moved.removesuffix(href) + raw if href and moved.endswith(href) else destination(raw)
+        replacement = f"<{spelling}>" if angle else spelling
+        check = parseLinkDestination(replacement, 0, len(replacement))
+        if not check.ok or check.pos != len(replacement) or normalizeLink(check.str) != moved:
+            replacement = "<" + escape(moved, quote=False).replace("\\", "&#92;") + ">"
+        return value[:start] + replacement + value[parsed.pos :]
 
     # CommonMark block parsing distinguishes nested/continued list content
     # from indented code. Its line maps count physical CR, LF and CRLF only.
@@ -282,7 +303,7 @@ def _map_link_destinations(text: str, destination: Callable[[str], str]) -> str:
         _, separator, rest = lines[row].partition(label_lines[-1] + "]:")
         if not separator:
             raise ValueError("cannot locate the Markdown reference destination")
-        if rest.strip():
+        if rest.strip(" \t\r\n"):
             column = len(lines[row]) - len(rest.lstrip(" \t"))
         else:
             row += 1
