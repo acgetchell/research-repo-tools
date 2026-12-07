@@ -5,6 +5,286 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.6] - 2026-12-07
+
+### Merged Pull Requests
+
+- Run native Criterion studies and verify split uv index markers [#342](https://github.com/acgetchell/research-repo-tools/pull/342)
+- Gate release measurements, preserve published changelogs, and validate dependency updates [#340](https://github.com/acgetchell/research-repo-tools/pull/340)
+- Bump the github-actions group with 3 updates [#339](https://github.com/acgetchell/research-repo-tools/pull/339)
+- Share verified Cargo signing and benchmark workflows [#338](https://github.com/acgetchell/research-repo-tools/pull/338)
+- Stream authenticated native wheel verification [#334](https://github.com/acgetchell/research-repo-tools/pull/334)
+- Recover original release evidence and correct Criterion calibration [#333](https://github.com/acgetchell/research-repo-tools/pull/333)
+- Verify staged benchmarks, preserve build indexes and retire OpenTelemetry pins [#331](https://github.com/acgetchell/research-repo-tools/pull/331)
+- Resume staging with a stable controller environment [#328](https://github.com/acgetchell/research-repo-tools/pull/328)
+- Qualify Criterion families and share the native adapter [#327](https://github.com/acgetchell/research-repo-tools/pull/327)
+- Calibrate Criterion protocols and preserve release acquisitions [#324](https://github.com/acgetchell/research-repo-tools/pull/324)
+- Verify individual archives and update dependency-group pins [#323](https://github.com/acgetchell/research-repo-tools/pull/323)
+
+### Added
+
+- Verify individual archives and update dependency-group pins [#323](https://github.com/acgetchell/research-repo-tools/pull/323)
+  [`25376b5`](https://github.com/acgetchell/research-repo-tools/commit/25376b52f8f0bf83b5c470fb0d266ba31a7d1ad9)
+  Closes [#320](https://github.com/acgetchell/research-repo-tools/issues/320).
+
+#### feat(deps): verify individual archives and update dependency-group pins
+
+- Add `deps verify-artifact` to check a wheel, sdist, or Rust crate
+  against its lockfile and registry without running package code.
+- Verify installed Python files against a compatible published wheel
+  or, for configured source builds, the wheel recorded in the build receipt.
+- Update exact registry pins across the main project's dependency groups in one resolution. Advance matching build-backend pins alongside the build group and
+  preserve explicit local versions.
+- Reconcile the project uv pin when an external package manager has
+  already upgraded uv.
+
+---
+
+- Qualify Criterion families and share the native adapter [#327](https://github.com/acgetchell/research-repo-tools/pull/327)
+  [`f3ac965`](https://github.com/acgetchell/research-repo-tools/commit/f3ac96536ace83e972ac96297f9a3c33c76d51e3)
+- Share verified Cargo signing and benchmark workflows [#338](https://github.com/acgetchell/research-repo-tools/pull/338)
+  [`ef4b25b`](https://github.com/acgetchell/research-repo-tools/commit/ef4b25b481a6f8412512df4bf4c576143f78a626)
+
+#### feat(release): share verified Cargo signing and benchmark workflows
+
+  Select the exact consumer uv for release recipes and hand off a minimal verified runtime to credentialed jobs. Ship the Cargo CI signer, draft writer, and
+  staged benchmark verifier with installed consumer tests.
+
+#### fix(release): authenticate ref-qualified workflow run paths
+
+  Accept the expected branch or tag suffix while retaining a canonical workflow path in signed evidence. Exercise the producer, signer, staged verifier and
+  runtime rejection paths in installed-consumer tests.
+
+#### fix(release): preserve verified runtime and handoff identities
+
+  Select the active locked index and the recorded interpreter variant. Canonicalize equivalent main-run paths during promotion, preserve receipt compatibility
+  and partial-write errors, and report failed producer checks.
+
+#### fix: preserve the selected Justfile across release recipes
+
+#### fix(release): preserve native launcher arguments and isolate signing outputs
+
+#### test(release): observe native uv commands in installed consumer fixtures
+
+#### fix(release): honor native policy selection throughout draft preparation
+
+#### docs(release): explain staged benchmark trust and artifact visibility
+
+#### fix(release): reject malformed uv declarations and moved tag refs early
+
+#### fix(release): protect checkout inputs and support offline Python launchers
+
+#### fix(release): validate hosted dispatch inputs and reserve draft recovery time
+
+#### docs(test): identify release workflow shell prerequisites
+
+#### test(release): diagnose missing workflow tools and verify symlink rejection
+
+#### test(windows): find Git Bash independently of unrelated shell entries
+
+#### test(release): exercise the producer digest and retained dispatch receipt
+
+### Changed
+
+- Calibrate Criterion protocols and preserve release acquisitions [#324](https://github.com/acgetchell/research-repo-tools/pull/324)
+  [`4f9625c`](https://github.com/acgetchell/research-repo-tools/commit/4f9625ce80f112eef5a8b3c10f2d0e7957e81d65)
+
+#### feat(performance): calibrate Criterion protocols with independent trials
+
+  Compare false alarms and slowdown detection across protocols and workload families, retain raw sessions, and resume interrupted studies. Share the release
+  acquisition owner across preparation, capture, and acceptance.
+
+  Verify source-build receipts in multi-project Python consumers and stream retained evidence during supplier adoption.
+
+#### test(performance): isolate release acquisition recovery fixtures
+
+  Create the checkpoint parent in the calibration walkthrough and exercise the default owner independently of operator shell settings.
+
+#### fix(performance): stop calibration workloads on timeout
+
+  Run consumer controls and measurements in a separate POSIX process group or a Windows job so a timed-out subprocess cannot contaminate a resumed session.
+
+#### fix(performance): verify effective Criterion settings before scoring
+
+  Require the measured harness to identify its applied group settings, retain those settings with each arm, and verify them again on replay. Reject
+  unrepresentable durations and confidence levels before starting a study.
+
+#### fix: reap calibration workloads and verify virtualenv version claims
+
+#### fix(performance): stop calibration workers when the supervisor disconnects
+
+#### fix: verify calibration outcomes and bind nested Python selection to its environment
+
+- fix(performance): distinguish exited workers from live cleanup groups
+
+---
+
+- Gate release measurements, preserve published changelogs, and validate dependency updates [#340](https://github.com/acgetchell/research-repo-tools/pull/340)
+  [`4baedfd`](https://github.com/acgetchell/research-repo-tools/commit/4baedfda0ab174e5d5073763315d90dda32bbffc)
+
+#### feat(release): gate measurements on correctness and preserve published notes
+
+  Track checkpoint inputs across acquisition and retries, report Python dependency pins across projects, and verify downstream development pins with
+  importlib_metadata loaded. Use the consumer workflow name in evidence recovery and migrate the toolchain to ty 1.2.
+
+#### fix(deps): retain hashes on uv build constraints during updates
+
+#### test(deps): exercise aggregate updates at the minimum uv version
+
+#### fix(release): verify retained correctness on promotion and preserve linked changelog history
+
+#### test: cover archived introductions and unpinned audit exports
+
+#### fix: preserve publication checks and safe dependency diagnostics
+
+#### fix: retain release boundaries and track Cargo build scripts
+
+#### test: load the shared Git fixture in isolated changelog checks
+
+#### fix: preserve linked changelog images and clarify acquisition recovery
+
+#### fix: preserve multiline references when rotating published notes
+
+#### fix: retain changelog navigation and legacy note references
+
+#### refactor: share dependency and changelog parsing across workflows
+
+#### fix: preserve rendered changelog references and honor inherited uv policy
+
+#### fix: retain destination semantics when archiving changelog links
+
+#### fix: retain exact Git subdirectories through dependency updates and promotion
+
+#### fix: verify changelog reference meaning before splitting release history
+
+#### fix: preserve container depth for legacy Markdown references
+
+- fix: retain reference links used only in an archive introduction
+
+---
+
+- Run native Criterion studies and verify split uv index markers [#342](https://github.com/acgetchell/research-repo-tools/pull/342)
+  [`af11da7`](https://github.com/acgetchell/research-repo-tools/commit/af11da7d9229b7d87a6f9c39e2f5409d130ea1b8)
+
+#### feat(performance): run native Criterion studies and verify split uv markers
+
+  Build calibrated Cargo targets and resume declared benchmark series. Accept equivalent marker unions while verifying locked Python index sources. Consolidate
+  shared subprocess, virtual environment, and consumer test code.
+
+#### fix(performance): preserve Visual Studio discovery for Cargo calibration
+
+  Keep the Windows installation paths needed to find the MSVC linker in isolated Cargo builds. Exercise native result handling, build cleanup, readiness
+  timeouts, uv marker limits, and project-local Semgrep setup.
+
+### Fixed
+
+- Resume staging with a stable controller environment [#328](https://github.com/acgetchell/research-repo-tools/pull/328)
+  [`3be171b`](https://github.com/acgetchell/research-repo-tools/commit/3be171ba49118f84474f1bc2861e000bc075d18c)
+
+  Keep the locked controller at a checkout-specific path across staging retries. Document recovery of partial v0.3.5 journals and verify reuse of the original
+  asset IDs across processes.
+
+  Include the pending regression tests for source builds, resolver inputs, calibration sessions and release acquisitions.
+
+- Verify staged benchmarks, preserve build indexes and retire OpenTelemetry pins [#331](https://github.com/acgetchell/research-repo-tools/pull/331)
+  [`07eb914`](https://github.com/acgetchell/research-repo-tools/commit/07eb9141c87a27938530a7a98b5995ce71b6ac30)
+
+#### fix(release): require benchmark verification before publishing a draft
+
+#### test(release): cover verifier recovery and publication rejection paths
+
+#### fix(release): preserve dangling benchmark receipt claims
+
+#### fix(deps): preserve verified index mappings during build-tool export
+
+#### test(release): make benchmark failure assertions portable and specific
+
+#### fix(release): bind verifier policy to the released commit and align source builds
+
+#### fix(release): use the same committed policy for benchmark staging and dispatch
+
+#### fix(release): preserve committed workflow selection through registry handoff
+
+#### test(release): model committed policies in synthetic publication checkouts
+
+#### fix(semgrep): retire shared OpenTelemetry pins with Semgrep 1.188.0
+
+- test(semgrep): isolate trace export from caller telemetry settings
+
+---
+
+- Recover original release evidence and correct Criterion calibration [#333](https://github.com/acgetchell/research-repo-tools/pull/333)
+  [`344e08c`](https://github.com/acgetchell/research-repo-tools/commit/344e08ccea4c123f5ae261e0bb8640cfbd39f28e)
+
+#### fix(release): recover original release evidence and correct calibration boundaries
+
+#### fix(release): authenticate captured draft targets during recovery
+
+#### fix(release): recheck local recovery evidence immediately before retention
+
+#### test(release): run installed registry and GitHub workflow suites separately
+
+- test(performance): bound installed acquisition and publication suites independently
+
+---
+
+- Stream authenticated native wheel verification [#334](https://github.com/acgetchell/research-repo-tools/pull/334)
+  [`7f664c0`](https://github.com/acgetchell/research-repo-tools/commit/7f664c0c9dad055f8d746161375b47a0eba6b243)
+
+#### fix(deps): stream and bound authenticated native wheel verification
+
+#### fix(deps): preserve native deadlines and scope metadata lookup
+
+#### fix(deps): validate installed record fields and bound legacy metadata discovery
+
+#### fix(deps): bound runtime package discovery and accept HTTP length whitespace
+
+#### fix(deps): discover selected identities once per observation phase
+
+#### fix(deps): enforce deadlines between relocated file reads
+
+#### fix(deps): preflight launcher-prefixed runtime ZIP indexes
+
+#### fix(deps): resume truncated wheel downloads and retry registry reads
+
+#### fix(deps): verify live file identities and diagnose short ZIP reads
+
+#### fix(deps): snapshot runtime indexes and preserve native file spelling
+
+#### fix(deps): propagate runtime ZIP read failures through final metadata checks
+
+#### fix(deps): inspect bounded runtime ZIP subdirectories
+
+#### fix(deps): preserve installed link names and check the final archive read
+
+#### fix(deps): verify embedded launchers and bound each freshness pass
+
+#### fix(deps): recheck installed ownership and count only HTTP body bytes
+
+### Maintenance
+
+- Bump the github-actions group with 3 updates [#339](https://github.com/acgetchell/research-repo-tools/pull/339)
+  [`a1bd32c`](https://github.com/acgetchell/research-repo-tools/commit/a1bd32caa78fb3f03f8b15c6c8dbdd667ea09d5e)
+
+  Bumps the github-actions group with 3 updates: [github/codeql-action/init](https://github.com/github/codeql-action),
+  [github/codeql-action/analyze](https://github.com/github/codeql-action) and [github/codeql-action/upload-sarif](https://github.com/github/codeql-action).
+
+  Updates `github/codeql-action/init` from 4.39.4 to 4.39.5
+
+  - [Release notes](https://github.com/github/codeql-action/releases)
+  - [Changelog](https://github.com/github/codeql-action/blob/main/CHANGELOG.md)
+  - [Commits](https://github.com/github/codeql-action/compare/1bd86f2fdb4b86187fa4059f16f31a3202acc9ea...915412ff23e8b7659517e607487dbeae018f2934)
+
+  Updates `github/codeql-action/analyze` from 4.39.4 to 4.39.5
+  - [Release notes](https://github.com/github/codeql-action/releases)
+  - [Changelog](https://github.com/github/codeql-action/blob/main/CHANGELOG.md)
+  - [Commits](https://github.com/github/codeql-action/compare/1bd86f2fdb4b86187fa4059f16f31a3202acc9ea...915412ff23e8b7659517e607487dbeae018f2934)
+
+  Updates `github/codeql-action/upload-sarif` from 4.39.4 to 4.39.5
+  - [Release notes](https://github.com/github/codeql-action/releases)
+  - [Changelog](https://github.com/github/codeql-action/blob/main/CHANGELOG.md)
+  - [Commits](https://github.com/github/codeql-action/compare/1bd86f2fdb4b86187fa4059f16f31a3202acc9ea...915412ff23e8b7659517e607487dbeae018f2934)
+
 ## [0.3.5] - 2026-12-01
 
 ### Merged Pull Requests
@@ -450,6 +730,7 @@ Older releases are archived by minor series:
 - [0.2.x](docs/archives/changelog/0.2.md)
 - [0.1.x](docs/archives/changelog/0.1.md)
 
+[0.3.6]: https://github.com/acgetchell/research-repo-tools/compare/v0.3.5...v0.3.6
 [0.3.5]: https://github.com/acgetchell/research-repo-tools/compare/v0.3.4...v0.3.5
 [0.3.4]: https://github.com/acgetchell/research-repo-tools/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/acgetchell/research-repo-tools/compare/v0.3.2...v0.3.3
