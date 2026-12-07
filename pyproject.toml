@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "research-repo-tools"
-version = "0.3.5"
+version = "0.3.6"
 description = "Shared maintenance and validation for research software repositories"
 readme = "README.md"
 requires-python = ">=3.15"
@@ -36,7 +36,7 @@ build = [
     "cython==3.3.2",
     "hatchling==1.33.0",
     "requests==2.34.2",
-    "semver==3.2.0",
+    "semver==3.2.1",
     "setuptools==84.2.1",
     "wheel==0.48.0",
 ]
