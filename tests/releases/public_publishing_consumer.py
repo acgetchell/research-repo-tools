@@ -975,7 +975,7 @@ class TestPublishingConsumer(unittest.TestCase):
                         self.assertIn(b"Rerun all jobs of the original dispatch", result.stderr)
 
     def test_installed_resources_and_bounded_dependency_policy(self):
-        for name in ["RELEASING.md", "publish-crates.yml", "publish-python.yml", "publishing.toml"]:
+        for name in ["RECOVERING_RELEASES.md", "RELEASING.md", "publish-crates.yml", "publish-python.yml", "publishing.toml"]:
             rendered = changelog.template(name, owner="example", repository="project")
             self.assertNotIn("__OWNER__", rendered)
             self.assertTrue(rendered.strip())
