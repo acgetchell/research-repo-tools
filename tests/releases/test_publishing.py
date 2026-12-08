@@ -481,57 +481,68 @@ def test_common_release_recipes_and_guides_share_argument_contracts(tmp_path):
         return [line for line in text.splitlines() if line.startswith("just ")]
 
     common = commands(changelog.template("RELEASING.md"))
-    cargo_steps = [
+    consumer_steps = [
+        "just release-cargo-fetch",
         "just test-all --reuse",
         "just test-slow",
-        "just performance-release &&",
-        "just performance-readme --preview &&",
+        "just performance-release",
+        "just performance-readme --preview",
         "just performance-readme",
-        "just release-preflight &&",
+        "just release-preflight",
         "just publish-check",
+        'just release-benchmarks "$TAG"',
     ]
-    assert [command for command in common if command in cargo_steps] == cargo_steps
-    for command in cargo_steps:
+    assert [command for command in common if command in consumer_steps] == consumer_steps
+    for command in consumer_steps:
         assert command.split()[1] in packaged.recipes
-    common = [command.removesuffix(" &&") for command in common if command not in cargo_steps]
-    shared_recipes = {command.split()[1] for command in common}
+    stage = common.index("just release-stage")
+    assert common[stage : stage + 3] == ["just release-stage", 'just release-benchmarks "$TAG"', 'just release-inspect "$TAG"']
+    # RRT has no release benchmark workflow. Both guides use the same
+    # arguments and workflow order for every shared recipe.
     documented = commands((root / "docs/RELEASING.md").read_text(encoding="utf-8"))
-    shared = [command.removesuffix(" &&") for command in documented if command.split()[1] in shared_recipes]
-    # Package-specific setup and checks may extend the guide, but shared recipe
-    # arguments and workflow order must agree.
-    # Read-only notes may be repeated.
-    assert set(shared) == set(common)
-    assert [command for command in shared if not command.startswith("just release-notes ")] == [
-        command for command in common if not command.startswith("just release-notes ")
-    ]
+    assert documented == [command for command in common if command not in consumer_steps]
+    for command in documented:
+        assert command.split()[1] in maintained.recipes and command.split()[1] in packaged.recipes
 
 
-def test_release_guides_link_each_step_and_chain_staging(tmp_path):
-    from research_repo_tools.process import get_safe_executable
+@pytest.mark.parametrize("directory", ["docs", "src/research_repo_tools/templates"])
+def test_release_guides_link_numbered_steps_to_recovery_and_back(directory):
     from research_repo_tools.release_tags import _heading_to_anchor
 
-    root = Path(__file__).resolve().parents[2]
-    chain = 'just release-stage && just release-benchmarks "$TAG"'
-    for directory in (root / "docs", root / "src/research_repo_tools/templates"):
-        guides = {name: (directory / name).read_text(encoding="utf-8") for name in ("RELEASING.md", "RECOVERING_RELEASES.md")}
-        for name, guide in guides.items():
-            prose = re.sub(r"^```[^\n]*\n.*?^```", "", guide, flags=re.MULTILINE | re.DOTALL)
-            for target, fragment in re.findall(r"\]\((RELEASING\.md|RECOVERING_RELEASES\.md|)#([^)]+)\)", prose):
-                headings = re.findall(r"^#{1,6} (.+)$", guides[target or name], re.MULTILINE)
-                assert fragment in {_heading_to_anchor(heading) for heading in headings}, (name, target, fragment)
-        assert chain in guides["RELEASING.md"] and chain in guides["RECOVERING_RELEASES.md"]
+    root = Path(__file__).resolve().parents[2] / directory
+    sections = {}
+    steps = []
+    for name in ("RELEASING.md", "RECOVERING_RELEASES.md"):
+        guide = (root / name).read_text(encoding="utf-8")
+        prose = re.sub(r"^```[^\n]*\n.*?^```", "", guide, flags=re.MULTILINE | re.DOTALL)
+        headings = re.findall(r"^#{1,6} ([^\n]+)\n(.*?)(?=^#{1,6} |\Z)", prose, flags=re.MULTILINE | re.DOTALL)
+        sections[name] = {_heading_to_anchor(title): body for title, body in headings}
+        if name == "RELEASING.md":
+            steps = re.findall(r"^### (\d+)\.(\d+) (.+)$", prose, flags=re.MULTILINE)
+            git_steps = [line for line in guide.splitlines() if line.startswith("git ")]
+            stage = next(i for i, line in enumerate(git_steps) if line.startswith("git add -- "))
+            assert "git --no-pager status --short --untracked-files=all" in git_steps[:stage]
+            assert git_steps[stage + 1 : stage + 4] == [
+                "git --no-pager diff --cached --check",
+                "git --no-pager diff --cached",
+                'git commit -m "chore(release): prepare $TAG"',
+            ]
 
-    shell = get_safe_executable("sh")
-    for status, expected in ((1, ["release-stage"]), (0, ["release-stage", "release-benchmarks v1.2.3"])):
-        result = subprocess.run(
-            [shell, "-c", f'just() {{ echo "$*"; return {status}; }}\nTAG=v1.2.3\n{chain}'],
-            cwd=tmp_path,
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-        assert result.returncode == status and result.stdout.splitlines() == expected
+    for name, headings in sections.items():
+        for body in headings.values():
+            for target, fragment in re.findall(r"\]\((RELEASING\.md|RECOVERING_RELEASES\.md|)#([^)]+)\)", body):
+                assert fragment in sections[target or name], (name, target, fragment)
+
+    release = sections["RELEASING.md"]
+    recover = sections["RECOVERING_RELEASES.md"]
+    for phase in ("1", "2"):
+        numbers = [int(number) for group, number, _ in steps if group == phase]
+        assert numbers and numbers == list(range(1, len(numbers) + 1))
+    for phase, number, title in steps:
+        anchor = _heading_to_anchor(f"{phase}.{number} {title}")
+        assert f"](#{anchor})" in release["contents"]
+        targets = re.findall(r"\]\(RECOVERING_RELEASES\.md#([^)]+)\)", release[anchor])
+        assert any(f"](RELEASING.md#{anchor})" in recover[target] for target in targets), anchor
 
 
 def test_cli_release_gate_reads_current_event_and_rejects_wrong_tag(consumer, monkeypatch):

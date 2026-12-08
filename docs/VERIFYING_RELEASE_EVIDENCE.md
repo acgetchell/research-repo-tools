@@ -13,7 +13,7 @@ the documented interfaces. Exact-release-commit evidence is the default;
 From the clean release merge commit, `just release-evidence` accepts the signed push-to-main selection before tagging.
 The shipped recipe runs the reviewed, locked tooling group in an external isolated environment. Keep the entire printed commit directory
 with its ZIPs, selection, and acceptance. The tag gate checks the original run and signatures again using those ZIPs.
-[Pre-tag acceptance and recovery](RELEASING.md#2-accept-the-evidence-and-push-the-annotated-tag)
+[Pre-tag acceptance and recovery](RELEASING.md#23-accept-the-release-evidence)
 
 For Cargo archives, `release evidence verify --expected SELECTION --retain-crate DIRECTORY` retains the authenticated original crate for staging.
 Use `release evidence candidate --required-checks` to require the publishing policy's hosted checks before accepting the measurement and native selection.
