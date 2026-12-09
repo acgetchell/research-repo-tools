@@ -3,8 +3,9 @@
 import json
 import re
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, overload
 
 from research_repo_tools.common_measurement import DiscoveredSeries, _validate_phase_sample
 from research_repo_tools.complete_runs import (
@@ -26,7 +27,7 @@ from research_repo_tools.release_pairs import FirstRelease, ReleasePair
 from research_repo_tools.source_exports import validate_source_record
 from research_repo_tools.suite_measurement import AcquisitionSuite, SuiteMeasurementPlan, _comparison_fields, parse_suite_plan
 
-__all__ = ["FIRST_RELEASE_RUN_SCHEMA", "SUITE_RUN_SCHEMA", "SuiteRun", "comparison_incompatibilities", "parse_suite_run"]
+__all__ = ["FIRST_RELEASE_RUN_SCHEMA", "SUITE_RUN_SCHEMA", "SuiteRun", "SuiteRunMode", "comparison_incompatibilities", "parse_suite_run"]
 
 FIRST_RELEASE_RUN_SCHEMA = RUN_SCHEMA_V6
 SUITE_RUN_SCHEMA = "research-repo-tools/complete-run/v4"
@@ -125,27 +126,79 @@ class SeriesView:
     rows: tuple[tuple[str, str], ...]
 
 
-@dataclass(frozen=True, slots=True)
+class SuiteRunMode(StrEnum):
+    """The acquisition mode recorded by a retained suite-run schema."""
+
+    PAIRED = SUITE_RUN_SCHEMA
+    FIRST_RELEASE = FIRST_RELEASE_RUN_SCHEMA
+    SERIES_BASELINE = RUN_SCHEMA_V7
+
+
+type _Units = tuple[dict[str, Any], ...]
+type _Observations = tuple[tuple[str, str, CompleteSample, Provenance], ...]
+
+
+@dataclass(frozen=True, slots=True, init=False)
 class SuiteRun:
-    """Authoritative units plus derived presentation views; no synthetic samples."""
+    """Authoritative units and their derived observations in one release mode."""
 
     plan: SuiteMeasurementPlan
-    units: tuple[dict[str, Any], ...]
-    observations: tuple[tuple[str, str, CompleteSample, Provenance], ...]
-    first_release: bool = False
-    series_baseline: bool = False
+    units: _Units
+    observations: _Observations
+    mode: SuiteRunMode
+
+    @overload
+    def __init__(self, plan: SuiteMeasurementPlan, units: _Units, observations: _Observations, *, mode: SuiteRunMode) -> None: ...
+    @overload
+    def __init__(
+        self, plan: SuiteMeasurementPlan, units: _Units, observations: _Observations, first_release: bool = False, series_baseline: Literal[False] = False
+    ) -> None: ...
+    @overload
+    def __init__(
+        self, plan: SuiteMeasurementPlan, units: _Units, observations: _Observations, first_release: Literal[False] = False, series_baseline: bool = False
+    ) -> None: ...
+
+    def __init__(
+        self,
+        plan: SuiteMeasurementPlan,
+        units: _Units,
+        observations: _Observations,
+        first_release: bool = False,
+        series_baseline: bool = False,
+        *,
+        mode: SuiteRunMode | None = None,
+    ) -> None:
+        if type(first_release) is not bool or type(series_baseline) is not bool:
+            raise TypeError("release mode flags must be booleans")
+        if first_release and series_baseline or mode is not None and (first_release or series_baseline):
+            raise ValueError("choose one suite run mode")
+        if mode is None:
+            mode = SuiteRunMode.FIRST_RELEASE if first_release else SuiteRunMode.SERIES_BASELINE if series_baseline else SuiteRunMode.PAIRED
+        mode = SuiteRunMode(mode)
+        if mode is not SuiteRunMode.PAIRED and (mode is SuiteRunMode.SERIES_BASELINE) != (plan.benchmark_series is not None):
+            raise ValueError("current-only evidence differs from declared series mode")
+        object.__setattr__(self, "mode", mode)
+        object.__setattr__(self, "plan", plan)
+        object.__setattr__(self, "units", units)
+        object.__setattr__(self, "observations", observations)
+
+    @property
+    def first_release(self) -> bool:
+        return self.mode is SuiteRunMode.FIRST_RELEASE
+
+    @property
+    def series_baseline(self) -> bool:
+        return self.mode is SuiteRunMode.SERIES_BASELINE
 
     @property
     def current_only(self) -> bool:
         """Return whether the acquisition has no baseline phase."""
-        return self.first_release or self.series_baseline
+        return self.mode is not SuiteRunMode.PAIRED
 
     @property
     def schema(self) -> str:
         """Return the retained evidence schema for the run's release mode."""
-        if self.series_baseline:
-            return RUN_SCHEMA_V7
-        return FIRST_RELEASE_RUN_SCHEMA if self.first_release else SUITE_RUN_SCHEMA
+        return self.mode.value
 
     @property
     def harness_mode(self) -> str:
@@ -200,14 +253,16 @@ class SuiteRun:
 
 def parse_suite_run(evidence: Evidence) -> SuiteRun:
     """Validate suite-run evidence against the declared units and release mode."""
-    first = evidence.payload_schema in {FIRST_RELEASE_RUN_SCHEMA, RUN_SCHEMA_V7}
-    if evidence.payload_schema not in {SUITE_RUN_SCHEMA, FIRST_RELEASE_RUN_SCHEMA, RUN_SCHEMA_V7}:
-        raise ValueError("requires suite-run evidence")
+    try:
+        mode = SuiteRunMode(evidence.payload_schema)
+    except ValueError as error:
+        raise ValueError("requires suite-run evidence") from error
+    first = mode is not SuiteRunMode.PAIRED
     raw = _object(_load_json(evidence.payload, "suite run"), "suite run", {"schema", "declaration", "units", "reused"})
     if raw["schema"] != evidence.payload_schema or not isinstance(raw["units"], list):
         raise ValueError("invalid suite run schema/units")
     plan = parse_suite_plan(_object(raw["declaration"], "suite declaration"))
-    if first and (evidence.payload_schema == RUN_SCHEMA_V7) != (plan.benchmark_series is not None):
+    if first and (mode is SuiteRunMode.SERIES_BASELINE) != (plan.benchmark_series is not None):
         raise ValueError("current-only evidence differs from declared series mode")
     if plan.schedule is not None:
         raise ValueError("scheduled declarations require complete-run v5 receipts")
@@ -275,13 +330,7 @@ def parse_suite_run(evidence: Evidence) -> SuiteRun:
         predecessor = None if first else (releases["baseline"], sources["baseline"].revision)
         if history.predecessor != predecessor:
             raise ValueError("retained series predecessor differs")
-    return SuiteRun(
-        plan,
-        units,
-        tuple(observations),
-        first_release=evidence.payload_schema == FIRST_RELEASE_RUN_SCHEMA,
-        series_baseline=evidence.payload_schema == RUN_SCHEMA_V7,
-    )
+    return SuiteRun(plan, units, tuple(observations), mode=mode)
 
 
 def comparison_incompatibilities(evidence: Evidence, numerator: tuple[str, str], denominator: tuple[str, str]) -> tuple[str, ...]:

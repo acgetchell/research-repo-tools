@@ -255,7 +255,7 @@ The supported names in `complete_runs` are:
 | `RUN_SCHEMA_V6` | `research-repo-tools/complete-run/v6` for a first-release acquisition with current-only suite observations |
 | `RUN_SCHEMA_V7` | `research-repo-tools/complete-run/v7` for the initial acquisition of a declared benchmark series, with current-only observations and the published-history selection |
 | `CompleteCase(storage_path, benchmark, estimates, sample, *, raw_files=())` | Portable relative path plus original immutable bytes for Criterion's three core JSON files and optional `(filename, bytes)` pairs |
-| `CompletePolicy(expected, sample_count=100, statistics=("mean", "median"), confidence_level=0.95, unit="ns", *, sample_counts=())` | Exact unique semantic IDs; select uniform counts or exhaustive immutable ID/count pairs with `sample_count=None` |
+| `CompletePolicy(expected, *, sampling=UniformCount(100))` | Exact unique semantic IDs with a uniform count or exhaustive `PerCaseCounts` assignments. Also accepts the existing count, statistics, confidence and unit arguments. |
 | `CompleteRun(phases, series, compatible=("harness_sha256",), *, schema=RUN_SCHEMA, harness_mode="common")` | Exactly baseline/current complete samples, named views and required provenance selection; defaults to v1, with v2 for independent phase counts and v3 for independent acquisition |
 | `CompleteSample(policy, cases)` | Immutable sorted cases validated against the complete policy |
 | `RunSeries(name, phase, rows)` | Unique display labels mapped to full IDs in one recorded phase |
@@ -280,12 +280,11 @@ is inferred. Consumers own those scientific assertions.
 For example, a consumer's exact policy can preserve 10 and 100 original samples:
 
 ```python
-from research_repo_tools.complete_runs import CompletePolicy
+from research_repo_tools.complete_runs import CompletePolicy, PerCaseCounts
 
 policy = CompletePolicy(
     ("geometry / expensive", "geometry / ordinary"),
-    sample_count=None,
-    sample_counts=(("geometry / expensive", 10), ("geometry / ordinary", 100)),
+    sampling=PerCaseCounts((("geometry / expensive", 10), ("geometry / ordinary", 100))),
 )
 assert policy.count_for("geometry / expensive") == 10
 ```

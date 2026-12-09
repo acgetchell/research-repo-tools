@@ -29,33 +29,32 @@ def check(root: Path, policy: Path, inputs: list[str]) -> int:
             diagnostics.append(str(error))
             continue
         for use in uses:
-            if use.action is None or use.action not in selected:
+            if use.external is None or use.external.action not in selected:
                 continue
-            present.add(use.action)
-            if use.ref is None or SHA.fullmatch(use.ref) is None:
-                diagnostics.append(f"{use.location}: {use.action}: expected a full commit SHA; found {use.ref!r}")
+            action, ref = use.external
+            present.add(action)
+            if SHA.fullmatch(ref) is None:
+                diagnostics.append(f"{use.location}: {action}: expected a full commit SHA; found {ref!r}")
                 continue
             try:
                 tag = version_comment(use, text)[2]
                 if TAG.fullmatch(tag) is None:
-                    raise ValueError(f"{use.location}: {use.action}: invalid stable version comment {tag!r}")
+                    raise ValueError(f"{use.location}: {action}: invalid stable version comment {tag!r}")
             except ValueError as error:
                 diagnostics.append(str(error))
                 continue
-            target = declaration.targets.get(use.action)
+            target = declaration.targets.get(action)
             if target is not None and target != "latest" and target != tag:
-                diagnostics.append(f"{use.location}: {use.action}: version comment {tag!r} does not match explicit policy tag {target!r} in {policy}")
-            sha = use.ref.lower()
-            if use.action in declaration.reviewed_commits and declaration.reviewed_commits[use.action] != sha:
-                diagnostics.append(f"{use.location}: {use.action}@{sha} # {tag} differs from the reviewed release in {policy}")
-            if use.action in pins:
-                expected_sha, expected_tag, first = pins[use.action]
+                diagnostics.append(f"{use.location}: {action}: version comment {tag!r} does not match explicit policy tag {target!r} in {policy}")
+            sha = ref.lower()
+            if action in declaration.reviewed_commits and declaration.reviewed_commits[action] != sha:
+                diagnostics.append(f"{use.location}: {action}@{sha} # {tag} differs from the reviewed release in {policy}")
+            if action in pins:
+                expected_sha, expected_tag, first = pins[action]
                 if (sha, tag) != (expected_sha, expected_tag):
-                    diagnostics.append(
-                        f"{use.location}: inconsistent {use.action}@{sha} # {tag}; {first.location} has {use.action}@{expected_sha} # {expected_tag}"
-                    )
+                    diagnostics.append(f"{use.location}: inconsistent {action}@{sha} # {tag}; {first.location} has {action}@{expected_sha} # {expected_tag}")
             else:
-                pins[use.action] = sha, tag, use
+                pins[action] = sha, tag, use
     for action in sorted(selected - present):
         diagnostics.append(f"{policy}: declared identity {action!r} is absent from configured scope: {scope}")
     if diagnostics:

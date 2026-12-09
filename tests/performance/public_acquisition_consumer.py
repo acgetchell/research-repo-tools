@@ -138,6 +138,8 @@ class TestAcquisitionConsumer(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "integer 2, 3, or 4"):
                 replace(plan, schema=5)
             document = tomllib.loads((root / "measurement.toml").read_text(encoding="utf-8"))
+            with self.assertRaisesRegex(ValueError, "distinct single components"):
+                parse_plan({**document, "sample": "observed", "saved-sample": "OBSERVED"})
             with self.assertRaisesRegex(ValueError, "integer 2, 3, or 4"):
                 parse_plan({**document, "schema": 5})
             with self.assertRaisesRegex(ValueError, "requires nonempty workloads"):

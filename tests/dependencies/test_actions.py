@@ -69,7 +69,7 @@ def test_consistency_check_requires_explicit_nonempty_selection(tmp_path, capsys
 def test_step_styles(scalar, name):
     prefix = name or "      - "
     text = f"jobs:\n  check:\n    steps:\n{prefix}uses: {scalar}\n"
-    assert references(Path("example.yml"), text)[0].action == "approved/action"
+    assert references(Path("example.yml"), text)[0].external == ("approved/action", OLD)
 
 
 def test_aliases_retain_anchor_location():
@@ -85,7 +85,7 @@ def test_composite_step_styles_and_locations(scalar, named):
     prefix = "    - name: named\n      " if named else "    - "
     text = f"name: example\nruns:\n  using: composite\n  steps:\n{prefix}uses: {scalar}\n"
     (use,) = references(Path("action.yml"), text)
-    assert (use.action, use.ref, use.context) == ("approved/action", OLD, "runs.steps[0].uses")
+    assert (use.external, use.context) == (("approved/action", OLD), "runs.steps[0].uses")
     assert use.line == (6 if named else 5)
     assert text[use.start : use.end].strip() == scalar
 
@@ -100,7 +100,7 @@ def test_composite_aliases_and_non_reference_metadata():
         "    - uses: ./local\n    - uses: '$/.github/actions/setup'\n    - uses: docker://image:latest\n"
     )
     uses = references(Path("action.yml"), text)
-    assert [use.action for use in uses] == ["approved/action"] * 3 + [None] * 3
+    assert [use.external for use in uses] == [("approved/action", OLD)] * 3 + [None] * 3
     assert [use.context for use in uses] == [f"runs.steps[{index}].uses" for index in range(6)]
     assert all(use.node is uses[0].node and use.line == 6 for use in uses[:3])
 
@@ -108,7 +108,7 @@ def test_composite_aliases_and_non_reference_metadata():
 def test_same_repository_steps_and_workflow_calls_are_non_external():
     text = "jobs:\n  call:\n    uses: $/.github/workflows/check.yml\n  check:\n    steps:\n      - uses: '$/.github/actions/setup'\n"
     uses = references(Path("example.yml"), text)
-    assert [(use.context, use.action, use.ref) for use in uses] == [("jobs.call.uses", None, None), ("jobs.check.steps[0].uses", None, None)]
+    assert [(use.context, use.external) for use in uses] == [("jobs.call.uses", None), ("jobs.check.steps[0].uses", None)]
 
 
 @pytest.mark.parametrize(

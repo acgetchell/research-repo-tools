@@ -18,7 +18,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal
+from typing import Any, Literal, assert_never
 
 from research_repo_tools._archive_paths import ArchivePaths
 from research_repo_tools.evidence import deterministic_json
@@ -311,6 +311,41 @@ def _manifest(policy: EvidencePolicy, version: str, run: dict[str, Any]) -> dict
     }
 
 
+@dataclass(frozen=True, slots=True)
+class _CargoArchiveInputs:
+    archive: Path
+    tools: dict[str, str]
+
+
+@dataclass(frozen=True, slots=True)
+class _PythonDistributionInputs:
+    directory: Path
+    policy: PythonDistributionPolicy
+
+
+type _ManifestInputs = Literal["signed-source"] | _CargoArchiveInputs | _PythonDistributionInputs
+
+
+def _manifest_inputs(policy: EvidencePolicy, archive: Path | None, tools: Mapping[str, str] | None, distributions: Path | None) -> _ManifestInputs:
+    if distributions is not None and policy.guarantee != "python-distributions":
+        raise ValueError("distribution inputs require Python distribution evidence")
+    match policy.guarantee:
+        case "signed-source":
+            if archive is not None or tools is not None:
+                raise ValueError("signed source evidence does not establish Cargo archive identity")
+            return "signed-source"
+        case "python-distributions":
+            if distributions is None or archive is not None or tools is not None or policy.distributions is None:
+                raise ValueError("Python evidence requires retained distributions without Cargo archive/tools")
+            return _PythonDistributionInputs(distributions, policy.distributions)
+        case "cargo-archive":
+            if archive is None or tools is None:
+                raise ValueError("Cargo evidence requires the retained archive and producer tools")
+            return _CargoArchiveInputs(archive, _tools(tools))
+        case _:
+            assert_never(policy.guarantee)
+
+
 def create_evidence_manifest(
     policy: EvidencePolicy,
     version: str,
@@ -331,34 +366,29 @@ def create_evidence_manifest(
     Cargo gates; completed gates are required when consuming the finished run.
     """
     _version(version)
-    if distributions is not None and policy.guarantee != "python-distributions":
-        raise ValueError("distribution inputs require Python distribution evidence")
+    inputs = _manifest_inputs(policy, archive, tools, distributions)
     run = _current(policy, commit, run_id, attempt, read, completed=False)
     document = _manifest(policy, version, run)
-    if policy.guarantee == "signed-source":
-        if archive is not None or tools is not None:
-            raise ValueError("signed source evidence does not establish Cargo archive identity")
-        document["jobs"] = _jobs(policy, run, read, signing=False)
-    elif policy.guarantee == "python-distributions":
-        if distributions is None or archive is not None or tools is not None:
-            raise ValueError("Python evidence requires retained distributions without Cargo archive/tools")
-        assert policy.distributions is not None
-        document["files"] = verify_distributions(
-            distributions,
-            f"v{version}",
-            package=policy.package,
-            filenames=policy.distributions.filenames(policy.package, version),
-            max_total_bytes=policy.distributions.max_distribution_bytes,
-        )
-        document["jobs"] = _jobs(policy, run, read, signing=False)
-    else:
-        if archive is None or tools is None:
-            raise ValueError("Cargo evidence requires the retained archive and producer tools")
-        document["archive"] = {
-            "file": f"{policy.package}-{version}.crate",
-            "sha256": verify_cargo_archive(archive, policy.package, version, commit, path_in_vcs=policy.path_in_vcs),
-            "tools": _tools(tools),
-        }
+    match inputs:
+        case "signed-source":
+            document["jobs"] = _jobs(policy, run, read, signing=False)
+        case _PythonDistributionInputs(directory, distribution_policy):
+            document["files"] = verify_distributions(
+                directory,
+                f"v{version}",
+                package=policy.package,
+                filenames=distribution_policy.filenames(policy.package, version),
+                max_total_bytes=distribution_policy.max_distribution_bytes,
+            )
+            document["jobs"] = _jobs(policy, run, read, signing=False)
+        case _CargoArchiveInputs(crate, producer_tools):
+            document["archive"] = {
+                "file": f"{policy.package}-{version}.crate",
+                "sha256": verify_cargo_archive(crate, policy.package, version, commit, path_in_vcs=policy.path_in_vcs),
+                "tools": producer_tools,
+            }
+        case _:
+            assert_never(inputs)
     if _run_identity(_current(policy, commit, run_id, attempt, read, completed=False)) != document["run"]:
         raise ValueError("run identity changed while creating evidence")
     payload = deterministic_json(document)

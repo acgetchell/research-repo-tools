@@ -61,12 +61,13 @@ def check(root: Path, policy: Path, inputs: list[str]) -> int:
     diagnostics = []
     for path in workflow_paths(root, inputs):
         for use in references(path, path.read_bytes().decode("utf-8-sig")):
-            if use.action is None or use.ref is None:
+            if use.external is None:
                 continue
-            rules = [rule for rule in allowed if rule.action == use.action]
-            if not any(rule.allows(use.ref) for rule in rules):
+            action, ref = use.external
+            rules = [rule for rule in allowed if rule.action == action]
+            if not any(rule.allows(ref) for rule in rules):
                 constraint = ", ".join(f"{rule.action}@{rule.ref}" for rule in sorted(rules, key=lambda rule: rule.ref))
-                reason = f"permitted references: {constraint}" if rules else f"no approved identity {use.action!r}"
+                reason = f"permitted references: {constraint}" if rules else f"no approved identity {action!r}"
                 diagnostics.append(f"{use.location}: unapproved reference {use.node.value!r}; {reason} in {policy}")
     if diagnostics:
         raise ValueError("\n".join(diagnostics))

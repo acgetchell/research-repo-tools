@@ -157,12 +157,11 @@ def _preserve_declared_dates(text: str, dates: dict[str, str]) -> str:
             continue
         line = lines[heading.line - 1]
         declared = dates[heading.version]
-        if heading.date_span is None:
+        if heading.date_token is None:
             end = len(line.rstrip())
             lines[heading.line - 1] = line[:end] + f" - {declared}" + line[end:]
         else:
-            start, end = heading.date_span
-            lines[heading.line - 1] = line[:start] + declared + line[end:]
+            lines[heading.line - 1] = heading.date_token.replace_in(line, declared)
     return "\n".join(lines)
 
 

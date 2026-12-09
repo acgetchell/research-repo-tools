@@ -302,7 +302,7 @@ def measure_schedule(
                     observed = {name: {phase: _source_record(source) for phase, source in phases.items()} for name, phases in observations.items()}
                     if recovery.prepared is not None and deterministic_json(observed) != deterministic_json(recovery.prepared):
                         raise ValueError("checkpoint observations differ from interrupted trial preparation")
-                    if recovery.finished:
+                    if recovery.finished is not None:
                         return
                     if recovery.opened:
                         event({"kind": "abandoned", "at_ns": time.time_ns(), "reason": "recovery observed an unclosed collection segment; finish time unknown"})
@@ -334,9 +334,9 @@ def measure_schedule(
                         asserted_units=asserted_units,
                         retained_units=tuple(recovery.units),
                         on_prepared=prepared if lifecycle_enabled else None,
-                        on_event=event if lifecycle_enabled and not recovery.finished else None,
+                        on_event=event if lifecycle_enabled and recovery.finished is None else None,
                     )
-                    if lifecycle_enabled and not replay_trial(trial_events, plan, index + 1).finished:
+                    if lifecycle_enabled and replay_trial(trial_events, plan, index + 1).finished is None:
                         event({"kind": "segment-end", "at_ns": time.time_ns()})
                 except BaseException as error:
                     if lifecycle_enabled:

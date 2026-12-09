@@ -12,6 +12,7 @@ __all__ = [
     "ConsentRequired",
     "FailedReview",
     "IncompleteReview",
+    "ProviderResult",
     "ReviewApproval",
     "ReviewDenied",
     "ReviewQuote",
@@ -100,15 +101,25 @@ class ConsentRequired:
     """A provider quote with the pending-record details available for an approval decision."""
 
     quote: ReviewQuote
-    pending_path: str | None = None
-    pending_identity: str | None = None
-    repository: str | None = None
-    base: str | None = None
-    head: str | None = None
-    base_commit: str | None = None
-    content_identity: str | None = None
-    selected_paths: int | None = None
+    pending_path: str
+    pending_identity: str
+    repository: str
+    base: str | None
+    head: str
+    base_commit: str | None
+    content_identity: str
+    selected_paths: int
     branch: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.quote, ReviewQuote):
+            raise TypeError("pending consent requires a provider quote")
+        if any(not isinstance(value, str) or not value for value in (self.pending_path, self.repository, self.head)):  # ty: ignore[redundant-condition-strict]  Validate untyped constructors.
+            raise ValueError("pending consent requires its saved path, repository and head")
+        _digest(self.pending_identity, "pending review identity")
+        _digest(self.content_identity, "review content identity")
+        if type(self.selected_paths) is not int or self.selected_paths < 0:
+            raise ValueError("pending consent requires a nonnegative selected path count")
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,6 +154,7 @@ class UncertainReview:
     incomplete: IncompleteReview | None = None
 
 
+type ProviderResult = CompletedReview | ReviewQuote | FailedReview
 type ReviewResult = CompletedReview | ConsentRequired | FailedReview | ReviewDenied | UncertainReview
 
 
@@ -185,7 +197,7 @@ class AgentEvents:
                 raise ValueError("conflicting CodeRabbit terminal events")
             self.terminal = data
 
-    def finish(self, exit_code: int) -> CompletedReview | ConsentRequired | FailedReview:
+    def finish(self, exit_code: int) -> ProviderResult:
         """Classify the process exit and observed events as completed, pending consent, or failed."""
         exit_code = exit_code if exit_code >= 0 else 128 - exit_code
         if self.pending:
@@ -198,7 +210,7 @@ class AgentEvents:
         if exit_code not in (0, 1):
             return FailedReview(exit_code, "CodeRabbit failed; review is unavailable")
         if self.quote is not None:
-            return ConsentRequired(self.quote)
+            return self.quote
         data = self.terminal
         if data is None:
             return FailedReview(1, "CodeRabbit failed; review is unavailable" if exit_code else "CodeRabbit exited without a completion event")

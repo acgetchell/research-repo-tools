@@ -8,6 +8,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import EllipsisType
 from typing import Any, Literal
 
 from research_repo_tools.criterion import Estimate, Statistic, Unit, _format_estimate, _markdown_text, _positive, _statistic, _unit, parse_estimate
@@ -33,6 +34,8 @@ __all__ = [
     "CompleteRun",
     "CompleteSample",
     "RunSeries",
+    "PerCaseCounts",
+    "UniformCount",
     "collect_complete_sample",
     "parse_policy",
     "parse_run",
@@ -81,64 +84,126 @@ def _sample_count(value: object) -> int:
     return value
 
 
-def _sampling_counts(sample_count: int | None, sample_counts: tuple[tuple[str, int], ...]) -> tuple[tuple[str, int], ...]:
-    counts = []
-    for item in sample_counts:
-        if not isinstance(item, (tuple, list)) or len(item) != 2:
-            raise ValueError("sample counts require full ID/count pairs")
-        counts.append((_string(item[0], "sample count full ID"), _sample_count(item[1])))
-    if len(dict(counts)) != len(counts):
-        raise ValueError("sample count assignments must be unique")
-    if sample_count is None:
-        if not counts:
-            raise ValueError("sample counts must be nonempty when sample_count is None")
-    else:
-        _sample_count(sample_count)
-        if counts:
-            raise ValueError("choose exactly one of sample_count or sample_counts")
-    return tuple(sorted(counts))
+@dataclass(frozen=True, slots=True)
+class UniformCount:
+    """One sample count shared by every workload."""
 
+    count: int
 
-def _sample_settings(sample_count: int | None, statistics: tuple[Statistic, ...], confidence_level: float, unit: Unit) -> tuple[tuple[Statistic, ...], float]:
-    statistics = tuple(sorted(_statistic(item) for item in _names(statistics, "statistics")))
-    if sample_count is not None:
-        _sample_count(sample_count)
-    level = _positive(confidence_level, "confidence level")
-    if level >= 1:
-        raise ValueError("confidence level must lie strictly between zero and one")
-    _unit(unit)
-    return statistics, level
+    def __post_init__(self) -> None:
+        _sample_count(self.count)
 
 
 @dataclass(frozen=True, slots=True)
-class CompletePolicy:
+class PerCaseCounts:
+    """A nonempty set of unique workload IDs and their sample counts."""
+
+    assignments: tuple[tuple[str, int], ...]
+
+    def __post_init__(self) -> None:
+        counts = []
+        for item in self.assignments:
+            if not isinstance(item, (tuple, list)) or len(item) != 2:
+                raise ValueError("sample counts require full ID/count pairs")
+            counts.append((_string(item[0], "sample count full ID"), _sample_count(item[1])))
+        if not counts:
+            raise ValueError("per-case sample counts must be nonempty")
+        if len(dict(counts)) != len(counts):
+            raise ValueError("sample count assignments must be unique")
+        object.__setattr__(self, "assignments", tuple(sorted(counts)))
+
+
+type Sampling = UniformCount | PerCaseCounts
+
+
+@dataclass(frozen=True, slots=True)
+class _SampleSettings:
+    _sampling: Sampling
+    statistics: tuple[Statistic, ...]
+    confidence_level: float
+    unit: Unit
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.sampling, UniformCount | PerCaseCounts):
+            raise TypeError("sampling requires a uniform count or per-case counts")
+        statistics = tuple(sorted(_statistic(item) for item in _names(self.statistics, "statistics")))
+        level = _positive(self.confidence_level, "confidence level")
+        if level >= 1:
+            raise ValueError("confidence level must lie strictly between zero and one")
+        _unit(self.unit)
+        object.__setattr__(self, "statistics", statistics)
+        object.__setattr__(self, "confidence_level", level)
+
+    @property
+    def sampling(self) -> Sampling:
+        """Return the validated choice of uniform or per-workload counts."""
+        return self._sampling
+
+    @property
+    def sample_count(self) -> int | None:
+        return self.sampling.count if isinstance(self.sampling, UniformCount) else None
+
+    @property
+    def sample_counts(self) -> tuple[tuple[str, int], ...]:
+        return self.sampling.assignments if isinstance(self.sampling, PerCaseCounts) else ()
+
+
+def _sampling_choice(
+    sample_count: int | None | EllipsisType,
+    sample_counts: tuple[tuple[str, int], ...] | None,
+    sampling: Sampling | None,
+    original: Sampling,
+) -> Sampling:
+    if sampling is not None:
+        if sample_count is not ... or sample_counts is not None:
+            raise ValueError("choose exactly one of sampling, sample_count or sample_counts")
+        return sampling
+    # dataclasses.replace supplies the stored choice when changing a legacy keyword.
+    if sample_count is None:
+        if sample_counts is None and isinstance(original, PerCaseCounts):
+            return original
+        return PerCaseCounts(sample_counts or ())
+    if sample_count is not ...:
+        if bool(sample_counts):
+            raise ValueError("choose exactly one of sample_count or sample_counts")
+        return UniformCount(sample_count)
+    if sample_counts is not None and (sample_counts or isinstance(original, PerCaseCounts)):
+        return PerCaseCounts(sample_counts)
+    return original
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class CompletePolicy(_SampleSettings):
     """Exact inventory with either one count or exhaustive per-case assignments."""
 
     expected: tuple[str, ...]
-    sample_count: int | None = 100
-    statistics: tuple[Statistic, ...] = ("mean", "median")
-    confidence_level: float = 0.95
-    unit: Unit = "ns"
-    sample_counts: tuple[tuple[str, int], ...] = field(default=(), kw_only=True)
 
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "expected", tuple(sorted(_names(self.expected, "expected full IDs"))))
-        counts = _sampling_counts(self.sample_count, self.sample_counts)
-        if self.sample_count is None and set(dict(counts)) != set(self.expected):
-            raise ValueError(
-                f"sample count inventory differs: missing={sorted(set(self.expected) - set(dict(counts)))}, "
-                f"unexpected={sorted(set(dict(counts)) - set(self.expected))}"
-            )
-        object.__setattr__(self, "sample_counts", counts)
-        statistics, level = _sample_settings(self.sample_count, self.statistics, self.confidence_level, self.unit)
-        object.__setattr__(self, "statistics", statistics)
-        object.__setattr__(self, "confidence_level", level)
+    def __init__(
+        self,
+        expected: tuple[str, ...],
+        sample_count: int | None | EllipsisType = ...,
+        statistics: tuple[Statistic, ...] = ("mean", "median"),
+        confidence_level: float = 0.95,
+        unit: Unit = "ns",
+        *,
+        sample_counts: tuple[tuple[str, int], ...] | None = None,
+        sampling: Sampling | None = None,
+        _sampling: Sampling = UniformCount(100),
+    ) -> None:
+        expected = tuple(sorted(_names(expected, "expected full IDs")))
+        sampling = _sampling_choice(sample_count, sample_counts, sampling, _sampling)
+        if isinstance(sampling, PerCaseCounts):
+            ids = set(dict(sampling.assignments))
+            if ids != set(expected):
+                raise ValueError(f"sample count inventory differs: missing={sorted(set(expected) - ids)}, unexpected={sorted(ids - set(expected))}")
+        _SampleSettings.__init__(self, sampling, statistics, confidence_level, unit)
+        object.__setattr__(self, "expected", expected)
 
     def count_for(self, full_id: str) -> int:
         """Return the exact required count; reject IDs outside this policy."""
         if full_id not in self.expected:
             raise ValueError(f"unexpected sample count full ID: {full_id}")
-        return self.sample_count if self.sample_count is not None else dict(self.sample_counts)[full_id]
+        return self.sampling.count if isinstance(self.sampling, UniformCount) else dict(self.sampling.assignments)[full_id]
 
 
 def _policy_document(policy: CompletePolicy) -> dict[str, object]:

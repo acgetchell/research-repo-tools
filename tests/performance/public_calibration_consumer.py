@@ -281,7 +281,7 @@ class TestCalibration(unittest.TestCase):
         self.study("--report", error="missing earlier independent calibration session")
 
     def test_family_qualification_preserves_reference_evidence_and_trial_order(self):
-        from research_repo_tools.calibration_plan import parse
+        from research_repo_tools.calibration_plan import Study, parse
         from research_repo_tools.evidence import deterministic_json
 
         cases = self.plan["cases"]
@@ -290,6 +290,7 @@ class TestCalibration(unittest.TestCase):
         self.plan.update({"qualification": "family", "max-false-alarm": 0.7, "min-detection": 0.3})
         self.declare()
         study = parse((self.root / "study.toml").read_bytes())
+        assert isinstance(study, Study)
         failures = self.root / "failed-cases"
         failures.write_bytes(b"solver/b\n")
         first = self.study("--session", "reference-1")
@@ -422,6 +423,20 @@ class TestCalibration(unittest.TestCase):
             self.assertEqual(json.loads(base64.b64decode(case["benchmark"]))["full_id"], "solver/a")
             self.assertEqual(len(json.loads(base64.b64decode(case["sample"]))["iters"]), 10)
             self.assertEqual(json.loads(base64.b64decode(case["estimates"]))["median"]["confidence_interval"]["confidence_level"], 0.93)
+
+    def test_cargo_targets_become_runnable_only_after_both_arms_are_bound(self):
+        from research_repo_tools.calibration_plan import CargoStudy, parse
+
+        self.plan["cargo"] = {"targets": {"case": {"package": "fixture", "bench": "control"}}, "baseline": {}, "slowdown": {}}
+        self.plan["cases"] = [{"id": "solver/a", "family": "solver", "target": "case"}]
+        parsed = parse(tomli_w.dumps(self.plan).encode())
+        assert isinstance(parsed, CargoStudy)
+        with self.assertRaises(ValueError):
+            parsed.bind_artifacts({"baseline": {"case": "built/base"}, "slowdown": {}})
+        study = parsed.bind_artifacts({"baseline": {"case": "built/base"}, "slowdown": {"case": "built/slow"}})
+        (pair,) = study.schedule("reference-1")
+        self.assertEqual(study.argv(pair, "baseline")[0], "built/base")
+        self.assertEqual(study.argv(pair, "comparison")[0], "built/slow")
 
     def test_cargo_build_that_changes_an_input_discards_its_artifacts(self):
         (self.root / "Cargo.toml").write_bytes(b'[package]\nname="fixture"\nversion="0.1.0"\nedition="2024"\n[[bench]]\nname="control"\nharness=false\n')
@@ -628,18 +643,19 @@ worker.wait()
         from dataclasses import replace
 
         from research_repo_tools.calibration_analysis import Result, references_verified, report
-        from research_repo_tools.calibration_plan import parse
+        from research_repo_tools.calibration_plan import Study, parse
 
         self.plan.update({"max-false-alarm": 0.7, "min-detection": 0.3})
         study = parse(tomli_w.dumps(self.plan).encode())
+        assert isinstance(study, Study)
         rows = [
             Result(session, pair.protocol, pair.case.family, pair.case.id, pair.kind, 1.05 if pair.kind == "slowdown" else 1.0, 0.0, 3)
-            for session in study.sessions
+            for session in study.settings.sessions
             for pair in study.schedule(session)
         ]
 
         def score(observations):
-            estimates = report(study, observations, list(study.sessions))["estimates"]
+            estimates = report(study, observations, list(study.settings.sessions))["estimates"]
             assert isinstance(estimates, list)
             self.assertCountEqual([(row["protocol"], row["family"]) for row in estimates], [("current", "solve"), ("short", "solve")])
             return estimates
@@ -652,14 +668,14 @@ worker.wait()
             self.assertEqual([(rate["count"], rate["sessions"]) for rate in result["rates"].values()], [(1, 2), (1, 2)])
         for row in score([replace(row, drift=0.04) if row.session == "trial-1" else row for row in rows]):
             self.assertEqual(row["decision"], "inconclusive")
-        edge = replace(study, target=0.25, tolerance=0.24999999999999997)
+        edge = replace(study, settings=replace(study.settings, target=0.25, tolerance=0.24999999999999997))
         references = [row for row in rows if row.protocol == "reference"]
         for ratio, accepted in ((104 / 100, True), (106 / 100, True), (math.nextafter(1.04, 0), False), (math.nextafter(1.06, math.inf), False)):
             with self.subTest(ratio=ratio):
                 self.assertEqual(references_verified(study, [replace(row, ratio=ratio) for row in references]), accepted)
         self.assertFalse(references_verified(edge, [replace(row, ratio=1.0) for row in references]))
         self.assertTrue(references_verified(edge, [replace(row, ratio=1.25) for row in references]))
-        tiny_threshold = report(replace(study, threshold=1e-20), rows, list(study.sessions))["estimates"]
+        tiny_threshold = report(replace(study, settings=replace(study.settings, threshold=1e-20)), rows, list(study.settings.sessions))["estimates"]
         assert isinstance(tiny_threshold, list)
         for estimate in tiny_threshold:
             self.assertEqual(estimate["rates"]["control"]["count"], 0)

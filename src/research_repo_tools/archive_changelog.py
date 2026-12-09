@@ -56,13 +56,26 @@ LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
+class HeadingDate:
+    text: str
+    start: int
+    end: int
+
+    def replace_in(self, line: str, released: str) -> str:
+        return line[: self.start] + released + line[self.end :]
+
+
+@dataclass(frozen=True, slots=True)
 class ReleaseHeading:
     """Validated release identity and date location outside Markdown fences."""
 
     version: str
     line: int
-    date: str | None
-    date_span: tuple[int, int] | None
+    date_token: HeadingDate | None
+
+    @property
+    def date(self) -> str | None:
+        return self.date_token.text if self.date_token is not None else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -184,6 +197,7 @@ def _parse_release_heading(heading_line: str, line_number: int) -> ReleaseHeadin
         msg = f"Unrecognized changelog heading at line {line_number}: {heading_line!r}"
         raise ValueError(msg)
 
+    date_token = None
     release_date = release_match.group("date")
     if release_date is not None:
         try:
@@ -191,8 +205,9 @@ def _parse_release_heading(heading_line: str, line_number: int) -> ReleaseHeadin
         except ValueError as err:
             msg = f"Invalid release date at line {line_number}: {release_date!r}"
             raise ValueError(msg) from err
+        date_token = HeadingDate(release_date, *release_match.span("date"))
 
-    return ReleaseHeading(release_match.group("version"), line_number, release_date, release_match.span("date") if release_date else None)
+    return ReleaseHeading(release_match.group("version"), line_number, date_token)
 
 
 def parse_changelog(text: str) -> ParsedChangelog:
@@ -291,13 +306,11 @@ def replace_release_date(text: str, version: str, released: str, *, required: bo
         if required:
             raise ValueError(f"CHANGELOG.md has no release heading for {version}")
         return text
-    if heading.date_span is None:
+    if heading.date_token is None:
         raise ValueError(f"current-version heading at line {heading.line} must contain exactly one ISO release date")
     # Heading locations use LF boundaries; other Unicode separators are prose.
     lines = text.split("\n")
-    start, end = heading.date_span
-    line = lines[heading.line - 1]
-    lines[heading.line - 1] = line[:start] + released + line[end:]
+    lines[heading.line - 1] = heading.date_token.replace_in(lines[heading.line - 1], released)
     return "\n".join(lines)
 
 

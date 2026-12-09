@@ -26,6 +26,32 @@ def _saved_name(value: str) -> str:
     return value
 
 
+@dataclass(frozen=True, slots=True)
+class FreshOnly:
+    """Collect a single fresh Criterion sample directory."""
+
+    fresh: str
+
+    def __post_init__(self) -> None:
+        _publication_name(self.fresh)
+        if "/" in self.fresh:
+            raise ValueError("fresh sample must be a single component")
+
+
+@dataclass(frozen=True, slots=True)
+class FreshAndSaved:
+    """Collect fresh results and verify a distinct, portable saved copy."""
+
+    fresh: str
+    saved: str
+
+    def __post_init__(self) -> None:
+        _publication_name(self.fresh)
+        _saved_name(self.saved)
+        if "/" in self.fresh or self.fresh.casefold() == self.saved.casefold():
+            raise ValueError("fresh and saved samples must be distinct single components")
+
+
 def _raw_files(values: tuple[str, ...]) -> tuple[str, ...]:
     files = _strings(values, "raw files")
     for name in files:
@@ -51,10 +77,7 @@ class SavedSamplePlan:
 
     def __post_init__(self) -> None:
         _publication_name(self.criterion_dir)
-        _saved_name(self.saved_sample)
-        _publication_name(self.fresh_sample)
-        if "/" in self.fresh_sample or self.fresh_sample.casefold() == self.saved_sample.casefold():
-            raise ValueError("fresh and saved samples must be distinct single components")
+        FreshAndSaved(self.fresh_sample, self.saved_sample)
         if not isinstance(self.policy, CompletePolicy):
             raise TypeError("saved sample plan requires a CompletePolicy")
         object.__setattr__(self, "raw_files", _raw_files(self.raw_files))
