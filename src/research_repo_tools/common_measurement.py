@@ -7,6 +7,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
+from types import EllipsisType
 from typing import Any, overload
 
 from research_repo_tools.benchmark_series import SeriesBaseline
@@ -18,10 +19,12 @@ from research_repo_tools.complete_runs import (
     CompleteRun,
     CompleteSample,
     RunSeries,
+    Sampling,
+    UniformCount,
     _array,
     _integer,
-    _sample_settings,
-    _sampling_counts,
+    _SampleSettings,
+    _sampling_choice,
     collect_complete_sample,
     serialize_policy,
     serialize_run,
@@ -47,6 +50,7 @@ from research_repo_tools.publication import _inventory, _path
 from research_repo_tools.publication_config import _table
 from research_repo_tools.release_pairs import FirstRelease, ReleasePair
 from research_repo_tools.source_exports import CapturedSource, _files, verify_export
+lazy from research_repo_tools.criterion_baselines import FreshAndSaved, FreshOnly
 lazy from research_repo_tools.scheduled_runs import ScheduledRun
 lazy from research_repo_tools.suite_measurement import SuiteMeasurementPlan
 lazy from research_repo_tools.suite_runs import SuiteRun
@@ -88,24 +92,32 @@ class DiscoveredSeries:
         return RunSeries(self.name, self.phase, rows)
 
 
-@dataclass(frozen=True, slots=True)
-class DiscoveryPolicy:
+@dataclass(frozen=True, slots=True, init=False)
+class DiscoveryPolicy(_SampleSettings):
     """Validated sample requirements whose exact IDs come from native discovery."""
 
     discovery: DiscoveryPlan
-    sample_count: int | None = 100
-    statistics: tuple[Statistic, ...] = ("mean", "median")
-    confidence_level: float = 0.95
-    unit: Unit = "ns"
-    sample_counts: tuple[tuple[str, int], ...] = field(default=(), kw_only=True)
 
-    def __post_init__(self) -> None:
-        if not isinstance(self.discovery, DiscoveryPlan):
+    def __init__(
+        self,
+        discovery: DiscoveryPlan,
+        sample_count: int | None | EllipsisType = ...,
+        statistics: tuple[Statistic, ...] = ("mean", "median"),
+        confidence_level: float = 0.95,
+        unit: Unit = "ns",
+        *,
+        sample_counts: tuple[tuple[str, int], ...] | None = None,
+        sampling: Sampling | None = None,
+        _sampling: Sampling = UniformCount(100),
+    ) -> None:
+        if not isinstance(discovery, DiscoveryPlan):
             raise TypeError("discovery policy requires a DiscoveryPlan")
-        object.__setattr__(self, "sample_counts", _sampling_counts(self.sample_count, self.sample_counts))
-        statistics, level = _sample_settings(self.sample_count, self.statistics, self.confidence_level, self.unit)
-        object.__setattr__(self, "statistics", statistics)
-        object.__setattr__(self, "confidence_level", level)
+        _SampleSettings.__init__(self, _sampling_choice(sample_count, sample_counts, sampling, _sampling), statistics, confidence_level, unit)
+        object.__setattr__(self, "discovery", discovery)
+
+    def resolve(self, expected: tuple[str, ...]) -> CompletePolicy:
+        """Bind sampling requirements to the inventory reported by discovery."""
+        return CompletePolicy(expected, statistics=self.statistics, confidence_level=self.confidence_level, unit=self.unit, sampling=self.sampling)
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,6 +155,7 @@ class CompleteMeasurementPlan:
     backend: str = field(kw_only=True)
     raw_files: tuple[str, ...] = field(default=("tukey.json",), kw_only=True)
     saved_sample: str | None = field(default=None, kw_only=True)
+    sample_names: FreshOnly | FreshAndSaved = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.measurement, MeasurementConfig) or any(not isinstance(phase, MeasurementPhase) for phase in (self.baseline, self.current)):  # ty: ignore[redundant-condition-strict]  Runtime boundary also protects untyped callers.
@@ -157,14 +170,12 @@ class CompleteMeasurementPlan:
             raise ValueError("phase source declarations require measurement schema 4")
         if self.schema != 4 and (self.raw_files or self.saved_sample is not None):
             raise ValueError("raw files and saved samples require measurement schema 4")
-        from research_repo_tools.criterion_baselines import _raw_files, _saved_name
+        from research_repo_tools.criterion_baselines import _raw_files
 
         _raw_files(("benchmark.json", "estimates.json", "sample.json", *self.raw_files))
         object.__setattr__(self, "raw_files", tuple(sorted(self.raw_files)))
-        if self.saved_sample is not None:
-            _saved_name(self.saved_sample)
-            if self.saved_sample == self.measurement.sample:
-                raise ValueError("saved sample must differ from fresh sample")
+        names = FreshOnly(self.measurement.sample) if self.saved_sample is None else FreshAndSaved(self.measurement.sample, self.saved_sample)
+        object.__setattr__(self, "sample_names", names)
         if self.schema == 4 and not self.measurement.workloads:
             raise ValueError("measurement schema 4 requires nonempty workloads")
         if "harness_sha256" not in self.measurement.compatible:
@@ -438,7 +449,9 @@ def _validate_policy(evidence: Evidence, plan: CompleteMeasurementPlan, run: Com
 
 def _validate_phase_sample(plan: CompleteMeasurementPlan, phase: str, sample: CompleteSample, source: Provenance) -> CompletePolicy:
     """Validate one available side without inventing an unavailable peer."""
-    selected = getattr(plan, phase)
+    if phase not in ("baseline", "current"):
+        raise ValueError("measurement phase must be baseline or current")
+    selected = plan.baseline if phase == "baseline" else plan.current
     policy = selected.policy
     context = dict(source.context)
     if plan.schema == 4:
@@ -449,15 +462,15 @@ def _validate_phase_sample(plan: CompleteMeasurementPlan, phase: str, sample: Co
             raise ValueError("retained saved verification differs from acquisition declaration")
     if context.get("measurement-declaration") != _declaration(plan):
         raise ValueError(f"{phase} acquisition declaration differs from measurement policy or is missing")
-    expected = policy.expected if isinstance(policy, CompletePolicy) else sample.policy.expected
     if isinstance(policy, DiscoveryPolicy):
         inventory = parse_inventory(context.get("discovery-inventory", "").encode("utf-8"))
         if set(dict(inventory.suites)) != {suite.name for suite in policy.discovery.suites} or inventory.excluded != policy.discovery.excluded:
             raise ValueError(f"{phase} discovery suites/exclusions differ from measurement policy")
         if not set(policy.discovery.required) <= set(inventory.expected):
             raise ValueError(f"{phase} retained discovery omits required IDs")
-        expected = inventory.expected
-    expected_policy = CompletePolicy(expected, policy.sample_count, policy.statistics, policy.confidence_level, policy.unit, sample_counts=policy.sample_counts)
+        expected_policy = policy.resolve(inventory.expected)
+    else:
+        expected_policy = policy
     if sample.policy != expected_policy:
         raise ValueError(f"{phase} sampling policy differs from measurement policy")
     for series in plan.series:
@@ -664,9 +677,7 @@ def _prepare_phases(
         if isinstance(policy, DiscoveryPolicy):
             with reporter.stage("discovery", suite=reporter.suite, phase=phase):
                 inventory = discover_inventory(root, policy.discovery, env=environments[phase])
-            policies[phase] = CompletePolicy(
-                inventory.expected, policy.sample_count, policy.statistics, policy.confidence_level, policy.unit, sample_counts=policy.sample_counts
-            )
+            policies[phase] = policy.resolve(inventory.expected)
             rows = {full_id for series in plan.series if isinstance(series, RunSeries) and series.phase == phase for _, full_id in series.rows}
             if not rows <= set(inventory.expected):
                 raise ValueError(f"{phase} discovered inventory omits series IDs: {sorted(rows - set(inventory.expected))}")
@@ -713,14 +724,14 @@ def _prepare_phases(
     in_progress: tuple[str, int] | None = None
 
     def check_saved_sample(phase: str, criterion: Path) -> None:
-        if plan.saved_sample is not None:
+        if isinstance(names := plan.sample_names, FreshAndSaved):
             from research_repo_tools.criterion_baselines import validate_saved_sample
 
             validate_saved_sample(
                 criterion,
-                plan.saved_sample,
+                names.saved,
                 policies[phase],
-                fresh_sample=plan.measurement.sample,
+                fresh_sample=names.fresh,
                 raw_files=("benchmark.json", "estimates.json", "sample.json", *plan.raw_files),
             )
 
@@ -756,7 +767,7 @@ def _prepare_phases(
                 raise ValueError(f"{phase} measurement failed")
             criterion = root / plan.measurement.criterion_dir
             check_saved_sample(phase, criterion)
-            samples.append((phase, collect_complete_sample(criterion, plan.measurement.sample, policies[phase], raw_files=plan.raw_files)))
+            samples.append((phase, collect_complete_sample(criterion, plan.sample_names.fresh, policies[phase], raw_files=plan.raw_files)))
             unchanged(phase)
             source = declared[phase]
             context = {**dict(source.context), "gate-status": "passed", **({"saved-sample": plan.saved_sample or "none"} if plan.schema == 4 else {})}
@@ -772,7 +783,7 @@ def _prepare_phases(
             unchanged(phase)
             criterion = root / plan.measurement.criterion_dir
             retained_sample = dict(samples)[phase]
-            if collect_complete_sample(criterion, plan.measurement.sample, policies[phase], raw_files=plan.raw_files) != retained_sample:
+            if collect_complete_sample(criterion, plan.sample_names.fresh, policies[phase], raw_files=plan.raw_files) != retained_sample:
                 raise ValueError(f"{phase} raw observations changed before retention")
             check_saved_sample(phase, criterion)
         return tuple(samples), tuple(sources)

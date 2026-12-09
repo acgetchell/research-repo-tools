@@ -802,8 +802,12 @@ class TestPublishingConsumer(unittest.TestCase):
             with self.assertRaises(registry.RegistryLookupError):
                 registry.lookup_version("crates-io", "sample", "1.2.3")
         release = GitHubRelease("example/project", "v1.2.3", 9, False, False, False, ())
+        with self.assertRaisesRegex(registry.RegistryLookupError, "checksum"):
+            registry.RegistryVersion("crates-io", "sample", "1.2.3", True)  # ty: ignore[no-matching-overload]  Test untyped construction.
         absent_result = registry.RegistryVersion("crates-io", "sample", "1.2.3", False)
-        visible = registry.RegistryVersion("crates-io", "sample", "1.2.3", True)
+        visible = registry.RegistryVersion("crates-io", "sample", "1.2.3", True, "c" * 64)
+        self.assertEqual(visible.status, registry.PublishedCrate("c" * 64))
+        self.assertEqual(replace(visible, status=registry.AbsentVersion("crates-io")), absent_result)
         with patch("research_repo_tools.release_publishing.lookup_release", return_value=release), patch("research_repo_tools.registry.time.sleep"):
             with patch("research_repo_tools.registry.lookup_version", side_effect=[absent_result, visible]):
                 verify_publication(self.settings("crates-io"), "v1.2.3", attempts=2, interval=0)

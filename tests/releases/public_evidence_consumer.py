@@ -115,6 +115,19 @@ def crate(*, extra=None, vcs=None, manifest=None, kind=tarfile.REGTYPE):
 
 
 class TestEvidenceConsumer(unittest.TestCase):
+    def test_invalid_manifest_inputs_are_rejected_before_reading_the_provider(self):
+        def unexpected_read(endpoint):
+            self.fail(f"unexpected provider read: {endpoint}")
+
+        for policy, archive, tools, diagnostic in (
+            (SOURCE, Path("unused"), None, "signed source"),
+            (CARGO, None, None, "retained archive"),
+            (CARGO, Path("unused"), {}, "tool identities"),
+            (PYTHON, None, None, "retained distributions"),
+        ):
+            with self.subTest(guarantee=policy.guarantee, diagnostic=diagnostic), self.assertRaisesRegex(ValueError, diagnostic):
+                create_evidence_manifest(policy, "1.2.3", COMMIT, 123, 2, unexpected_read, archive=archive, tools=tools)
+
     def test_policy_rejects_scalar_requirements_and_freezes_caller_sequences(self):
         for changes, diagnostic in (
             ({"workflow_name": 7}, "workflow name"),

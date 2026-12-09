@@ -39,7 +39,9 @@ from research_repo_tools.complete_runs import (
     CompletePolicy,
     CompleteRun,
     CompleteSample,
+    PerCaseCounts,
     RunSeries,
+    UniformCount,
     collect_complete_sample,
     parse_policy,
     parse_run,
@@ -2538,8 +2540,13 @@ class TestHeterogeneousConsumer(unittest.TestCase):
         for count in (True, 1, 0, -1, 10.0, "10", None):
             with self.subTest(count=count), self.assertRaises(ValueError):
                 CompletePolicy(("case",), sample_count=None, sample_counts=(("case", count),))  # ty: ignore[invalid-argument-type]  Exercise untyped input.
+        per_case = PerCaseCounts(COUNTS)
+        self.assertEqual(CompletePolicy(expected, sample_counts=COUNTS), CompletePolicy(expected, sampling=per_case))
+        self.assertEqual(CompletePolicy(expected).sampling, UniformCount(100))
         with self.assertRaisesRegex(ValueError, "exactly one"):
-            CompletePolicy(expected, sample_counts=COUNTS)
+            CompletePolicy(expected, sample_count=100, sampling=per_case)
+        with self.assertRaisesRegex(ValueError, "exactly one"):
+            CompletePolicy(expected, sample_count=100, sample_counts=COUNTS)
         mutable = list(COUNTS)
         policy = CompletePolicy(expected, None, sample_counts=mutable)  # ty: ignore[invalid-argument-type]  Verify defensive copying.
         mutable.clear()

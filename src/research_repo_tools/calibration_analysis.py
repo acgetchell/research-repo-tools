@@ -7,7 +7,7 @@ from collections import defaultdict
 from dataclasses import asdict, dataclass
 from statistics import NormalDist, mean
 
-from research_repo_tools.calibration_plan import Pair, Study
+from research_repo_tools.calibration_plan import Pair, PairKind, Study
 from research_repo_tools.complete_runs import _parse_complete_sample
 from research_repo_tools.criterion import _positive
 from research_repo_tools.evidence import _object
@@ -19,7 +19,7 @@ class Result:
     protocol: str
     family: str
     case: str
-    kind: str
+    kind: PairKind
     ratio: float
     drift: float
     wall_ns: int
@@ -99,19 +99,19 @@ def qualify(study: Study, rows: list[Result]) -> Qualification:
     """Apply the predeclared admission rule to the verified reference inventory."""
     reference = [row for row in rows if row.protocol == "reference"]
     failures: dict[str, list[dict[str, object]]] = {family: [] for family in study.families}
-    lower_ratio = 1 + (study.target - study.tolerance)
-    upper_ratio = 1 + (study.target + study.tolerance)
+    lower_ratio = 1 + (study.settings.target - study.settings.tolerance)
+    upper_ratio = 1 + (study.settings.target + study.settings.tolerance)
     for row in reference:
         failed = []
         if row.ratio <= 1 or not lower_ratio <= row.ratio <= upper_ratio:
             failed.append("slowdown")
-        if row.drift > study.drift:
+        if row.drift > study.settings.drift:
             failed.append("drift")
         if failed:
             failures[row.family].append(dict(case=row.case, session=row.session, failed=failed, slowdown=row.ratio - 1, drift=row.drift))
-    complete = len(reference) == study.references * len(study.cases)
+    complete = len(reference) == study.settings.references * len(study.cases)
     verified = frozenset(family for family, reasons in failures.items() if complete and not reasons)
-    eligible = verified if study.qualification == "family" or verified == study.families else frozenset()
+    eligible = verified if study.settings.qualification == "family" or verified == study.families else frozenset()
     return Qualification(verified, eligible, failures)
 
 
@@ -139,30 +139,30 @@ def report(study: Study, rows: list[Result], completed: list[str]) -> dict[str, 
     groups = defaultdict(list)
     for row in rows:
         groups[row.protocol, row.family, row.kind, row.session].append(row)
-    z = NormalDist().inv_cdf((1 + study.confidence) / 2)
+    z = NormalDist().inv_cdf((1 + study.settings.confidence) / 2)
     estimates = []
-    for protocol in study.protocols:
+    for protocol in study.settings.protocols:
         for family in sorted(study.families):
             eligible = family in qualification.eligible
             rates = {}
             for kind in ("control", "slowdown"):
                 sessions = [group for (p, f, k, _), group in groups.items() if (p, f, k) == (protocol, family, kind)]
-                count = sum((any if kind == "control" else all)(r.ratio > 1 and r.ratio >= 1 + study.threshold for r in group) for group in sessions)
+                count = sum((any if kind == "control" else all)(r.ratio > 1 and r.ratio >= 1 + study.settings.threshold for r in group) for group in sessions)
                 rate, low, high = _rate(count, len(sessions), z)
-                eligible &= len(sessions) == study.trials and all(r.drift <= study.drift for group in sessions for r in group)
-                eligible &= high <= study.false_alarm if kind == "control" else low >= study.detection
+                eligible &= len(sessions) == study.settings.trials and all(r.drift <= study.settings.drift for group in sessions for r in group)
+                eligible &= high <= study.settings.false_alarm if kind == "control" else low >= study.settings.detection
                 rates[kind] = dict(
                     count=count, sessions=len(sessions), rate=rate, lower=low, upper=high, wall_ns=sum(r.wall_ns for group in sessions for r in group)
                 )
             estimates.append(dict(protocol=protocol, family=family, decision="meets-targets" if eligible else "inconclusive", rates=rates))
     return dict(
         reference_verified=qualification.verified == study.families,
-        qualification=study.qualification,
+        qualification=study.settings.qualification,
         families={
             family: dict(reference_verified=family in qualification.verified, eligible=family in qualification.eligible, failures=failures)
             for family, failures in sorted(qualification.failures.items())
         },
-        planned_sessions=study.sessions,
+        planned_sessions=study.settings.sessions,
         completed_sessions=completed,
         estimates=estimates,
         pairs=[asdict(r) | {"artifact": f"unit-{r.session}.json"} for r in rows],

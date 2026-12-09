@@ -9,6 +9,7 @@ import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import assert_never
 
 from packaging.version import Version
 
@@ -24,8 +25,10 @@ from research_repo_tools.review_protocol import (
     ConsentRequired,
     FailedReview,
     IncompleteReview,
+    ProviderResult,
     ReviewApproval,
     ReviewDenied,
+    ReviewQuote,
     ReviewResult,
     UncertainReview,
 )
@@ -122,7 +125,7 @@ def _observe(root: Path, base: str | None, provider: _Provider, env: dict[str, s
     return capture(root, base, _instructions(root), provider=provider.identity, env=env)
 
 
-def _invoke(provider: _Provider, root: Path, args: list[str], output: Callable[[bytes], None], timeout: float | None, env: dict[str, str]) -> ReviewResult:
+def _invoke(provider: _Provider, root: Path, args: list[str], output: Callable[[bytes], None], timeout: float | None, env: dict[str, str]) -> ProviderResult:
     terminated = True
     output_failed = False
     if output is _stdout and not hasattr(sys.stdout, "buffer"):
@@ -187,12 +190,12 @@ def start(
     if destination is not None and (destination.exists() or destination.with_name(destination.name + ".used").exists()):
         raise ValueError("choose a new pending review path")
     result = _invoke(provider, root, args, output, timeout, env)
-    if isinstance(result, CompletedReview | ConsentRequired):
+    if isinstance(result, CompletedReview | ReviewQuote):
         if _observe(root, base, _provider(), _environment()) != before:
             return FailedReview(1, "review inputs changed while CodeRabbit ran; request a new review")
-        if isinstance(result, ConsentRequired):
+        if isinstance(result, ReviewQuote):
             destination = _review_pending.destination(destination, before.worktree)
-            return _review_pending.save(destination, root=root, base=base, observed=before, quote=result.quote)
+            return _review_pending.save(destination, root=root, base=base, observed=before, quote=result)
     return result
 
 
@@ -226,7 +229,7 @@ def resume(pending_path: Path, approval: ReviewApproval, *, output: Callable[[by
     # A crash can lose availability, but cannot silently reuse this approval.
     _review_pending.consume(pending, approval)
     refreshed = _invoke(provider, pending.root, args, output, timeout, env)
-    if not isinstance(refreshed, CompletedReview | ConsentRequired):
+    if not isinstance(refreshed, CompletedReview | ReviewQuote):
         return refreshed
     if pending.base is not None:
         _verify_base(pending.root, pending.base)
@@ -234,9 +237,9 @@ def resume(pending_path: Path, approval: ReviewApproval, *, output: Callable[[by
         return FailedReview(1, "review inputs changed during quote refresh; obtain a new quote and approval")
     if isinstance(refreshed, CompletedReview):
         return refreshed
-    if refreshed.quote.identity != pending.quote.identity:
+    if refreshed.identity != pending.quote.identity:
         destination = _review_pending.destination(None, pending.worktree)
-        return _review_pending.save(destination, root=pending.root, base=pending.base, observed=before, quote=refreshed.quote)
+        return _review_pending.save(destination, root=pending.root, base=pending.base, observed=before, quote=refreshed)
     if _review_pending.load(pending.path).identity != pending.identity:
         return FailedReview(1, "pending review changed during quote refresh")
     # Never use a service-supplied command. No --fresh/--gate/scope changes.
@@ -308,6 +311,8 @@ def report(result: ReviewResult) -> int:
                 print(result.incomplete.reason, file=sys.stderr)
             print(result.reason, file=sys.stderr)
             status = 5
+        case _:
+            assert_never(result)
     write_json_stdout(data, sort_keys=True)
     return status
 

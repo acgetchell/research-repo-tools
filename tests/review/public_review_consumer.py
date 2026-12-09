@@ -27,6 +27,7 @@ from research_repo_tools.review_protocol import (
     ConsentRequired,
     FailedReview,
     IncompleteReview,
+    ProviderResult,
     ReviewApproval,
     ReviewDenied,
     ReviewQuote,
@@ -138,7 +139,7 @@ class TestReviewConsumer(unittest.TestCase):
 
     def invoke(
         self, command: Path, args: list[str], *, cwd: Path, env: Mapping[str, str], output: Callable[[bytes], None], timeout: float | None
-    ) -> CompletedReview | ConsentRequired | FailedReview:
+    ) -> ProviderResult:
         self.calls.append(args)
         selected = self.results.pop(0)
         if isinstance(selected, int):
@@ -255,7 +256,7 @@ class TestReviewConsumer(unittest.TestCase):
                 self.pending = self.area / f"uncertain-{len(self.calls)}.json"
                 self.results = [QUOTE]
                 selected = self.start()
-                refreshed = ConsentRequired(ReviewQuote(deterministic_json(QUOTE)))
+                refreshed = ReviewQuote(deterministic_json(QUOTE))
                 with patch.object(review, "stream_review", side_effect=[refreshed, failure]) as invoke:
                     self.assertIsInstance(review.resume(self.pending, self.approval(selected), output=self.output.append), UncertainReview)
                 self.assertEqual(invoke.call_count, 2)
@@ -720,7 +721,7 @@ class TestAgentEvents(unittest.TestCase):
         for code in (0, 1):
             parser = AgentEvents()
             parser.feed(event(QUOTE))
-            self.assertIsInstance(parser.finish(code), ConsentRequired)
+            self.assertIsInstance(parser.finish(code), ReviewQuote)
 
     def test_split_unicode_crlf_and_final_fragment(self) -> None:
         parser = AgentEvents()
@@ -916,7 +917,9 @@ class TestNativeGitReviewIdentity(unittest.TestCase):
         parser = AgentEvents()
         parser.feed(event({**COMPLETE, "reviewedFiles": [], "unreviewedFileCount": 1, "unreviewedFiles": [{"filename": sibling, "reason": "diff_too_large"}]}))
         with contextlib.redirect_stdout(io.StringIO()) as output, contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(review.report(parser.finish(1)), 1)
+            incomplete = parser.finish(1)
+            assert isinstance(incomplete, IncompleteReview)
+            self.assertEqual(review.report(incomplete), 1)
         self.assertEqual(json.loads(output.getvalue())["unreviewed_files"], [{"path": sibling, "reason": "diff_too_large"}])
 
     def test_staged_file_directory_replacements(self) -> None:

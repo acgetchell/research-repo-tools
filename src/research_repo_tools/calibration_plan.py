@@ -2,8 +2,9 @@
 
 import random
 import tomllib
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from fractions import Fraction
+from typing import Literal
 
 from research_repo_tools.calibration_cargo import Cargo, environment
 from research_repo_tools.calibration_series import Series
@@ -39,12 +40,22 @@ class Windows:
 
 
 @dataclass(frozen=True, slots=True)
-class Case:
+class RunnableCase:
     id: str
     family: str
     baseline: tuple[str, ...]
     slowdown: tuple[str, ...]
-    target: str | None = None
+
+    def __post_init__(self) -> None:
+        if not self.baseline or not self.slowdown or not self.baseline[0] or not self.slowdown[0]:
+            raise ValueError("runnable calibration cases require an executable in both arms")
+
+
+@dataclass(frozen=True, slots=True)
+class CargoTargetCase:
+    id: str
+    family: str
+    target: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,16 +74,19 @@ class NativeControl:
         return matches[0]
 
 
+type PairKind = Literal["control", "slowdown"]
+
+
 @dataclass(frozen=True, slots=True)
 class Pair:
     protocol: str
-    case: Case
-    kind: str
+    case: RunnableCase
+    kind: PairKind
     order: tuple[str, str]
 
 
 @dataclass(frozen=True, slots=True)
-class Study:
+class StudySettings:
     seed: int
     references: int
     trials: int
@@ -88,44 +102,51 @@ class Study:
     timeout: float
     protocols: dict[str, Windows]
     reference: Windows
-    cases: tuple[Case, ...]
     inputs: tuple[str, ...]
     toolchain: tuple[str, ...]
-    control: tuple[str, ...]
-    qualification: str = "study"
-    cargo: Cargo | None = None
-    native: NativeControl | None = None
+    control: tuple[str, ...] | NativeControl
+    qualification: Literal["study", "family"] = "study"
     series: Series | None = None
-
-    @property
-    def targets(self) -> set[str]:
-        return {case.target for case in self.cases if case.target is not None}
-
-    def bind_artifacts(self, artifacts: object) -> Study:
-        arms = _object(artifacts, "Cargo artifacts", {"baseline", "slowdown"})
-        commands = {}
-        for name, targets in arms.items():
-            commands[name] = {
-                key: (_relative_path(_string(path, "Cargo executable")),) for key, path in _object(targets, "built targets", self.targets).items()
-            }
-        cases = []
-        for case in self.cases:
-            assert case.target is not None
-            cases.append(replace(case, baseline=commands["baseline"][case.target], slowdown=commands["slowdown"][case.target]))
-        return replace(self, cases=tuple(cases))
-
-    @property
-    def families(self) -> frozenset[str]:
-        return frozenset(case.family for case in self.cases)
 
     @property
     def sessions(self) -> tuple[str, ...]:
         return tuple(f"{kind}-{i + 1}" for kind, count in (("reference", self.references), ("trial", self.trials)) for i in range(count))
 
+
+@dataclass(frozen=True, slots=True)
+class CargoStudy:
+    settings: StudySettings
+    cargo: Cargo
+    cases: tuple[CargoTargetCase, ...]
+
+    @property
+    def targets(self) -> set[str]:
+        return {case.target for case in self.cases}
+
+    def bind_artifacts(self, artifacts: object) -> Study:
+        arms = _object(artifacts, "Cargo artifacts", {"baseline", "slowdown"})
+        commands = {
+            name: {key: (_relative_path(_string(path, "Cargo executable")),) for key, path in _object(targets, "built targets", self.targets).items()}
+            for name, targets in arms.items()
+        }
+        cases = tuple(RunnableCase(case.id, case.family, commands["baseline"][case.target], commands["slowdown"][case.target]) for case in self.cases)
+        return Study(self.settings, cases, self.cargo)
+
+
+@dataclass(frozen=True, slots=True)
+class Study:
+    settings: StudySettings
+    cases: tuple[RunnableCase, ...]
+    cargo: Cargo | None = None
+
+    @property
+    def families(self) -> frozenset[str]:
+        return frozenset(case.family for case in self.cases)
+
     def schedule(self, session: str, *, trial_families: frozenset[str] | None = None) -> list[Pair]:
-        rng = random.Random(f"{self.seed}/{session}")
+        rng = random.Random(f"{self.settings.seed}/{session}")
         reference = session.startswith("reference-")
-        protocols = ("reference",) if reference else tuple(self.protocols)
+        protocols = ("reference",) if reference else tuple(self.settings.protocols)
         pairs = []
         for protocol in protocols:
             for case in self.cases:
@@ -139,11 +160,11 @@ class Study:
             return [pair for pair in pairs if pair.case.family in trial_families]
         return pairs
 
-    def policy(self, case: Case) -> CompletePolicy:
-        return CompletePolicy((case.id,), self.samples, ("median",), self.confidence)
+    def policy(self, case: RunnableCase) -> CompletePolicy:
+        return CompletePolicy((case.id,), self.settings.samples, ("median",), self.settings.confidence)
 
     def windows(self, pair: Pair) -> Windows:
-        return self.reference if pair.protocol == "reference" else self.protocols[pair.protocol]
+        return self.settings.reference if pair.protocol == "reference" else self.settings.protocols[pair.protocol]
 
     def verify_settings(self, pair: Pair, observed: object) -> None:
         windows = self.windows(pair)
@@ -151,9 +172,9 @@ class Study:
             "case": pair.case.id,
             "warmup_ns": _nanoseconds(windows.warmup),
             "measurement_ns": _nanoseconds(windows.measurement),
-            "sample_size": self.samples,
-            "resamples": self.resamples,
-            "confidence": self.confidence,
+            "sample_size": self.settings.samples,
+            "resamples": self.settings.resamples,
+            "confidence": self.settings.confidence,
         }
         if deterministic_json(observed) != deterministic_json(expected):
             raise ValueError(f"effective Criterion settings for {pair.case.id} differ from the declared {pair.protocol} protocol")
@@ -170,18 +191,18 @@ class Study:
             "--measurement-time",
             str(windows.measurement),
             "--sample-size",
-            str(self.samples),
+            str(self.settings.samples),
             "--nresamples",
-            str(self.resamples),
+            str(self.settings.resamples),
             "--confidence-level",
-            str(self.confidence),
+            str(self.settings.confidence),
             "--exact",
             "--",
             pair.case.id,
         )
 
 
-def parse(data: bytes) -> Study:
+def parse(data: bytes) -> Study | CargoStudy:
     declaration = tomllib.loads(data.decode("utf-8"))
     cargo = Cargo.parse(declaration.pop("cargo")) if "cargo" in declaration else None
     series = Series.parse(declaration.pop("series")) if "series" in declaration else None
@@ -237,10 +258,11 @@ def parse(data: bytes) -> Study:
         for p in protocols.values()
     ):
         raise ValueError("reference runs require a longer measurement and at least as much warm-up as every protocol")
-    cases = []
     rows = raw["cases"]
     if not isinstance(rows, list):
         raise ValueError("calibration cases must be an array of tables")
+    runnable: list[RunnableCase] = []
+    targets: list[CargoTargetCase] = []
     for row in rows:
         case = _object(row, "case", {"id", "family"} | ({"target"} if cargo else {"baseline", "slowdown"}))
         case_id, family = _string(case["id"], "case ID"), _string(case["family"], "family")
@@ -248,10 +270,10 @@ def parse(data: bytes) -> Study:
             target = _string(case["target"], "Cargo target alias")
             if target not in cargo.targets:
                 raise ValueError(f"undeclared Cargo target {target}")
-            cases.append(Case(case_id, family, (), (), target))
+            targets.append(CargoTargetCase(case_id, family, target))
         else:
-            cases.append(Case(case_id, family, _argv(case["baseline"]), _argv(case["slowdown"])))
-    if not cases or len({case.id for case in cases}) != len(cases):
+            runnable.append(RunnableCase(case_id, family, _argv(case["baseline"]), _argv(case["slowdown"])))
+    if not rows or len({case.id for case in targets or runnable}) != len(rows):
         raise ValueError("calibration requires unique case IDs")
     target, tolerance = (_positive(raw[key], key) for key in ("target-slowdown", "reference-tolerance"))
     if tolerance >= target:
@@ -262,7 +284,7 @@ def parse(data: bytes) -> Study:
     detection = _positive(raw["min-detection"], "min-detection")
     if not 1 < 1 + confidence < 2 or max(false_alarm, detection) > 1:
         raise ValueError("invalid calibration confidence or rate target")
-    return Study(
+    settings = StudySettings(
         _integer(raw["seed"], "seed", 0, 2**63 - 1),
         _integer(raw["reference-sessions"], "reference sessions", 2, 10000),
         _integer(raw["trial-sessions"], "trial sessions", 1, 10000),
@@ -278,12 +300,10 @@ def parse(data: bytes) -> Study:
         _deadline(raw["timeout"]),
         protocols,
         reference,
-        tuple(cases),
         _strings(raw["inputs"], "calibration inputs"),
         _argv(raw["toolchain"]),
-        () if native else _argv(raw["control"]),
+        native if native is not None else _argv(raw["control"]),
         qualification,
-        cargo,
-        native,
         series,
     )
+    return CargoStudy(settings, cargo, tuple(targets)) if cargo else Study(settings, tuple(runnable))

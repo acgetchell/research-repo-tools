@@ -12,7 +12,7 @@ from packaging.version import Version
 from research_repo_tools import cli, process, review
 from research_repo_tools._review_identity import ReviewIdentity
 from research_repo_tools._review_stream import stream_review
-from research_repo_tools.review_protocol import CompletedReview, ConsentRequired, FailedReview
+from research_repo_tools.review_protocol import CompletedReview, FailedReview, ProviderResult
 
 SHA = "a" * 40
 REAL_PROVIDER = review._provider
@@ -155,9 +155,7 @@ def test_real_child_inherits_streams_and_has_no_default_timeout(
     )
     monkeypatch.setattr(process, "DEFAULT_COMMAND_TIMEOUT_SECONDS", 0.001)
 
-    def child(
-        command: Path, args: list[str], *, cwd: Path, env: Mapping[str, str], output: Callable[[bytes], None], timeout: float | None
-    ) -> CompletedReview | ConsentRequired | FailedReview:
+    def child(command: Path, args: list[str], *, cwd: Path, env: Mapping[str, str], output: Callable[[bytes], None], timeout: float | None) -> ProviderResult:
         return stream_review(Path(sys.executable), [str(script), *args], cwd=cwd, env=env, output=output, timeout=timeout)
 
     monkeypatch.setattr(review, "stream_review", child)

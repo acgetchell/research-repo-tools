@@ -92,10 +92,11 @@ def save(path: Path, *, root: Path, base: str | None, observed: ReviewIdentity, 
     )
     if len(payload) > _MAX_RECORD_BYTES:
         raise ValueError("serialized pending review exceeds the byte limit")
-    _create(path, payload)
-    return ConsentRequired(
+    pending = ConsentRequired(
         quote, str(path), sha256(payload), str(root), base, observed.head, observed.base_commit, observed.digest, observed.selected_paths, observed.branch
     )
+    _create(path, payload)
+    return pending
 
 
 def _parse_record(payload: bytes, path: Path) -> PendingReview:

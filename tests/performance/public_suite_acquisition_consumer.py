@@ -59,7 +59,7 @@ from research_repo_tools.scheduled_runs import ScheduledRun, parse_scheduled_run
 from research_repo_tools.source_exports import _git as original_git_query
 from research_repo_tools.source_exports import export_source
 from research_repo_tools.suite_measurement import SuiteMeasurementPlan, parse_suite_plan
-from research_repo_tools.suite_runs import SuiteRun, comparison_incompatibilities, parse_suite_run
+from research_repo_tools.suite_runs import SuiteRun, SuiteRunMode, comparison_incompatibilities, parse_suite_run
 from research_repo_tools.trial_recovery import capture_failed_output, replay_trial
 from research_repo_tools.trial_schedule import AlternatingOrder, RandomizedOrder, SequentialOrder, TrialSchedule, parse_schedule
 from tests.fixtures.suite_acquisition import HOST, PAIR, git_model, plan, sources
@@ -90,6 +90,18 @@ fn main() {
     }
 }
 """
+
+
+def observe_exports(observe):
+    """Observe each destination on entry while exercising the real export and cleanup."""
+
+    @contextmanager
+    def tracked(capture, destination):
+        observe(destination)
+        with export_source(capture, destination) as directory:
+            yield directory
+
+    return patch("research_repo_tools.suite_measurement.export_source", side_effect=tracked)
 
 
 class AcquisitionCase(unittest.TestCase):
@@ -219,19 +231,13 @@ class TestSuiteAcquisition(AcquisitionCase):
                 self.log.unlink(missing_ok=True)
                 events, exports, sizes = [], set(), []
 
-                @contextmanager
-                def track_export(capture, destination):
-                    exports.add(destination)
-                    with export_source(capture, destination) as directory:
-                        yield directory
-
                 def observe(event):
                     events.append(event)
                     if event["state"] == "gate" and event["event"] == "finished":
                         sizes.append(sum(path.stat().st_size for root in exports for path in root.rglob("*") if path.is_file()))
 
                 plan_with_budget = replace(selected, preparation_storage_bytes=budget)
-                with patch("research_repo_tools.suite_measurement.export_source", side_effect=track_export):
+                with observe_exports(exports.add):
                     evidence = measure_pair(self.root, plan_with_budget, PAIR, progress=ProgressReporter(mode="none", observer=observe))
                 first_sample = next(i for i, event in enumerate(events) if event["state"] == "acquisition" and event["event"] == "started")
                 for suite in ("shared", "later"):
@@ -307,12 +313,6 @@ class TestSuiteAcquisition(AcquisitionCase):
                 self.log.unlink(missing_ok=True)
                 exports = []
 
-                @contextmanager
-                def track_export(capture, destination):
-                    exports.append(destination)
-                    with export_source(capture, destination) as directory:
-                        yield directory
-
                 def tamper(event):
                     if event["event"] != "budget":
                         return
@@ -325,7 +325,7 @@ class TestSuiteAcquisition(AcquisitionCase):
                         case "flags":
                             os.environ["CARGO_ENCODED_RUSTFLAGS"] = "-Copt-level=3"
 
-                with patch("research_repo_tools.suite_measurement.export_source", side_effect=track_export), self.assertRaisesRegex(ValueError, diagnostic):
+                with observe_exports(exports.append), self.assertRaisesRegex(ValueError, diagnostic):
                     measure_pair(self.root, selected, PAIR, progress=ProgressReporter(mode="none", observer=tamper))
                 self.assertNotIn(b" measure ", self.log.read_bytes())
 
@@ -722,13 +722,10 @@ class TestSuiteAcquisition(AcquisitionCase):
             with self.subTest(mode=mode):
                 exports = {}
 
-                @contextmanager
-                def tracked_export(capture, destination):
+                def observe_export(destination):
                     suite = destination.name.rsplit("-", 1)[0]
                     self.assertTrue(all(not path.exists() for name, path in exports.items() if name.rsplit("-", 1)[0] != suite))
                     exports[destination.name] = destination
-                    with export_source(capture, destination) as directory:
-                        yield directory
 
                 def checked_command(command, args=(), **kwargs):
                     if args[1:3] == ("new", "measure"):
@@ -737,7 +734,7 @@ class TestSuiteAcquisition(AcquisitionCase):
                     return run_command_live(command, args, **kwargs)
 
                 with (
-                    patch("research_repo_tools.suite_measurement.export_source", side_effect=tracked_export),
+                    observe_exports(observe_export),
                     patch("research_repo_tools.common_measurement.run_command_live", side_effect=checked_command),
                 ):
                     evidence = measure_pair(self.root, plan(self.log, mode=mode), PAIR, progress=self.quiet)
@@ -755,18 +752,12 @@ class TestSuiteAcquisition(AcquisitionCase):
         selected = SuiteMeasurementPlan((first, replace(later, measurement=replace(later.measurement, current=failing))))
         exports = []
 
-        @contextmanager
-        def tracked_export(capture, destination):
-            exports.append(destination)
-            with export_source(capture, destination) as directory:
-                yield directory
-
         class ConsumerReporter(ProgressReporter):
             def __bool__(self) -> bool:
                 return False
 
         events = []
-        with patch("research_repo_tools.suite_measurement.export_source", side_effect=tracked_export), self.assertRaisesRegex(ValueError, "gate failed"):
+        with observe_exports(exports.append), self.assertRaisesRegex(ValueError, "gate failed"):
             measure_pair(self.root, selected, PAIR, progress=ConsumerReporter(mode="none", observer=events.append))
         rejected = [event for event in events if event["suite"] == "later" and event["phase"] == "current" and event["state"] == "gate"]
         self.assertEqual([event["event"] for event in rejected], ["started", "failed"])
@@ -877,14 +868,11 @@ sys.exit(status)
                 exports = []
                 preparations = 0
 
-                @contextmanager
-                def tracked_export(capture, destination):
+                def observe_export(destination):
                     nonlocal preparations
                     if destination.name == "shared-baseline":
                         preparations += 1
                     exports.append(destination)
-                    with export_source(capture, destination) as directory:
-                        yield directory
 
                 def host(*args, **kwargs):
                     return replace(HOST, cpu="changed") if changed == "host" and preparations > 1 else HOST
@@ -895,7 +883,7 @@ sys.exit(status)
                     return run_command(command, args, **kwargs)
 
                 with (
-                    patch("research_repo_tools.suite_measurement.export_source", side_effect=tracked_export),
+                    observe_exports(observe_export),
                     patch("research_repo_tools.measurement.capture_host", side_effect=host),
                     patch("research_repo_tools.criterion_inventory.run_command", side_effect=discovery),
                     self.assertRaisesRegex(ValueError, "preparation changed before measurement"),
@@ -1510,6 +1498,9 @@ sys.exit(status)
         evidence, history = self.acquire_series_baseline()
         run = parse_suite_run(evidence)
         self.assertTrue(run.series_baseline)
+        self.assertIs(run.mode, SuiteRunMode.SERIES_BASELINE)
+        with self.assertRaisesRegex(ValueError, "choose one"):
+            SuiteRun(run.plan, run.units, run.observations, first_release=True, series_baseline=True)  # ty: ignore[no-matching-overload]  Test untyped callers.
         observation = ("current", "shared/case")
         with self.subTest("comparison eligibility"):
             self.assertTrue(comparison_incompatibilities(evidence, observation, observation))
@@ -2742,8 +2733,8 @@ sys.exit(status)
         self.assertEqual(calls.count("shared measure new"), 1)
 
     def test_scheduled_durable_event_failure_replays_disk_before_recovery(self):
-        for kind in ("phase-complete", "suite-complete", "segment-end"):
-            checkpoint = self.root / f"durable-{kind}"
+        for kind, timestamp in (("phase-complete", None), ("suite-complete", None), ("segment-end", None), ("segment-end", 0)):
+            checkpoint = self.root / f"durable-{kind}-{timestamp}"
             selected = replace(plan(self.log, ("shared",)), schedule=TrialSchedule(1, SequentialOrder()))
             append = Checkpoint.append_event
             failed = False
@@ -2756,7 +2747,9 @@ sys.exit(status)
                     raise OSError("durable append returned an error")
 
             self.log.unlink(missing_ok=True)
-            with self.subTest(kind=kind):
+            with self.subTest(kind=kind, timestamp=timestamp), ExitStack() as clock:
+                if timestamp is not None:
+                    clock.enter_context(patch("research_repo_tools.scheduled_runs.time.time_ns", return_value=timestamp))
                 with patch.object(Checkpoint, "append_event", append_then_fail), self.assertRaises(OSError):
                     measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, progress=self.quiet)
                 prefix = (checkpoint / "events.jsonl").read_bytes()

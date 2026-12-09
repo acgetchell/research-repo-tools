@@ -60,7 +60,7 @@ accepts either this policy or `CompletePolicy`. A schema-2/3 phase requires exac
 one of `expected` or `discovery`; the latter uses the same table as standalone
 discovery, omitting `schema`. Statistical settings remain at measurement top level.
 Schema 3 also accepts an exhaustive phase `sample-counts` map. In the public API,
-set `sample_count=None` and pass immutable full-ID/count pairs as `sample_counts`.
+pass full-ID/count pairs as `sample_counts`, or pass `sampling=PerCaseCounts(pairs)`.
 Assignments are validated immediately; exact discovered inventory coverage is
 checked before either gate or timing. The resolved policy is retained alongside
 the discovery inventory in v2 evidence. See [complete sampling](complete-run-api.md#complete-criterion-data)

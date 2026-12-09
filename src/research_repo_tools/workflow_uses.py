@@ -3,6 +3,7 @@
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NamedTuple
 
 import yaml
 from yaml.nodes import MappingNode, Node, ScalarNode, SequenceNode
@@ -19,6 +20,13 @@ def identity(value: str) -> str:
     return "/".join([owner.lower(), repo.lower(), *path])
 
 
+class ActionRef(NamedTuple):
+    """The canonical identity and selected ref of an external action."""
+
+    action: str
+    ref: str
+
+
 @dataclass(frozen=True, slots=True)
 class Use:
     """A workflow reference with its YAML location and character offsets for targeted edits."""
@@ -26,8 +34,7 @@ class Use:
     path: Path
     node: ScalarNode
     context: str
-    action: str | None
-    ref: str | None
+    external: ActionRef | None
     line: int
     column: int
     start: int
@@ -110,17 +117,16 @@ def references(path: Path, text: str) -> tuple[Use, ...]:
         if node.start_mark is None or node.end_mark is None:
             raise ValueError(f"{path}: uses scalar has no YAML source location")
         value = node.value.strip()
-        if value.startswith(("./", "$/", "docker://")):
-            action = ref = None
-        else:
+        external = None
+        if not value.startswith(("./", "$/", "docker://")):
             raw_action, separator, ref = value.partition("@")
             if not separator or not ref or re.search(r"\s|@|\$", ref):
                 raise ValueError(f"{path}:{node.start_mark.line + 1}: unsupported uses reference: {value!r}")
             try:
-                action = identity(raw_action)
+                external = ActionRef(identity(raw_action), ref)
             except ValueError as error:
                 raise ValueError(f"{path}:{node.start_mark.line + 1}: {error}") from error
-        uses.append(Use(path, node, context, action, ref, node.start_mark.line + 1, node.start_mark.column + 1, node.start_mark.index, node.end_mark.index))
+        uses.append(Use(path, node, context, external, node.start_mark.line + 1, node.start_mark.column + 1, node.start_mark.index, node.end_mark.index))
 
     def collect_steps(steps: Node, context: str) -> None:
         if not isinstance(steps, SequenceNode):

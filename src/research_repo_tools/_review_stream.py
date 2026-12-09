@@ -7,7 +7,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 from research_repo_tools._stdout_forwarder import open_spool
-from research_repo_tools.review_protocol import AgentEvents, CompletedReview, ConsentRequired, FailedReview
+from research_repo_tools.review_protocol import AgentEvents, FailedReview, ProviderResult
 
 
 def _stop(process: subprocess.Popen[bytes]) -> None:
@@ -28,7 +28,7 @@ def stream_review(
     env: Mapping[str, str],
     output: Callable[[bytes], None],
     timeout: float | None,
-) -> CompletedReview | ConsentRequired | FailedReview:
+) -> ProviderResult:
     """Run CodeRabbit and forward bounded output while collecting the review or consent result.
 
     The loop stops the child on timeout or interruption. The output callback runs

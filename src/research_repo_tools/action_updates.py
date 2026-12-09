@@ -119,7 +119,7 @@ def update(settings: config.Config, policy: Path, inputs: list[str], *, dry_run:
     originals = {path: path.read_bytes() for path in paths}
     texts = {path: payload.decode("utf-8") for path, payload in originals.items()}
     inventories = {path: references(path, text) for path, text in texts.items()}
-    present = {use.action for uses in inventories.values() for use in uses if use.action is not None}
+    present = {use.external.action for uses in inventories.values() for use in uses if use.external is not None}
     if missing := (targets.keys() | checks.keys()) - present:
         raise ValueError(f"selected Actions are absent from workflow scope: {', '.join(sorted(missing))}")
     if "zizmorcore/zizmor-action" in present and "zizmorcore/zizmor-action" not in checks:
@@ -135,19 +135,22 @@ def update(settings: config.Config, policy: Path, inputs: list[str], *, dry_run:
     for path, uses in inventories.items():
         text = texts[path]
         edits: dict[tuple[int, int], str] = {}
-        has_aliases = any(isinstance(event, yaml.events.AliasEvent) for event in yaml.parse(text)) if any(use.action in targets for use in uses) else False
+        has_aliases = any(use.external is not None and use.external.action in targets for use in uses) and any(
+            isinstance(event, yaml.events.AliasEvent) for event in yaml.parse(text)
+        )
         for use in uses:
-            if use.action is None or use.action not in targets and use.action not in checks:
+            if use.external is None or use.external.action not in targets and use.external.action not in checks:
                 report.append(f"Skipped {use.location}: outside selected external Actions scope")
                 continue
-            if use.ref is None or SHA.fullmatch(use.ref) is None:
+            action, ref = use.external
+            if SHA.fullmatch(ref) is None:
                 raise ValueError(f"{use.location}: selected references must already use full commit SHAs")
-            sha, tag = resolved.get(use.action, (use.ref, ""))
-            if use.action in checks and (use.action, sha) not in verified:
-                support, _ = checks[use.action]
-                _compatible(use.action, sha, support, tool_versions[use.action], settings.root)
-                verified.add((use.action, sha))
-            if use.action not in targets:
+            sha, tag = resolved.get(action, (ref, ""))
+            if action in checks and (action, sha) not in verified:
+                support, _ = checks[action]
+                _compatible(action, sha, support, tool_versions[action], settings.root)
+                verified.add((action, sha))
+            if action not in targets:
                 report.append(f"Unchanged {use.location}: retained wrapper supports the declared tool")
                 continue
             start, end = use.start, use.end
@@ -161,11 +164,11 @@ def update(settings: config.Config, policy: Path, inputs: list[str], *, dry_run:
             comment = version_comment(use, text)
             old_comment = comment[2]
             ref_start = scalar.rfind("@") + 1
-            updated = scalar[:ref_start] + sha + scalar[ref_start + len(use.ref) :]
+            updated = scalar[:ref_start] + sha + scalar[ref_start + len(ref) :]
             edits[start, end] = updated
             edits[end + comment.start(2), end + comment.end(2)] = tag
-            changed = sha != use.ref or tag != old_comment
-            report.append(f"{'Update' if changed else 'Unchanged'} {use.location}: {use.action} {use.ref} (# {old_comment}) -> {sha} (# {tag})")
+            changed = sha != ref or tag != old_comment
+            report.append(f"{'Update' if changed else 'Unchanged'} {use.location}: {action} {ref} (# {old_comment}) -> {sha} (# {tag})")
         candidate = text
         for (start, end), replacement in sorted(edits.items(), reverse=True):
             candidate = candidate[:start] + replacement + candidate[end:]
