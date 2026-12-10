@@ -8,6 +8,7 @@ import os
 import subprocess
 import tempfile
 import zipfile
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import patch
@@ -59,6 +60,10 @@ def workflow_reader(candidate):
 
 
 class TestValidationConsumer:
+    def test_run_attempt_requires_a_validation_policy_at_construction(self):
+        with pytest.raises(TypeError, match="validation must be a ValidationPolicy"):
+            RunAttemptPolicy(cast(Any, None), 7, 13, 15368)
+
     def test_select_and_reobserve_independent_provider_attempts(self, subtests):
         from dataclasses import replace
 
@@ -170,13 +175,46 @@ class TestValidationConsumer:
         with patch("time.monotonic", side_effect=lambda: clock[0]), pytest.raises(ValueError, match="deadline expired"):
             verify_run_attempt(policy, COMMIT, expire_during_check, expected=selected, deadline=20)
 
-        def advance_during_check(endpoint):
-            if endpoint == "check-runs/42":
-                current["run_attempt"] = 3
-            return read(endpoint)
+        with pytest.raises(ValueError, match="differ from the retained selection"):
+            verify_run_attempt(policy, COMMIT, read, expected={**selected, "jobs": {"gate": 99}})
 
-        with pytest.raises(ValueError, match="current run or attempt"):
-            verify_run_attempt(policy, COMMIT, advance_during_check, expected=selected)
+        for field, diagnostic in (("check_suite_id", "check suite changed"), ("run_attempt", "current run or attempt")):
+
+            def advance_during_check(endpoint):
+                if endpoint == "check-runs/42":
+                    current[field] = 999
+                return read(endpoint)
+
+            with subtests.test(field=field), patch.dict(current), pytest.raises(ValueError, match=diagnostic):
+                verify_run_attempt(policy, COMMIT, advance_during_check, expected=selected)
+
+    def test_github_transport_shares_the_verification_deadline_across_retries(self, monkeypatch):
+        clock = 10.0
+        timeouts = []
+        sleeps = []
+
+        def unavailable(command, *, timeout, **kwargs):
+            nonlocal clock
+            timeouts.append(timeout)
+            clock += 0.5
+            raise subprocess.CalledProcessError(1, command, stderr="HTTP 503")
+
+        def sleep(seconds):
+            nonlocal clock
+            sleeps.append(seconds)
+            clock += seconds
+
+        monkeypatch.setattr("time.monotonic", lambda: clock)
+        monkeypatch.setattr("time.sleep", sleep)
+        reader = partial(api, repository=POLICY.repository)
+        policy = RunAttemptPolicy(POLICY, 7, 13, 15368)
+        with patch("subprocess.run", side_effect=unavailable), pytest.raises(ValueError, match="deadline expired"):
+            verify_run_attempt(policy, COMMIT, reader, deadline=12.5)
+        assert timeouts == [2.5, 1.0]
+        assert sleeps == [1, 0.5]
+        with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, stdout="{}")) as transport:
+            assert reader("actions/workflows/package.yml") == {}
+            assert transport.call_args.kwargs["timeout"] == 120
 
     def test_malformed_artifact_detail_has_a_provider_diagnostic(self, subtests):
         for detail in (None, [], "unavailable"):

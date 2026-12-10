@@ -66,6 +66,7 @@ verify_run_attempt(policy, commit, read, expected=selected, deadline=deadline)
 ```
 
 Pass the same absolute deadline across independent workflows and their final rechecks.
+The built-in GitHub reader caps each subprocess timeout and retry delay at the remaining budget. A custom reader must bound its own blocking I/O.
 Automatic selection rechecks the matching runs after reading the provider checks. Without a deadline, a pending run fails immediately.
 For an executing producer,
 pass `run_attempt=(run_id, attempt)` and `completed=False` to check already completed jobs.

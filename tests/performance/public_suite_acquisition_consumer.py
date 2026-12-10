@@ -4037,10 +4037,12 @@ class TestCandidatePublication(AcquisitionCase):
 
     def test_checkout_free_python_benchmark_matches_both_accepted_distributions(self, resources, subtests):
         from research_repo_tools.release_assets import GitHubRelease, serialize_release_target
+        from research_repo_tools.release_evidence import PythonDistributionPolicy
         from research_repo_tools.release_staging import staged_inventory
+        from tests.fixtures.release_evidence import interface_policy
         from tests.fixtures.wheels import fixture_wheel
 
-        evidence, policy, _, _, accepted, _ = self.candidate_fixture(subtests)
+        evidence, policy, native_policy, provider, accepted, _ = self.candidate_fixture(subtests)
         assert policy.commit is not None
         target = ReleaseTarget(policy.repository, policy.tag, 17, policy.commit, policy.tag)
         workspace = Path(resources.enter_context(tempfile.TemporaryDirectory())).resolve()
@@ -4054,7 +4056,7 @@ class TestCandidatePublication(AcquisitionCase):
         files = {f"fixture-{version}-py3-none-any.whl": fixture_wheel("fixture", version, "py3-none-any"), f"fixture-{version}.tar.gz": sdist.getvalue()}
         native = json.loads(accepted)["native"]
         native.update(schema="research-repo-tools/release-selection/v1", files={name: hashlib.sha256(data).hexdigest() for name, data in files.items()})
-        native["policy"].update(guarantee="python-distributions", signing_job=None)
+        native["policy"].update(guarantee="python-distributions")
         accepted = deterministic_json({**json.loads(accepted), "native": native})
         for name, data in zip(
             ("run.json", "evidence.json", "policy.json", "acceptance.json"),
@@ -4135,8 +4137,34 @@ class TestCandidatePublication(AcquisitionCase):
                 return main(command), errors.getvalue()
 
         with patch.dict(os.environ, env), chdir(self.root):
-            for _ in range(2):
-                assert observe(files) == (0, "")
+            assert observe(files) == (0, "")
+            staged = workspace / "staged"
+            staged.mkdir()
+            for name, data in files.items():
+                (staged / name).write_bytes(data)
+            publishing = workspace / "pyproject.toml"
+            publishing.write_bytes(
+                b'[tool.research-repo-tools.publishing]\nregistry="pypi"\npackage="fixture"\nrepository="example/library"\nrequired-checks=[{name="ci",app-id=1}]\n'
+            )
+            distributions = PythonDistributionPolicy(("fixture-{version}-py3-none-any.whl", "fixture-{version}.tar.gz"))
+            native_policy = replace(native_policy, guarantee="python-distributions", package_kind="python", distributions=distributions)
+            native_config = interface_policy(workspace, native_policy)
+            provider.return_value = deterministic_json(native)
+            workflow = "benchmarks.yml"
+            with (
+                patch.dict(os.environ, GITHUB_WORKFLOW_REF=f"{target.repository}/.github/workflows/{workflow}@refs/tags/{target.tag}"),
+                patch("research_repo_tools.staged_benchmark._configuration", return_value={"benchmark-asset": archive, "benchmark-workflow": workflow}),
+                patch("research_repo_tools.staged_benchmark._native_policy_bytes", return_value=native_config.read_bytes()),
+                patch("research_repo_tools.staged_benchmark._checkout") as checkout,
+            ):
+                command = ["--root", str(self.root), "--config", str(publishing), "release", "workflow", "check-benchmark", "--directory", str(staged)]
+                assert observe(files, command=command) == (0, "")
+                checkout.assert_called_once_with(self.root, "fixture", version, target.commit, path_in_vcs=native_policy.path_in_vcs, package_kind="python")
+                assert provider.call_args.kwargs["expected"] == deterministic_json(native)
+            other_package = {**native, "package": {"name": "other", "version": version}}
+            code, detail = observe({**files, "acceptance.json": deterministic_json({**json.loads(accepted), "native": other_package})})
+            assert code == 1
+            assert "expected native Python distribution acceptance for the selected release" in detail
             for option, invalid, diagnostic in (
                 ("--package", "bad package", "Python distribution package name"),
                 ("--benchmark-asset", "../other.tar.gz", "portable plain filename"),
@@ -4411,7 +4439,11 @@ class TestCandidatePublication(AcquisitionCase):
             )
 
         stage_event()
-        staged_env = {**env, "GITHUB_WORKFLOW_REF": f"{target.repository}/.github/workflows/release-benchmarks.yml@refs/tags/{target.tag}"}
+        staged_env = {
+            **env,
+            "GITHUB_RUN_ID": "101",
+            "GITHUB_WORKFLOW_REF": f"{target.repository}/.github/workflows/release-benchmarks.yml@refs/tags/{target.tag}",
+        }
         commands = hosted[: hosted.index("check-dispatch")]
         receive = [*commands, "receive-benchmark", "--directory", os.path.relpath(incoming, checkout), "--repository", target.repository]
         verify = [*commands, "check-benchmark", "--directory", os.path.relpath(incoming, checkout)]
@@ -4449,7 +4481,7 @@ class TestCandidatePublication(AcquisitionCase):
             assert self.log.read_bytes() == before
             assert observed_source.call_args.args == (checkout, native.package, version, target.commit)
             with (
-                patch.dict(os.environ, GITHUB_RUN_ATTEMPT="2", GITHUB_RUN_ID="101"),
+                patch.dict(os.environ, GITHUB_RUN_ATTEMPT="2"),
                 patch("research_repo_tools.registry_dispatch._benchmark_recovery", return_value=({"run_attempt": 2}, ["verified prior failure"])) as history,
             ):
                 inputs = json.loads(dispatch.read_bytes())["inputs"]
@@ -4465,6 +4497,12 @@ class TestCandidatePublication(AcquisitionCase):
                             assert main(command) == 1
                         assert "benchmark recovery differs from the retained authorization" in error.getvalue()
                         history.assert_called_once_with(recovery_target, "release-benchmarks.yml", 101, inputs)
+                history.reset_mock(side_effect=True)
+                history.return_value = ({"run_attempt": 2}, [])
+                for command in (receive, verify, confirm):
+                    with subtests.test(unapproved=command[len(commands)]), redirect_stderr(io.StringIO()) as error:
+                        assert main(command) == 1
+                        assert "recovery differs from the current benchmark dispatch attempt" in error.getvalue()
             output = owner / "fetch-step-output"
             output.write_bytes(b"")
             with patch.dict(os.environ, GITHUB_OUTPUT=str(output)):
@@ -4498,7 +4536,7 @@ class TestCandidatePublication(AcquisitionCase):
                 assert main(verify) == 1
                 assert "requires the complete staged crate, archive, policy and acceptance" in error.getvalue()
             extra.unlink()
-            for key, value in (("GITHUB_RUN_ATTEMPT", "2"), ("GITHUB_SHA", "0" * 40), ("GITHUB_REF", "refs/tags/v9.0.0")):
+            for key, value in (("GITHUB_SHA", "0" * 40), ("GITHUB_REF", "refs/tags/v9.0.0")):
                 with subtests.test(changed=key), patch.dict(os.environ, {key: value}):
                     assert main(receive) == 1
                     assert main(verify) == 1
@@ -4664,6 +4702,16 @@ class TestCandidatePublication(AcquisitionCase):
             reject_change_during_recheck(owner / crate, b"other crate", "reviewed evidence changed")
             reject_change_during_recheck(owner / "published-event.json", b"{}", "conflicts with the original published-event selection")
             retention_steps = [dict(step, conclusion=result) for step, result in zip(failed_job["steps"], ("success", "success", "failure"), strict=True)]
+            with patch.object(event, "jobs", [failed_job, failed_job]), pytest.raises(ValueError, match="ambiguous original published verification steps"):
+                recover()
+            assert not receipt_path.exists()
+            for steps, diagnostic in (
+                ([retention_steps[0], retention_steps[2], retention_steps[1]], "retention must follow"),
+                ([*retention_steps, dict(name="Other check", status="completed", conclusion="failure")], "only failed step"),
+            ):
+                with subtests.test(diagnostic=diagnostic), patch.dict(failed_job, steps=steps), pytest.raises(ValueError, match=diagnostic):
+                    recover()
+                assert not receipt_path.exists()
             with patch.dict(failed_job, steps=retention_steps):
                 for artifacts in ([], [event.artifact]):
                     with subtests.test(stored=bool(artifacts)), patch.object(event, "artifacts", artifacts):
@@ -4682,6 +4730,10 @@ class TestCandidatePublication(AcquisitionCase):
                         assert receipt_path.read_bytes() == retained
                         receipt_path.unlink()
                 with patch.object(event, "artifacts", [{**event.artifact, "expired": True}]), pytest.raises(ValueError):
+                    recover()
+                assert not receipt_path.exists()
+                changed = {**event.artifact, "digest": "sha256:" + "f" * 64}
+                with patch.object(event, "artifacts", [changed]), pytest.raises(ValueError, match="original receipt changed"):
                     recover()
                 assert not receipt_path.exists()
             recover()

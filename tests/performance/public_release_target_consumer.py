@@ -395,6 +395,7 @@ class TestReleaseStaging:
         self._check_draft_read_recovery(resources, "confirm-draft")
 
     def _check_draft_read_recovery(self, resources, failed_job):
+        from research_repo_tools.process import ExecutableNotFoundError
         from research_repo_tools.registry_dispatch import verify_benchmark
         from research_repo_tools.release_assets import revalidate_release_target
         from research_repo_tools.release_receipts import TagPushPolicy
@@ -455,7 +456,7 @@ class TestReleaseStaging:
                 return current.run.copy()
             if endpoint == "actions/runs/101/attempts/1":
                 return original.run.copy()
-            if endpoint.startswith("actions/runs/101/attempts/2/jobs?"):
+            if endpoint.startswith(f"actions/runs/101/attempts/{recovered.run['run_attempt']}/jobs?"):
                 return {"jobs": recovered.jobs}
             if endpoint.startswith("actions/runs/101/artifacts?"):
                 return {"artifacts": [original.artifact, recovered.artifact]}
@@ -493,6 +494,11 @@ class TestReleaseStaging:
             rerun.assert_not_called()
             post = ["api", "--include", "--method", "POST", f"repos/{REPOSITORY}/actions/runs/101/rerun"]
             claim = self.root / "benchmark-recovery-2.json"
+            claim.write_bytes(b"another recovery")
+            benchmarks("--resume-fetch", "101", error="conflicting benchmark recovery claim")
+            rerun.assert_not_called()
+            assert claim.read_bytes() == b"another recovery"
+            claim.unlink()
             if failed_job == "fetch":
                 rerun.side_effect = subprocess.CalledProcessError(
                     1,
@@ -505,6 +511,11 @@ class TestReleaseStaging:
                 assert "inspect run 101" in diagnostic
                 assert "ticket=private" not in diagnostic
             else:
+                rerun.side_effect = ExecutableNotFoundError("fixture gh is unavailable")
+                benchmarks("--resume-fetch", "101", error="fixture gh is unavailable")
+                assert not claim.exists()
+                rerun.assert_called_once_with("gh", post, cwd=self.root)
+                rerun.reset_mock(side_effect=True)
                 rerun.side_effect = subprocess.CalledProcessError(1, ["gh", "api"], output=b"HTTP/2.0 403 Forbidden\r\n\r\n", stderr=b"Resource not accessible")
                 diagnostic = benchmarks("--resume-fetch", "101", error="GitHub rejected the benchmark rerun (HTTP 403)")
                 assert "--resume-fetch 101" in diagnostic
@@ -515,7 +526,9 @@ class TestReleaseStaging:
                 benchmarks("--resume-fetch", "101")
             rerun.assert_called_once_with("gh", post, cwd=self.root)
             assert json.loads(claim.read_bytes())["failed_job"] == failed_job
-            benchmarks("--resume-fetch", "101", error="outcome is uncertain")
+            diagnostic = benchmarks("--resume-fetch", "101", error="outcome is uncertain")
+            assert "inspect run 101 for attempt 2" in diagnostic
+            assert str(claim) in diagnostic
             current = recovered
             benchmarks("--resume-fetch", "101")
             assert rerun.call_count == 1
@@ -530,6 +543,26 @@ class TestReleaseStaging:
             verify_benchmark(settings, self.target, transfer, record_review=False)
         with patch.dict(recovered.jobs[2]["steps"][0], conclusion="failure"), pytest.raises(ValueError, match="required step"):
             verify_benchmark(settings, self.target, transfer, record_review=False)
+
+        if failed_job == "confirm-draft":
+            # Exercise approval storage with the full supported history after provider authentication.
+            history = [hashlib.sha256(f"recovery {attempt}".encode()).hexdigest() for attempt in range(1, 51)]
+            recovered.run["run_attempt"] = 51
+            for job in recovered.jobs:
+                job["run_attempt"] = 51
+            recovered.artifact["name"] = "benchmark-dispatch-101-51"
+            recovered.retain({"benchmark-dispatch.json": json.dumps(dict(run="101", attempt="51", inputs=inputs)).encode()})
+            approval = self.root / "reviewed-benchmark.json"
+            approval.unlink()
+            with patch("research_repo_tools.registry_dispatch._benchmark_recovery", return_value=(recovered.run, history)):
+                verify_benchmark(settings, self.target, transfer, record_review=True)
+                retained = approval.read_bytes()
+                assert len(retained) > 4096
+                assert json.loads(retained)["recovery"] == history
+                verify_benchmark(settings, self.target, transfer, record_review=False)
+                approval.write_bytes(retained + b"x")
+                with pytest.raises(ValueError, match="exceeds its byte limit"):
+                    verify_benchmark(settings, self.target, transfer, record_review=False)
 
     def test_review_and_publish_require_the_original_successful_benchmark(self, resources, subtests):
         from research_repo_tools.process import run_git_command

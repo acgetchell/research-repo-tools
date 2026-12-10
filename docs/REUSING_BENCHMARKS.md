@@ -370,9 +370,15 @@ checks the complete live draft inventory and records the failed draft read, its 
 Review and publication recheck each failed attempt, its authorization and the successful verifier's input receipt and job ID.
 If GitHub explicitly rejects the request, the command reports the HTTP status and releases the claim. Correct the reported problem
 (for example, grant the credential Actions write access after HTTP 403), then repeat the same command from the original handoff.
-If the rerun response is uncertain, inspect the original run and preserve the authorization. Repeating the command
-recognizes a recovery already in progress. Missing receipts, a failed content check or a workflow without evidence of
-exhausted retries require a publication hold.
+If the process stops or loses the response, keep the claim and inspect the original run for the authorized attempt.
+Once that attempt appears, repeat the same command to continue it. The previous attempt can still show failure while GitHub processes a rerun request.
+
+To reconcile a claim for an unsent or rejected request, first ensure all controllers for this handoff have exited. Match the request to its repository,
+run ID and attempt using the controller's request log. Confirm that the request never left the controller or that GitHub explicitly
+rejected that POST (HTTP 400, 401, 403, 404, 405, 422 or 429). Check the original run again for the authorized attempt.
+If it has not started and that evidence accounts for the request, move the claim to a separate evidence directory alongside the
+request log, correct the cause and repeat the same command. Without that evidence, preserve the claim and hold publication.
+Missing receipts, a failed content check or a workflow without evidence of exhausted retries also require a publication hold.
 
 ### Verify a staged Python benchmark
 

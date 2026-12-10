@@ -90,6 +90,7 @@ _DEFAULT_WAIT_ATTEMPTS = 241
 _DEFAULT_WAIT_INTERVAL = 30
 _MAX_WAIT_ATTEMPTS = 721
 _GH_EXECUTABLE = ContextVar("release_gh_executable", default="gh")
+_GH_READ_DEADLINE = ContextVar[float | None]("release_gh_read_deadline", default=None)
 _RECOVERY = (
     "Rerun ALL jobs of the original main-push {workflow} run for this exact commit within GitHub's 30-day rerun window, then retry preparation. "
     "After that window, land a new reviewed commit on main and follow the explicitly authorized unpublished-candidate correction procedure; preserve published releases. "
@@ -298,6 +299,8 @@ class RunAttemptPolicy:
     event: str = "push"
 
     def __post_init__(self) -> None:
+        if not isinstance(self.validation, ValidationPolicy):
+            raise TypeError("validation must be a ValidationPolicy")
         _integer(self.repository_id, "repository ID")
         _integer(self.workflow_id, "workflow ID")
         _integer(self.app_id, "GitHub App ID")
@@ -344,6 +347,15 @@ def _transient_read(error: subprocess.TimeoutExpired | subprocess.CalledProcessE
     return any(message in diagnostic.lower() for message in ("tls handshake timeout", "connection reset by peer", "i/o timeout"))
 
 
+def _remaining_seconds(deadline: float | None) -> float:
+    if deadline is None:
+        return math.inf
+    seconds = deadline - time.monotonic()
+    if seconds <= 0:
+        raise ValueError("deadline expired while verifying the workflow attempt")
+    return seconds
+
+
 def retry_github_read[T](description: str, read: Callable[[], T]) -> T:
     """Retry only an explicitly read-only transport call, before parsing its evidence."""
     for attempt in range(3):
@@ -355,7 +367,7 @@ def retry_github_read[T](description: str, read: Callable[[], T]) -> T:
             if attempt == 2:
                 error.add_note(f"GitHub read {description} failed after 3 attempts. Resume the same step from the original checkout and handoff.")
                 raise
-            time.sleep(2**attempt)
+            time.sleep(min(2**attempt, _remaining_seconds(_GH_READ_DEADLINE.get())))
     raise AssertionError("unreachable GitHub retry state")
 
 
@@ -370,7 +382,8 @@ def gh(*args: str, cwd: Path | None = None) -> str:
         executable = str(Path(selected).absolute())
 
     def invoke() -> str:
-        return subprocess.run([executable, *args], cwd=cwd, check=True, capture_output=True, text=True, encoding="utf-8", timeout=120).stdout
+        timeout = min(120, _remaining_seconds(_GH_READ_DEADLINE.get()))
+        return subprocess.run([executable, *args], cwd=cwd, check=True, capture_output=True, text=True, encoding="utf-8", timeout=timeout).stdout
 
     if args[:2] in (("repo", "view"), ("attestation", "verify")) or (
         args[:1] == ("api",) and all(arg in ("--paginate", "--slurp") or not arg.startswith("-") for arg in args)
@@ -646,26 +659,30 @@ def verify_run_attempt(
     Pass expected to compare every retained identity after consuming artifacts. The result
     uses the workflow/run/attempt/check_suite/jobs/provider fields of the original
     security selection. An absolute time.monotonic deadline can span several calls.
-    Transport should also bound individual requests. With no deadline, never wait for pending runs.
+    The GitHub API transport shares this deadline. Custom transports must bound their own blocking calls.
+    With no deadline, never wait for pending runs.
     completed=False supports inspecting completed jobs inside a still-running producer.
     """
     _commit(commit)
-    if deadline is not None and (not math.isfinite(deadline) or not math.isfinite(interval) or interval <= 0):
-        raise ValueError("expected a finite monotonic deadline and positive polling interval")
-
-    def remaining() -> float:
-        if deadline is None:
-            return math.inf
-        seconds = deadline - time.monotonic()
-        if seconds <= 0:
-            raise ValueError("deadline expired while verifying the workflow attempt")
-        return seconds
+    outer_deadline = _GH_READ_DEADLINE.get()
+    if deadline is None:
+        deadline = outer_deadline
+    if deadline is not None:
+        if not math.isfinite(deadline) or not math.isfinite(interval) or interval <= 0:
+            raise ValueError("expected a finite monotonic deadline and positive polling interval")
+        if outer_deadline is not None:
+            deadline = min(deadline, outer_deadline)
 
     def observe(endpoint: str) -> Any:
-        remaining()
-        value = read(endpoint)
-        remaining()
-        return value
+        with _GH_READ_DEADLINE.set(deadline):
+            _remaining_seconds(deadline)
+            try:
+                value = read(endpoint)
+            except Exception:
+                _remaining_seconds(deadline)
+                raise
+            _remaining_seconds(deadline)
+            return value
 
     validation = policy.validation
     if expected is not None:
@@ -682,7 +699,7 @@ def verify_run_attempt(
         while (run_attempt := _successful_attempt(policy, commit, discovery_workflow, observe)) is None:
             if deadline is None:
                 raise ValueError("no completed unambiguous workflow run")
-            time.sleep(min(interval, remaining()))
+            time.sleep(min(interval, _remaining_seconds(deadline)))
     identifier, attempt = run_attempt
     run = read_run_attempt(policy, commit, identifier, attempt, observe, completed=completed)
     suite = run["check_suite_id"]

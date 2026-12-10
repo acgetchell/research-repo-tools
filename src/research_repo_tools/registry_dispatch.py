@@ -224,6 +224,14 @@ def _require_dispatch_capacity(inputs: dict[str, str]) -> None:
         raise ValueError("workflow dispatch inputs exceed GitHub's 65,535-character limit")
 
 
+def _remove_unsent_claim(claim: Path, error: ExecutableNotFoundError) -> None:
+    # Executable discovery failed before a child existed or any bytes were sent.
+    try:
+        claim.unlink(missing_ok=True)
+    except OSError as cleanup:
+        raise ValueError(f"No workflow request was sent ({error}). Could not remove its claim at {claim}: {cleanup}") from error
+
+
 def _dispatch(settings: Config, target: ReleaseTarget, workflow: str, inputs: dict[str, str], journal: Path) -> None:
     _require_dispatch_capacity(inputs)
     request = json.dumps({"ref": target.tag, "inputs": inputs}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -250,11 +258,7 @@ def _dispatch(settings: Config, target: ReleaseTarget, workflow: str, inputs: di
             cwd=settings.root,
         )
     except ExecutableNotFoundError as error:
-        # Executable discovery failed before a child existed or any bytes were sent.
-        try:
-            journal.unlink(missing_ok=True)
-        except OSError as cleanup:
-            raise ValueError(f"No workflow request was sent ({error}). Could not remove its claim at {journal}: {cleanup}") from error
+        _remove_unsent_claim(journal, error)
         raise
     except (subprocess.SubprocessError, OSError) as error:
         diagnostic = workflow_diagnostic(format_exception_diagnostics(error), single_line=True)
@@ -473,11 +477,11 @@ def _resume_benchmark(settings: Config, target: ReleaseTarget, state: Path, work
     except FileExistsError:
         if _read(claim, 4096) != proof:
             raise ValueError("conflicting benchmark recovery claim") from None
-        raise ValueError(f"benchmark rerun outcome is uncertain; inspect run {identifier} before retrying") from None
+        raise ValueError(f"benchmark rerun outcome is uncertain; inspect run {identifier} for attempt {next_attempt} and preserve {claim}") from None
     try:
         run_command_bytes("gh", ["api", "--include", "--method", "POST", f"repos/{target.repository}/actions/runs/{identifier}/rerun"], cwd=settings.root)
-    except ExecutableNotFoundError:
-        claim.unlink()
+    except ExecutableNotFoundError as error:
+        _remove_unsent_claim(claim, error)
         raise
     except (OSError, subprocess.SubprocessError) as error:
         # gh --include puts the HTTP status on the first stdout line. A body or
@@ -571,7 +575,7 @@ def verify_benchmark(settings: Config, target: ReleaseTarget, transfer: bytes | 
     if record_review:
         _retain(reviewed, selection)
         print(f"Verified benchmark run {identifier} attempt {attempt}, job {verified[job]}, for transfer {inputs['digest']}")
-    elif not reviewed.is_file() or _read(reviewed, 4096) != selection:
+    elif not reviewed.is_file() or _read(reviewed, len(selection)) != selection:
         raise ValueError("benchmark verification differs from the original draft review; check the handoff and run just release-review")
 
 

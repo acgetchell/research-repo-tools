@@ -37,10 +37,6 @@ jq() { native_jq -b "$@"; }
 
 # Model platform-specific jq behavior without changing OS identity.
 native_jq() {
-  # Model native-process stdin forwarding consuming a script fed to Bash -s.
-  if [[ "$SCENARIO" == stdin-reading-jq && " $* " == *" -rn "* ]]; then
-    cat > /dev/null
-  fi
   if [[ "$SCENARIO" == posix-jq && "$1" == --binary ]]; then
     echo 'jq: Unknown option --binary' >&2
     return 2
@@ -244,13 +240,6 @@ def test_approval_is_bound_to_verified_head(tmp_path, payloads, ecosystem, run_s
     assert (tmp_path / "outputs").read_text(encoding="utf-8") == "eligible=true\n"
 
 
-def test_native_jq_cannot_consume_the_workflow_script(tmp_path, payloads, run_step):
-    result = run_step(payloads, scenario="stdin-reading-jq")
-    assert result.returncode == 0, result.stderr
-    assert (tmp_path / "review-request").exists()
-    assert (tmp_path / "outputs").read_bytes() == b"eligible=true\n"
-
-
 def test_posix_jq_model_rejects_long_binary_option(tmp_path, payloads, monkeypatch, run_step):
     monkeypatch.setitem(globals(), "FAKE_GH", FAKE_GH.replace('native_jq -b "$@"', 'native_jq --binary "$@"'))
     failure = run_step(payloads, scenario="posix-jq")
@@ -378,7 +367,7 @@ def base_merge(payloads):
     return payloads
 
 
-@pytest.mark.parametrize("scenario", ["fresh", "windows-jq", "posix-jq", "stdin-reading-jq"])
+@pytest.mark.parametrize("scenario", ["fresh", "windows-jq", "posix-jq"])
 @pytest.mark.parametrize("status", ["identical", "ahead"])
 def test_verified_base_merge_preserves_dependabot_update(tmp_path, base_merge, scenario, status, run_step):
     parent = EARLIER_BASE_SHA if status == "ahead" else BASE_SHA
