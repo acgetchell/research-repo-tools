@@ -117,8 +117,8 @@ class TestCommandTiming:
             with pytest.raises(ValueError):
                 publish_command_timing(self.root, "timing.toml", name)
 
-    def test_failed_preflight_warmup_sample_probe_and_timeout_never_publish(self, subtests) -> None:
-        for stage in ("preflight", "warmup", "sample", "probe", "timeout"):
+    def test_failed_preflight_warmup_sample_and_probe_never_publish(self, subtests) -> None:
+        for stage in ("preflight", "warmup", "sample", "probe"):
             with subtests.test(stage=stage):
                 self.declare()
                 (self.root / "events").unlink(missing_ok=True)
@@ -126,15 +126,8 @@ class TestCommandTiming:
                 # Each child writes an ordinal before failing, independently
                 # detecting the requested stage without a mock runner.
                 injected = "\ncount=len(pathlib.Path('events').read_text(encoding='utf-8').splitlines())\n"
-                if stage == "timeout":
-                    injected += "import time;time.sleep(30)\npathlib.Path('survived').touch()\n"
-                    # The Windows venv executable launches a second process.
-                    # The base interpreter makes the workload the direct child.
-                    base_python = sys._base_executable  # ty: ignore[missing-attribute]  CPython's base interpreter behind the venv.
-                    self.declare(timeout=0.5, preflight_python=base_python)
-                else:
-                    ordinal = {"preflight": 1, "warmup": 2, "sample": 3, "probe": 1}[stage]
-                    injected += f"if count=={ordinal}: raise SystemExit(27)\n"
+                ordinal = {"preflight": 1, "warmup": 2, "sample": 3, "probe": 1}[stage]
+                injected += f"if count=={ordinal}: raise SystemExit(27)\n"
                 self.script.write_text(source + injected, encoding="utf-8", newline="\n")
                 if stage == "probe":
                     text = (self.root / "timing.toml").read_text(encoding="utf-8")
@@ -145,14 +138,37 @@ class TestCommandTiming:
                     # Probe failure must occur after a successful preflight.
                     self.script.write_text(source, encoding="utf-8", newline="\n")
                     (self.root / "timing.toml").write_text(text, encoding="utf-8", newline="\n")
-                with pytest.raises(subprocess.TimeoutExpired if stage == "timeout" else subprocess.CalledProcessError) as caught:
+                with pytest.raises(subprocess.CalledProcessError) as caught:
                     publish_command_timing(self.root, "timing.toml", "result.json")
-                if stage != "timeout":
-                    assert isinstance(caught.value, subprocess.CalledProcessError)
-                    assert caught.value.returncode == 27
+                assert caught.value.returncode == 27
                 assert not (self.root / "result.json").exists()
-                assert not (self.root / "survived").exists()
                 self.script.write_text(source, encoding="utf-8", newline="\n")
+
+    def test_timeout_stops_the_preflight_child_before_returning(self) -> None:
+        # On Windows the venv launcher creates a second process. Launch the workload directly.
+        base_python = sys._base_executable  # ty: ignore[missing-attribute]  CPython's base interpreter behind the venv.
+        self.declare(timeout=0.5, preflight_python=base_python)
+        self.script.write_bytes(b"import time\ntime.sleep(30)\n")
+        launch = subprocess.Popen
+        children = []
+
+        def record_child(command, **kwargs):
+            child = launch(command, **kwargs)
+            children.append(child)
+            return child
+
+        try:
+            with patch("subprocess.Popen", side_effect=record_child), pytest.raises(subprocess.TimeoutExpired):
+                publish_command_timing(self.root, "timing.toml", "result.json")
+            (child,) = children
+            assert child.args[4:6] == [str(self.script), "prepare"]
+            assert child.poll() is not None, "preflight workload survived the timeout"
+            assert not (self.root / "result.json").exists()
+        finally:
+            for child in children:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait(timeout=10)
 
     def test_malformed_and_incomplete_observations_are_rejected_offline(self, subtests) -> None:
         self.declare(warmups=0, repeats=1)

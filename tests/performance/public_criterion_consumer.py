@@ -109,7 +109,7 @@ sample-count=3
             paths = ((IDS[1], right), (IDS[0], left))
             with subtests.test(left=left, right=right), patch.object(Path, "resolve", side_effect=AssertionError("storage names must not resolve")):
                 plan = SavedSamplePlan("criterion", "v1.2.3", policy, storage_paths=paths)
-            assert plan.storage_paths == tuple(sorted(paths))
+                assert plan.storage_paths == tuple(sorted(paths))
 
     def test_native_record_boundaries_preserve_unicode_and_reject_controls(self, subtests):
         identities = ("group\u0085case", "group\u2028case", "group\u2029case")

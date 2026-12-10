@@ -67,10 +67,12 @@ class TestCommandStreams:
             root = Path(directory)
             manifest = root / "pyproject.toml"
             manifest.mkdir()
-            for shape in ("directory", "invalid TOML"):
+            for shape in ("directory", "invalid TOML", "invalid UTF-8"):
                 if shape == "invalid TOML":
                     manifest.rmdir()
                     manifest.write_bytes(b"[broken")
+                elif shape == "invalid UTF-8":
+                    manifest.write_bytes(b"title='\xff'")
                 with subtests.test(shape=shape), contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
                     assert main(["--root", directory, "templates", "justfile", "--output", "justfile"]) == 1
                     assert out.getvalue() == ""

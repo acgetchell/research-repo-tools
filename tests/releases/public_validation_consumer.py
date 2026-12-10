@@ -64,6 +64,38 @@ class TestValidationConsumer:
         with pytest.raises(TypeError, match="validation must be a ValidationPolicy"):
             RunAttemptPolicy(cast(Any, None), 7, 13, 15368)
 
+    @pytest.mark.parametrize(
+        "updates,diagnostic",
+        [
+            ({"status": "queued", "conclusion": None}, "no completed unambiguous workflow run"),
+            ({"status": "unknown"}, "invalid validation run status"),
+            ({"conclusion": "failure"}, "no successful workflow run"),
+            (
+                {"repository": {"id": 77, "full_name": POLICY.repository}, "head_repository": {"id": 77, "full_name": POLICY.repository}},
+                "configured repository ID",
+            ),
+        ],
+    )
+    def test_discovery_requires_a_successful_run_from_the_pinned_repository(self, updates, diagnostic):
+        candidate = {**run(), **updates}
+        with pytest.raises(ValueError, match=diagnostic):
+            verify_run_attempt(RunAttemptPolicy(POLICY, 7, 13, 15368), COMMIT, workflow_reader(candidate))
+
+    def test_verifying_an_active_producer_requires_an_exact_running_attempt(self):
+        policy = RunAttemptPolicy(POLICY, 7, 13, 15368)
+        with pytest.raises(ValueError, match="in-progress producer requires an explicit run and attempt"):
+            verify_run_attempt(policy, COMMIT, lambda endpoint: pytest.fail(endpoint), completed=False)
+        producer = {**run(), "status": "queued", "conclusion": None}
+        responses = {"actions/workflows/package.yml": WORKFLOW, "actions/runs/123": producer}
+        with pytest.raises(ValueError, match="producer must be running or successfully completed"):
+            verify_run_attempt(policy, COMMIT, responses.__getitem__, completed=False, run_attempt=(123, 2))
+
+    @pytest.mark.parametrize(("deadline", "interval"), [(float("nan"), 1), (10, 0), (10, float("inf"))])
+    def test_invalid_polling_budget_fails_before_reading_github(self, deadline, interval):
+        policy = RunAttemptPolicy(POLICY, 7, 13, 15368)
+        with pytest.raises(ValueError, match="finite monotonic deadline and positive polling interval"):
+            verify_run_attempt(policy, COMMIT, lambda endpoint: pytest.fail(endpoint), deadline=deadline, interval=interval)
+
     def test_select_and_reobserve_independent_provider_attempts(self, subtests):
         from dataclasses import replace
 

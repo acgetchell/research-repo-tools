@@ -210,6 +210,19 @@ class TestReleaseStaging:
             assert cli.main([*args[:-1], "0" * 64]) == 1
         assert self.server.uploaded == [p.read_bytes() for p in self.assets]
 
+    def test_receive_aborts_if_the_relative_destination_moves_during_download(self, monkeypatch):
+        transfer = self.stage()
+        other = self.root / "other"
+        other.mkdir()
+        monkeypatch.chdir(self.root)
+        self.server.on_download = lambda: monkeypatch.chdir(other)
+        with patch.object(release_staging, "_download", side_effect=self.server.download), pytest.raises(ValueError, match="staged asset destination changed"):
+            release_staging.receive_release_assets(
+                self.root, self.target, transfer, transfer_sha256=hashlib.sha256(transfer).hexdigest(), output=Path("restored")
+            )
+        assert not (self.root / "restored").exists()
+        assert not (other / "restored").exists()
+
     def test_publish_reuses_the_exact_reviewed_transfer_without_downloading_again(self):
         transfer = self.stage()
         (self.root / "target.json").write_bytes(serialize_release_target(self.target))
@@ -482,6 +495,26 @@ class TestReleaseStaging:
             benchmarks()
         before = {name: (self.root / name).read_bytes() for name in ("transfer.json", "benchmark-dispatch.json", "benchmark-dispatch.run.json")}
         with patch("research_repo_tools.registry_dispatch.run_command_bytes") as rerun:
+            if failed_job == "fetch":
+                benchmarks("--resume-fetch", "102", error="must select the original dispatch ID")
+                with patch.object(original, "jobs", [*original.jobs, failed]):
+                    benchmarks("--resume-fetch", "101", error="ambiguous benchmark job history")
+                with patch.dict(failed, steps=[*failed["steps"], dict(name="Other check", conclusion="cancelled", status="completed")]):
+                    benchmarks("--resume-fetch", "101", error="only failed step")
+                staged_digest = self.root / "staged-content.sha256"
+                previous = staged_digest.read_bytes()
+                staged_digest.write_bytes(b"0" * 64)
+                benchmarks("--resume-fetch", "101", error="draft differs from the original staged handoff")
+                staged_digest.write_bytes(previous)
+                observe_draft = release_assets._observe_release_target
+
+                def resume_during_inventory(*args, **kwargs):
+                    draft = observe_draft(*args, **kwargs)
+                    original.run.update(status="in_progress", conclusion=None)
+                    return draft
+
+                with patch.dict(original.run), patch.object(release_assets, "_observe_release_target", side_effect=resume_during_inventory):
+                    benchmarks("--resume-fetch", "101", error="benchmark attempt changed before recovery")
             with patch.dict(failed["steps"][1], conclusion="skipped"):
                 benchmarks("--resume-fetch", "101", error="Confirm exhausted GitHub read retries")
             with patch.dict(original.jobs[2], conclusion="failure"):
@@ -529,8 +562,12 @@ class TestReleaseStaging:
             diagnostic = benchmarks("--resume-fetch", "101", error="outcome is uncertain")
             assert "inspect run 101 for attempt 2" in diagnostic
             assert str(claim) in diagnostic
+            with pytest.raises(ValueError, match="has not reached its authorized attempt"):
+                verify_benchmark(settings, self.target, transfer, record_review=True)
+            assert not (self.root / "reviewed-benchmark.json").exists()
             current = recovered
             benchmarks("--resume-fetch", "101")
+            benchmarks()
             assert rerun.call_count == 1
         assert before == {name: (self.root / name).read_bytes() for name in before}
         verify_benchmark(settings, self.target, transfer, record_review=True)
@@ -554,7 +591,7 @@ class TestReleaseStaging:
             recovered.retain({"benchmark-dispatch.json": json.dumps(dict(run="101", attempt="51", inputs=inputs)).encode()})
             approval = self.root / "reviewed-benchmark.json"
             approval.unlink()
-            with patch("research_repo_tools.registry_dispatch._benchmark_recovery", return_value=(recovered.run, history)):
+            with patch("research_repo_tools.registry_dispatch._benchmark_recovery", return_value=(recovered.run, history)) as authenticate:
                 verify_benchmark(settings, self.target, transfer, record_review=True)
                 retained = approval.read_bytes()
                 assert len(retained) > 4096
@@ -563,6 +600,11 @@ class TestReleaseStaging:
                 approval.write_bytes(retained + b"x")
                 with pytest.raises(ValueError, match="exceeds its byte limit"):
                     verify_benchmark(settings, self.target, transfer, record_review=False)
+                approval.write_bytes(retained)
+                authenticate.side_effect = [(recovered.run, history), (recovered.run, history[:-1])]
+                with pytest.raises(ValueError, match="recovery changed during verification"):
+                    verify_benchmark(settings, self.target, transfer, record_review=True)
+                assert approval.read_bytes() == retained
 
     def test_review_and_publish_require_the_original_successful_benchmark(self, resources, subtests):
         from research_repo_tools.process import run_git_command

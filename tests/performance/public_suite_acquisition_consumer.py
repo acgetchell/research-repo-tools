@@ -4503,6 +4503,19 @@ class TestCandidatePublication(AcquisitionCase):
                     with subtests.test(unapproved=command[len(commands)]), redirect_stderr(io.StringIO()) as error:
                         assert main(command) == 1
                         assert "recovery differs from the current benchmark dispatch attempt" in error.getvalue()
+                history.reset_mock()
+                with (
+                    patch.dict(os.environ, GITHUB_WORKFLOW_REF=f"{target.repository}/.github/workflows/release-benchmarks.yml@refs/heads/main"),
+                    redirect_stderr(io.StringIO()) as error,
+                ):
+                    assert main(confirm) == 1
+                    assert "expected the original benchmark dispatch attempt" in error.getvalue()
+                dispatch.write_bytes(deterministic_json({"inputs": {**inputs, "digest": "f" * 64}}))
+                with redirect_stderr(io.StringIO()) as error:
+                    assert main(confirm) == 1
+                    assert "staged batch differs from the trusted transfer" in error.getvalue()
+                stage_event()
+                history.assert_not_called()
             output = owner / "fetch-step-output"
             output.write_bytes(b"")
             with patch.dict(os.environ, GITHUB_OUTPUT=str(output)):
@@ -4769,16 +4782,27 @@ class TestCandidatePublication(AcquisitionCase):
             recovered = json.loads(frozen)
             assert (recovered["run"], recovered["attempt"]) == (101, 1)
             assert "artifact" not in recovered
+            dispatch.unlink()
             with (
                 patch(
                     "research_repo_tools.registry_dispatch.lookup_version", return_value=RegistryVersion("crates-io", native.package, version, present=False)
                 ),
-                patch("research_repo_tools.registry_dispatch._history", return_value=[]),
-                patch("research_repo_tools.registry_dispatch._dispatch") as send,
+                patch("research_repo_tools.registry_dispatch._history", return_value=[]) as history,
+                patch(
+                    "research_repo_tools.registry_dispatch.run_command_bytes", return_value=subprocess.CompletedProcess([], 0, b'{"workflow_run_id":333}')
+                ) as send,
             ):
                 registry_dispatch.upload(settings, target, owner)
-                assert send.call_args.args[3]["proof"].encode() == frozen
-                assert send.call_args.args[3]["transfer"].encode() == transfer
+                inputs = json.loads(dispatch.read_bytes())["inputs"]
+                assert inputs["proof"].encode() == frozen
+                assert inputs["transfer"].encode() == transfer
+                history.return_value = [dict(id=333, run_attempt=1, status="in_progress", conclusion=None)]
+                with redirect_stdout(io.StringIO()) as out:
+                    registry_dispatch.upload(settings, target, owner)
+                assert "Continue the existing registry deployment" in out.getvalue()
+                with patch.dict(failed_job, id=999), pytest.raises(ValueError, match="differs from the original provider records"):
+                    registry_dispatch.upload(settings, target, owner)
+                send.assert_called_once()
             for supplied, expected in (
                 (recovered, None),
                 ({**recovered, "artifact": 201}, "registry dispatch proof fields"),
