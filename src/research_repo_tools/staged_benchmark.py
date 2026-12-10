@@ -29,6 +29,16 @@ from research_repo_tools.release_workflow import _NATIVE, _configuration, _runne
 
 def hosted_benchmark(settings: Config, args: argparse.Namespace) -> None:
     """Authenticate the current job against the staged benchmark dispatch."""
+    try:
+        _verify_benchmark_dispatch(settings, args)
+    except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as error:
+        if args.operation in ("receive-benchmark", "confirm-benchmark") and _transient_read(error) and "GITHUB_OUTPUT" in os.environ:
+            with Path(os.environ["GITHUB_OUTPUT"]).open("ab") as stream:
+                stream.write(b"transient_read=true\n")
+        raise
+
+
+def _verify_benchmark_dispatch(settings: Config, args: argparse.Namespace) -> None:
     started = time.monotonic()
     receive = args.operation == "receive-benchmark"
     confirm = args.operation == "confirm-benchmark"
@@ -84,18 +94,12 @@ def hosted_benchmark(settings: Config, args: argparse.Namespace) -> None:
         print("Verified staged Python distributions and benchmark archive against the retained native acceptance.")
         return
     if receive or confirm:
-        try:
-            if confirm:
-                inventory = staged_inventory(target, transfer, transfer_digest)
-                _require_reviewed_inventory(_observe_release_target(settings.root, target, checkout=None), inventory)
-                print(f"Confirmed {len(inventory)} staged assets on draft {target.release_id} at {target.commit}.")
-            else:
-                receive_release_assets(settings.root, target, transfer, transfer_sha256=transfer_digest, output=args.directory, complete_inventory=True)
-        except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as error:
-            if _transient_read(error) and "GITHUB_OUTPUT" in os.environ:
-                with Path(os.environ["GITHUB_OUTPUT"]).open("ab") as stream:
-                    stream.write(b"transient_read=true\n")
-            raise
+        if confirm:
+            inventory = staged_inventory(target, transfer, transfer_digest)
+            _require_reviewed_inventory(_observe_release_target(settings.root, target, checkout=None), inventory)
+            print(f"Confirmed {len(inventory)} staged assets on draft {target.release_id} at {target.commit}.")
+        else:
+            receive_release_assets(settings.root, target, transfer, transfer_sha256=transfer_digest, output=args.directory, complete_inventory=True)
         return
 
     inventory = staged_inventory(target, transfer, transfer_digest)

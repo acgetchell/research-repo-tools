@@ -42,6 +42,19 @@ SHA = "a" * 40
 PAYLOAD = b"inert\r\n\xff\x00baseline\n"
 
 
+@contextlib.contextmanager
+def locked_claim(claim):
+    unlink = Path.unlink
+
+    def refuse_claim_removal(path, *, missing_ok=False):
+        if path == claim:
+            raise PermissionError("claim is locked")
+        return unlink(path, missing_ok=missing_ok)
+
+    with patch.object(Path, "unlink", refuse_claim_removal):
+        yield
+
+
 class GitHubFixture:
     def __init__(self):
         self.release: dict[str, Any] = {
@@ -499,6 +512,13 @@ class TestReleaseStaging:
                 benchmarks("--resume-fetch", "102", error="must select the original dispatch ID")
                 with patch.object(original, "jobs", [*original.jobs, failed]):
                     benchmarks("--resume-fetch", "101", error="ambiguous benchmark job history")
+                cleanup_job = {**original.jobs[0], "id": 99, "name": "cleanup", "conclusion": "cancelled"}
+                with patch.object(original, "jobs", [*original.jobs, cleanup_job]):
+                    benchmarks("--resume-fetch", "101", error="only failed job")
+                with patch.dict(original.workflow, id=19):
+                    benchmarks("--resume-fetch", "101", error="recovery workflow ID differs")
+                with patch.dict(original.run, status="in_progress", conclusion=None):
+                    benchmarks("--resume-fetch", "101", error="requires a terminal failed run")
                 with patch.dict(failed, steps=[*failed["steps"], dict(name="Other check", conclusion="cancelled", status="completed")]):
                     benchmarks("--resume-fetch", "101", error="only failed step")
                 staged_digest = self.root / "staged-content.sha256"
@@ -508,13 +528,19 @@ class TestReleaseStaging:
                 staged_digest.write_bytes(previous)
                 observe_draft = release_assets._observe_release_target
 
-                def resume_during_inventory(*args, **kwargs):
-                    draft = observe_draft(*args, **kwargs)
-                    original.run.update(status="in_progress", conclusion=None)
-                    return draft
+                for change, diagnostic in (
+                    (lambda: original.run.update(status="in_progress", conclusion=None), "benchmark attempt changed before recovery"),
+                    (lambda: self.destination.write_bytes(b"replaced transfer"), "original benchmark handoff changed before recovery"),
+                ):
 
-                with patch.dict(original.run), patch.object(release_assets, "_observe_release_target", side_effect=resume_during_inventory):
-                    benchmarks("--resume-fetch", "101", error="benchmark attempt changed before recovery")
+                    def change_during_inventory(*args, **kwargs):
+                        draft = observe_draft(*args, **kwargs)
+                        change()
+                        return draft
+
+                    with patch.dict(original.run), patch.object(release_assets, "_observe_release_target", side_effect=change_during_inventory):
+                        benchmarks("--resume-fetch", "101", error=diagnostic)
+                    self.destination.write_bytes(transfer)
             with patch.dict(failed["steps"][1], conclusion="skipped"):
                 benchmarks("--resume-fetch", "101", error="Confirm exhausted GitHub read retries")
             with patch.dict(original.jobs[2], conclusion="failure"):
@@ -550,6 +576,14 @@ class TestReleaseStaging:
                 rerun.assert_called_once_with("gh", post, cwd=self.root)
                 rerun.reset_mock(side_effect=True)
                 rerun.side_effect = subprocess.CalledProcessError(1, ["gh", "api"], output=b"HTTP/2.0 403 Forbidden\r\n\r\n", stderr=b"Resource not accessible")
+                with locked_claim(claim):
+                    diagnostic = benchmarks("--resume-fetch", "101", error="GitHub rejected the benchmark rerun (HTTP 403)")
+                assert f"could not release the claim at {claim}" in diagnostic
+                assert "claim is locked" in diagnostic
+                assert json.loads(claim.read_bytes())["failed_job"] == failed_job
+                claim.rename(self.root / "rejected-recovery.json")
+                rerun.assert_called_once_with("gh", post, cwd=self.root)
+                rerun.reset_mock()
                 diagnostic = benchmarks("--resume-fetch", "101", error="GitHub rejected the benchmark rerun (HTTP 403)")
                 assert "--resume-fetch 101" in diagnostic
                 assert not claim.exists()
@@ -566,6 +600,8 @@ class TestReleaseStaging:
                 verify_benchmark(settings, self.target, transfer, record_review=True)
             assert not (self.root / "reviewed-benchmark.json").exists()
             current = recovered
+            with patch.dict(original.run, conclusion="success"):
+                benchmarks("--resume-fetch", "101", error="expected a terminal draft read failure")
             benchmarks("--resume-fetch", "101")
             benchmarks()
             assert rerun.call_count == 1
@@ -820,16 +856,9 @@ with (
 
         settings = config.parse({}, root=self.root)
         missing = ExecutableNotFoundError("missing gh")
-        unlink = Path.unlink
-
-        def refuse_claim_removal(path, *, missing_ok=False):
-            if path == self.journal:
-                raise PermissionError("claim is locked")
-            return unlink(path, missing_ok=missing_ok)
-
         with (
             patch("research_repo_tools.registry_dispatch.run_command_bytes", side_effect=missing),
-            patch.object(Path, "unlink", refuse_claim_removal),
+            locked_claim(self.journal),
             pytest.raises(ValueError, match="No workflow request was sent") as raised,
         ):
             _dispatch(settings, self.target, "publish.yml", {"tag": TAG}, self.journal)

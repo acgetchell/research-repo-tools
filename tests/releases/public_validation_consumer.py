@@ -63,6 +63,8 @@ class TestValidationConsumer:
     def test_run_attempt_requires_a_validation_policy_at_construction(self):
         with pytest.raises(TypeError, match="validation must be a ValidationPolicy"):
             RunAttemptPolicy(cast(Any, None), 7, 13, 15368)
+        with pytest.raises(ValueError, match="explicit Actions event name"):
+            RunAttemptPolicy(POLICY, 7, 13, 15368, event="pull request")
 
     @pytest.mark.parametrize(
         "updates,diagnostic",
@@ -89,6 +91,11 @@ class TestValidationConsumer:
         responses = {"actions/workflows/package.yml": WORKFLOW, "actions/runs/123": producer}
         with pytest.raises(ValueError, match="producer must be running or successfully completed"):
             verify_run_attempt(policy, COMMIT, responses.__getitem__, completed=False, run_attempt=(123, 2))
+        producer.update(status="completed", conclusion="success")
+        with pytest.raises(ValueError, match="configured repository or workflow ID"):
+            verify_run_attempt(RunAttemptPolicy(POLICY, 77, 13, 15368), COMMIT, responses.__getitem__, run_attempt=(123, 2))
+        with pytest.raises(ValueError, match="differs from the configured workflow ID"):
+            verify_run_attempt(RunAttemptPolicy(POLICY, 7, 99, 15368), COMMIT, responses.__getitem__)
 
     @pytest.mark.parametrize(("deadline", "interval"), [(float("nan"), 1), (10, 0), (10, float("inf"))])
     def test_invalid_polling_budget_fails_before_reading_github(self, deadline, interval):
@@ -209,6 +216,8 @@ class TestValidationConsumer:
 
         with pytest.raises(ValueError, match="differ from the retained selection"):
             verify_run_attempt(policy, COMMIT, read, expected={**selected, "jobs": {"gate": 99}})
+        with pytest.raises(ValueError, match="select an exact run attempt or recheck a retained selection"):
+            verify_run_attempt(policy, COMMIT, read, expected=selected, run_attempt=(current["id"], 2))
 
         for field, diagnostic in (("check_suite_id", "check suite changed"), ("run_attempt", "current run or attempt")):
 
@@ -247,6 +256,23 @@ class TestValidationConsumer:
         with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, stdout="{}")) as transport:
             assert reader("actions/workflows/package.yml") == {}
             assert transport.call_args.kwargs["timeout"] == 120
+
+    def test_nested_verification_keeps_the_outer_deadline_and_original_transport_error(self):
+        policy = RunAttemptPolicy(POLICY, 7, 13, 15368)
+        refusal = subprocess.CalledProcessError(1, ["gh", "api"], stderr="HTTP 403")
+
+        def nested(_endpoint):
+            return verify_run_attempt(policy, COMMIT, partial(api, repository=POLICY.repository), deadline=100)
+
+        with (
+            patch("time.monotonic", return_value=10),
+            patch("subprocess.run", side_effect=refusal) as transport,
+            pytest.raises(subprocess.CalledProcessError) as caught,
+        ):
+            verify_run_attempt(policy, COMMIT, nested, deadline=12)
+        assert caught.value is refusal
+        transport.assert_called_once()
+        assert transport.call_args.kwargs["timeout"] == 2
 
     def test_malformed_artifact_detail_has_a_provider_diagnostic(self, subtests):
         for detail in (None, [], "unavailable"):

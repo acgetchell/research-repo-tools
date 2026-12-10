@@ -90,6 +90,16 @@ class TestCommandStreams:
             assert (failure.value.pos, failure.value.lineno, failure.value.colno) == (len(content), 2, 8)
             assert str(manifest) in str(failure.value)
 
+    @pytest.mark.parametrize("run_id", ["abc", "0"])
+    def test_benchmark_recovery_rejects_invalid_run_ids_before_dispatch(self, run_id, capsys):
+        with patch("research_repo_tools.cli.run") as dispatch, pytest.raises(SystemExit) as raised:
+            main(["release", "workflow", "benchmarks", "v1.0.0", "--resume-fetch", run_id])
+        assert raised.value.code == 2
+        output = capsys.readouterr()
+        assert "expected a positive GitHub ID" in output.err
+        assert output.out == ""
+        dispatch.assert_not_called()
+
     def test_shortened_approval_flags_fail_before_dispatch(self, subtests):
         for args in (
             ["release", "publish", "v1.0.0", "--app"],

@@ -4147,20 +4147,30 @@ class TestCandidatePublication(AcquisitionCase):
                 b'[tool.research-repo-tools.publishing]\nregistry="pypi"\npackage="fixture"\nrepository="example/library"\nrequired-checks=[{name="ci",app-id=1}]\n'
             )
             distributions = PythonDistributionPolicy(("fixture-{version}-py3-none-any.whl", "fixture-{version}.tar.gz"))
-            native_policy = replace(native_policy, guarantee="python-distributions", package_kind="python", distributions=distributions)
-            native_config = interface_policy(workspace, native_policy)
+            python_policy = replace(native_policy, guarantee="python-distributions", package_kind="python", distributions=distributions)
+            native_config = interface_policy(workspace, python_policy)
             provider.return_value = deterministic_json(native)
             workflow = "benchmarks.yml"
             with (
                 patch.dict(os.environ, GITHUB_WORKFLOW_REF=f"{target.repository}/.github/workflows/{workflow}@refs/tags/{target.tag}"),
                 patch("research_repo_tools.staged_benchmark._configuration", return_value={"benchmark-asset": archive, "benchmark-workflow": workflow}),
-                patch("research_repo_tools.staged_benchmark._native_policy_bytes", return_value=native_config.read_bytes()),
+                patch("research_repo_tools.staged_benchmark._native_policy_bytes", return_value=native_config.read_bytes()) as read_native,
                 patch("research_repo_tools.staged_benchmark._checkout") as checkout,
             ):
                 command = ["--root", str(self.root), "--config", str(publishing), "release", "workflow", "check-benchmark", "--directory", str(staged)]
                 assert observe(files, command=command) == (0, "")
-                checkout.assert_called_once_with(self.root, "fixture", version, target.commit, path_in_vcs=native_policy.path_in_vcs, package_kind="python")
+                checkout.assert_called_once_with(self.root, "fixture", version, target.commit, path_in_vcs=python_policy.path_in_vcs, package_kind="python")
                 assert provider.call_args.kwargs["expected"] == deterministic_json(native)
+                (staged / "unreviewed.txt").write_bytes(b"extra")
+                code, detail = observe(files, command=command)
+                assert code == 1
+                assert "differs from the full transfer inventory" in detail
+                (staged / "unreviewed.txt").unlink()
+                publishing.write_bytes(publishing.read_bytes().replace(b'registry="pypi"\n', b""))
+                read_native.return_value = interface_policy(workspace, native_policy).read_bytes()
+                code, detail = observe(files, command=command)
+                assert code == 1
+                assert "staged benchmarks require native Python distributions or independently signed Cargo archive evidence" in detail
             other_package = {**native, "package": {"name": "other", "version": version}}
             code, detail = observe({**files, "acceptance.json": deterministic_json({**json.loads(accepted), "native": other_package})})
             assert code == 1
@@ -4480,14 +4490,16 @@ class TestCandidatePublication(AcquisitionCase):
                     assert "differ from the reviewed inventory" in errors.getvalue()
             assert self.log.read_bytes() == before
             assert observed_source.call_args.args == (checkout, native.package, version, target.commit)
+            output = owner / "fetch-step-output"
             with (
-                patch.dict(os.environ, GITHUB_RUN_ATTEMPT="2"),
+                patch.dict(os.environ, GITHUB_RUN_ATTEMPT="2", GITHUB_OUTPUT=str(output)),
                 patch("research_repo_tools.registry_dispatch._benchmark_recovery", return_value=({"run_attempt": 2}, ["verified prior failure"])) as history,
             ):
                 inputs = json.loads(dispatch.read_bytes())["inputs"]
                 recovery_target = replace(target, expected_title=target.tag)
                 for command in (receive, verify, confirm):
                     with subtests.test(command=command[len(commands)]):
+                        output.write_bytes(b"")
                         history.reset_mock(side_effect=True)
                         assert main(command) == 0
                         history.assert_called_once_with(recovery_target, "release-benchmarks.yml", 101, inputs)
@@ -4497,6 +4509,10 @@ class TestCandidatePublication(AcquisitionCase):
                             assert main(command) == 1
                         assert "benchmark recovery differs from the retained authorization" in error.getvalue()
                         history.assert_called_once_with(recovery_target, "release-benchmarks.yml", 101, inputs)
+                        assert output.read_bytes() == b""
+                        history.side_effect = subprocess.TimeoutExpired("gh", 120)
+                        assert main(command) == 1
+                        assert output.read_bytes() == (b"" if command == verify else b"transient_read=true\n")
                 history.reset_mock(side_effect=True)
                 history.return_value = ({"run_attempt": 2}, [])
                 for command in (receive, verify, confirm):
@@ -4516,7 +4532,6 @@ class TestCandidatePublication(AcquisitionCase):
                     assert "staged batch differs from the trusted transfer" in error.getvalue()
                 stage_event()
                 history.assert_not_called()
-            output = owner / "fetch-step-output"
             output.write_bytes(b"")
             with patch.dict(os.environ, GITHUB_OUTPUT=str(output)):
                 with patch("research_repo_tools.release_assets._release_by_id", return_value=replacement):
