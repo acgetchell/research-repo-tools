@@ -162,7 +162,8 @@ class TestCommandTiming:
                 publish_command_timing(self.root, "timing.toml", "result.json")
             (child,) = children
             assert child.args[4:6] == [str(self.script), "prepare"]
-            assert child.poll() is not None, "preflight workload survived the timeout"
+            # A live child returns None. The uninterrupted workload exits with zero.
+            assert child.poll() not in (None, 0), "timeout did not terminate the preflight workload"
             assert not (self.root / "result.json").exists()
         finally:
             for child in children:

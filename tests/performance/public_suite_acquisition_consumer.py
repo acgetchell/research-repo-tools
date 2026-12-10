@@ -4200,13 +4200,23 @@ class TestCandidatePublication(AcquisitionCase):
                 code, error = observe({**files, name: b"substitute"})
                 assert code == 1
                 assert "differs from the accepted native distributions" in error
-                assert observe({n: data for n, data in files.items() if n != name})[0] == 1
-            assert observe({**files, "extra.json": b"extra"})[0] == 1
-            assert observe(files, replacement=True)[0] == 1
-            assert observe(files, wrong_digest=True)[0] == 1
-            for key, value in (("GITHUB_RUN_ATTEMPT", "2"), ("GITHUB_SHA", "d" * 40), ("GITHUB_REF", "refs/heads/main")):
+                code, detail = observe({n: data for n, data in files.items() if n != name})
+                assert code == 1
+                assert "expected exactly the accepted distributions" in detail
+            code, detail = observe({**files, "extra.json": b"extra"})
+            assert code == 1
+            assert "expected exactly the accepted distributions" in detail
+            assert observe(files, replacement=True) == (1, "research-repo-tools: release assets differ from the reviewed inventory\n")
+            assert observe(files, wrong_digest=True) == (1, "research-repo-tools: staged batch differs from the trusted transfer\n")
+            for key, value, diagnostic in (
+                ("GITHUB_RUN_ATTEMPT", "2", "preflight attempt or captured draft differs"),
+                ("GITHUB_SHA", "d" * 40, "dispatch differs from the approved repository, tag or commit"),
+                ("GITHUB_REF", "refs/heads/main", "dispatch differs from the approved repository, tag or commit"),
+            ):
                 with patch.dict(os.environ, {key: value}):
-                    assert observe(files)[0] == 1
+                    code, detail = observe(files)
+                    assert code == 1
+                    assert diagnostic in detail
         assert self.log.read_bytes() == log
 
     def test_dispatched_published_candidate_verifies_the_original_acquisition_and_signed_crate(self, resources, subtests):
