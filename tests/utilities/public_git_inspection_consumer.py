@@ -7,32 +7,32 @@ import struct
 import subprocess
 import sys
 import tempfile
-import unittest
 from pathlib import Path
-from typing import override
 from unittest.mock import patch
+
+import pytest
 
 from research_repo_tools.git_inspect import git_diff_paths_bytes, git_status_bytes
 from research_repo_tools.process import run_git_bytes
 
 
-class TestInspectionBoundary(unittest.TestCase):
-    def test_invalid_arguments_fail_before_launch(self) -> None:
+class TestInspectionBoundary:
+    def test_invalid_arguments_fail_before_launch(self, subtests) -> None:
         with patch("subprocess.run", side_effect=AssertionError("must not launch")):
             for query in (git_status_bytes, git_diff_paths_bytes):
                 for paths in ("file", b"file", [Path("file")]):
-                    with self.subTest(query=query, paths=paths), self.assertRaises(TypeError):
+                    with subtests.test(query=query, paths=paths), pytest.raises(TypeError):
                         query(paths=paths)  # ty: ignore[invalid-argument-type] -- malformed public boundary input
                 for paths in ([""], ["nul\0path"]):
-                    with self.subTest(query=query, paths=paths), self.assertRaises(ValueError):
+                    with subtests.test(query=query, paths=paths), pytest.raises(ValueError):
                         query(paths=paths)
                 for timeout in (0, -1, float("inf"), float("nan"), None):
-                    with self.subTest(query=query, timeout=timeout), self.assertRaises(ValueError):
+                    with subtests.test(query=query, timeout=timeout), pytest.raises(ValueError):
                         query(timeout=timeout)  # ty: ignore[invalid-argument-type] -- bounded inspection rejects None
             for base in ("", "HEAD\0", 1):
-                with self.assertRaises(ValueError):
+                with pytest.raises(ValueError):
                     git_diff_paths_bytes(base=base)  # ty: ignore[invalid-argument-type] -- malformed public boundary input
-            with self.assertRaises(TypeError):
+            with pytest.raises(TypeError):
                 git_diff_paths_bytes(cached="yes")  # ty: ignore[invalid-argument-type] -- malformed public boundary input
 
     def test_environment_overrides_and_difference_exit_do_not_change_byte_transport(self) -> None:
@@ -52,55 +52,55 @@ class TestInspectionBoundary(unittest.TestCase):
             selected = git_diff_paths_bytes(paths=["--output=literal"], env=environment, timeout=7)
         arguments = execute.call_args.args[0]
         supplied = execute.call_args.kwargs["env"]
-        self.assertEqual(environment, before)
-        self.assertNotIn("HOME", supplied)
+        assert environment == before
+        assert "HOME" not in supplied
         for key in ("GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"):
-            self.assertNotIn(key, supplied)
-        self.assertEqual(supplied["GIT_INDEX_FILE"], "selected-index")
-        self.assertIn("--no-optional-locks", arguments)
-        self.assertIn("diff.autoRefreshIndex=false", arguments)
-        self.assertIn("core.fsmonitor=false", arguments)
-        self.assertEqual(arguments[-2:], ["--", "--output=literal"])
-        self.assertEqual(execute.call_args.kwargs["timeout"], 7)
-        self.assertEqual(selected.returncode, 1)
-        self.assertEqual(selected.stdout, output)
-        self.assertEqual(selected.stderr, b"warning\xff\r\n")
+            assert key not in supplied
+        assert supplied["GIT_INDEX_FILE"] == "selected-index"
+        assert "--no-optional-locks" in arguments
+        assert "diff.autoRefreshIndex=false" in arguments
+        assert "core.fsmonitor=false" in arguments
+        assert arguments[-2:] == ["--", "--output=literal"]
+        assert execute.call_args.kwargs["timeout"] == 7
+        assert selected.returncode == 1
+        assert selected.stdout == output
+        assert selected.stderr == b"warning\xff\r\n"
 
     def test_stat_only_exit_and_malformed_numstat_are_not_silent_differences(self) -> None:
         result = subprocess.CompletedProcess(["git"], 1, b"", b"")
         with patch("research_repo_tools.git_inspect.run_git_bytes", return_value=result):
             selected = git_diff_paths_bytes()
-        self.assertEqual((selected.returncode, selected.stdout), (0, b""))
+        assert (selected.returncode, selected.stdout) == (0, b"")
         for output in (b"malformed\0", b"0\t0\t\0"):
             result = subprocess.CompletedProcess(["git"], 0, output, b"")
-            with patch("research_repo_tools.git_inspect.run_git_bytes", return_value=result), self.assertRaisesRegex(ValueError, "numstat"):
+            with patch("research_repo_tools.git_inspect.run_git_bytes", return_value=result), pytest.raises(ValueError, match="numstat"):
                 git_diff_paths_bytes()
 
-    def test_fatal_results_and_timeouts_keep_original_diagnostics(self) -> None:
+    def test_fatal_results_and_timeouts_keep_original_diagnostics(self, subtests) -> None:
         for query in (git_status_bytes, git_diff_paths_bytes):
             codes = (1, 128, -9) if query is git_status_bytes else (2, 128, -9)
             for code in codes:
                 result = subprocess.CompletedProcess(["git", "query"], code, b"partial\xff", b"fatal\xff\r\n")
                 with (
-                    self.subTest(query=query, code=code),
+                    subtests.test(query=query, code=code),
                     patch("research_repo_tools.git_inspect.run_git_bytes", return_value=result),
-                    self.assertRaises(subprocess.CalledProcessError) as raised,
+                    pytest.raises(subprocess.CalledProcessError) as raised,
                 ):
                     query()
-                self.assertEqual((raised.exception.returncode, raised.exception.stdout, raised.exception.stderr), (code, result.stdout, result.stderr))
+                assert (raised.value.returncode, raised.value.stdout, raised.value.stderr) == (code, result.stdout, result.stderr)
             error = subprocess.TimeoutExpired(["git", "query"], 7, output=b"partial\xff", stderr=b"waiting\r\n")
-            with patch("research_repo_tools.git_inspect.run_git_bytes", side_effect=error), self.assertRaises(subprocess.TimeoutExpired) as raised:
+            with patch("research_repo_tools.git_inspect.run_git_bytes", side_effect=error), pytest.raises(subprocess.TimeoutExpired) as raised:
                 query(timeout=7)
-            self.assertIs(raised.exception, error)
+            assert raised.value is error
 
 
-class TestGitInspection(unittest.TestCase):
-    @override
-    def setUp(self) -> None:
+class TestGitInspection:
+    @pytest.fixture(autouse=True)
+    def prepare_git_inspection(self, resources) -> None:
         if os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1":
-            self.skipTest("Git mutations disabled by RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS=1")
+            pytest.skip("Git mutations disabled by RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS=1")
         temporary = tempfile.TemporaryDirectory(prefix="git-inspection-")
-        self.addCleanup(temporary.cleanup)
+        resources.callback(temporary.cleanup)
         self.root = Path(temporary.name).resolve() / "consumer café"
         self.root.mkdir()
         # Isolate user/system Git policy and repository-selection variables.
@@ -131,7 +131,7 @@ class TestGitInspection(unittest.TestCase):
     def snapshot(self) -> tuple[bytes, bytes]:
         return self.index.read_bytes(), self.git("ls-files", "--stage", "-z")
 
-    def test_stale_and_racy_metadata_preserve_index_and_select_content_changes(self) -> None:
+    def test_stale_and_racy_metadata_preserve_index_and_select_content_changes(self, subtests) -> None:
         names = ("clean.txt", "deleted.txt", "partial.txt", "racy.txt", "staged.txt", "unstaged.txt")
         stamp = 946_684_800_000_000_000
         for name in names:
@@ -149,8 +149,8 @@ class TestGitInspection(unittest.TestCase):
         # Verify serialized v2 metadata, then force a stat-only discrepancy and
         # a same-size, same-mtime edit in the index's racy timestamp window.
         data = self.index.read_bytes()
-        self.assertEqual(struct.unpack("!4sII", data[:12]), (b"DIRC", 2, len(names)))
-        self.assertEqual(hashlib.sha1(data[:-20]).digest(), data[-20:])
+        assert struct.unpack("!4sII", data[:12]) == (b"DIRC", 2, len(names))
+        assert hashlib.sha1(data[:-20]).digest() == data[-20:]
         cursor = 12
         cached = {}
         for _ in names:
@@ -160,14 +160,14 @@ class TestGitInspection(unittest.TestCase):
             cached[os.fsdecode(data[cursor + 62 : end])] = metadata
             cursor = start + ((end - start + 8) // 8) * 8
         for name in ("clean.txt", "racy.txt"):
-            self.assertEqual(cached[name][2:4], (stamp // 1_000_000_000, 0))
-            self.assertEqual(cached[name][9], 5)
+            assert cached[name][2:4] == (stamp // 1_000_000_000, 0)
+            assert cached[name][9] == 5
         os.utime(self.root / "clean.txt", ns=(stamp + 2_000_000_000, stamp + 2_000_000_000))
         (self.root / "racy.txt").write_bytes(b"edit\n")
         os.utime(self.root / "racy.txt", ns=(stamp, stamp))
         os.utime(self.index, ns=(stamp, stamp))
-        self.assertEqual((self.root / "racy.txt").stat().st_mtime_ns, self.index.stat().st_mtime_ns)
-        self.assertNotEqual((self.root / "clean.txt").stat().st_mtime_ns, stamp)
+        assert (self.root / "racy.txt").stat().st_mtime_ns == self.index.stat().st_mtime_ns
+        assert (self.root / "clean.txt").stat().st_mtime_ns != stamp
         before = self.snapshot()
         queries = (
             (None, False, {"deleted.txt", "partial.txt", "racy.txt", "unstaged.txt"}),
@@ -176,25 +176,29 @@ class TestGitInspection(unittest.TestCase):
             ("HEAD", True, {"partial.txt", "staged.txt"}),
         )
         for base, cached, expected in queries:
-            with self.subTest(base=base, cached=cached):
+            with subtests.test(base=base, cached=cached):
                 result = git_diff_paths_bytes(self.root, env=self.env, base=base, cached=cached)
-                self.assertEqual(result.returncode, 1)
-                self.assertEqual({os.fsdecode(path) for path in result.stdout.split(b"\0") if path}, expected)
-                self.assertEqual(self.snapshot(), before)
+                assert result.returncode == 1
+                assert {os.fsdecode(path) for path in result.stdout.split(b"\0") if path} == expected
+                assert self.snapshot() == before
         status = git_status_bytes(self.root, env=self.env)
-        self.assertEqual(status.returncode, 0)
-        self.assertEqual(
-            set(status.stdout.split(b"\0")) - {b""},
-            {b" D deleted.txt", b"MM partial.txt", b" M racy.txt", b"M  staged.txt", b" M unstaged.txt", b"?? new.txt"},
-        )
-        self.assertEqual(self.snapshot(), before)
+        assert status.returncode == 0
+        assert set(status.stdout.split(b"\0")) - {b""} == {
+            b" D deleted.txt",
+            b"MM partial.txt",
+            b" M racy.txt",
+            b"M  staged.txt",
+            b" M unstaged.txt",
+            b"?? new.txt",
+        }
+        assert self.snapshot() == before
         # The clean selection must not inherit diff's stat-only false positives.
         clean = git_diff_paths_bytes(self.root, paths=["clean.txt"], env=self.env)
-        self.assertEqual((clean.returncode, clean.stdout), (0, b""))
-        self.assertEqual(git_status_bytes(self.root, paths=["clean.txt"], env=self.env).stdout, b"")
-        self.assertEqual(self.snapshot(), before)
+        assert (clean.returncode, clean.stdout) == (0, b"")
+        assert git_status_bytes(self.root, paths=["clean.txt"], env=self.env).stdout == b""
+        assert self.snapshot() == before
 
-    def test_literal_paths_nested_cwd_and_config_overrides(self) -> None:
+    def test_literal_paths_nested_cwd_and_config_overrides(self, subtests) -> None:
         names = ("-dash.txt", "[literal].txt", "l.txt", "space café.txt", "nested/tracked.txt", "old.txt")
         (self.root / "nested").mkdir()
         for name in names:
@@ -211,18 +215,18 @@ class TestGitInspection(unittest.TestCase):
         env = {**self.env, "GIT_OPTIONAL_LOCKS": "1", "GIT_GLOB_PATHSPECS": "1", "GIT_ICASE_PATHSPECS": "1"}
         before = self.snapshot()
         for name in names[:-1]:
-            with self.subTest(name=name):
+            with subtests.test(name=name):
                 expected = os.fsencode(name) + b"\0"
-                self.assertEqual(git_diff_paths_bytes(self.root, paths=[name], cached=True, env=env).stdout, expected)
-                self.assertEqual(git_status_bytes(self.root, paths=[name], env=env).stdout, b"M  " + expected)
+                assert git_diff_paths_bytes(self.root, paths=[name], cached=True, env=env).stdout == expected
+                assert git_status_bytes(self.root, paths=[name], env=env).stdout == b"M  " + expected
         nested = self.root / "nested"
-        self.assertEqual(git_diff_paths_bytes(nested, paths=["tracked.txt"], cached=True, env=env).stdout, b"nested/tracked.txt\0")
-        self.assertEqual(git_status_bytes(nested, paths=["tracked.txt"], env=env).stdout, b"M  nested/tracked.txt\0")
-        self.assertEqual(git_diff_paths_bytes(self.root, paths=["old.txt", "renamed.txt"], cached=True, env=env).stdout, b"old.txt\0renamed.txt\0")
-        self.assertEqual(git_status_bytes(self.root, paths=["old.txt", "renamed.txt"], env=env).stdout, b"D  old.txt\0A  renamed.txt\0")
-        self.assertEqual(self.snapshot(), before)
+        assert git_diff_paths_bytes(nested, paths=["tracked.txt"], cached=True, env=env).stdout == b"nested/tracked.txt\0"
+        assert git_status_bytes(nested, paths=["tracked.txt"], env=env).stdout == b"M  nested/tracked.txt\0"
+        assert git_diff_paths_bytes(self.root, paths=["old.txt", "renamed.txt"], cached=True, env=env).stdout == b"old.txt\0renamed.txt\0"
+        assert git_status_bytes(self.root, paths=["old.txt", "renamed.txt"], env=env).stdout == b"D  old.txt\0A  renamed.txt\0"
+        assert self.snapshot() == before
 
-    def test_unborn_index_alternate_index_and_fatal_revision(self) -> None:
+    def test_unborn_index_alternate_index_and_fatal_revision(self, subtests) -> None:
         (self.root / "first.txt").write_bytes(b"first\n")
         self.git("add", "first.txt")
         original = self.snapshot()
@@ -232,16 +236,16 @@ class TestGitInspection(unittest.TestCase):
         self.git("add", "second.txt")
         before = self.snapshot()
         env = {**self.env, "GIT_INDEX_FILE": str(alternate)}
-        self.assertEqual(git_diff_paths_bytes(self.root, cached=True, env=env).stdout, b"first.txt\0")
-        self.assertEqual(git_status_bytes(self.root, env=env).stdout, b"A  first.txt\0?? second.txt\0")
+        assert git_diff_paths_bytes(self.root, cached=True, env=env).stdout == b"first.txt\0"
+        assert git_status_bytes(self.root, env=env).stdout == b"A  first.txt\0?? second.txt\0"
         for base in ("absent-revision", "--output=must-not-exist"):
-            with self.subTest(base=base), self.assertRaises(subprocess.CalledProcessError) as raised:
+            with subtests.test(base=base), pytest.raises(subprocess.CalledProcessError) as raised:
                 git_diff_paths_bytes(self.root, base=base, env=env)
-            self.assertNotEqual(raised.exception.returncode, 1)
-            self.assertIn(b"fatal:", raised.exception.stderr)
-        self.assertFalse((self.root / "must-not-exist").exists())
-        self.assertEqual(alternate.read_bytes(), original[0])
-        self.assertEqual(self.snapshot(), before)
+            assert raised.value.returncode != 1
+            assert b"fatal:" in raised.value.stderr
+        assert not (self.root / "must-not-exist").exists()
+        assert alternate.read_bytes() == original[0]
+        assert self.snapshot() == before
 
     def test_byte_paths_empty_files_and_mode_changes(self) -> None:
         names = ["binary.txt", "mode.txt"]
@@ -262,9 +266,9 @@ class TestGitInspection(unittest.TestCase):
         self.git("update-index", "--chmod=+x", "mode.txt")
         before = self.snapshot()
         result = git_diff_paths_bytes(self.root, cached=True, env=self.env)
-        self.assertEqual(result.returncode, 1)
-        self.assertEqual(set(result.stdout.split(b"\0")), {b"", b"empty.txt", *(os.fsencode(name) for name in names)})
-        self.assertEqual(self.snapshot(), before)
+        assert result.returncode == 1
+        assert set(result.stdout.split(b"\0")) == {b"", b"empty.txt", *(os.fsencode(name) for name in names)}
+        assert self.snapshot() == before
 
     def test_clean_filters_apply_but_external_diff_and_textconv_do_not_run(self) -> None:
         script = self.root / "filter.py"
@@ -289,19 +293,15 @@ class TestGitInspection(unittest.TestCase):
         (self.root / "data.txt").write_bytes(b"WORK:same\r\n\xff")
         before = self.snapshot()
         result = git_diff_paths_bytes(self.root, paths=["data.txt"], env=self.env)
-        self.assertEqual((result.returncode, result.stdout), (0, b""))
+        assert (result.returncode, result.stdout) == (0, b"")
         # Native status short-circuits on the size discrepancy, whereas numstat
         # compares the filtered bytes. Preserve both native status and accurate
         # diff selection rather than treating their contracts as identical.
         native_status = self.git("--no-optional-locks", "status", "--porcelain=v1", "-z", "--", "data.txt")
-        self.assertEqual(native_status, b" M data.txt\0")
-        self.assertEqual(git_status_bytes(self.root, paths=["data.txt"], env=self.env).stdout, native_status)
-        self.assertEqual(self.snapshot(), before)
+        assert native_status == b" M data.txt\0"
+        assert git_status_bytes(self.root, paths=["data.txt"], env=self.env).stdout == native_status
+        assert self.snapshot() == before
         (self.root / "data.txt").write_bytes(b"WORK:different\r\n\xff")
-        self.assertEqual(git_diff_paths_bytes(self.root, paths=["data.txt"], env=self.env).stdout, b"data.txt\0")
-        self.assertFalse((self.root / "unexpected-helper").exists())
-        self.assertEqual(self.snapshot(), before)
-
-
-if __name__ == "__main__":
-    unittest.main()
+        assert git_diff_paths_bytes(self.root, paths=["data.txt"], env=self.env).stdout == b"data.txt\0"
+        assert not (self.root / "unexpected-helper").exists()
+        assert self.snapshot() == before

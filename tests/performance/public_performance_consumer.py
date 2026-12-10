@@ -10,7 +10,6 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-import unittest
 import urllib.error
 import zipfile
 from dataclasses import replace
@@ -19,8 +18,7 @@ from pathlib import Path
 from typing import cast
 from unittest.mock import patch
 
-if __package__ in (None, ""):
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+import pytest
 
 from research_repo_tools.archives import ArchiveLimits, download_asset, extract_archive
 from research_repo_tools.criterion import (
@@ -55,26 +53,26 @@ from research_repo_tools.publication import plan_outputs
 from tests.fixtures.archives import zip_asset
 
 
-class TestPerformanceConsumer(unittest.TestCase):
-    def test_confidence_interval_is_complete_and_survives_sample_restoration(self):
+class TestPerformanceConsumer:
+    def test_confidence_interval_is_complete_and_survives_sample_restoration(self, subtests):
         interval = ConfidenceInterval(11, 12, 0.95)
         estimate = Estimate(10, interval)
-        self.assertEqual((estimate.lower, estimate.upper, estimate.confidence_level), (11, 12, 0.95))
+        assert (estimate.lower, estimate.upper, estimate.confidence_level) == (11, 12, 0.95)
         sample = Sample((("case", estimate),))
         payload = serialize_sample(sample)
-        self.assertEqual(parse_sample(payload), sample)
+        assert parse_sample(payload) == sample
         row = json.loads(payload)["estimates"][0]
-        self.assertEqual(row, {"benchmark": "case", "point": 10.0, "lower": 11.0, "upper": 12.0, "confidence_level": 0.95})
-        self.assertIsNone(replace(estimate, interval=None).lower)
+        assert row == {"benchmark": "case", "point": 10.0, "lower": 11.0, "upper": 12.0, "confidence_level": 0.95}
+        assert replace(estimate, interval=None).lower is None
         for fields in ({"lower": 13}, {"upper": 0}, {"confidence_level": 1}, {"lower": float("nan")}, {"upper": True}):
-            with self.subTest(fields=fields), self.assertRaises(ValueError):
+            with subtests.test(fields=fields), pytest.raises(ValueError):
                 replace(interval, **fields)
-        with self.assertRaisesRegex(TypeError, "ConfidenceInterval"):
+        with pytest.raises(TypeError, match="ConfidenceInterval"):
             replace(estimate, interval=(11, 12))
         for lower, upper, level in ((11, None, 0.95), (None, 12, None), (None, None, 0.95), (13, 12, None)):
             document = json.loads(payload)
             document["estimates"][0].update(lower=lower, upper=upper, confidence_level=level)
-            with self.subTest(lower=lower, upper=upper, level=level), self.assertRaises(ValueError):
+            with subtests.test(lower=lower, upper=upper, level=level), pytest.raises(ValueError):
                 parse_sample(deterministic_json(document))
 
     def test_failed_download_closes_error_response_and_can_retry(self):
@@ -92,17 +90,17 @@ class TestPerformanceConsumer(unittest.TestCase):
             error = urllib.error.HTTPError(url, 503, "unavailable", Message(), body)
             response = Response(payload)
             with patch("urllib.request.OpenerDirector.open", side_effect=[error, response]) as transport:
-                with self.assertRaises(urllib.error.HTTPError) as caught:
+                with pytest.raises(urllib.error.HTTPError) as caught:
                     download_asset(url, target, expected_sha256=sha256(payload))
-                self.assertIs(caught.exception, error)
-                self.assertTrue(body.closed)
-                self.assertEqual(target.read_bytes(), b"previous asset\r\n")
-                self.assertEqual(transport.call_count, 1)
+                assert caught.value is error
+                assert body.closed
+                assert target.read_bytes() == b"previous asset\r\n"
+                assert transport.call_count == 1
                 download_asset(url, target, expected_sha256=sha256(payload))
-                self.assertEqual(transport.call_count, 2)
-            self.assertTrue(response.closed)
-            self.assertEqual(target.read_bytes(), payload)
-            self.assertEqual(list(target.parent.iterdir()), [target])
+                assert transport.call_count == 2
+            assert response.closed
+            assert target.read_bytes() == payload
+            assert list(target.parent.iterdir()) == [target]
 
     def test_download_preserves_http_and_cleanup_failures(self):
         with tempfile.TemporaryDirectory() as directory, io.BytesIO(b"unavailable") as body:
@@ -113,26 +111,26 @@ class TestPerformanceConsumer(unittest.TestCase):
             with (
                 patch("urllib.request.OpenerDirector.open", side_effect=error),
                 patch.object(error, "close", side_effect=cleanup) as close,
-                self.assertRaisesRegex(ExceptionGroup, "HTTP request and response cleanup failed") as caught,
+                pytest.raises(ExceptionGroup, match="HTTP request and response cleanup failed") as caught,
             ):
                 download_asset(error.url, target, expected_sha256="0" * 64)
-            self.assertEqual(caught.exception.exceptions, (error, cleanup))
+            assert caught.value.exceptions == (error, cleanup)
             close.assert_called_once_with()
-            self.assertEqual(target.read_bytes(), b"previous asset\r\n")
-            self.assertEqual(list(target.parent.iterdir()), [target])
+            assert target.read_bytes() == b"previous asset\r\n"
+            assert list(target.parent.iterdir()) == [target]
 
-    def test_descriptive_comparisons_are_invariant_under_exact_unit_scaling(self) -> None:
+    def test_descriptive_comparisons_are_invariant_under_exact_unit_scaling(self, subtests) -> None:
         # Hand-derived times: 100 -> 80 is a 20% reduction and a 1.25 ratio;
         # reversing them is a 25% increase and a 0.8 ratio. Powers of two
         # preserve these inputs exactly, including subnormal timing values.
         for exponent in (-1070, -500, 0, 500, 1000):
             for baseline, current, ratio, reduction in ((100, 80, 1.25, 20.0), (80, 100, 0.8, -25.0), (100, 100, 1.0, 0.0)):
-                with self.subTest(exponent=exponent, baseline=baseline, current=current):
+                with subtests.test(exponent=exponent, baseline=baseline, current=current):
                     samples = [Sample((("case", Estimate(math.ldexp(point, exponent))),)) for point in (baseline, current)]
                     comparison = compare_samples(*samples)
                     (row,) = comparison.comparisons
-                    self.assertEqual((row.speedup, row.percent_reduction), (ratio, reduction))
-                    self.assertEqual(parse_comparison(serialize_comparison(comparison)), comparison)
+                    assert (row.speedup, row.percent_reduction) == (ratio, reduction)
+                    assert parse_comparison(serialize_comparison(comparison)) == comparison
 
     def test_comparison_and_retained_rendering(self) -> None:
         # Reduced Criterion median shapes used by MCMC and la-stack:
@@ -141,17 +139,17 @@ class TestPerformanceConsumer(unittest.TestCase):
         current = parse_estimate(b'{"median":{"point_estimate":80,"standard_error":2}}')
         result = compare_samples(Sample((("gone", Estimate(1)), ("step/2", baseline))), Sample((("step/2", current), ("added", Estimate(3)))))
         (row,) = result.comparisons
-        self.assertEqual((row.speedup, row.percent_reduction), (1.25, 20.0))
-        self.assertEqual(result.missing_baseline, ("added",))
-        self.assertEqual(result.missing_current, ("gone",))
+        assert (row.speedup, row.percent_reduction) == (1.25, 20.0)
+        assert result.missing_baseline == ("added",)
+        assert result.missing_current == ("gone",)
         encoded = serialize_comparison(result)
-        self.assertEqual(parse_comparison(encoded), result)
-        self.assertEqual(serialize_comparison(parse_comparison(encoded)), encoded)
+        assert parse_comparison(encoded) == result
+        assert serialize_comparison(parse_comparison(encoded)) == encoded
         rendered = render_comparison(parse_comparison(encoded))
-        self.assertIn("| step/2 | common |", rendered)
-        self.assertIn("| 1.25 | 20 |", rendered)
-        self.assertIn("| added | added |", rendered)
-        self.assertIn("| gone | missing |", rendered)
+        assert "| step/2 | common |" in rendered
+        assert "| 1.25 | 20 |" in rendered
+        assert "| added | added |" in rendered
+        assert "| gone | missing |" in rendered
 
     def test_exact_byte_envelope_and_promotion(self) -> None:
         # Consumer schemas remain opaque, including legacy CSV and CRLF.
@@ -159,43 +157,43 @@ class TestPerformanceConsumer(unittest.TestCase):
         source = Provenance("a" * 40, "b" * 64, "c" * 64, (("os", "Linux"), ("scope", "release-signal")))
         artifact = Evidence(payload, "consumer/retained-csv/v1", (("current", source),))
         data, sidecar = serialize_evidence(artifact)
-        self.assertEqual(data, payload)
-        self.assertEqual(json.loads(sidecar)["payload_sha256"], sha256(payload))
-        self.assertEqual(parse_evidence(data, sidecar), artifact)
+        assert data == payload
+        assert json.loads(sidecar)["payload_sha256"] == sha256(payload)
+        assert parse_evidence(data, sidecar) == artifact
         # A readable, noncanonical manifest must survive promotion byte for byte.
         retained_sidecar = json.dumps(json.loads(sidecar), indent=4).replace("\n", "\r\n").encode()
         retained = parse_evidence(payload, retained_sidecar)
-        self.assertEqual(serialize_evidence(retained), (payload, retained_sidecar))
+        assert serialize_evidence(retained) == (payload, retained_sidecar)
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             data_path, manifest_path = root / "archive.csv", root / "archive.json"
             report = root / "PERFORMANCE.md"
             publish_evidence(retained, data_path, manifest_path, reports={report: b"retained report\n"}, immutable=(data_path, manifest_path))
-            self.assertEqual(load_evidence(data_path, manifest_path), retained)
-            self.assertEqual(manifest_path.read_bytes(), retained_sidecar)
+            assert load_evidence(data_path, manifest_path) == retained
+            assert manifest_path.read_bytes() == retained_sidecar
             publish_evidence(retained, data_path, manifest_path, immutable=(data_path, manifest_path))
-            with self.assertRaisesRegex(ValueError, "immutable"):
+            with pytest.raises(ValueError, match="immutable"):
                 publish_evidence(
                     Evidence(b"changed", retained.payload_schema, retained.sources), data_path, manifest_path, immutable=iter((data_path, manifest_path))
                 )
-            self.assertEqual(data_path.read_bytes(), payload)
-            self.assertEqual(report.read_bytes(), b"retained report\n")
+            assert data_path.read_bytes() == payload
+            assert report.read_bytes() == b"retained report\n"
 
     def test_provenance_is_explicit_and_missing_is_not_compatible(self) -> None:
         baseline = Provenance("a" * 40, harness_sha256="b" * 64, context=(("cpu", "test CPU"),))
         current = Provenance("c" * 40, harness_sha256="b" * 64, context=(("cpu", "test CPU"),))
-        self.assertTrue(compare_provenance(baseline, current, fields=("harness_sha256", "context.cpu")).compatible)
-        self.assertFalse(compare_provenance(baseline, current, fields=("revision",)).compatible)
+        assert compare_provenance(baseline, current, fields=("harness_sha256", "context.cpu")).compatible
+        assert not compare_provenance(baseline, current, fields=("revision",)).compatible
         missing = compare_provenance(baseline, current, fields=("context.rustc", "source_sha256"))
-        self.assertEqual(tuple(row.field for row in missing.differences), ("context.rustc", "source_sha256"))
-        self.assertFalse(missing.compatible)
+        assert tuple(row.field for row in missing.differences) == ("context.rustc", "source_sha256")
+        assert not missing.compatible
         selected = compare_provenance(baseline, current, fields=iter(["revision", "context.cpu"]))
-        self.assertEqual(selected.fields, ("context.cpu", "revision"))
-        self.assertEqual(tuple(difference.field for difference in selected.differences), ("revision",))
-        with self.assertRaisesRegex(ValueError, "key/value pairs"):
+        assert selected.fields == ("context.cpu", "revision")
+        assert tuple(difference.field for difference in selected.differences) == ("revision",)
+        with pytest.raises(ValueError, match="key/value pairs"):
             Provenance("a" * 40, context=cast(tuple[tuple[str, str], ...], ("ab",)))
 
-    def test_publication_aliases_cannot_replace_immutable_evidence(self) -> None:
+    def test_publication_aliases_cannot_replace_immutable_evidence(self, subtests) -> None:
         artifact = Evidence(b"retained\r\n\xff", "consumer/v1", (("current", Provenance("a" * 40)),))
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -203,37 +201,37 @@ class TestPerformanceConsumer(unittest.TestCase):
             publish_evidence(artifact, payload, manifest)
             before = {path: path.read_bytes() for path in root.iterdir()}
             for sidecar, reports in ((root / "DATA", {}), (manifest, {root / "DATA": b"report"})):
-                with self.subTest(sidecar=sidecar, reports=reports), self.assertRaisesRegex(ValueError, "duplicate"):
+                with subtests.test(sidecar=sidecar, reports=reports), pytest.raises(ValueError, match="duplicate"):
                     publish_evidence(artifact, payload, sidecar, reports=reports, immutable=(payload,))
-                self.assertEqual({path: path.read_bytes() for path in root.iterdir()}, before)
+                assert {path: path.read_bytes() for path in root.iterdir()} == before
             # The protection itself can name a case alias, including on hosts
             # where that spelling would otherwise refer to a missing file.
             publish_evidence(artifact, payload, manifest, immutable=(root / "DATA",))
-            with self.assertRaisesRegex(ValueError, "immutable"):
+            with pytest.raises(ValueError, match="immutable"):
                 publish_evidence(Evidence(b"changed", artifact.payload_schema, artifact.sources), payload, manifest, immutable=(root / "DATA",))
-            self.assertEqual({path: path.read_bytes() for path in root.iterdir()}, before)
+            assert {path: path.read_bytes() for path in root.iterdir()} == before
 
     def test_mutable_envelope_buffers_are_rejected(self) -> None:
         artifact = Evidence(b"retained", "consumer/v1", (("current", Provenance("a" * 40)),))
         payload, manifest = serialize_evidence(artifact)
-        with self.assertRaisesRegex(TypeError, "manifest must be bytes"):
+        with pytest.raises(TypeError, match="manifest must be bytes"):
             parse_evidence(payload, bytearray(manifest))  # ty: ignore[invalid-argument-type]
-        with self.assertRaisesRegex(TypeError, "payload must be bytes"):
+        with pytest.raises(TypeError, match="payload must be bytes"):
             parse_evidence(bytearray(payload), manifest)  # ty: ignore[invalid-argument-type]
 
     def test_hashing_and_fingerprints_preserve_source_bytes(self) -> None:
-        self.assertEqual(sha256(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
-        self.assertEqual(deterministic_json({"z": 1, "a": "é"}), b'{\n  "a": "\xc3\xa9",\n  "z": 1\n}\n')
-        with self.assertRaisesRegex(ValueError, "SHA-256"):
+        assert sha256(b"abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        assert deterministic_json({"z": 1, "a": "é"}) == b'{\n  "a": "\xc3\xa9",\n  "z": 1\n}\n'
+        with pytest.raises(ValueError, match="SHA-256"):
             verify_sha256(b"a\r\n", sha256(b"a\n"))
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             (root / "source.rs").write_bytes(b"a\r\n\x00\xff")
             (root / "harness.rs").write_bytes(b"harness")
             first = fingerprint_files(root, (Path("source.rs"), Path("harness.rs")))
-            self.assertEqual(first, fingerprint_files(root, (Path("harness.rs"), Path("source.rs"))))
+            assert first == fingerprint_files(root, (Path("harness.rs"), Path("source.rs")))
             (root / "source.rs").write_bytes(b"a\n\x00\xff")
-            self.assertNotEqual(first, fingerprint_files(root, (Path("source.rs"), Path("harness.rs"))))
+            assert first != fingerprint_files(root, (Path("source.rs"), Path("harness.rs")))
 
     def test_archive_to_sample_to_artifact(self) -> None:
         estimates = b'{"median":{"point_estimate":42}}'
@@ -254,16 +252,16 @@ class TestPerformanceConsumer(unittest.TestCase):
                 output = root / ("x" * 248 + extension)
                 extract_archive(asset, output, limits=ArchiveLimits(content_bytes=1024), expected_sha256=sha256(asset.read_bytes()))
                 sample = collect_sample(output / "criterion", "new")
-                self.assertEqual(sample.estimates, (("step/2", Estimate(42)),))
+                assert sample.estimates == (("step/2", Estimate(42)),)
                 comparison = compare_samples(sample, sample)
                 artifact = Evidence(serialize_comparison(comparison), COMPARISON_SCHEMA, (("current", Provenance("a" * 40)),))
-                self.assertEqual(parse_comparison(parse_evidence(*serialize_evidence(artifact)).payload), comparison)
+                assert parse_comparison(parse_evidence(*serialize_evidence(artifact)).payload) == comparison
 
-    def test_directory_links_cannot_enter_source_and_criterion_inventories(self) -> None:
+    def test_directory_links_cannot_enter_source_and_criterion_inventories(self, subtests) -> None:
         # Model junction detection on every host, then exercise its native link
         # kind. Windows directory junctions need no symlink privilege.
         for native in (False, True):
-            with self.subTest(native=native), tempfile.TemporaryDirectory() as temporary:
+            with subtests.test(native=native), tempfile.TemporaryDirectory() as temporary:
                 parent = Path(temporary).resolve()
                 root, external = parent / "project", parent / "external"
                 root.mkdir()
@@ -275,15 +273,15 @@ class TestPerformanceConsumer(unittest.TestCase):
                     target = external
                     if os.name == "nt":
                         subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(linked), str(target)], check=True, capture_output=True, timeout=30)
-                        self.assertTrue(linked.is_junction())
-                        self.assertFalse(linked.is_symlink())
+                        assert linked.is_junction()
+                        assert not linked.is_symlink()
                     else:
                         linked.symlink_to(target, target_is_directory=True)
-                        self.assertTrue(linked.is_symlink())
+                        assert linked.is_symlink()
                 else:
                     target = linked
                     target.mkdir()
-                    self.assertFalse(linked.is_symlink())
+                    assert not linked.is_symlink()
                 source = target / "source.rs"
                 source.write_bytes(b"source\r\n")
                 estimates = target / "benchmark/new/estimates.json"
@@ -309,11 +307,11 @@ class TestPerformanceConsumer(unittest.TestCase):
                         ("publication", lambda: plan_outputs(root, {"report.md": b"report"}, inputs={"criterion/linked/source.rs": b"source\r\n"})),
                         ("measurement", lambda: measure_checkout(root, config, "v1.0.0", mode="tag")),
                     ):
-                        with self.subTest(api=name), self.assertRaisesRegex(ValueError, "symlink|junction"):
+                        with subtests.test(api=name), pytest.raises(ValueError, match="symlink|junction"):
                             inspect()
-                self.assertEqual(source.read_bytes(), b"source\r\n")
-                self.assertFalse((root / "report.md").exists())
-                self.assertFalse((root / "launched").exists())
+                assert source.read_bytes() == b"source\r\n"
+                assert not (root / "report.md").exists()
+                assert not (root / "launched").exists()
 
     def test_zip_rejects_original_names_under_windows_normalization(self) -> None:
         # Model only zipfile's Windows separator conversion, without changing
@@ -329,11 +327,11 @@ class TestPerformanceConsumer(unittest.TestCase):
             zip_asset(asset, [("valid/first", b"valid"), ("folder\\escape", b"unsafe")])
             with zipfile.ZipFile(asset) as archive:
                 member = archive.infolist()[1]
-                self.assertEqual(member.orig_filename, "folder\\escape")
-                self.assertEqual(member.filename, "folder/escape")
-            with self.assertRaisesRegex(ValueError, "path"):
+                assert member.orig_filename == "folder\\escape"
+                assert member.filename == "folder/escape"
+            with pytest.raises(ValueError, match="path"):
                 extract_archive(asset, root / "output")
-            self.assertEqual(list(root.iterdir()), [asset])
+            assert list(root.iterdir()) == [asset]
 
     def test_tar_rejects_surrogateescaped_member_names(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -348,12 +346,12 @@ class TestPerformanceConsumer(unittest.TestCase):
                     member.size = 1
                     archive.addfile(member, io.BytesIO(b"x"))
             with tarfile.open(asset, "r", encoding="utf-8") as archive:
-                self.assertEqual(archive.getnames(), names)
-            with self.assertRaisesRegex(ValueError, "unsafe.*path"):
+                assert archive.getnames() == names
+            with pytest.raises(ValueError, match="unsafe.*path"):
                 extract_archive(asset, root / "output")
-            self.assertEqual(list(root.iterdir()), [asset])
+            assert list(root.iterdir()) == [asset]
 
-    def test_compare_outputs_cannot_change_either_input_tree(self) -> None:
+    def test_compare_outputs_cannot_change_either_input_tree(self, subtests) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             for label, point in (("baseline", 100), ("currént", 80)):
@@ -371,23 +369,23 @@ class TestPerformanceConsumer(unittest.TestCase):
                 "curre\u0301nt/new/report.json",
                 "baseline/../currént/new/report.json",
             ):
-                with self.subTest(output=output):
+                with subtests.test(output=output):
                     result = subprocess.run([*command, "--output", output], capture_output=True, check=False, timeout=30)
-                    self.assertEqual(result.returncode, 1)
-                    self.assertIn(b"outside both Criterion input roots", result.stderr)
-                    self.assertEqual({path: path.read_bytes() if path.is_file() else None for path in root.rglob("*")}, before)
+                    assert result.returncode == 1
+                    assert b"outside both Criterion input roots" in result.stderr
+                    assert {path: path.read_bytes() if path.is_file() else None for path in root.rglob("*")} == before
             result = subprocess.run([*command, "--output", "baseline-report/comparison.json"], capture_output=True, check=False, timeout=30)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(parse_comparison((root / "baseline-report/comparison.json").read_bytes()).comparisons[0].speedup, 1.25)
+            assert result.returncode == 0, result.stderr
+            assert parse_comparison((root / "baseline-report/comparison.json").read_bytes()).comparisons[0].speedup == 1.25
             result = subprocess.run(command, capture_output=True, check=False, timeout=30)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(parse_comparison(result.stdout).comparisons[0].speedup, 1.25)
+            assert result.returncode == 0, result.stderr
+            assert parse_comparison(result.stdout).comparisons[0].speedup == 1.25
 
     def _assert_corrupt_compressed_tar(self, module_name: str) -> None:
         try:
             codec = importlib.import_module(module_name)
         except ImportError:
-            self.skipTest(f"Python was built without {module_name}")
+            pytest.skip(f"Python was built without {module_name}")
         stream = io.BytesIO()
         generator = random.Random(28)
         with tarfile.open(fileobj=stream, mode="w") as archive:
@@ -403,12 +401,12 @@ class TestPerformanceConsumer(unittest.TestCase):
         with tarfile.open(fileobj=io.BytesIO(corrupted), mode="r:*") as archive:
             first = archive.next()
             assert first is not None
-            self.assertEqual(first.name, "file0")
+            assert first.name == "file0"
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             asset = root / "asset"
             asset.write_bytes(corrupted)
-            with self.assertRaisesRegex(ValueError, "invalid release archive"):
+            with pytest.raises(ValueError, match="invalid release archive"):
                 extract_archive(asset, root / "output")
             result = subprocess.run(
                 [sys.executable, "-I", "-m", "research_repo_tools", "--root", str(root), "performance", "extract", "asset", "output"],
@@ -416,18 +414,14 @@ class TestPerformanceConsumer(unittest.TestCase):
                 check=False,
                 timeout=30,
             )
-            self.assertEqual(result.returncode, 1)
-            self.assertIn(b"invalid release archive", result.stderr)
-            self.assertNotIn(b"Traceback", result.stderr)
-            self.assertEqual(result.stdout, b"")
-            self.assertEqual(list(root.iterdir()), [asset])
+            assert result.returncode == 1
+            assert b"invalid release archive" in result.stderr
+            assert b"Traceback" not in result.stderr
+            assert result.stdout == b""
+            assert list(root.iterdir()) == [asset]
 
     def test_corrupt_xz_has_a_normal_archive_error(self) -> None:
         self._assert_corrupt_compressed_tar("lzma")
 
     def test_corrupt_zstd_has_a_normal_archive_error(self) -> None:
         self._assert_corrupt_compressed_tar("compression.zstd")
-
-
-if __name__ == "__main__":
-    unittest.main()

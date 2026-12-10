@@ -20,9 +20,14 @@ the [packaged template](../src/research_repo_tools/templates/research-repo-tools
 Unknown settings fail. Relative paths and explicit executable paths resolve
 against the consumer root; bare executable names use `PATH`.
 Explicit `ci export --file` and `toolchain export --file` paths follow this rule.
-Release evidence and asset commands also resolve their checkout, input, output,
-and explicit `--github-output` paths against the consumer root.
-The `GITHUB_ENV` fallback keeps the path supplied by the invoking environment.
+Release evidence, asset and workflow commands resolve their checkout, input,
+output and explicit `--github-output` paths against the consumer root. For
+example, `release workflow check-python-benchmark --target target.json` reads
+`target.json` under `--root`. Environment variables such as `GITHUB_ENV` and
+`GITHUB_EVENT_PATH` keep the paths supplied by the invoking environment.
+For `release workflow check-dispatch --output DIR`, use a new or empty directory,
+or one containing only distributions with the same names and bytes as the
+verified release. An unrelated or conflicting file stops the command.
 
 `actions allowlist --policy PATH INPUT...` checks consumer-owned selected-actions
 JSON against structured workflow job/step and composite `runs.steps[*].uses`

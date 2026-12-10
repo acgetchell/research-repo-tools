@@ -555,9 +555,9 @@ def publish_reviewed_transfer(
     """Publish or reconcile the exact reviewed transfer under exclusive GitHub writer control."""
     from research_repo_tools.evidence import _digest
     from research_repo_tools.release_assets import _observe_release_target
-    from research_repo_tools.release_staging import _reviewed_inventory, review_digest, verify_published_inventory
+    from research_repo_tools.release_staging import review_digest, staged_inventory, verify_published_inventory
 
-    expected = _reviewed_inventory(target, transfer, transfer_sha256)
+    expected = staged_inventory(target, transfer, transfer_sha256)
     approved = _digest(review_sha256, "reviewed release digest")
     publishing = _settings(config)
     if target.repository != publishing.repository:

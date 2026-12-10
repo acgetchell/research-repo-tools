@@ -1,6 +1,7 @@
 """Durable, independently selected asset batches for one captured draft."""
 
 from collections.abc import Callable, Sequence
+from functools import partial
 from pathlib import Path
 
 from research_repo_tools._dependency_observation import DependencyOperation
@@ -25,7 +26,7 @@ from research_repo_tools.release_assets import (
 from research_repo_tools.release_policy import relative_path
 from research_repo_tools.release_validation import redact_release_diagnostic
 
-__all__ = ["receive_release_assets", "stage_release_assets", "verify_published_inventory"]
+__all__ = ["receive_release_assets", "stage_release_assets", "staged_inventory", "verify_published_inventory"]
 _SCHEMA = "research-repo-tools/release-asset-batch/v1"
 
 
@@ -45,6 +46,16 @@ def _read(path: Path, limit: int) -> bytes:
     if len(data) > limit:
         raise ValueError("asset batch input exceeds its byte limit")
     return data
+
+
+def _check_existing_assets(expected: dict[str, tuple[int, str]], directory: Path) -> None:
+    """Only replace regular files that already match the verified batch."""
+    for path in _directory_target(directory).iterdir():
+        if path.name not in expected:
+            raise ValueError(f"staged asset destination contains unrelated files: {path.name!r}")
+        size, digest = expected[path.name]
+        if sha256(_read(path, size)) != digest:
+            raise ValueError(f"conflicting staged asset output: {path.name}")
 
 
 def stage_release_assets(
@@ -84,7 +95,7 @@ def stage_release_assets(
         )
 
 
-def _reviewed_inventory(
+def staged_inventory(
     target: ReleaseTarget, transfer: bytes, transfer_sha256: str, limits: ArchiveLimits = ArchiveLimits()
 ) -> frozenset[tuple[str, int, int, str]]:
     """Read the exact identities whose bytes were authenticated during staging and approved by digest."""
@@ -120,7 +131,7 @@ def review_digest(release: GitHubRelease, transfer_sha256: str) -> str:
 
 def verify_published_inventory(root: Path, target: ReleaseTarget, transfer: bytes, *, transfer_sha256: str) -> GitHubRelease:
     """Match every immutable published asset and the remote tag to the independently selected staging batch."""
-    expected = _reviewed_inventory(target, transfer, transfer_sha256)
+    expected = staged_inventory(target, transfer, transfer_sha256)
     release = _observe_release_target(root, target, checkout=None, allow_published=True)
     if release.draft or release.prerelease or not release.immutable:
         raise ValueError(
@@ -141,8 +152,8 @@ def receive_release_assets(
     complete_inventory: bool = False,
 ) -> None:
     """Recover an independently selected complete staged batch from its original draft asset IDs."""
-    expected = _reviewed_inventory(target, transfer, transfer_sha256, limits)
-    names = {name for name, _, _, _ in expected}
+    expected = staged_inventory(target, transfer, transfer_sha256, limits)
+    files = {name: (size, digest) for name, _, size, digest in expected}
     destination = _directory_target(output)
 
     def observe() -> None:
@@ -152,16 +163,11 @@ def receive_release_assets(
         states = dict(release.asset_states)
         if expected - set(release.assets) or any(states.get(identifier) != "uploaded" for _, identifier, _, _ in expected):
             raise ValueError("original staged asset identity changed")
-        if _directory_target(output) != destination or (destination.exists() and any(path.name not in names for path in destination.iterdir())):
-            raise ValueError("staged asset destination contains unrelated files")
-        for name, _, size, digest in expected:
-            path = destination / name
-            _regular(path)
-            if path.exists() and sha256(_read(path, size)) != digest:
-                raise ValueError(f"conflicting staged asset output: {name}")
+        if _directory_target(output) != destination:
+            raise ValueError("staged asset destination changed")
 
     observe()
-    with publish_directory(destination) as staging:
+    with publish_directory(destination, verify_existing=partial(_check_existing_assets, files)) as staging:
         for name, identifier, size, digest in sorted(expected):
             content = _download(root, target.repository, identifier, size)
             if len(content) != size or sha256(content) != digest:

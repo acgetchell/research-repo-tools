@@ -36,7 +36,8 @@ total. Native byte transport preserves CRLF and split UTF-8 sequences.
 | `ReviewDenied(pending_identity)` | Explicit refusal consumed the selection without a provider call. |
 | `UncertainReview(reason, incomplete=None)` | A paid invocation needs external reconciliation. When the provider reports partial coverage, `incomplete` holds the finding count and skipped-file details. |
 
-Local precondition, filesystem and Git errors raise `ValueError`, `OSError` or
+Missing executables raise `research_repo_tools.process.ExecutableNotFoundError` before review starts.
+Other local precondition, filesystem and Git errors raise `ValueError`, `OSError` or
 `subprocess.SubprocessError`. Provider transport/protocol failures return
 `FailedReview`. After paid dispatch, failures become `UncertainReview`, including
 output callback errors. Results do not claim that findings have been fixed.

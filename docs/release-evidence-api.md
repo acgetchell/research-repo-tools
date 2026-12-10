@@ -45,6 +45,34 @@ incompatible evidence and do not produce a success summary. The public pure
 `release_summary.render_release_summary` formats just-returned verifier selections;
 it does not authenticate arbitrary JSON or select/check evidence itself.
 
+## Select and recheck Actions attempts
+
+Use `RunAttemptPolicy` when an approval depends on jobs from a particular GitHub App.
+Supply a `ValidationPolicy` for the repository name, workflow path and name, branch, required job steps and runner labels.
+Pin the numeric repository, workflow and App IDs separately. The event defaults to `push`.
+
+```python
+from functools import partial
+import time
+
+from research_repo_tools.release_validation import RunAttemptPolicy, api, verify_run_attempt
+
+policy = RunAttemptPolicy(validation, repository_id=repository_id, workflow_id=workflow_id, app_id=15368)
+read = partial(api, repository=validation.repository)
+deadline = time.monotonic() + 600
+selected = verify_run_attempt(policy, commit, read, deadline=deadline)
+# After retrieving artifacts, reobserve the same run, attempt, suite, jobs and provider.
+verify_run_attempt(policy, commit, read, expected=selected, deadline=deadline)
+```
+
+Pass the same absolute deadline across independent workflows and their final rechecks.
+Automatic selection rechecks the matching runs after reading the provider checks. Without a deadline, a pending run fails immediately.
+For an executing producer,
+pass `run_attempt=(run_id, attempt)` and `completed=False` to check already completed jobs.
+`read_run_attempt(policy, commit, run_id, attempt, read)` returns the authenticated run metadata needed by `artifact_identity`.
+Each job's repository-scoped check URL must resolve to a successful check in the selected suite from the pinned App.
+The JSON fields `workflow`, `run`, `attempt`, `check_suite`, `jobs` and `provider` also accept the original consumer selection on recheck.
+
 ## Policy and guarantees
 
 The CLI/configuration module is `research_repo_tools.release_interfaces`.
@@ -103,10 +131,18 @@ when signing is required and `PACKAGE-VERSION.crate` for archive evidence. The
 producer signs the exact manifest bytes. Creation does not write or sign files.
 
 `verify_release_evidence(policy, version, commit, read, *, expected=None,
-reproduced_archive=None, reproduced_tools=None, distributions=None)` returns deterministic JSON
+reproduced_archive=None, reproduced_tools=None, distributions=None, collect_crate=None,
+backup=None, collect_files=None)` returns deterministic JSON
 selection bytes only after all verification succeeds. It performs one selection
 attempt; pending CI rejects with a manual-retry diagnostic. Missing, expired,
 ambiguous, wrong-context and incomplete evidence never select a fallback commit.
+
+Pass an empty dictionary as `collect_files` to receive the verified distribution
+files or Cargo archive by filename. Verification updates the dictionary after
+all checks pass, replacing matching filenames and preserving other entries.
+Signed-source verification adds no files. With an approved Cargo selection in
+`expected`, `collect_crate` can also receive the verified archive bytes in a
+synchronous callback.
 
 Orchestrators may first call `select_main_run(policy.validation, commit, read,
 attempts=241, interval=30, sleep=time.sleep)`, or use the installed

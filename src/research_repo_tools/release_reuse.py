@@ -22,6 +22,7 @@ from research_repo_tools.process import run_git_command
 from research_repo_tools.release_assets import require_release_checkout
 from research_repo_tools.release_validation import (
     ValidationPolicy,
+    _provider_check,
     artifact_identity,
     download_artifact,
     parse_release_json,
@@ -222,15 +223,7 @@ def _jobs(policy: ReusePolicy, run: dict[str, Any], read: Callable[[str], Any], 
             raise ValueError(f"missing or ambiguous reuse check {name}")
         check = matches[0]
         job = next(job for job in jobs if job["id"] == job_id)
-        if (
-            _positive(_object(check.get("app")).get("id")) != policy.app_id
-            or check.get("head_sha") != run["head_sha"]
-            or _positive(_object(check.get("check_suite")).get("id")) != run["check_suite_id"]
-            or (check.get("status"), check.get("conclusion")) != ("completed", "success")
-            or job.get("check_run_url") != f"https://api.github.com/repos/{policy.validation.repository}/check-runs/{check['id']}"
-        ):
-            raise ValueError(f"reuse check {name} has a different provider, run, job or conclusion")
-        check_ids[name] = _positive(check["id"])
+        check_ids[name] = _provider_check(policy.validation.repository, policy.app_id, run, name, job.get("check_run_url"), check)
     return selected, check_ids
 
 

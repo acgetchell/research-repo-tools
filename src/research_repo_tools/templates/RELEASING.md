@@ -405,8 +405,8 @@ Keep the returned run ID with the staged transfer.
 
 ### 2.10 Wait for benchmark verification
 
-Wait for the original verification job to succeed for this staged transfer. Review and publication check the run, its hosted dispatch inputs and the
-verifier result.
+Wait for `verify` and then `confirm-draft` to succeed for this staged transfer. Review and publication check the run, its hosted dispatch inputs
+and both job identities from that attempt.
 
 [Recover the original benchmark result](RECOVERING_RELEASES.md#recover-the-benchmark-dispatch).
 

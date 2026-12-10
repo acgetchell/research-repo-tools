@@ -5,13 +5,13 @@ import hashlib
 import json
 import math
 import sys
-import unittest
 import xml.etree.ElementTree as ET
 from dataclasses import replace
 from decimal import Decimal, localcontext
 from typing import Literal
 from unittest.mock import patch
 
+import pytest
 from markdown_it import MarkdownIt
 
 from research_repo_tools.complete_runs import (
@@ -135,34 +135,33 @@ def report(evidence):
     return render_run(evidence, title="Timings | <&>", report_path="docs/report.md", payload_path="data/run.json", manifest_path="data/evidence.json")
 
 
-class TestRenderingConsumer(unittest.TestCase):
+class TestRenderingConsumer:
     def test_unicode_title_keeps_report_heading_and_evidence_links_on_their_lines(self):
         evidence = fixture()
         paths = {"report_path": "docs/report.md", "payload_path": "data/run.json", "manifest_path": "data/evidence.json"}
         title = "Timings\u2028continued"
         # Captured from renderer 3 before the physical-line correction.
         old = _render_wrapped_report(evidence, renderer=3, title=title, **paths)
-        self.assertEqual(hashlib.sha256(old).hexdigest(), "6fc29f2d77b8a7ff29bd53e808d8605578739579edc62a4480dee25ff75351db")
+        assert hashlib.sha256(old).hexdigest() == "6fc29f2d77b8a7ff29bd53e808d8605578739579edc62a4480dee25ff75351db"
         output = render_run(evidence, title=title, **paths)
         lines = output.decode("utf-8").split("\n")
-        self.assertEqual(lines[1], "# Timings\u2028continued")
-        self.assertEqual(
-            [line for line in lines if line.startswith("Evidence: ")],
-            ["Evidence: [run payload](../data/run.json) · [evidence envelope](../data/evidence.json)."],
-        )
+        assert lines[1] == "# Timings\u2028continued"
+        assert [line for line in lines if line.startswith("Evidence: ")] == [
+            "Evidence: [run payload](../data/run.json) · [evidence envelope](../data/evidence.json)."
+        ]
 
-    def test_long_unicode_title_renders_as_one_complete_heading(self):
+    def test_long_unicode_title_renders_as_one_complete_heading(self, subtests):
         evidence = fixture()
         for separator in ("\u2028", "\u2029"):
-            with self.subTest(separator=separator):
+            with subtests.test(separator=separator):
                 title = "a" * 80 + separator + "b" * 80
                 markdown = render_run(evidence, title=title).decode("utf-8")
                 heading_source = markdown.partition("\n\n")[0]
                 rendered = ET.fromstring(f"<article>{MarkdownIt().render(heading_source)}</article>")
-                self.assertEqual(rendered.findtext("h1"), title)
-                self.assertLessEqual(max(map(len, heading_source.split("\n"))), 160)
+                assert rendered.findtext("h1") == title
+                assert max(map(len, heading_source.split("\n"))) <= 160
 
-    def test_coordinate_geometry_agrees_with_high_precision_oracle(self):
+    def test_coordinate_geometry_agrees_with_high_precision_oracle(self, subtests):
         nearby = []
         for start in (1e-300, 1.0, 1e100, 1e308):
             values = [start]
@@ -182,7 +181,7 @@ class TestRenderingConsumer(unittest.TestCase):
             for timing_axis in (False, True):
                 if timing_axis and min(values) <= 0:
                     continue
-                with self.subTest(scale=scale, values=values, timing_axis=timing_axis):
+                with subtests.test(scale=scale, values=values, timing_axis=timing_axis):
                     evidence = fixture(len(values))
                     run = validate_run_evidence(evidence)
                     assert isinstance(run, CompleteRun)
@@ -215,13 +214,13 @@ class TestRenderingConsumer(unittest.TestCase):
                     svg = render_coordinate_svg(evidence, layout, plot)
                     document = ET.fromstring(svg)
                     circles = document.findall(".//{http://www.w3.org/2000/svg}circle")
-                    self.assertEqual(len(circles), len(values))
+                    assert len(circles) == len(values)
                     ticks = [
                         item.text
                         for item in document.findall(".//{http://www.w3.org/2000/svg}text")
                         if item.attrib.get("x" if timing_axis else "y") == ("72" if timing_axis else "444")
                     ]
-                    self.assertEqual(len(set(ticks)), 2 if timing_axis else len(values))
+                    assert len(set(ticks)) == (2 if timing_axis else len(values))
                     with localcontext() as context:
                         context.prec = 100
                         exact = [Decimal.from_float(value) for value in values]
@@ -232,10 +231,10 @@ class TestRenderingConsumer(unittest.TestCase):
                         actual = float(circle.attrib["cy" if timing_axis else "cx"])
                         target = 420 - 360 * float(position) if timing_axis else 80 + 820 * float(position)
                         # SVG geometry is serialized to six decimal pixel places.
-                        self.assertAlmostEqual(actual, target, delta=1e-6)
-                    self.assertEqual(serialize_evidence(evidence), before)
+                        assert actual == pytest.approx(target, abs=1e-6, rel=0)
+                    assert serialize_evidence(evidence) == before
 
-    def test_exact_historical_bytes_and_unchanged_raw_evidence(self):
+    def test_exact_historical_bytes_and_unchanged_raw_evidence(self, subtests):
         # SHA-256 of complete reports from the original renderer, before the
         # lookup optimization. Fixtures use fixed provenance on every platform.
         expected = {
@@ -245,26 +244,26 @@ class TestRenderingConsumer(unittest.TestCase):
             (RUN_SCHEMA_V3, True): "a6d90a07e3a754c94031c4141d27e1625b56a4ca6e61b7efe0ecf72f58120a8b",
         }
         for (schema, disjoint), digest in expected.items():
-            with self.subTest(schema=schema, disjoint=disjoint):
+            with subtests.test(schema=schema, disjoint=disjoint):
                 evidence = fixture(schema=schema, disjoint=disjoint)
                 before = serialize_evidence(evidence)
                 rendered = _render_run_v2(
                     evidence, title="Timings | <&>", report_path="docs/report.md", payload_path="data/run.json", manifest_path="data/evidence.json"
                 )
-                self.assertEqual(hashlib.sha256(rendered).hexdigest(), digest)
+                assert hashlib.sha256(rendered).hexdigest() == digest
                 current = report(evidence)
-                self.assertTrue(current.startswith(b"<!-- research-repo-tools/run-report/v4 -->"))
-                self.assertEqual(report(evidence), current)
+                assert current.startswith(b"<!-- research-repo-tools/run-report/v4 -->")
+                assert report(evidence) == current
                 for output in (rendered, current):
-                    self.assertIn(b"| row&#124;&lt;000&gt; | 11 ns [10, 12] (0.95 confidence) |", output)
-                    self.assertIn("| — | 101 ns [100, 102] (0.95 confidence) |".encode(), output)
-                    self.assertIn(b"[run payload](../data/run.json)", output)
+                    assert b"| row&#124;&lt;000&gt; | 11 ns [10, 12] (0.95 confidence) |" in output
+                    assert "| — | 101 ns [100, 102] (0.95 confidence) |".encode() in output
+                    assert b"[run payload](../data/run.json)" in output
                     if disjoint:
-                        self.assertIn(b"no common benchmark IDs", output)
-                        self.assertIn(b"| unavailable | 101 ns [100, 102] (0.95 confidence) |", output)
-                self.assertEqual(serialize_evidence(evidence), before)
+                        assert b"no common benchmark IDs" in output
+                        assert b"| unavailable | 101 ns [100, 102] (0.95 confidence) |" in output
+                assert serialize_evidence(evidence) == before
 
-    def test_id_decoding_and_row_mapping_work_scale_with_inventory(self):
+    def test_id_decoding_and_row_mapping_work_scale_with_inventory(self, subtests):
         for schema, disjoint in ((RUN_SCHEMA, False), (RUN_SCHEMA_V2, False), (RUN_SCHEMA_V3, False), (RUN_SCHEMA_V3, True)):
             counts = []
             for size in (8, 64):
@@ -290,19 +289,15 @@ class TestRenderingConsumer(unittest.TestCase):
                 # index variable. Validation remains active throughout rendering.
                 copied = sum(len(call.args[0]) for call in mapped.call_args_list if call.args and isinstance(call.args[0], tuple) and call.args[0] in rows)
                 counts.append((decoded, copied))
-            with self.subTest(schema=schema, disjoint=disjoint, counts=counts):
-                self.assertGreater(counts[0][0], 0)
+            with subtests.test(schema=schema, disjoint=disjoint, counts=counts):
+                assert counts[0][0] > 0
                 for small, large in zip(counts[0], counts[1], strict=True):
-                    self.assertLessEqual(large, 8 * small)
+                    assert large <= 8 * small
 
     def test_rendering_revalidates_changed_evidence_after_success(self):
         evidence = fixture(schema=RUN_SCHEMA_V3)
         report(evidence)
         document = json.loads(evidence.payload)
         document["phases"]["current"]["cases"][0]["sample"] = base64.b64encode(encoded({"iters": [1, 2], "times": [100, 200]})).decode()
-        with self.assertRaisesRegex(ValueError, "expected 3 raw samples, got 2"):
+        with pytest.raises(ValueError, match="expected 3 raw samples, got 2"):
             report(replace(evidence, payload=encoded(document)))
-
-
-if __name__ == "__main__":
-    unittest.main()

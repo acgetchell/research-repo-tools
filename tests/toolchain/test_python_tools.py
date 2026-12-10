@@ -102,13 +102,19 @@ def test_failure_preserves_prior_files_and_environment(tools_consumer, monkeypat
             and kwargs["cwd"] == root
         )
         if selected:
-            raise subprocess.CalledProcessError(9, [command, *args], stderr="fixture failure")
+            raise subprocess.CalledProcessError(9, [command, *args], stderr=f"injected {phase} failure")
         return execute(command, args, **kwargs)
 
     monkeypatch.setattr(adoption, "run_safe_command", fail)
-    with pytest.raises(subprocess.CalledProcessError):
-        plan = adoption.plan_python_adoption(config.load(root=root))
-        adoption.apply_python_adoption(plan)
+    settings = config.load(root=root)
+    if phase in {"lock", "candidate-sync"}:
+        with pytest.raises(subprocess.CalledProcessError) as raised:
+            adoption.plan_python_adoption(settings)
+    else:
+        plan = adoption.plan_python_adoption(settings)
+        with pytest.raises(subprocess.CalledProcessError) as raised:
+            adoption.apply_python_adoption(plan)
+    assert (raised.value.returncode, raised.value.stderr) == (9, f"injected {phase} failure")
     assert snapshot(root) == before
 
 

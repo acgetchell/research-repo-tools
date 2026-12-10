@@ -3,15 +3,12 @@
 import io
 import os
 import subprocess
-import sys
 import tempfile
-import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-if __package__ in (None, ""):
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+import pytest
 
 from research_repo_tools import changelog, cli, config
 from research_repo_tools.process import run_git_bytes
@@ -23,8 +20,8 @@ def reviewed_changelog(root: Path) -> config.Config:
     return config.parse({"changelog": {"cliff-config": "cliff.toml", "published-history": "a" * 40}}, root=root)
 
 
-class TestCitationDates(unittest.TestCase):
-    def test_tag_checks_configured_and_root_citation_dates(self):
+class TestCitationDates:
+    def test_tag_checks_configured_and_root_citation_dates(self, subtests):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             settings = config.parse({"changelog": {"citation": "prepared.cff"}, "release": {"date-policy": "declared"}}, root=root)
@@ -34,18 +31,18 @@ class TestCitationDates(unittest.TestCase):
             for citation in citations:
                 citation.write_bytes(b"version: 1.2.3\ndate-released: 2024-02-29\n")
             with patch("research_repo_tools.changelog.run_git_command", return_value=subprocess.CompletedProcess([], 1, "")):
-                self.assertIn("Prepared release.", changelog.tag(settings, "v1.2.3", dry_run=True))
+                assert "Prepared release." in changelog.tag(settings, "v1.2.3", dry_run=True)
             for citation in citations:
-                with self.subTest(citation=citation):
+                with subtests.test(citation=citation):
                     citation.write_bytes(b"version: 1.2.3\ndate-released: 2024-03-01\n")
                     with (
                         patch("research_repo_tools.changelog.run_git_command", side_effect=AssertionError("invalid citation reached Git")),
-                        self.assertRaisesRegex(ValueError, "date and changelog release date differ"),
+                        pytest.raises(ValueError, match="date and changelog release date differ"),
                     ):
                         changelog.tag(settings, "v1.2.3", dry_run=True)
                     citation.write_bytes(b"version: 1.2.3\ndate-released: 2024-02-29\n")
 
-    def test_quoted_unquoted_leap_dates_and_configured_authority(self):
+    def test_quoted_unquoted_leap_dates_and_configured_authority(self, subtests):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             settings = config.parse({"changelog": {"date-source": "citation", "citation": "prepared.cff"}, "release": {"date-policy": "declared"}}, root=root)
@@ -53,13 +50,13 @@ class TestCitationDates(unittest.TestCase):
             (root / "CHANGELOG.md").write_bytes(b"# Changelog\n\n## [1.2.3] - 2024-02-29\n\n- Prepared release.\n")
             for key_quote in ("", "'", '"'):
                 for quote in ("", "'", '"'):
-                    with self.subTest(key_quote=key_quote, quote=quote):
+                    with subtests.test(key_quote=key_quote, quote=quote):
                         (root / "prepared.cff").write_bytes(f"version: '1.2.3'\r\n{key_quote}date-released{key_quote}: {quote}2024-02-29{quote}\r\n".encode())
                         before = (root / "prepared.cff").read_bytes()
-                        self.assertEqual(changelog.resolve_date(settings, tag="v1.2.3"), "2024-02-29")
+                        assert changelog.resolve_date(settings, tag="v1.2.3") == "2024-02-29"
                         with patch("research_repo_tools.changelog.run_git_command", return_value=subprocess.CompletedProcess([], 1, "")):
-                            self.assertIn("Prepared release.", changelog.tag(settings, "v1.2.3", dry_run=True))
-                        self.assertEqual((root / "prepared.cff").read_bytes(), before)
+                            assert "Prepared release." in changelog.tag(settings, "v1.2.3", dry_run=True)
+                        assert (root / "prepared.cff").read_bytes() == before
 
     def test_tag_checks_resolved_citation_path_only_once(self):
         from research_repo_tools.release_metadata import _citation_date_reference
@@ -77,10 +74,10 @@ class TestCitationDates(unittest.TestCase):
                 patch("research_repo_tools.release_metadata._citation_date_reference", wraps=_citation_date_reference) as read,
                 patch("research_repo_tools.changelog.run_git_command", return_value=subprocess.CompletedProcess([], 1, "")),
             ):
-                self.assertIn("Prepared release.", changelog.tag(settings, "v1.2.3", dry_run=True))
-            self.assertEqual(read.call_count, 1)
+                assert "Prepared release." in changelog.tag(settings, "v1.2.3", dry_run=True)
+            assert read.call_count == 1
 
-    def test_generation_and_tagging_reject_ambiguous_date_keys(self):
+    def test_generation_and_tagging_reject_ambiguous_date_keys(self, subtests):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             settings = config.parse({"changelog": {"date-source": "citation"}, "release": {"date-policy": "declared"}}, root=root)
@@ -91,17 +88,17 @@ class TestCitationDates(unittest.TestCase):
                 b"\"date-released\": 2024-02-29\n'date-released': 2024-03-01\n",
                 b"date-released: 2024-02-29\n<<: {date-released: 2024-03-01}\n",
             ):
-                with self.subTest(fields=fields):
+                with subtests.test(fields=fields):
                     (root / "CITATION.cff").write_bytes(b"version: 1.2.3\n" + fields)
-                    with self.assertRaises(ValueError):
+                    with pytest.raises(ValueError):
                         changelog.resolve_date(settings, tag="v1.2.3")
                     with (
                         patch("research_repo_tools.changelog.run_git_command", side_effect=AssertionError("ambiguous date reached Git")),
-                        self.assertRaises(ValueError),
+                        pytest.raises(ValueError),
                     ):
                         changelog.tag(settings, "v1.2.3", dry_run=True)
 
-    def test_every_invalid_citation_fails_before_generator_and_preserves_files(self):
+    def test_every_invalid_citation_fails_before_generator_and_preserves_files(self, subtests):
         invalid = (
             None,
             b"",
@@ -137,7 +134,7 @@ class TestCitationDates(unittest.TestCase):
             (archives / "0.9.md").write_bytes(b"# Archive\n\n## [0.9.0] - 2019-01-01\n\n- Retained.\n")
             settings = config.parse({"changelog": {"date-source": "citation", "owner": "example", "repository": "test"}}, root=root)
             for value in invalid:
-                with self.subTest(value=value):
+                with subtests.test(value=value):
                     citation = root / "CITATION.cff"
                     if value is None:
                         citation.unlink(missing_ok=True)
@@ -146,21 +143,21 @@ class TestCitationDates(unittest.TestCase):
                     before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
                     with patch("research_repo_tools.changelog.run_safe_command", side_effect=AssertionError("invalid input reached generator")):
                         for dry_run in (False, True):
-                            with self.assertRaises(ValueError):
+                            with pytest.raises(ValueError):
                                 changelog.generate(settings, tag="v1.2.3", dry_run=dry_run)
-                    self.assertEqual({path: path.read_bytes() for path in root.rglob("*") if path.is_file()}, before)
+                    assert {path: path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
 
     def test_explicit_and_untagged_calls_never_read_citation(self):
         with tempfile.TemporaryDirectory() as temporary:
             settings = config.parse({"changelog": {"date-source": "citation"}}, root=Path(temporary))
             with patch.object(Path, "read_bytes", side_effect=AssertionError("citation lookup")):
-                self.assertEqual(changelog.resolve_date(settings, tag="v1.2.3", released="2024-02-29"), "2024-02-29")
-                self.assertIsNone(changelog.resolve_date(settings))
+                assert changelog.resolve_date(settings, tag="v1.2.3", released="2024-02-29") == "2024-02-29"
+                assert changelog.resolve_date(settings) is None
             for value in ("", "2023-02-29", "2024-2-29"):
-                with self.assertRaises(ValueError):
+                with pytest.raises(ValueError):
                     changelog.resolve_date(settings, tag="v1.2.3", released=value)
 
-    def test_generate_preserves_reviewed_history_for_preview_and_release(self):
+    def test_generate_preserves_reviewed_history_for_preview_and_release(self, subtests):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
             path = root / "CHANGELOG.md"
@@ -179,26 +176,26 @@ class TestCitationDates(unittest.TestCase):
                     incoming = f"# Changelog\n\n## [{heading}]" + (" - 2026-01-10" if tag is not None else "") + "\n\n- New work.\n\n" + generated
                     with patch.object(changelog, "_run_cliff", return_value=incoming):
                         preview = changelog.generate(settings, dry_run=True, tag=tag, released=released).encode()
-                        self.assertIn(original, preview)
-                        self.assertIn(b"- New work.", preview)
-                        self.assertEqual({f: f.read_bytes() for f in baseline}, baseline)
+                        assert original in preview
+                        assert b"- New work." in preview
+                        assert {f: f.read_bytes() for f in baseline} == baseline
                         if tag is not None:
-                            self.assertEqual(changelog.generate(settings, tag=tag, released=released).encode(), preview)
-                            self.assertEqual(path.read_bytes(), preview)
-                            self.assertEqual(archive.read_bytes(), baseline[archive])
+                            assert changelog.generate(settings, tag=tag, released=released).encode() == preview
+                            assert path.read_bytes() == preview
+                            assert archive.read_bytes() == baseline[archive]
                             for old, new, conflict in (
                                 (b"Old layout", b"Edited layout", "release"),
                                 (b"2025-12-30", b"2025-12-29", "release"),
                                 (b".org/release", b".org/edited", "release"),
                                 (b"# Archived notes", b"# Maintainer's introduction", "archive"),
                             ):
-                                with self.subTest(old=old):
+                                with subtests.test(old=old):
                                     edited = baseline[archive].replace(old, new)
                                     archive.write_bytes(edited)
-                                    with self.assertRaisesRegex(ValueError, f"conflicting retained {conflict}"):
+                                    with pytest.raises(ValueError, match=f"conflicting retained {conflict}"):
                                         changelog.generate(settings, tag=tag, released=released)
-                                    self.assertEqual(archive.read_bytes(), edited)
-                                    self.assertEqual(path.read_bytes(), preview)
+                                    assert archive.read_bytes() == edited
+                                    assert path.read_bytes() == preview
 
     def test_minor_rotation_preserves_reviewed_prose_and_rebases_its_links_once(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -216,19 +213,19 @@ class TestCitationDates(unittest.TestCase):
                 patch.object(changelog, "_run_cliff", return_value=rendered),
             ):
                 preview = changelog.generate(settings, dry_run=True)
-                self.assertIn("(docs/archives/changelog/1.0.md)", preview)
-                self.assertEqual(path.read_bytes(), published)
-                self.assertFalse(archive.exists())
-                self.assertEqual(changelog.generate(settings), preview)
+                assert "(docs/archives/changelog/1.0.md)" in preview
+                assert path.read_bytes() == published
+                assert not archive.exists()
+                assert changelog.generate(settings) == preview
                 moved = archive.read_bytes()
-                self.assertIn(b"## [1.0.0] - 2025-12-01\r\n\r\n- Previously [published](../../../README.md) with [detail].\r\n", moved)
-                self.assertIn(b"[detail]: ../../../docs/design.md\n", moved)
-                self.assertEqual(changelog.generate(settings), preview)
-                self.assertEqual(archive.read_bytes(), moved)
+                assert b"## [1.0.0] - 2025-12-01\r\n\r\n- Previously [published](../../../README.md) with [detail].\r\n" in moved
+                assert b"[detail]: ../../../docs/design.md\n" in moved
+                assert changelog.generate(settings) == preview
+                assert archive.read_bytes() == moved
                 edited = moved.replace(b"# Changelog - 1.0.x", b"# Published archive\r\n\r\nMaintainer's introduction.")
                 archive.write_bytes(edited)
-                self.assertEqual(changelog.generate(settings), preview)
-                self.assertEqual(archive.read_bytes(), edited)
+                assert changelog.generate(settings) == preview
+                assert archive.read_bytes() == edited
 
     def test_archive_introduction_cannot_turn_a_relocated_literal_into_a_link(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -247,12 +244,12 @@ class TestCitationDates(unittest.TestCase):
                 patch.object(changelog, "_run_cliff", return_value=rendered),
             ):
                 for dry_run in (True, False):
-                    with self.assertRaisesRegex(ValueError, "conflicting published reference for 1.0.1"):
+                    with pytest.raises(ValueError, match="conflicting published reference for 1.0.1"):
                         changelog.generate(settings, dry_run=dry_run)
-                    self.assertEqual(path.read_bytes(), previous)
-                    self.assertEqual(archive.read_bytes(), older)
+                    assert path.read_bytes() == previous
+                    assert archive.read_bytes() == older
 
-    def test_growing_archive_keeps_links_used_only_by_its_introduction(self):
+    def test_growing_archive_keeps_links_used_only_by_its_introduction(self, subtests):
         from markdown_it import MarkdownIt
 
         with tempfile.TemporaryDirectory() as temporary:
@@ -281,27 +278,28 @@ class TestCitationDates(unittest.TestCase):
                     ("literal", "[literal]: https://example.org/new", "conflicting published reference in archive introduction"),
                 ):
                     for dry_run in (True, False):
-                        with self.subTest(footer=footer, dry_run=dry_run), self.assertRaisesRegex(ValueError, diagnostic):
+                        with subtests.test(footer=footer, dry_run=dry_run), pytest.raises(ValueError, match=diagnostic):
                             generate(f"Use [{label}].", footer, dry_run=dry_run)
-                        self.assertEqual({file: file.read_bytes() for file in originals}, originals)
+                        assert {file: file.read_bytes() for file in originals} == originals
 
                 for new_patch, footer in (("New patch.", ""), ("Use [policy].", '[POLICY]: https://example.org/policy "Policy guide"')):
-                    with self.subTest(new_patch=new_patch):
+                    with subtests.test(new_patch=new_patch):
                         path.write_bytes(previous)
                         archive.write_bytes(old)
                         generate(new_patch, footer)
                         published = archive.read_bytes()
-                        self.assertTrue(published.startswith(introduction))
-                        self.assertEqual(published.lower().count(b"[policy]:"), 1)
-                        self.assertNotIn(b"unused.md", published)
+                        assert published.startswith(introduction)
+                        assert published.lower().count(b"[policy]:") == 1
+                        assert b"unused.md" not in published
                         html = MarkdownIt("commonmark").render(published.decode())
-                        self.assertIn(
-                            '<p>See <a href="https://example.org/policy" title="Policy guide">policy</a>. Keep [literal] and <code>[example]</code>.</p>', html
+                        assert (
+                            '<p>See <a href="https://example.org/policy" title="Policy guide">policy</a>. Keep [literal] and <code>[example]</code>.</p>'
+                            in html
                         )
                         generate(new_patch, footer)
-                        self.assertEqual(archive.read_bytes(), published)
+                        assert archive.read_bytes() == published
 
-    def test_linked_image_references_survive_rotation_and_reject_destination_drift(self):
+    def test_linked_image_references_survive_rotation_and_reject_destination_drift(self, subtests):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
             path = root / "CHANGELOG.md"
@@ -313,18 +311,18 @@ class TestCitationDates(unittest.TestCase):
             rendered = published.replace("## [1.0.0]", "## [1.1.0]\n\n- New series.\n\n## [1.0.0]")
             with patch("research_repo_tools.changelog_history._reviewed", return_value={path: published.encode()}):
                 for image in ("build", "status"):
-                    with self.subTest(image=image), patch.object(changelog, "_run_cliff", return_value=rendered.replace(f"{image}.svg", "changed.svg")):
-                        with self.assertRaisesRegex(ValueError, "conflicting published reference for 1.0.0"):
+                    with subtests.test(image=image), patch.object(changelog, "_run_cliff", return_value=rendered.replace(f"{image}.svg", "changed.svg")):
+                        with pytest.raises(ValueError, match="conflicting published reference for 1.0.0"):
                             changelog.generate(settings)
-                        self.assertEqual(path.read_bytes(), published.encode())
-                        self.assertFalse(archive.exists())
+                        assert path.read_bytes() == published.encode()
+                        assert not archive.exists()
                 with patch.object(changelog, "_run_cliff", return_value=rendered):
                     changelog.generate(settings)
                 notes, source, _ = changelog.notes(settings, "v1.0.0")
-                self.assertEqual(source, archive)
-                self.assertIn(prose, notes)
-                self.assertIn("[badge]: ../../../images/build.svg", notes)
-                self.assertIn("[status]: ../../../images/status.svg", notes)
+                assert source == archive
+                assert prose in notes
+                assert "[badge]: ../../../images/build.svg" in notes
+                assert "[status]: ../../../images/status.svg" in notes
 
     def test_archived_fragments_target_the_document_that_retains_the_heading(self):
         from markdown_it import MarkdownIt
@@ -345,20 +343,20 @@ class TestCitationDates(unittest.TestCase):
             ):
                 changelog.generate(settings)
             notes, archive, _ = changelog.notes(settings, "v1.0.0")
-            self.assertEqual(archive, root / "docs/archives/changelog/1.0.md")
+            assert archive == root / "docs/archives/changelog/1.0.md"
             html = MarkdownIt("commonmark").render(notes)
-            self.assertIn('<a href="../../../CHANGELOG.md#root-only">guide</a>', html)
-            self.assertIn('<a href="#entry-details">details</a>', html)
-            self.assertIn("### Root only", path.read_text(encoding="utf-8"))
-            self.assertIn("### Entry details", archive.read_text(encoding="utf-8"))
+            assert '<a href="../../../CHANGELOG.md#root-only">guide</a>' in html
+            assert '<a href="#entry-details">details</a>' in html
+            assert "### Root only" in path.read_text(encoding="utf-8")
+            assert "### Entry details" in archive.read_text(encoding="utf-8")
 
-    def test_rotation_supplies_real_definitions_for_legacy_paragraph_references(self):
+    def test_rotation_supplies_real_definitions_for_legacy_paragraph_references(self, subtests):
         from markdown_it import MarkdownIt
 
         from research_repo_tools.archive_changelog import archive_changelog
 
         for footer in ("", "\n[guide]: docs/guide.md\n"):
-            with self.subTest(footer=footer), tempfile.TemporaryDirectory() as temporary:
+            with subtests.test(footer=footer), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 path = root / "CHANGELOG.md"
                 body = "Prose\n[guide]: docs/guide.md\n[unused]: unused.md\n\nSee [guide].\n"
@@ -368,10 +366,10 @@ class TestCitationDates(unittest.TestCase):
                 for output, target in ((path, "docs/guide.md"), (archive, "../../../docs/guide.md")):
                     env = {}
                     rendered = MarkdownIt("commonmark").render(output.read_text(encoding="utf-8"), env)
-                    self.assertNotIn("UNUSED", env["references"])
-                    self.assertIn(f'<p>See <a href="{target}">guide</a>.</p>', rendered)
+                    assert "UNUSED" not in env["references"]
+                    assert f'<p>See <a href="{target}">guide</a>.</p>' in rendered
 
-    def test_rotation_checks_interior_references_before_deduplicating_the_footer(self):
+    def test_rotation_checks_interior_references_before_deduplicating_the_footer(self, subtests):
         from markdown_it import MarkdownIt
 
         from research_repo_tools.archive_changelog import archive_changelog
@@ -379,7 +377,7 @@ class TestCitationDates(unittest.TestCase):
         definition = '[guide]: docs/guide.md "User guide"'
         body = definition + "\n\nSee [guide]."
         for version in ("1.0.0", "1.1.0"):
-            with self.subTest(version=version), tempfile.TemporaryDirectory() as temporary:
+            with subtests.test(version=version), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 path = root / "CHANGELOG.md"
                 archive = root / "docs/archives/changelog/1.0.md"
@@ -388,19 +386,19 @@ class TestCitationDates(unittest.TestCase):
                     for conflicting in (releases + footer, releases.replace("Other release.", f"> {footer}\n\nOther release.")):
                         original = ("# Changelog\n\n" + conflicting + "\n").encode()
                         path.write_bytes(original)
-                        with self.assertRaisesRegex(ValueError, "Conflicting reference definitions for 'guide'"):
+                        with pytest.raises(ValueError, match="Conflicting reference definitions for 'guide'"):
                             archive_changelog(path)
-                        self.assertEqual(path.read_bytes(), original)
-                        self.assertFalse(archive.parent.exists())
+                        assert path.read_bytes() == original
+                        assert not archive.parent.exists()
                 path.write_bytes(("# Changelog\n\n" + releases + "[GUIDE]: <docs/guide.md> 'User guide'\n").encode())
                 archive_changelog(path)
                 recent = version == "1.1.0"
                 document = (path if recent else archive).read_text(encoding="utf-8")
-                self.assertEqual(document.casefold().count("[guide]:"), 1)
+                assert document.casefold().count("[guide]:") == 1
                 href = "docs/guide.md" if recent else "../../../docs/guide.md"
-                self.assertIn(f'<a href="{href}" title="User guide">guide</a>', MarkdownIt("commonmark").render(document))
+                assert f'<a href="{href}" title="User guide">guide</a>' in MarkdownIt("commonmark").render(document)
 
-    def test_preserved_external_archive_accepts_equivalent_unicode_destinations(self):
+    def test_preserved_external_archive_accepts_equivalent_unicode_destinations(self, subtests):
         from research_repo_tools import changelog_history
 
         with tempfile.TemporaryDirectory() as temporary:
@@ -409,31 +407,31 @@ class TestCitationDates(unittest.TestCase):
             original = b"# Changelog\n\n## [1.0.0]\n\nSee [guide].\n\n[guide]: docs/guide.md 'Guide'\n"
             with patch.object(changelog_history, "_reviewed", return_value={path: original}):
                 for prefix in ("../café", "../caf%C3%A9"):
-                    with self.subTest(prefix=prefix):
+                    with subtests.test(prefix=prefix):
                         retained = {archive: original.replace(b"docs/guide.md", f"{prefix}/docs/guide.md".encode())}
-                        self.assertEqual(changelog_history.preserve(root, "a" * 40, retained, retained.copy()), retained)
+                        assert changelog_history.preserve(root, "a" * 40, retained, retained.copy()) == retained
                         drift = {archive: retained[archive].replace(b"guide.md", b"other.md")}
-                        with self.assertRaisesRegex(ValueError, "conflicting retained release 1.0.0"):
+                        with pytest.raises(ValueError, match="conflicting retained release 1.0.0"):
                             changelog_history.preserve(root, "a" * 40, drift, drift.copy())
 
-    def test_notes_keep_list_and_quote_definitions_resolvable_after_extraction(self):
+    def test_notes_keep_list_and_quote_definitions_resolvable_after_extraction(self, subtests):
         from markdown_it import MarkdownIt
 
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             settings = config.parse({}, root=root)
             for container in ("", "> "):
-                with self.subTest(container=container):
+                with subtests.test(container=container):
                     body = "- Read [guide].\n\n    [guide]:\n      <docs/guide.md>\n      'User guide'".split("\n")
                     document = "# Changelog\n\n## [1.0.0]\n\n" + "\n".join(container + line for line in body) + "\n\nClosing paragraph.\n"
                     (root / "CHANGELOG.md").write_bytes(document.encode())
                     notes = changelog.notes(settings, "v1.0.0")[0]
                     rendered = MarkdownIt("commonmark").render(notes)
-                    self.assertIn('<a href="docs/guide.md" title="User guide">guide</a>', rendered)
-                    self.assertIn("<p>Closing paragraph.</p>", rendered)
-                    self.assertNotIn("<pre>", rendered)
+                    assert '<a href="docs/guide.md" title="User guide">guide</a>' in rendered
+                    assert "<p>Closing paragraph.</p>" in rendered
+                    assert "<pre>" not in rendered
 
-    def test_multiline_reference_definitions_survive_archive_rotation_and_reject_incomplete_output(self):
+    def test_multiline_reference_definitions_survive_archive_rotation_and_reject_incomplete_output(self, subtests):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
             path = root / "CHANGELOG.md"
@@ -443,7 +441,7 @@ class TestCitationDates(unittest.TestCase):
             path.write_bytes(previous.encode())
             settings = reviewed_changelog(root)
             rendered = "# Changelog\n\n## [1.1.0]\n\n- New.\n\n## [1.0.0]\n\n- Follow the [guide].\n"
-            self.assertIn(definition, changelog.notes(settings, "v1.0.0")[0])
+            assert definition in changelog.notes(settings, "v1.0.0")[0]
             with patch("research_repo_tools.changelog_history._reviewed", return_value={path: previous.encode()}):
                 changed_target = definition.replace("guide.md", "other.md")
                 changed_title = definition.replace("User guide", "Changed title")
@@ -454,18 +452,18 @@ class TestCitationDates(unittest.TestCase):
                     (changed_title, history_error),
                     (f"{definition}\n\n{changed_target}", "Conflicting reference definitions for 'guide'"),
                 ):
-                    with self.subTest(invalid=invalid), patch.object(changelog, "_run_cliff", return_value=f"{rendered}\n{invalid}\n"):
-                        with self.assertRaisesRegex(ValueError, diagnostic):
+                    with subtests.test(invalid=invalid), patch.object(changelog, "_run_cliff", return_value=f"{rendered}\n{invalid}\n"):
+                        with pytest.raises(ValueError, match=diagnostic):
                             changelog.generate(settings)
-                        self.assertEqual(path.read_bytes(), previous.encode())
-                        self.assertFalse(archive.exists())
+                        assert path.read_bytes() == previous.encode()
+                        assert not archive.exists()
                 for candidate in (f"{rendered}\n{definition}\n", rendered.replace("# Changelog\n", f"# Changelog\n\n{definition}\n")):
                     with patch.object(changelog, "_run_cliff", return_value=candidate):
                         preview = changelog.generate(settings, dry_run=True)
-                        self.assertEqual(changelog.generate(settings), preview)
+                        assert changelog.generate(settings) == preview
                         notes = changelog.notes(settings, "v1.0.0")[0]
-                        self.assertIn("- Follow the [guide].", notes)
-                        self.assertIn(definition.replace("docs/guide.md", "../../../docs/guide.md"), notes)
+                        assert "- Follow the [guide]." in notes
+                        assert definition.replace("docs/guide.md", "../../../docs/guide.md") in notes
 
     def test_cr_only_reviewed_history_accepts_an_lf_checkout_and_retains_its_bytes(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -482,9 +480,9 @@ class TestCitationDates(unittest.TestCase):
             rendered = "# Changelog\n\n## [1.1.1]\n\n- Latest.\n\n## [1.1.0]\n\n- Regenerated.\n\n## [1.0.0]\n\n- Older rendering.\n"
             with patch("research_repo_tools.changelog_history._reviewed", return_value=reviewed), patch.object(changelog, "_run_cliff", return_value=rendered):
                 result = changelog.generate(settings).encode()
-                self.assertIn(b"## [1.1.0]\n\n- Reviewed prose.\n", result)
-                self.assertEqual(path.read_bytes(), result)
-                self.assertEqual(archive.read_bytes(), older)
+                assert b"## [1.1.0]\n\n- Reviewed prose.\n" in result
+                assert path.read_bytes() == result
+                assert archive.read_bytes() == older
 
     def test_preserved_final_paragraph_stays_separate_from_a_following_release(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -500,14 +498,14 @@ class TestCitationDates(unittest.TestCase):
                 patch.object(changelog, "_run_cliff", return_value=generated),
             ):
                 preview = changelog.generate(settings, dry_run=True)
-                self.assertEqual(path.read_bytes(), original)
-                self.assertIn("- Reviewed paragraph.\n\n" + older, preview)
+                assert path.read_bytes() == original
+                assert "- Reviewed paragraph.\n\n" + older in preview
                 for _ in range(2):
-                    self.assertEqual(changelog.generate(settings), preview)
-                    self.assertEqual(path.read_bytes(), preview.encode())
-                    self.assertIn("Earlier history.", changelog.notes(settings, "v1.0.0")[0])
+                    assert changelog.generate(settings) == preview
+                    assert path.read_bytes() == preview.encode()
+                    assert "Earlier history." in changelog.notes(settings, "v1.0.0")[0]
 
-    def test_history_compares_heading_destinations_and_ignores_code_examples(self):
+    def test_history_compares_heading_destinations_and_ignores_code_examples(self, subtests):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
             path = root / "CHANGELOG.md"
@@ -522,18 +520,18 @@ class TestCitationDates(unittest.TestCase):
             with patch("research_repo_tools.changelog_history._reviewed", return_value={path: previous.encode()}):
                 with patch.object(changelog, "_run_cliff", return_value=generated):
                     result = changelog.generate(settings, dry_run=True)
-                    self.assertIn("## [v1.1.0] - 2026-01-08\n\n" + prose, result)
-                    self.assertIn("[manual]: docs/manual.md", result)
+                    assert "## [v1.1.0] - 2026-01-08\n\n" + prose in result
+                    assert "[manual]: docs/manual.md" in result
                 for target in ("[1.1.0](https://example.org/edited)", "[1.1.0]"):
                     incoming = generated.replace("## [1.1.0]", "## " + target)
                     if target == "[1.1.0]":
                         incoming += "[1.1.0]: https://example.org/edited\n"
-                    with self.subTest(target=target), patch.object(changelog, "_run_cliff", return_value=incoming):
-                        with self.assertRaisesRegex(ValueError, "conflicting published heading"):
+                    with subtests.test(target=target), patch.object(changelog, "_run_cliff", return_value=incoming):
+                        with pytest.raises(ValueError, match="conflicting published heading"):
                             changelog.generate(settings)
-                        self.assertEqual(path.read_bytes(), previous.encode())
+                        assert path.read_bytes() == previous.encode()
 
-    def test_changed_preamble_reference_cannot_redirect_published_notes(self):
+    def test_changed_preamble_reference_cannot_redirect_published_notes(self, subtests):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
             path = root / "CHANGELOG.md"
@@ -543,12 +541,12 @@ class TestCitationDates(unittest.TestCase):
             with patch("research_repo_tools.changelog_history._reviewed", return_value={path: published.encode()}):
                 for retained, rendered in ((edited, published), (published, edited)):
                     path.write_bytes(retained.encode())
-                    with self.subTest(retained=retained), patch.object(changelog, "_run_cliff", return_value=rendered):
-                        with self.assertRaisesRegex(ValueError, "conflicting (retained release|published reference)"):
+                    with subtests.test(retained=retained), patch.object(changelog, "_run_cliff", return_value=rendered):
+                        with pytest.raises(ValueError, match="conflicting (retained release|published reference)"):
                             changelog.generate(settings)
-                        self.assertEqual(path.read_bytes(), retained.encode())
+                        assert path.read_bytes() == retained.encode()
 
-    def test_generation_preserves_undefined_references_in_reviewed_headings_and_prose(self):
+    def test_generation_preserves_undefined_references_in_reviewed_headings_and_prose(self, subtests):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
             path = root / "CHANGELOG.md"
@@ -562,21 +560,21 @@ class TestCitationDates(unittest.TestCase):
             with patch("research_repo_tools.changelog_history._reviewed", return_value={path: original}):
                 for label in ("1.1.0", "manual"):
                     candidate = generated + f"[{label}]: https://example.org/changed\n"
-                    with self.subTest(label=label), patch.object(changelog, "_run_cliff", return_value=candidate):
+                    with subtests.test(label=label), patch.object(changelog, "_run_cliff", return_value=candidate):
                         for preview in (True, False):
-                            with self.assertRaisesRegex(ValueError, "conflicting published reference for 1.1.0"):
+                            with pytest.raises(ValueError, match="conflicting published reference for 1.1.0"):
                                 changelog.generate(settings, dry_run=preview)
-                            self.assertEqual(path.read_bytes(), original)
+                            assert path.read_bytes() == original
                 with patch.object(changelog, "_run_cliff", return_value=generated):
                     preview = changelog.generate(settings, dry_run=True).encode()
-                    self.assertEqual(path.read_bytes(), original)
-                    self.assertIn(b"- Reviewed [manual].", preview)
-                    self.assertIn(b"[new guide]: https://example.org/guide", preview)
+                    assert path.read_bytes() == original
+                    assert b"- Reviewed [manual]." in preview
+                    assert b"[new guide]: https://example.org/guide" in preview
                     for _ in range(2):
-                        self.assertEqual(changelog.generate(settings).encode(), preview)
-                        self.assertEqual(path.read_bytes(), preview)
+                        assert changelog.generate(settings).encode() == preview
+                        assert path.read_bytes() == preview
 
-    @unittest.skipIf(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", "disposable Git mutations disabled")
+    @pytest.mark.skipif(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", reason="disposable Git mutations disabled")
     def test_published_history_checks_real_ancestor_and_preserves_checkout_bytes(self):
         environment = git_environment()
         with tempfile.TemporaryDirectory(prefix="changelog café ") as temporary:
@@ -606,10 +604,10 @@ class TestCitationDates(unittest.TestCase):
             divergent = git("commit-tree", "HEAD^{tree}", "-m", "Independent history").decode("ascii").strip()
             for target, blob in ((path, root_blob), (archive, archive_blob)):
                 name = target.relative_to(root).as_posix()
-                self.assertEqual(git("cat-file", "blob", f"{reviewed}:{name}"), blob)
+                assert git("cat-file", "blob", f"{reviewed}:{name}") == blob
                 target.unlink()
                 git("checkout-index", "--", name)
-                self.assertEqual(target.read_bytes(), blob.replace(b"\n", b"\r\n"))
+                assert target.read_bytes() == blob.replace(b"\n", b"\r\n")
             # Preview and publication must read stored blobs without executing checkout filters.
             git("config", "filter.changelog.required", "true")
             git("config", "filter.changelog.smudge", "false")
@@ -622,24 +620,24 @@ class TestCitationDates(unittest.TestCase):
             with patch.object(changelog, "_run_cliff", return_value=generated):
                 before = {target: target.read_bytes() for target in (path, archive)}
                 preview = changelog.generate(settings, dry_run=True).encode()
-                self.assertIn(body.replace(b"\n", b"\r\n"), preview)
-                self.assertIn(b"- New work.", preview)
-                self.assertEqual({target: target.read_bytes() for target in before}, before)
-                self.assertEqual(changelog.generate(settings).encode(), preview)
-                self.assertEqual(path.read_bytes(), preview)
-                self.assertEqual(archive.read_bytes(), before[archive])
+                assert body.replace(b"\n", b"\r\n") in preview
+                assert b"- New work." in preview
+                assert {target: target.read_bytes() for target in before} == before
+                assert changelog.generate(settings).encode() == preview
+                assert path.read_bytes() == preview
+                assert archive.read_bytes() == before[archive]
 
                 edited = preview.replace(b"- Reviewed", b"- Edited")
                 path.write_bytes(edited)
-                with self.assertRaisesRegex(ValueError, "conflicting retained release 1.1.0"):
+                with pytest.raises(ValueError, match="conflicting retained release 1.1.0"):
                     changelog.generate(settings)
-                self.assertEqual(path.read_bytes(), edited)
+                assert path.read_bytes() == edited
                 path.write_bytes(preview)
                 unrelated = config.parse({"changelog": {"cliff-config": "cliff.toml", "published-history": divergent}}, root=root)
-                with self.assertRaisesRegex(ValueError, "must be an ancestor of HEAD"):
+                with pytest.raises(ValueError, match="must be an ancestor of HEAD"):
                     changelog.generate(unrelated)
-                self.assertEqual(path.read_bytes(), preview)
-                self.assertEqual(archive.read_bytes(), before[archive])
+                assert path.read_bytes() == preview
+                assert archive.read_bytes() == before[archive]
 
     def test_generation_rechecks_concurrent_edits_when_candidates_are_unchanged(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -651,7 +649,7 @@ class TestCitationDates(unittest.TestCase):
             with patch.object(changelog, "_run_cliff", return_value=generated):
                 retained = changelog.generate(settings, dry_run=True).encode()
             edited = retained.replace(b"- Original.", b"- Concurrent edit.")
-            self.assertNotEqual(edited, retained)
+            assert edited != retained
 
             def render(*args, **kwargs):
                 path.write_bytes(edited)
@@ -659,14 +657,14 @@ class TestCitationDates(unittest.TestCase):
 
             for dry_run in (False, True):
                 path.write_bytes(retained)
-                with patch.object(changelog, "_run_cliff", side_effect=render), self.assertRaisesRegex(ValueError, "changed during generation"):
+                with patch.object(changelog, "_run_cliff", side_effect=render), pytest.raises(ValueError, match="changed during generation"):
                     changelog.generate(settings, dry_run=dry_run)
-                self.assertEqual(path.read_bytes(), edited)
+                assert path.read_bytes() == edited
 
-    def test_rebuild_reviews_changes_before_replacing_retained_history(self):
+    def test_rebuild_reviews_changes_before_replacing_retained_history(self, resources):
         from research_repo_tools import files
 
-        self.enterContext(patch.object(changelog, "run_git_command", return_value=subprocess.CompletedProcess([], 0, "false\n")))
+        resources.enter_context(patch.object(changelog, "run_git_command", return_value=subprocess.CompletedProcess([], 0, "false\n")))
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             policy = root / "research.toml"
@@ -694,50 +692,50 @@ class TestCitationDates(unittest.TestCase):
             for prospective in (False, True):
                 with (
                     patch("research_repo_tools.changelog._run_cliff", return_value=generated),
-                    self.assertRaisesRegex(ValueError, "conflicting retained release"),
+                    pytest.raises(ValueError, match="conflicting retained release"),
                 ):
                     changelog.generate(settings, tag="v1.2.0" if prospective else None, released="2020-04-01" if prospective else None)
             with patch("research_repo_tools.changelog._run_cliff", return_value=generated):
                 preview = io.StringIO()
                 with redirect_stdout(preview):
-                    self.assertEqual(cli.main([*args, "rebuild"]), 0)
+                    assert cli.main([*args, "rebuild"]) == 0
                 diff = preview.getvalue()
-                self.assertIn("a/CHANGELOG.md", diff)
-                self.assertIn("--- /dev/null\n+++ b/docs/archives/changelog/1.1.md", diff)
-                self.assertIn("--- a/docs/archives/changelog/1.2.md\n+++ /dev/null", diff)
-                self.assertIn("-- Truncated.", diff)
-                self.assertIn("+- Complete continuation.", diff)
-                self.assertEqual(snapshot(), before)
+                assert "a/CHANGELOG.md" in diff
+                assert "--- /dev/null\n+++ b/docs/archives/changelog/1.1.md" in diff
+                assert "--- a/docs/archives/changelog/1.2.md\n+++ /dev/null" in diff
+                assert "-- Truncated." in diff
+                assert "+- Complete continuation." in diff
+                assert snapshot() == before
                 replace_path = files._replace_path
 
                 def interrupt_archive(source, destination):
                     if destination == old.resolve():
-                        self.assertFalse(obsolete.exists())
+                        assert not obsolete.exists()
                         raise OSError("publication interrupted")
                     replace_path(source, destination)
 
-                with patch.object(files, "_replace_path", side_effect=interrupt_archive), self.assertRaisesRegex(OSError, "interrupted"):
+                with patch.object(files, "_replace_path", side_effect=interrupt_archive), pytest.raises(OSError, match="interrupted"):
                     changelog.rebuild(settings, apply=True)
-                self.assertEqual(snapshot(), before)
-                self.assertEqual(changelog.rebuild(settings, apply=True), diff)
-                self.assertFalse(obsolete.exists())
-                self.assertEqual(notes.read_bytes(), before[notes])
-                self.assertIn(b"2019-01-01", old.read_bytes())
-                self.assertIn(b"2020-04-01", path.read_bytes())
-                self.assertEqual(changelog.rebuild(settings), "")
+                assert snapshot() == before
+                assert changelog.rebuild(settings, apply=True) == diff
+                assert not obsolete.exists()
+                assert notes.read_bytes() == before[notes]
+                assert b"2019-01-01" in old.read_bytes()
+                assert b"2020-04-01" in path.read_bytes()
+                assert changelog.rebuild(settings) == ""
             published = snapshot()
             for damaged, error in (
                 (generated.split("## [1.0.0]")[0], "drops retained releases"),
                 (generated + "\n## [1.0.0]\n", "Duplicate release"),
             ):
-                with patch("research_repo_tools.changelog._run_cliff", return_value=damaged), self.assertRaisesRegex(ValueError, error):
+                with patch("research_repo_tools.changelog._run_cliff", return_value=damaged), pytest.raises(ValueError, match=error):
                     changelog.rebuild(settings, apply=True)
-                self.assertEqual(snapshot(), published)
+                assert snapshot() == published
 
-    def test_rebuild_preserves_a_concurrent_edit_while_replacements_are_staged(self):
+    def test_rebuild_preserves_a_concurrent_edit_while_replacements_are_staged(self, resources):
         from research_repo_tools import files
 
-        self.enterContext(patch.object(changelog, "run_git_command", return_value=subprocess.CompletedProcess([], 0, "false\n")))
+        resources.enter_context(patch.object(changelog, "run_git_command", return_value=subprocess.CompletedProcess([], 0, "false\n")))
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             settings = config.parse({"changelog": {"cliff-config": "cliff.toml"}}, root=root)
@@ -758,13 +756,13 @@ class TestCitationDates(unittest.TestCase):
             with (
                 patch.object(changelog, "_run_cliff", return_value="# Changelog\n\n## [1.2.0]\n\n- Generated.\n"),
                 patch.object(files, "_stage_writes", side_effect=stage_and_edit),
-                self.assertRaisesRegex(ValueError, "changed during rebuild"),
+                pytest.raises(ValueError, match="changed during rebuild"),
             ):
                 changelog.rebuild(settings, apply=True)
-            self.assertEqual(path.read_bytes(), edit)
-            self.assertEqual(obsolete.read_bytes(), b"# Obsolete\n")
+            assert path.read_bytes() == edit
+            assert obsolete.read_bytes() == b"# Obsolete\n"
 
-    def test_shallow_rebuild_refuses_preview_and_apply_before_rendering(self):
+    def test_shallow_rebuild_refuses_preview_and_apply_before_rendering(self, subtests):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             (root / "pyproject.toml").write_bytes(b'[tool.research-repo-tools.changelog]\nowner="example"\nrepository="fixture"\n')
@@ -773,15 +771,15 @@ class TestCitationDates(unittest.TestCase):
             path.write_bytes(original)
             for flags in ([], ["--apply"]):
                 with (
-                    self.subTest(flags=flags),
+                    subtests.test(flags=flags),
                     patch.object(changelog, "run_git_command", return_value=subprocess.CompletedProcess([], 0, "true\n")) as git,
                     patch.object(changelog, "_run_cliff", side_effect=AssertionError("shallow history reached the renderer")),
                     redirect_stderr(io.StringIO()) as errors,
                 ):
-                    self.assertEqual(cli.main(["--root", str(root), "changelog", "rebuild", *flags]), 1)
-                    self.assertIn("full Git history", errors.getvalue())
+                    assert cli.main(["--root", str(root), "changelog", "rebuild", *flags]) == 1
+                    assert "full Git history" in errors.getvalue()
                     git.assert_called_once_with(["rev-parse", "--is-shallow-repository"], cwd=root.resolve())
-                    self.assertEqual(path.read_bytes(), original)
+                    assert path.read_bytes() == original
 
     def test_cli_preview_and_failure_use_same_policy(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -797,18 +795,14 @@ class TestCitationDates(unittest.TestCase):
                 patch("research_repo_tools.changelog.run_safe_command", return_value=subprocess.CompletedProcess([], 0, generated)),
                 redirect_stdout(io.StringIO()),
             ):
-                self.assertEqual(cli.main([*args, "--dry-run"]), 0)
-                self.assertEqual(path.read_bytes(), before)
-                self.assertEqual(cli.main(args), 0)
+                assert cli.main([*args, "--dry-run"]) == 0
+                assert path.read_bytes() == before
+                assert cli.main(args) == 0
                 published = path.read_bytes()
-                self.assertIn(b"2024-02-29", published)
-                self.assertEqual(cli.main(args), 0)
-                self.assertEqual(path.read_bytes(), published)
+                assert b"2024-02-29" in published
+                assert cli.main(args) == 0
+                assert path.read_bytes() == published
                 (root / "CITATION.cff").write_bytes(b"version: 1.2.3\ndate-released: 2024-03-01\n")
                 with redirect_stderr(io.StringIO()):
-                    self.assertEqual(cli.main(args), 1)
-                self.assertEqual(path.read_bytes(), published)
-
-
-if __name__ == "__main__":
-    unittest.main()
+                    assert cli.main(args) == 1
+                assert path.read_bytes() == published

@@ -533,7 +533,7 @@ def _cleanup_directory(path: Path) -> None:
 
 
 @contextmanager
-def publish_directory(destination: Path) -> Generator[Path]:
+def publish_directory(destination: Path, *, verify_existing: Callable[[Path], None] | None = None) -> Generator[Path]:
     """Generate an entire owned directory privately, then replace its contents.
 
     Yield an empty sibling staging directory. The caller writes or copies the
@@ -548,8 +548,12 @@ def publish_directory(destination: Path) -> Generator[Path]:
     to a retained original directory. Cleanup is best effort. Exclusive ownership
     is required: this does not serialize writers or provide crash atomicity, and
     the destination can briefly be absent between the two directory renames.
+    An optional read-only callback can reject existing contents before staging
+    and again on the original directory moved aside at commit.
     """
     target = _directory_target(destination)
+    if verify_existing is not None and target.exists():
+        verify_existing(target)
     created = _ensure_parent_directory(target.parent)
     try:
         transaction = Path(tempfile.mkdtemp(prefix=f".{target.name[:24]}.", suffix=".tmp", dir=target.parent))
@@ -570,6 +574,8 @@ def publish_directory(destination: Path) -> Generator[Path]:
         try:
             if had_destination:
                 _replace_path(target, backup)
+                if verify_existing is not None:
+                    verify_existing(backup)
             _replace_path(candidate, target)
         except BaseException as error:
             # Signals can be delivered after a rename succeeded but before its

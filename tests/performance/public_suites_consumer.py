@@ -4,11 +4,12 @@ import io
 import json
 import tarfile
 import tempfile
-import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
+
+import pytest
 
 from research_repo_tools.archives import ArchiveLimits, extract_archive
 from research_repo_tools.cli import main
@@ -92,7 +93,7 @@ def assemble(root: Path, archives: tuple[str, ...], **kwargs):
     return assemble_saved_suites(root, "saved.toml", archives, "complete.tar.gz", revision=REVISION, session=RUN.session, **kwargs)
 
 
-class TestSuiteConsumer(unittest.TestCase):
+class TestSuiteConsumer:
     def test_repacking_and_assembly_ignore_wall_clock_and_input_order(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -112,13 +113,13 @@ class TestSuiteConsumer(unittest.TestCase):
                     )
                 packed.append(tuple((root / name).read_bytes() for name in archives))
                 assembled.append((root / output).read_bytes())
-            self.assertEqual(packed[0], packed[1])
-            self.assertEqual(assembled[0], assembled[1])
+            assert packed[0] == packed[1]
+            assert assembled[0] == assembled[1]
             for payload in (*packed[0], assembled[0]):
-                self.assertEqual(payload[4:8], b"\x00\x00\x00\x00")
+                assert payload[4:8] == b"\x00\x00\x00\x00"
             for name, payload in read_archive(root / "left-0.tar.gz").items():
                 if name != "suite.json":
-                    self.assertEqual(payload, (root / "left" / name).read_bytes())
+                    assert payload == (root / "left" / name).read_bytes()
 
     def test_round_trip_retains_exact_bytes_and_each_original_host_without_probes(self):
         with tempfile.TemporaryDirectory(prefix="suites café ") as temporary:
@@ -127,31 +128,31 @@ class TestSuiteConsumer(unittest.TestCase):
             with patch("research_repo_tools.host_metadata.capture_host", side_effect=AssertionError("must retain original hosts")):
                 archives = package(root)
                 result = assemble(root, tuple(reversed(archives)))
-            self.assertEqual(result.policy.expected, IDS)
-            self.assertEqual([case.sample_count for case in result.cases], [3, 4])
+            assert result.policy.expected == IDS
+            assert [case.sample_count for case in result.cases] == [3, 4]
             extract_archive(root / "complete.tar.gz", root / "output")
             full = load_saved_sample(root, "saved.toml")
-            self.assertEqual(validate_saved_sample(root / "output", full.saved_sample, full.policy).policy, full.policy)
+            assert validate_saved_sample(root / "output", full.saved_sample, full.policy).policy == full.policy
             for index, suite in enumerate(("left", "right")):
                 original = read_archive(root / archives[index])
                 manifest = root / f"output/release-suites/{index}.json"
-                self.assertEqual(manifest.read_bytes(), original.pop("suite.json"))
-                self.assertEqual(json.loads(manifest.read_bytes())["run"]["host"]["cpu"], f"CPU {index}")
+                assert manifest.read_bytes() == original.pop("suite.json")
+                assert json.loads(manifest.read_bytes())["run"]["host"]["cpu"] == f"CPU {index}"
                 for name, payload in original.items():
-                    self.assertEqual((root / "output" / name).read_bytes(), payload)
-                    self.assertEqual((root / suite / name).read_bytes(), payload)
-                    self.assertTrue(payload.endswith(b"\r\n"))
-            self.assertEqual((root / "output/criterion-inventory.json").read_bytes(), (root / "inventory.json").read_bytes())
+                    assert (root / "output" / name).read_bytes() == payload
+                    assert (root / suite / name).read_bytes() == payload
+                    assert payload.endswith(b"\r\n")
+            assert (root / "output/criterion-inventory.json").read_bytes() == (root / "inventory.json").read_bytes()
 
-    def test_suite_selection_validates_full_policy_before_filtering_and_honors_exclusions(self):
+    def test_suite_selection_validates_full_policy_before_filtering_and_honors_exclusions(self, subtests):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             prepare(root)
             selected = load_saved_sample(root, "saved.toml", suite="right")
-            self.assertEqual(selected.policy.sample_counts, ((IDS[1], 4),))
-            self.assertEqual(selected.storage_paths, ((IDS[1], "group/b"),))
+            assert selected.policy.sample_counts == ((IDS[1], 4),)
+            assert selected.storage_paths == ((IDS[1], "group/b"),)
             for suite in ("missing", "inactive"):
-                with self.subTest(suite=suite), self.assertRaises(ValueError):
+                with subtests.test(suite=suite), pytest.raises(ValueError):
                     load_saved_sample(root, "saved.toml", suite=suite)
             original = (root / "saved.toml").read_text(encoding="utf-8")
             for change in (
@@ -161,36 +162,36 @@ class TestSuiteConsumer(unittest.TestCase):
                 original.replace('"group/b"', '"GROUP/A"'),
             ):
                 (root / "saved.toml").write_text(change, encoding="utf-8", newline="\n")
-                with self.subTest(change=change), self.assertRaises(ValueError):
+                with subtests.test(change=change), pytest.raises(ValueError):
                     load_saved_sample(root, "saved.toml", suite="left")
             (root / "saved.toml").write_text(original.replace('inventory="inventory.json"', f"expected={json.dumps(IDS)}"), encoding="utf-8", newline="\n")
-            with self.assertRaisesRegex(ValueError, "requires a retained inventory"):
+            with pytest.raises(ValueError, match="requires a retained inventory"):
                 load_saved_sample(root, "saved.toml", suite="left")
-            with self.assertRaisesRegex(ValueError, "requires a retained inventory"):
+            with pytest.raises(ValueError, match="requires a retained inventory"):
                 package(root)
 
-    def test_incomplete_duplicate_or_mixed_attempts_never_publish(self):
+    def test_incomplete_duplicate_or_mixed_attempts_never_publish(self, subtests):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             prepare(root)
             archives = package(root)
             for inputs in ((), archives[:1], (*archives, archives[0]), (archives[0], archives[0])):
-                with self.subTest(inputs=inputs), self.assertRaises(ValueError):
+                with subtests.test(inputs=inputs), pytest.raises(ValueError):
                     assemble(root, inputs)
-                self.assertFalse((root / "complete.tar.gz").exists())
+                assert not (root / "complete.tar.gz").exists()
             for revision, session in (("b" * 40, RUN.session), (REVISION, "run-7-attempt-1")):
-                with self.subTest(revision=revision, session=session), self.assertRaisesRegex(ValueError, "revision or collection session"):
+                with subtests.test(revision=revision, session=session), pytest.raises(ValueError, match="revision or collection session"):
                     assemble_saved_suites(root, "saved.toml", archives, "complete.tar.gz", revision=revision, session=session)
             (root / "complete.tar.gz").write_bytes(b"previous evidence")
-            with self.assertRaisesRegex(ValueError, "already exists"):
+            with pytest.raises(ValueError, match="already exists"):
                 assemble(root, archives)
-            self.assertEqual((root / "complete.tar.gz").read_bytes(), b"previous evidence")
+            assert (root / "complete.tar.gz").read_bytes() == b"previous evidence"
             before = (root / archives[0]).read_bytes()
-            with self.assertRaisesRegex(ValueError, "already exists"):
+            with pytest.raises(ValueError, match="already exists"):
                 pack_saved_suite(root, "saved.toml", "left", archives[0], run=RUN, criterion_dir="left")
-            self.assertEqual((root / archives[0]).read_bytes(), before)
+            assert (root / archives[0]).read_bytes() == before
 
-    def test_corrupt_contract_provenance_files_and_digests_fail_closed(self):
+    def test_corrupt_contract_provenance_files_and_digests_fail_closed(self, subtests):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             prepare(root)
@@ -218,9 +219,9 @@ class TestSuiteConsumer(unittest.TestCase):
                 else:
                     manifest[section][field] = value
                 write_archive(root / archives[0], {**original, "suite.json": deterministic_json(manifest)})
-                with self.subTest(section=section, field=field), self.assertRaises(ValueError):
+                with subtests.test(section=section, field=field), pytest.raises(ValueError):
                     assemble(root, archives)
-                self.assertFalse((root / "complete.tar.gz").exists())
+                assert not (root / "complete.tar.gz").exists()
             for mode in ("missing", "extra", "digest", "fresh-saved", "non-json"):
                 files = dict(original)
                 path = "group/a/new/tukey.json"
@@ -234,59 +235,59 @@ class TestSuiteConsumer(unittest.TestCase):
                 else:
                     files[path] = b"[5,6,7,8]" if mode == "fresh-saved" else b"invalid JSON"
                 write_archive(root / archives[0], files)
-                with self.subTest(mode=mode), self.assertRaises(ValueError):
+                with subtests.test(mode=mode), pytest.raises(ValueError):
                     assemble(root, archives)
-                self.assertFalse((root / "complete.tar.gz").exists())
+                assert not (root / "complete.tar.gz").exists()
 
-    def test_cross_suite_portable_aliases_and_overlap_fail_without_overwriting(self):
+    def test_cross_suite_portable_aliases_and_overlap_fail_without_overwriting(self, subtests):
         for paths in (("Group/a", "group/b"), ("café/a", "cafe\u0301/b"), ("same", "same"), ("group", "group/new/benchmark.json/other")):
-            with self.subTest(paths=paths), tempfile.TemporaryDirectory() as temporary:
+            with subtests.test(paths=paths), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 prepare(root, paths, declared_paths=False)
                 archives = package(root)
-                with self.assertRaises(ValueError):
+                with pytest.raises(ValueError):
                     assemble(root, archives)
-                self.assertFalse((root / "complete.tar.gz").exists())
+                assert not (root / "complete.tar.gz").exists()
 
-    def test_unsafe_members_and_limits_use_the_shared_extractor(self):
+    def test_unsafe_members_and_limits_use_the_shared_extractor(self, subtests):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             prepare(root)
             archives = package(root)
             original = read_archive(root / archives[0])
-            with self.assertRaisesRegex(ValueError, "combined suite content"):
+            with pytest.raises(ValueError, match="combined suite content"):
                 assemble(root, archives, limits=ArchiveLimits(members=12))
-            self.assertFalse((root / "complete.tar.gz").exists())
+            assert not (root / "complete.tar.gz").exists()
             for name in ("../escape", "CON/file", "Group/a/new/extra", "group/a/new/extra."):
                 write_archive(root / archives[0], {**original, name: b"unsafe"})
                 with tarfile.open(root / archives[0]) as archive:
-                    self.assertIn(name, archive.getnames())
-                with self.subTest(name=name), self.assertRaises(ValueError):
+                    assert name in archive.getnames()
+                with subtests.test(name=name), pytest.raises(ValueError):
                     assemble(root, archives)
-                self.assertFalse((root / "complete.tar.gz").exists())
-                self.assertFalse((root / "escape").exists())
+                assert not (root / "complete.tar.gz").exists()
+                assert not (root / "escape").exists()
             write_archive(root / archives[0], original)
             with tarfile.open(root / archives[0], "w") as archive:
                 member = tarfile.TarInfo("link")
                 member.type = tarfile.SYMTYPE
                 member.linkname = "group/a"
                 archive.addfile(member)
-            with self.assertRaises(ValueError):
+            with pytest.raises(ValueError):
                 assemble(root, archives)
             for limits in (ArchiveLimits(members=1), ArchiveLimits(content_bytes=1), ArchiveLimits(archive_bytes=1)):
-                with self.subTest(limits=limits), self.assertRaises(ValueError):
+                with subtests.test(limits=limits), pytest.raises(ValueError):
                     pack_saved_suite(root, "saved.toml", "left", "too-large.tar.gz", run=RUN, criterion_dir="left", limits=limits)
-                self.assertFalse((root / "too-large.tar.gz").exists())
+                assert not (root / "too-large.tar.gz").exists()
 
-    def test_public_cli_verifies_packs_and_assembles(self):
+    def test_public_cli_verifies_packs_and_assembles(self, subtests):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             prepare(root)
             base = ["--root", str(root), "performance"]
             with redirect_stdout(io.StringIO()):
                 for suite in ("left", "right"):
-                    self.assertEqual(main([*base, "verify-saved", "saved.toml", "--suite", suite, "--criterion-dir", suite]), 0)
-                    self.assertEqual(
+                    assert main([*base, "verify-saved", "saved.toml", "--suite", suite, "--criterion-dir", suite]) == 0
+                    assert (
                         main(
                             [
                                 *base,
@@ -312,10 +313,10 @@ class TestSuiteConsumer(unittest.TestCase):
                                 "--context",
                                 "command=native bench",
                             ]
-                        ),
-                        0,
+                        )
+                        == 0
                     )
-                self.assertEqual(
+                assert (
                     main(
                         [
                             *base,
@@ -330,16 +331,12 @@ class TestSuiteConsumer(unittest.TestCase):
                             "--session",
                             RUN.session,
                         ]
-                    ),
-                    0,
+                    )
+                    == 0
                 )
-            self.assertTrue((root / "all.tar.gz").is_file())
+            assert (root / "all.tar.gz").is_file()
             with redirect_stderr(io.StringIO()):
-                self.assertEqual(main([*base, "verify-saved", "saved.toml", "--suite", "inactive"]), 1)
+                assert main([*base, "verify-saved", "saved.toml", "--suite", "inactive"]) == 1
             for value in (True, -1, 21):
-                with self.subTest(value=value), self.assertRaises(ValueError):
+                with subtests.test(value=value), pytest.raises(ValueError):
                     replace(RUN, started_at=value)
-
-
-if __name__ == "__main__":
-    unittest.main()

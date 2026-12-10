@@ -8,14 +8,12 @@ import subprocess
 import sys
 import tempfile
 import tomllib
-import unittest
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, cast, override
+from typing import Any, cast
 from unittest.mock import patch
 
-if __package__ in (None, ""):
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+import pytest
 
 from research_repo_tools.cli import main
 from research_repo_tools.files import RecoveryError
@@ -59,11 +57,11 @@ def policy() -> ReleasePolicy:
     )
 
 
-class TestReleaseConsumer(unittest.TestCase):
-    @override
-    def setUp(self) -> None:
+class TestReleaseConsumer:
+    @pytest.fixture(autouse=True)
+    def prepare_release_consumer(self, resources) -> None:
         temporary = tempfile.TemporaryDirectory(prefix="release-api-")
-        self.addCleanup(temporary.cleanup)
+        resources.callback(temporary.cleanup)
         self.root = Path(temporary.name).resolve() / "consumer café"
         self.root.mkdir()
         self.policy = policy()
@@ -91,9 +89,9 @@ class TestReleaseConsumer(unittest.TestCase):
         # Rules use end-of-line anchors; tolerate the preserved CRLF bytes.
         self.policy = replace(self.policy, rules=tuple(replace(rule, pattern=rule.pattern.replace("$", r"\r?$")) for rule in self.policy.rules))
 
-    def test_selected_cargo_member_updates_its_version_source_and_shared_lock(self) -> None:
+    def test_selected_cargo_member_updates_its_version_source_and_shared_lock(self, subtests) -> None:
         for inherited in (False, True):
-            with self.subTest(inherited=inherited), tempfile.TemporaryDirectory() as directory:
+            with subtests.test(inherited=inherited), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory).resolve()
                 owner = root / "rust"
                 owner.mkdir()
@@ -124,28 +122,28 @@ class TestReleaseConsumer(unittest.TestCase):
                 subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=owner, capture_output=True, check=True, timeout=30)
                 lock = owner / "Cargo.lock"
                 original = lock.read_bytes()
-                self.assertFalse((selected.parent / "Cargo.lock").exists())
+                assert not (selected.parent / "Cargo.lock").exists()
                 policy = ReleasePolicy(package_path="rust/crates/example", package_kind="cargo")
-                self.assertTrue(check_release(root, policy=policy).ok)
+                assert check_release(root, policy=policy).ok
                 lock.write_bytes(original.replace(b'name = "example"\nversion = "1.2.3"', b'name = "example"\nversion = "0.1.0"'))
-                self.assertFalse(check_release(root, policy=policy).ok)
+                assert not check_release(root, policy=policy).ok
                 lock.write_bytes(original)
                 plan = plan_release(root, "v1.2.4", policy=policy, previous_tag="v1.2.3")
-                self.assertEqual(plan.discovery.package.name, "example")
+                assert plan.discovery.package.name == "example"
                 edits = {edit.path for edit in plan.edits}
-                self.assertIn(lock.relative_to(root), edits)
-                self.assertIn((manifest if inherited else selected).relative_to(root), edits)
-                self.assertNotIn((selected if inherited else manifest).relative_to(root), edits)
+                assert lock.relative_to(root) in edits
+                assert (manifest if inherited else selected).relative_to(root) in edits
+                assert (selected if inherited else manifest).relative_to(root) not in edits
                 apply_release(plan)
                 versions = {entry["name"]: entry["version"] for entry in tomllib.loads(lock.read_text(encoding="utf-8"))["package"]}
                 shared = "1.2.4" if inherited else "1.2.3"
-                self.assertEqual(versions, {"example": "1.2.4", "peer": shared, "independent": "0.9.0", "support": shared})
+                assert versions == {"example": "1.2.4", "peer": shared, "independent": "0.9.0", "support": shared}
                 resolved = subprocess.run(
                     ["cargo", "metadata", "--locked", "--offline", "--format-version", "1"], cwd=selected.parent, capture_output=True, check=True, timeout=30
                 )
                 metadata = json.loads(resolved.stdout)
                 members = {Path(pkg["manifest_path"]).relative_to(root) for pkg in metadata["packages"] if pkg["id"] in metadata["workspace_members"]}
-                self.assertEqual({path for path in plan.discovery.files if path.name == "Cargo.toml"}, members | {manifest.relative_to(root)})
+                assert {path for path in plan.discovery.files if path.name == "Cargo.toml"} == members | {manifest.relative_to(root)}
 
     def test_cargo_workspace_matches_wildcard_case_and_manifest_exclusions(self) -> None:
         from research_repo_tools.release_metadata import workspace_member_manifests
@@ -168,10 +166,10 @@ class TestReleaseConsumer(unittest.TestCase):
         cargo = subprocess.run(["cargo", "metadata", "--offline", "--no-deps", "--format-version", "1"], cwd=root, capture_output=True, check=True, timeout=30)
         metadata = json.loads(cargo.stdout)
         members = {pkg["name"]: Path(pkg["manifest_path"]) for pkg in metadata["packages"] if pkg["id"] in metadata["workspace_members"]}
-        self.assertEqual(set(members), {"example", "app-core"})
+        assert set(members) == {"example", "app-core"}
         selected = workspace_member_manifests(root, checkout=root)
-        self.assertEqual(len(selected), 1)
-        self.assertTrue(selected[0].samefile(members["app-core"]))
+        assert len(selected) == 1
+        assert selected[0].samefile(members["app-core"])
 
     def test_implicit_cargo_members_and_packaged_root_python_share_release_metadata(self) -> None:
         (self.root / "Cargo.toml").write_bytes(
@@ -200,36 +198,36 @@ class TestReleaseConsumer(unittest.TestCase):
         project = self.root / "pyproject.toml"
         original = project.read_bytes() + b'\n[build-system]\nrequires=["hatchling"]\nbuild-backend="hatchling.build"\n'
         project.write_bytes(original)
-        self.assertTrue(check_release(self.root, policy=policy).ok)
-        self.assertFalse(lock.exists())
+        assert check_release(self.root, policy=policy).ok
+        assert not lock.exists()
         subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=self.root, capture_output=True, check=True, timeout=30)
         resolved = subprocess.run(
             ["cargo", "metadata", "--locked", "--offline", "--no-deps", "--format-version", "1"], cwd=self.root, capture_output=True, check=True, timeout=30
         )
         metadata = json.loads(resolved.stdout)
         members = {Path(pkg["manifest_path"]).relative_to(self.root) for pkg in metadata["packages"] if pkg["id"] in metadata["workspace_members"]}
-        self.assertEqual(members, {Path("Cargo.toml"), Path("peer/Cargo.toml"), Path("leaf/Cargo.toml")})
+        assert members == {Path("Cargo.toml"), Path("peer/Cargo.toml"), Path("leaf/Cargo.toml")}
         registry = b'\n[[package]]\nname = "leaf"\nversion = "0.7.0"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n'
         lock.write_bytes(lock.read_bytes() + registry)
         project.write_bytes(original.replace(b"1.2.3", b"0.8.0"))
-        self.assertFalse(check_release(self.root, policy=policy).ok)
+        assert not check_release(self.root, policy=policy).ok
         project.write_bytes(project.read_bytes() + b"[tool.uv]\npackage=false\n")
-        self.assertTrue(check_release(self.root, policy=policy).ok)
+        assert check_release(self.root, policy=policy).ok
         project.write_bytes(original)
         uv_lock = self.root / "uv.lock"
         original_uv_lock = uv_lock.read_bytes()
         uv_lock.write_bytes(original_uv_lock.replace(b"1.2.3", b"0.8.0"))
-        self.assertFalse(check_release(self.root, policy=policy).ok)
+        assert not check_release(self.root, policy=policy).ok
         uv_lock.write_bytes(original_uv_lock)
         plan = plan_release(self.root, "v1.2.4", policy=policy, previous_tag="v1.2.3")
-        self.assertEqual({path for path in plan.discovery.files if path.name == "Cargo.toml"}, members)
+        assert {path for path in plan.discovery.files if path.name == "Cargo.toml"} == members
         apply_release(plan)
         versions = {entry["name"]: entry["version"] for entry in tomllib.loads(lock.read_text(encoding="utf-8"))["package"] if "source" not in entry}
-        self.assertEqual(versions, {"root": "0.4.0", "excluded": "0.4.0", "peer": "1.2.4", "leaf": "1.2.4"})
-        self.assertIn(registry, lock.read_bytes())
-        self.assertEqual(project.read_bytes(), original.replace(b"1.2.3", b"1.2.4"))
-        self.assertEqual(uv_lock.read_bytes(), original_uv_lock.replace(b"1.2.3", b"1.2.4"))
-        self.assertFalse((self.root / "leaf/Cargo.lock").exists())
+        assert versions == {"root": "0.4.0", "excluded": "0.4.0", "peer": "1.2.4", "leaf": "1.2.4"}
+        assert registry in lock.read_bytes()
+        assert project.read_bytes() == original.replace(b"1.2.3", b"1.2.4")
+        assert uv_lock.read_bytes() == original_uv_lock.replace(b"1.2.3", b"1.2.4")
+        assert not (self.root / "leaf/Cargo.lock").exists()
 
     def test_explicit_cargo_workspace_can_be_a_sibling_inside_the_checkout(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -244,7 +242,7 @@ class TestReleaseConsumer(unittest.TestCase):
             subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=selected, capture_output=True, check=True, timeout=30)
             policy = ReleasePolicy(package_path="member", package_kind="cargo")
             plan = plan_release(root, "v1.2.4", policy=policy, previous_tag="v1.2.3")
-            self.assertEqual({edit.path for edit in plan.edits}, {Path("workspace/Cargo.toml"), Path("workspace/Cargo.lock")})
+            assert {edit.path for edit in plan.edits} == {Path("workspace/Cargo.toml"), Path("workspace/Cargo.lock")}
             apply_release(plan)
             subprocess.run(["cargo", "metadata", "--locked", "--offline", "--format-version", "1"], cwd=selected, capture_output=True, check=True, timeout=30)
 
@@ -262,27 +260,27 @@ class TestReleaseConsumer(unittest.TestCase):
             )
         lock_cmd = ["uv", "lock", "--offline", "--python", sys.executable]
         subprocess.run(lock_cmd, cwd=member, env=env, capture_output=True, check=True, timeout=60)
-        self.assertFalse((member / "uv.lock").exists())
+        assert not (member / "uv.lock").exists()
         lock = owner / "uv.lock"
         original = lock.read_bytes()
         entries = tomllib.loads(original.decode())["package"]
-        self.assertIn({"name": "example-app", "version": "1.2.3", "source": {"editable": "packages/app"}}, entries)
+        assert {"name": "example-app", "version": "1.2.3", "source": {"editable": "packages/app"}} in entries
         policy = ReleasePolicy(package_path="python/packages/app", package_kind="python")
         lock.write_bytes(original.replace(b'"1.2.3"', b'"0.8.0"'))
-        self.assertFalse(check_release(self.root, policy=policy).ok)
+        assert not check_release(self.root, policy=policy).ok
         lock.write_bytes(original.replace(b'editable = "packages/app"', b'editable = "elsewhere"'))
-        with self.assertRaisesRegex(ValueError, "exactly one.*found 0"):
+        with pytest.raises(ValueError, match="exactly one.*found 0"):
             check_release(self.root, policy=policy)
         lock.write_bytes(original)
         unrelated = (self.root / "uv.lock").read_bytes()
         plan = plan_release(self.root, "v1.2.4", policy=policy, previous_tag="v1.2.3")
-        self.assertIn(Path("python/uv.lock"), {edit.path for edit in plan.edits})
+        assert Path("python/uv.lock") in {edit.path for edit in plan.edits}
         apply_release(plan)
-        self.assertEqual(lock.read_bytes(), original.replace(b'"1.2.3"', b'"1.2.4"'))
-        self.assertEqual((self.root / "uv.lock").read_bytes(), unrelated)
+        assert lock.read_bytes() == original.replace(b'"1.2.3"', b'"1.2.4"')
+        assert (self.root / "uv.lock").read_bytes() == unrelated
         subprocess.run([*lock_cmd, "--check"], cwd=member, env=env, capture_output=True, check=True, timeout=60)
 
-    def test_workspace_locks_reject_external_and_dangling_links(self) -> None:
+    def test_workspace_locks_reject_external_and_dangling_links(self, subtests) -> None:
         from research_repo_tools.release_metadata import find_version_mismatches
 
         owner = self.root / "workspace"
@@ -299,11 +297,11 @@ class TestReleaseConsumer(unittest.TestCase):
             target = self.root.parent / name
             contents = b'[[package]]\nname="app"\nversion="1.2.3"\n' + (b'source={editable="member"}\n' if name == "uv.lock" else b"")
             target.write_bytes(contents)
-            with self.subTest(name=name), contextlib.ExitStack() as stack:
+            with subtests.test(name=name), contextlib.ExitStack() as stack:
                 try:
                     lock.symlink_to(target)
-                    self.assertTrue(lock.is_symlink())
-                    self.assertTrue(lock.samefile(target))
+                    assert lock.is_symlink()
+                    assert lock.samefile(target)
                 except OSError as error:
                     if getattr(error, "winerror", None) != 1314:
                         raise
@@ -316,61 +314,61 @@ class TestReleaseConsumer(unittest.TestCase):
                         target.unlink()
                         if not lock.is_symlink():
                             lock.unlink()
-                    self.assertEqual(lock.is_file(), present)
-                    self.assertEqual(lock.resolve(), target)
-                    with self.assertRaisesRegex(ValueError, "repository-contained"):
+                    assert lock.is_file() == present
+                    assert lock.resolve() == target
+                    with pytest.raises(ValueError, match="repository-contained"):
                         find_version_mismatches(self.root, policy=policy)
-                    with self.assertRaises(StaleReleasePlanError):
+                    with pytest.raises(StaleReleasePlanError):
                         apply_release(plan)
                     if present:
-                        self.assertEqual(target.read_bytes(), contents)
+                        assert target.read_bytes() == contents
                     else:
-                        self.assertFalse(target.exists())
+                        assert not target.exists()
             lock.unlink(missing_ok=True)
-        self.assertTrue(check_release(self.root, policy=policy).ok)
+        assert check_release(self.root, policy=policy).ok
 
-    def test_release_package_path_requires_a_string(self) -> None:
+    def test_release_package_path_requires_a_string(self, subtests) -> None:
         for invalid in (None, False, 0, []):
-            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "repository-relative path"):
+            with subtests.test(invalid=invalid), pytest.raises(ValueError, match="repository-relative path"):
                 ReleasePolicy(package_path=cast(Any, invalid))
 
-    def test_quoted_citation_doi_keys_cannot_bypass_metadata_consistency(self) -> None:
+    def test_quoted_citation_doi_keys_cannot_bypass_metadata_consistency(self, subtests) -> None:
         citation = self.root / "CITATION.cff"
         original = citation.read_bytes()
         for key in (b'"doi"', b"'doi'", b'"d\\u006fi"'):
-            with self.subTest(key=key):
+            with subtests.test(key=key):
                 citation.write_bytes(original.replace(b"doi: " + DOI.encode(), key + b": 10.5281/zenodo.99999999"))
                 before = snapshot(self.root)
                 result = check_release(self.root, policy=replace(self.policy, rules=()), previous_tag="v1.2.2")
-                self.assertFalse(result.ok)
-                self.assertEqual(len(result.problems), 2)
-                self.assertTrue(any("README.md" in problem for problem in result.problems))
-                self.assertTrue(any("REFERENCES.md" in problem for problem in result.problems))
-                self.assertTrue(all("10.5281/zenodo.99999999" in problem for problem in result.problems))
-                self.assertEqual(snapshot(self.root), before)
+                assert not result.ok
+                assert len(result.problems) == 2
+                assert any("README.md" in problem for problem in result.problems)
+                assert any("REFERENCES.md" in problem for problem in result.problems)
+                assert all("10.5281/zenodo.99999999" in problem for problem in result.problems)
+                assert snapshot(self.root) == before
 
-    def test_rule_replacement_retains_one_valid_alternative_through_copy(self) -> None:
+    def test_rule_replacement_retains_one_valid_alternative_through_copy(self, subtests) -> None:
         rule = ReleaseRule("README.md", r"(?P<value>.+)", FixedValue("retained"))
-        self.assertEqual(rule.matches("retained")[0].group("value"), "retained")
+        assert rule.matches("retained")[0].group("value") == "retained"
         for source in ReleaseSource:
-            with self.subTest(source=source):
+            with subtests.test(source=source):
                 copied = replace(rule, replacement=source)
-                self.assertIs(copied.replacement, source)
+                assert copied.replacement is source
         for invalid in (None, "tag", {"value": "literal", "source": "tag"}):
-            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "replacement"):
+            with subtests.test(invalid=invalid), pytest.raises(ValueError, match="replacement"):
                 ReleaseRule("README.md", r"(?P<value>.+)", invalid)  # ty: ignore[invalid-argument-type] Untyped caller.
-            with self.subTest(copy=invalid), self.assertRaisesRegex(ValueError, "replacement"):
+            with subtests.test(copy=invalid), pytest.raises(ValueError, match="replacement"):
                 replace(rule, replacement=invalid)
-        with self.assertRaisesRegex(ValueError, "nonempty"):
+        with pytest.raises(ValueError, match="nonempty"):
             FixedValue("")
-        with self.assertRaisesRegex(ValueError, "nonempty"):
+        with pytest.raises(ValueError, match="nonempty"):
             replace(FixedValue("retained"), value="")
 
-    def test_release_edits_preserve_unicode_strings_before_real_toml_versions(self) -> None:
+    def test_release_edits_preserve_unicode_strings_before_real_toml_versions(self, subtests) -> None:
         baseline = snapshot(self.root)
         for separator in ("\x85", "\u2028", "\u2029"):
             for newline in ("\n", "\r\n"):
-                with self.subTest(separator=separator, newline=newline):
+                with subtests.test(separator=separator, newline=newline):
                     for name, payload in baseline.items():
                         (self.root / name).write_bytes(payload)
                     originals = {}
@@ -381,15 +379,15 @@ class TestReleaseConsumer(unittest.TestCase):
                         originals[name] = (prefix.replace("\n", newline).encode(), original)
                     plan = self.plan()
                     for name, (_prefix, original) in originals.items():
-                        self.assertEqual((self.root / name).read_bytes(), original)
+                        assert (self.root / name).read_bytes() == original
                     apply_release(plan)
                     for name, (prefix, original) in originals.items():
-                        self.assertEqual((self.root / name).read_bytes(), prefix + original[len(prefix) :].replace(b'"1.2.3"', b'"1.2.4"'))
+                        assert (self.root / name).read_bytes() == prefix + original[len(prefix) :].replace(b'"1.2.3"', b'"1.2.4"')
 
     def plan(self, **kwargs):
         return plan_release(self.root, "1.2.4", previous_tag="v1.2.3", release_date="2026-09-20", policy=self.policy, **kwargs)
 
-    def test_unreadable_active_markdown_fails_discovery_check_and_plan_without_edits(self):
+    def test_unreadable_active_markdown_fails_discovery_check_and_plan_without_edits(self, subtests):
         before = snapshot(self.root)
         walk = os.walk
 
@@ -406,49 +404,49 @@ class TestReleaseConsumer(unittest.TestCase):
             lambda: check_release(self.root, policy=self.policy, previous_tag="v1.2.2"),
             self.plan,
         ):
-            with self.subTest(operation=operation), patch("os.walk", side_effect=unreadable):
-                with self.assertRaisesRegex(ValueError, "cannot inspect active Markdown.*docs"):
+            with subtests.test(operation=operation), patch("os.walk", side_effect=unreadable):
+                with pytest.raises(ValueError, match="cannot inspect active Markdown.*docs"):
                     operation()
-            self.assertEqual(snapshot(self.root), before)
+            assert snapshot(self.root) == before
 
-    def test_git_metadata_aliases_fail_before_planning_or_publication(self) -> None:
+    def test_git_metadata_aliases_fail_before_planning_or_publication(self, subtests) -> None:
         before = snapshot(self.root)
         for name in (".git/config", ".GIT/config", ".Git/config", ".git./config", ".git /config", "nested/.GIT. /config"):
-            with self.subTest(name=name):
+            with subtests.test(name=name):
                 for construct in (
                     lambda: ReleaseRule(name, "(?P<value>.+)", replacement=ReleaseSource.VERSION),
                     lambda: ReleasePolicy(required_files=(name,)),
                     lambda: ReleaseAdapter((name,)),
                 ):
-                    with self.assertRaisesRegex(ValueError, "repository-relative"):
+                    with pytest.raises(ValueError, match="repository-relative"):
                         construct()
-                with self.assertRaisesRegex(ValueError, "repository-relative"):
+                with pytest.raises(ValueError, match="repository-relative"):
                     self.plan(adapter=ReleaseAdapter(prepare=lambda *_: {name: b"changed"}))
-                self.assertEqual(snapshot(self.root), before)
+                assert snapshot(self.root) == before
 
-    def test_nonportable_release_paths_fail_at_construction(self) -> None:
+    def test_nonportable_release_paths_fail_at_construction(self, subtests) -> None:
         before = snapshot(self.root)
-        with self.assertRaisesRegex(ValueError, "sequence of relative paths"):
+        with pytest.raises(ValueError, match="sequence of relative paths"):
             ReleaseAdapter(cast(Any, "README.md"))
         for name in ("docs/file.md:stream", "docs/NUL.txt", "docs/CON", "docs/file.", "docs/file ", "docs/bad\0name", "docs/bad\nname", "docs/bad\ud800"):
-            with self.subTest(name=name):
+            with subtests.test(name=name):
                 for construct in (
                     lambda: ReleaseRule(name, "(?P<value>.+)", replacement=ReleaseSource.VERSION),
                     lambda: ReleasePolicy(required_files=(name,)),
                     lambda: ReleaseAdapter((name,)),
                 ):
-                    with self.assertRaisesRegex(ValueError, "repository-relative"):
+                    with pytest.raises(ValueError, match="repository-relative"):
                         construct()
-        self.assertEqual(snapshot(self.root), before)
+        assert snapshot(self.root) == before
         # Exclusions are patterns, while publication inputs are literal files.
         for pattern in ("docs/**", "docs/file?.md", "docs/[ab].md"):
-            with self.subTest(pattern=pattern):
+            with subtests.test(pattern=pattern):
                 policy = ReleasePolicy(exclude=(pattern,))
                 selected = {"docs/**": "docs/history.md", "docs/file?.md": "docs/file1.md", "docs/[ab].md": "docs/a.md"}[pattern]
-                self.assertTrue(policy.excludes(selected))
-        with self.assertRaisesRegex(ValueError, "repository-relative"):
+                assert policy.excludes(selected)
+        with pytest.raises(ValueError, match="repository-relative"):
             ReleasePolicy(exclude=("docs/*:stream",))
-        with self.assertRaisesRegex(ValueError, "repository-relative"):
+        with pytest.raises(ValueError, match="repository-relative"):
             ReleaseAdapter(("docs/*.md",))
 
     def test_junction_parents_cannot_alias_release_inputs(self) -> None:
@@ -457,63 +455,63 @@ class TestReleaseConsumer(unittest.TestCase):
         (directory / "report.json").write_bytes(b"{}")
         original = Path.is_junction
         with patch.object(Path, "is_junction", lambda path: path == directory or original(path)):
-            with self.assertRaisesRegex(ValueError, "symbolic link|junction"):
+            with pytest.raises(ValueError, match="symbolic link|junction"):
                 discover_release(self.root, policy=self.policy, adapter=ReleaseAdapter(("data/report.json",)))
         linked = self.root / "linked"
         if os.name == "nt":
             subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(linked), str(directory)], check=True, capture_output=True, timeout=30)
-            self.assertTrue(linked.is_junction())
-            self.assertFalse(linked.is_symlink())
+            assert linked.is_junction()
+            assert not linked.is_symlink()
         else:
             linked.symlink_to(directory, target_is_directory=True)
-            self.assertTrue(linked.is_symlink())
-        with self.assertRaisesRegex(ValueError, "symbolic link|junction"):
+            assert linked.is_symlink()
+        with pytest.raises(ValueError, match="symbolic link|junction"):
             discover_release(self.root, policy=self.policy, adapter=ReleaseAdapter(("linked/report.json",)))
-        self.assertEqual((directory / "report.json").read_bytes(), b"{}")
+        assert (directory / "report.json").read_bytes() == b"{}"
 
-    def test_release_notes_stdout_preserves_utf8_and_lf(self) -> None:
+    def test_release_notes_stdout_preserves_utf8_and_lf(self, subtests) -> None:
         changelog = self.root / "CHANGELOG.md"
         body = "- café β → γ.\u2028## still part of the same paragraph.\n"
         changelog.write_bytes(("# Changelog\n\n## [1.2.3] - 2026-09-01\n\n" + body).encode())
         before = snapshot(self.root)
         for encoding in ("utf-8", "cp1252"):
             for newline in ("\n", "\r\n"):
-                with self.subTest(encoding=encoding, newline=newline):
+                with subtests.test(encoding=encoding, newline=newline):
                     with io.BytesIO() as buffer, io.TextIOWrapper(buffer, encoding=encoding, newline=newline) as stdout:
                         with patch("sys.stdout", stdout):
-                            self.assertEqual(main(["--root", str(self.root), "changelog", "notes", "v1.2.3"]), 0)
+                            assert main(["--root", str(self.root), "changelog", "notes", "v1.2.3"]) == 0
                         stdout.flush()
-                        self.assertEqual(buffer.getvalue(), body.encode())
-        self.assertEqual(snapshot(self.root), before)
+                        assert buffer.getvalue() == body.encode()
+        assert snapshot(self.root) == before
 
     def test_discovery_and_preview_apply_preserve_historical_bytes(self) -> None:
         before = snapshot(self.root)
         discovery = discover_release(self.root, policy=self.policy)
-        self.assertEqual(discovery.package.version, "1.2.3")
-        self.assertNotIn(Path("docs/evidence/measured.md"), discovery.files)
-        self.assertTrue(check_release(self.root, policy=self.policy, previous_tag="v1.2.2").ok)
+        assert discovery.package.version == "1.2.3"
+        assert Path("docs/evidence/measured.md") not in discovery.files
+        assert check_release(self.root, policy=self.policy, previous_tag="v1.2.2").ok
         plan = self.plan()
-        self.assertEqual(snapshot(self.root), before)
+        assert snapshot(self.root) == before
         result = apply_release(plan)
-        self.assertEqual(result.changed_paths, tuple(edit.path for edit in plan.edits))
+        assert result.changed_paths == tuple(edit.path for edit in plan.edits)
         for edit in plan.edits:
-            self.assertEqual((self.root / edit.path).read_bytes(), edit.after)
+            assert (self.root / edit.path).read_bytes() == edit.after
         after = snapshot(self.root)
-        self.assertEqual(after["docs/RELEASING.md"], b"just performance-release v1.2.4 v1.2.3\r\n")
-        self.assertEqual(after["docs/evidence/measured.md"], before["docs/evidence/measured.md"])
-        self.assertEqual(after["docs/archive/old.md"], before["docs/archive/old.md"])
-        self.assertEqual(after["CHANGELOG.md"], before["CHANGELOG.md"])
-        self.assertIn(b"/blob/v1.2.4/src/lib.rs", after["README.md"])
-        self.assertIn(b"/blob/v1.1.0/docs/PERFORMANCE.md", after["README.md"])
-        self.assertIn(b"/blob/v1.0.0/docs/archive/performance/report.md", after["README.md"])
-        self.assertFalse(self.plan().edits)
+        assert after["docs/RELEASING.md"] == b"just performance-release v1.2.4 v1.2.3\r\n"
+        assert after["docs/evidence/measured.md"] == before["docs/evidence/measured.md"]
+        assert after["docs/archive/old.md"] == before["docs/archive/old.md"]
+        assert after["CHANGELOG.md"] == before["CHANGELOG.md"]
+        assert b"/blob/v1.2.4/src/lib.rs" in after["README.md"]
+        assert b"/blob/v1.1.0/docs/PERFORMANCE.md" in after["README.md"]
+        assert b"/blob/v1.0.0/docs/archive/performance/report.md" in after["README.md"]
+        assert not self.plan().edits
 
     def test_small_adapter_contributes_edits_and_validates_complete_candidate(self) -> None:
         calls = []
 
         def prepare(candidate: Path, context: ReleaseContext) -> dict[str, bytes]:
-            self.assertEqual(context.previous_tag, "v1.2.3")
-            self.assertIn(context.tag.encode(), (candidate / "README.md").read_bytes())
+            assert context.previous_tag == "v1.2.3"
+            assert context.tag.encode() in (candidate / "README.md").read_bytes()
             report = json.loads((candidate / "evidence.json").read_bytes())
             report["release"] = context.version
             return {
@@ -523,7 +521,7 @@ class TestReleaseConsumer(unittest.TestCase):
 
         def validate(candidate: Path, context: ReleaseContext) -> tuple[str, ...]:
             calls.append(context.tag)
-            self.assertNotEqual(candidate, self.root)
+            assert candidate != self.root
             report = json.loads((candidate / "evidence.json").read_bytes())
             return () if report == {"measured": "1.1.0", "release": context.version} else ("invalid evidence selection",)
 
@@ -535,21 +533,29 @@ class TestReleaseConsumer(unittest.TestCase):
         self.policy = replace(self.policy, final_changelog=True)
         original = snapshot(self.root)
         preview = self.plan(adapter=adapter)
-        self.assertEqual(snapshot(self.root), original)
+        assert snapshot(self.root) == original
         apply_release(preview)
-        self.assertTrue(check_release(self.root, policy=self.policy, previous_tag="v1.2.3", adapter=adapter).ok)
-        self.assertEqual(calls, ["v1.2.4", "v1.2.4"])
+        assert check_release(self.root, policy=self.policy, previous_tag="v1.2.3", adapter=adapter).ok
+        assert calls == ["v1.2.4", "v1.2.4"]
+
+    def test_validation_error_preserves_individual_diagnostics(self, subtests) -> None:
+        message = "missing DOI"
+        for problems, expected in ((message, (message,)), ([message, "invalid date"], (message, "invalid date"))):
+            with subtests.test(problems=problems):
+                error = ReleaseValidationError(problems)
+                assert error.problems == expected
+                assert str(error) == "prepared release metadata failed validation: " + "; ".join(expected)
 
     def test_fixed_doi_failure_precedes_adapters_and_preserves_files(self) -> None:
         for name in ("CITATION.cff", "README.md", "REFERENCES.md"):
             path = self.root / name
             path.write_bytes(path.read_bytes().replace(DOI.encode(), b"10.5281/zenodo.99999999"))
         before = snapshot(self.root)
-        self.assertFalse(check_release(self.root, policy=self.policy, previous_tag="v1.2.2").ok)
-        adapter = ReleaseAdapter(prepare=lambda *_: self.fail("adapter called despite fixed DOI mismatch"))
-        with self.assertRaisesRegex(ReleaseValidationError, DOI):
+        assert not check_release(self.root, policy=self.policy, previous_tag="v1.2.2").ok
+        adapter = ReleaseAdapter(prepare=lambda *_: pytest.fail("adapter called despite fixed DOI mismatch"))
+        with pytest.raises(ReleaseValidationError, match=DOI):
             self.plan(adapter=adapter)
-        self.assertEqual(snapshot(self.root), before)
+        assert snapshot(self.root) == before
 
     def test_missing_and_ambiguous_selectors_fail_checks_and_plans(self) -> None:
         target = self.root / "docs/RELEASING.md"
@@ -557,23 +563,23 @@ class TestReleaseConsumer(unittest.TestCase):
             target.write_bytes(payload)
             before = snapshot(self.root)
             for action in (lambda: check_release(self.root, policy=self.policy, previous_tag="v1.2.2"), self.plan):
-                with self.assertRaisesRegex(ValueError, "requires exactly 1 matches"):
+                with pytest.raises(ValueError, match="requires exactly 1 matches"):
                     action()
-                self.assertEqual(snapshot(self.root), before)
+                assert snapshot(self.root) == before
 
     def test_missing_required_file_and_invalid_metadata_fail_without_writes(self) -> None:
         path = self.root / "uv.lock"
         before = path.read_bytes()
         path.unlink()
-        with self.assertRaisesRegex(ValueError, "required release file"):
+        with pytest.raises(ValueError, match="required release file"):
             self.plan()
         path.write_bytes(before)
         citation = self.root / "CITATION.cff"
         citation.write_bytes(citation.read_bytes().replace(b"version: 1.2.3", b'version: "'))
         original = snapshot(self.root)
-        with self.assertRaisesRegex(ValueError, "version must be"):
+        with pytest.raises(ValueError, match="version must be"):
             self.plan()
-        self.assertEqual(snapshot(self.root), original)
+        assert snapshot(self.root) == original
 
     def test_adapter_rejection_and_invalid_edits_never_publish(self) -> None:
         adapters = (
@@ -584,9 +590,9 @@ class TestReleaseConsumer(unittest.TestCase):
         )
         before = snapshot(self.root)
         for adapter in adapters:
-            with self.assertRaises(ValueError):
+            with pytest.raises(ValueError):
                 self.plan(adapter=adapter)
-            self.assertEqual(snapshot(self.root), before)
+            assert snapshot(self.root) == before
 
     def test_adapter_cannot_mutate_candidate_behind_validation(self) -> None:
         def mutate(candidate: Path, _context: ReleaseContext) -> tuple[str, ...]:
@@ -594,9 +600,9 @@ class TestReleaseConsumer(unittest.TestCase):
             return ()
 
         before = snapshot(self.root)
-        with self.assertRaisesRegex(ValueError, "must not mutate"):
+        with pytest.raises(ValueError, match="must not mutate"):
             self.plan(adapter=ReleaseAdapter(validate=mutate))
-        self.assertEqual(snapshot(self.root), before)
+        assert snapshot(self.root) == before
 
     def test_adapter_junction_is_rejected_before_traversal(self) -> None:
         def mutate(candidate: Path, _context: ReleaseContext) -> tuple[str, ...]:
@@ -624,9 +630,9 @@ class TestReleaseConsumer(unittest.TestCase):
 
         before = snapshot(self.root)
         with patch.object(Path, "is_junction", lambda path: path.name == "linked" or original_junction(path)), patch.object(Path, "walk", walk):
-            with self.assertRaisesRegex(ValueError, "junction"):
+            with pytest.raises(ValueError, match="junction"):
                 self.plan(adapter=ReleaseAdapter(validate=mutate))
-        self.assertEqual(snapshot(self.root), before)
+        assert snapshot(self.root) == before
 
     def test_stale_sources_and_new_active_files_reject_apply(self) -> None:
         plan = self.plan()
@@ -634,12 +640,12 @@ class TestReleaseConsumer(unittest.TestCase):
         original = target.read_bytes()
         target.write_bytes(original + b"concurrent edit")
         before = snapshot(self.root)
-        with self.assertRaises(StaleReleasePlanError):
+        with pytest.raises(StaleReleasePlanError):
             apply_release(plan)
-        self.assertEqual(snapshot(self.root), before)
+        assert snapshot(self.root) == before
         target.write_bytes(original)
         (self.root / "new.md").write_bytes(b"new active document")
-        with self.assertRaises(StaleReleasePlanError):
+        with pytest.raises(StaleReleasePlanError):
             apply_release(plan)
 
     def test_failed_replacement_rolls_back_all_candidate_edits(self) -> None:
@@ -655,9 +661,9 @@ class TestReleaseConsumer(unittest.TestCase):
                 raise OSError("simulated release publication failure")
             return replace_path(source, target)
 
-        with patch.object(Path, "replace", fail_once), self.assertRaisesRegex(OSError, "publication failure"):
+        with patch.object(Path, "replace", fail_once), pytest.raises(OSError, match="publication failure"):
             apply_release(plan)
-        self.assertEqual(snapshot(self.root), before)
+        assert snapshot(self.root) == before
 
     def test_failed_rollback_retains_recovery_bytes(self) -> None:
         plan = self.plan()
@@ -670,12 +676,12 @@ class TestReleaseConsumer(unittest.TestCase):
                 raise OSError("simulated release failure")
             return replace_path(source, target)
 
-        with patch.object(Path, "replace", fail), self.assertRaises(ExceptionGroup) as raised:
+        with patch.object(Path, "replace", fail), pytest.raises(ExceptionGroup) as raised:
             apply_release(plan)
-        recovery = raised.exception.exceptions[1]
-        self.assertIsInstance(recovery, RecoveryError)
+        recovery = raised.value.exceptions[1]
+        assert isinstance(recovery, RecoveryError)
         assert isinstance(recovery, RecoveryError) and recovery.backup is not None
-        self.assertEqual(recovery.backup.read_bytes(), plan.edits[0].before)
+        assert recovery.backup.read_bytes() == plan.edits[0].before
 
     def test_cli_configuration_uses_identical_policy_for_check_preview_and_apply(self) -> None:
         config = self.root / "release.toml"
@@ -692,15 +698,15 @@ class TestReleaseConsumer(unittest.TestCase):
         config.write_text("\n".join(lines), encoding="utf-8", newline="\n")
         args = ["--root", str(self.root), "--config", str(config), "release"]
         with contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(main([*args, "check", "--previous-release", "v1.2.2"]), 0)
+            assert main([*args, "check", "--previous-release", "v1.2.2"]) == 0
             before = snapshot(self.root)
             update = [*args, "update", "1.2.4", "--previous-release", "v1.2.3", "--date", "2026-09-20"]
-            self.assertEqual(main([*update, "--dry-run"]), 0)
-            self.assertEqual(snapshot(self.root), before)
+            assert main([*update, "--dry-run"]) == 0
+            assert snapshot(self.root) == before
             preview = self.plan()
-            self.assertEqual(main(update), 0)
+            assert main(update) == 0
             for edit in preview.edits:
-                self.assertEqual((self.root / edit.path).read_bytes(), edit.after)
+                assert (self.root / edit.path).read_bytes() == edit.after
 
     def test_discovery_filters_and_orders_published_releases(self) -> None:
         releases = [
@@ -713,7 +719,7 @@ class TestReleaseConsumer(unittest.TestCase):
         response = subprocess.CompletedProcess(["gh"], 0, json.dumps(releases).encode(), b"")
         with patch("shutil.which", return_value=str(Path(__file__).resolve())), patch("subprocess.run", return_value=response):
             result = published_releases(self.root)
-        self.assertEqual([item.tag for item in result], ["v1.2.10", "v1.2.9"])
+        assert [item.tag for item in result] == ["v1.2.10", "v1.2.9"]
 
     def test_discovery_rejects_ambiguous_draft_status(self):
         import subprocess
@@ -721,7 +727,7 @@ class TestReleaseConsumer(unittest.TestCase):
         payload = b'[{"tagName":"v1.2.3","isDraft":true,"isDraft":false,"isPrerelease":false,"publishedAt":"2026-09-01T00:00:00Z"}]'
         response = subprocess.CompletedProcess(["gh"], 0, payload, b"")
         with patch("shutil.which", return_value=str(Path(__file__).resolve())), patch("subprocess.run", return_value=response):
-            with self.assertRaisesRegex(ValueError, "duplicate"):
+            with pytest.raises(ValueError, match="duplicate"):
                 published_releases(self.root)
 
     def test_full_provider_page_cannot_prove_empty_stable_history(self):
@@ -730,15 +736,15 @@ class TestReleaseConsumer(unittest.TestCase):
         previews = [{"tagName": f"v1.0.{index}-rc.1", "isDraft": False, "isPrerelease": True} for index in range(1000)]
         response = subprocess.CompletedProcess(["gh"], 0, json.dumps(previews).encode(), b"")
         with patch("shutil.which", return_value=str(Path(__file__).resolve())), patch("subprocess.run", return_value=response):
-            with self.assertRaisesRegex(ValueError, "1000-release limit"):
+            with pytest.raises(ValueError, match="1000-release limit"):
                 published_releases(self.root)
 
 
-class TestFirstRelease(unittest.TestCase):
-    @override
-    def setUp(self):
+class TestFirstRelease:
+    @pytest.fixture(autouse=True)
+    def prepare_first_release(self, resources):
         temporary = tempfile.TemporaryDirectory(prefix="first-release-")
-        self.addCleanup(temporary.cleanup)
+        resources.callback(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
         (self.root / "pyproject.toml").write_bytes(b'[project]\r\nname="first"\r\nversion="0.0.1"\r\n')
         (self.root / "CHANGELOG.md").write_bytes(b"# Changelog\r\n\r\n## [Unreleased]\r\n\r\n### Added\r\n\r\n- First feature.\r\n")
@@ -751,16 +757,16 @@ class TestFirstRelease(unittest.TestCase):
         before = {path.name: path.read_bytes() for path in self.root.iterdir()}
         with patch("subprocess.run", side_effect=AssertionError("offline planning called a process")):
             plan = self.plan(offline=True)
-            self.assertIsNone(plan.context.previous_tag)
-            self.assertEqual({path.name: path.read_bytes() for path in self.root.iterdir()}, before)
+            assert plan.context.previous_tag is None
+            assert {path.name: path.read_bytes() for path in self.root.iterdir()} == before
             apply_release(plan)
-            self.assertIn(b'version="0.1.0"\r\n', (self.root / "pyproject.toml").read_bytes())
-            self.assertEqual((self.root / "CHANGELOG.md").read_bytes(), before["CHANGELOG.md"])
-            self.assertFalse(self.plan(offline=True).edits)
-        with self.assertRaisesRegex(ValueError, "no generated release heading"):
+            assert b'version="0.1.0"\r\n' in (self.root / "pyproject.toml").read_bytes()
+            assert (self.root / "CHANGELOG.md").read_bytes() == before["CHANGELOG.md"]
+            assert not self.plan(offline=True).edits
+        with pytest.raises(ValueError, match="no generated release heading"):
             check_release(self.root, policy=replace(self.policy, final_changelog=True))
 
-    def test_online_first_release_requires_successfully_fetched_empty_history(self):
+    def test_online_first_release_requires_successfully_fetched_empty_history(self, subtests):
         import subprocess
 
         for raw, succeeds in (
@@ -769,26 +775,26 @@ class TestFirstRelease(unittest.TestCase):
             ([{"tagName": "v1.0.0-rc.1", "isDraft": False, "isPrerelease": True}], True),
         ):
             with (
-                self.subTest(history=raw),
+                subtests.test(history=raw),
                 patch("shutil.which", return_value=str(Path(__file__).resolve())),
                 patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, json.dumps(raw).encode(), b"")),
             ):
                 if succeeds:
-                    self.assertIsNone(self.plan().context.previous_tag)
+                    assert self.plan().context.previous_tag is None
                 else:
-                    with self.assertRaisesRegex(ValueError, "empty stable published"):
+                    with pytest.raises(ValueError, match="empty stable published"):
                         self.plan()
         with (
             patch("shutil.which", return_value=str(Path(__file__).resolve())),
             patch("subprocess.run", side_effect=subprocess.CalledProcessError(1, ["gh"], stderr=b"unavailable")),
-            self.assertRaises(subprocess.CalledProcessError),
+            pytest.raises(subprocess.CalledProcessError),
         ):
             self.plan()
 
     def test_first_release_rejects_incompatible_intent_and_selectors(self):
-        with self.assertRaisesRegex(ValueError, "cannot specify"):
+        with pytest.raises(ValueError, match="cannot specify"):
             self.plan(offline=True, previous_tag="v0.0.0")
-        with self.assertRaisesRegex(ValueError, "previous-tag selectors"):
+        with pytest.raises(ValueError, match="previous-tag selectors"):
             plan_release(
                 self.root,
                 "v0.1.0",
@@ -796,21 +802,17 @@ class TestFirstRelease(unittest.TestCase):
                 offline=True,
                 policy=ReleasePolicy(rules=(ReleaseRule("pyproject.toml", r'name="(?P<value>first)"', replacement=ReleaseSource.PREVIOUS_TAG),)),
             )
-        with self.assertRaisesRegex(ValueError, "downgrade"):
+        with pytest.raises(ValueError, match="downgrade"):
             plan_release(self.root, "v0.0.0", first_release=True, offline=True)
-        with self.assertRaisesRegex(ValueError, "canonical"):
+        with pytest.raises(ValueError, match="canonical"):
             plan_release(self.root, "0.1.0", first_release=True, offline=True, policy=self.policy)
-        with self.assertRaisesRegex(ValueError, "no generated release heading"):
+        with pytest.raises(ValueError, match="no generated release heading"):
             plan_release(self.root, "v0.1.0", first_release=True, offline=True, policy=replace(self.policy, final_changelog=True))
 
     def test_first_release_cli_dry_run_and_apply(self):
         command = ["--root", str(self.root), "release", "update", "v0.1.0", "--first-release", "--offline", "--date", "2026-09-25"]
         before = (self.root / "pyproject.toml").read_bytes()
-        self.assertEqual(main([*command, "--dry-run"]), 0)
-        self.assertEqual((self.root / "pyproject.toml").read_bytes(), before)
-        self.assertEqual(main(command), 0)
-        self.assertEqual(main(command), 0)
-
-
-if __name__ == "__main__":
-    unittest.main()
+        assert main([*command, "--dry-run"]) == 0
+        assert (self.root / "pyproject.toml").read_bytes() == before
+        assert main(command) == 0
+        assert main(command) == 0

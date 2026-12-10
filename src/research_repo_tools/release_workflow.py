@@ -19,7 +19,7 @@ lazy from research_repo_tools.release_assets import ReleaseTarget, _read_target,
 lazy from research_repo_tools.release_metadata import configured_metadata_policy, read_package_info
 lazy from research_repo_tools.release_policy import relative_path
 lazy from research_repo_tools.release_publishing import _settings, check_reviewed_release, publish_reviewed_transfer, verify_publication
-lazy from research_repo_tools.release_staging import _read, _reviewed_inventory, receive_release_assets, review_digest, stage_release_assets
+lazy from research_repo_tools.release_staging import _read, receive_release_assets, review_digest, stage_release_assets, staged_inventory
 
 __all__: list[str] = []
 
@@ -27,6 +27,13 @@ _NATIVE = "tooling/release-evidence.toml"
 _RECEIPT = "tooling/draft-receipt.toml"
 _WORKFLOW = "tooling/release-workflow.toml"
 _WORKFLOW_LIMIT = 65536
+
+
+def _runner_value(name: str) -> str:
+    value = os.environ.get(name, "")
+    if not value:
+        raise ValueError(f"release workflow requires {name}")
+    return value
 
 
 def _run(settings: Config, *arguments: str) -> None:
@@ -290,7 +297,7 @@ def _inspect(settings: Config, state: Path, target: ReleaseTarget) -> None:
 
     transfer = _read(state / "transfer.json", 1024 * 1024)
     digest = sha256(transfer)
-    expected = {name: (identifier, size, hashed) for name, identifier, size, hashed in _reviewed_inventory(target, transfer, digest)}
+    expected = {name: (identifier, size, hashed) for name, identifier, size, hashed in staged_inventory(target, transfer, digest)}
     # Keep the captured ID, tag and commit checks. A title change should be visible in the report.
     release = _observe_release_target(settings.root, replace(target, expected_title=None), checkout=settings.root)
     print(f"{target.repository} draft {target.release_id}  {target.tag} at {target.commit}  draft={release.draft}")
@@ -351,7 +358,7 @@ def _stage_or_review(settings: Config, action: str, state: Path, target: Release
 
         release = _observe_release_target(settings.root, target, checkout=settings.root)
         digest = sha256(transfer_bytes)
-        _require_reviewed_inventory(release, _reviewed_inventory(target, transfer_bytes, digest))
+        _require_reviewed_inventory(release, staged_inventory(target, transfer_bytes, digest))
         if release.html_url is None:
             raise ValueError("GitHub did not return a URL for the captured draft; rerun just release-stage")
         _retain(state / "staged-content.sha256", (review_digest(release, digest) + "\n").encode("ascii"))
@@ -359,7 +366,7 @@ def _stage_or_review(settings: Config, action: str, state: Path, target: Release
         return
     payload = _read(transfer, 1024 * 1024)
     digest = sha256(payload)
-    expected = _reviewed_inventory(target, payload, digest)
+    expected = staged_inventory(target, payload, digest)
     if {(name, len(data), sha256(data)) for name, data in files.items()} != {(name, size, hashed) for name, _, size, hashed in expected}:
         raise ValueError("staged transfer differs from signed release files")
     release = check_reviewed_release(settings, target.tag, draft=True, target=target, reuse_evidence=reuse)
@@ -387,7 +394,7 @@ def _published(settings: Config, target: ReleaseTarget, state: Path) -> dict[str
     transfer = _read(state / "transfer.json", 1024 * 1024)
     digest = _digest_file(state / "reviewed.sha256")
     verify_published_inventory(settings.root, target, transfer, transfer_sha256=digest)
-    return {name: hashed for name, _, _, hashed in _reviewed_inventory(target, transfer, digest)}
+    return {name: hashed for name, _, _, hashed in staged_inventory(target, transfer, digest)}
 
 
 def _verify(settings: Config, target: ReleaseTarget, state: Path, *, attempts: int, interval: int) -> None:
@@ -408,7 +415,12 @@ def run_workflow(settings: Config, args: argparse.Namespace, *, prepared: tuple[
     from research_repo_tools import registry_dispatch
     from research_repo_tools.release_assets import _sha
 
-    if args.operation in {"receive-benchmark", "check-benchmark"}:
+    args = argparse.Namespace(**vars(args))
+    for name in ("directory", "github_output", "output", "target", "target_dir"):
+        if (path := getattr(args, name, None)) is not None:
+            setattr(args, name, settings.path(str(path)))
+
+    if args.operation in {"check-benchmark", "check-python-benchmark", "confirm-benchmark", "receive-benchmark"}:
         from research_repo_tools.staged_benchmark import hosted_benchmark
 
         hosted_benchmark(settings, args)
@@ -511,7 +523,7 @@ def run_workflow(settings: Config, args: argparse.Namespace, *, prepared: tuple[
         else:
             digest = _digest_file(state / "reviewed.sha256")
             transfer = _read(state / "transfer.json", 1024 * 1024)
-            assets = _reviewed_inventory(target, transfer, digest)
+            assets = staged_inventory(target, transfer, digest)
             if {(name, len(data), sha256(data)) for name, data in files.items()} != {(name, size, hashed) for name, _, size, hashed in assets}:
                 raise ValueError("original reviewed transfer and current verified candidate differ")
             from research_repo_tools.release_publishing import check_release_source
@@ -541,11 +553,23 @@ def run_workflow(settings: Config, args: argparse.Namespace, *, prepared: tuple[
     elif action == "verify":
         _verify(settings, target, state, attempts=args.attempts, interval=args.interval)
     elif action == "benchmarks":
-        registry_dispatch.benchmarks(settings, target, state, _configuration(settings, commit=target.commit), recover_run=args.recover_run)
+        registry_dispatch.benchmarks(
+            settings, target, state, _configuration(settings, commit=target.commit), recover_run=args.recover_run, resume_fetch=args.resume_fetch
+        )
     elif action == "recover-event":
         registry_dispatch.recover_event(settings, target, state, run=args.run_id, target_dir=args.target_dir)
     elif action == "upload":
         registry_dispatch.upload(settings, target, state, failed_run=args.failed_run)
+
+
+def _positive_id(value: str) -> int:
+    try:
+        identifier = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected a positive GitHub ID") from None
+    if identifier < 1:
+        raise argparse.ArgumentTypeError("expected a positive GitHub ID")
+    return identifier
 
 
 def add_commands(release) -> None:
@@ -556,6 +580,8 @@ def add_commands(release) -> None:
         "benchmarks",
         "check-benchmark",
         "check-dispatch",
+        "check-python-benchmark",
+        "confirm-benchmark",
         "event-receipt",
         "inspect",
         "preflight",
@@ -569,13 +595,27 @@ def add_commands(release) -> None:
         "verify",
     ):
         command = commands.add_parser(action)
-        if action in {"receive-benchmark", "check-benchmark"}:
-            command.add_argument("--directory", type=Path, required=True, help="external directory for the original inert staged batch")
-            if action == "receive-benchmark":
+        if action == "check-python-benchmark":
+            command.description = "Verify a complete staged Python benchmark transfer from the dispatch and the independently captured draft."
+            command.add_argument("--benchmark-asset", required=True, help="consumer benchmark archive name or template")
+            command.add_argument("--package", required=True, help="Python package named in the native release evidence")
+            command.add_argument("--preflight-attempt", required=True, help="run attempt from the successful draft preflight job")
+            command.add_argument("--repository", required=True, help="owner/repository authorized by the dispatch workflow")
+            command.add_argument("--target", type=Path, required=True, help="draft target JSON captured by preflight")
+            continue
+        if action in {"check-benchmark", "confirm-benchmark", "receive-benchmark"}:
+            if action != "confirm-benchmark":
+                command.add_argument("--directory", type=Path, required=True, help="external directory for the original inert staged batch")
+            if action != "check-benchmark":
                 command.add_argument("--repository", required=True, help="repository authorized by the trusted dispatch workflow")
             continue
         if action in {"check-dispatch", "event-receipt"}:
-            command.add_argument("--output", type=Path, required=action == "event-receipt")
+            command.add_argument(
+                "--output",
+                type=Path,
+                required=action == "event-receipt",
+                help="published-event receipt file" if action == "event-receipt" else "directory for verified Python distributions; existing files must match",
+            )
             if action == "check-dispatch":
                 command.add_argument(
                     "--github-output", type=Path, help="export the authenticated release ID, event run ID and attempt for the approved Python upload"
@@ -589,18 +629,22 @@ def add_commands(release) -> None:
             continue
         command.add_argument("tag", nargs="?" if action in {"preflight", "stage", "status"} else None)
         if action == "recover-event":
-            command.add_argument("--run-id", type=int, required=True, help="original failed published event run")
+            command.add_argument("--run-id", type=_positive_id, required=True, help="original failed published event run")
             command.add_argument("--target-dir", type=Path, required=True, help="Cargo target directory containing the exact reproduced archive")
         if action in {"stage", "review", "publish"}:
             command.add_argument(
                 "--recover-draft",
                 nargs=2,
-                type=int,
+                type=_positive_id,
                 metavar=("RUN", "RELEASE"),
                 help="authenticate the failed original writer and independently confirmed release ID",
             )
         if action == "benchmarks":
-            command.add_argument("--recover-run", type=int, help="restore a missing local receipt from the original benchmark run's retained input record")
+            recovery = command.add_mutually_exclusive_group()
+            recovery.add_argument("--recover-run", type=_positive_id, metavar="RUN_ID", help="restore a missing receipt from the original benchmark run")
+            recovery.add_argument(
+                "--resume-fetch", type=_positive_id, metavar="RUN_ID", help="rerun the original benchmark workflow after a proven transient draft read failure"
+            )
         if action in {"publish", "stage", "upload"}:
             command.add_argument("--approve", action="store_true", required=True)
         if action in {"review", "publish"}:
@@ -608,7 +652,7 @@ def add_commands(release) -> None:
                 "--reuse-evidence", type=Path, default=os.environ.get("RRT_RELEASE_REUSE_EVIDENCE"), help="original CI reuse approval for this draft"
             )
         if action == "upload":
-            command.add_argument("failed_run", type=int, nargs="?", help="latest failed dispatch whose verification failed before upload")
+            command.add_argument("failed_run", type=_positive_id, nargs="?", help="latest failed dispatch whose verification failed before upload")
         if action == "verify":
             command.add_argument("--attempts", type=int, default=7)
             command.add_argument("--interval", type=int, default=10)

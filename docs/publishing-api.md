@@ -229,8 +229,6 @@ The event receipt binds the retained crate digest, and registry verification rep
 schema = 1
 benchmark-asset = "{package}-{version}-benchmarks.tar.gz"
 benchmark-workflow = "release-benchmarks.yml"
-benchmark-job = "verify"
-benchmark-step = "Verify original acquisition and full frozen acceptance"
 ```
 
 The optional keys `native-policy`, `draft-receipt-policy` and `event-policy` select repository-relative
@@ -238,22 +236,22 @@ policy files. Both `just release-evidence` and the tag guard use `native-policy`
 `tooling/release-evidence.toml`. An explicit policy path passed to `release evidence accept` must identify that configured file.
 The benchmark workflow receives the reviewed tag, staging transfer and digest. For package `example` at `v1.2.3`,
 the sample stages `example-1.2.3-benchmarks.tar.gz`. Use `{tag}` to include the leading `v` in the filename.
-The example shows the default verifier job and step display names. Set them to the names used by the released workflow if they differ.
 Render the shipped `release-benchmarks.yml` workflow from the installed package.
 Its checkout-free `release workflow receive-benchmark` command retrieves the complete
 reviewed inventory by immutable asset ID. Its read-only `release workflow check-benchmark`
-command compares the staged crate to the signed CI artifact and verifies the original
-benchmark acquisition against the frozen acceptance at the tagged checkout.
+command checks the staged crate against the signed CI artifact or the staged Python distributions against the native CI selection.
+It verifies the original benchmark acquisition against the frozen acceptance at the tagged checkout.
+The checkout-free `confirm-draft` job then runs `release workflow confirm-benchmark` to match the live inventory to the same transfer.
 Fresh Cargo packaging and byte comparison run separately before and after registry approval.
 The workflow [retains its original dispatch inputs before checkout and runtime setup](REUSING_BENCHMARKS.md#recover-a-lost-benchmark-dispatch-response).
 
 For configured benchmark releases, use `just release-review TAG` and `just release-publish TAG`.
-Review checks that the original run, job and verification step succeeded on attempt 1 and authenticates the retained inputs against the exact transfer.
+Review requires both `verify` and `confirm-draft` to succeed on the same attempt and authenticates the retained inputs against the exact transfer.
+A later attempt must have a recovery authorization for each preceding terminal fetch failure.
 It saves the run, job and receipt artifact identities in `reviewed-benchmark.json` in the handoff directory.
 Staging, dispatch, review and publication read the benchmark policy from the released commit. Publication rechecks the live evidence against the saved selection
-immediately before publishing the draft. For a handoff reviewed by an older controller, repeat review if the original attempt succeeded and its
-hosted dispatch-input artifact is still available. Otherwise, preserve the draft and handoff for maintainer reconciliation. Rerunning the workflow
-creates a later attempt that cannot authenticate the original dispatch.
+immediately before publishing the draft. Finish a release already in flight with its original locked controller and workflow. After a proven transient fetch failure, [resume the same run](REUSING_BENCHMARKS.md#resume-a-terminal-benchmark-fetch-failure).
+Other failed or uncertain histories require maintainer reconciliation.
 
 Run `just release-status` to see the commit-specific handoff directory. It holds the native selection, staging journal,
 completed transfer and reviewed SHA-256. Keep it for retries. To find the default acquisition directory, replace the final
@@ -286,7 +284,7 @@ For a publisher that also records a GitHub `release.published` event,
 `release evidence published-event EVENT_POLICY --target TARGET --run-id RUN
 --attempt 1 --artifact-id ID --artifact-digest sha256:HEX` authenticates the
 original run, its required hosted jobs and steps, and the exact downloaded receipt.
-If setup failed before verification on a Cargo benchmark release, `release workflow recover-event TAG --run-id RUN --target-dir DIR`
+If setup failed before verification or only receipt retention failed after a successful Cargo benchmark release check, `release workflow recover-event TAG --run-id RUN --target-dir DIR`
 uses the retained immutable release and original failed attempt. The dispatch verifier and protected publisher both authenticate its proof.
 [Recovery inputs and hold points](../src/research_repo_tools/templates/RECOVERING_RELEASES.md#recover-registry-approval-and-upload).
 Configure the producer using the same job/step declarations as native evidence.

@@ -136,11 +136,14 @@ it is separate from the strict raw gate.
 
 ## Python file-publication API
 
-`research_repo_tools.files.publish_directory(destination: Path)` is a context
+`research_repo_tools.files.publish_directory(destination: Path, *, verify_existing=None)` is a context
 manager yielding an empty private staging `Path` beside the destination.
 Generate or copy the complete set and validate consumer assertions inside the
 context. Exit publishes the generation, including an empty set, replacing all
-old members. Generation failures leave the original untouched. Caught commit
+old members. Pass a read-only `verify_existing(path)` callback when only certain
+contents may be replaced. It inspects the existing destination before staging
+and the saved original at commit. Raising on either check preserves the original.
+Generation failures leave the original untouched. Caught commit
 failures restore it; incomplete rollback raises an exception group with the
 original failure first and `RecoveryError.target` / `RecoveryError.backup`
 identifying the retained original directory. All path components must be free of

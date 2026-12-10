@@ -112,10 +112,6 @@ def test_repository_identity_and_history_are_read_from_the_consumer(invocation_r
     assert get_git_remote_url() == "https://example.invalid/consumer.git"
 
 
-if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
-
-
 class TestGetSafeExecutable:
     @pytest.mark.parametrize("command", ["echo", "git", "ls"])
     def test_finds_existing_executables(self, command) -> None:

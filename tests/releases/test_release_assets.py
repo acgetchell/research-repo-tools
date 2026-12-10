@@ -435,6 +435,32 @@ def release_handoff(monkeypatch):
     return importlib.import_module("release_handoff")
 
 
+@pytest.mark.parametrize(
+    "option, value, diagnostic",
+    [("--res", "101", "unrecognized arguments"), ("--resume-fetch", "0", "positive GitHub ID"), ("--recover-run", "-1", "positive GitHub ID")],
+)
+def test_recovery_requires_an_exact_option_and_positive_id(release_handoff, monkeypatch, capsys, option, value, diagnostic):
+    args = ["workflow", "benchmarks", TAG, option, value]
+    monkeypatch.setattr("sys.argv", ["release_handoff.py", *args])
+    for invoke in (release_handoff.main, lambda: release_handoff.cli.main(["release", *args])):
+        with pytest.raises(SystemExit) as stopped:
+            invoke()
+        assert stopped.value.code == 2
+        output = capsys.readouterr()
+        assert output.out == ""
+        assert diagnostic in output.err
+
+
+def test_handoff_reports_a_missing_executable_on_stderr(release_handoff, tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("RRT_RELEASE_CHECKOUT", str(tmp_path))
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr("sys.argv", ["release_handoff.py", "target-path", TAG])
+    assert release_handoff.main() == 1
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert output.err == "Required executable 'gh' not found in PATH or at the explicit path\n"
+
+
 @pytest.mark.parametrize("operation", ["event-receipt", "check-dispatch"])
 def test_release_handoff_routes_hosted_operations_through_the_event_guard(release_handoff, tmp_path, monkeypatch, capsys, operation):
     output = tmp_path / "dispatch-output"

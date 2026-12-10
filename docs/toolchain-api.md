@@ -28,6 +28,8 @@ The executing Python package and any native compiler/library dependencies remain
 caller prerequisites. Version pins, authenticated binary lookup, managed homes,
 Cargo compilation caches and installation recovery use the existing installers.
 
+Pass the executable and its arguments to `run_command` as a sequence of strings. Lists and tuples use the same pin checks.
+
 `export_environment(Path(...))` reports selected tool status to stderr and verifies
 every selection before appending via the checked GitHub environment writer.
 Failure leaves the file unchanged unless

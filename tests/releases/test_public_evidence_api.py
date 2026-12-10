@@ -1,8 +1,0 @@
-"""Run the installed evidence contracts against the source tree too."""
-
-from tests.releases.public_evidence_consumer import TestAuthenticatedDraftWorkflow as TestAuthenticatedDraftWorkflow
-from tests.releases.public_evidence_consumer import TestDraftPreparation as TestDraftPreparation
-from tests.releases.public_evidence_consumer import TestEvidenceConsumer as TestEvidenceConsumer
-from tests.releases.public_evidence_consumer import TestEvidenceInterfaces as TestEvidenceInterfaces
-from tests.releases.public_evidence_consumer import TestPythonDistributionEvidence as TestPythonDistributionEvidence
-from tests.releases.public_evidence_consumer import TestReleaseCheckoutConsumer as TestReleaseCheckoutConsumer

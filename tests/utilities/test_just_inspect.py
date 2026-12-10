@@ -7,7 +7,6 @@ from importlib.metadata import version
 import pytest
 
 from research_repo_tools import just_inspect
-from tests.utilities.public_just_consumer import TestJustInspection as TestJustInspection
 
 
 @pytest.mark.parametrize(

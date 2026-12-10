@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass, field, replace
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
 from types import EllipsisType
-from typing import Any, overload
+from typing import Any, Never, overload
 
 from research_repo_tools.benchmark_series import SeriesBaseline
 from research_repo_tools.complete_runs import (
@@ -395,9 +395,7 @@ def validate_run_policy(evidence: Evidence, plan: SuiteMeasurementPlan, *, relea
 
 
 @overload
-def validate_run_policy(
-    evidence: Evidence, plan: MeasurementConfig | CompleteMeasurementPlan | SuiteMeasurementPlan, *, release: bool = False
-) -> CompleteRun | SuiteRun | ScheduledRun: ...
+def validate_run_policy(evidence: Evidence, plan: MeasurementConfig, *, release: bool = False) -> Never: ...
 
 
 def validate_run_policy(

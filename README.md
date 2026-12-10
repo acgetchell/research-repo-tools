@@ -213,6 +213,9 @@ just templates release-benchmarks.yml --owner OWNER --repository REPO --output .
 just templates publish-crates.yml --owner OWNER --repository REPO --output .github/workflows/publish-crates.yml
 ```
 
+When updating the RRT pin in a repository that stages benchmarks, regenerate its checked-in workflow and verify the final `confirm-draft` job.
+[Staged benchmark adoption](docs/REUSING_BENCHMARKS.md#adopt-the-v037-staged-benchmark-workflow)
+
 After the release PR merges, `just release-evidence` saves the verified original CI artifacts
 before tagging. After the explicit tag push, `just release-stage` records the draft and its
 assets. Inspect the draft with `just release-inspect "$TAG"`, then run `just release-review "$TAG"` and check the reported inventory.

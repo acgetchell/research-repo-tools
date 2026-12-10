@@ -435,10 +435,10 @@ def _publish(
     if args.asset_transfer is not None or args.transfer_sha256 is not None:
         if args.asset_transfer is None or args.transfer_sha256 is None or target is None:
             raise ValueError("reviewed asset publication requires --asset-transfer, --transfer-sha256 and --target")
-        from research_repo_tools.release_staging import _read, _reviewed_inventory
+        from research_repo_tools.release_staging import _read, staged_inventory
 
         transfer = _read(settings.path(str(args.asset_transfer)), 1024 * 1024)
-        staged = _reviewed_inventory(target, transfer, args.transfer_sha256)
+        staged = staged_inventory(target, transfer, args.transfer_sha256)
         if expected_assets is not None and staged != expected_assets:
             raise ValueError("staged asset inventory differs from the signed draft inventory")
         expected_assets = staged

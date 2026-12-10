@@ -256,7 +256,12 @@ Restore the missing `benchmark-dispatch.run.json` with
 restores the receipt, and prints the existing run URL. If multiple runs match the workflow, tag and commit, restore
 `benchmark-dispatch.run.json` from an independent backup. Its `run` field is the integer ID returned by the original dispatch.
 Its `request_sha256` field is the SHA-256 hex digest of the exact bytes of the local `benchmark-dispatch.json`.
-Review and publication check the live run, its hosted input receipt and the successful verifier.
+If the fetch or final confirmation job recorded **Confirm exhausted GitHub read retries**, run
+`just release-benchmarks "$TAG" --resume-fetch "$BENCHMARK_RUN_ID"` from the original handoff.
+Keep the recovery authorization alongside the original receipts. Review and publication verify the full rerun against the same transfer.
+If the command reports that GitHub rejected the rerun, correct the reported problem and repeat the same command with the original run ID.
+For an uncertain response, keep the claim and inspect the run on GitHub before retrying.
+Hold publication when the workflow cannot establish a transient fetch failure or a content check failed.
 [Benchmark workflow receipt format](https://github.com/acgetchell/research-repo-tools/blob/main/docs/REUSING_BENCHMARKS.md#recover-a-lost-benchmark-dispatch-response)
 For a pending run, [wait for benchmark verification](RELEASING.md#210-wait-for-benchmark-verification). Once its verifier succeeds for the complete
 transfer, [inspect the draft](RELEASING.md#211-inspect-the-draft) before recording approval.
@@ -298,8 +303,10 @@ Once confirmed, [verify a GitHub-only release](RELEASING.md#214-verify-a-github-
 ## Recover registry approval and upload
 
 Inspect attempt 1 of the original **Verify published GitHub release** (`release.published`) run for the immutable release ID, tag and commit.
-A successful first attempt requires its original receipt artifact. If setup failed before the verification and receipt steps,
-a Cargo release with frozen benchmark and signed native acceptance can use the reviewed staging transfer to reconstruct the receipt.
+A successful first attempt requires its original receipt artifact. A Cargo release with frozen benchmark and signed native acceptance
+can recover after setup failed before verification, or after verification succeeded and only receipt retention failed.
+When a failed upload stored an artifact, recovery authenticates its identity, bytes and original release and candidate hashes.
+Duplicate, expired, conflicting or unverifiable receipts require a publication hold.
 Reproduce the crate with the pinned Cargo toolchain from the exact checkout into `TARGET_DIR`, then authenticate the original run.
 
 ```bash

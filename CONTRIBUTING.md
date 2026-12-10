@@ -198,7 +198,7 @@ and shared Gitleaks gate. Consumer templates expose `audit` (OSV) and `security`
 (OSV plus Gitleaks); both scanner implementations live in the shared package.
 See [Validation](docs/VALIDATING.md) for check coverage and agent restrictions.
 New Git-mutating pytest fixtures must depend on `git_mutations_allowed`.
-Standalone unittest consumer suites must skip those fixtures before setup when
+Installed pytest suites must skip those fixtures before setup when
 `RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS=1`, including during installation checks.
 Hosted CI builds once, then runs source tests, distribution installation checks,
 and fresh setup as independent native jobs on all three platforms. Every stage
@@ -448,7 +448,7 @@ checkout tests and the isolated consumers before changing package checks.
   For CLI status messages in a caller-selected encoding, escape unsupported
   characters so reporting a completed write cannot turn success into failure.
 - **Consumer suite budgets and progress:** Installation commands and smoke
-  probes have a five-minute limit; complete installed unittest suites have a
+  probes have a five-minute limit; complete installed pytest suites have a
   separate fifteen-minute limit on every platform. Run suites through
   `run_consumer_suite` so test names, stdout, stderr, and elapsed time remain
   visible in CI, including on failure. Diagnose a timeout using native suite

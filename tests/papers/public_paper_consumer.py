@@ -4,11 +4,12 @@ import contextlib
 import importlib.util
 import io
 import tempfile
-import unittest
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, cast, override
+from typing import Any, cast
 from unittest.mock import patch
+
+import pytest
 
 from research_repo_tools import config, files
 from research_repo_tools.cli import main
@@ -65,34 +66,34 @@ def pdf_bytes(
     return output.getvalue()
 
 
-class TestDates(unittest.TestCase):
-    def test_unicode_separators_do_not_end_tex_comments(self) -> None:
+class TestDates:
+    def test_unicode_separators_do_not_end_tex_comments(self, subtests) -> None:
         for newline in ("\r", "\r\n", "\n"):
-            with self.subTest(newline=newline):
+            with subtests.test(newline=newline):
                 source = "% ignored\u2028" + r"\date{January 1, 1999}" + newline + r"\date{July 6, 2026}"
-                self.assertEqual(parse_source_date(source).raw, "July 6, 2026")
+                assert parse_source_date(source).raw == "July 6, 2026"
 
     def test_explicit_locale_independent_date_comments_and_epoch(self) -> None:
         date = parse_source_date("% \\date{January 1, 1999}\n" + r"\date{July 6, 2026} % comment")
-        self.assertEqual(date.source_date_epoch, 1783296000)
-        self.assertEqual(date.instant, datetime(2026, 7, 6, tzinfo=UTC))
-        self.assertEqual(PaperDate.from_raw("February 29, 2024").instant.day, 29)
-        self.assertEqual(PaperDate.from_raw("January 1, 1900").source_date_epoch, -2208988800)
+        assert date.source_date_epoch == 1783296000
+        assert date.instant == datetime(2026, 7, 6, tzinfo=UTC)
+        assert PaperDate.from_raw("February 29, 2024").instant.day == 29
+        assert PaperDate.from_raw("January 1, 1900").source_date_epoch == -2208988800
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "source café.tex"
             source.write_text(r"\date{July 6, 2026}", encoding="utf-8", newline="\n")
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
-                self.assertEqual(main(["papers", "source-date", str(source)]), 0)
-            self.assertEqual(out.getvalue(), "1783296000\n")
-            self.assertEqual(read_source_date(source), date)
+                assert main(["--root", directory, "papers", "source-date", source.name]) == 0
+            assert out.getvalue() == "1783296000\n"
+            assert read_source_date(source) == date
 
-    def test_invalid_dates_duplicate_commands_and_direct_construction(self) -> None:
+    def test_invalid_dates_duplicate_commands_and_direct_construction(self, subtests) -> None:
         for raw in ("July 06, 2026", " July 6, 2026", "Juillet 6, 2026", "April 31, 2026", "February 29, 2025", "2026-07-06", "July 6, 0000"):
-            with self.subTest(raw=raw), self.assertRaises(ValueError):
+            with subtests.test(raw=raw), pytest.raises(ValueError):
                 PaperDate.from_raw(raw)
         for source in ("", r"\date{\today}", r"\date{July 6, 2026}\date{}", r"\date{July 6, 2026}\date{nested{date}}", r"\\date{July 6, 2026}"):
-            with self.subTest(source=source), self.assertRaises(ValueError):
+            with subtests.test(source=source), pytest.raises(ValueError):
                 parse_source_date(source)
         for instant in (
             datetime(2026, 7, 6),
@@ -100,48 +101,48 @@ class TestDates(unittest.TestCase):
             datetime(2026, 7, 6, 1, tzinfo=UTC),
             datetime(2026, 7, 7, tzinfo=UTC),
         ):
-            with self.subTest(instant=instant), self.assertRaises(ValueError):
+            with subtests.test(instant=instant), pytest.raises(ValueError):
                 PaperDate("July 6, 2026", instant)
 
-    def test_tex_escape_parity_and_read_failure(self) -> None:
+    def test_tex_escape_parity_and_read_failure(self, subtests) -> None:
         command = r"\date{July 6, 2026}"
         for pairs in (1, 2):
-            with self.subTest(pairs=pairs):
+            with subtests.test(pairs=pairs):
                 active = r"\\" * pairs + command
-                self.assertEqual(parse_source_date(active).raw, "July 6, 2026")
-                with self.assertRaisesRegex(ValueError, "exactly one"):
+                assert parse_source_date(active).raw == "July 6, 2026"
+                with pytest.raises(ValueError, match="exactly one"):
                     parse_source_date(command + "\n" + active)
-                self.assertEqual(parse_source_date(command + "\n" + "\\" + active).raw, "July 6, 2026")
-        self.assertEqual(parse_source_date(r"\% not a comment \date{July 6, 2026}").source_date_epoch, 1783296000)
-        with self.assertRaises(ValueError):
+                assert parse_source_date(command + "\n" + "\\" + active).raw == "July 6, 2026"
+        assert parse_source_date(r"\% not a comment \date{July 6, 2026}").source_date_epoch == 1783296000
+        with pytest.raises(ValueError):
             parse_source_date(r"\\% comment \date{July 6, 2026}")
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "source.tex"
-            with self.assertRaisesRegex(ValueError, "source.tex"):
+            with pytest.raises(ValueError, match="source.tex"):
                 read_source_date(source)
             source.write_bytes(b"\xff")
-            with self.assertRaisesRegex(ValueError, "source.tex"):
+            with pytest.raises(ValueError, match="source.tex"):
                 read_source_date(source)
 
 
-@unittest.skipIf(importlib.util.find_spec("pypdf") is not None, "only checks maintenance-only installation")
-class TestMissingExtra(unittest.TestCase):
+@pytest.mark.skipif(importlib.util.find_spec("pypdf") is not None, reason="only checks maintenance-only installation")
+class TestMissingExtra:
     def test_clear_optional_dependency_error(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             pdf = Path(directory) / "paper.pdf"
             pdf.write_bytes(b"%PDF-1.7\n")
             error = io.StringIO()
             with contextlib.redirect_stderr(error):
-                self.assertEqual(main(["papers", "check", str(pdf)]), 1)
-            self.assertIn("research-repo-tools[papers]", error.getvalue())
-            self.assertNotIn("Traceback", error.getvalue())
+                assert main(["--root", directory, "papers", "check", pdf.name]) == 1
+            assert "research-repo-tools[papers]" in error.getvalue()
+            assert "Traceback" not in error.getvalue()
 
 
-class TestPdf(unittest.TestCase):
-    @override
-    def setUp(self) -> None:
+class TestPdf:
+    @pytest.fixture(autouse=True)
+    def prepare_pdf(self, resources) -> None:
         self.temporary = tempfile.TemporaryDirectory(prefix="paper café ")
-        self.addCleanup(self.temporary.cleanup)
+        resources.callback(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
         self.tex = self.root / "source.tex"
         self.tex.write_text(r"\date{July 6, 2026}", encoding="utf-8", newline="\n")
@@ -149,13 +150,13 @@ class TestPdf(unittest.TestCase):
         self.original = pdf_bytes()
         self.pdf.write_bytes(self.original)
 
-    def test_real_pdf_text_structure_and_native_byte_equivalence(self) -> None:
+    def test_real_pdf_text_structure_and_native_byte_equivalence(self, subtests) -> None:
         reference = self.root / "retained.pdf"
         reference.write_bytes(pdf_bytes(volatile="2025-03-04T05:06:07"))
-        self.assertNotEqual(reference.read_bytes(), self.original)
+        assert reference.read_bytes() != self.original
         inspection = check_pdf(self.pdf, policy=PdfPolicy(1, ("Example title", "REFERENCES"), (r"\today",)), reference=reference)
-        self.assertEqual(inspection.page_count, 1)
-        self.assertEqual(compare_structure(inspection, inspect_pdf(reference)), ())
+        assert inspection.page_count == 1
+        assert compare_structure(inspection, inspect_pdf(reference)) == ()
         for payload, label in (
             (pdf_bytes(text="Other"), "text"),
             (pdf_bytes(width=600), "media box"),
@@ -163,112 +164,114 @@ class TestPdf(unittest.TestCase):
             (pdf_bytes(rotation=90), "rotation"),
         ):
             reference.write_bytes(payload)
-            with self.subTest(label=label), self.assertRaisesRegex(ValueError, label):
+            with subtests.test(label=label), pytest.raises(ValueError, match=label):
                 check_pdf(self.pdf, reference=reference)
         for policy in (PdfPolicy(2), PdfPolicy(required_text=("Missing",)), PdfPolicy(forbidden_text=("REFERENCES",))):
-            with self.subTest(policy=policy), self.assertRaises(ValueError):
+            with subtests.test(policy=policy), pytest.raises(ValueError):
                 check_pdf(self.pdf, policy=policy)
 
     def test_normalization_is_deterministic_idempotent_and_preserves_offsets(self) -> None:
         date = read_source_date(self.tex)
         normalized = normalize_pdf_bytes(self.original, date=date, identity="example/reviewer")
-        self.assertEqual(len(normalized), len(self.original))
-        self.assertIn(b"2026-07-06T00:00:00", normalized)
-        self.assertNotIn(b"2026-01-02T03:04:05", normalized)
-        self.assertEqual(normalize_pdf_bytes(normalized, date=date, identity="example/reviewer"), normalized)
-        self.assertNotEqual(normalize_pdf_bytes(self.original, date=date, identity="another/reviewer"), normalized)
-        self.assertEqual(normalize_pdf(self.pdf, tex=self.tex, identity="example/reviewer").page_count, 1)
-        self.assertEqual(self.pdf.read_bytes(), normalized)
+        assert len(normalized) == len(self.original)
+        assert b"2026-07-06T00:00:00" in normalized
+        assert b"2026-01-02T03:04:05" not in normalized
+        assert normalize_pdf_bytes(normalized, date=date, identity="example/reviewer") == normalized
+        assert normalize_pdf_bytes(self.original, date=date, identity="another/reviewer") != normalized
+        assert normalize_pdf(self.pdf, tex=self.tex, identity="example/reviewer").page_count == 1
+        assert self.pdf.read_bytes() == normalized
 
     def test_relative_input_and_absolute_output_refresh_the_same_pdf(self) -> None:
         with contextlib.chdir(self.root):
             result = normalize_pdf(Path(self.pdf.name), tex=self.tex, identity="stable", output=self.pdf, reference=self.pdf)
-        self.assertEqual(result.page_count, 1)
-        self.assertEqual(self.pdf.read_bytes(), normalize_pdf_bytes(self.original, date=read_source_date(self.tex), identity="stable"))
+        assert result.page_count == 1
+        assert self.pdf.read_bytes() == normalize_pdf_bytes(self.original, date=read_source_date(self.tex), identity="stable")
 
-    def test_output_refresh_and_policy_failures_preserve_all_artifacts(self) -> None:
+    def test_output_refresh_and_policy_failures_preserve_all_artifacts(self, subtests) -> None:
         destination = self.root / "reviewer.pdf"
         destination.write_bytes(b"prior artifact")
         snapshot = self.tex.read_bytes(), self.pdf.read_bytes(), destination.read_bytes()
         for kwargs in ({"policy": PdfPolicy(required_text=("Missing",))}, {"reference": self.root / "missing.pdf"}, {"identity": ""}):
             options: dict[str, Any] = {"identity": "stable", **kwargs}
-            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError if "reference" not in kwargs else OSError):
+            with subtests.test(kwargs=kwargs), pytest.raises(ValueError if "reference" not in kwargs else OSError):
                 normalize_pdf(self.pdf, tex=self.tex, output=destination, **options)
-            self.assertEqual((self.tex.read_bytes(), self.pdf.read_bytes(), destination.read_bytes()), snapshot)
+            assert (self.tex.read_bytes(), self.pdf.read_bytes(), destination.read_bytes()) == snapshot
         normalize_pdf(self.pdf, tex=self.tex, identity="stable", output=destination)
-        self.assertEqual(self.pdf.read_bytes(), self.original)
-        self.assertEqual(check_pdf(destination).page_count, 1)
+        assert self.pdf.read_bytes() == self.original
+        assert check_pdf(destination).page_count == 1
         normalize_pdf(self.pdf, tex=self.tex, identity="stable", output=self.root / "new.pdf")
-        self.assertEqual(check_pdf(self.root / "new.pdf").page_count, 1)
+        assert check_pdf(self.root / "new.pdf").page_count == 1
 
-    def test_output_aliases_preserve_tex_source_and_input_pdf(self) -> None:
+    def test_output_aliases_preserve_tex_source_and_input_pdf(self, subtests) -> None:
         reference = self.root / "reference.pdf"
         reference.write_bytes(self.original)
-        with self.assertRaisesRegex(ValueError, "reference PDF"):
+        with pytest.raises(ValueError, match="reference PDF"):
             normalize_pdf(self.pdf, tex=self.tex, identity="stable", output=reference, reference=reference)
-        self.assertEqual(reference.read_bytes(), self.original)
+        assert reference.read_bytes() == self.original
         unicode_tex = self.root / "caf\u00e9.tex"
         unicode_tex.write_bytes(self.tex.read_bytes())
         for source, destination in ((self.tex, self.root / "SOURCE.TEX"), (unicode_tex, self.root / "cafe\u0301.tex")):
-            with self.subTest(destination=destination):
+            with subtests.test(destination=destination):
                 if destination.exists():
-                    self.assertTrue(destination.samefile(source))
+                    assert destination.samefile(source)
                 before = {path.name: path.read_bytes() for path in self.root.iterdir()}
-                with self.assertRaisesRegex(ValueError, "TeX source"):
+                with pytest.raises(ValueError, match="TeX source"):
                     normalize_pdf(self.pdf, tex=source, identity="stable", output=destination)
-                self.assertEqual({path.name: path.read_bytes() for path in self.root.iterdir()}, before)
+                assert {path.name: path.read_bytes() for path in self.root.iterdir()} == before
 
     def test_cli_explicit_output_cannot_fall_back_to_in_place(self) -> None:
         args = ["--root", str(self.root), "papers", "normalize", self.pdf.name, "--tex", self.tex.name, "--identity", "stable", "--output"]
         with contextlib.redirect_stderr(io.StringIO()) as error, contextlib.redirect_stdout(io.StringIO()) as out:
-            self.assertEqual(main([*args, ""]), 1)
-            self.assertIn("--output", error.getvalue())
-            self.assertEqual(out.getvalue(), "")
-            self.assertEqual(self.pdf.read_bytes(), self.original)
-            self.assertEqual(main([*args, "published.pdf"]), 0)
-            self.assertEqual(out.getvalue(), f"OK {(self.root / 'published.pdf').resolve(strict=True)}: 1 page(s)\n")
-            self.assertEqual(self.pdf.read_bytes(), self.original)
-            self.assertEqual(check_pdf(self.root / "published.pdf").page_count, 1)
+            assert main([*args, ""]) == 1
+            assert "--output" in error.getvalue()
+            assert out.getvalue() == ""
+            assert self.pdf.read_bytes() == self.original
+        with contextlib.redirect_stderr(io.StringIO()) as error, contextlib.redirect_stdout(io.StringIO()) as out:
+            assert main([*args, "published.pdf"]) == 0
+            assert error.getvalue() == ""
+            assert out.getvalue() == f"OK {(self.root / 'published.pdf').resolve(strict=True)}: 1 page(s)\n"
+            assert self.pdf.read_bytes() == self.original
+            assert check_pdf(self.root / "published.pdf").page_count == 1
 
-    def test_atomic_failure_and_invalid_source_preserve_input(self) -> None:
+    def test_atomic_failure_and_invalid_source_preserve_input(self, subtests) -> None:
         with patch.object(files, "_replace_path", side_effect=OSError("publication failed")):
-            with self.assertRaisesRegex(OSError, "publication failed"):
+            with pytest.raises(OSError, match="publication failed"):
                 normalize_pdf(self.pdf, tex=self.tex, identity="stable")
-        self.assertEqual(self.pdf.read_bytes(), self.original)
-        self.assertEqual(sorted(path.name for path in self.root.iterdir()), ["rebuilt.pdf", "source.tex"])
+        assert self.pdf.read_bytes() == self.original
+        assert sorted(path.name for path in self.root.iterdir()) == ["rebuilt.pdf", "source.tex"]
         for payload in (b"\\date{\\today}", b"bad\xff"):
             self.tex.write_bytes(payload)
-            with self.subTest(payload=payload), self.assertRaisesRegex(ValueError, "source.tex.*failed to read paper source date"):
+            with subtests.test(payload=payload), pytest.raises(ValueError, match="source.tex.*failed to read paper source date"):
                 normalize_pdf(self.pdf, tex=self.tex, identity="stable")
             error = io.StringIO()
             with contextlib.redirect_stderr(error):
-                self.assertEqual(main(["papers", "normalize", str(self.pdf), "--tex", str(self.tex), "--identity", "stable"]), 1)
-            self.assertIn(str(self.tex), error.getvalue())
-            self.assertNotIn("Traceback", error.getvalue())
-            self.assertEqual((self.tex.read_bytes(), self.pdf.read_bytes()), (payload, self.original))
-        with self.assertRaisesRegex(ValueError, "TeX source"):
+                assert main(["--root", str(self.root), "papers", "normalize", self.pdf.name, "--tex", self.tex.name, "--identity", "stable"]) == 1
+            assert f"{self.tex.resolve(strict=True)}: failed to read paper source date" in error.getvalue()
+            assert "Traceback" not in error.getvalue()
+            assert (self.tex.read_bytes(), self.pdf.read_bytes()) == (payload, self.original)
+        with pytest.raises(ValueError, match="TeX source"):
             normalize_pdf(self.pdf, tex=self.tex, identity="stable", output=self.tex)
 
-    def test_invalid_metadata_and_encryption_never_publish(self) -> None:
+    def test_invalid_metadata_and_encryption_never_publish(self, subtests) -> None:
         from pypdf import PdfWriter
 
         for payload in (b"broken PDF", self.original.replace(b"xmp:CreateDate", b"xmp:BrokenDate")):
             self.pdf.write_bytes(payload)
-            with self.subTest(payload=payload[:12]), self.assertRaises(ValueError):
+            with subtests.test(payload=payload[:12]), pytest.raises(ValueError):
                 normalize_pdf(self.pdf, tex=self.tex, identity="stable")
-            self.assertEqual(self.pdf.read_bytes(), payload)
+            assert self.pdf.read_bytes() == payload
         writer = PdfWriter()
         writer.add_blank_page(width=612, height=792)
         writer.encrypt("password")
         with self.pdf.open("wb") as stream:
             writer.write(stream)
-        with self.assertRaisesRegex(ValueError, "encrypted"):
+        with pytest.raises(ValueError, match="encrypted"):
             check_pdf(self.pdf)
 
-    def test_info_epoch_compressed_xmp_and_missing_fields_fail_closed(self) -> None:
+    def test_info_epoch_compressed_xmp_and_missing_fields_fail_closed(self, subtests) -> None:
         date = read_source_date(self.tex)
         stable = pdf_bytes(info_date="D:20260706000000-00'00'")
-        self.assertEqual(len(normalize_pdf_bytes(stable, date=date, identity="stable")), len(stable))
+        assert len(normalize_pdf_bytes(stable, date=date, identity="stable")) == len(stable)
         for payload, error in (
             (pdf_bytes(info_date="D:20260102030405Z"), "SOURCE_DATE_EPOCH"),
             (pdf_bytes(compressed=True), "compressed XMP"),
@@ -277,9 +280,9 @@ class TestPdf(unittest.TestCase):
             (self.original.replace(b"/ID [", b"/XX ["), "trailer ID"),
         ):
             self.pdf.write_bytes(payload)
-            with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
+            with subtests.test(error=error), pytest.raises(ValueError, match=error):
                 normalize_pdf(self.pdf, tex=self.tex, identity="stable")
-            self.assertEqual(self.pdf.read_bytes(), payload)
+            assert self.pdf.read_bytes() == payload
 
     def test_zero_page_and_nonpositive_geometry_rejected(self) -> None:
         from pypdf import PdfWriter
@@ -288,17 +291,17 @@ class TestPdf(unittest.TestCase):
         output = io.BytesIO()
         writer.write(output)
         self.pdf.write_bytes(output.getvalue())
-        with self.assertRaisesRegex(ValueError, "at least 1"):
+        with pytest.raises(ValueError, match="at least 1"):
             check_pdf(self.pdf)
         self.pdf.write_bytes(pdf_bytes(width=0))
-        with self.assertRaisesRegex(ValueError, "geometry"):
+        with pytest.raises(ValueError, match="geometry"):
             check_pdf(self.pdf)
 
-    def test_named_configuration_and_cli_override(self) -> None:
+    def test_named_configuration_and_cli_override(self, subtests) -> None:
         declaration = {"tex": "source.tex", "pdf": "rebuilt.pdf", "identity": "example", "require-text": ["Example title"]}
         settings = config.parse({"papers": {"documents": {"example": declaration}}}, root=self.root)
-        self.assertEqual(settings.papers["example"].policy.required_text, ("Example title",))
-        with self.assertRaises(TypeError):
+        assert settings.papers["example"].policy.required_text == ("Example title",)
+        with pytest.raises(TypeError):
             cast(Any, settings.papers)["other"] = settings.papers["example"]
         (self.root / "pyproject.toml").write_text(
             '[tool.research-repo-tools.papers.documents.example]\ntex="source.tex"\npdf="rebuilt.pdf"\nidentity="example"\nrequire-text=["Example title"]\n',
@@ -309,13 +312,9 @@ class TestPdf(unittest.TestCase):
         error = io.StringIO()
         with contextlib.redirect_stdout(output), contextlib.redirect_stderr(error):
             for action in ("check", "normalize", "source-date"):
-                self.assertEqual(main(["--root", str(self.root), "papers", action, "--paper", "example"]), 0)
-            self.assertEqual(main(["--root", str(self.root), "papers", "check", "--paper", "example", "--require-text", "Missing"]), 1)
-        self.assertIn("missing required text", error.getvalue())
+                assert main(["--root", str(self.root), "papers", action, "--paper", "example"]) == 0
+            assert main(["--root", str(self.root), "papers", "check", "--paper", "example", "--require-text", "Missing"]) == 1
+        assert "missing required text" in error.getvalue()
         for policy_override in ({"min-pages": 0}, {"require-text": "text"}, {"unknown": True}, {"identity": ""}):
-            with self.subTest(override=policy_override), self.assertRaises(ValueError):
+            with subtests.test(override=policy_override), pytest.raises(ValueError):
                 config.parse({"papers": {"documents": {"example": {**declaration, **policy_override}}}}, root=self.root)
-
-
-if __name__ == "__main__":
-    unittest.main()

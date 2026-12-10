@@ -5,25 +5,20 @@ import hashlib
 import io
 import json
 import os
-import runpy
+import re
 import subprocess
 import tempfile
-import unittest
 from pathlib import Path
-from typing import override
 from unittest.mock import patch
+
+import pytest
 
 from research_repo_tools import cli
 from research_repo_tools.cargo_docs import check_documentation
 from research_repo_tools.process import run_command
+from tests.fixture_environment import cargo_environment, rust_channel
 
-_SUPPORT = Path(__file__).resolve().with_name("fixture_environment.py")
-if not _SUPPORT.is_file():
-    _SUPPORT = Path(__file__).resolve().parents[1] / "fixture_environment.py"
-_environment = runpy.run_path(str(_SUPPORT))
-cargo_environment = _environment["cargo_environment"]
-
-STABLE_RUST = _environment["rust_channel"]()
+STABLE_RUST = rust_channel()
 MANIFEST = b"""[package]
 name = "docs-fixture"
 version = "0.1.0"
@@ -46,15 +41,15 @@ pub fn optional_api() {}
 """
 
 
-class TestCargoDocumentation(unittest.TestCase):
-    @override
-    def setUp(self):
+class TestCargoDocumentation:
+    @pytest.fixture(autouse=True)
+    def prepare_cargo_documentation(self, resources):
         directory = tempfile.TemporaryDirectory(prefix="stable cargo docs café ")
-        self.addCleanup(directory.cleanup)
+        resources.callback(directory.cleanup)
         area = Path(directory.name).resolve()
         self.root = area / "consumer"
         self.root.mkdir()
-        self.enterContext(patch.dict(os.environ, cargo_environment(area / "cargo-home"), clear=True))
+        resources.enter_context(patch.dict(os.environ, cargo_environment(area / "cargo-home"), clear=True))
         self.manifest = self.root / "Cargo.toml"
         self.manifest.write_bytes(MANIFEST)
         self.guide = self.root / "guide.md"
@@ -68,23 +63,23 @@ class TestCargoDocumentation(unittest.TestCase):
     def test_public_cli_and_api_respect_feature_selection_and_keep_source_bytes(self):
         original = {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
         default = check_documentation(self.root, "docs-fixture")
-        self.assertIn(f"release: {STABLE_RUST}", default.compiler.splitlines())
-        self.assertEqual(default.source_manifest_sha256, hashlib.sha256(MANIFEST).hexdigest())
-        self.assertEqual(default.source_lock_sha256, hashlib.sha256(original[self.root / "Cargo.lock"]).hexdigest())
-        self.assertRegex(default.archive_sha256, r"^[a-f0-9]{64}$")
-        self.assertTrue(default.default_features)
+        assert f"release: {STABLE_RUST}" in default.compiler.splitlines()
+        assert default.source_manifest_sha256 == hashlib.sha256(MANIFEST).hexdigest()
+        assert default.source_lock_sha256 == hashlib.sha256(original[self.root / "Cargo.lock"]).hexdigest()
+        assert re.search(r"^[a-f0-9]{64}$", default.archive_sha256) is not None
+        assert default.default_features
         explicit = check_documentation(self.root, "docs-fixture", features=("extra",), default_features=False)
-        self.assertEqual(explicit.features, ("extra",))
-        self.assertFalse(explicit.default_features)
+        assert explicit.features == ("extra",)
+        assert not explicit.default_features
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
-            self.assertEqual(cli.main(["--root", str(self.root), "validation", "cargo-docs", "docs-fixture", "--all-features"]), 0)
+            assert cli.main(["--root", str(self.root), "validation", "cargo-docs", "docs-fixture", "--all-features"]) == 0
         evidence = json.loads(output.getvalue())
-        self.assertEqual(evidence["version"], "0.1.0")
-        self.assertTrue(evidence["all_features"])
-        self.assertEqual(evidence["toolchain"], STABLE_RUST)
-        self.assertEqual({path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}, original)
-        self.assertFalse((self.root / "target").exists())
+        assert evidence["version"] == "0.1.0"
+        assert evidence["all_features"]
+        assert evidence["toolchain"] == STABLE_RUST
+        assert {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()} == original
+        assert not (self.root / "target").exists()
 
     def test_broken_optional_intra_doc_link_fails_the_stable_gate(self):
         self.library.write_bytes(LIBRARY.replace(b"See [optional_api].", b"See [missing_optional_api]."))
@@ -92,16 +87,16 @@ class TestCargoDocumentation(unittest.TestCase):
         error = io.StringIO()
         with contextlib.redirect_stderr(error):
             status = cli.main(["--root", str(self.root), "validation", "cargo-docs", "docs-fixture", "--all-features"])
-        self.assertEqual(status, 1)
-        self.assertIn("unresolved link to `missing_optional_api`", error.getvalue())
+        assert status == 1
+        assert "unresolved link to `missing_optional_api`" in error.getvalue()
 
     def test_missing_packaged_doc_input_fails_despite_existing_source_file(self):
         self.manifest.write_bytes(MANIFEST.replace(b', "guide.md"', b""))
-        with self.assertRaises(subprocess.CalledProcessError) as raised:
+        with pytest.raises(subprocess.CalledProcessError) as raised:
             check_documentation(self.root, "docs-fixture")
-        self.assertIn(b"couldn't read", raised.exception.stderr)
-        self.assertIn(b"guide.md", raised.exception.stderr)
-        self.assertEqual(self.guide.read_bytes(), b"# Packaged documentation\n")
+        assert b"couldn't read" in raised.value.stderr
+        assert b"guide.md" in raised.value.stderr
+        assert self.guide.read_bytes() == b"# Packaged documentation\n"
 
     def test_consumer_config_and_explicit_cfg_reach_packaged_rustdoc(self):
         (self.root / ".cargo").mkdir()
@@ -113,24 +108,20 @@ class TestCargoDocumentation(unittest.TestCase):
         # Cargo config, and not any caller's Rust flags, should supply consumer_doc.
         with patch.dict("os.environ", {"RUSTDOCFLAGS": "--check-cfg=cfg(consumer_doc,explicit_doc,docsrs)"}):
             # Environment flags take precedence over Cargo's build.rustdocflags.
-            with self.assertRaises(subprocess.CalledProcessError) as raised:
+            with pytest.raises(subprocess.CalledProcessError) as raised:
                 check_documentation(self.root, "docs-fixture", cfg=("explicit_doc",))
-            self.assertIn(b"documentation settings missing", raised.exception.stderr)
+            assert b"documentation settings missing" in raised.value.stderr
         (self.root / ".cargo/config.toml").write_bytes(
             b'[build]\nrustdocflags = ["--cfg", "consumer_doc", "--check-cfg=cfg(consumer_doc,explicit_doc,docsrs)"]\n'
         )
         evidence = check_documentation(self.root, "docs-fixture", cfg=("explicit_doc",))
-        self.assertEqual(evidence.cfg, ("explicit_doc",))
+        assert evidence.cfg == ("explicit_doc",)
 
     def test_unsupported_settings_fail_clearly_on_stable(self):
         self.library.write_bytes(b"#![cfg_attr(docsrs, feature(doc_cfg))]\n" + LIBRARY)
-        with self.assertRaises(subprocess.CalledProcessError) as raised:
+        with pytest.raises(subprocess.CalledProcessError) as raised:
             check_documentation(self.root, "docs-fixture", cfg=("docsrs",))
-        self.assertIn(b"may not be used on the stable release channel", raised.exception.stderr)
+        assert b"may not be used on the stable release channel" in raised.value.stderr
         with patch.dict("os.environ", {"RUSTC_BOOTSTRAP": "1"}):
-            with self.assertRaisesRegex(ValueError, "requires RUSTC_BOOTSTRAP to be unset"):
+            with pytest.raises(ValueError, match="requires RUSTC_BOOTSTRAP to be unset"):
                 check_documentation(self.root, "docs-fixture")
-
-
-if __name__ == "__main__":
-    unittest.main()

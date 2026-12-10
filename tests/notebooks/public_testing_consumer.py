@@ -8,7 +8,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import unittest
 import warnings
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -16,22 +15,20 @@ from typing import override
 from unittest.mock import AsyncMock, patch
 
 import psutil
-
-if __package__ in (None, ""):
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+import pytest
 
 from research_repo_tools.notebook_testing import isolated_project
 from research_repo_tools.process import run_command
 from tests.fixtures import directory_alias
 
 
-class TestNotebookProject(unittest.TestCase):
-    @override
-    def setUp(self):
-        self.enterContext(warnings.catch_warnings())
+class TestNotebookProject:
+    @pytest.fixture(autouse=True)
+    def prepare_notebook_project(self, resources):
+        resources.enter_context(warnings.catch_warnings())
         warnings.filterwarnings("error", message="Proactor event loop does not implement add_reader", category=RuntimeWarning)
         self.temporary = tempfile.TemporaryDirectory(prefix="notebook integration 分析 ")
-        self.addCleanup(self.temporary.cleanup)
+        resources.callback(self.temporary.cleanup)
         self.parent = Path(self.temporary.name).resolve()
         self.source = self.parent / "source"
         self.source.mkdir()
@@ -85,43 +82,43 @@ class TestNotebookProject(unittest.TestCase):
             before = dict(os.environ)
             with self.project([self.relative, Path("work/input.bin")]) as project:
                 workspace = project.root.parent
-                self.assertFalse((project.root / "rust-toolchain.toml").exists())
-                self.assertFalse((project.root / ".venv").exists())
+                assert not (project.root / "rust-toolchain.toml").exists()
+                assert not (project.root / ".venv").exists()
                 for name, content in self.metadata.items():
-                    self.assertEqual((project.root / name).read_bytes(), content)
+                    assert (project.root / name).read_bytes() == content
                 socket_directories = set()
                 for _ in range(2):
                     removed = "rrt_test_remove" if os.name == "nt" else "RRT_TEST_REMOVE"
                     result = project.execute(self.relative, cwd=Path("work"), env={removed: None, "RRT_TEST_VALUE": "分析 value"})
-                    self.assertEqual(result.returncode, 0, result.report)
-                    self.assertEqual(json.loads(result.report_path.read_bytes()), result.report)
-                    self.assertEqual(result.report["source_sha256"], hashlib.sha256(original).hexdigest())
-                    self.assertEqual(result.report["lock_sha256"], hashlib.sha256(self.metadata["uv.lock"]).hexdigest())
-                    self.assertTrue(result.notebook_path.is_relative_to(project.artifacts))
+                    assert result.returncode == 0, result.report
+                    assert json.loads(result.report_path.read_bytes()) == result.report
+                    assert result.report["source_sha256"] == hashlib.sha256(original).hexdigest()
+                    assert result.report["lock_sha256"] == hashlib.sha256(self.metadata["uv.lock"]).hexdigest()
+                    assert result.notebook_path.is_relative_to(project.artifacts)
                     output = json.loads(result.notebook_path.read_bytes())["cells"][0]["outputs"][0]["text"]
                     observed = json.loads(output)
                     if os.name == "posix":
-                        self.assertEqual(observed["transport"], "ipc")
+                        assert observed["transport"] == "ipc"
                         socket_dir = Path(observed["address"]).parent
-                        self.assertNotIn(socket_dir, socket_directories)
-                        self.assertFalse(socket_dir.exists(), "kernel socket directory survived execution")
+                        assert socket_dir not in socket_directories
+                        assert not socket_dir.exists(), "kernel socket directory survived execution"
                         socket_directories.add(socket_dir)
-                    self.assertEqual(Path(observed["python"]), Path(sys.executable))
-                    self.assertEqual(Path(observed["cwd"]), project.root / "work")
-                    self.assertEqual(observed["input"], inputs.read_bytes().hex())
-                    self.assertEqual((observed["value"], observed["backend"]), ("分析 value", "Agg"))
-                    self.assertEqual(observed["history"], ":memory:")
-                    self.assertEqual(observed["history_files"], [])
-                    self.assertFalse(psutil.pid_exists(observed["pid"]), "kernel process survived successful execution")
-                    self.assertEqual(list(project.artifacts.glob("research-notebook-*")), [])
-                    self.assertEqual(result.source.read_bytes(), original)
-                self.assertEqual(dict(os.environ), before)
-            self.assertFalse(workspace.exists())
-            self.assertEqual(dict(os.environ), before)
-            with self.assertRaisesRegex(ValueError, "context has ended"):
+                    assert Path(observed["python"]) == Path(sys.executable)
+                    assert Path(observed["cwd"]) == project.root / "work"
+                    assert observed["input"] == inputs.read_bytes().hex()
+                    assert (observed["value"], observed["backend"]) == ("分析 value", "Agg")
+                    assert observed["history"] == ":memory:"
+                    assert observed["history_files"] == []
+                    assert not psutil.pid_exists(observed["pid"]), "kernel process survived successful execution"
+                    assert list(project.artifacts.glob("research-notebook-*")) == []
+                    assert result.source.read_bytes() == original
+                assert dict(os.environ) == before
+            assert not workspace.exists()
+            assert dict(os.environ) == before
+            with pytest.raises(ValueError, match="context has ended"):
                 project.execute(self.relative)
-        self.assertEqual((self.source / self.relative).read_bytes(), original)
-        self.assertEqual({name: (self.source / name).read_bytes() for name in self.metadata}, self.metadata)
+        assert (self.source / self.relative).read_bytes() == original
+        assert {name: (self.source / name).read_bytes() for name in self.metadata} == self.metadata
 
     def test_failed_execution_and_exceptional_cleanup_preserve_parent(self):
         original = self.write_notebook(
@@ -130,24 +127,23 @@ class TestNotebookProject(unittest.TestCase):
         )
         before = dict(os.environ)
         workspace = None
-        with self.assertRaisesRegex(RuntimeError, "test failure"):
+        with pytest.raises(RuntimeError, match="test failure"):
             with self.project() as project:
                 workspace = project.root.parent
                 result = project.execute(self.relative, env={"RRT_TEST_VALUE": "child-only"})
-                self.assertEqual(result.returncode, 1)
-                self.assertEqual(result.report["failed_cell"], {"index": 1, "id": "integration-cell"})
-                self.assertIn("consumer assertion failed", result.report["error"]["message"])
-                self.assertEqual(json.loads(result.report_path.read_bytes()), result.report)
-                self.assertTrue(result.notebook_path.is_file())
-                self.assertFalse(psutil.pid_exists(int((project.root / "kernel.pid").read_bytes())), "kernel process survived cell error")
-                self.assertEqual(list(project.artifacts.glob("research-notebook-*")), [])
+                assert result.returncode == 1
+                assert result.report["failed_cell"] == {"index": 1, "id": "integration-cell"}
+                assert "consumer assertion failed" in result.report["error"]["message"]
+                assert json.loads(result.report_path.read_bytes()) == result.report
+                assert result.notebook_path.is_file()
+                assert not psutil.pid_exists(int((project.root / "kernel.pid").read_bytes())), "kernel process survived cell error"
+                assert list(project.artifacts.glob("research-notebook-*")) == []
                 raise RuntimeError("test failure")
-        self.assertIsNotNone(workspace)
         assert workspace is not None
-        self.assertFalse(workspace.exists())
-        self.assertEqual(dict(os.environ), before)
-        self.assertEqual((self.source / self.relative).read_bytes(), original)
-        self.assertTrue(Path(sys.executable).is_file())
+        assert not workspace.exists()
+        assert dict(os.environ) == before
+        assert (self.source / self.relative).read_bytes() == original
+        assert Path(sys.executable).is_file()
 
     def test_timeout_returns_failed_report(self):
         original = self.write_notebook(
@@ -155,12 +151,12 @@ class TestNotebookProject(unittest.TestCase):
         )
         with self.project() as project:
             result = project.execute(self.relative, timeout=1)
-            self.assertEqual(result.returncode, 1)
-            self.assertEqual(result.report["error"]["type"], "CellTimeoutError")
-            self.assertEqual(result.report["timeout"], 1)
-            self.assertEqual(list(project.artifacts.glob("research-notebook-*")), [])
-            self.assertEqual(result.source.read_bytes(), original)
-            self.assertFalse(psutil.pid_exists(int((project.root / "kernel.pid").read_bytes())), "kernel process survived timeout")
+            assert result.returncode == 1
+            assert result.report["error"]["type"] == "CellTimeoutError"
+            assert result.report["timeout"] == 1
+            assert list(project.artifacts.glob("research-notebook-*")) == []
+            assert result.source.read_bytes() == original
+            assert not psutil.pid_exists(int((project.root / "kernel.pid").read_bytes())), "kernel process survived timeout"
 
     def test_sync_execution_inside_running_loop_preserves_caller_subprocess_support(self):
         original = self.write_notebook("print('fresh kernel inside caller loop')\n")
@@ -169,16 +165,16 @@ class TestNotebookProject(unittest.TestCase):
             loop = asyncio.get_running_loop()
             with self.project() as project:
                 result = project.execute(self.relative)
-                self.assertEqual(result.returncode, 0, result.report)
-                self.assertEqual(result.source.read_bytes(), original)
-                self.assertEqual(list(project.artifacts.glob("research-notebook-*")), [])
-            self.assertIs(asyncio.get_running_loop(), loop)
+                assert result.returncode == 0, result.report
+                assert result.source.read_bytes() == original
+                assert list(project.artifacts.glob("research-notebook-*")) == []
+            assert asyncio.get_running_loop() is loop
             # Windows' default Proactor loop must retain subprocess support;
             # the selector used for Jupyter belongs only to the execution scope.
             process = await asyncio.create_subprocess_exec(sys.executable, "-c", "print('caller loop intact')", stdout=asyncio.subprocess.PIPE)
             stdout, _stderr = await asyncio.wait_for(process.communicate(), timeout=30)
-            self.assertEqual(process.returncode, 0)
-            self.assertEqual(stdout.strip(), b"caller loop intact")
+            assert process.returncode == 0
+            assert stdout.strip() == b"caller loop intact"
 
         with asyncio.Runner(loop_factory=asyncio.EventLoop) as runner:
             runner.run(caller())
@@ -201,16 +197,16 @@ class TestNotebookProject(unittest.TestCase):
         with self.project() as project:
             with patch.object(AsyncKernelManager, "start_kernel", fail_after_start):
                 result = project.execute(self.relative)
-            self.assertEqual(result.returncode, 1)
-            self.assertEqual(result.report["error"]["message"], "failure after native kernel launch")
-            self.assertIsNone(result.report["failed_cell"])
-            self.assertEqual(len(processes), 1)
-            self.assertIsNotNone(processes[0].poll(), "kernel survived partial startup")
-            self.assertFalse(psutil.pid_exists(processes[0].pid))
-            self.assertEqual(list(project.artifacts.glob("research-notebook-*")), [])
-            self.assertEqual(result.source.read_bytes(), original)
+            assert result.returncode == 1
+            assert result.report["error"]["message"] == "failure after native kernel launch"
+            assert result.report["failed_cell"] is None
+            assert len(processes) == 1
+            assert processes[0].poll() is not None, "kernel survived partial startup"
+            assert not psutil.pid_exists(processes[0].pid)
+            assert list(project.artifacts.glob("research-notebook-*")) == []
+            assert result.source.read_bytes() == original
             result = project.execute(self.relative)
-            self.assertEqual(result.returncode, 0, result.report)
+            assert result.returncode == 0, result.report
 
     def test_execution_and_cleanup_errors_are_both_retained_in_the_report(self):
         original = self.write_notebook("print('not executed')\n")
@@ -222,13 +218,13 @@ class TestNotebookProject(unittest.TestCase):
                 patch("nbclient.NotebookClient._async_cleanup_kernel", AsyncMock(side_effect=cleanup)),
             ):
                 result = project.execute(self.relative)
-            self.assertEqual(result.returncode, 1)
-            self.assertEqual(result.report["error"]["type"], "ExceptionGroup")
-            self.assertIn(str(startup), result.report["error"]["message"])
-            self.assertIn(str(cleanup), result.report["error"]["message"])
-            self.assertEqual(json.loads(result.report_path.read_bytes()), result.report)
-            self.assertEqual(result.source.read_bytes(), original)
-            self.assertEqual(list(project.artifacts.glob("research-notebook-*")), [])
+            assert result.returncode == 1
+            assert result.report["error"]["type"] == "ExceptionGroup"
+            assert str(startup) in result.report["error"]["message"]
+            assert str(cleanup) in result.report["error"]["message"]
+            assert json.loads(result.report_path.read_bytes()) == result.report
+            assert result.source.read_bytes() == original
+            assert list(project.artifacts.glob("research-notebook-*")) == []
 
     def test_real_cell_failure_survives_kernel_cleanup_failure(self):
         from nbclient import NotebookClient
@@ -247,14 +243,14 @@ class TestNotebookProject(unittest.TestCase):
         with self.project() as project:
             with patch.object(NotebookClient, "_async_cleanup_kernel", cleanup):
                 result = project.execute(self.relative)
-            self.assertEqual(result.returncode, 1)
-            self.assertEqual(result.report["error"]["type"], "ExceptionGroup")
-            self.assertIn("original cell failure", result.report["error"]["message"])
-            self.assertIn("failure after native kernel cleanup", result.report["error"]["message"])
-            self.assertEqual(cleanups, [True])
-            self.assertEqual(result.report["failed_cell"], {"index": 1, "id": "integration-cell"})
-            self.assertFalse(psutil.pid_exists(int((project.root / "kernel.pid").read_bytes())))
-            self.assertEqual(result.source.read_bytes(), original)
+            assert result.returncode == 1
+            assert result.report["error"]["type"] == "ExceptionGroup"
+            assert "original cell failure" in result.report["error"]["message"]
+            assert "failure after native kernel cleanup" in result.report["error"]["message"]
+            assert cleanups == [True]
+            assert result.report["failed_cell"] == {"index": 1, "id": "integration-cell"}
+            assert not psutil.pid_exists(int((project.root / "kernel.pid").read_bytes()))
+            assert result.source.read_bytes() == original
 
     def test_cancellation_is_not_converted_to_an_ordinary_cleanup_failure(self):
         original = self.write_notebook("print('not executed')\n")
@@ -264,13 +260,13 @@ class TestNotebookProject(unittest.TestCase):
             with (
                 patch("nbclient.NotebookClient.async_execute", AsyncMock(side_effect=cancellation)),
                 patch("nbclient.NotebookClient._async_cleanup_kernel", AsyncMock(side_effect=cleanup)),
-                self.assertRaises(BaseExceptionGroup) as caught,
+                pytest.raises(BaseExceptionGroup) as caught,
             ):
                 project.execute(self.relative)
-            self.assertEqual(caught.exception.exceptions, (cancellation, cleanup))
-            self.assertEqual((project.root / self.relative).read_bytes(), original)
-            self.assertEqual(list(project.artifacts.rglob("*.report.json")), [])
-            self.assertEqual(list(project.artifacts.glob("research-notebook-*")), [])
+            assert caught.value.exceptions == (cancellation, cleanup)
+            assert (project.root / self.relative).read_bytes() == original
+            assert list(project.artifacts.rglob("*.report.json")) == []
+            assert list(project.artifacts.glob("research-notebook-*")) == []
 
     def test_caller_interruption_preserves_worker_cleanup_failure(self):
         original = self.write_notebook("print('not executed')\n")
@@ -297,18 +293,18 @@ class TestNotebookProject(unittest.TestCase):
                 patch("research_repo_tools.notebooks.ThreadPoolExecutor", InterruptedSubmission),
                 patch("nbclient.NotebookClient.async_execute", AsyncMock(side_effect=execute)),
                 patch("nbclient.NotebookClient._async_cleanup_kernel", AsyncMock(side_effect=cleanup)),
-                self.assertRaises(BaseExceptionGroup) as caught,
+                pytest.raises(BaseExceptionGroup) as caught,
             ):
                 project.execute(self.relative)
-            self.assertIs(caught.exception.exceptions[0], interrupted)
-            worker = caught.exception.exceptions[1]
+            assert caught.value.exceptions[0] is interrupted
+            worker = caught.value.exceptions[1]
             assert isinstance(worker, BaseExceptionGroup)
-            self.assertIsInstance(worker.exceptions[0], asyncio.CancelledError)
-            self.assertIs(worker.exceptions[1], cleanup)
-            self.assertTrue(loops[0].is_closed())
-            self.assertFalse(any(thread.name.startswith("notebook-execution") for thread in threading.enumerate()))
-            self.assertEqual((project.root / self.relative).read_bytes(), original)
-            self.assertEqual(list(project.artifacts.rglob("*.report.json")), [])
+            assert isinstance(worker.exceptions[0], asyncio.CancelledError)
+            assert worker.exceptions[1] is cleanup
+            assert loops[0].is_closed()
+            assert not any(thread.name.startswith("notebook-execution") for thread in threading.enumerate())
+            assert (project.root / self.relative).read_bytes() == original
+            assert list(project.artifacts.rglob("*.report.json")) == []
 
     def test_interrupted_submission_cleans_the_real_kernel_and_workspace(self):
         from jupyter_client import AsyncKernelManager
@@ -339,78 +335,78 @@ class TestNotebookProject(unittest.TestCase):
             with (
                 patch.object(AsyncKernelManager, "start_kernel", signal_after_start),
                 patch("research_repo_tools.notebooks.ThreadPoolExecutor", InterruptedSubmission),
-                self.assertRaises(KeyboardInterrupt),
+                pytest.raises(KeyboardInterrupt),
             ):
                 project.execute(self.relative)
-            self.assertEqual(len(processes), 1)
-            self.assertIsNotNone(processes[0].poll(), "kernel survived interrupted submission")
-            self.assertFalse(psutil.pid_exists(processes[0].pid))
-            self.assertFalse((project.root / "completed").exists(), "interrupted notebook ran to completion")
-            self.assertEqual(list(project.artifacts.glob("research-notebook-*")), [])
-            self.assertEqual((project.root / self.relative).read_bytes(), original)
-        self.assertFalse(workspace.exists())
-        self.assertEqual((self.source / self.relative).read_bytes(), original)
+            assert len(processes) == 1
+            assert processes[0].poll() is not None, "kernel survived interrupted submission"
+            assert not psutil.pid_exists(processes[0].pid)
+            assert not (project.root / "completed").exists(), "interrupted notebook ran to completion"
+            assert list(project.artifacts.glob("research-notebook-*")) == []
+            assert (project.root / self.relative).read_bytes() == original
+        assert not workspace.exists()
+        assert (self.source / self.relative).read_bytes() == original
 
-    def test_bad_selection_and_environment_fail_before_creating_a_workspace(self):
+    def test_bad_selection_and_environment_fail_before_creating_a_workspace(self, subtests):
         self.write_notebook("pass\n")
         before = set(self.parent.iterdir())
         for path in (Path("../outside.ipynb"), Path("missing.ipynb"), Path("notebooks"), Path("rust-toolchain.toml"), self.parent / "outside.ipynb"):
-            with self.subTest(path=path), self.assertRaises(ValueError), self.project([path]):
-                self.fail("invalid fixture was yielded")
+            with subtests.test(path=path), pytest.raises(ValueError), self.project([path]):
+                pytest.fail("invalid fixture was yielded")
         with (
-            self.assertRaisesRegex(ValueError, "selected locked environment"),
+            pytest.raises(ValueError, match="selected locked environment"),
             isolated_project(self.source, [self.relative], parent=self.parent, environment=self.parent / "different-environment"),
         ):
-            self.fail("wrong interpreter accepted")
+            pytest.fail("wrong interpreter accepted")
         with (
-            self.assertRaisesRegex(ValueError, "outside the source"),
+            pytest.raises(ValueError, match="outside the source"),
             isolated_project(self.source, [self.relative], parent=self.source, environment=Path(sys.prefix)),
         ):
-            self.fail("source project used for scratch")
-        self.assertEqual(set(self.parent.iterdir()), before)
+            pytest.fail("source project used for scratch")
+        assert set(self.parent.iterdir()) == before
 
-    def test_root_toolchain_case_aliases_are_excluded_without_copying(self):
+    def test_root_toolchain_case_aliases_are_excluded_without_copying(self, subtests):
         original = (self.source / "rust-toolchain.toml").read_bytes()
         for name in ("RUST-TOOLCHAIN.TOML", "Rust-Toolchain.toml"):
-            with self.subTest(name=name):
+            with subtests.test(name=name):
                 path = self.source / name
                 if not path.exists():
                     path.write_bytes(original)
                 before = set(self.parent.iterdir())
-                with self.assertRaisesRegex(ValueError, "exclude toolchain/environment state"), self.project([Path(name)]):
-                    self.fail("case alias of native toolchain was copied")
-                self.assertEqual(path.read_bytes(), original)
-                self.assertEqual((self.source / "rust-toolchain.toml").read_bytes(), original)
-                self.assertEqual(set(self.parent.iterdir()), before)
+                with pytest.raises(ValueError, match="exclude toolchain/environment state"), self.project([Path(name)]):
+                    pytest.fail("case alias of native toolchain was copied")
+                assert path.read_bytes() == original
+                assert (self.source / "rust-toolchain.toml").read_bytes() == original
+                assert set(self.parent.iterdir()) == before
 
-    def test_parent_aliases_cannot_enter_source_or_borrowed_environment(self):
+    def test_parent_aliases_cannot_enter_source_or_borrowed_environment(self, subtests):
         original = self.write_notebook("pass\n")
         environment = Path(sys.prefix).resolve()
         for root, alias in ((self.source, self.parent / "SOURCE"), (environment, self.parent / "borrowed environment alias")):
-            with self.subTest(root=root), directory_alias(root, alias):
+            with subtests.test(root=root), directory_alias(root, alias):
                 before = set(alias.iterdir())
                 with (
-                    self.assertRaisesRegex(ValueError, "outside the source project and borrowed environment"),
+                    pytest.raises(ValueError, match="outside the source project and borrowed environment"),
                     isolated_project(self.source, [self.relative], parent=alias, environment=environment),
                 ):
-                    self.fail("an aliased source or environment parent was accepted")
-                self.assertEqual(set(alias.iterdir()), before)
-                self.assertEqual((self.source / self.relative).read_bytes(), original)
+                    pytest.fail("an aliased source or environment parent was accepted")
+                assert set(alias.iterdir()) == before
+                assert (self.source / self.relative).read_bytes() == original
 
-    def test_execution_rejects_escaping_paths_bad_env_and_wrong_python(self):
+    def test_execution_rejects_escaping_paths_bad_env_and_wrong_python(self, subtests):
         self.write_notebook("pass\n")
         before = dict(os.environ)
         with self.project() as project:
             for options in ({"cwd": Path("..")}, {"cwd": self.source}, {"env": {"BAD=NAME": "value"}}, {"timeout": False}):
-                with self.subTest(options=options), self.assertRaises(ValueError):
+                with subtests.test(options=options), pytest.raises(ValueError):
                     project.execute(self.relative, **options)
-            with self.assertRaises(ValueError):
+            with pytest.raises(ValueError):
                 project.execute(self.source / self.relative)
             (project.root / ".python-version").write_bytes(b"3.99\n")
-            with self.assertRaisesRegex(ValueError, "declared Python version"):
+            with pytest.raises(ValueError, match="declared Python version"):
                 project.execute(self.relative)
-            self.assertEqual(list(project.artifacts.iterdir()), [])
-        self.assertEqual(dict(os.environ), before)
+            assert list(project.artifacts.iterdir()) == []
+        assert dict(os.environ) == before
 
     def test_links_cannot_redirect_copies_execution_or_artifacts(self):
         self.write_notebook("pass\n")
@@ -422,26 +418,22 @@ class TestNotebookProject(unittest.TestCase):
         def link(path):
             if os.name == "nt":
                 subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(path), str(external)], check=True, capture_output=True, timeout=30)
-                self.assertTrue(path.is_junction())
+                assert path.is_junction()
             else:
                 path.symlink_to(external, target_is_directory=True)
-                self.assertTrue(path.is_symlink())
-            self.assertEqual(path.resolve(), external)
+                assert path.is_symlink()
+            assert path.resolve() == external
 
         link(self.source / "linked")
-        with self.assertRaisesRegex(ValueError, "contain links"), self.project([Path("linked/sentinel")]):
-            self.fail("linked input accepted")
+        with pytest.raises(ValueError, match="contain links"), self.project([Path("linked/sentinel")]):
+            pytest.fail("linked input accepted")
         with self.project() as project:
             link(project.root / "linked")
-            with self.assertRaisesRegex(ValueError, "contain links"):
+            with pytest.raises(ValueError, match="contain links"):
                 project.execute(self.relative, cwd=Path("linked"))
             project.artifacts.rmdir()
             link(project.artifacts)
-            with self.assertRaisesRegex(ValueError, "replaced with links"):
+            with pytest.raises(ValueError, match="replaced with links"):
                 project.execute(self.relative)
-        self.assertEqual(sentinel.read_bytes(), b"untouched\r\n")
-        self.assertEqual(set(external.iterdir()), {sentinel})
-
-
-if __name__ == "__main__":
-    unittest.main()
+        assert sentinel.read_bytes() == b"untouched\r\n"
+        assert set(external.iterdir()) == {sentinel}

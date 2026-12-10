@@ -8,7 +8,6 @@ import pytest
 from research_repo_tools.calibration import _environment
 from research_repo_tools.calibration_cargo import Cargo
 from research_repo_tools.calibration_series import Series
-from tests.performance.public_calibration_consumer import TestCalibration as TestCalibration
 
 
 def test_cargo_environment_preserves_msvc_discovery_and_isolates_build_storage(monkeypatch):

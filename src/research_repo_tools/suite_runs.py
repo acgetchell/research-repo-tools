@@ -23,6 +23,7 @@ from research_repo_tools.criterion import Comparison, Statistic, Unit, _format_e
 from research_repo_tools.evidence import Evidence, Provenance, _load_json, _object, _string, compare_provenance, deterministic_json, fingerprint_files
 from research_repo_tools.host_metadata import parse_host
 from research_repo_tools.measurement import _strings
+from research_repo_tools.publication import GlobCheck, _inventory, _path
 from research_repo_tools.release_pairs import FirstRelease, ReleasePair
 from research_repo_tools.source_exports import validate_source_record
 from research_repo_tools.suite_measurement import AcquisitionSuite, SuiteMeasurementPlan, _comparison_fields, parse_suite_plan
@@ -475,9 +476,8 @@ def render_suite_run(evidence: Evidence, *, title: str, links: str, identity: st
     return ("\n".join(lines) + "\n").encode("utf-8")
 
 
-def publication_inputs(root: Path, evidence: Evidence):
+def publication_inputs(root: Path, evidence: Evidence) -> tuple[dict[str, bytes], list[GlobCheck]]:
     """Capture current declared scientific inputs for ordinary publication checks."""
-    from research_repo_tools.publication import GlobCheck, _inventory, _path
 
     run = parse_suite_run(evidence)
     inputs: dict[str, bytes] = {}

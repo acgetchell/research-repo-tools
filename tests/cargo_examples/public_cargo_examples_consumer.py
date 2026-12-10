@@ -1,26 +1,21 @@
 """Public Cargo/process contracts, also executed from wheel and sdist installs."""
 
 import os
-import runpy
 import subprocess
 import sys
 import tempfile
 import threading
-import unittest
 from pathlib import Path
-from typing import override
 from unittest.mock import patch
+
+import pytest
 
 from research_repo_tools.cargo_examples import discover_examples, run_examples
 from research_repo_tools.process import run_command
-
-_SUPPORT = Path(__file__).resolve().with_name("fixture_environment.py")
-if not _SUPPORT.is_file():
-    _SUPPORT = Path(__file__).resolve().parents[1] / "fixture_environment.py"
-cargo_environment = runpy.run_path(str(_SUPPORT))["cargo_environment"]
+from tests.fixture_environment import cargo_environment
 
 
-class TestLiveProcess(unittest.TestCase):
+class TestLiveProcess:
     def probe(self, body: str, *, stdin: bytes | None = None) -> subprocess.CompletedProcess[bytes]:
         return subprocess.run([sys.executable, "-I", "-X", "utf8", "-c", body], input=stdin, capture_output=True, timeout=20, check=False)
 
@@ -38,22 +33,22 @@ class TestLiveProcess(unittest.TestCase):
             "assert command.returncode != 0, 'timed-out command completed normally'\n"
         )
 
-    def test_inherited_and_asserted_streams_preserve_exact_bytes_and_stdin(self) -> None:
+    def test_inherited_and_asserted_streams_preserve_exact_bytes_and_stdin(self, subtests) -> None:
         payload = b"caf\xc3\xa9\r\nline\n\xff"
         child = "import sys; data=sys.stdin.buffer.read(); sys.stdout.buffer.write(data); sys.stderr.buffer.write(b'err\\xff\\r\\n')"
         for markers in ((), (b"\xc3\xa9\r\nline",)):
-            with self.subTest(markers=markers):
+            with subtests.test(markers=markers):
                 result = self.probe(
                     "import sys\nfrom research_repo_tools.process import run_command_live\n"
                     f"r=run_command_live(sys.executable, ['-I','-X','utf8','-c',{child!r}], stdout_markers={markers!r})\n"
                     "assert r.returncode == 0 and r.stdout is None and r.stderr is None\n",
                     stdin=payload,
                 )
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stdout, payload)
-                self.assertEqual(result.stderr, b"err\xff\r\n")
+                assert result.returncode == 0, result.stderr
+                assert result.stdout == payload
+                assert result.stderr == b"err\xff\r\n"
 
-    def assert_live_output(self, stream: str) -> None:
+    def assert_live_output(self, subtests, stream: str) -> None:
         # A handshake proves liveness without guessing how quickly a host starts
         # Python. The child cannot finish until the observer receives the selected stream.
         with tempfile.TemporaryDirectory() as temporary:
@@ -64,7 +59,7 @@ class TestLiveProcess(unittest.TestCase):
                 f"while not pathlib.Path(sys.argv[1]).exists(): time.sleep(0.01)\nprint('finished',file=sys.{stream},flush=True)\n"
             )
             for markers in ((), (b"visible", b"finished")):
-                with self.subTest(markers=markers):
+                with subtests.test(markers=markers):
                     release.unlink(missing_ok=True)
                     body = (
                         "import sys\nfrom research_repo_tools.process import run_command_live\n"
@@ -83,24 +78,24 @@ class TestLiveProcess(unittest.TestCase):
                         reader = threading.Thread(target=read_line)
                         reader.start()
                         try:
-                            self.assertTrue(ready.wait(12), f"no {stream} before child deadline")
-                            self.assertEqual(observed, [b"visible\r\n" if os.name == "nt" else b"visible\n"])
-                            self.assertIsNone(runner.poll())
+                            assert ready.wait(12), f"no {stream} before child deadline"
+                            assert observed == [b"visible\r\n" if os.name == "nt" else b"visible\n"]
+                            assert runner.poll() is None
                             release.touch()
                             stdout, stderr = runner.communicate(timeout=12)
-                            self.assertEqual(runner.returncode, 0, stderr)
-                            self.assertIn(b"finished", stdout if stream == "stdout" else stderr)
+                            assert runner.returncode == 0, stderr
+                            assert b"finished" in (stdout if stream == "stdout" else stderr)
                         finally:
                             if runner.poll() is None:
                                 runner.kill()
                             runner.wait(timeout=5)
                             reader.join(timeout=5)
 
-    def test_live_output_arrives_before_child_can_finish(self) -> None:
-        self.assert_live_output("stdout")
+    def test_live_output_arrives_before_child_can_finish(self, subtests) -> None:
+        self.assert_live_output(subtests, "stdout")
 
-    def test_stderr_arrives_before_child_can_finish(self) -> None:
-        self.assert_live_output("stderr")
+    def test_stderr_arrives_before_child_can_finish(self, subtests) -> None:
+        self.assert_live_output(subtests, "stderr")
 
     def test_markers_span_chunks_without_rewriting_output(self) -> None:
         payload = b"x" * 65534 + b"boundary\r\n" + b"y" * 65540
@@ -110,12 +105,12 @@ class TestLiveProcess(unittest.TestCase):
             "import sys\nfrom research_repo_tools.process import run_command_live\n"
             f"run_command_live(sys.executable,['-I','-c',{child!r}],stdout_markers=(b'boundary\\r\\n',))"
         )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, payload)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == payload
 
-    def test_failure_precedes_missing_markers_and_preserves_status(self) -> None:
+    def test_failure_precedes_missing_markers_and_preserves_status(self, subtests) -> None:
         for check in (True, False):
-            with self.subTest(check=check):
+            with subtests.test(check=check):
                 result = self.probe(
                     "import subprocess,sys\nfrom research_repo_tools.process import run_command_live\n"
                     "try:\n"
@@ -128,13 +123,13 @@ class TestLiveProcess(unittest.TestCase):
                     " assert e.returncode == 19 and e.stdout is None and e.stderr is None\n"
                     " assert e.cmd[0] == sys.executable\n"
                 )
-                self.assertEqual(result.returncode, 0, result.stderr)
+                assert result.returncode == 0, result.stderr
         result = self.probe(
             "import sys\nfrom research_repo_tools.process import run_command_live\n"
             "run_command_live(sys.executable,['-I','-c',\"print('stderr only',file=__import__('sys').stderr)\"],stdout_markers=(b'stderr only',))"
         )
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn(b"missing expected stdout markers", result.stderr)
+        assert result.returncode != 0
+        assert b"missing expected stdout markers" in result.stderr
 
     def assert_timeout_cleanup(self, stream: str) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -149,9 +144,9 @@ class TestLiveProcess(unittest.TestCase):
                 "else: raise AssertionError('timeout was lost')\n"
             )
             result = self.timeout_probe(body, root / "survived")
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertEqual(list(root.iterdir()), [])
-            self.assertFalse((root / "survived").exists())
+            assert result.returncode == 0, result.stdout + result.stderr
+            assert list(root.iterdir()) == []
+            assert not (root / "survived").exists()
 
     def test_timeout_reaps_child_and_cleans_spool(self) -> None:
         self.assert_timeout_cleanup("stdout")
@@ -167,7 +162,7 @@ class TestLiveProcess(unittest.TestCase):
             " except TypeError: pass\n"
             " else: raise AssertionError('invalid markers accepted')\n"
         )
-        self.assertEqual(result.returncode, 0, result.stderr)
+        assert result.returncode == 0, result.stderr
 
     def assert_probe_deadline(self, body: str, failure: str) -> None:
         with subprocess.Popen([sys.executable, "-I", "-c", body], stdout=subprocess.PIPE, stderr=subprocess.PIPE) as runner:
@@ -177,9 +172,9 @@ class TestLiveProcess(unittest.TestCase):
             except subprocess.TimeoutExpired:
                 # Drain before reporting failure so the command and child can exit.
                 runner.communicate(timeout=10)
-                self.fail(failure)
+                pytest.fail(failure)
             stdout, stderr = runner.communicate(timeout=5)
-            self.assertEqual(runner.returncode, 0, (stdout[-2000:], stderr[-2000:]))
+            assert runner.returncode == 0, (stdout[-2000:], stderr[-2000:])
 
     def assert_backpressure_deadline(self, stream: str) -> None:
         child = f"import sys,time;sys.{stream}.buffer.write(b'x'*1000000);sys.{stream}.flush();time.sleep(30)"
@@ -222,7 +217,7 @@ class TestLiveProcess(unittest.TestCase):
     def test_pending_caller_stderr_cannot_block_the_deadline(self) -> None:
         self.assert_buffered_caller_deadline("stderr")
 
-    def assert_descendant_cleanup(self, stream: str) -> None:
+    def assert_descendant_cleanup(self, subtests, stream: str) -> None:
         other_stream = "stderr" if stream == "stdout" else "stdout"
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -237,7 +232,7 @@ class TestLiveProcess(unittest.TestCase):
                 f"pathlib.Path({str(closed)!r}).touch()\n"
             )
             for mode in ("success", "failure", "timeout"):
-                with self.subTest(mode=mode):
+                with subtests.test(mode=mode):
                     for signal in (ready, release, closed):
                         signal.unlink(missing_ok=True)
                     child = (
@@ -270,13 +265,13 @@ class TestLiveProcess(unittest.TestCase):
                         f" while any(pathlib.Path({str(spools)!r}).iterdir()) and time.monotonic()<deadline: time.sleep(0.01)\n"
                     )
                     result = self.probe(body)
-                    self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
-                    self.assertEqual(list(spools.iterdir()), [])
+                    assert result.returncode == 0, (result.stdout, result.stderr)
+                    assert list(spools.iterdir()) == []
 
-    def test_descendant_stdout_handle_preserves_result_and_eventual_cleanup(self) -> None:
-        self.assert_descendant_cleanup("stdout")
+    def test_descendant_stdout_handle_preserves_result_and_eventual_cleanup(self, subtests) -> None:
+        self.assert_descendant_cleanup(subtests, "stdout")
 
-    def test_separate_stream_markers_large_chunks_and_exact_bytes(self) -> None:
+    def test_separate_stream_markers_large_chunks_and_exact_bytes(self, subtests) -> None:
         child = "import sys;sys.stdout.buffer.write(b'out\\xff\\r\\n');sys.stderr.buffer.write(b'x'*65534+b'boundary\\r\\n'+b'y'*1000000)"
         payload = b"x" * 65534 + b"boundary\r\n" + b"y" * 1000000
         for stdout, stderr, success in (
@@ -286,13 +281,13 @@ class TestLiveProcess(unittest.TestCase):
             ((), (b"out",), False),
             ((), (b"absent",), False),
         ):
-            with self.subTest(stdout=stdout, stderr=stderr):
+            with subtests.test(stdout=stdout, stderr=stderr):
                 result = self.probe(
                     "import sys\nfrom research_repo_tools.process import run_command_live\n"
                     + f"run_command_live(sys.executable,['-I','-c',{child!r}],stdout_markers={stdout!r},stderr_markers={stderr!r})"
                 )
-                self.assertEqual(result.returncode == 0, success, result.stderr[-2000:])
-                self.assertEqual(result.stdout, b"out\xff\r\n")
+                assert (result.returncode == 0) == success, result.stderr[-2000:]
+                assert result.stdout == b"out\xff\r\n"
                 matches = result.stderr == payload if success else result.stderr.startswith(payload)
                 detail = ""
                 if not matches:
@@ -304,9 +299,9 @@ class TestLiveProcess(unittest.TestCase):
                         f"stderr differs at byte {offset}; returncode={result.returncode}; expected payload bytes={len(payload)}; actual bytes={len(result.stderr)}; "
                         f"prefix={result.stderr[:128]!r}; near mismatch={result.stderr[max(0, offset - 16) : offset + 32]!r}; suffix={result.stderr[-1024:]!r}"
                     )
-                self.assertTrue(matches, detail)
+                assert matches, detail
                 if not success:
-                    self.assertIn(b"missing expected", result.stderr)
+                    assert b"missing expected" in result.stderr
 
     def test_stderr_failure_precedence_and_invalid_options(self) -> None:
         for check in (True, False):
@@ -318,7 +313,7 @@ class TestLiveProcess(unittest.TestCase):
                 "except subprocess.CalledProcessError as e:\n"
                 f" assert {check!r} and e.returncode == 19 and e.stderr is None\n"
             )
-            self.assertEqual(result.returncode, 0, result.stderr)
+            assert result.returncode == 0, result.stderr
         result = self.probe(
             "from research_repo_tools.process import run_command_live\n"
             "for markers in (b'raw', 'text', [b''], [1]):\n"
@@ -326,17 +321,17 @@ class TestLiveProcess(unittest.TestCase):
             " except TypeError: pass\n"
             " else: raise AssertionError('invalid markers accepted')\n"
         )
-        self.assertEqual(result.returncode, 0, result.stderr)
+        assert result.returncode == 0, result.stderr
 
-    def test_descendant_stderr_handle_preserves_result_and_eventual_cleanup(self) -> None:
-        self.assert_descendant_cleanup("stderr")
+    def test_descendant_stderr_handle_preserves_result_and_eventual_cleanup(self, subtests) -> None:
+        self.assert_descendant_cleanup(subtests, "stderr")
 
 
-class TestNativeCargo(unittest.TestCase):
-    @override
-    def setUp(self) -> None:
+class TestNativeCargo:
+    @pytest.fixture(autouse=True)
+    def prepare_native_cargo(self, resources) -> None:
         temporary = tempfile.TemporaryDirectory(prefix="cargo-examples-")
-        self.addCleanup(temporary.cleanup)
+        resources.callback(temporary.cleanup)
         self.root = Path(temporary.name).resolve() / "consumer café"
         self.root.mkdir()
         self.write(
@@ -369,7 +364,7 @@ class TestNativeCargo(unittest.TestCase):
             'fn main() { assert!(!cfg!(feature="ordinary")); assert!(cfg!(feature="gated")); std::fs::write("gated-ran","yes").unwrap(); println!("gated"); }',
         )
         # The fixture owns its Cargo configuration and has no registry dependencies.
-        self.enterContext(patch.dict(os.environ, cargo_environment(self.root.parent / "cargo-home"), clear=True))
+        resources.enter_context(patch.dict(os.environ, cargo_environment(self.root.parent / "cargo-home"), clear=True))
         run_command("cargo", ["generate-lockfile", "--offline"], cwd=self.root)
 
     def write(self, name: str, text: str) -> None:
@@ -385,11 +380,11 @@ class TestNativeCargo(unittest.TestCase):
 
     def test_native_discovery_feature_builds_and_actual_artifact_paths(self) -> None:
         examples = discover_examples(self.root)
-        self.assertEqual([item.name for item in examples], ["diagnostics", "flat", "gated", "nested"])
+        assert [item.name for item in examples] == ["diagnostics", "flat", "gated", "nested"]
         by_name = {item.name: item for item in examples}
-        self.assertEqual(by_name["nested"].source, self.root / "examples/nested/main.rs")
-        self.assertEqual(by_name["diagnostics"].source, self.root / "programs/diagnostics.rs")
-        self.assertEqual(by_name["gated"].required_features, ("gated",))
+        assert by_name["nested"].source == self.root / "examples/nested/main.rs"
+        assert by_name["diagnostics"].source == self.root / "programs/diagnostics.rs"
+        assert by_name["gated"].required_features == ("gated",)
         self.write(
             "examples.toml",
             'schema=1\nprofile="dev"\n[examples.flat]\nargs=["a b; $(literal)", "", "café"]\nexpect=["ordinary café"]\n'
@@ -398,17 +393,17 @@ class TestNativeCargo(unittest.TestCase):
             '[examples.gated]\nfeatures=["gated"]\nno-default-features=true\nexpect=["gated"]\n',
         )
         builds = self.run_and_capture_builds()
-        self.assertEqual(len(builds), 3)
-        self.assertEqual(sum("--examples" in command for command in builds), 1)
-        self.assertNotIn("--features", builds[0])
-        self.assertEqual((self.root / "flat-ran").read_text(encoding="utf-8"), "a b; $(literal)||café")
-        self.assertEqual((self.root / "diagnostics-ran").read_text(encoding="utf-8"), "real diagnostics")
-        self.assertTrue((self.root / "nested-ran").is_file())
-        self.assertTrue((self.root / "gated-ran").is_file())
-        self.assertTrue((self.root / "custom target").is_dir())
-        self.assertFalse((self.root / "target").exists())
+        assert len(builds) == 3
+        assert sum("--examples" in command for command in builds) == 1
+        assert "--features" not in builds[0]
+        assert (self.root / "flat-ran").read_text(encoding="utf-8") == "a b; $(literal)||café"
+        assert (self.root / "diagnostics-ran").read_text(encoding="utf-8") == "real diagnostics"
+        assert (self.root / "nested-ran").is_file()
+        assert (self.root / "gated-ran").is_file()
+        assert (self.root / "custom target").is_dir()
+        assert not (self.root / "target").exists()
 
-    def test_cli_exit_timeout_and_assertion_failures_remain_failures(self) -> None:
+    def test_cli_exit_timeout_and_assertion_failures_remain_failures(self, subtests) -> None:
         # CLI probes include cold Cargo builds; their five-minute watchdog is
         # separate from the one-second example timeout exercised below.
         for policy, message in (
@@ -416,7 +411,7 @@ class TestNativeCargo(unittest.TestCase):
             ('args=["wait"]\ntimeout=1', "timed out"),
             ('expect=["consumer-owned missing assertion"]', "missing expected stdout markers"),
         ):
-            with self.subTest(policy=policy):
+            with subtests.test(policy=policy):
                 self.write("examples.toml", 'schema=1\nprofile="dev"\ninclude=["flat","nested"]\n[examples.flat]\n' + policy + "\n")
                 result = run_command(
                     sys.executable,
@@ -425,12 +420,12 @@ class TestNativeCargo(unittest.TestCase):
                     check=False,
                     timeout=300,
                 )
-                self.assertEqual(result.returncode, 1, result.stderr)
-                self.assertIn(message, result.stderr)
-                self.assertNotIn("Traceback", result.stderr)
-                self.assertFalse((self.root / "nested-ran").exists())
+                assert result.returncode == 1, result.stderr
+                assert message in result.stderr
+                assert "Traceback" not in result.stderr
+                assert not (self.root / "nested-ran").exists()
 
-    def test_real_cargo_stderr_contract_and_failures(self) -> None:
+    def test_real_cargo_stderr_contract_and_failures(self, subtests) -> None:
         self.write(
             "examples/logger.rs",
             "use std::io::Write; fn main() { let args: Vec<String> = std::env::args().skip(1).collect(); "
@@ -450,7 +445,7 @@ class TestNativeCargo(unittest.TestCase):
             ('expect-stderr=["absent"]\nargs=["fail"]', "exit status 23"),
             ('expect-stderr=["absent"]\nargs=["wait"]\ntimeout=1', "timed out"),
         ):
-            with self.subTest(policy=policy):
+            with subtests.test(policy=policy):
                 self.write("examples.toml", 'schema=1\nprofile="dev"\ninclude=["logger","nested"]\n[examples.logger]\n' + policy + "\n")
                 result = run_command(
                     sys.executable,
@@ -459,15 +454,15 @@ class TestNativeCargo(unittest.TestCase):
                     timeout=300,
                     check=False,
                 )
-                self.assertEqual(result.returncode, 0 if expected is None else 1, result.stderr[-2000:])
+                assert result.returncode == (0 if expected is None else 1), result.stderr[-2000:]
                 if expected is None:
-                    self.assertEqual((self.root / "received").read_text(encoding="utf-8"), "a b; $(literal)||café")
-                    self.assertIn("x" * 65534 + "marker\r\n" + "y" * 1000000, result.stderr)
+                    assert (self.root / "received").read_text(encoding="utf-8") == "a b; $(literal)||café"
+                    assert "x" * 65534 + "marker\r\n" + "y" * 1000000 in result.stderr
                     (self.root / "nested-ran").unlink()
                 else:
-                    self.assertIn(expected, result.stderr)
-                    self.assertFalse((self.root / "nested-ran").exists())
-        self.assertFalse((self.root / "survived").exists())
+                    assert expected in result.stderr
+                    assert not (self.root / "nested-ran").exists()
+        assert not (self.root / "survived").exists()
 
     def test_feature_only_selection_omits_ordinary_build_and_excluded_targets(self) -> None:
         self.write(
@@ -476,19 +471,15 @@ class TestNativeCargo(unittest.TestCase):
             '[examples.gated]\nfeatures=["gated"]\nno-default-features=true\nexpect=["gated"]\n',
         )
         builds = self.run_and_capture_builds()
-        self.assertEqual(len(builds), 1)
-        self.assertNotIn("--examples", builds[0])
-        self.assertEqual(builds[0][builds[0].index("--example") + 1], "gated")
-        self.assertTrue((self.root / "gated-ran").is_file())
+        assert len(builds) == 1
+        assert "--examples" not in builds[0]
+        assert builds[0][builds[0].index("--example") + 1] == "gated"
+        assert (self.root / "gated-ran").is_file()
         for name in ("flat", "nested", "diagnostics"):
-            self.assertFalse((self.root / f"{name}-ran").exists())
+            assert not (self.root / f"{name}-ran").exists()
 
     def test_missing_required_feature_artifact_fails_before_execution(self) -> None:
         self.write("examples.toml", 'schema=1\nprofile="dev"\ninclude=["flat","gated"]\n')
-        with self.assertRaisesRegex(ValueError, "omitted executable.*gated"):
+        with pytest.raises(ValueError, match="omitted executable.*gated"):
             run_examples(self.root, "examples.toml")
-        self.assertFalse((self.root / "flat-ran").exists())
-
-
-if __name__ == "__main__":
-    unittest.main()
+        assert not (self.root / "flat-ran").exists()

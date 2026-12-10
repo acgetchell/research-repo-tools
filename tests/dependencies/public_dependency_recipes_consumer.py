@@ -6,18 +6,14 @@ import shlex
 import subprocess
 import sys
 import tempfile
-import unittest
 from pathlib import Path
-
-if __package__ in (None, ""):
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from research_repo_tools.changelog import template
 from research_repo_tools.process import resolve_executable
 from tests.fixture_environment import justfile_with_uv_launcher
 
 
-class TestDependencyRecipes(unittest.TestCase):
+class TestDependencyRecipes:
     def test_windows_launcher_paths_remain_shell_arguments_in_the_packaged_template(self):
         python = r"C:\Users\Runner\tool space\python.exe"
         launcher = r"C:\Users\Runner\café examples\template launcher.py"
@@ -30,14 +26,14 @@ class TestDependencyRecipes(unittest.TestCase):
             timeout=30,
         )
         update, *_, status = (shlex.split(line) for line in result.stderr.splitlines())
-        self.assertEqual(update[:6], [python, "-I", "-X", "utf8", launcher, "run"])
-        self.assertEqual(status[:2], ["just", "--justfile"])
-        self.assertEqual(status[3:5], ["release-run", "--exec-uv"])
+        assert update[:6] == [python, "-I", "-X", "utf8", launcher, "run"]
+        assert status[:2] == ["just", "--justfile"]
+        assert status[3:5] == ["release-run", "--exec-uv"]
         value = status[5]
-        self.assertTrue(Path(value).is_absolute())
-        self.assertEqual(Path(value).parent.name, ".controllers")
-        self.assertEqual(status[6:11], ["run", "--locked", "--active", "--only-group", "tooling"])
-        self.assertEqual(status[-4:], ["release", "workflow", "status", "$@"])
+        assert Path(value).is_absolute()
+        assert Path(value).parent.name == ".controllers"
+        assert status[6:11] == ["run", "--locked", "--active", "--only-group", "tooling"]
+        assert status[-4:] == ["release", "workflow", "status", "$@"]
 
         # Run the controller with a probe in place of the selected uv to observe its actual environment and argv.
         with tempfile.TemporaryDirectory(prefix="controller quoting ") as directory:
@@ -56,9 +52,9 @@ class TestDependencyRecipes(unittest.TestCase):
                 check=True,
                 timeout=30,
             )
-            self.assertEqual(json.loads(result.stdout), [value, python, launcher, ""])
+            assert json.loads(result.stdout) == [value, python, launcher, ""]
 
-    def test_audit_security_and_updates_preserve_explicit_scope_and_failure_status(self):
+    def test_audit_security_and_updates_preserve_explicit_scope_and_failure_status(self, subtests):
         with tempfile.TemporaryDirectory(prefix="audit recipes café ") as directory:
             root = Path(directory).resolve()
             recorder = root / "record commands.py"
@@ -88,7 +84,7 @@ class TestDependencyRecipes(unittest.TestCase):
             (root / "justfile").write_text(justfile_with_uv_launcher(source, sys.executable, str(recorder)), encoding="utf-8", newline="\n")
             for recipe in ("audit", "security", "update-dependencies", "update", "update-tools"):
                 for failure in (0, 1, 23, 124):
-                    with self.subTest(recipe=recipe, failure=failure):
+                    with subtests.test(recipe=recipe, failure=failure):
                         (root / "calls.jsonl").unlink(missing_ok=True)
                         env = os.environ | {"TEST_LOCKS": json.dumps(locks), "TEST_AUDIT_FAILURE": str(failure)}
                         if recipe in {"update", "update-dependencies"}:
@@ -102,15 +98,15 @@ class TestDependencyRecipes(unittest.TestCase):
                             check=False,
                             timeout=30,
                         )
-                        self.assertEqual(result.returncode, 0 if recipe == "update-tools" else failure, result.stderr)
+                        assert result.returncode == (0 if recipe == "update-tools" else failure), result.stderr
                         calls = [json.loads(line) for line in (root / "calls.jsonl").read_text(encoding="utf-8").splitlines()]
                         audits = [call for call in calls if "osv" in call]
-                        self.assertEqual(len(audits), 0 if recipe == "update-tools" else 1)
+                        assert len(audits) == (0 if recipe == "update-tools" else 1)
                         if recipe in {"update", "update-dependencies"}:
-                            self.assertIs(calls[-1], audits[0])
-                            self.assertEqual(sum("update-python" in call for call in calls), 1)
-                            self.assertEqual(sum("update-uv" in call for call in calls), int(recipe == "update"))
-                        self.assertEqual(any("secrets" in call for call in calls), recipe == "security" and failure == 0)
+                            assert calls[-1] is audits[0]
+                            assert sum("update-python" in call for call in calls) == 1
+                            assert sum("update-uv" in call for call in calls) == int(recipe == "update")
+                        assert any("secrets" in call for call in calls) == (recipe == "security" and failure == 0)
 
             (root / "calls.jsonl").unlink()
             for name in locks:
@@ -124,31 +120,24 @@ class TestDependencyRecipes(unittest.TestCase):
                 check=False,
                 timeout=30,
             )
-            self.assertEqual(result.returncode, 0, result.stderr)
+            assert result.returncode == 0, result.stderr
             calls = [json.loads(line) for line in (root / "calls.jsonl").read_text(encoding="utf-8").splitlines()]
             update = [call for call in calls if "update-python" in call]
             audits = [call for call in calls if "osv" in call]
-            self.assertEqual(len(audits), 1)
-            self.assertIs(calls[-1], audits[0])
-            self.assertEqual(
-                update,
+            assert len(audits) == 1
+            assert calls[-1] is audits[0]
+            assert update == [
                 [
-                    [
-                        "run",
-                        "--isolated",
-                        "--locked",
-                        "--only-group",
-                        "tooling",
-                        "research-repo-tools",
-                        "deps",
-                        "update-python",
-                        "--all-projects",
-                        "--adopt-supplier",
-                        "tooling",
-                    ]
-                ],
-            )
-
-
-if __name__ == "__main__":
-    unittest.main()
+                    "run",
+                    "--isolated",
+                    "--locked",
+                    "--only-group",
+                    "tooling",
+                    "research-repo-tools",
+                    "deps",
+                    "update-python",
+                    "--all-projects",
+                    "--adopt-supplier",
+                    "tooling",
+                ]
+            ]

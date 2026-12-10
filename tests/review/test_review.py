@@ -150,19 +150,21 @@ def test_real_child_inherits_streams_and_has_no_default_timeout(
 ) -> None:
     script = root / "fake_coderabbit.py"
     script.write_text(
-        'import sys, time\nprint(\'{"type":"status","message":"progress"}\', flush=True)\ntime.sleep(0.1)\nprint(\'service unavailable\', file=sys.stderr)\nsys.exit(9)\n',
+        'import sys\nprint(\'{"type":"status","message":"progress"}\', flush=True)\nprint(\'service unavailable\', file=sys.stderr)\nsys.exit(9)\n',
         newline="\n",
     )
-    monkeypatch.setattr(process, "DEFAULT_COMMAND_TIMEOUT_SECONDS", 0.001)
 
     def child(command: Path, args: list[str], *, cwd: Path, env: Mapping[str, str], output: Callable[[bytes], None], timeout: float | None) -> ProviderResult:
+        assert timeout is None
         return stream_review(Path(sys.executable), [str(script), *args], cwd=cwd, env=env, output=output, timeout=timeout)
 
     monkeypatch.setattr(review, "stream_review", child)
     assert cli.main(["--root", str(root), "review", "uncommitted"]) == 9
     output = capfd.readouterr()
     assert "progress" in output.out
+    assert "progress" not in output.err
     assert "service unavailable" in output.err
+    assert "service unavailable" not in output.out
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX executable stub; CLI behavior is tested on all platforms")

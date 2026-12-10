@@ -11,12 +11,12 @@ import subprocess
 import sys
 import tempfile
 import tomllib
-import unittest
+from collections import Counter
 from dataclasses import replace
 from pathlib import Path
-from typing import override
 from unittest.mock import patch
 
+import pytest
 import yaml
 
 from research_repo_tools import changelog, cli, config, prebuilt_tools, python_tools, registry, toolchain, toolchain_config
@@ -137,14 +137,14 @@ def catalog(root):
     (root / "uv.lock").write_bytes(b'version = 1\r\n[[package]]\r\nname="sample"\r\nversion="1.2.3"\r\nsource={editable="."}\r\n')
 
 
-class TestSelectedTools(unittest.TestCase):
-    @override
-    def setUp(self):
-        directory = self.enterContext(tempfile.TemporaryDirectory(prefix="selected tools café "))
+class TestSelectedTools:
+    @pytest.fixture(autouse=True)
+    def prepare_selected_tools(self, resources):
+        directory = resources.enter_context(tempfile.TemporaryDirectory(prefix="selected tools café "))
         self.root = Path(directory).resolve()
         catalog(self.root)
         self.before = {p: p.read_bytes() for p in self.root.iterdir()}
-        self.enterContext(
+        resources.enter_context(
             patch.dict(
                 os.environ,
                 {
@@ -158,7 +158,7 @@ class TestSelectedTools(unittest.TestCase):
             )
         )
         self.tools = SelectedTools(self.root)
-        stack = self.enterContext(contextlib.ExitStack())
+        stack = resources.enter_context(contextlib.ExitStack())
         self.tools.patches(stack)
 
     def invoke(self, action, selected, *args):
@@ -166,107 +166,121 @@ class TestSelectedTools(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             return cli.main(["--root", str(self.root), "toolchain", action, *options, *args])
 
-    def test_cli_cargo_binary_and_multiple_selections_share_checked_environment(self):
+    def test_cli_cargo_binary_and_multiple_selections_share_checked_environment(self, subtests):
         for names in (("gitleaks",), ("zizmor",), ("cargo",), ("zizmor", "gitleaks")):
-            with self.subTest(names=names):
+            with subtests.test(names=names):
                 self.tools.calls.clear()
-                self.assertEqual(self.invoke("sync", names), 0)
-                self.assertEqual(self.invoke("check", names, "--json"), 0)
+                assert self.invoke("sync", names) == 0
+                assert self.invoke("check", names, "--json") == 0
                 target = self.root / "command file"
                 target.write_bytes(b"PREVIOUS=value\n")
-                self.assertEqual(self.invoke("export", names, "--file", target.name), 0)
+                assert self.invoke("export", names, "--file", target.name) == 0
                 payload = target.read_bytes()
-                self.assertNotIn(b"\r", payload)
-                self.assertTrue(payload.startswith(b"PREVIOUS=value\nRESEARCH_REPO_TOOLS_HOME="))
+                assert b"\r" not in payload
+                assert payload.startswith(b"PREVIOUS=value\nRESEARCH_REPO_TOOLS_HOME=")
                 exported = dict(line.split("=", 1) for line in payload.decode("utf-8").splitlines())
-                self.assertNotIn("UV_PYTHON_INSTALL_DIR", exported)
-                self.assertNotIn("GITHUB_TOKEN", exported)
-                self.assertEqual("RUSTUP_TOOLCHAIN" in exported, names != ("gitleaks",))
-                self.assertNotIn("tectonic", exported["PATH"])
-                self.assertNotIn("osv-scanner", exported["PATH"])
+                assert "UV_PYTHON_INSTALL_DIR" not in exported
+                assert "GITHUB_TOKEN" not in exported
+                assert ("RUSTUP_TOOLCHAIN" in exported) == (names != ("gitleaks",))
+                assert "tectonic" not in exported["PATH"]
+                assert "osv-scanner" not in exported["PATH"]
                 executable_name = "gitleaks" if "gitleaks" in names else "zizmor" if "zizmor" in names else "cargo"
-                self.assertEqual(self.invoke("run", names, "--", executable_name, "version" if executable_name == "gitleaks" else "--version"), 0)
+                assert self.invoke("run", names, "--", executable_name, "version" if executable_name == "gitleaks" else "--version") == 0
                 if names == ("gitleaks",):
-                    self.assertFalse(any("rustup" in command for command, _, _ in self.tools.calls))
+                    assert not any("rustup" in command for command, _, _ in self.tools.calls)
                 self.tools.calls.clear()
-                self.assertEqual(self.invoke("sync", names), 0)
-                self.assertFalse(any("install" in args for _, args, _ in self.tools.calls))
-        self.assertEqual({path: path.read_bytes() for path in self.before}, self.before)
-        self.assertFalse((self.root / ".venv").exists())
+                assert self.invoke("sync", names) == 0
+                assert not any("install" in args for _, args, _ in self.tools.calls)
+        assert {path: path.read_bytes() for path in self.before} == self.before
+        assert not (self.root / ".venv").exists()
 
-    def test_api_binary_and_multiple_selections_freeze_names_and_export_verified_paths(self):
+    def test_api_binary_and_multiple_selections_freeze_names_and_export_verified_paths(self, subtests):
         for names, expected in ((("gitleaks",), ["gitleaks"]), (("zizmor", "gitleaks"), ["rustup", "rustc", "cargo", "zizmor", "gitleaks"])):
-            with self.subTest(names=names):
+            with subtests.test(names=names):
                 selected = list(names)
                 runtime = toolchain.Runtime(self.tools.plan, tools=selected)
                 selected.clear()
                 runtime.sync()
-                self.assertCountEqual([(status.name, status.ok) for status in runtime.inspect()], [(name, True) for name in expected])
+                assert Counter([(status.name, status.ok) for status in runtime.inspect()]) == Counter([(name, True) for name in expected])
                 output = self.root / "api export"
                 runtime.export_environment(output)
-                self.assertIn(str(runtime.binary_path(runtime.plan.binaries[0]).parent), runtime.environment()["PATH"].split(os.pathsep))
-                self.assertNotIn("osv-scanner", output.read_text(encoding="utf-8"))
+                assert str(runtime.binary_path(runtime.plan.binaries[0]).parent) in runtime.environment()["PATH"].split(os.pathsep)
+                assert "osv-scanner" not in output.read_text(encoding="utf-8")
                 output.unlink()
 
-    def test_cli_json_reports_only_selection_and_required_rust_tools(self):
+    def test_cli_json_reports_only_selection_and_required_rust_tools(self, subtests):
         for name, expected in (("gitleaks", {"gitleaks"}), ("zizmor", {"rustup", "rustc", "cargo", "zizmor"})):
-            with self.subTest(name=name):
-                self.assertEqual(self.invoke("sync", [name]), 0)
+            with subtests.test(name=name):
+                assert self.invoke("sync", [name]) == 0
                 with contextlib.redirect_stdout(io.StringIO()) as stdout, contextlib.redirect_stderr(io.StringIO()) as stderr:
-                    self.assertEqual(cli.main(["--root", str(self.root), "toolchain", "check", "--tool", name, "--json"]), 0)
+                    assert cli.main(["--root", str(self.root), "toolchain", "check", "--tool", name, "--json"]) == 0
                 statuses = json.loads(stdout.getvalue())
-                self.assertEqual({status["name"] for status in statuses}, expected)
-                self.assertEqual(len(statuses), len(expected))
-                self.assertEqual(stderr.getvalue(), "")
+                assert {status["name"] for status in statuses} == expected
+                assert len(statuses) == len(expected)
+                assert stderr.getvalue() == ""
                 for status in statuses:
-                    self.assertEqual(set(status), {"name", "required", "actual", "path", "ok"})
-                    self.assertIs(status["ok"], True)
-                    self.assertTrue(Path(status["path"]).is_absolute())
-                    self.assertTrue(Path(status["path"]).is_file())
+                    assert set(status) == {"name", "required", "actual", "path", "ok"}
+                    assert status["ok"] is True
+                    assert Path(status["path"]).is_absolute()
+                    assert Path(status["path"]).is_file()
 
-    def test_inherited_channel_drift_is_reported_only_for_rust_selections(self):
+    def test_inherited_channel_drift_is_reported_only_for_rust_selections(self, subtests):
         with (self.root / "pyproject.toml").open("ab") as manifest:
             manifest.write(b"\n[tool.research-repo-tools.toolchain]\ninherit-rust=true\n")
         for name, status in (("gitleaks", 0), ("cargo", 1)):
-            with self.subTest(name=name), patch.object(toolchain_config, "shared_rust_channel", return_value="1.98.1"):
-                self.assertEqual(self.invoke("sync", [name]), 0)
+            with subtests.test(name=name), patch.object(toolchain_config, "shared_rust_channel", return_value="1.98.1"):
+                assert self.invoke("sync", [name]) == 0
                 with contextlib.redirect_stdout(io.StringIO()) as out:
-                    self.assertEqual(cli.main(["--root", str(self.root), "toolchain", "check", "--tool", name, "--json"]), status)
+                    assert cli.main(["--root", str(self.root), "toolchain", "check", "--tool", name, "--json"]) == status
                 failed = [(row["name"], row["required"], row["actual"]) for row in json.loads(out.getvalue()) if not row["ok"]]
-                self.assertEqual(failed, [("rust-toolchain.toml", "1.98.1", "1.98.0")] if name == "cargo" else [])
+                assert failed == ([("rust-toolchain.toml", "1.98.1", "1.98.0")] if name == "cargo" else [])
 
-    def test_api_selection_and_run_preserve_native_environment_exit_and_credentials(self):
+    def test_api_selection_and_run_preserve_native_environment_exit_and_credentials(self, subtests):
         runtime = toolchain.Runtime(self.tools.plan, tools=["cargo"])
         runtime.sync()
-        self.assertCountEqual([(status.name, status.ok) for status in runtime.inspect()], [("rustup", True), ("rustc", True), ("cargo", True)])
-        self.assertEqual(runtime.plan.rust, toolchain_config.RustToolchain("1.98.0", (), (), "minimal"))
+        assert Counter([(status.name, status.ok) for status in runtime.inspect()]) == Counter([("rustup", True), ("rustc", True), ("cargo", True)])
+        assert runtime.plan.rust == toolchain_config.RustToolchain("1.98.0", (), (), "minimal")
         self.tools.fail = "publish"
-        self.assertEqual(toolchain.run_command(runtime, ["cargo", "publish", "--locked", "--registry", "crates-io"]), 101)
+        for command in (["cargo", "publish", "--locked", "--registry", "crates-io"], ("--", "cargo", "publish", "--locked", "--registry", "crates-io")):
+            with subtests.test(command=command):
+                assert toolchain.run_command(runtime, command) == 101
         run = self.tools.calls[-1]
-        self.assertEqual(run[2]["env"]["GH_TOKEN"], "inert lookup token")
-        self.assertEqual(run[2]["env"]["CARGO_REGISTRY_TOKEN"], "inert oidc token")
-        self.assertFalse(run[2]["check"])
-        self.assertIsNone(run[2]["timeout"])
+        assert run[2]["env"]["GH_TOKEN"] == "inert lookup token"
+        assert run[2]["env"]["CARGO_REGISTRY_TOKEN"] == "inert oidc token"
+        assert not run[2]["check"]
+        assert run[2]["timeout"] is None
 
-    def test_api_sync_and_export_preserve_unicode_paths_with_ascii_diagnostics(self):
+    def test_command_vector_is_validated_before_managed_tool_probes(self, subtests):
+        runtime = toolchain.Runtime(self.tools.plan, tools=["cargo"])
+        with patch.object(runtime, "inspect") as inspect:
+            for command in (["cargo", "deny"], ("cargo", "deny"), ("--", "cargo", "upgrade")):
+                with subtests.test(command=command), pytest.raises(ValueError, match="requires an exact"):
+                    toolchain.run_command(runtime, command)
+            with pytest.raises(TypeError, match="sequence of individual arguments"):
+                toolchain.run_command(runtime, "cargo")
+            with pytest.raises(TypeError, match="without NUL"):
+                toolchain.run_command(runtime, ("cargo", "bad\0arg"))
+            inspect.assert_not_called()
+
+    def test_api_sync_and_export_preserve_unicode_paths_with_ascii_diagnostics(self, subtests):
         runtime = toolchain.Runtime(self.tools.plan, tools=["zizmor", "gitleaks"])
         output = self.root / "unicode export"
         for action in ("sync", "export"):
             if action == "export":
                 runtime.sync()
-            with self.subTest(action=action), io.BytesIO() as buffer:
+            with subtests.test(action=action), io.BytesIO() as buffer:
                 with io.TextIOWrapper(buffer, encoding="ascii", errors="strict", newline="\n") as stream, contextlib.redirect_stderr(stream):
                     if action == "sync":
                         runtime.sync()
                     else:
                         runtime.export_environment(output)
-                        self.assertIn(str(self.root).encode("utf-8"), output.read_bytes())
-                        self.assertNotIn(str(self.root).encode("ascii", errors="backslashreplace"), output.read_bytes())
-                    self.assertEqual(stream.errors, "strict")
+                        assert str(self.root).encode("utf-8") in output.read_bytes()
+                        assert str(self.root).encode("ascii", errors="backslashreplace") not in output.read_bytes()
+                    assert stream.errors == "strict"
                     stream.flush()
-                    self.assertIn(str(self.root).encode("ascii", errors="backslashreplace"), buffer.getvalue())
-        self.assertCountEqual(
-            [(status.name, status.ok) for status in runtime.inspect()], [(name, True) for name in ("rustup", "rustc", "cargo", "zizmor", "gitleaks")]
+                    assert str(self.root).encode("ascii", errors="backslashreplace") in buffer.getvalue()
+        assert Counter([(status.name, status.ok) for status in runtime.inspect()]) == Counter(
+            [(name, True) for name in ("rustup", "rustc", "cargo", "zizmor", "gitleaks")]
         )
 
     def test_selected_cli_keeps_python_declarations_without_probing_inherited_tools(self):
@@ -277,15 +291,15 @@ class TestSelectedTools(unittest.TestCase):
             "[tool.research-repo-tools.toolchain]\ninherit-python-tools=true\n[tool.research-repo-tools.toolchain.cargo]",
         )
         manifest.write_text(text, encoding="utf-8", newline="\n")
-        self.assertEqual(self.invoke("sync", ["gitleaks"]), 0)
-        self.assertEqual(self.invoke("check", ["gitleaks"]), 0)
-        self.assertEqual(self.invoke("export", ["gitleaks"], "--file", "inherited output"), 0)
-        self.assertEqual(self.invoke("run", ["gitleaks"], "--", "gitleaks", "version"), 0)
+        assert self.invoke("sync", ["gitleaks"]) == 0
+        assert self.invoke("check", ["gitleaks"]) == 0
+        assert self.invoke("export", ["gitleaks"], "--file", "inherited output") == 0
+        assert self.invoke("run", ["gitleaks"], "--", "gitleaks", "version") == 0
 
-    def test_invalid_selections_reject_before_discovery_or_effects(self):
+    def test_invalid_selections_reject_before_discovery_or_effects(self, subtests):
         for names in ([], "zizmor", [""], ["zizmor", "zizmor"], ["unknown"], ["cargo-upgrade"], ["zizmor", "missing"], [None], {"zizmor"}, iter(())):
-            with self.subTest(names=names), patch.object(toolchain, "host_target", side_effect=AssertionError("discovery before validation")):
-                with self.assertRaises(ValueError):
+            with subtests.test(names=names), patch.object(toolchain, "host_target", side_effect=AssertionError("discovery before validation")):
+                with pytest.raises(ValueError):
                     toolchain.Runtime(self.tools.plan, tools=names)  # ty: ignore[invalid-argument-type]
         cargo = self.tools.plan.cargo
         for plan, names in (
@@ -294,34 +308,34 @@ class TestSelectedTools(unittest.TestCase):
             (replace(self.tools.plan, rust=None), ["cargo"]),
             (replace(self.tools.plan, rust=None), ["zizmor"]),
         ):
-            with self.subTest(names=names), self.assertRaises(ValueError):
+            with subtests.test(names=names), pytest.raises(ValueError):
                 toolchain.Runtime(plan, tools=names)
-        self.assertEqual(self.tools.calls, [])
-        self.assertFalse(self.tools.runtime.base.exists())
-        self.assertEqual(self.invoke("sync", ["gitleaks", "missing"]), 1)
-        self.assertFalse(self.tools.runtime.base.exists())
+        assert self.tools.calls == []
+        assert not self.tools.runtime.base.exists()
+        assert self.invoke("sync", ["gitleaks", "missing"]) == 1
+        assert not self.tools.runtime.base.exists()
 
-    def test_failed_install_probe_or_export_never_emits_unverified_environment(self):
+    def test_failed_install_probe_or_export_never_emits_unverified_environment(self, subtests):
         output = self.root / "export output"
         output.write_bytes(b"RETAINED=yes\r\n")
         for name in ("zizmor", "gitleaks"):
-            with self.subTest(name=name):
+            with subtests.test(name=name):
                 self.tools.fail = "install"
-                self.assertEqual(self.invoke("sync", [name]), 1)
-                self.assertEqual(self.invoke("export", [name], "--file", str(output)), 1)
-                self.assertEqual(output.read_bytes(), b"RETAINED=yes\r\n")
+                assert self.invoke("sync", [name]) == 1
+                assert self.invoke("export", [name], "--file", str(output)) == 1
+                assert output.read_bytes() == b"RETAINED=yes\r\n"
                 self.tools.fail = None
-                self.assertEqual(self.invoke("sync", [name]), 0)
+                assert self.invoke("sync", [name]) == 0
                 self.tools.fail = "probe"
-                self.assertEqual(self.invoke("export", [name], "--file", str(output)), 1)
-                self.assertEqual(output.read_bytes(), b"RETAINED=yes\r\n")
+                assert self.invoke("export", [name], "--file", str(output)) == 1
+                assert output.read_bytes() == b"RETAINED=yes\r\n"
         self.tools.fail = None
         with patch.dict(os.environ, {"PATH": os.environ["PATH"] + "\nunsafe=value"}):
-            self.assertEqual(self.invoke("export", ["gitleaks"], "--file", str(output)), 1)
-        self.assertEqual(output.read_bytes(), b"RETAINED=yes\r\n")
+            assert self.invoke("export", ["gitleaks"], "--file", str(output)) == 1
+        assert output.read_bytes() == b"RETAINED=yes\r\n"
         directory = self.root / "directory"
         directory.mkdir()
-        self.assertEqual(self.invoke("export", ["gitleaks"], "--file", str(directory)), 1)
+        assert self.invoke("export", ["gitleaks"], "--file", str(directory)) == 1
 
 
 def cargo_workflow_fixture(arguments):
@@ -482,9 +496,10 @@ def cargo_workflow_project(root, layout):
         )
     tooling = root / "tooling"
     tooling.mkdir()
-    fixtures = runpy.run_path(str(Path(__file__).resolve().parents[1] / "fixtures/release_evidence.py"))
-    native = replace(fixtures["SOURCE"], guarantee="cargo-archive", package_kind="cargo", path_in_vcs=crate.relative_to(root).as_posix())
-    policy = fixtures["interface_policy"](tooling, native)
+    from tests.fixtures.release_evidence import SOURCE, interface_policy
+
+    native = replace(SOURCE, guarantee="cargo-archive", package_kind="cargo", path_in_vcs=crate.relative_to(root).as_posix())
+    policy = interface_policy(tooling, native)
     if layout == "workspace":
         (tooling / "release-workflow.toml").write_bytes(b'schema=1\nnative-policy="tooling/evidence.toml"\n')
     else:
@@ -503,7 +518,7 @@ def native_cargo_dry_run(directory, arguments):
     return subprocess.run([selected["cargo"], *arguments[1:]], env=environment, timeout=120).returncode
 
 
-class TestCargoWorkflowShell(unittest.TestCase):
+class TestCargoWorkflowShell:
     def test_cargo_target_owner_replay_and_conflicting_manifest(self):
         with tempfile.TemporaryDirectory(prefix="cargo target café ") as directory:
             root = Path(directory).resolve()
@@ -511,24 +526,24 @@ class TestCargoWorkflowShell(unittest.TestCase):
             arguments = ["--root", str(root), "release", "cargo-target"]
             output = io.StringIO()
             with contextlib.redirect_stdout(output):
-                self.assertEqual(cli.main(arguments), 0)
-            self.assertEqual(json.loads(output.getvalue()), {"manifest": "./crates/selected crate/Cargo.toml", "package": "sample"})
+                assert cli.main(arguments) == 0
+            assert json.loads(output.getvalue()) == {"manifest": "./crates/selected crate/Cargo.toml", "package": "sample"}
             manifest.write_bytes(b'[package]\nname="unexpected"\nversion="1.2.3"\n')
             command_file = root / "github-env"
             command_file.write_bytes(b"EXISTING=value\n")
             error = io.StringIO()
             with contextlib.redirect_stderr(error):
-                self.assertEqual(cli.main([*arguments, "--github-env", str(command_file)]), 1)
-            self.assertIn("must declare the configured Cargo package sample", error.getvalue())
-            self.assertEqual(command_file.read_bytes(), b"EXISTING=value\n")
+                assert cli.main([*arguments, "--github-env", str(command_file)]) == 1
+            assert "must declare the configured Cargo package sample" in error.getvalue()
+            assert command_file.read_bytes() == b"EXISTING=value\n"
 
-    @unittest.skipIf(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", "disposable Git mutations disabled")
-    def test_exact_checkout_dry_run_archive_matches_immutable_release(self):
+    @pytest.mark.skipif(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", reason="disposable Git mutations disabled")
+    def test_exact_checkout_dry_run_archive_matches_immutable_release(self, resources, subtests):
         for layout in ("root", "nested"):
-            with self.subTest(layout=layout):
-                self.check_native_archive(layout)
+            with subtests.test(layout=layout):
+                self.check_native_archive(resources, layout)
 
-    def check_native_archive(self, layout):
+    def check_native_archive(self, resources, layout):
         from research_repo_tools.process import get_safe_executable
         from research_repo_tools.release_publishing import _compare_crate
 
@@ -544,8 +559,9 @@ class TestCargoWorkflowShell(unittest.TestCase):
             (index / "config.json").write_bytes(b'{"dl":"https://fixture.invalid/dl","api":"https://fixture.invalid/api"}')
             manifest.write_bytes(b'[package]\nname="sample"\nversion="1.2.3"\nedition="2021"\n')
             (crate / "src/lib.rs").write_bytes(b"pub fn sample() -> u32 { 42 }\n")
-            support = runpy.run_path(str(Path(__file__).resolve().parents[1] / "fixture_environment.py"))
-            env = support["git_environment"](support["cargo_environment"](base / "cache"))
+            from tests.fixture_environment import cargo_environment, git_environment
+
+            env = git_environment(cargo_environment(base / "cache"))
             # Keep the shipped --registry crates-io argument. Only Git's index transport is redirected.
             upstream = "https://github.com/rust-lang/crates.io-index"
             git_config = base / "fixture.gitconfig"
@@ -565,11 +581,11 @@ class TestCargoWorkflowShell(unittest.TestCase):
             native_paths = {"PATH", "HOME", "USERPROFILE", "TMP", "TEMP", "TMPDIR", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"}
             native_env = {name: value for name, value in env.items() if name.upper() in native_paths or name.upper().startswith(("GIT_", "CARGO_"))}
             (base / "native-cargo.json").write_bytes(json.dumps({"cargo": get_safe_executable("cargo"), "environment": native_env}).encode())
-            self.enterContext(patch.dict(os.environ, env, clear=True))
+            resources.enter_context(patch.dict(os.environ, env, clear=True))
 
             def run(cwd, *command):
                 result = subprocess.run(command, cwd=cwd, env=env, capture_output=True, text=True, encoding="utf-8", errors="backslashreplace", timeout=120)
-                self.assertEqual(result.returncode, 0, f"{command[0]} in {cwd}\n{result.stdout}{result.stderr}")
+                assert result.returncode == 0, f"{command[0]} in {cwd}\n{result.stdout}{result.stderr}"
                 return result.stdout.strip()
 
             run(base, "git", "config", "--file", str(git_config), f"url.{index.as_posix()}.insteadOf", upstream)
@@ -591,7 +607,7 @@ class TestCargoWorkflowShell(unittest.TestCase):
                     "Fixture",
                 )
             commit = run(source, "git", "rev-parse", "HEAD")
-            self.assertEqual(run(base, "git", "ls-remote", upstream, "HEAD").split(), [run(index, "git", "rev-parse", "HEAD"), "HEAD"])
+            assert run(base, "git", "ls-remote", upstream, "HEAD").split() == [run(index, "git", "rev-parse", "HEAD"), "HEAD"]
             run(
                 source,
                 "git",
@@ -630,22 +646,22 @@ class TestCargoWorkflowShell(unittest.TestCase):
             shell = get_safe_executable("sh")
             run(checkout, shell, "-eu", "-c", launcher + next(cmd for cmd in commands if "cargo-target" in cmd))
             selected = dict(line.split("=", 1) for line in (base / "env").read_text(encoding="utf-8").splitlines())
-            self.assertEqual(selected, {"RRT_CARGO_MANIFEST": "./" + manifest.relative_to(source).as_posix(), "RRT_CARGO_PACKAGE": "sample"})
+            assert selected == {"RRT_CARGO_MANIFEST": "./" + manifest.relative_to(source).as_posix(), "RRT_CARGO_PACKAGE": "sample"}
             env.update(selected)
             run(checkout, shell, "-eu", "-c", launcher + next(cmd for cmd in commands if "cargo publish --dry-run" in cmd))
             arguments = json.loads((base / "cargo-arguments.json").read_bytes())
-            self.assertEqual(arguments[:2], ["cargo", "publish"])
-            self.assertIn("--dry-run", arguments)
-            self.assertEqual(arguments[arguments.index("--registry") + 1], "crates-io")
-            self.assertEqual(arguments[arguments.index("--manifest-path") + 1], selected["RRT_CARGO_MANIFEST"])
-            self.assertEqual(arguments[arguments.index("--package") + 1], "sample")
-            self.assertEqual(Path(arguments[arguments.index("--target-dir") + 1]), outputs)
+            assert arguments[:2] == ["cargo", "publish"]
+            assert "--dry-run" in arguments
+            assert arguments[arguments.index("--registry") + 1] == "crates-io"
+            assert arguments[arguments.index("--manifest-path") + 1] == selected["RRT_CARGO_MANIFEST"]
+            assert arguments[arguments.index("--package") + 1] == "sample"
+            assert Path(arguments[arguments.index("--target-dir") + 1]) == outputs
             name = "sample-1.2.3.crate"
             archives = [path for path in (outputs / "package").rglob(name) if path.is_file()]
-            self.assertTrue(archives, "Cargo must retain its actual dry-run archive")
+            assert archives, "Cargo must retain its actual dry-run archive"
             archive = archives[0]
             original = (retained / "package" / name).read_bytes()
-            self.assertEqual(archive.read_bytes(), original)
+            assert archive.read_bytes() == original
             release = GitHubRelease(
                 "example/package",
                 "v1.2.3",
@@ -663,23 +679,21 @@ class TestCargoWorkflowShell(unittest.TestCase):
             ):
                 _compare_crate(settings, "v1.2.3", outputs)
                 observe.return_value = replace(release, assets=(), asset_states=())
-                with self.assertRaisesRegex(ValueError, "requires an uploaded"):
+                with pytest.raises(ValueError, match="requires an uploaded"):
                     _compare_crate(settings, "v1.2.3", outputs)
                 observe.return_value = release
                 archive.write_bytes(original + b"changed")
-                with self.assertRaisesRegex(ValueError, "dry-run SHA-256"):
+                with pytest.raises(ValueError, match="dry-run SHA-256"):
                     _compare_crate(settings, "v1.2.3", outputs)
 
-    def test_installed_template_executes_with_only_core_cargo_and_keeps_timeout_recovery(self):
+    def test_installed_template_executes_with_only_core_cargo_and_keeps_timeout_recovery(self, run_workflow_step, subtests):
         for layout in ("root", "nested", "workspace"):
-            with self.subTest(layout=layout):
-                self.run_cargo_workflow(layout)
+            with subtests.test(layout=layout):
+                self.run_cargo_workflow(run_workflow_step, layout)
 
-    def run_cargo_workflow(self, layout):
+    def run_cargo_workflow(self, run_workflow_step, layout):
         verifier = yaml.safe_load(changelog.template("verify-release-crates.yml", owner="example", repository="package"))
         publisher = yaml.safe_load(changelog.template("publish-crates.yml", owner="example", repository="package"))
-        support = runpy.run_path(str(Path(__file__).resolve().parents[1] / "fixture_environment.py"))
-        shell = support["workflow_bash"]()
         with tempfile.TemporaryDirectory(prefix="cargo workflow café ") as directory:
             root = Path(directory).resolve()
             manifest = cargo_workflow_project(root, layout)
@@ -736,10 +750,10 @@ class TestCargoWorkflowShell(unittest.TestCase):
                     # Model the pinned download action copying the producer's immutable bundle by ID.
                     bundle = runner / "runtime-bundle"
                     shutil.copytree(root / "runner verify/runtime-bundle", bundle)
-                    self.assertEqual(job["env"]["RUNTIME_DIGEST"], "${{ needs.verify.outputs.runtime-policy }}")
-                    self.assertEqual(job["env"]["RUNTIME_UV"], "${{ needs.verify.outputs.runtime-uv }}")
-                    self.assertEqual(runtime_outputs["digest"], hashlib.sha256((bundle / "runtime.json").read_bytes()).hexdigest())
-                    self.assertEqual(runtime_outputs["uv"], "0.13.12")
+                    assert job["env"]["RUNTIME_DIGEST"] == "${{ needs.verify.outputs.runtime-policy }}"
+                    assert job["env"]["RUNTIME_UV"] == "${{ needs.verify.outputs.runtime-uv }}"
+                    assert runtime_outputs["digest"] == hashlib.sha256((bundle / "runtime.json").read_bytes()).hexdigest()
+                    assert runtime_outputs["uv"] == "0.13.12"
                     env.update(
                         HANDOFF_ID="401",
                         HANDOFF_DIGEST="c" * 64,
@@ -827,7 +841,7 @@ class TestCargoWorkflowShell(unittest.TestCase):
                         **({"FIXTURE_UPLOAD_TIMEOUT": "1"} if upload else {}),
                     }
                     if "CARGO_REGISTRY_TOKEN" in (step.get("env") or {}):
-                        self.assertEqual(step["env"]["CARGO_REGISTRY_TOKEN"], "${{ steps.auth.outputs.token }}")
+                        assert step["env"]["CARGO_REGISTRY_TOKEN"] == "${{ steps.auth.outputs.token }}"
                         assert token is not None, "token output must come from the completed auth step"
                         child_env["CARGO_REGISTRY_TOKEN"] = token
                     if step.get("name") == "Install the producer's exact runtime wheels":
@@ -838,33 +852,20 @@ class TestCargoWorkflowShell(unittest.TestCase):
                             (child_env["RUNTIME_DIGEST"], recorded_requirements.replace(b"==1", b"==2")),
                         ):
                             requirements.write_bytes(contents)
-                            rejected = subprocess.run(
-                                [str(shell), "-euo", "pipefail"],
-                                input='uv() { echo "installer ran" >&2; exit 83; }\n' + step["run"],
+                            rejected = run_workflow_step(
+                                'uv() { echo "installer ran" >&2; exit 83; }\n' + step["run"],
                                 cwd=root,
                                 env={**child_env, "RUNTIME_DIGEST": digest},
-                                text=True,
-                                encoding="utf-8",
-                                capture_output=True,
                                 timeout=30,
                             )
-                            self.assertEqual(rejected.returncode, 1, rejected.stderr)
-                            self.assertFalse((runner / "release-tools").exists())
+                            assert rejected.returncode == 1, rejected.stderr
+                            assert not (runner / "release-tools").exists()
                         requirements.write_bytes(recorded_requirements)
-                    result = subprocess.run(
-                        [str(shell), "-euo", "pipefail"],
-                        input=prefix + step["run"],
-                        cwd=root,
-                        env=child_env,
-                        text=True,
-                        encoding="utf-8",
-                        capture_output=True,
-                        timeout=120,
-                    )
-                    self.assertEqual(result.returncode, 101 if upload else 0, f"{name}: {step['name']}\n{result.stdout}{result.stderr}")
+                    result = run_workflow_step(prefix + step["run"], cwd=root, env=child_env, timeout=120)
+                    assert result.returncode == (101 if upload else 0), f"{name}: {step['name']}\n{result.stdout}{result.stderr}"
                     if step.get("id") == "runtime":
-                        self.assertEqual(job["outputs"]["runtime-policy"], "${{ steps.runtime.outputs.digest }}")
-                        self.assertEqual(job["outputs"]["runtime-uv"], "${{ steps.runtime.outputs.uv }}")
+                        assert job["outputs"]["runtime-policy"] == "${{ steps.runtime.outputs.digest }}"
+                        assert job["outputs"]["runtime-uv"] == "${{ steps.runtime.outputs.uv }}"
                         runtime_outputs = dict(line.split("=", 1) for line in output_file.read_text(encoding="utf-8").splitlines())
                     if path_file.exists():
                         added = path_file.read_text(encoding="utf-8").splitlines()
@@ -874,25 +875,23 @@ class TestCargoWorkflowShell(unittest.TestCase):
                             key, value = line.split("=", 1)
                             env[key] = value
                     if upload:
-                        self.assertTrue((root / "published").exists())
+                        assert (root / "published").exists()
                 expected_fetches = {"Cargo.toml" if layout == "workspace" else manifest.relative_to(root).as_posix()}
                 if layout != "root":
                     expected_fetches.add("tools/independent helper/Cargo.toml")
                 fetches = [json.loads(line) for line in (runner / "fetched.jsonl").read_text(encoding="utf-8").splitlines()]
-                self.assertCountEqual(fetches, expected_fetches, name)
+                assert Counter(fetches) == Counter(expected_fetches), name
                 if name == "verify":
                     env["VERIFIED_ATTEMPT"] = env["GITHUB_RUN_ATTEMPT"]
             calls = [json.loads(line) for line in (root / "calls.jsonl").read_text(encoding="utf-8").splitlines()]
             cargo_commands = [args[args.index("--") + 2] for args in calls if "--" in args and args[args.index("--") + 1] == "cargo"]
-            self.assertEqual(cargo_commands, ["publish", "package", "publish"])
+            assert cargo_commands == ["publish", "package", "publish"]
             uploads = [args for args in calls if "publish" in args and "--dry-run" not in args]
-            self.assertEqual(len(uploads), 1)
-            self.assertIn("--no-verify", uploads[0])
-            self.assertEqual(
-                calls[-1], ["direct", "release", "verify", "v1.2.3", "--attempts", "7", "--interval", "10", "--require-crate-asset", "--publication-only"]
-            )
-            self.assertEqual({path: path.read_bytes() for path in original}, original)
-            self.assertFalse((root / ".venv").exists())
+            assert len(uploads) == 1
+            assert "--no-verify" in uploads[0]
+            assert calls[-1] == ["direct", "release", "verify", "v1.2.3", "--attempts", "7", "--interval", "10", "--require-crate-asset", "--publication-only"]
+            assert {path: path.read_bytes() for path in original} == original
+            assert not (root / ".venv").exists()
 
 
 if __name__ == "__main__":
@@ -900,5 +899,3 @@ if __name__ == "__main__":
         cargo_workflow_fixture(sys.argv[2:])
     elif sys.argv[1:2] == ["--native-cargo-dry-run"]:
         sys.exit(native_cargo_dry_run(Path(sys.argv[2]), sys.argv[3:]))
-    else:
-        unittest.main()
