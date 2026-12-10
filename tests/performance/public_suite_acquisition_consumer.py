@@ -6,24 +6,22 @@ import hashlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tarfile
 import tempfile
 import time
 import unicodedata
-import unittest
-from contextlib import ExitStack, chdir, contextmanager, redirect_stderr
+from contextlib import ExitStack, chdir, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from pathlib import Path, PureWindowsPath
 from threading import TIMEOUT_MAX, Event
 from typing import Any, cast, get_type_hints, override
 from unittest.mock import patch
 
+import pytest
 import tomli_w
-
-if __package__ in (None, ""):
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from research_repo_tools.archives import ArchiveLimits, extract_archive
 from research_repo_tools.benchmark_reuse import ReusePolicy, parse_reuse_policy, plan_reuse_archive, serialize_reuse_policy, verify_reuse_archive
@@ -104,13 +102,13 @@ def observe_exports(observe):
     return patch("research_repo_tools.suite_measurement.export_source", side_effect=tracked)
 
 
-class AcquisitionCase(unittest.TestCase):
+class AcquisitionCase:
     """Isolate source revisions, host identity, and scheduled measurements for each test."""
 
-    @override
-    def setUp(self) -> None:
+    @pytest.fixture(autouse=True)
+    def prepare_acquisition_case(self, resources) -> None:
         self.stack = ExitStack()
-        self.addCleanup(self.stack.close)
+        resources.callback(self.stack.close)
         self.root = Path(self.stack.enter_context(tempfile.TemporaryDirectory())).resolve()
         self.log = self.root / "calls.log"
         self.revisions = {"v1.0.0": sources(("shared", "removed", "later"), "old"), "v1.1.0": sources(("shared", "new", "later"), "new")}
@@ -142,9 +140,9 @@ class AcquisitionCase(unittest.TestCase):
 
 
 class TestSuiteAcquisition(AcquisitionCase):
-    def native_plan(self):
+    def native_plan(self, resources):
         revisions = {tag: {**files, "bench.rs": NATIVE_PROGRAM.encode()} for tag, files in self.revisions.items()}
-        self.enterContext(patch("research_repo_tools.source_exports._git", side_effect=git_model(revisions)))
+        resources.enter_context(patch("research_repo_tools.source_exports._git", side_effect=git_model(revisions)))
         suites = []
         program = "bin/fixture.exe" if os.name == "nt" else "bin/fixture"
         for suite in plan(self.log, ("shared", "later")).suites:
@@ -177,8 +175,8 @@ class TestSuiteAcquisition(AcquisitionCase):
             )
         return SuiteMeasurementPlan(tuple(suites), schedule=TrialSchedule(1, SequentialOrder()), preparation_storage_bytes=128 * 1024**2)
 
-    def test_separately_compiled_gate_runs_before_sampling_and_remains_bound(self):
-        selected = self.native_plan()
+    def test_separately_compiled_gate_runs_before_sampling_and_remains_bound(self, resources, subtests):
+        selected = self.native_plan(resources)
         suite = selected.suites[0]
         baseline, current = suite.measurement.baseline, suite.measurement.current
         gate = Path(baseline.command[0]).with_stem("check").as_posix()
@@ -200,12 +198,12 @@ class TestSuiteAcquisition(AcquisitionCase):
         selected = replace(selected, suites=(suite,))
         preflight = ["shared list old", "shared list new", "shared gate old", "shared gate new"]
         for budget, passes in ((selected.preparation_storage_bytes, 1), (1, 2)):
-            with self.subTest(budget=budget):
+            with subtests.test(budget=budget):
                 self.log.unlink(missing_ok=True)
                 declaration = replace(selected, preparation_storage_bytes=budget)
                 evidence = measure_pair(self.root, declaration, PAIR, progress=self.quiet)
                 validate_run_policy(evidence, declaration, release=True)
-                self.assertEqual(self.log.read_text().splitlines(), preflight * passes + ["shared measure old", "shared measure new"])
+                assert self.log.read_text().splitlines() == preflight * passes + ["shared measure old", "shared measure new"]
 
         self.log.unlink(missing_ok=True)
 
@@ -217,17 +215,17 @@ class TestSuiteAcquisition(AcquisitionCase):
 
         with (
             patch("research_repo_tools.common_measurement.run_command_live", side_effect=replace_gate_after_execution),
-            self.assertRaisesRegex(ValueError, "baseline prepared tool executable changed before measurement"),
+            pytest.raises(ValueError, match="baseline prepared tool executable changed before measurement"),
         ):
             measure_pair(self.root, selected, PAIR, progress=self.quiet)
-        self.assertNotIn(b" measure ", self.log.read_bytes())
+        assert b" measure " not in self.log.read_bytes()
 
-    def test_retained_native_preparation_uses_each_compiled_phase_once_within_budget(self):
-        selected = self.native_plan()
-        self.assertEqual(parse_suite_plan(json.loads(deterministic_json(selected.document()))), selected)
+    def test_retained_native_preparation_uses_each_compiled_phase_once_within_budget(self, resources, subtests):
+        selected = self.native_plan(resources)
+        assert parse_suite_plan(json.loads(deterministic_json(selected.document()))) == selected
         measured = []
         for budget, passes in ((1, 2), (selected.preparation_storage_bytes, 1)):
-            with self.subTest(budget=budget):
+            with subtests.test(budget=budget):
                 self.log.unlink(missing_ok=True)
                 events, exports, sizes = [], set(), []
 
@@ -248,19 +246,19 @@ class TestSuiteAcquisition(AcquisitionCase):
                                 for event in events
                                 if (event["state"], event["suite"], event["phase"]) == (state, suite, phase) and event["event"] in {"started", "finished"}
                             ]
-                            self.assertEqual([event["event"] for event in statuses], ["started", "finished"] * passes)
-                            self.assertIn(statuses[1], events[:first_sample])
-                        self.assertEqual(self.log.read_bytes().splitlines().count(f"{suite} measure {revision}".encode()), 1)
+                            assert [event["event"] for event in statuses] == ["started", "finished"] * passes
+                            assert statuses[1] in events[:first_sample]
+                        assert self.log.read_bytes().splitlines().count(f"{suite} measure {revision}".encode()) == 1
                 run = parse_suite_run(select_trial(evidence, 1))
                 raw = {(suite, phase): sample.cases[0] for suite, phase, sample, _ in run.observations}
-                self.assertEqual(len(raw), 4)
+                assert len(raw) == 4
                 for (suite, phase), case in raw.items():
                     time_value = 5 if phase == "baseline" else 10
-                    self.assertEqual(case.full_id, f"{suite}/case")
-                    self.assertEqual(json.loads(case.sample)["times"], [time_value] * 2)
-                    self.assertEqual(dict(case.raw_files)["tukey.json"], b"[1, 2, 3, 4]\r\n")
+                    assert case.full_id == f"{suite}/case"
+                    assert json.loads(case.sample)["times"] == [time_value] * 2
+                    assert dict(case.raw_files)["tukey.json"] == b"[1, 2, 3, 4]\r\n"
                 measured.append((raw, max(sizes)))
-                self.assertTrue(all(not export.exists() for export in exports))
+                assert all(not export.exists() for export in exports)
                 setup = 0.0
                 started = {}
                 for event in events:
@@ -275,12 +273,12 @@ class TestSuiteAcquisition(AcquisitionCase):
                     f"{setup:.3f}s setup, {max(sizes)} peak logical bytes at gate completion",
                     flush=True,
                 )
-        self.assertEqual(measured[0][0], measured[1][0])
-        self.assertLess(measured[0][1], measured[1][1])
-        self.assertLessEqual(measured[1][1], selected.preparation_storage_bytes)
+        assert measured[0][0] == measured[1][0]
+        assert measured[0][1] < measured[1][1]
+        assert measured[1][1] <= selected.preparation_storage_bytes
 
-    def test_retained_preparation_rejects_failed_gates_and_duplicate_ownership_before_sampling(self):
-        selected = self.native_plan()
+    def test_retained_preparation_rejects_failed_gates_and_duplicate_ownership_before_sampling(self, resources, subtests):
+        selected = self.native_plan(resources)
         first, later = selected.suites
         phase = later.measurement.current
         policy = phase.policy
@@ -298,18 +296,18 @@ class TestSuiteAcquisition(AcquisitionCase):
         )
         bad_gate = replace(phase, gate=(phase.gate[0], "later", "invalid", str(self.log)))
         for rejected, diagnostic in ((bad_gate, "current preflight gate failed"), (duplicate, "duplicate benchmark ownership in current")):
-            with self.subTest(diagnostic=diagnostic):
+            with subtests.test(diagnostic=diagnostic):
                 self.log.unlink(missing_ok=True)
                 plan_with_rejection = replace(selected, suites=(first, replace(later, measurement=replace(later.measurement, current=rejected))))
-                with self.assertRaisesRegex(ValueError, diagnostic):
+                with pytest.raises(ValueError, match=diagnostic):
                     measure_pair(self.root, plan_with_rejection, PAIR, progress=ProgressReporter(mode="none"))
-                self.assertIn(b"shared gate new", self.log.read_bytes())
-                self.assertNotIn(b" measure ", self.log.read_bytes())
+                assert b"shared gate new" in self.log.read_bytes()
+                assert b" measure " not in self.log.read_bytes()
 
-    def test_retained_preparation_rechecks_scope_and_preserves_pair_resume(self):
-        selected = self.native_plan()
+    def test_retained_preparation_rechecks_scope_and_preserves_pair_resume(self, resources, subtests):
+        selected = self.native_plan(resources)
         for change, diagnostic in (("artifact", "prepared executable changed"), ("input", "captured inputs changed"), ("flags", "environment changed")):
-            with self.subTest(change=change), patch.dict(os.environ):
+            with subtests.test(change=change), patch.dict(os.environ):
                 self.log.unlink(missing_ok=True)
                 exports = []
 
@@ -325,9 +323,9 @@ class TestSuiteAcquisition(AcquisitionCase):
                         case "flags":
                             os.environ["CARGO_ENCODED_RUSTFLAGS"] = "-Copt-level=3"
 
-                with observe_exports(exports.append), self.assertRaisesRegex(ValueError, diagnostic):
+                with observe_exports(exports.append), pytest.raises(ValueError, match=diagnostic):
                     measure_pair(self.root, selected, PAIR, progress=ProgressReporter(mode="none", observer=tamper))
-                self.assertNotIn(b" measure ", self.log.read_bytes())
+                assert b" measure " not in self.log.read_bytes()
 
         self.log.unlink()
         checkpoint = self.root / "prepared-resume"
@@ -337,15 +335,15 @@ class TestSuiteAcquisition(AcquisitionCase):
                 raise KeyboardInterrupt()
             return run_command_live(command, args, **kwargs)
 
-        with patch("research_repo_tools.common_measurement.run_command_live", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+        with patch("research_repo_tools.common_measurement.run_command_live", side_effect=interrupt), pytest.raises(KeyboardInterrupt):
             measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, progress=self.quiet)
         recorded = (checkpoint / "events.jsonl").read_bytes()
         completed = next(event["unit"] for line in recorded.splitlines() if (event := json.loads(line)["event"])["kind"] == "suite-complete")
         evidence = measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, resume=True, progress=ProgressReporter(mode="none"))
-        self.assertTrue((checkpoint / "events.jsonl").read_bytes().startswith(recorded))
-        self.assertEqual(parse_suite_run(select_trial(evidence, 1)).units[0], completed)
+        assert (checkpoint / "events.jsonl").read_bytes().startswith(recorded)
+        assert parse_suite_run(select_trial(evidence, 1)).units[0] == completed
         samples = [line for line in self.log.read_text().splitlines() if " measure " in line]
-        self.assertEqual(samples, ["shared measure old", "shared measure new", "later measure old", "later measure old", "later measure new"])
+        assert samples == ["shared measure old", "shared measure new", "later measure old", "later measure old", "later measure new"]
 
     def reuse_fixture(self, *, mode="common", working_tree=False):
         selected = plan(self.log, mode=mode)
@@ -401,15 +399,17 @@ class TestSuiteAcquisition(AcquisitionCase):
         self.stack.enter_context(patch("research_repo_tools.source_exports._git", side_effect=git_model(self.revisions)))
         return replace(selected, suites=tuple(suites))
 
-    def test_dependency_labels_use_owning_suite_and_originating_phase(self):
+    def test_dependency_labels_use_owning_suite_and_originating_phase(self, subtests):
         selected = self.dependency_plan()
         evidence = measure_pair(self.root, selected, PAIR, progress=self.quiet)
         run = parse_suite_run(evidence)
-        self.assertEqual(
-            {(suite, phase): dict(source.context)["dependency.demo"] for suite, phase, _, source in run.observations},
-            {("shared", "baseline"): "1.0.0", ("shared", "current"): "1.1.0", ("later", "baseline"): "2.0.0", ("later", "current"): "2.1.0"},
-        )
-        self.assertTrue(all("dependency.demo" not in dict(source.context) for _, source in evidence.sources))
+        assert {(suite, phase): dict(source.context)["dependency.demo"] for suite, phase, _, source in run.observations} == {
+            ("shared", "baseline"): "1.0.0",
+            ("shared", "current"): "1.1.0",
+            ("later", "baseline"): "2.0.0",
+            ("later", "current"): "2.1.0",
+        }
+        assert all("dependency.demo" not in dict(source.context) for _, source in evidence.sources)
         payload, manifest = serialize_evidence(evidence)
         (self.root / "run.json").write_bytes(payload)
         (self.root / "evidence.json").write_bytes(manifest)
@@ -430,10 +430,10 @@ class TestSuiteAcquisition(AcquisitionCase):
         )
         (self.root / "publication.toml").write_text(config, encoding="utf-8", newline="\n")
         prepared = load_publication(self.root, "publication.toml", artifacts_only=True)
-        self.assertFalse((self.root / "result.csv").exists())
+        assert not (self.root / "result.csv").exists()
         for content in dict(prepared.outputs).values():
             for label in (b"shared baseline 1.0.0", b"shared current 1.1.0", b"later baseline 2.0.0", b"later current 2.1.0"):
-                self.assertIn(label, content)
+                assert label in content
         publish_publication(prepared)
         outputs = {name: (self.root / name).read_bytes() for name, _ in prepared.outputs}
         # Missing metadata and a row owned by another suite must not borrow a version.
@@ -442,10 +442,10 @@ class TestSuiteAcquisition(AcquisitionCase):
             config.replace('rows={case="shared/case"}', 'rows={case="later/case"}', 1),
         ):
             (self.root / "publication.toml").write_text(invalid, encoding="utf-8", newline="\n")
-            with self.assertRaises(ValueError):
+            with pytest.raises(ValueError):
                 load_publication(self.root, "publication.toml", artifacts_only=True)
-            self.assertEqual({name: (self.root / name).read_bytes() for name in outputs}, outputs)
-        self.assertEqual(((self.root / "run.json").read_bytes(), (self.root / "evidence.json").read_bytes()), (payload, manifest))
+            assert {name: (self.root / name).read_bytes() for name in outputs} == outputs
+        assert ((self.root / "run.json").read_bytes(), (self.root / "evidence.json").read_bytes()) == (payload, manifest)
         (self.root / "publication.toml").write_text(config, encoding="utf-8", newline="\n")
         for key, value in (("release", "v9.0.0"), ("dependency.demo", "")):
             raw = json.loads(evidence.payload)
@@ -454,9 +454,9 @@ class TestSuiteAcquisition(AcquisitionCase):
             changed_payload, changed_manifest = serialize_evidence(altered)
             (self.root / "run.json").write_bytes(changed_payload)
             (self.root / "evidence.json").write_bytes(changed_manifest)
-            with self.subTest(key=key), self.assertRaises(ValueError):
+            with subtests.test(key=key), pytest.raises(ValueError):
                 load_publication(self.root, "publication.toml", artifacts_only=True)
-            self.assertEqual({name: (self.root / name).read_bytes() for name in outputs}, outputs)
+            assert {name: (self.root / name).read_bytes() for name in outputs} == outputs
 
     def test_dependency_label_rejects_unavailable_owning_observation(self):
         selected = self.dependency_plan(names=("shared", "new"), mode="common")
@@ -474,9 +474,9 @@ class TestSuiteAcquisition(AcquisitionCase):
             '[provenance.current]\nrelease="v1.1.0"\nrevision="' + "b" * 40 + '"\n'
         )
         (self.root / "publication.toml").write_text(config, encoding="utf-8", newline="\n")
-        with self.assertRaisesRegex(ValueError, "one owning suite observation: new/baseline"):
+        with pytest.raises(ValueError, match="one owning suite observation: new/baseline"):
             load_publication(self.root, "publication.toml", artifacts_only=True)
-        self.assertEqual((self.root / "result.csv").read_bytes(), b"prior output\r\n")
+        assert (self.root / "result.csv").read_bytes() == b"prior output\r\n"
 
     def write_reuse(self, evidence, policy):
         payload, manifest = serialize_evidence(evidence)
@@ -502,15 +502,15 @@ class TestSuiteAcquisition(AcquisitionCase):
             patch("research_repo_tools.source_exports.capture_source", side_effect=AssertionError("no source recapture")),
         ):
             candidate = self.reuse_plan()
-            self.assertFalse((self.root / "archive.tar.gz").exists())
+            assert not (self.root / "archive.tar.gz").exists()
             publish_publication(candidate)
             retained = verify_reuse_archive(self.root / "archive.tar.gz", parse_reuse_policy(serialize_reuse_policy(policy)))
-            self.assertEqual(serialize_evidence(retained), (payload, manifest))
-            self.assertEqual(publish_publication(self.reuse_plan()), ())
+            assert serialize_evidence(retained) == (payload, manifest)
+            assert publish_publication(self.reuse_plan()) == ()
             report = render_run(retained)
-            self.assertIn(policy.identity.encode(), report)
-            self.assertTrue(report.startswith(b"<!-- research-repo-tools/run-report/v4 -->"))
-            self.assertLessEqual(max(map(len, report.decode().splitlines())), 160)
+            assert policy.identity.encode() in report
+            assert report.startswith(b"<!-- research-repo-tools/run-report/v4 -->")
+            assert max(map(len, report.decode().splitlines())) <= 160
             original = b"intro\r\n<!-- begin -->\r\nold\r\n<!-- end -->\r\nend\xff"
             (self.root / "README.md").write_bytes(original)
             readme = plan_publication(
@@ -521,12 +521,12 @@ class TestSuiteAcquisition(AcquisitionCase):
                 inputs={"run.json": payload, "evidence.json": manifest},
             )
             publish_publication(readme)
-            self.assertTrue((self.root / "README.md").read_bytes().endswith(b"<!-- end -->\r\nend\xff"))
-        self.assertEqual(self.log.read_bytes(), before)
+            assert (self.root / "README.md").read_bytes().endswith(b"<!-- end -->\r\nend\xff")
+        assert self.log.read_bytes() == before
         extract_archive(self.root / "archive.tar.gz", self.root / "extracted")
         receipt = json.loads((self.root / "extracted/reuse.json").read_bytes())
-        self.assertEqual(receipt["target"]["commit"], "b" * 40)
-        self.assertEqual({item["suite"] for item in receipt["projection"]}, {"shared", "new"})
+        assert receipt["target"]["commit"] == "b" * 40
+        assert {item["suite"] for item in receipt["projection"]} == {"shared", "new"}
         for _, phase, sample, _ in parse_suite_run(evidence).observations:
             if phase == "current":
                 for case in sample.cases:
@@ -536,10 +536,10 @@ class TestSuiteAcquisition(AcquisitionCase):
                         ("sample.json", case.sample),
                         *case.raw_files,
                     ):
-                        self.assertEqual((self.root / f"extracted/criterion/{case.storage_path}/new/{name}").read_bytes(), content)
-        self.assertFalse((self.root / "extracted/criterion/shared/v1.1.0").exists())
+                        assert (self.root / f"extracted/criterion/{case.storage_path}/new/{name}").read_bytes() == content
+        assert not (self.root / "extracted/criterion/shared/v1.1.0").exists()
 
-    def test_reuse_rejects_independent_assertion_drift_and_malformed_evidence(self) -> None:
+    def test_reuse_rejects_independent_assertion_drift_and_malformed_evidence(self, subtests) -> None:
         evidence, policy = self.reuse_fixture()
         first = policy.observations[0]
         context = dict(first[2].context)
@@ -559,56 +559,56 @@ class TestSuiteAcquisition(AcquisitionCase):
             replace(policy, measurement=SuiteMeasurementPlan((changed_plan, *policy.measurement.suites[1:]))),
         ):
             self.write_reuse(evidence, change)
-            with self.subTest(change=change), self.assertRaises(ValueError):
+            with subtests.test(change=change), pytest.raises(ValueError):
                 self.reuse_plan()
-            self.assertFalse((self.root / "archive.tar.gz").exists())
+            assert not (self.root / "archive.tar.gz").exists()
         for field, value in (("cases", []), ("policy", {})):
             raw = json.loads(evidence.payload)
             raw["units"][0]["observations"]["current"]["sample"][field] = value
             self.write_reuse(replace(evidence, payload=deterministic_json(raw)), policy)
-            with self.assertRaises(ValueError):
+            with pytest.raises(ValueError):
                 self.reuse_plan()
         for key, value in (("gate-status", "failed"), ("repository", "other/library")):
             raw = json.loads(evidence.payload)
             raw["units"][0]["observations"]["current"]["source"]["context"][key] = value
             self.write_reuse(replace(evidence, payload=deterministic_json(raw)), policy)
-            with self.assertRaises(ValueError):
+            with pytest.raises(ValueError):
                 self.reuse_plan()
         self.write_reuse(replace(evidence, payload_schema="research-repo-tools/complete-run/v3"), policy)
-        with self.assertRaisesRegex(ValueError, "v4"):
+        with pytest.raises(ValueError, match="v4"):
             self.reuse_plan()
 
-    def test_reuse_revalidates_inputs_outputs_limits_and_rolls_back(self) -> None:
+    def test_reuse_revalidates_inputs_outputs_limits_and_rolls_back(self, subtests) -> None:
         evidence, policy = self.reuse_fixture()
         for name in ("run.json", "evidence.json", "reuse-policy.json", "archive.tar.gz"):
             candidate = self.reuse_plan()
             path = self.root / name
             before = path.read_bytes() if path.exists() else None
             path.write_bytes(b"concurrent replacement")
-            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "changed"):
+            with subtests.test(name=name), pytest.raises(ValueError, match="changed"):
                 publish_publication(candidate)
-            self.assertEqual(path.read_bytes(), b"concurrent replacement")
+            assert path.read_bytes() == b"concurrent replacement"
             if before is None:
                 path.unlink()
             else:
                 path.write_bytes(before)
-        with patch("research_repo_tools.files._replace_path", side_effect=OSError("interrupted")), self.assertRaises(OSError):
+        with patch("research_repo_tools.files._replace_path", side_effect=OSError("interrupted")), pytest.raises(OSError):
             publish_publication(self.reuse_plan())
-        self.assertFalse((self.root / "archive.tar.gz").exists())
+        assert not (self.root / "archive.tar.gz").exists()
         for output in ("run.json", "RUN.JSON", "run.json/nested", "../escaped.tar.gz"):
-            with self.subTest(output=output), self.assertRaises(ValueError):
+            with subtests.test(output=output), pytest.raises(ValueError):
                 plan_reuse_archive(self.root, "run.json", "evidence.json", "reuse-policy.json", output)
         for limits in (ArchiveLimits(members=2), ArchiveLimits(content_bytes=20), ArchiveLimits(archive_bytes=20)):
-            with self.subTest(limits=limits), self.assertRaises(ValueError):
+            with subtests.test(limits=limits), pytest.raises(ValueError):
                 self.reuse_plan(limits=limits)
         (self.root / "archive.tar.gz").write_bytes(b"previous immutable archive")
-        with self.assertRaisesRegex(ValueError, "immutable output differs"):
+        with pytest.raises(ValueError, match="immutable output differs"):
             self.reuse_plan()
-        self.assertEqual((self.root / "archive.tar.gz").read_bytes(), b"previous immutable archive")
-        self.assertEqual((self.root / "run.json").read_bytes(), evidence.payload)
-        self.assertEqual(serialize_reuse_policy(parse_reuse_policy((self.root / "reuse-policy.json").read_bytes())), serialize_reuse_policy(policy))
+        assert (self.root / "archive.tar.gz").read_bytes() == b"previous immutable archive"
+        assert (self.root / "run.json").read_bytes() == evidence.payload
+        assert serialize_reuse_policy(parse_reuse_policy((self.root / "reuse-policy.json").read_bytes())) == serialize_reuse_policy(policy)
 
-    def test_reuse_verifier_rejects_tampering_extra_members_and_unsafe_paths(self) -> None:
+    def test_reuse_verifier_rejects_tampering_extra_members_and_unsafe_paths(self, subtests) -> None:
         _, policy = self.reuse_fixture()
         publish_publication(self.reuse_plan())
         archive = self.root / "archive.tar.gz"
@@ -633,13 +633,13 @@ class TestSuiteAcquisition(AcquisitionCase):
                     member.size = len(data)
                     output.addfile(member, io.BytesIO(data))
             with tarfile.open(candidate) as source:
-                self.assertIn(name, source.getnames())
-            with self.subTest(name=name), self.assertRaises(ValueError):
+                assert name in source.getnames()
+            with subtests.test(name=name), pytest.raises(ValueError):
                 verify_reuse_archive(candidate, policy)
-        with self.assertRaises(ValueError):
+        with pytest.raises(ValueError):
             verify_reuse_archive(archive, replace(policy, identity="0" * 64))
 
-    def test_reuse_preserves_absolute_cross_host_results_but_rejects_requested_ratios(self) -> None:
+    def test_reuse_preserves_absolute_cross_host_results_but_rejects_requested_ratios(self, subtests) -> None:
         evidence, policy = self.reuse_fixture(mode="independent")
         raw = json.loads(evidence.payload)
         for unit in raw["units"]:
@@ -654,9 +654,9 @@ class TestSuiteAcquisition(AcquisitionCase):
         )
         self.write_reuse(evidence, policy)
         publish_publication(self.reuse_plan())
-        self.assertEqual(serialize_evidence(verify_reuse_archive(self.root / "archive.tar.gz", policy)), serialize_evidence(evidence))
+        assert serialize_evidence(verify_reuse_archive(self.root / "archive.tar.gz", policy)) == serialize_evidence(evidence)
         for pair in ((("baseline", "shared/case"), ("current", "shared/case")), (("current", "new/case"), ("current", "shared/case"))):
-            with self.subTest(pair=pair), self.assertRaisesRegex(ValueError, "ineligible"):
+            with subtests.test(pair=pair), pytest.raises(ValueError, match="ineligible"):
                 verify_reuse_archive(self.root / "archive.tar.gz", replace(policy, comparisons=(pair,)))
 
     def test_reuse_rejects_prospective_source_even_with_matching_release_label(self) -> None:
@@ -666,71 +666,71 @@ class TestSuiteAcquisition(AcquisitionCase):
         (self.root / "revision").write_bytes(b"prospective")
         with patch("research_repo_tools.source_exports.select_files", return_value=tuple(sorted(original))):
             self.reuse_fixture(working_tree=True)
-        with self.assertRaisesRegex(ValueError, "working-tree"):
+        with pytest.raises(ValueError, match="working-tree"):
             self.reuse_plan()
-        self.assertFalse((self.root / "archive.tar.gz").exists())
+        assert not (self.root / "archive.tar.gz").exists()
 
-    def test_reuse_rejects_cross_suite_storage_aliases(self) -> None:
+    def test_reuse_rejects_cross_suite_storage_aliases(self, subtests) -> None:
         evidence, policy = self.reuse_fixture()
         for storage in ("shared", "SHARED"):
             raw = json.loads(evidence.payload)
             raw["units"][1]["observations"]["current"]["sample"]["cases"][0]["storage_path"] = storage
             changed = replace(evidence, payload=deterministic_json(raw))
             self.write_reuse(changed, replace(policy, identity=run_identity(changed)))
-            with self.subTest(storage=storage), self.assertRaises(ValueError):
+            with subtests.test(storage=storage), pytest.raises(ValueError):
                 self.reuse_plan()
-            self.assertFalse((self.root / "archive.tar.gz").exists())
+            assert not (self.root / "archive.tar.gz").exists()
 
-    def test_union_ratios_removed_and_advanced_baseline(self) -> None:
+    def test_union_ratios_removed_and_advanced_baseline(self, subtests) -> None:
         for mode in ("common", "independent"):
-            with self.subTest(mode=mode):
+            with subtests.test(mode=mode):
                 selected = plan(self.log, mode=mode)
                 evidence = measure_pair(self.root, selected, PAIR, progress=self.quiet)
                 run = parse_suite_run(parse_evidence(*serialize_evidence(evidence)))
-                self.assertEqual(dict(run.phases)["baseline"].policy.expected, ("removed/case", "shared/case"))
-                self.assertEqual(dict(run.phases)["current"].policy.expected, ("new/case", "shared/case"))
-                self.assertEqual(comparison_incompatibilities(evidence, ("baseline", "shared/case"), ("current", "shared/case")), ())
+                assert dict(run.phases)["baseline"].policy.expected == ("removed/case", "shared/case")
+                assert dict(run.phases)["current"].policy.expected == ("new/case", "shared/case")
+                assert comparison_incompatibilities(evidence, ("baseline", "shared/case"), ("current", "shared/case")) == ()
                 validate_run_policy(evidence, selected, release=True)
                 for _, _, sample, _ in run.observations:
-                    self.assertEqual(dict(sample.cases[0].raw_files)["tukey.json"], b"[1, 2, 3, 4]\r\n")
+                    assert dict(sample.cases[0].raw_files)["tukey.json"] == b"[1, 2, 3, 4]\r\n"
                 report = render_run(evidence)
-                self.assertIn(b"outside declared release interval", report)
-                self.assertIn(b"one-sided workload", report)
+                assert b"outside declared release interval" in report
+                assert b"one-sided workload" in report
         calls = self.log.read_text().splitlines()
-        self.assertFalse(any(line.startswith("new ") and line.endswith(" old") for line in calls))
-        self.assertFalse(any(line.startswith("removed ") and line.endswith(" new") for line in calls))
+        assert not any(line.startswith("new ") and line.endswith(" old") for line in calls)
+        assert not any(line.startswith("removed ") and line.endswith(" new") for line in calls)
         revisions = {"v1.1.0": sources(("new",), "old"), "v1.2.0": sources(("new",), "new")}
         with patch("research_repo_tools.source_exports._git", side_effect=git_model(revisions)):
             evidence = measure_pair(self.root, plan(self.log, ("new",)), ReleasePair("v1.2.0", "v1.1.0"), progress=self.quiet)
-        self.assertEqual(len(parse_suite_run(evidence).observations), 2)
+        assert len(parse_suite_run(evidence).observations) == 2
 
     def test_supported_compile_and_missing_case_fail_instead_of_becoming_unavailable(self) -> None:
         selected = plan(self.log, ("new",))
         revisions = {"v1.1.0": sources((), "old"), "v1.2.0": sources(("new",), "new")}
-        with patch("research_repo_tools.source_exports._git", side_effect=git_model(revisions)), self.assertRaises(subprocess.CalledProcessError):
+        with patch("research_repo_tools.source_exports._git", side_effect=git_model(revisions)), pytest.raises(subprocess.CalledProcessError):
             measure_pair(self.root, selected, ReleasePair("v1.2.0", "v1.1.0"), progress=self.quiet)
         first = selected.suites[0]
         policy = first.measurement.current.policy
         assert isinstance(policy, DiscoveryPolicy)
         changed = replace(policy, discovery=replace(policy.discovery, required=("new/missing",)))
         invalid = SuiteMeasurementPlan((replace(first, measurement=replace(first.measurement, current=replace(first.measurement.current, policy=changed))),))
-        with self.assertRaisesRegex(ValueError, "required"):
+        with pytest.raises(ValueError, match="required"):
             measure_pair(self.root, invalid, PAIR, progress=self.quiet)
 
-    def test_exports_follow_required_phases_and_release_completed_suites(self) -> None:
+    def test_exports_follow_required_phases_and_release_completed_suites(self, subtests) -> None:
         for mode in ("common", "independent"):
-            with self.subTest(mode=mode):
+            with subtests.test(mode=mode):
                 exports = {}
 
                 def observe_export(destination):
                     suite = destination.name.rsplit("-", 1)[0]
-                    self.assertTrue(all(not path.exists() for name, path in exports.items() if name.rsplit("-", 1)[0] != suite))
+                    assert all(not path.exists() for name, path in exports.items() if name.rsplit("-", 1)[0] != suite)
                     exports[destination.name] = destination
 
                 def checked_command(command, args=(), **kwargs):
                     if args[1:3] == ("new", "measure"):
-                        self.assertFalse(exports["shared-baseline"].exists())
-                        self.assertFalse(exports["shared-current"].exists())
+                        assert not exports["shared-baseline"].exists()
+                        assert not exports["shared-current"].exists()
                     return run_command_live(command, args, **kwargs)
 
                 with (
@@ -741,9 +741,9 @@ class TestSuiteAcquisition(AcquisitionCase):
                 expected = {"shared-baseline", "shared-current", "new-current", "removed-baseline"}
                 if mode == "common":
                     expected.add("removed-current")  # Supplies the current harness, never measured.
-                self.assertEqual(set(exports), expected)
-                self.assertTrue(all(not path.exists() for path in exports.values()))
-                self.assertEqual(len(parse_suite_run(evidence).observations), 4)
+                assert set(exports) == expected
+                assert all(not path.exists() for path in exports.values())
+                assert len(parse_suite_run(evidence).observations) == 4
 
     def test_late_gate_failure_precedes_all_timing_and_releases_exports(self) -> None:
         selected = plan(self.log, ("shared", "later"))
@@ -757,20 +757,20 @@ class TestSuiteAcquisition(AcquisitionCase):
                 return False
 
         events = []
-        with observe_exports(exports.append), self.assertRaisesRegex(ValueError, "gate failed"):
+        with observe_exports(exports.append), pytest.raises(ValueError, match="gate failed"):
             measure_pair(self.root, selected, PAIR, progress=ConsumerReporter(mode="none", observer=events.append))
         rejected = [event for event in events if event["suite"] == "later" and event["phase"] == "current" and event["state"] == "gate"]
-        self.assertEqual([event["event"] for event in rejected], ["started", "failed"])
-        self.assertEqual(events[-1], rejected[-1])
-        self.assertTrue(all(event["completed"] == 0 and event["remaining"] is None for event in events))
-        self.assertIn("shared gate new", self.log.read_text())
-        self.assertNotIn(" measure ", self.log.read_text())
-        self.assertTrue(all(not path.exists() for path in exports))
+        assert [event["event"] for event in rejected] == ["started", "failed"]
+        assert events[-1] == rejected[-1]
+        assert all(event["completed"] == 0 and event["remaining"] is None for event in events)
+        assert "shared gate new" in self.log.read_text()
+        assert " measure " not in self.log.read_text()
+        assert all(not path.exists() for path in exports)
 
-    def test_gate_interruption_preserves_discovered_budget_and_empty_checkpoint(self) -> None:
+    def test_gate_interruption_preserves_discovered_budget_and_empty_checkpoint(self, subtests) -> None:
         selected = plan(self.log, ("shared",))
         for phase in ("baseline", "current"):
-            with self.subTest(phase=phase):
+            with subtests.test(phase=phase):
                 self.log.write_bytes(b"")
                 events = []
                 reporter = ProgressReporter(mode="none", observer=events.append)
@@ -785,24 +785,24 @@ class TestSuiteAcquisition(AcquisitionCase):
                         raise interruption
                     return result
 
-                with patch("research_repo_tools.common_measurement.run_command_live", side_effect=interrupt), self.assertRaises(KeyboardInterrupt) as caught:
+                with patch("research_repo_tools.common_measurement.run_command_live", side_effect=interrupt), pytest.raises(KeyboardInterrupt) as caught:
                     measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, progress=reporter)
-                self.assertIs(caught.exception, interruption)
+                assert caught.value is interruption
                 last = events[-1]
-                self.assertEqual((last["event"], last["state"], last["suite"], last["phase"]), ("interrupted", "gate", "shared", phase))
-                self.assertEqual((last["completed"], last["remaining"], last["total"]), (0, 2, 2))
-                self.assertEqual([item["remaining"] for item in last["inventory"]], [1, 1])
+                assert (last["event"], last["state"], last["suite"], last["phase"]) == ("interrupted", "gate", "shared", phase)
+                assert (last["completed"], last["remaining"], last["total"]) == (0, 2, 2)
+                assert [item["remaining"] for item in last["inventory"]] == [1, 1]
                 rejected = [
                     event["event"]
                     for event in events
                     if event["state"] == "gate" and event["phase"] == phase and event["total"] is not None and event["event"] != "budget"
                 ]
-                self.assertEqual(rejected, ["started", "interrupted"])
-                self.assertNotIn(" measure ", self.log.read_text())
-                self.assertEqual(list(checkpoint.glob("unit-*.json")), [])
-                self.assertFalse((checkpoint / ".writer").exists())
+                assert rejected == ["started", "interrupted"]
+                assert " measure " not in self.log.read_text()
+                assert list(checkpoint.glob("unit-*.json")) == []
+                assert not (checkpoint / ".writer").exists()
 
-    def test_cli_rejected_gates_preserve_native_diagnostics_and_existing_evidence(self) -> None:
+    def test_cli_rejected_gates_preserve_native_diagnostics_and_existing_evidence(self, subtests) -> None:
         # Run the CLI in a child so native inherited stdout/stderr are captured
         # at the real process boundary in source, wheel and sdist consumers.
         program = r"""import json, sys
@@ -832,7 +832,7 @@ sys.exit(status)
 """
         for kind in ("pair", "suite"):
             for phase in ("baseline", "current"):
-                with self.subTest(kind=kind, phase=phase), tempfile.TemporaryDirectory() as temporary:
+                with subtests.test(kind=kind, phase=phase), tempfile.TemporaryDirectory() as temporary:
                     root = Path(temporary).resolve()
                     original = {"run.json": b"retained payload\r\n", "evidence.json": b"retained manifest\r\n"}
                     for name, data in original.items():
@@ -843,27 +843,25 @@ sys.exit(status)
                         check=False,
                         timeout=60,
                     )
-                    self.assertEqual(result.returncode, 1, result.stderr)
-                    self.assertEqual(result.stdout, b"gate stdout\r\n\xff\n", result.stderr)
-                    self.assertIn(b"gate stderr\r\n\xfe\n", result.stderr)
-                    self.assertIn(f"{phase} preflight gate failed".encode(), result.stderr)
+                    assert result.returncode == 1, result.stderr
+                    assert result.stdout == b"gate stdout\r\n\xff\n", result.stderr
+                    assert b"gate stderr\r\n\xfe\n" in result.stderr
+                    assert f"{phase} preflight gate failed".encode() in result.stderr
                     events = [json.loads(line) for line in result.stderr.splitlines() if line.startswith(b"{")]
                     last = events[-1]
-                    self.assertEqual(
-                        (last["event"], last["state"], last["suite"], last["phase"]), ("failed", "gate", "shared" if kind == "suite" else None, phase)
-                    )
+                    assert (last["event"], last["state"], last["suite"], last["phase"]) == ("failed", "gate", "shared" if kind == "suite" else None, phase)
                     rejected = [event["event"] for event in events if event["state"] == "gate" and event["phase"] == phase]
-                    self.assertEqual(rejected, ["started", "failed"])
-                    self.assertTrue(all(event["completed"] == 0 and event["remaining"] is None for event in events))
-                    self.assertFalse(any(event["state"] in {"acquisition", "retention"} for event in events))
-                    self.assertNotIn(" measure ", (root / "calls.log").read_text())
+                    assert rejected == ["started", "failed"]
+                    assert all(event["completed"] == 0 and event["remaining"] is None for event in events)
+                    assert not any(event["state"] in {"acquisition", "retention"} for event in events)
+                    assert " measure " not in (root / "calls.log").read_text()
                     for name, data in original.items():
-                        self.assertEqual((root / name).read_bytes(), data)
-                    self.assertFalse((root / "report.md").exists())
+                        assert (root / name).read_bytes() == data
+                    assert not (root / "report.md").exists()
 
-    def test_recreated_exports_reject_changed_host_or_discovery_before_timing(self) -> None:
+    def test_recreated_exports_reject_changed_host_or_discovery_before_timing(self, subtests) -> None:
         for changed in ("host", "discovery"):
-            with self.subTest(changed=changed):
+            with subtests.test(changed=changed):
                 self.log.write_bytes(b"")
                 exports = []
                 preparations = 0
@@ -886,13 +884,13 @@ sys.exit(status)
                     observe_exports(observe_export),
                     patch("research_repo_tools.measurement.capture_host", side_effect=host),
                     patch("research_repo_tools.criterion_inventory.run_command", side_effect=discovery),
-                    self.assertRaisesRegex(ValueError, "preparation changed before measurement"),
+                    pytest.raises(ValueError, match="preparation changed before measurement"),
                 ):
                     measure_pair(self.root, plan(self.log, ("shared",)), PAIR, progress=self.quiet)
-                self.assertNotIn(" measure ", self.log.read_text())
-                self.assertTrue(all(not path.exists() for path in exports))
+                assert " measure " not in self.log.read_text()
+                assert all(not path.exists() for path in exports)
 
-    def test_session_environment_changes_allow_resume_and_other_changes_reject(self) -> None:
+    def test_session_environment_changes_allow_resume_and_other_changes_reject(self, subtests) -> None:
         selected = plan(self.log, ("shared",))
         first = selected.suites[0]
         configured = replace(
@@ -931,14 +929,14 @@ sys.exit(status)
             for name in ignored:
                 os.environ[name] = "second"
             measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, resume=True, progress=self.quiet)
-            self.assertEqual((checkpoint / "unit-shared.json").read_bytes(), accepted)
-            self.assertEqual(self.log.read_text().splitlines().count("shared measure old"), 1)
-            self.assertEqual(self.log.read_text().splitlines().count("shared measure new"), 1)
+            assert (checkpoint / "unit-shared.json").read_bytes() == accepted
+            assert self.log.read_text().splitlines().count("shared measure old") == 1
+            assert self.log.read_text().splitlines().count("shared measure new") == 1
             for name in ("RRT_UNKNOWN_SESSION_VALUE", "SSH_UNKNOWN_VALUE", "OMP_NUM_THREADS", "PATH", "TERM"):
-                with self.subTest(name=name), patch.dict(os.environ, {name: "changed"}), self.assertRaisesRegex(ValueError, "environment-sha256"):
+                with subtests.test(name=name), patch.dict(os.environ, {name: "changed"}), pytest.raises(ValueError, match="environment-sha256"):
                     measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, resume=True, progress=self.quiet)
             changed = SuiteMeasurementPlan((replace(first, measurement=replace(configured, current=replace(configured.current, environment=()))),))
-            with self.assertRaisesRegex(ValueError, "declaration"):
+            with pytest.raises(ValueError, match="declaration"):
                 measure_pair(self.root, changed, PAIR, checkpoint=checkpoint, resume=True, progress=self.quiet)
 
             def changing_input(command, args=(), **kwargs):
@@ -947,7 +945,7 @@ sys.exit(status)
 
             with (
                 patch("research_repo_tools.common_measurement.run_command_live", side_effect=changing_input),
-                self.assertRaisesRegex(ValueError, "acquisition environment changed"),
+                pytest.raises(ValueError, match="acquisition environment changed"),
             ):
                 measure_pair(self.root, selected, PAIR, progress=self.quiet)
 
@@ -971,10 +969,10 @@ sys.exit(status)
             ),
         )
         validate_run_policy(changed, selected)
-        with self.assertRaisesRegex(ValueError, "same-release"):
+        with pytest.raises(ValueError, match="same-release"):
             validate_run_policy(changed, selected, release=True)
 
-    def test_document_publication_uses_current_phase_source_inventory(self) -> None:
+    def test_document_publication_uses_current_phase_source_inventory(self, subtests) -> None:
         self.revisions["v1.0.0"]["baseline-only.json"] = b"historical compiler input\r\n"
         self.revisions["v1.1.0"]["current-input.json"] = b"current compiler input\r\n"
         self.stack.enter_context(patch("research_repo_tools.source_exports._git", side_effect=git_model(self.revisions)))
@@ -1022,14 +1020,14 @@ sys.exit(status)
             prepared = load_publication(self.root, "publication.toml")
             current = self.root / "current-input.json"
             original = current.read_bytes()
-            self.assertEqual(dict(prepared.originals)[current.name], original)
-            self.assertNotIn("baseline-only.json", dict(prepared.originals))
+            assert dict(prepared.originals)[current.name] == original
+            assert "baseline-only.json" not in dict(prepared.originals)
             publish_publication(prepared)
             published = document.read_bytes()
-            self.assertTrue(published.startswith(b"head\r\n"))
-            self.assertTrue(published.endswith(b"tail\r\n"))
-            self.assertIn(b"Current", published)
-            self.assertEqual(publish_publication(load_publication(self.root, "publication.toml")), ())
+            assert published.startswith(b"head\r\n")
+            assert published.endswith(b"tail\r\n")
+            assert b"Current" in published
+            assert publish_publication(load_publication(self.root, "publication.toml")) == ()
             added = self.root / "current-added.json"
             for damage in ("changed", "deleted", "added"):
                 current.write_bytes(original)
@@ -1041,16 +1039,16 @@ sys.exit(status)
                     current.unlink()
                 else:
                     added.write_bytes(b"new matching compiler input\r\n")
-                with self.subTest(damage=damage):
-                    with self.assertRaisesRegex(ValueError, "publication (input or output|source inventory) changed"):
+                with subtests.test(damage=damage):
+                    with pytest.raises(ValueError, match="publication (input or output|source inventory) changed"):
                         publish_publication(prepared)
-                    with self.assertRaisesRegex(ValueError, "source-inventory differs from measured inputs|source pattern has no matches"):
+                    with pytest.raises(ValueError, match="source-inventory differs from measured inputs|source pattern has no matches"):
                         load_publication(self.root, "publication.toml")
-                    self.assertEqual(document.read_bytes(), published)
-        self.assertEqual(self.log.read_bytes(), measured)
-        self.assertEqual(((self.root / "run.json").read_bytes(), (self.root / "evidence.json").read_bytes()), (payload, manifest))
+                    assert document.read_bytes() == published
+        assert self.log.read_bytes() == measured
+        assert ((self.root / "run.json").read_bytes(), (self.root / "evidence.json").read_bytes()) == (payload, manifest)
 
-    def test_prepare_artifacts_derive_suite_inventories(self) -> None:
+    def test_prepare_artifacts_derive_suite_inventories(self, subtests) -> None:
         original = self.revisions["v1.1.0"]
         for name, data in original.items():
             (self.root / name).write_bytes(data)
@@ -1073,7 +1071,7 @@ sys.exit(status)
         tagged_files = None
 
         def publication_git(args, *, cwd, check=True):
-            self.assertEqual(cwd, self.root)
+            assert cwd == self.root
             command = tuple(args)
             status, output = 0, b""
             if command == ("--no-pager", "show-ref", "--verify", "--quiet", "refs/tags/v1.1.0"):
@@ -1100,9 +1098,9 @@ sys.exit(status)
         output_path = self.root / "result.csv"
         output_path.write_bytes(b"previous artifact\r\n")
         prepared = load_publication(self.root, "publication.toml", artifacts_only=True)
-        self.assertTrue(prepared.glob_checks)
+        assert prepared.glob_checks
         for name in ("revision", "apis.json", "bench.py", "input-shared.json"):
-            self.assertEqual(dict(prepared.originals)[name], original[name])
+            assert dict(prepared.originals)[name] == original[name]
         expected_files = {
             **{name: original[name] for name in ("revision", "apis.json", "bench.py", "input-shared.json")},
             "run.json": payload,
@@ -1110,18 +1108,18 @@ sys.exit(status)
             "result.csv": dict(prepared.outputs)["result.csv"],
         }
         tagged_files = dict(expected_files)
-        self.assertEqual(load_publication(self.root, "publication.toml", artifacts_only=True).outputs, prepared.outputs)
+        assert load_publication(self.root, "publication.toml", artifacts_only=True).outputs == prepared.outputs
         for name in ("revision", "run.json", "evidence.json", "result.csv"):
             tagged_files = {**expected_files, name: b"different tagged bytes\r\n"}
-            with self.subTest(path=name):
-                with self.assertRaisesRegex(ValueError, "exact publication artifact"):
+            with subtests.test(path=name):
+                with pytest.raises(ValueError, match="exact publication artifact"):
                     load_publication(self.root, "publication.toml", artifacts_only=True)
-                with self.assertRaisesRegex(ValueError, "exact publication artifact"):
+                with pytest.raises(ValueError, match="exact publication artifact"):
                     publish_publication(prepared)
-                self.assertEqual(output_path.read_bytes(), b"previous artifact\r\n")
+                assert output_path.read_bytes() == b"previous artifact\r\n"
         tagged_files = dict(expected_files)
         publish_publication(prepared)
-        self.assertEqual(output_path.read_bytes(), expected_files["result.csv"])
+        assert output_path.read_bytes() == expected_files["result.csv"]
         tagged_files = None
         source_inventory = 'current-sources=["revision", "apis.json"]\n'
         harness_inventory = 'current-harness=["bench.py", "input-shared.json"]\n'
@@ -1130,14 +1128,14 @@ sys.exit(status)
                 (self.root / "publication.toml").write_text(
                     inventory + config.replace('tag-policy="prepare"', f'tag-policy="{policy}"'), encoding="utf-8", newline="\n"
                 )
-                with self.subTest(policy=policy, inventory=inventory), self.assertRaisesRegex(ValueError, "suite evidence derives current input checks"):
+                with subtests.test(policy=policy, inventory=inventory), pytest.raises(ValueError, match="suite evidence derives current input checks"):
                     load_publication(self.root, "publication.toml", artifacts_only=True)
         (self.root / "input-shared.json").write_bytes(b"changed after acquisition")
         (self.root / "publication.toml").write_text(config, encoding="utf-8", newline="\n")
-        with self.assertRaisesRegex(ValueError, "differs from measured inputs"):
+        with pytest.raises(ValueError, match="differs from measured inputs"):
             load_publication(self.root, "publication.toml", artifacts_only=True)
         (self.root / "publication.toml").write_text(config.replace('tag-policy="prepare"', 'tag-policy="existing"'), encoding="utf-8", newline="\n")
-        self.assertFalse(load_publication(self.root, "publication.toml", artifacts_only=True).glob_checks)
+        assert not load_publication(self.root, "publication.toml", artifacts_only=True).glob_checks
 
     def test_resume_reuses_complete_pair_and_recollects_interrupted_pair(self) -> None:
         selected = plan(self.log, ("shared", "later"))
@@ -1148,23 +1146,23 @@ sys.exit(status)
                 raise KeyboardInterrupt()
             return run_command_live(command, args, **kwargs)
 
-        with patch("research_repo_tools.common_measurement.run_command_live", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+        with patch("research_repo_tools.common_measurement.run_command_live", side_effect=interrupt), pytest.raises(KeyboardInterrupt):
             measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, progress=self.quiet)
-        self.assertTrue((checkpoint / "unit-shared.json").is_file())
-        self.assertFalse((checkpoint / "unit-later.json").exists())
+        assert (checkpoint / "unit-shared.json").is_file()
+        assert not (checkpoint / "unit-later.json").exists()
         original = (checkpoint / "unit-shared.json").read_bytes()
         evidence = measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, resume=True, progress=ProgressReporter(mode="none"))
-        self.assertEqual((checkpoint / "unit-shared.json").read_bytes(), original)
+        assert (checkpoint / "unit-shared.json").read_bytes() == original
         calls = self.log.read_text().splitlines()
-        self.assertEqual(calls.count("shared measure old"), 1)
-        self.assertEqual(calls.count("shared measure new"), 1)
-        self.assertEqual(calls.count("later measure old"), 2)
-        self.assertEqual(calls.count("later measure new"), 1)
-        self.assertEqual(comparison_incompatibilities(evidence, ("baseline", "shared/case"), ("current", "shared/case")), ())
-        self.assertTrue(comparison_incompatibilities(evidence, ("current", "shared/case"), ("current", "later/case")))
+        assert calls.count("shared measure old") == 1
+        assert calls.count("shared measure new") == 1
+        assert calls.count("later measure old") == 2
+        assert calls.count("later measure new") == 1
+        assert comparison_incompatibilities(evidence, ("baseline", "shared/case"), ("current", "shared/case")) == ()
+        assert comparison_incompatibilities(evidence, ("current", "shared/case"), ("current", "later/case"))
         validate_run_policy(evidence, selected, release=True)
         with patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("offline rendering must not run native commands")):
-            self.assertIn(b"shared/case", render_run(evidence))
+            assert b"shared/case" in render_run(evidence)
 
     def test_rejected_resume_preserves_journal_and_detects_ownership_corruption_and_drift(self) -> None:
         selected = plan(self.log, ("shared",))
@@ -1173,35 +1171,35 @@ sys.exit(status)
         original = {path.name: path.read_bytes() for path in checkpoint.iterdir()}
         first = selected.suites[0]
         changed = SuiteMeasurementPlan((replace(first, contract="changed"),))
-        with self.assertRaisesRegex(ValueError, "identity changed"):
+        with pytest.raises(ValueError, match="identity changed"):
             measure_pair(self.root, changed, PAIR, checkpoint=checkpoint, resume=True, progress=self.quiet)
-        self.assertEqual({path.name: path.read_bytes() for path in checkpoint.iterdir()}, original)
+        assert {path.name: path.read_bytes() for path in checkpoint.iterdir()} == original
         events = []
         with (
             patch("research_repo_tools.measurement.capture_host", return_value=replace(HOST, cpu="different")),
-            self.assertRaisesRegex(ValueError, "checkpoint observations differ"),
+            pytest.raises(ValueError, match="checkpoint observations differ"),
         ):
             measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, resume=True, progress=ProgressReporter(mode="none", observer=events.append))
-        self.assertEqual((events[-1]["event"], events[-1]["state"], events[-1]["suite"]), ("failed", "checkpoint", "shared"))
-        self.assertEqual({path.name: path.read_bytes() for path in checkpoint.iterdir()}, original)
+        assert (events[-1]["event"], events[-1]["state"], events[-1]["suite"]) == ("failed", "checkpoint", "shared")
+        assert {path.name: path.read_bytes() for path in checkpoint.iterdir()} == original
         (checkpoint / ".writer").mkdir()
-        with self.assertRaisesRegex(ValueError, "writer"):
+        with pytest.raises(ValueError, match="writer"):
             measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, resume=True, progress=self.quiet)
         (checkpoint / ".writer").rmdir()
         for data in (b'{"unit":', original["unit-shared.json"].replace(b"shared-v1", b"changed-v1")):
             (checkpoint / "unit-shared.json").write_bytes(data)
-            with self.assertRaises(ValueError):
+            with pytest.raises(ValueError):
                 measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, resume=True, progress=self.quiet)
-            self.assertEqual((checkpoint / "unit-shared.json").read_bytes(), data)
+            assert (checkpoint / "unit-shared.json").read_bytes() == data
 
     def test_one_sided_disjoint_semantic_changes_and_presentation(self) -> None:
         selected = plan(self.log, ("new",))
         evidence = measure_pair(self.root, selected, PAIR, progress=self.quiet)
         run = validate_run_evidence(evidence)
         assert isinstance(run, SuiteRun)
-        self.assertEqual(dict(run.phases)["baseline"].cases, ())
-        self.assertIn(b"new/case", render_run(evidence))
-        with self.assertRaisesRegex(ValueError, "no eligible"):
+        assert dict(run.phases)["baseline"].cases == ()
+        assert b"new/case" in render_run(evidence)
+        with pytest.raises(ValueError, match="no eligible"):
             validate_run_policy(evidence, selected, release=True)
         both = measure_pair(self.root, plan(self.log), PAIR, progress=self.quiet)
         layout = RunLayout(
@@ -1214,23 +1212,23 @@ sys.exit(status)
             "ns",
             comparisons=(("shared/baseline", "shared/current"),),
         )
-        self.assertIn("| 1 | 0 |", render_run_table(both, layout))
-        self.assertIn(b"<svg", render_run_ratios(both, layout))
+        assert "| 1 | 0 |" in render_run_table(both, layout)
+        assert b"<svg" in render_run_ratios(both, layout)
         raw = json.loads(both.payload)
         source = raw["units"][0]["observations"]["current"]["source"]
         source["context"]["environment"] = '{"FLAGS":"different"}'
-        with self.assertRaises(ValueError):
+        with pytest.raises(ValueError):
             validate_run_evidence(replace(both, payload=deterministic_json(raw)))
 
     def test_schema5_backend_and_duplicate_ownership_rejected(self) -> None:
         selected = plan(self.log, ("shared",))
         first = selected.suites[0]
-        with self.assertRaisesRegex(ValueError, "backend export"):
+        with pytest.raises(ValueError, match="backend export"):
             replace(first, measurement=replace(first.measurement, backend="worktree"))
         duplicate = SuiteMeasurementPlan((first, replace(first, name="duplicate")))
-        with self.assertRaisesRegex(ValueError, "duplicate benchmark ownership"):
+        with pytest.raises(ValueError, match="duplicate benchmark ownership"):
             measure_pair(self.root, duplicate, PAIR, progress=self.quiet)
-        self.assertNotIn(" measure ", self.log.read_text())
+        assert " measure " not in self.log.read_text()
 
     def test_semantically_changed_same_native_id_is_absolute_only(self) -> None:
         first = plan(self.log, ("shared",)).suites[0]
@@ -1238,8 +1236,8 @@ sys.exit(status)
             (replace(first, name="original", before="v1.1.0"), replace(first, name="changed", contract="changed-semantics", since="v1.1.0"))
         )
         evidence = measure_pair(self.root, selected, PAIR, progress=self.quiet)
-        self.assertTrue(comparison_incompatibilities(evidence, ("baseline", "shared/case"), ("current", "shared/case")))
-        with self.assertRaisesRegex(ValueError, "no eligible"):
+        assert comparison_incompatibilities(evidence, ("baseline", "shared/case"), ("current", "shared/case"))
+        with pytest.raises(ValueError, match="no eligible"):
             validate_run_policy(evidence, selected, release=True)
 
     def test_cli_checkpoint_offline_promotion_and_readme_retry(self) -> None:
@@ -1248,13 +1246,13 @@ sys.exit(status)
     def test_cli_scheduled_measurement_report_and_explicit_trial_readme(self) -> None:
         self._cli_checkpoint_offline_promotion_and_readme_retry(scheduled=True)
 
-    def test_release_resume_requires_correctness_before_suite_measurement(self) -> None:
-        self._check_release_checkpoint(scheduled=False)
+    def test_release_resume_requires_correctness_before_suite_measurement(self, resources) -> None:
+        self._check_release_checkpoint(resources, scheduled=False)
 
-    def test_release_resume_requires_correctness_before_scheduled_measurement(self) -> None:
-        self._check_release_checkpoint(scheduled=True)
+    def test_release_resume_requires_correctness_before_scheduled_measurement(self, resources) -> None:
+        self._check_release_checkpoint(resources, scheduled=True)
 
-    def _check_release_checkpoint(self, *, scheduled: bool) -> None:
+    def _check_release_checkpoint(self, resources, *, scheduled: bool) -> None:
         from research_repo_tools.performance_release import measure_release, prepare_performance
         from tests.performance.public_preparation_consumer import add_correctness_fixture, fixture
 
@@ -1275,9 +1273,9 @@ sys.exit(status)
         (self.root / settings.report).write_bytes(b'schema=2\ncurrent="report.md"\narchive="history"\ntitle="Timings"\n')
         revisions = {PAIR.current: "b" * 40, PAIR.baseline: "a" * 40, "HEAD": "b" * 40}
         for module in ("performance_release", "validation"):
-            self.enterContext(patch(f"research_repo_tools.{module}.resolve_revision", side_effect=lambda root, ref: revisions[ref]))
-        self.enterContext(patch("research_repo_tools.performance_release.run_git_bytes", return_value=subprocess.CompletedProcess([], 0, b"")))
-        self.enterContext(patch("research_repo_tools.release_assets._require_local_checkout"))
+            resources.enter_context(patch(f"research_repo_tools.{module}.resolve_revision", side_effect=lambda root, ref: revisions[ref]))
+        resources.enter_context(patch("research_repo_tools.performance_release.run_git_bytes", return_value=subprocess.CompletedProcess([], 0, b"")))
+        resources.enter_context(patch("research_repo_tools.release_assets._require_local_checkout"))
         prepare_performance(self.root, settings)
 
         def measured_phases():
@@ -1290,30 +1288,30 @@ sys.exit(status)
         measure_pair(self.root, selected, PAIR, checkpoint=self.root / ungated, progress=self.quiet)
         original = journal(ungated)
         phases = [b"shared measure old", b"shared measure new"]
-        self.assertEqual(measured_phases(), phases)
-        with self.assertRaisesRegex(ValueError, "checkpoint identity changed"):
+        assert measured_phases() == phases
+        with pytest.raises(ValueError, match="checkpoint identity changed"):
             measure_release(self.root, settings, checkpoint=ungated, resume=True, progress=self.quiet)
-        self.assertEqual(measured_phases(), phases)
-        self.assertEqual(journal(ungated), original)
-        self.assertFalse((self.root / settings.payload).exists())
+        assert measured_phases() == phases
+        assert journal(ungated) == original
+        assert not (self.root / settings.payload).exists()
 
         # Interrupt after sampling so that the next release must recover the original observations.
-        with patch("research_repo_tools.performance_acquisition.publish_evidence", side_effect=InterruptedError), self.assertRaises(InterruptedError):
+        with patch("research_repo_tools.performance_acquisition.publish_evidence", side_effect=InterruptedError), pytest.raises(InterruptedError):
             measure_release(self.root, settings, checkpoint=gated, progress=self.quiet)
         original = journal(gated)
-        self.assertEqual(measured_phases(), phases * 2)
+        assert measured_phases() == phases * 2
         source = self.root / "source.py"
         tested = source.read_bytes()
         source.write_bytes(tested + b"# changed correctness fixture\n")
-        with self.assertRaisesRegex(ValueError, "checkpoint identity changed"):
+        with pytest.raises(ValueError, match="checkpoint identity changed"):
             measure_release(self.root, settings, checkpoint=gated, resume=True, progress=self.quiet)
-        self.assertEqual(journal(gated), original)
-        self.assertEqual(measured_phases(), phases * 2)
-        self.assertFalse((self.root / settings.payload).exists())
+        assert journal(gated) == original
+        assert measured_phases() == phases * 2
+        assert not (self.root / settings.payload).exists()
         source.write_bytes(tested)
         measure_release(self.root, settings, checkpoint=gated, resume=True, progress=self.quiet)
-        self.assertEqual(journal(gated), original)
-        self.assertEqual(measured_phases(), phases * 2)
+        assert journal(gated) == original
+        assert measured_phases() == phases * 2
         retained = parse_evidence((self.root / settings.payload).read_bytes(), (self.root / settings.manifest).read_bytes())
         validate_run_policy(retained, selected, release=True)
 
@@ -1358,16 +1356,16 @@ sys.exit(status)
             patch("research_repo_tools.dependency_provenance.check_release_dependencies"),
         ):
             provider.side_effect = OSError("release history unavailable")
-            self.assertNotEqual(main(command), 0)
+            assert main(command) != 0
             provider.side_effect = None
             provider.return_value = [prior]
-            self.assertNotEqual(main(command), 0)
+            assert main(command) != 0
             drafts = [{**prior, "draft": True, "id": index} for index in range(2, 102)]
             provider.side_effect = [drafts, [prior]]
-            self.assertNotEqual(main(command), 0)
+            assert main(command) != 0
             provider.side_effect = None
-            self.assertFalse(self.log.exists())
-            self.assertFalse(owner.exists())
+            assert not self.log.exists()
+            assert not owner.exists()
             provider.return_value = [{**prior, "draft": True}]
             baseline_only = json.loads(json.dumps(declaration))
             for suite in baseline_only["suites"]:
@@ -1377,43 +1375,43 @@ sys.exit(status)
                 patch("research_repo_tools.performance_acquisition.measure_and_retain", side_effect=AssertionError("invalid plan must not acquire")) as acquire,
                 patch("sys.stderr", new_callable=io.StringIO) as errors,
             ):
-                self.assertNotEqual(main(command), 0)
-                self.assertIn("at least one current-phase series", errors.getvalue())
+                assert main(command) != 0
+                assert "at least one current-phase series" in errors.getvalue()
                 acquire.assert_not_called()
-            self.assertFalse(self.log.exists())
-            self.assertFalse(owner.exists())
-            self.assertFalse((self.root / "scratch/run.json").exists())
-            self.assertFalse((self.root / "scratch/evidence.json").exists())
+            assert not self.log.exists()
+            assert not owner.exists()
+            assert not (self.root / "scratch/run.json").exists()
+            assert not (self.root / "scratch/evidence.json").exists()
             (self.root / "measurement.toml").write_bytes(inventory["measurement.toml"])
-            self.assertEqual(main(command), 0)
-            self.assertEqual(self.log.read_bytes().count(b"shared measure"), 1)
+            assert main(command) == 0
+            assert self.log.read_bytes().count(b"shared measure") == 1
             raw = ((owner / "run.json").read_bytes(), (owner / "evidence.json").read_bytes())
             retained = parse_evidence(*raw)
-            self.assertEqual(retained.payload_schema, RUN_SCHEMA_V6)
-            self.assertEqual(tuple(dict(retained.sources)), ("current",))
+            assert retained.payload_schema == RUN_SCHEMA_V6
+            assert tuple(dict(retained.sources)) == ("current",)
             layout = RunLayout((SeriesSelection("shared/current", "Current", (("case", "shared/case"),)),), (RunRow("case", "Case"),), "median", "ns")
-            self.assertIn("Confidence level: 95%.", render_run_table(retained, layout, style=RunTableStyle(timing_legend=True)))
-            self.assertEqual(serialize_evidence(load_latest_run(self.root, "docs/runs")), raw)
+            assert "Confidence level: 95%." in render_run_table(retained, layout, style=RunTableStyle(timing_legend=True))
+            assert serialize_evidence(load_latest_run(self.root, "docs/runs")) == raw
             report = (self.root / "docs/first.md").read_bytes()
-            self.assertIn(b"no published predecessor", report)
-            self.assertIn(b"measured source is a working-tree snapshot", report)
-            self.assertRegex(report, rb"listed revision is its base\s+commit")
-            self.assertIn(b"measured source SHA-256 identifies the snapshot", report)
+            assert b"no published predecessor" in report
+            assert b"measured source is a working-tree snapshot" in report
+            assert re.search(rb"listed revision is its base\s+commit", report) is not None
+            assert b"measured source SHA-256 identifies the snapshot" in report
             for _, _, _, source in parse_suite_run(retained).observations:
                 assert source.source_sha256 is not None
-                self.assertIn(source.revision.encode(), report)
-                self.assertIn(source.source_sha256.encode(), report)
-            self.assertNotIn(b"| Baseline |", report)
+                assert source.revision.encode() in report
+                assert source.source_sha256.encode() in report
+            assert b"| Baseline |" not in report
             policy = parse_candidate_policy((owner / "policy.json").read_bytes())
-            self.assertTrue(policy.first_release)
-            self.assertIsNone(policy.commit)
-            self.assertEqual(acquisition_assertion_digest(policy), (owner / "acquisition.sha256").read_text(encoding="ascii").strip())
+            assert policy.first_release
+            assert policy.commit is None
+            assert acquisition_assertion_digest(policy) == (owner / "acquisition.sha256").read_text(encoding="ascii").strip()
             receipt = (owner / "publication.json").read_bytes()
-            self.assertEqual(hashlib.sha256(receipt).hexdigest(), (owner / "publication.sha256").read_text(encoding="ascii").strip())
+            assert hashlib.sha256(receipt).hexdigest() == (owner / "publication.sha256").read_text(encoding="ascii").strip()
             with patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("retained retry must not acquire")):
-                self.assertEqual(main([*command, "--retained"]), 0)
+                assert main([*command, "--retained"]) == 0
                 provider.return_value = [prior]
-                self.assertNotEqual(main([*command, "--retained"]), 0)
+                assert main([*command, "--retained"]) != 0
                 provider.return_value = []
                 selected.update(name for name in json.loads(receipt)["outputs"])
                 final = {name: (self.root / name).read_bytes() for name in selected}
@@ -1443,7 +1441,7 @@ sys.exit(status)
                 (owner / "final-policy.json").write_bytes(serialize_candidate_policy(policy))
                 (owner / "acceptance.json").write_bytes(accepted)
                 publish_publication(plan_candidate_archive(owner, "run.json", "evidence.json", "final-policy.json", "acceptance.json", "benchmark.tar.gz"))
-                self.assertEqual(serialize_evidence(verify_candidate_archive(owner / "benchmark.tar.gz", policy, accepted)), raw)
+                assert serialize_evidence(verify_candidate_archive(owner / "benchmark.tar.gz", policy, accepted)) == raw
                 self._verify_candidate_attachment_commands(owner, policy)
 
     def acquire_series(self, declaration: SuiteMeasurementPlan, selection: SeriesBaseline | SeriesPair):
@@ -1492,18 +1490,18 @@ sys.exit(status)
         before = history.context_value()
         row[2] = "b" * 40
         rows.clear()
-        self.assertEqual(history.context_value(), before)
+        assert history.context_value() == before
 
-    def test_retained_series_baseline_requires_consistent_history_and_absolute_timings(self):
+    def test_retained_series_baseline_requires_consistent_history_and_absolute_timings(self, subtests):
         evidence, history = self.acquire_series_baseline()
         run = parse_suite_run(evidence)
-        self.assertTrue(run.series_baseline)
-        self.assertIs(run.mode, SuiteRunMode.SERIES_BASELINE)
-        with self.assertRaisesRegex(ValueError, "choose one"):
+        assert run.series_baseline
+        assert run.mode is SuiteRunMode.SERIES_BASELINE
+        with pytest.raises(ValueError, match="choose one"):
             SuiteRun(run.plan, run.units, run.observations, first_release=True, series_baseline=True)  # ty: ignore[no-matching-overload]  Test untyped callers.
         observation = ("current", "shared/case")
-        with self.subTest("comparison eligibility"):
-            self.assertTrue(comparison_incompatibilities(evidence, observation, observation))
+        with subtests.test("comparison eligibility"):
+            assert comparison_incompatibilities(evidence, observation, observation)
         source = dict(evidence.sources)["current"]
         for invalid, reason in (
             (replace(history, declaration="benchmark-series/other.toml"), "declaration path"),
@@ -1511,7 +1509,7 @@ sys.exit(status)
         ):
             context = {**dict(source.context), "benchmark-series-selection": invalid.context_value()}
             changed = replace(source, context=tuple(context.items()))
-            with self.subTest(history=invalid), self.assertRaisesRegex(ValueError, reason):
+            with subtests.test(history=invalid), pytest.raises(ValueError, match=reason):
                 parse_suite_run(replace(evidence, sources=(("current", changed),)))
 
     def test_current_only_series_baseline_cannot_supply_a_paired_trial(self):
@@ -1534,7 +1532,7 @@ sys.exit(status)
             "identity": run_identity(evidence),
         }
         outer = {"schema": SCHEDULED_RUN_SCHEMA, "declaration": replace(run.plan, schedule=schedule).document(), "trials": [trial]}
-        with self.assertRaisesRegex(ValueError, "paired suite runs"):
+        with pytest.raises(ValueError, match="paired suite runs"):
             parse_scheduled_run(replace(evidence, payload=deterministic_json(outer), payload_schema=SCHEDULED_RUN_SCHEMA))
 
     def test_series_measurement_checks_the_published_baseline_commit_before_sampling(self):
@@ -1542,9 +1540,9 @@ sys.exit(status)
         declaration = replace(plan(self.log, ("shared",)), benchmark_series=series, schedule=TrialSchedule(1, SequentialOrder()))
         # The local model resolves the previous release to 'a' * 40. History records a different commit.
         history = SeriesHistory(series.declaration, ((PAIR.baseline, 1, "c" * 40, series_contract(declaration)),))
-        with self.assertRaisesRegex(ValueError, "predecessor"):
+        with pytest.raises(ValueError, match="predecessor"):
             self.acquire_series(declaration, SeriesPair(PAIR.current, PAIR.baseline, history))
-        self.assertFalse(self.log.exists())
+        assert not self.log.exists()
 
     def test_paired_series_retains_the_same_published_selection_for_both_phases(self):
         series = BenchmarkSeries("shared", PAIR.baseline, (("shared", ("shared/case",)),))
@@ -1553,12 +1551,12 @@ sys.exit(status)
         evidence = self.acquire_series(declaration, SeriesPair(PAIR.current, PAIR.baseline, history))
         trial = select_trial(evidence, 1)
         run = parse_suite_run(trial)
-        self.assertEqual({phase for _, phase, _, _ in run.observations}, {"baseline", "current"})
-        self.assertEqual(self.log.read_bytes().count(b"shared measure"), 2)
+        assert {phase for _, phase, _, _ in run.observations} == {"baseline", "current"}
+        assert self.log.read_bytes().count(b"shared measure") == 2
         sources = dict(trial.sources)
         baseline = sources["baseline"]
         sources["baseline"] = replace(baseline, context=tuple((key, value) for key, value in baseline.context if key != "benchmark-series-selection"))
-        with self.assertRaisesRegex(ValueError, "same benchmark series selection"):
+        with pytest.raises(ValueError, match="same benchmark series selection"):
             parse_suite_run(replace(trial, sources=tuple(sources.items())))
 
     def test_series_readme_accepts_explicit_current_identity_without_preparation(self):
@@ -1588,18 +1586,18 @@ sys.exit(status)
         )
         args = ["--root", str(self.root), "performance", "readme", "workflow.toml", "--current-release", PAIR.current, "--current-revision"]
         with patch("sys.stdout", new_callable=io.StringIO):
-            self.assertEqual(main([*args, dict(evidence.sources)["current"].revision]), 0)
-        self.assertIn(b"Current", (self.root / "README.md").read_bytes())
-        self.assertEqual(self.log.read_bytes().count(b"shared measure"), 1)
+            assert main([*args, dict(evidence.sources)["current"].revision]) == 0
+        assert b"Current" in (self.root / "README.md").read_bytes()
+        assert self.log.read_bytes().count(b"shared measure") == 1
 
-    @unittest.skipIf(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", "Git-mutating fixture disabled")
-    def test_series_baseline_then_paired_release(self):
+    @pytest.mark.skipif(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", reason="Git-mutating fixture disabled")
+    def test_series_baseline_then_paired_release(self, resources, subtests):
         from research_repo_tools.performance_release import load_performance_release, load_preparation
         from research_repo_tools.process import run_git_bytes
 
-        self.enterContext(patch.dict(os.environ))
+        resources.enter_context(patch.dict(os.environ))
         os.environ.pop("RRT_RELEASE_ACQUISITION", None)
-        self.enterContext(patch("research_repo_tools.source_exports._git", original_git_query))
+        resources.enter_context(patch("research_repo_tools.source_exports._git", original_git_query))
         checkout = self.root / "checkout with spaces"
         checkout.mkdir()
         self.log = checkout / "calls.log"
@@ -1661,10 +1659,10 @@ sys.exit(status)
                     "immutable": True,
                 }
             tag = endpoint.removeprefix("git/ref/tags/")
-            self.assertIn(tag, published)
+            assert tag in published
             return {"ref": "refs/tags/" + tag, "object": {"type": "commit", "sha": published[tag]}}
 
-        self.enterContext(patch("research_repo_tools.release_validation.api", side_effect=provider))
+        resources.enter_context(patch("research_repo_tools.release_validation.api", side_effect=provider))
         declaration = plan(self.log, ("shared",)).document()
         declaration["suites"][0]["measurement"]["context"] = {"repository": "example/library", "acquisition-owner": "local"}
         series = {"id": "full-suite", "first-release": "v1.1.0", "workloads": {"shared": ["shared/case"]}}
@@ -1693,8 +1691,8 @@ sys.exit(status)
 
         def rejection(command, reason):
             with patch("sys.stderr", new_callable=io.StringIO) as errors:
-                self.assertNotEqual(main(command), 0)
-            self.assertIn(reason, errors.getvalue())
+                assert main(command) != 0
+            assert reason in errors.getvalue()
 
         history_page = provider("releases?per_page=100&page=1")
         with patch("research_repo_tools.release_validation.api", return_value=history_page * 2):
@@ -1704,13 +1702,13 @@ sys.exit(status)
             rejection(prepare, "second page unavailable")
         unknown = {**series, "workloads": {"shared": ["shared/case", "shared/missing"]}}
         measurement.write_bytes(tomli_w.dumps({**declaration, "benchmark-series": unknown}).encode())
-        self.assertEqual(main(prepare), 0)
+        assert main(prepare) == 0
         rejection(release, "series workload inventory differs")
-        self.assertNotIn(b"shared measure", self.log.read_bytes())
-        self.assertFalse(owner.exists())
+        assert b"shared measure" not in self.log.read_bytes()
+        assert not owner.exists()
         measurement.write_bytes(tomli_w.dumps(declaration).encode())
         rejection(release, "stale preparation")
-        self.assertEqual(main(prepare), 0)
+        assert main(prepare) == 0
         direct = [
             *args,
             "measure",
@@ -1726,25 +1724,25 @@ sys.exit(status)
         ]
         rejection(direct, "performance release --owner")
         record = load_preparation(checkout, workflow)
-        self.assertIsNone(record.pair.baseline)
+        assert record.pair.baseline is None
         checkpoint = checkout / "scratch" / "previous-session"
         checkpoint.mkdir(parents=True)
         saved = checkpoint / "header.json"
         saved.write_bytes(b'{"session":"previous"}\n')
         rejection([*release, "--checkpoint", "scratch/previous-session"], "resume the original acquisition with --resume")
-        self.assertEqual(saved.read_bytes(), b'{"session":"previous"}\n')
-        self.assertFalse(owner.exists())
-        self.assertNotIn(b"shared measure", self.log.read_bytes())
-        self.assertEqual(main(release), 0)
+        assert saved.read_bytes() == b'{"session":"previous"}\n'
+        assert not owner.exists()
+        assert b"shared measure" not in self.log.read_bytes()
+        assert main(release) == 0
         raw = (owner / "run.json").read_bytes(), (owner / "evidence.json").read_bytes()
         policy = parse_candidate_policy((owner / "policy.json").read_bytes())
         assert policy.series_history is not None
-        self.assertEqual(policy.series_history.releases, (("v1.0.0", 1, published["v1.0.0"], None),))
+        assert policy.series_history.releases == (("v1.0.0", 1, published["v1.0.0"], None),)
         report = (checkout / "docs/timings.md").read_bytes()
-        self.assertIn(b"full-suite", report)
-        self.assertNotIn(b"Baseline / current", report)
-        self.assertIn(b"shared/case", report)
-        self.assertEqual(self.log.read_bytes().count(b"shared measure"), 1)
+        assert b"full-suite" in report
+        assert b"Baseline / current" not in report
+        assert b"shared/case" in report
+        assert self.log.read_bytes().count(b"shared measure") == 1
         native = EvidencePolicy(
             ValidationPolicy("example/library", ".github/workflows/ci.yml", "CI", (("native", ("Checks",)),)),
             "fixture",
@@ -1766,15 +1764,15 @@ sys.exit(status)
                 publication_sha256=(storage / "publication.sha256").read_text(encoding="ascii").strip(),
             )
 
-        native_check = self.enterContext(patch("research_repo_tools.candidate_reuse.verify_release_evidence", return_value=b"{}"))
+        native_check = resources.enter_context(patch("research_repo_tools.candidate_reuse.verify_release_evidence", return_value=b"{}"))
 
         with patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("recovery must not reacquire")):
-            self.assertEqual(main([*args, "capture", "workflow.toml", "--owner", str(owner), "--promote"]), 0)
-            self.assertEqual(main([*args, "readme", "workflow.toml"]), 0)
+            assert main([*args, "capture", "workflow.toml", "--owner", str(owner), "--promote"]) == 0
+            assert main([*args, "readme", "workflow.toml"]) == 0
             readme = (checkout / "README.md").read_bytes()
-            self.assertIn(b"Current", readme)
-            self.assertIn(b"Complete run evidence", readme)
-            self.assertEqual(main([*args, "readme", "workflow.toml", "--check"]), 0)
+            assert b"Current" in readme
+            assert b"Complete run evidence" in readme
+            assert main([*args, "readme", "workflow.toml", "--check"]) == 0
             git("add", ".")
             git("commit", "-m", "Prepared series baseline and absolute reports")
             policy = replace(policy, commit=git("rev-parse", "HEAD"))
@@ -1789,17 +1787,17 @@ sys.exit(status)
                         (checkout / "README.md").write_bytes(readme + b"Edited during approval\n")
                 return provider(endpoint)
 
-            with self.assertRaisesRegex(ValueError, "original source changed after capture"):
+            with pytest.raises(ValueError, match="original source changed after capture"):
                 verify(owner, policy, accepted, read=edit_during_final_history)
             (checkout / "README.md").write_bytes(readme)
             published["v1.0.0"] = policy.commit
-            with self.assertRaisesRegex(ValueError, "series identity|history changed"):
+            with pytest.raises(ValueError, match="series identity|history changed"):
                 verify(owner, policy, accepted)
             published["v1.0.0"] = git("rev-parse", "v1.0.0")
             (owner / "final-policy.json").write_bytes(serialize_candidate_policy(policy))
             (owner / "acceptance.json").write_bytes(accepted)
             publish_publication(plan_candidate_archive(owner, "run.json", "evidence.json", "final-policy.json", "acceptance.json", "benchmark.tar.gz"))
-            self.assertEqual(serialize_evidence(verify_candidate_archive(owner / "benchmark.tar.gz", policy, accepted)), raw)
+            assert serialize_evidence(verify_candidate_archive(owner / "benchmark.tar.gz", policy, accepted)) == raw
             self._verify_candidate_attachment_commands(owner, policy)
 
         def publish_and_reverify(storage, selected, original):
@@ -1808,8 +1806,8 @@ sys.exit(status)
             git("tag", selected.tag)
             published[selected.tag] = selected.commit
             with patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("approval must not reacquire")):
-                self.assertEqual(verify(storage, selected, original), original)
-                self.assertEqual(native_check.call_args.kwargs["expected"], deterministic_json({}))
+                assert verify(storage, selected, original) == original
+                assert native_check.call_args.kwargs["expected"] == deterministic_json({})
                 with patch("research_repo_tools.release_interfaces.api", side_effect=provider):
                     command = [
                         "--root",
@@ -1837,17 +1835,17 @@ sys.exit(status)
                         "--output",
                         "published.json",
                     ]
-                    self.assertEqual(main(command), 0)
-                    self.assertEqual((storage / "published.json").read_bytes(), original)
+                    assert main(command) == 0
+                    assert (storage / "published.json").read_bytes() == original
                 publish_publication(plan_candidate_archive(storage, "run.json", "evidence.json", "final-policy.json", "published.json", archived.name))
-                self.assertEqual(archived.read_bytes(), archive_bytes)
+                assert archived.read_bytes() == archive_bytes
                 with patch("research_repo_tools.candidate_reuse.verify_release_evidence", return_value=b'{"attempt":2}') as renewed_native:
                     renewed = json.loads(verify(storage, selected))
-                    self.assertIsNone(renewed_native.call_args.kwargs["expected"])
-                    self.assertEqual(renewed, {**json.loads(original), "native": {"attempt": 2}})
-                with patch.dict(published, {selected.tag: published["v1.0.0"]}), self.assertRaisesRegex(ValueError, "history changed"):
+                    assert renewed_native.call_args.kwargs["expected"] is None
+                    assert renewed == {**json.loads(original), "native": {"attempt": 2}}
+                with patch.dict(published, {selected.tag: published["v1.0.0"]}), pytest.raises(ValueError, match="history changed"):
                     verify(storage, selected, original)
-                with patch.dict(published, {"v0.9.0": published["v1.0.0"]}), self.assertRaisesRegex(ValueError, "history changed"):
+                with patch.dict(published, {"v0.9.0": published["v1.0.0"]}), pytest.raises(ValueError, match="history changed"):
                     verify(storage, selected, original)
 
         publish_and_reverify(owner, policy, accepted)
@@ -1857,7 +1855,7 @@ sys.exit(status)
                 data = provider(endpoint)
                 return {**data, **fields} if endpoint.startswith("releases/tags/") else data
 
-            with self.subTest(fields=fields), self.assertRaisesRegex(ValueError, reason):
+            with subtests.test(fields=fields), pytest.raises(ValueError, match=reason):
                 verify(owner, policy, accepted, read=inconsistent_release)
         rejection(prepare, "newer than published stable history")
         draft = "v1.2.0"
@@ -1865,16 +1863,16 @@ sys.exit(status)
         rejection(prepare, "existing compatible predecessor requires a paired schedule")
         declaration.update(schema=6, schedule={"order": "sequential", "trials": 1})
         measurement.write_bytes(tomli_w.dumps(declaration).encode())
-        self.assertEqual(main(prepare), 0)
-        self.assertEqual(load_preparation(checkout, workflow).identities["baseline"], ("v1.1.0", published["v1.1.0"]))
+        assert main(prepare) == 0
+        assert load_preparation(checkout, workflow).identities["baseline"] == ("v1.1.0", published["v1.1.0"])
         # New version has distinct scratch and owner storage; leave the first raw samples intact.
         next_workflow = checkout / "next.toml"
         next_workflow.write_bytes((checkout / "workflow.toml").read_bytes().replace(b"scratch/", b"scratch/next/"))
         from research_repo_tools.release_backup import handoff_directory
 
         next_owner = handoff_directory(checkout, "example/library", draft) / "acquisition"
-        self.assertEqual(main([*args, "prepare", "next.toml", "--release-intent"]), 0)
-        self.assertEqual(main([*args, "release", "next.toml", "--release-intent", "--progress", "none"]), 0)
+        assert main([*args, "prepare", "next.toml", "--release-intent"]) == 0
+        assert main([*args, "release", "next.toml", "--release-intent", "--progress", "none"]) == 0
         import subprocess
 
         locator = (
@@ -1882,20 +1880,20 @@ sys.exit(status)
             "import sys; print((acquisition_directory(Path.cwd(), sys.argv[1], sys.argv[2]) / 'acquisition.sha256').read_text(encoding='ascii').strip())"
         )
         observed = subprocess.run([sys.executable, "-I", "-c", locator, workflow.repository, draft], cwd=checkout, capture_output=True, check=True)
-        self.assertEqual(observed.stdout.decode().strip(), (next_owner / "acquisition.sha256").read_text(encoding="ascii").strip())
+        assert observed.stdout.decode().strip() == (next_owner / "acquisition.sha256").read_text(encoding="ascii").strip()
         with patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("capture remeasured")):
             rejection([*args, "capture", "next.toml"], "capture requires --release-intent or an explicit --owner")
             with patch.dict(os.environ, {"RRT_RELEASE_ACQUISITION": "relative-owner"}):
                 rejection([*args, "capture", "next.toml", "--release-intent"], "must identify the original absolute acquisition directory")
-            self.assertEqual(main([*args, "capture", "next.toml", "--release-intent"]), 0)
+            assert main([*args, "capture", "next.toml", "--release-intent"]) == 0
             # Recover an intact older explicit owner using the same override as release acceptance.
             moved = self.root / "retained owner with spaces"
             next_owner.rename(moved)
             with patch.dict(os.environ, {"RRT_RELEASE_ACQUISITION": str(moved)}):
-                self.assertEqual(main([*args, "capture", "next.toml", "--release-intent", "--promote"]), 0)
+                assert main([*args, "capture", "next.toml", "--release-intent", "--promote"]) == 0
             moved.rename(next_owner)
-        self.assertEqual(self.log.read_bytes().count(b"shared measure"), 3)
-        self.assertEqual(((owner / "run.json").read_bytes(), (owner / "evidence.json").read_bytes()), raw)
+        assert self.log.read_bytes().count(b"shared measure") == 3
+        assert ((owner / "run.json").read_bytes(), (owner / "evidence.json").read_bytes()) == raw
         for field, value in (("id", "renamed"), ("workloads", {"shared": ["shared/changed"]})):
             damaged = {**declaration, "benchmark-series": {**series, field: value}}
             measurement.write_bytes(tomli_w.dumps(damaged).encode())
@@ -1910,9 +1908,9 @@ sys.exit(status)
         (next_owner / "native.toml").write_bytes((owner / "native.toml").read_bytes())
         publish_publication(plan_candidate_archive(next_owner, "run.json", "evidence.json", "final-policy.json", "acceptance.json", "benchmark.tar.gz"))
         publish_and_reverify(next_owner, successor, successor_acceptance)
-        with patch.dict(published, {policy.tag: successor.commit}), self.assertRaisesRegex(ValueError, "history changed"):
+        with patch.dict(published, {policy.tag: successor.commit}), pytest.raises(ValueError, match="history changed"):
             verify(next_owner, successor, successor_acceptance)
-        self.assertEqual(self.log.read_bytes().count(b"shared measure"), 3)
+        assert self.log.read_bytes().count(b"shared measure") == 3
 
     def _verify_candidate_attachment_commands(self, owner: Path, policy: CandidatePolicy) -> None:
         from research_repo_tools.criterion import Estimate, Sample
@@ -1942,26 +1940,26 @@ sys.exit(status)
             )
 
         def upload(root, arguments):
-            self.assertEqual(arguments[2], "POST")
-            self.assertIn("/releases/42/assets?name=benchmark.tar.gz", arguments[3])
-            self.assertEqual(Path(arguments[-1]).read_bytes(), expected)
-            self.assertEqual(transferred, [])
+            assert arguments[2] == "POST"
+            assert "/releases/42/assets?name=benchmark.tar.gz" in arguments[3]
+            assert Path(arguments[-1]).read_bytes() == expected
+            assert transferred == []
             transferred.append(("benchmark.tar.gz", 121, len(expected), digest))
             return b"{}"
 
         def download(root, repository, identifier, limit):
-            self.assertEqual((repository, identifier), (policy.repository, 121))
+            assert (repository, identifier) == (policy.repository, 121)
             return downloaded
 
         args = ["--root", str(owner), "release", "evidence", "archive"]
         assertions = ["--policy", "final-policy.json", "--acceptance", "acceptance.json", "--target", "target.json"]
         with patch("sys.stdout", new_callable=io.StringIO) as output:
-            self.assertEqual(main([*args, "inspect", *assertions[:4], "--archive", archive.name]), 0)
-            self.assertEqual(json.loads(output.getvalue())["run"], policy.identity)
+            assert main([*args, "inspect", *assertions[:4], "--archive", archive.name]) == 0
+            assert json.loads(output.getvalue())["run"] == policy.identity
         package_baseline(Sample((("case", Estimate(3.0)),)), Provenance("a" * 40, context=(("release", "v1.0.0"),)), owner / "historical.tar.gz")
         with patch("sys.stdout", new_callable=io.StringIO) as output:
-            self.assertEqual(main([*args, "inspect", "--tag", "v1.0.0", "--archive", "historical.tar.gz"]), 0)
-            self.assertEqual(json.loads(output.getvalue()), {"format": "baseline", "tag": "v1.0.0", "revision": "a" * 40, "benchmarks": 1})
+            assert main([*args, "inspect", "--tag", "v1.0.0", "--archive", "historical.tar.gz"]) == 0
+            assert json.loads(output.getvalue()) == {"format": "baseline", "tag": "v1.0.0", "revision": "a" * 40, "benchmarks": 1}
         attach = [*args, "attach", *assertions, "--archive", archive.name, "--output", "attachment.json", "--approve"]
         verify = [*args, "verify-attachment", *assertions, "--expected", "attachment.json"]
         (owner / "native.toml").write_bytes(
@@ -2005,27 +2003,27 @@ sys.exit(status)
             patch("research_repo_tools.release_assets.require_release_checkout"),
             patch("research_repo_tools.candidate_reuse._verify_candidate_release", side_effect=verified) as acceptance_check,
         ):
-            self.assertEqual(main(attach), 0)
-            self.assertEqual(main(verify), 0)
+            assert main(attach) == 0
+            assert main(verify) == 0
             receipt = (owner / "attachment.json").read_bytes()
-            self.assertEqual(json.loads(receipt)["asset"]["id"], 121)
-            self.assertEqual(main(attach), 0)
-            self.assertEqual(post.call_count, 1)
-            self.assertEqual(main(approval), 0)
-            self.assertEqual(acceptance_check.call_args.kwargs["expected"], frozen_acceptance)
+            assert json.loads(receipt)["asset"]["id"] == 121
+            assert main(attach) == 0
+            assert post.call_count == 1
+            assert main(approval) == 0
+            assert acceptance_check.call_args.kwargs["expected"] == frozen_acceptance
             if policy.series_history is not None:
                 published = True
-                self.assertEqual(main(verify), 0)
-                self.assertEqual(main(approval), 0)
-                self.assertEqual(post.call_count, 1)
+                assert main(verify) == 0
+                assert main(approval) == 0
+                assert post.call_count == 1
             downloaded = expected + b"changed"
-            self.assertNotEqual(main(verify), 0)
+            assert main(verify) != 0
             downloaded = expected
             transferred[0] = ("benchmark.tar.gz", 999, len(expected), digest)
-            self.assertNotEqual(main(verify), 0)
-            self.assertNotEqual(main(approval), 0)
-            self.assertEqual((owner / "approval.json").read_bytes(), frozen_acceptance)
-            self.assertEqual((owner / "attachment.json").read_bytes(), receipt)
+            assert main(verify) != 0
+            assert main(approval) != 0
+            assert (owner / "approval.json").read_bytes() == frozen_acceptance
+            assert (owner / "attachment.json").read_bytes() == receipt
 
     def _cli_checkpoint_offline_promotion_and_readme_retry(self, *, scheduled=False) -> None:
         self.log = self.root / "calls-🧪.log"
@@ -2039,7 +2037,7 @@ sys.exit(status)
         if scheduled:
             configuration["schedule"] = {"order": "alternating", "trials": 2}
         (self.root / "measurement.toml").write_bytes(tomli_w.dumps(configuration).encode())
-        self.assertEqual(load_measurement(self.root, "measurement.toml"), selected)
+        assert load_measurement(self.root, "measurement.toml") == selected
         args = ["--root", str(self.root), "performance"]
         acquisition = [
             *args,
@@ -2058,30 +2056,30 @@ sys.exit(status)
         ]
         events = io.StringIO()
         with patch("sys.stderr", events):
-            self.assertEqual(main(acquisition), 0)
+            assert main(acquisition) == 0
         status = [json.loads(line) for line in events.getvalue().splitlines()]
-        self.assertIn("compilation", {item["state"] for item in status})
-        self.assertIn("checkpoint", {item["state"] for item in status})
-        self.assertTrue(any(item["compatible_eta_seconds"] is not None and item["compatible_eta_seconds"] > 0 for item in status))
+        assert "compilation" in {item["state"] for item in status}
+        assert "checkpoint" in {item["state"] for item in status}
+        assert any(item["compatible_eta_seconds"] is not None and item["compatible_eta_seconds"] > 0 for item in status)
         budget = next(item for item in status if item["event"] == "budget")
         inventory = {(item["suite"], item["phase"]): item for item in budget["inventory"]}
-        self.assertEqual(inventory[("new", "baseline")]["total"], 0)
-        self.assertEqual(inventory[("new", "current")]["total"], 1)
-        self.assertEqual(sum(item["remaining"] for item in budget["inventory"]), budget["remaining"])
-        self.assertTrue(all(item["remaining"] == 0 for item in status[-1]["inventory"]))
+        assert inventory[("new", "baseline")]["total"] == 0
+        assert inventory[("new", "current")]["total"] == 1
+        assert sum(item["remaining"] for item in budget["inventory"]) == budget["remaining"]
+        assert all(item["remaining"] == 0 for item in status[-1]["inventory"])
         checkpoint = self.root / "target/checkpoint"
         accepted_units = {path.name: path.read_bytes() for path in checkpoint.glob("unit-*.json")}
         measured = [line for line in self.log.read_text().splitlines() if " measure " in line]
         with patch("sys.stderr", io.StringIO()):
-            self.assertEqual(main([*acquisition, "--resume"]), 0)
-        self.assertEqual({path.name: path.read_bytes() for path in checkpoint.glob("unit-*.json")}, accepted_units)
-        self.assertEqual([line for line in self.log.read_text().splitlines() if " measure " in line], measured)
+            assert main([*acquisition, "--resume"]) == 0
+        assert {path.name: path.read_bytes() for path in checkpoint.glob("unit-*.json")} == accepted_units
+        assert [line for line in self.log.read_text().splitlines() if " measure " in line] == measured
         (self.root / "report.toml").write_bytes(
             b'schema=2\ncurrent="target/current.md"\narchive="target/history"\ntitle="Fixture"\nmeasurement="measurement.toml"\nrelease=true\n'
         )
         with patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("retry must not acquire")):
-            self.assertEqual(main([*args, "promote", "report.toml", "--payload", "target/run.json", "--manifest", "target/evidence.json"]), 0)
-            self.assertEqual(main([*args, "promote", "report.toml"]), 0)
+            assert main([*args, "promote", "report.toml", "--payload", "target/run.json", "--manifest", "target/evidence.json"]) == 0
+            assert main([*args, "promote", "report.toml"]) == 0
         (self.root / "README.md").write_bytes(b"head\r\n<!-- BEGIN -->\r\nold\r\n<!-- END -->\r\ntail\r\n")
         (self.root / "releases.txt").write_bytes(b"current=v1.1.0\nprevious=v1.0.0\n")
         publication = "\n".join(
@@ -2111,49 +2109,49 @@ sys.exit(status)
             publication = "trial=2\n" + publication
         (self.root / "publication.toml").write_text(publication + "\n", encoding="utf-8", newline="\n")
         with patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("README retry must not acquire")):
-            self.assertEqual(main([*args, "publish", "publication.toml"]), 0)
-            self.assertEqual(main([*args, "publish", "publication.toml"]), 0)
+            assert main([*args, "publish", "publication.toml"]) == 0
+            assert main([*args, "publish", "publication.toml"]) == 0
         before = (self.root / "README.md").read_bytes()
-        self.assertTrue(before.startswith(b"head\r\n"))
-        self.assertTrue(before.endswith(b"tail\r\n"))
-        self.assertIn(b"Before 1.1.0", before)
-        self.assertIn(b"After v1.1.0", before)
+        assert before.startswith(b"head\r\n")
+        assert before.endswith(b"tail\r\n")
+        assert b"Before 1.1.0" in before
+        assert b"After v1.1.0" in before
         if scheduled:
-            self.assertIn(b"Trial 2", before)
+            assert b"Trial 2" in before
             evidence = parse_evidence((self.root / "target/run.json").read_bytes(), (self.root / "target/evidence.json").read_bytes())
-            self.assertIn(f"Complete run: `{run_identity(evidence)}`".encode(), before)
-            self.assertIn(b"Selected trial run (CSV/plot identity)", before)
-            self.assertIn(f"`{run_identity(select_trial(evidence, 2))}`".encode(), before)
+            assert f"Complete run: `{run_identity(evidence)}`".encode() in before
+            assert b"Selected trial run (CSV/plot identity)" in before
+            assert f"`{run_identity(select_trial(evidence, 2))}`".encode() in before
         (self.root / "input-shared.json").write_bytes(b"changed")
-        self.assertNotEqual(main([*args, "publish", "publication.toml"]), 0)
-        self.assertEqual((self.root / "README.md").read_bytes(), before)
+        assert main([*args, "publish", "publication.toml"]) != 0
+        assert (self.root / "README.md").read_bytes() == before
 
-    def test_retained_policy_common_harness_and_series_are_validated(self) -> None:
+    def test_retained_policy_common_harness_and_series_are_validated(self, subtests) -> None:
         selected = plan(self.log, ("shared",))
         evidence = measure_pair(self.root, selected, PAIR, progress=self.quiet)
         for field, value in (("sampling-policy", "{}"), ("original-source-sha256", "invalid")):
             raw = json.loads(evidence.payload)
             raw["units"][0]["observations"]["current"]["source"]["context"][field] = value
-            with self.subTest(field=field), self.assertRaises(ValueError):
+            with subtests.test(field=field), pytest.raises(ValueError):
                 parse_suite_run(replace(evidence, payload=deterministic_json(raw)))
         raw = json.loads(evidence.payload)
         raw["units"][0]["observations"]["current"]["source"]["harness_sha256"] = "f" * 64
-        with self.assertRaisesRegex(ValueError, "common suite provenance"):
+        with pytest.raises(ValueError, match="common suite provenance"):
             parse_suite_run(replace(evidence, payload=deterministic_json(raw)))
         first = selected.suites[0]
         empty = replace(first, measurement=replace(first.measurement, series=(DiscoveredSeries("missing", "current", ("missing/*",)),)))
         self.log.write_bytes(b"")
-        with self.assertRaises(ValueError):
+        with pytest.raises(ValueError):
             measure_pair(self.root, SuiteMeasurementPlan((empty,)), PAIR, progress=self.quiet)
-        self.assertNotIn(" measure ", self.log.read_text())
-        self.assertNotIn(" gate ", self.log.read_text())
+        assert " measure " not in self.log.read_text()
+        assert " gate " not in self.log.read_text()
         raw = json.loads(evidence.payload)
         raw["declaration"]["suites"][0]["measurement"]["series"][0]["select"]["include"] = ["missing/*"]
         for phase in ("baseline", "current"):
             raw["units"][0]["observations"][phase]["source"]["context"]["measurement-declaration"] = json.dumps(
                 raw["declaration"]["suites"][0]["measurement"], ensure_ascii=False, sort_keys=True
             )
-        with self.assertRaises(ValueError):
+        with pytest.raises(ValueError):
             parse_suite_run(replace(evidence, payload=deterministic_json(raw)))
 
     def test_partial_successful_child_and_environment_change_reject_resume(self) -> None:
@@ -2167,21 +2165,21 @@ sys.exit(status)
                 (kwargs["cwd"] / "target/criterion/later/new/sample.json").write_bytes(b"{")
             return result
 
-        with patch("research_repo_tools.common_measurement.run_command_live", side_effect=partial), self.assertRaises(ValueError):
+        with patch("research_repo_tools.common_measurement.run_command_live", side_effect=partial), pytest.raises(ValueError):
             measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, progress=ProgressReporter(mode="none", observer=events.append))
-        self.assertEqual(events[-1]["event"], "failed")
-        self.assertEqual(events[-1]["phase"], "current")
-        self.assertEqual(events[-1]["remaining"], 1)
+        assert events[-1]["event"] == "failed"
+        assert events[-1]["phase"] == "current"
+        assert events[-1]["remaining"] == 1
         original = (checkpoint / "unit-shared.json").read_bytes()
-        with patch.dict("os.environ", {"RRT_CHECKPOINT_FIXTURE": "changed"}), self.assertRaisesRegex(ValueError, "environment-sha256"):
+        with patch.dict("os.environ", {"RRT_CHECKPOINT_FIXTURE": "changed"}), pytest.raises(ValueError, match="environment-sha256"):
             measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, resume=True, progress=self.quiet)
-        self.assertEqual((checkpoint / "unit-shared.json").read_bytes(), original)
+        assert (checkpoint / "unit-shared.json").read_bytes() == original
         with (
             patch("research_repo_tools.source_exports._git", side_effect=git_model({"v0.1.0": sources((), "unused"), **self.revisions})),
-            self.assertRaisesRegex(ValueError, "identity changed"),
+            pytest.raises(ValueError, match="identity changed"),
         ):
             measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, resume=True, progress=self.quiet)
-        self.assertEqual((checkpoint / "unit-shared.json").read_bytes(), original)
+        assert (checkpoint / "unit-shared.json").read_bytes() == original
 
     def test_explicit_inventory_compatibility_is_preserved(self) -> None:
         first = plan(self.log, ("shared",), mode="independent").suites[0]
@@ -2191,7 +2189,7 @@ sys.exit(status)
         measured = replace(first.measurement, baseline=replace(first.measurement.baseline, policy=policy))
         ordinary = SuiteMeasurementPlan((replace(first, measurement=measured),))
         evidence = measure_pair(self.root, ordinary, PAIR, progress=self.quiet)
-        self.assertEqual(comparison_incompatibilities(evidence, ("baseline", "shared/case"), ("current", "shared/case")), ())
+        assert comparison_incompatibilities(evidence, ("baseline", "shared/case"), ("current", "shared/case")) == ()
         strict = SuiteMeasurementPlan(
             (
                 replace(
@@ -2203,17 +2201,15 @@ sys.exit(status)
             )
         )
         evidence = measure_pair(self.root, strict, PAIR, progress=self.quiet)
-        self.assertTrue(
-            any(
-                "context.discovery-inventory" in reason
-                for reason in comparison_incompatibilities(evidence, ("baseline", "shared/case"), ("current", "shared/case"))
-            )
+        assert any(
+            "context.discovery-inventory" in reason
+            for reason in comparison_incompatibilities(evidence, ("baseline", "shared/case"), ("current", "shared/case"))
         )
 
-    def test_different_size_or_compilation_flags_are_absolute_only(self) -> None:
+    def test_different_size_or_compilation_flags_are_absolute_only(self, subtests) -> None:
         first = plan(self.log, ("shared",)).suites[0]
         for boundary in ("measurement", "compilation"):
-            with self.subTest(boundary=boundary):
+            with subtests.test(boundary=boundary):
                 if boundary == "measurement":
                     measured = replace(first.measurement, current=replace(first.measurement.current, command=(*first.measurement.current.command, "--size=5")))
                     suite = replace(first, measurement=measured)
@@ -2225,16 +2221,16 @@ sys.exit(status)
                 events = []
                 evidence = measure_pair(self.root, selected, PAIR, progress=ProgressReporter(mode="none", observer=events.append))
                 accepted = [event for event in events if event["event"] == "validated"]
-                self.assertEqual(accepted[0]["remaining"], 1)
-                self.assertEqual(accepted[0]["unknown_cases"], 1)
-                self.assertIsNone(accepted[0]["eta_seconds"])
+                assert accepted[0]["remaining"] == 1
+                assert accepted[0]["unknown_cases"] == 1
+                assert accepted[0]["eta_seconds"] is None
                 inventory = {item["phase"]: item for item in accepted[0]["inventory"]}
-                self.assertEqual(inventory["baseline"]["completed"], 1)
-                self.assertEqual(inventory["current"]["remaining"], 1)
-                self.assertEqual(len(parse_suite_run(evidence).observations), 2)
+                assert inventory["baseline"]["completed"] == 1
+                assert inventory["current"]["remaining"] == 1
+                assert len(parse_suite_run(evidence).observations) == 2
                 reasons = comparison_incompatibilities(evidence, ("baseline", "shared/case"), ("current", "shared/case"))
-                self.assertTrue(any("command" in reason for reason in reasons))
-                with self.assertRaisesRegex(ValueError, "ineligible"):
+                assert any("command" in reason for reason in reasons)
+                with pytest.raises(ValueError, match="ineligible"):
                     validate_run_policy(evidence, selected, release=True)
 
     def test_working_tree_availability_uses_original_package_version(self) -> None:
@@ -2246,26 +2242,26 @@ sys.exit(status)
         manifest.write_bytes(original["Cargo.toml"].replace(b"1.1.0", b"1.2.0"))
         selected = plan(self.log, ("new",))
         with patch("research_repo_tools.source_exports.select_files", return_value=tuple(sorted(original))):
-            with self.assertRaisesRegex(ValueError, "original package version"):
+            with pytest.raises(ValueError, match="original package version"):
                 measure_pair(self.root, selected, PAIR, working_tree=True, progress=self.quiet)
-            self.assertFalse(self.log.exists())
+            assert not self.log.exists()
             manifest.write_bytes(original["Cargo.toml"])
             evidence = measure_pair(self.root, selected, PAIR, working_tree=True, progress=self.quiet)
-        self.assertEqual([(name, phase) for name, phase, _, _ in parse_suite_run(evidence).observations], [("new", "current")])
+        assert [(name, phase) for name, phase, _, _ in parse_suite_run(evidence).observations] == [("new", "current")]
         current = dict(dict(evidence.sources)["current"].context)
-        self.assertEqual(current["mode"], "working-tree")
-        self.assertTrue(json.loads(current["source-export"])["dirty"])
-        self.assertIn("new measure working", self.log.read_text().splitlines())
+        assert current["mode"] == "working-tree"
+        assert json.loads(current["source-export"])["dirty"]
+        assert "new measure working" in self.log.read_text().splitlines()
 
     def test_complete_plan_progress_accepts_each_phase(self) -> None:
         selected = plan(self.log, ("shared",)).suites[0].measurement
         events = []
         evidence = measure_pair(self.root, selected, PAIR, progress=ProgressReporter(mode="none", observer=events.append))
         accepted = [event for event in events if event["event"] == "validated"]
-        self.assertEqual([(event["phase"], event["completed"], event["remaining"]) for event in accepted], [("baseline", 1, 1), ("current", 2, 0)])
-        self.assertIsNone(accepted[0]["eta_seconds"])
+        assert [(event["phase"], event["completed"], event["remaining"]) for event in accepted] == [("baseline", 1, 1), ("current", 2, 0)]
+        assert accepted[0]["eta_seconds"] is None
         run = validate_run_policy(evidence, selected)
-        self.assertEqual(len(run.phases), 2)
+        assert len(run.phases) == 2
 
     def test_retention_allows_historical_path_changes_but_protects_inputs(self) -> None:
         revisions = {tag: dict(files) for tag, files in self.revisions.items()}
@@ -2283,25 +2279,25 @@ sys.exit(status)
         ):
             measure_and_retain(self.root, "measurement.toml", PAIR, payload="target/run.json", manifest="target/evidence.json", progress=self.quiet)
             retained = parse_evidence((self.root / "target/run.json").read_bytes(), (self.root / "target/evidence.json").read_bytes())
-            self.assertEqual(len(parse_suite_run(retained).observations), 2)
+            assert len(parse_suite_run(retained).observations) == 2
             with (
                 patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("path rejection must precede native commands")),
-                self.assertRaisesRegex(ValueError, "duplicate target paths"),
+                pytest.raises(ValueError, match="duplicate target paths"),
             ):
                 measure_and_retain(self.root, "measurement.toml", PAIR, payload="case.txt", manifest="target/rejected.json", progress=self.quiet)
-        self.assertEqual((self.root / "case.txt").read_bytes(), b"new casing")
-        self.assertEqual((self.root / "legacy/item").read_bytes(), b"new file")
-        self.assertFalse((self.root / "target/rejected.json").exists())
+        assert (self.root / "case.txt").read_bytes() == b"new casing"
+        assert (self.root / "legacy/item").read_bytes() == b"new file"
+        assert not (self.root / "target/rejected.json").exists()
 
-    def test_missing_observation_fields_raise_domain_errors(self) -> None:
+    def test_missing_observation_fields_raise_domain_errors(self, subtests) -> None:
         evidence = measure_pair(self.root, plan(self.log, ("shared",)), PAIR, progress=self.quiet)
         for field in ("host", "command", "gate-command", "environment", "source-inventory", "harness-inventory", "original-source-inventory"):
             raw = json.loads(evidence.payload)
             del raw["units"][0]["observations"]["current"]["source"]["context"][field]
-            with self.subTest(field=field), self.assertRaisesRegex(ValueError, f"missing {field}"):
+            with subtests.test(field=field), pytest.raises(ValueError, match=f"missing {field}"):
                 parse_suite_run(replace(evidence, payload=deterministic_json(raw)))
 
-    def test_envelope_modes_agree_with_original_receipts_including_absent_sides(self) -> None:
+    def test_envelope_modes_agree_with_original_receipts_including_absent_sides(self, subtests) -> None:
         evidence = measure_pair(self.root, plan(self.log, ("new",)), PAIR, progress=self.quiet)
         for phase in ("baseline", "current"):
             for mode in (None, "working-tree"):
@@ -2312,7 +2308,7 @@ sys.exit(status)
                 else:
                     context["mode"] = mode
                 sources[phase] = replace(sources[phase], context=tuple(context.items()))
-                with self.subTest(phase=phase, mode=mode), self.assertRaisesRegex(ValueError, "source mode"):
+                with subtests.test(phase=phase, mode=mode), pytest.raises(ValueError, match="source mode"):
                     parse_suite_run(replace(evidence, sources=tuple(sources.items())))
 
     def test_unavailable_csv_provenance_does_not_depend_on_row_order(self) -> None:
@@ -2327,10 +2323,10 @@ sys.exit(status)
         )
         first = {row["row"]: row for row in csv.DictReader(io.StringIO(serialize_run_csv(evidence, layout).decode()))}
         second = {row["row"]: row for row in csv.DictReader(io.StringIO(serialize_run_csv(evidence, replace(layout, rows=tuple(reversed(rows)))).decode()))}
-        self.assertEqual(first, second)
-        self.assertEqual(first["absent"]["source_sha256"], dict(evidence.sources)["current"].source_sha256)
-        self.assertEqual(first["absent"]["harness_sha256"], "")
-        self.assertEqual(first["present"]["status"], "available")
+        assert first == second
+        assert first["absent"]["source_sha256"] == dict(evidence.sources)["current"].source_sha256
+        assert first["absent"]["harness_sha256"] == ""
+        assert first["present"]["status"] == "available"
 
     def test_working_tree_table_retains_observation_provenance(self) -> None:
         original_sources = self.revisions["v1.1.0"]
@@ -2347,10 +2343,10 @@ sys.exit(status)
         )
         row = next(csv.DictReader(io.StringIO(serialize_run_csv(evidence, layout).decode())))
         table = render_run_table(evidence, layout)
-        self.assertIn(f"working-tree snapshot based on commit {row['revision']}", table)
-        self.assertIn(f"measured source SHA-256 {row['source_sha256']}", table)
-        self.assertNotIn(f"v1.1.0, revision {row['revision']}", table)
-        self.assertEqual(serialize_evidence(evidence), original)
+        assert f"working-tree snapshot based on commit {row['revision']}" in table
+        assert f"measured source SHA-256 {row['source_sha256']}" in table
+        assert f"v1.1.0, revision {row['revision']}" not in table
+        assert serialize_evidence(evidence) == original
 
     def test_full_report_rejects_nonfinite_derived_ratios(self) -> None:
         evidence = measure_pair(self.root, plan(self.log, ("shared",)), PAIR, progress=self.quiet)
@@ -2364,44 +2360,44 @@ sys.exit(status)
             case["estimates"] = base64.b64encode(deterministic_json(estimates)).decode("ascii")
             case["sample"] = base64.b64encode(deterministic_json({"iters": [1, 1], "times": [point, point]})).decode("ascii")
         retained = replace(evidence, payload=deterministic_json(raw))
-        self.assertEqual(len(parse_suite_run(retained).observations), 2)
-        with self.assertRaisesRegex(ValueError, "finite"):
+        assert len(parse_suite_run(retained).observations) == 2
+        with pytest.raises(ValueError, match="finite"):
             render_run(retained)
 
-    def test_versioned_schedule_vectors_and_counterbalance(self):
+    def test_versioned_schedule_vectors_and_counterbalance(self, subtests):
         # Fixed version-1 rank vectors, independently checked using OpenSSL's
         # SHA-256 command over the ASCII schedule records (no ambient RNG).
         for seed, expected in ((0, "CBCCBB"), (42, "BBCC"), (42, "BBCCCB"), (2**64 - 1, "CBBCCB")):
-            with self.subTest(seed=seed, trials=len(expected)):
+            with subtests.test(seed=seed, trials=len(expected)):
                 schedule = TrialSchedule(len(expected), RandomizedOrder(seed))
                 phases = tuple(("current", "baseline") if first == "C" else ("baseline", "current") for first in expected)
-                self.assertEqual(schedule.phases, phases)
-                self.assertEqual(parse_schedule(schedule.document()).phases, phases)
+                assert schedule.phases == phases
+                assert parse_schedule(schedule.document()).phases == phases
         for count in (2, 6, 1000):
-            with self.subTest(count=count):
-                self.assertEqual(TrialSchedule(count).phases, (("baseline", "current"), ("current", "baseline")) * (count // 2))
+            with subtests.test(count=count):
+                assert TrialSchedule(count).phases == (("baseline", "current"), ("current", "baseline")) * (count // 2)
                 for seed in (0, 42, 2**64 - 1):
                     phases = TrialSchedule(count, RandomizedOrder(seed)).phases
-                    self.assertEqual(len(phases), count)
-                    self.assertEqual(phases.count(("baseline", "current")), count // 2)
-                    self.assertEqual(phases.count(("current", "baseline")), count // 2)
+                    assert len(phases) == count
+                    assert phases.count(("baseline", "current")) == count // 2
+                    assert phases.count(("current", "baseline")) == count // 2
 
-    def test_schedule_order_variants_validate_construction_and_replacement(self):
+    def test_schedule_order_variants_validate_construction_and_replacement(self, subtests):
         randomized = TrialSchedule(6, RandomizedOrder(42))
-        self.assertEqual(randomized.order, RandomizedOrder(42))
-        self.assertEqual(parse_schedule(randomized.document()), randomized)
+        assert randomized.order == RandomizedOrder(42)
+        assert parse_schedule(randomized.document()) == randomized
         sequential = replace(randomized, trials=1, order=SequentialOrder())
-        self.assertEqual(sequential.document(), {"trials": 1, "order": "sequential", "seed": None, "phases": [["baseline", "current"]]})
-        self.assertEqual(replace(randomized, order=AlternatingOrder()).phases, (("baseline", "current"), ("current", "baseline")) * 3)
+        assert sequential.document() == {"trials": 1, "order": "sequential", "seed": None, "phases": [["baseline", "current"]]}
+        assert replace(randomized, order=AlternatingOrder()).phases == (("baseline", "current"), ("current", "baseline")) * 3
         for seed in (None, True, -1, 2**64, 1.0, "42"):
-            with self.subTest(seed=seed), self.assertRaisesRegex(ValueError, "unsigned 64-bit seed"):
+            with subtests.test(seed=seed), pytest.raises(ValueError, match="unsigned 64-bit seed"):
                 RandomizedOrder(seed)  # ty: ignore[invalid-argument-type]  Exercise untyped runtime callers.
-        with self.assertRaisesRegex(TypeError, "trial order requires"):
+        with pytest.raises(TypeError, match="trial order requires"):
             TrialSchedule(2, "randomized")  # ty: ignore[invalid-argument-type]  Exercise untyped runtime callers.
-        with self.assertRaisesRegex(ValueError, "even number"):
+        with pytest.raises(ValueError, match="even number"):
             replace(randomized, trials=3)
         for order, seed in (("alternating", 0), ("sequential", 42), ("randomized", None), ("randomized", True), ("unknown", None)):
-            with self.subTest(order=order, seed=seed), self.assertRaises(ValueError):
+            with subtests.test(order=order, seed=seed), pytest.raises(ValueError):
                 parse_schedule({"trials": 2, "order": order, "seed": seed})
 
     def test_schedules_execute_declared_order_and_keep_original_trial_bytes(self):
@@ -2409,39 +2405,39 @@ sys.exit(status)
             self.log.unlink(missing_ok=True)
             selected, evidence = self.scheduled_fixture(schedule)
             observed = [line.split()[-1] for line in self.log.read_text().splitlines() if " measure " in line]
-            self.assertEqual(observed, ["old" if phase == "baseline" else "new" for pair in schedule.phases for phase in pair])
-            self.assertEqual(parse_schedule(schedule.document()), schedule)
+            assert observed == ["old" if phase == "baseline" else "new" for pair in schedule.phases for phase in pair]
+            assert parse_schedule(schedule.document()) == schedule
             run = validate_run_evidence(evidence)
             assert isinstance(run, ScheduledRun)
-            self.assertEqual(run.plan.document(), selected.document())
+            assert run.plan.document() == selected.document()
             # A caller selects a trial explicitly before using phase/series views.
-            self.assertEqual(len(parse_suite_run(select_trial(evidence, 1)).phases), 2)
+            assert len(parse_suite_run(select_trial(evidence, 1)).phases) == 2
             if not isinstance(schedule.order, RandomizedOrder):
                 document = schedule.document()
                 del document["seed"]
-                self.assertEqual(parse_schedule(document), schedule)
+                assert parse_schedule(document) == schedule
                 document["phases"] = [["current", "current"]]
-                with self.assertRaisesRegex(ValueError, "phases differ"):
+                with pytest.raises(ValueError, match="phases differ"):
                     parse_schedule(document)
             for index, trial in enumerate(run.trials):
-                self.assertEqual(serialize_evidence(select_trial(evidence, index + 1)), serialize_evidence(trial))
+                assert serialize_evidence(select_trial(evidence, index + 1)) == serialize_evidence(trial)
                 for _, _, sample, _ in parse_suite_run(trial).observations:
-                    self.assertTrue(sample.cases[0].sample.endswith(b"\r\n"))
+                    assert sample.cases[0].sample.endswith(b"\r\n")
             with patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("read-only consumer")):
                 report = render_run(evidence, title="Trial <script> & notes")
-                self.assertIn(b"Within-phase samples are not independent trials", report)
-                self.assertIn(b"Trial 1", report)
-                self.assertIn(b"Trial &lt;script&gt; &amp; notes", report)
-        self.assertEqual(sum(order[0] == "current" for order in TrialSchedule(10, RandomizedOrder(9)).phases), 5)
+                assert b"Within-phase samples are not independent trials" in report
+                assert b"Trial 1" in report
+                assert b"Trial &lt;script&gt; &amp; notes" in report
+        assert sum(order[0] == "current" for order in TrialSchedule(10, RandomizedOrder(9)).phases) == 5
         for args in ((3, AlternatingOrder()), (True, SequentialOrder())):
-            with self.assertRaises(ValueError):
+            with pytest.raises(ValueError):
                 TrialSchedule(*args)
 
-    def test_scheduled_report_embeds_trial_bodies_with_one_evidence_header(self):
+    def test_scheduled_report_embeds_trial_bodies_with_one_evidence_header(self, subtests):
         _, evidence = self.scheduled_fixture()
         before = serialize_evidence(evidence)
         for directory in ("data/", "data/" + "nested/" * 24):
-            with self.subTest(directory=directory):
+            with subtests.test(directory=directory):
                 report = render_run(
                     evidence,
                     title="Trial <script> & notes",
@@ -2449,23 +2445,23 @@ sys.exit(status)
                     payload_path=directory + "run.json",
                     manifest_path=directory + "evidence.json",
                 ).decode("utf-8")
-                self.assertEqual(report.count("<!-- research-repo-tools/run-report/"), 1)
-                self.assertEqual([line for line in report.splitlines() if line.startswith("# ")], ["# Trial &lt;script&gt; &amp; notes"])
-                self.assertEqual(report.count("Evidence:"), 1)
-                self.assertEqual(report.count("[run payload]"), 1)
-                self.assertEqual(report.count("[evidence envelope]"), 1)
+                assert report.count("<!-- research-repo-tools/run-report/") == 1
+                assert [line for line in report.splitlines() if line.startswith("# ")] == ["# Trial &lt;script&gt; &amp; notes"]
+                assert report.count("Evidence:") == 1
+                assert report.count("[run payload]") == 1
+                assert report.count("[evidence envelope]") == 1
                 for index in (1, 2):
-                    self.assertIn(f"## Trial {index}:", report)
-                self.assertEqual(report.count("Semantic contract: shared-v1."), 2)
-                self.assertEqual(report.count("Ratios are point estimates within one accepted paired suite."), 2)
+                    assert f"## Trial {index}:" in report
+                assert report.count("Semantic contract: shared-v1.") == 2
+                assert report.count("Ratios are point estimates within one accepted paired suite.") == 2
                 for name in ("run.json", "evidence.json"):
-                    self.assertEqual(report.count("../" + directory + name), 1)
+                    assert report.count("../" + directory + name) == 1
                 if directory != "data/":
-                    self.assertIn("[run payload][rrt-performance-link-1]", report)
-                    self.assertIn("[evidence envelope][rrt-performance-link-2]", report)
-        self.assertEqual(serialize_evidence(evidence), before)
+                    assert "[run payload][rrt-performance-link-1]" in report
+                    assert "[evidence envelope][rrt-performance-link-2]" in report
+        assert serialize_evidence(evidence) == before
 
-    def test_schedule_rejects_changed_receipts_trials_and_declarations(self):
+    def test_schedule_rejects_changed_receipts_trials_and_declarations(self, subtests):
         selected, evidence = self.scheduled_fixture()
         changes = [
             lambda raw: raw["trials"].pop(),
@@ -2484,7 +2480,7 @@ sys.exit(status)
         for change in changes:
             raw = json.loads(evidence.payload)
             change(raw)
-            with self.subTest(change=change), self.assertRaises(ValueError):
+            with subtests.test(change=change), pytest.raises(ValueError):
                 parse_scheduled_run(replace(evidence, payload=deterministic_json(raw)))
         raw = json.loads(evidence.payload)
         events = raw["trials"][0]["lifecycle"]["events"]
@@ -2492,11 +2488,11 @@ sys.exit(status)
         prefix = [dict(event) for event in events[: first_phase + 1]]
         for index, event in enumerate(prefix[:-1], start=1):
             event["at_ns"] = index
-        self.assertEqual(prefix[-2]["kind"], "phase-start")
+        assert prefix[-2]["kind"] == "phase-start"
         prefix[-1].update(started_ns=prefix[-2]["at_ns"], finished_ns=first_phase + 1)
         replay_trial(prefix, selected, 1)
         prefix[-1]["started_ns"] = float(prefix[-2]["at_ns"])
-        with self.assertRaisesRegex(ValueError, "phase start must be an integer"):
+        with pytest.raises(ValueError, match="phase start must be an integer"):
             replay_trial(prefix, selected, 1)
         last_phase = max(index for index, event in enumerate(events) if event["kind"] == "phase-complete")
         complete = events[last_phase]
@@ -2512,7 +2508,7 @@ sys.exit(status)
                 "output": {"status": "absent", "files": {}, "reason": "no output observed"},
             },
         )
-        with self.assertRaisesRegex(ValueError, "completion lacks its original start"):
+        with pytest.raises(ValueError, match="completion lacks its original start"):
             parse_scheduled_run(replace(evidence, payload=deterministic_json(raw)))
         # Older complete v5 records remain exact and receive no lifecycle.
         legacy = json.loads(evidence.payload)
@@ -2520,12 +2516,12 @@ sys.exit(status)
             trial.pop("lifecycle")
         legacy_evidence = replace(evidence, payload=deterministic_json(legacy))
         legacy_bytes = serialize_evidence(legacy_evidence)
-        self.assertEqual(serialize_evidence(parse_evidence(*legacy_bytes)), legacy_bytes)
-        self.assertEqual(len(parse_scheduled_run(legacy_evidence).trials), len(legacy["trials"]))
-        self.assertNotIn(b"Collection:", render_run(legacy_evidence))
-        with self.assertRaisesRegex(ValueError, "declaration changed"):
+        assert serialize_evidence(parse_evidence(*legacy_bytes)) == legacy_bytes
+        assert len(parse_scheduled_run(legacy_evidence).trials) == len(legacy["trials"])
+        assert b"Collection:" not in render_run(legacy_evidence)
+        with pytest.raises(ValueError, match="declaration changed"):
             validate_run_policy(evidence, replace(selected, schedule=TrialSchedule(2, RandomizedOrder(1))))
-        with self.assertRaisesRegex(ValueError, "explicit trial"):
+        with pytest.raises(ValueError, match="explicit trial"):
             render_run_table(
                 evidence, RunLayout((SeriesSelection("shared/current", "Current", (("row", "shared/case"),)),), (RunRow("row", "Row"),), "median", "ns")
             )
@@ -2536,11 +2532,11 @@ sys.exit(status)
         original = {path.name: path.read_bytes() for path in checkpoint.glob("*.json")}
         marker = checkpoint / "unit-started-trial-1.json"
         record = json.loads(original[marker.name])
-        self.assertEqual(record["unit"]["trial"], 1)
+        assert record["unit"]["trial"] == 1
         record["unit"]["trial"] = True
         record["sha256"] = hashlib.sha256(deterministic_json(record["unit"])).hexdigest()
         marker.write_bytes(deterministic_json(record))
-        with self.assertRaisesRegex(ValueError, "started/completed prefix"):
+        with pytest.raises(ValueError, match="started/completed prefix"):
             measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, resume=True, progress=self.quiet)
         marker.write_bytes(original[marker.name])
 
@@ -2551,27 +2547,27 @@ sys.exit(status)
 
         with patch("research_repo_tools.common_measurement.run_command_live", side_effect=no_measure):
             resumed = measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, resume=True, progress=self.quiet)
-            self.assertEqual(serialize_evidence(resumed), serialize_evidence(evidence))
-            with self.assertRaisesRegex(ValueError, "identity changed"):
+            assert serialize_evidence(resumed) == serialize_evidence(evidence)
+            with pytest.raises(ValueError, match="identity changed"):
                 measure_pair(self.root, replace(selected, schedule=TrialSchedule(4)), PAIR, checkpoint=checkpoint, resume=True, progress=self.quiet)
-        self.assertEqual(original, {path.name: path.read_bytes() for path in checkpoint.glob("*.json")})
+        assert original == {path.name: path.read_bytes() for path in checkpoint.glob("*.json")}
         before_calls = self.log.read_bytes()
         with (
             patch("research_repo_tools.measurement.capture_host", return_value=replace(HOST, cpu="other CPU")),
-            self.assertRaisesRegex(ValueError, "checkpoint observations"),
+            pytest.raises(ValueError, match="checkpoint observations"),
         ):
             measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, resume=True, progress=self.quiet)
-        self.assertEqual(
-            [line for line in self.log.read_bytes().splitlines() if b" measure " in line], [line for line in before_calls.splitlines() if b" measure " in line]
-        )
+        assert [line for line in self.log.read_bytes().splitlines() if b" measure " in line] == [
+            line for line in before_calls.splitlines() if b" measure " in line
+        ]
         (checkpoint / "unit-trial-2.json").unlink()
         # The new journal independently retained every paired unit, phase raw
         # file, and completed lifecycle before the outer trial commit. Rebuild
         # that missing receipt exactly, with no replacement measurement.
         with patch("research_repo_tools.common_measurement.run_command_live", side_effect=no_measure):
             recovered = measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, resume=True, progress=self.quiet)
-        self.assertEqual(serialize_evidence(recovered), serialize_evidence(evidence))
-        self.assertEqual(original, {path.name: path.read_bytes() for path in checkpoint.glob("*.json")})
+        assert serialize_evidence(recovered) == serialize_evidence(evidence)
+        assert original == {path.name: path.read_bytes() for path in checkpoint.glob("*.json")}
         # A failure after real output exists preserves the started marker and
         # never invents a completed receipt or repeats the hidden observations.
         failed = self.root / "failed-schedule"
@@ -2582,12 +2578,12 @@ sys.exit(status)
                 raise RuntimeError("after timing output")
             return result
 
-        with patch("research_repo_tools.common_measurement.run_command_live", side_effect=fail), self.assertRaises(RuntimeError):
+        with patch("research_repo_tools.common_measurement.run_command_live", side_effect=fail), pytest.raises(RuntimeError):
             measure_pair(self.root, selected, PAIR, checkpoint=failed, progress=self.quiet)
-        self.assertTrue((failed / "unit-started-trial-1.json").exists())
-        self.assertFalse((failed / "unit-trial-1.json").exists())
+        assert (failed / "unit-started-trial-1.json").exists()
+        assert not (failed / "unit-trial-1.json").exists()
 
-    def test_scheduled_resume_preserves_pairs_and_abandoned_phase_bytes(self):
+    def test_scheduled_resume_preserves_pairs_and_abandoned_phase_bytes(self, subtests):
         for schedule in (TrialSchedule(1, SequentialOrder()), TrialSchedule(2), TrialSchedule(4, RandomizedOrder(42))):
             checkpoint = self.root / f"recover-{schedule.document()['order']}"
             selected = replace(plan(self.log, ("shared", "later")), schedule=schedule)
@@ -2600,9 +2596,9 @@ sys.exit(status)
                     raise KeyboardInterrupt()
                 return run_command_live(command, args, **kwargs)
 
-            with self.subTest(schedule=schedule):
+            with subtests.test(schedule=schedule):
                 for attempt in range(2):
-                    with patch("research_repo_tools.common_measurement.run_command_live", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+                    with patch("research_repo_tools.common_measurement.run_command_live", side_effect=interrupt), pytest.raises(KeyboardInterrupt):
                         measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, resume=attempt > 0, progress=self.quiet)
                 with open_checkpoint(
                     checkpoint,
@@ -2614,26 +2610,26 @@ sys.exit(status)
                     events = journal.read_events()
                 first = next(event["unit"] for event in events if event["kind"] == "suite-complete")
                 assert isinstance(first, dict)
-                self.assertEqual(first["name"], "shared")
+                assert first["name"] == "shared"
                 abandoned = [event for event in events if event["kind"] == "phase-complete" and event["phase"] == schedule.phases[0][0]]
-                self.assertEqual(len(abandoned), 3)  # shared, then two incomplete later pairs
+                assert len(abandoned) == 3  # shared, then two incomplete later pairs
                 retained_bytes = (checkpoint / "events.jsonl").read_bytes()
                 evidence = measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, resume=True, progress=self.quiet)
-                self.assertTrue((checkpoint / "events.jsonl").read_bytes().startswith(retained_bytes))
+                assert (checkpoint / "events.jsonl").read_bytes().startswith(retained_bytes)
                 validate_run_policy(evidence, selected, release=True)
                 trial = parse_suite_run(select_trial(evidence, 1))
-                self.assertEqual(deterministic_json(trial.units[0]), deterministic_json(first))
+                assert deterministic_json(trial.units[0]) == deterministic_json(first)
                 calls = [line for line in self.log.read_text().splitlines() if " measure " in line]
                 first_revision = "old" if schedule.phases[0][0] == "baseline" else "new"
-                self.assertEqual(calls.count("shared measure old"), schedule.trials)
-                self.assertEqual(calls.count("shared measure new"), schedule.trials)
-                self.assertEqual(calls.count(f"later measure {first_revision}"), schedule.trials + 2)
-                self.assertEqual(calls.count(f"later measure {revision.decode()}"), schedule.trials)
+                assert calls.count("shared measure old") == schedule.trials
+                assert calls.count("shared measure new") == schedule.trials
+                assert calls.count(f"later measure {first_revision}") == schedule.trials + 2
+                assert calls.count(f"later measure {revision.decode()}") == schedule.trials
                 lifecycle = json.loads(evidence.payload)["trials"][0]["lifecycle"]
-                self.assertEqual(sum(event["kind"] == "abandoned" for event in lifecycle["events"]), 2)
-                self.assertEqual(sum(event["kind"] == "segment" for event in lifecycle["events"]), 3)
+                assert sum(event["kind"] == "abandoned" for event in lifecycle["events"]) == 2
+                assert sum(event["kind"] == "segment" for event in lifecycle["events"]) == 3
                 with patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("offline consumer")):
-                    self.assertIn(b"2 abandoned", render_run(evidence))
+                    assert b"2 abandoned" in render_run(evidence)
 
     def test_scheduled_partial_failure_drift_and_corrupt_events_reject_before_measurement(self):
         selected = replace(plan(self.log, ("shared", "later")), schedule=TrialSchedule(1, SequentialOrder()))
@@ -2647,43 +2643,41 @@ sys.exit(status)
                 raise RuntimeError("process failed after writing partial output")
             return result
 
-        with patch("research_repo_tools.common_measurement.run_command_live", side_effect=fail), self.assertRaises(RuntimeError):
+        with patch("research_repo_tools.common_measurement.run_command_live", side_effect=fail), pytest.raises(RuntimeError):
             measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, progress=self.quiet)
         original = (checkpoint / "events.jsonl").read_bytes()
         failed_output = [json.loads(line)["event"] for line in original.splitlines() if json.loads(line)["event"]["kind"] == "phase-failed"]
-        self.assertEqual(len(failed_output), 1)
-        self.assertEqual(failed_output[0]["output"]["status"], "retained")
-        self.assertEqual(base64.b64decode(failed_output[0]["output"]["files"]["empty.bin"]), b"")
-        self.assertEqual(base64.b64decode(failed_output[0]["output"]["files"]["binary.bin"]), b"\x00\xff\r\n")
-        self.assertEqual(base64.b64decode(failed_output[0]["output"]["files"]["later/new/sample.json"]), b'{"iters": [1, 1], "times": [5, 5]}\r\n')
+        assert len(failed_output) == 1
+        assert failed_output[0]["output"]["status"] == "retained"
+        assert base64.b64decode(failed_output[0]["output"]["files"]["empty.bin"]) == b""
+        assert base64.b64decode(failed_output[0]["output"]["files"]["binary.bin"]) == b"\x00\xff\r\n"
+        assert base64.b64decode(failed_output[0]["output"]["files"]["later/new/sample.json"]) == b'{"iters": [1, 1], "times": [5, 5]}\r\n'
         before = self.log.read_bytes()
         with (
             patch("research_repo_tools.measurement.capture_host", return_value=replace(HOST, cpu="different")),
-            self.assertRaisesRegex(ValueError, "checkpoint observations"),
+            pytest.raises(ValueError, match="checkpoint observations"),
         ):
             measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, resume=True, progress=self.quiet)
-        self.assertEqual((checkpoint / "events.jsonl").read_bytes(), original)
-        self.assertEqual(
-            [line for line in before.splitlines() if b" measure " in line], [line for line in self.log.read_bytes().splitlines() if b" measure " in line]
-        )
-        with patch.dict(os.environ, {"RECOVERY_INPUT_CHANGE": "different"}), self.assertRaisesRegex(ValueError, "identity changed"):
+        assert (checkpoint / "events.jsonl").read_bytes() == original
+        assert [line for line in before.splitlines() if b" measure " in line] == [line for line in self.log.read_bytes().splitlines() if b" measure " in line]
+        with patch.dict(os.environ, {"RECOVERY_INPUT_CHANGE": "different"}), pytest.raises(ValueError, match="identity changed"):
             measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, resume=True, progress=self.quiet)
         drift = {tag: dict(files) for tag, files in self.revisions.items()}
         drift[PAIR.current]["revision"] = b"changed source"
-        with patch("research_repo_tools.source_exports._git", side_effect=git_model(drift)), self.assertRaisesRegex(ValueError, "identity changed"):
+        with patch("research_repo_tools.source_exports._git", side_effect=git_model(drift)), pytest.raises(ValueError, match="identity changed"):
             measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, resume=True, progress=self.quiet)
         (checkpoint / ".writer").mkdir()
-        with self.assertRaisesRegex(ValueError, "writer"):
+        with pytest.raises(ValueError, match="writer"):
             measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, resume=True, progress=self.quiet)
         (checkpoint / ".writer").rmdir()
         for data in (original[:-1], original + b'{"event":', original.replace(b'"sequence":1,', b'"sequence":0,', 1)):
             (checkpoint / "events.jsonl").write_bytes(data)
             with (
                 patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("corruption must reject before commands")),
-                self.assertRaises(ValueError),
+                pytest.raises(ValueError),
             ):
                 measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, resume=True, progress=self.quiet)
-            self.assertEqual((checkpoint / "events.jsonl").read_bytes(), data)
+            assert (checkpoint / "events.jsonl").read_bytes() == data
         (checkpoint / "events.jsonl").write_bytes(original)
         evidence = measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, resume=True, progress=self.quiet)
         validate_run_policy(evidence, selected, release=True)
@@ -2704,35 +2698,35 @@ sys.exit(status)
         with (
             patch.object(Checkpoint, "append_event", append_then_step_back),
             patch("research_repo_tools.scheduled_runs.time.time_ns", side_effect=lambda: now[0]),
-            self.assertRaises(BaseExceptionGroup) as caught,
+            pytest.raises(BaseExceptionGroup) as caught,
         ):
             measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, progress=self.quiet)
-        self.assertIn("recovery event intervals overlap or are reordered", format_exception_diagnostics(caught.exception))
-        self.assertEqual([event["kind"] for event in persisted], ["segment", "suite-start"])
-        self.assertNotIn(" measure ", self.log.read_text())
+        assert "recovery event intervals overlap or are reordered" in format_exception_diagnostics(caught.value)
+        assert [event["kind"] for event in persisted] == ["segment", "suite-start"]
+        assert " measure " not in self.log.read_text()
         original = {path.name: path.read_bytes() for path in checkpoint.iterdir()}
         header = json.loads(original["header.json"])
         with open_checkpoint(checkpoint, header["identity"], tuple(header["units"]), resume=True, events=True) as journal:
-            self.assertEqual(journal.read_events(), persisted)
-        self.assertTrue(replay_trial(persisted, selected, 1).opened)
+            assert journal.read_events() == persisted
+        assert replay_trial(persisted, selected, 1).opened
 
         # Recovery also rejects a backward abandonment/segment timestamp before
         # changing the valid prefix or invoking a new measurement.
         with (
             patch("research_repo_tools.scheduled_runs.time.time_ns", return_value=0),
-            self.assertRaises(BaseExceptionGroup) as caught,
+            pytest.raises(BaseExceptionGroup) as caught,
         ):
             measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, resume=True, progress=self.quiet)
-        self.assertIn("recovery event intervals overlap or are reordered", format_exception_diagnostics(caught.exception))
-        self.assertEqual({path.name: path.read_bytes() for path in checkpoint.iterdir()}, original)
-        self.assertNotIn(" measure ", self.log.read_text())
+        assert "recovery event intervals overlap or are reordered" in format_exception_diagnostics(caught.value)
+        assert {path.name: path.read_bytes() for path in checkpoint.iterdir()} == original
+        assert " measure " not in self.log.read_text()
         evidence = measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, resume=True, progress=self.quiet)
         validate_run_policy(evidence, selected, release=True)
         calls = self.log.read_text().splitlines()
-        self.assertEqual(calls.count("shared measure old"), 1)
-        self.assertEqual(calls.count("shared measure new"), 1)
+        assert calls.count("shared measure old") == 1
+        assert calls.count("shared measure new") == 1
 
-    def test_scheduled_durable_event_failure_replays_disk_before_recovery(self):
+    def test_scheduled_durable_event_failure_replays_disk_before_recovery(self, subtests):
         for kind, timestamp in (("phase-complete", None), ("suite-complete", None), ("segment-end", None), ("segment-end", 0)):
             checkpoint = self.root / f"durable-{kind}-{timestamp}"
             selected = replace(plan(self.log, ("shared",)), schedule=TrialSchedule(1, SequentialOrder()))
@@ -2747,22 +2741,22 @@ sys.exit(status)
                     raise OSError("durable append returned an error")
 
             self.log.unlink(missing_ok=True)
-            with self.subTest(kind=kind, timestamp=timestamp), ExitStack() as clock:
+            with subtests.test(kind=kind, timestamp=timestamp), ExitStack() as clock:
                 if timestamp is not None:
                     clock.enter_context(patch("research_repo_tools.scheduled_runs.time.time_ns", return_value=timestamp))
-                with patch.object(Checkpoint, "append_event", append_then_fail), self.assertRaises(OSError):
+                with patch.object(Checkpoint, "append_event", append_then_fail), pytest.raises(OSError):
                     measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, progress=self.quiet)
                 prefix = (checkpoint / "events.jsonl").read_bytes()
                 evidence = measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, resume=True, progress=self.quiet)
                 validate_run_policy(evidence, selected, release=True)
-                self.assertTrue((checkpoint / "events.jsonl").read_bytes().startswith(prefix))
+                assert (checkpoint / "events.jsonl").read_bytes().startswith(prefix)
                 calls = self.log.read_text().splitlines()
-                self.assertEqual(calls.count("shared measure old"), 2 if kind == "phase-complete" else 1)
-                self.assertEqual(calls.count("shared measure new"), 1)
+                assert calls.count("shared measure old") == (2 if kind == "phase-complete" else 1)
+                assert calls.count("shared measure new") == 1
                 events = json.loads(evidence.payload)["trials"][0]["lifecycle"]["events"]
                 if kind == "suite-complete":
-                    self.assertEqual(events[-1]["kind"], "recovered-end")
-                    self.assertNotIn("finished_ns", next(event for event in events if event["kind"] == "abandoned"))
+                    assert events[-1]["kind"] == "recovered-end"
+                    assert "finished_ns" not in next(event for event in events if event["kind"] == "abandoned")
 
     def test_legacy_interrupted_schedule_still_rejects_unretained_timings(self):
         checkpoint = self.root / "legacy-schedule"
@@ -2780,14 +2774,14 @@ sys.exit(status)
         )
         with (
             patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("legacy rejection before commands")),
-            self.assertRaisesRegex(ValueError, "interrupted trial"),
+            pytest.raises(ValueError, match="interrupted trial"),
         ):
             measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, resume=True, progress=self.quiet)
 
 
 class TestCandidatePublication(AcquisitionCase):
     def candidate_fixture(
-        self, *, generated=False, historical_readme=False, recovered=False, current_sources=(), capture_owner=False, acquisition_owner="local"
+        self, subtests, *, generated=False, historical_readme=False, recovered=False, current_sources=(), capture_owner=False, acquisition_owner="local"
     ):
         if historical_readme:
             self.revisions["v1.0.0"]["README.md"] = b"immutable historical compiler input\r\n"
@@ -2869,7 +2863,7 @@ class TestCandidatePublication(AcquisitionCase):
                     raise KeyboardInterrupt()
                 return run_command_live(command, args, **kwargs)
 
-            with patch("research_repo_tools.common_measurement.run_command_live", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+            with patch("research_repo_tools.common_measurement.run_command_live", side_effect=interrupt), pytest.raises(KeyboardInterrupt):
                 measure_pair(self.root, selection, PAIR, working_tree=True, checkpoint=checkpoint, progress=self.quiet)
             selected = selection
             evidence = measure_pair(self.root, selected, PAIR, working_tree=True, checkpoint=checkpoint, resume=True, progress=self.quiet)
@@ -2900,8 +2894,8 @@ class TestCandidatePublication(AcquisitionCase):
         # object keys. The handoff contract is canonical bytes, not dataclass equality.
         pending_bytes = serialize_candidate_policy(policy)
         pending = parse_candidate_policy(pending_bytes)
-        self.assertIsNone(pending.commit)
-        self.assertEqual(serialize_candidate_policy(pending), pending_bytes)
+        assert pending.commit is None
+        assert serialize_candidate_policy(pending) == pending_bytes
         acquisition_digest = acquisition_assertion_digest(policy)
         before = self.log.read_bytes()
         with patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("no read-only acquisition")):
@@ -2951,29 +2945,29 @@ class TestCandidatePublication(AcquisitionCase):
                         protected = self.root / "docs/performance.md"
                         previous_report = protected.read_bytes()
                         for captured in (False, True):
-                            with self.subTest(existing_handoff=captured):
+                            with subtests.test(existing_handoff=captured):
                                 errors = io.StringIO()
                                 with redirect_stderr(errors):
-                                    self.assertEqual(main([*conflict, "--promote"]), 1)
-                                self.assertIn("duplicate target", errors.getvalue())
-                                self.assertEqual(protected.read_bytes(), previous_report)
-                                self.assertEqual((owner / "publication.json").exists(), captured)
+                                    assert main([*conflict, "--promote"]) == 1
+                                assert "duplicate target" in errors.getvalue()
+                                assert protected.read_bytes() == previous_report
+                                assert (owner / "publication.json").exists() == captured
                                 if not captured:
-                                    self.assertEqual(main(cli), 0)
-                        self.assertEqual((owner / "policy.json").read_bytes(), pending_bytes)
-                        self.assertEqual((owner / "publication.json").read_bytes(), receipt)
-                        self.assertEqual((owner / "run.json").read_bytes(), self.original_evidence_bytes[0])
-                        self.assertEqual((owner / "evidence.json").read_bytes(), self.original_evidence_bytes[1])
+                                    assert main(cli) == 0
+                        assert (owner / "policy.json").read_bytes() == pending_bytes
+                        assert (owner / "publication.json").read_bytes() == receipt
+                        assert (owner / "run.json").read_bytes() == self.original_evidence_bytes[0]
+                        assert (owner / "evidence.json").read_bytes() == self.original_evidence_bytes[1]
                         if environment:
                             self.hosted_producer = (owner / "producer.json").read_bytes()
-                        self.assertFalse((self.root / f"docs/performance-runs/runs/{policy.identity}").exists())
+                        assert not (self.root / f"docs/performance-runs/runs/{policy.identity}").exists()
                         digest = owner / "publication.sha256"
                         original_digest = digest.read_bytes()
                         digest.write_bytes(b"conflicting digest")
-                        self.assertNotEqual(main([*cli, "--promote"]), 0)
-                        self.assertEqual(digest.read_bytes(), b"conflicting digest")
+                        assert main([*cli, "--promote"]) != 0
+                        assert digest.read_bytes() == b"conflicting digest"
                         digest.write_bytes(original_digest)
-                        self.assertEqual(main([*cli, "--promote"]), 0)
+                        assert main([*cli, "--promote"]) == 0
                 else:
                     publish_publication(publication)
                 inventory.update(name for name, _ in publication.outputs)
@@ -2982,7 +2976,7 @@ class TestCandidatePublication(AcquisitionCase):
         final = {name: (self.root / name).read_bytes() for name in inventory}
         mapping = {**self.revisions, "final": final}
         policy = replace(policy, commit="c" * 40)
-        self.assertEqual(acquisition_assertion_digest(policy), acquisition_digest)
+        assert acquisition_assertion_digest(policy) == acquisition_digest
         self.stack.enter_context(patch("research_repo_tools.source_exports._git", side_effect=git_model(mapping)))
         self.checkout_guard = self.stack.enter_context(patch("research_repo_tools.candidate_reuse.require_release_checkout"))
         native = EvidencePolicy(
@@ -3022,13 +3016,13 @@ class TestCandidatePublication(AcquisitionCase):
             publication_receipt=self.publication_receipt if generated else None,
             publication_sha256=self.publication_digest if generated else None,
         )
-        self.assertEqual(before, self.log.read_bytes())
+        assert before == self.log.read_bytes()
         return evidence, policy, native, provider, accepted, mapping
 
-    def test_receive_hosted_candidate_requires_original_provider_and_attempt(self) -> None:
+    def test_receive_hosted_candidate_requires_original_provider_and_attempt(self, subtests) -> None:
         from research_repo_tools.candidate_hosted import AcquisitionProducer, serialize_acquisition_producer
 
-        evidence, final, _, _, _, _ = self.candidate_fixture(generated=True, capture_owner=True, acquisition_owner="github-actions")
+        evidence, final, _, _, _, _ = self.candidate_fixture(subtests, generated=True, capture_owner=True, acquisition_owner="github-actions")
         policy = replace(final, commit=None)
         payload, envelope = serialize_evidence(evidence)
         producer = AcquisitionProducer(policy.repository, ".github/workflows/bench.yml", "workflow_dispatch", "main", policy.candidate.revision, 41, 2)
@@ -3041,7 +3035,7 @@ class TestCandidatePublication(AcquisitionCase):
             "publication.sha256": (self.publication_digest + "\n").encode(),
             "run.json": payload,
         }
-        self.assertEqual(files["producer.json"], serialize_acquisition_producer(producer))
+        assert files["producer.json"] == serialize_acquisition_producer(producer)
         repository = {"id": 19, "full_name": policy.repository}
         run = {
             "id": 41,
@@ -3077,11 +3071,11 @@ class TestCandidatePublication(AcquisitionCase):
         }
 
         def read(endpoint, *, repository):
-            self.assertEqual(repository, producer.repository)
+            assert repository == producer.repository
             return responses[endpoint]
 
         def download(repo, selected, destination, names, **kwargs):
-            self.assertEqual((repo, selected["id"], set(names)), (producer.repository, 123, set(files)))
+            assert (repo, selected["id"], set(names)) == (producer.repository, 123, set(files))
             destination.mkdir()
             for name in names:
                 (destination / name).write_bytes(files[name])
@@ -3122,36 +3116,36 @@ class TestCandidatePublication(AcquisitionCase):
             patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("receiver must not acquire")),
         ):
             run["run_attempt"] = 3
-            self.assertNotEqual(main(args), 0)
+            assert main(args) != 0
             run["run_attempt"] = 2
             artifact["expired"] = True
-            self.assertNotEqual(main(args), 0)
+            assert main(args) != 0
             artifact["expired"] = False
             download_zip.assert_not_called()
             files["producer.json"] = serialize_acquisition_producer(replace(producer, attempt=1))
-            self.assertNotEqual(main(args), 0)
-            self.assertFalse(owner.exists())
+            assert main(args) != 0
+            assert not owner.exists()
             files["producer.json"] = serialize_acquisition_producer(producer)
-            self.assertEqual(main(args), 0)
-            self.assertEqual({name: (owner / name).read_bytes() for name in files}, files)
-            self.assertEqual(main(args), 0)
+            assert main(args) == 0
+            assert {name: (owner / name).read_bytes() for name in files} == files
+            assert main(args) == 0
             provider.reset_mock()
-            self.assertNotEqual(main([*args, "--artifact-id", "124"]), 0)
+            assert main([*args, "--artifact-id", "124"]) != 0
             provider.assert_not_called()
 
-    def test_historical_compiler_input_and_recovered_candidate_publish_without_acquisition(self):
-        evidence, policy, native, _, accepted, _ = self.candidate_fixture(generated=True, historical_readme=True, recovered=True)
+    def test_historical_compiler_input_and_recovered_candidate_publish_without_acquisition(self, subtests):
+        evidence, policy, native, _, accepted, _ = self.candidate_fixture(subtests, generated=True, historical_readme=True, recovered=True)
         parse_suite_plan_for_test = parse_suite_plan(json.loads(deterministic_json(policy.measurement.document())))
-        self.assertEqual(deterministic_json(parse_suite_plan_for_test.document()), deterministic_json(policy.measurement.document()))
-        self.assertEqual(parse_suite_plan_for_test.suites[0].measurement.phase_sources("baseline")[-1], "README.md")
+        assert deterministic_json(parse_suite_plan_for_test.document()) == deterministic_json(policy.measurement.document())
+        assert parse_suite_plan_for_test.suites[0].measurement.phase_sources("baseline")[-1] == "README.md"
         for trial in parse_scheduled_run(evidence).trials:
             for _, phase, _, source in parse_suite_run(trial).observations:
                 inventory = json.loads(dict(source.context)["original-source-inventory"])
-                self.assertEqual("README.md" in inventory, phase == "baseline")
+                assert ("README.md" in inventory) == (phase == "baseline")
                 original = json.loads(dict(source.context)["source-export"])
                 readme = next(item for item in original["files"] if item[0] == "README.md")
                 if phase == "baseline":
-                    self.assertEqual(readme[1], hashlib.sha256(b"immutable historical compiler input\r\n").hexdigest())
+                    assert readme[1] == hashlib.sha256(b"immutable historical compiler input\r\n").hexdigest()
         before = self.log.read_bytes()
         for name, data in (
             ("run.json", serialize_evidence(evidence)[0]),
@@ -3161,7 +3155,7 @@ class TestCandidatePublication(AcquisitionCase):
         ):
             (self.root / name).write_bytes(data)
         with patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("Step 2 must remain read-only")):
-            self.assertEqual(
+            assert (
                 verify_candidate_release(
                     self.root,
                     evidence,
@@ -3172,12 +3166,12 @@ class TestCandidatePublication(AcquisitionCase):
                     publication_receipt=self.publication_receipt,
                     publication_sha256=self.publication_digest,
                     expected=accepted,
-                ),
-                accepted,
+                )
+                == accepted
             )
             publish_publication(plan_candidate_archive(self.root, "run.json", "evidence.json", "policy.json", "accepted.json", "recovered.tar.gz"))
-            self.assertEqual(serialize_evidence(verify_candidate_archive(self.root / "recovered.tar.gz", policy, accepted)), serialize_evidence(evidence))
-        self.assertEqual(before, self.log.read_bytes())
+            assert serialize_evidence(verify_candidate_archive(self.root / "recovered.tar.gz", policy, accepted)) == serialize_evidence(evidence)
+        assert before == self.log.read_bytes()
         suite = policy.measurement.suites[0]
         for role in ("current", "harness", "workloads"):
             for name in ("README.md", "readme.md"):
@@ -3186,12 +3180,12 @@ class TestCandidatePublication(AcquisitionCase):
                     measurement = replace(measurement, current=replace(measurement.current, sources=(*measurement.phase_sources("current"), name)))
                 else:
                     measurement = replace(measurement, measurement=replace(measurement.measurement, **{role: (*getattr(measurement.measurement, role), name)}))
-                with self.subTest(role=role, name=name), self.assertRaisesRegex(ValueError, "overlaps"):
+                with subtests.test(role=role, name=name), pytest.raises(ValueError, match="overlaps"):
                     replace(policy.measurement, suites=(replace(suite, measurement=measurement),))
 
-    def test_generated_outputs_protect_explicit_current_source_patterns(self):
-        with self.assertRaisesRegex(ValueError, "generated output overlaps acquisition inputs"):
-            self.candidate_fixture(generated=True, current_sources=("docs/performance-runs/runs/*/report.md",))
+    def test_generated_outputs_protect_explicit_current_source_patterns(self, subtests):
+        with pytest.raises(ValueError, match="generated output overlaps acquisition inputs"):
+            self.candidate_fixture(subtests, generated=True, current_sources=("docs/performance-runs/runs/*/report.md",))
 
     def test_phase_source_case_receipts_validate_windows_inventory(self):
         for files in self.revisions.values():
@@ -3208,41 +3202,38 @@ class TestCandidatePublication(AcquisitionCase):
         )
         for _, phase, _, source in parse_suite_run(select_trial(evidence, 1)).observations:
             context = dict(source.context)
-            self.assertEqual(json.loads(context["source-inventory"]), ["MODULE.RS"])
-            self.assertEqual(context["phase-source-case-sensitive"], "false" if os.name == "nt" else "true")
-            self.assertTrue(PureWindowsPath("MODULE.RS").full_match("*.rs"))
+            assert json.loads(context["source-inventory"]) == ["MODULE.RS"]
+            assert context["phase-source-case-sensitive"] == ("false" if os.name == "nt" else "true")
+            assert PureWindowsPath("MODULE.RS").full_match("*.rs")
             modeled = replace(measured, baseline=replace(measured.baseline, sources=("*.rs",)), current=replace(measured.current, sources=("*.rs",)))
             windows_source = replace(source, context=tuple({**context, "phase-source-case-sensitive": "false"}.items()))
             _validate_phase_identity(windows_source, modeled, phase)
-            with self.assertRaisesRegex(ValueError, "inventory differs"):
+            with pytest.raises(ValueError, match="inventory differs"):
                 _validate_phase_identity(replace(source, context=tuple({**context, "phase-source-case-sensitive": "true"}.items())), modeled, phase)
         validate_run_policy(evidence, selected, release=True)
 
-    def test_committed_publisher_evidence_reuses_one_acquisition_and_preserves_history(self):
-        evidence, policy, native, provider, accepted, _ = self.candidate_fixture(generated=True, capture_owner=True)
+    def test_committed_publisher_evidence_reuses_one_acquisition_and_preserves_history(self, subtests):
+        evidence, policy, native, provider, accepted, _ = self.candidate_fixture(subtests, generated=True, capture_owner=True)
         receipt = json.loads(self.publication_receipt)
         run_directory = f"docs/performance-runs/runs/{policy.identity}"
-        self.assertEqual(
-            {name: output["role"] for name, output in receipt["outputs"].items()},
-            {
-                f"{run_directory}/run.json": "payload",
-                f"{run_directory}/evidence.json": "envelope",
-                f"{run_directory}/report.md": "report",
-                "docs/performance.md": "current",
-                "docs/performance-runs/index.json": "index",
-                "docs/performance-runs/latest.json": "latest",
-                "docs/performance-runs/README.md": "history",
-            },
-        )
+        assert {name: output["role"] for name, output in receipt["outputs"].items()} == {
+            f"{run_directory}/run.json": "payload",
+            f"{run_directory}/evidence.json": "envelope",
+            f"{run_directory}/report.md": "report",
+            "docs/performance.md": "current",
+            "docs/performance-runs/index.json": "index",
+            "docs/performance-runs/latest.json": "latest",
+            "docs/performance-runs/README.md": "history",
+        }
         for name, raw in zip(("run.json", "evidence.json"), self.original_evidence_bytes, strict=True):
-            self.assertEqual((self.root / run_directory / name).read_bytes(), raw)
+            assert (self.root / run_directory / name).read_bytes() == raw
         for name, output in receipt["outputs"].items():
             raw = (self.root / name).read_bytes()
-            self.assertEqual((output["sha256"], output["size"], output["executable"]), (hashlib.sha256(raw).hexdigest(), len(raw), False))
-        self.assertEqual(json.loads(accepted)["binding"]["publication_sha256"], self.publication_digest)
-        self.assertEqual(receipt["identity"], run_identity(evidence))
+            assert (output["sha256"], output["size"], output["executable"]) == (hashlib.sha256(raw).hexdigest(), len(raw), False)
+        assert json.loads(accepted)["binding"]["publication_sha256"] == self.publication_digest
+        assert receipt["identity"] == run_identity(evidence)
         for name, data in self.prior_history.items():
-            self.assertEqual((self.root / name).read_bytes(), data)
+            assert (self.root / name).read_bytes() == data
         for name, data in (("policy.json", serialize_candidate_policy(policy)), ("accepted.json", accepted)):
             (self.root / name).write_bytes(data)
         before = self.log.read_bytes()
@@ -3252,19 +3243,19 @@ class TestCandidatePublication(AcquisitionCase):
             derive = [*cli, "derive", *assertions, "--payload", "run.json", "--manifest", "evidence.json", "--output", "cli-release.tar.gz"]
             verify = [*cli, "verify", *assertions, "--archive", "cli-release.tar.gz"]
             with patch("research_repo_tools.dependency_provenance.check_release_dependencies", side_effect=AssertionError("archive operations are offline")):
-                self.assertEqual(main(derive), 0)
-                self.assertEqual(main(verify), 0)
+                assert main(derive) == 0
+                assert main(verify) == 0
                 archive_path = self.root / "cli-release.tar.gz"
                 archive_bytes = archive_path.read_bytes()
-                self.assertEqual(hashlib.sha256(archive_bytes).hexdigest(), json.loads(accepted)["archive_sha256"])
-                self.assertEqual(main(derive), 0)
-                self.assertEqual(archive_path.read_bytes(), archive_bytes)
+                assert hashlib.sha256(archive_bytes).hexdigest() == json.loads(accepted)["archive_sha256"]
+                assert main(derive) == 0
+                assert archive_path.read_bytes() == archive_bytes
                 archive_path.write_bytes(archive_bytes + b"changed")
-                self.assertNotEqual(main(verify), 0)
-                self.assertNotEqual(main(derive), 0)
-                self.assertEqual(archive_path.read_bytes(), archive_bytes + b"changed")
+                assert main(verify) != 0
+                assert main(derive) != 0
+                assert archive_path.read_bytes() == archive_bytes + b"changed"
             for _ in range(2):
-                self.assertEqual(
+                assert (
                     verify_candidate_release(
                         self.root,
                         evidence,
@@ -3275,33 +3266,33 @@ class TestCandidatePublication(AcquisitionCase):
                         publication_receipt=self.publication_receipt,
                         publication_sha256=self.publication_digest,
                         expected=accepted,
-                    ),
-                    accepted,
+                    )
+                    == accepted
                 )
-                self.assertEqual(provider.call_args.kwargs["expected"], deterministic_json(json.loads(accepted)["native"]))
+                assert provider.call_args.kwargs["expected"] == deterministic_json(json.loads(accepted)["native"])
                 # A rendering retry uses the existing publisher and retained
                 # history, never captures a replacement trusted receipt.
-                self.assertEqual(publish_publication(load_run_report_plan(self.root, "report.toml")), ())
+                assert publish_publication(load_run_report_plan(self.root, "report.toml")) == ()
                 publish_publication(plan_candidate_archive(self.root, "run.json", "evidence.json", "policy.json", "accepted.json", "release.tar.gz"))
                 retained = verify_candidate_archive(self.root / "release.tar.gz", policy, accepted)
-                self.assertEqual(serialize_evidence(retained), self.original_evidence_bytes)
+                assert serialize_evidence(retained) == self.original_evidence_bytes
                 with tarfile.open(self.root / "release.tar.gz", "r:gz") as archive:
                     for name, raw in zip(("run.json", "evidence.json"), self.original_evidence_bytes, strict=True):
                         member = archive.extractfile(f"evidence/{name}")
                         assert member is not None
-                        self.assertEqual(member.read(), raw)
+                        assert member.read() == raw
         for name, data in self.prior_history.items():
-            self.assertEqual((self.root / name).read_bytes(), data)
-        self.assertEqual(before, self.log.read_bytes())
+            assert (self.root / name).read_bytes() == data
+        assert before == self.log.read_bytes()
 
     def test_candidate_publication_public_annotations_resolve_at_runtime(self):
         hints = get_type_hints(plan_candidate_publication)
-        self.assertIs(hints["policy"], CandidatePolicy)
-        self.assertIs(hints["root"], Path)
-        self.assertEqual(hints["acquisition_sha256"], str)
+        assert hints["policy"] is CandidatePolicy
+        assert hints["root"] is Path
+        assert hints["acquisition_sha256"] is str
 
-    def test_publication_receipt_parses_before_checkout_or_provider_effects(self):
-        evidence, policy, native, provider, _, _ = self.candidate_fixture(generated=True)
+    def test_publication_receipt_parses_before_checkout_or_provider_effects(self, subtests):
+        evidence, policy, native, provider, _, _ = self.candidate_fixture(subtests, generated=True)
         changes = (
             ("schema", lambda d: d.update(schema="unknown"), "differs from independent acquisition"),
             ("extra field", lambda d: d.update(extra="unknown"), "publication receipt fields"),
@@ -3319,9 +3310,9 @@ class TestCandidatePublication(AcquisitionCase):
             payload = deterministic_json(document)
             provider.reset_mock()
             with (
-                self.subTest(scenario=scenario),
+                subtests.test(scenario=scenario),
                 patch("research_repo_tools.candidate_reuse.require_release_checkout", side_effect=AssertionError("not parsed")),
-                self.assertRaisesRegex(ValueError, diagnostic),
+                pytest.raises(ValueError, match=diagnostic),
             ):
                 verify_candidate_release(
                     self.root,
@@ -3337,7 +3328,7 @@ class TestCandidatePublication(AcquisitionCase):
         mutable_receipt: Any = bytearray(self.publication_receipt)
         with (
             patch("research_repo_tools.candidate_reuse.require_release_checkout", side_effect=AssertionError("mutable receipt reached checkout")),
-            self.assertRaisesRegex(TypeError, "immutable bytes"),
+            pytest.raises(TypeError, match="immutable bytes"),
         ):
             verify_candidate_release(
                 self.root,
@@ -3351,8 +3342,8 @@ class TestCandidatePublication(AcquisitionCase):
             )
         provider.assert_not_called()
 
-    def test_committed_candidate_cli_summary_uses_frozen_verification_without_acquisition(self):
-        evidence, policy, _, _, accepted, _ = self.candidate_fixture(generated=True)
+    def test_committed_candidate_cli_summary_uses_frozen_verification_without_acquisition(self, subtests):
+        evidence, policy, _, _, accepted, _ = self.candidate_fixture(subtests, generated=True)
         (self.root / "policy.json").write_bytes(serialize_candidate_policy(policy))
         (self.root / "publication.json").write_bytes(self.publication_receipt)
         (self.root / "native.toml").write_bytes(
@@ -3386,22 +3377,22 @@ class TestCandidatePublication(AcquisitionCase):
             patch("sys.stdout", new_callable=io.StringIO) as output,
             patch("sys.stderr", new_callable=io.StringIO) as diagnostic,
         ):
-            self.assertEqual(main([*args, "--output", "step-two.json", "--format", "summary"]), 0)
-            self.assertEqual((self.root / "step-two.json").read_bytes(), accepted)
+            assert main([*args, "--output", "step-two.json", "--format", "summary"]) == 0
+            assert (self.root / "step-two.json").read_bytes() == accepted
             for expected in (policy.identity, "c" * 40, "b" * 40, "Benchmark evidence: passed", "Acquisition owner: local", "7 exact publisher outputs"):
-                self.assertIn(expected, output.getvalue())
+                assert expected in output.getvalue()
             output.seek(0)
             output.truncate()
-            self.assertEqual(main([*args, "--output", "approval.json", "--acceptance", "step-two.json", "--format", "json"]), 0)
-            self.assertEqual(output.getvalue().encode(), accepted)
-            self.assertEqual((self.root / "approval.json").read_bytes(), accepted)
-            self.assertEqual(serialize_evidence(evidence)[1], (self.root / "evidence.json").read_bytes())
-            self.assertEqual(diagnostic.getvalue(), "")
+            assert main([*args, "--output", "approval.json", "--acceptance", "step-two.json", "--format", "json"]) == 0
+            assert output.getvalue().encode() == accepted
+            assert (self.root / "approval.json").read_bytes() == accepted
+            assert serialize_evidence(evidence)[1] == (self.root / "evidence.json").read_bytes()
+            assert diagnostic.getvalue() == ""
             (self.root / "policy.json").write_bytes(serialize_candidate_policy(replace(policy, commit=None)))
             from research_repo_tools.dependency_provenance import check_release_dependencies
 
             with patch("research_repo_tools.dependency_provenance.check_release_dependencies", wraps=check_release_dependencies) as checks:
-                self.assertEqual(
+                assert (
                     main(
                         [
                             *args,
@@ -3414,16 +3405,16 @@ class TestCandidatePublication(AcquisitionCase):
                             "--output",
                             "pending-accepted.json",
                         ]
-                    ),
-                    0,
+                    )
+                    == 0
                 )
-            self.assertEqual(checks.call_count, 2)
-            self.assertEqual((self.root / "pending-accepted.json").read_bytes(), accepted)
-            self.assertEqual((self.root / "final-policy.json").read_bytes(), serialize_candidate_policy(policy))
-            self.assertEqual(json.loads((self.root / "native.json").read_bytes()), json.loads(accepted)["native"])
-            self.assertIsNone(parse_candidate_policy((self.root / "policy.json").read_bytes()).commit)
+            assert checks.call_count == 2
+            assert (self.root / "pending-accepted.json").read_bytes() == accepted
+            assert (self.root / "final-policy.json").read_bytes() == serialize_candidate_policy(policy)
+            assert json.loads((self.root / "native.json").read_bytes()) == json.loads(accepted)["native"]
+            assert parse_candidate_policy((self.root / "policy.json").read_bytes()).commit is None
 
-    def test_release_workflow_reuses_the_original_benchmark_and_native_selection(self):
+    def test_release_workflow_reuses_the_original_benchmark_and_native_selection(self, subtests):
         from research_repo_tools import config, release_workflow
         from research_repo_tools.release_backup import handoff_directory
         from tests.fixtures.release_evidence import interface_policy
@@ -3431,9 +3422,8 @@ class TestCandidatePublication(AcquisitionCase):
         self.root /= "release checkout"
         self.root.mkdir()
 
-        _, policy, native, verifier, accepted, _ = self.candidate_fixture(generated=True)
+        _, policy, native, verifier, accepted, _ = self.candidate_fixture(subtests, generated=True)
         tag, commit = policy.tag, policy.commit
-        self.assertIsNotNone(commit)
         assert commit is not None
         with tempfile.TemporaryDirectory() as outside:
             state = handoff_directory(self.root, policy.repository, tag) / commit
@@ -3490,25 +3480,25 @@ class TestCandidatePublication(AcquisitionCase):
                     release_workflow.run_workflow(settings, parser().parse_args(["release", "workflow", "preflight"]))
                 checked.assert_called_once_with(self.root, commit)
                 preflight = json.loads(output.getvalue())
-                self.assertEqual((preflight["identity"], preflight["commit"]), (policy.identity, commit))
-                self.assertEqual(preflight["changed_paths"], json.loads(accepted)["binding"]["changed"])
-                with self.assertRaisesRegex(ValueError, "accept the benchmark acquisition"):
+                assert (preflight["identity"], preflight["commit"]) == (policy.identity, commit)
+                assert preflight["changed_paths"] == json.loads(accepted)["binding"]["changed"]
+                with pytest.raises(ValueError, match="accept the benchmark acquisition"):
                     release_workflow.accept_benchmarks(settings, tag, commit, selection, require_saved=True)
                 different = json.loads(selection)
                 different["run"]["run_attempt"] += 1
                 different["artifact"]["id"] += 1
                 for saved, diagnostic in ((False, "already contains different evidence"), (True, "native selection, acquisition, or archive changed")):
-                    with self.subTest(saved=saved):
+                    with subtests.test(saved=saved):
                         verifier.return_value = deterministic_json(different)
-                        with self.assertRaisesRegex(ValueError, diagnostic):
+                        with pytest.raises(ValueError, match=diagnostic):
                             release_workflow.accept_benchmarks(settings, tag, commit, selection, require_saved=saved)
-                        self.assertEqual((state / "evidence/selection.json").read_bytes(), selection)
-                        self.assertFalse((state / "revalidated.json").exists())
+                        assert (state / "evidence/selection.json").read_bytes() == selection
+                        assert not (state / "revalidated.json").exists()
                         if saved:
-                            self.assertEqual((state / "acceptance.json").read_bytes(), accepted)
+                            assert (state / "acceptance.json").read_bytes() == accepted
                         else:
-                            self.assertFalse((state / "acceptance.json").exists())
-                            self.assertFalse((state / "policy.json").exists())
+                            assert not (state / "acceptance.json").exists()
+                            assert not (state / "policy.json").exists()
                         verifier.return_value = selection
                         release_workflow.accept_benchmarks(settings, tag, commit, selection, require_saved=saved)
                 # A new release shell can find the moved, original evidence with
@@ -3516,27 +3506,27 @@ class TestCandidatePublication(AcquisitionCase):
                 owner.rename(state.parent / "acquisition")
                 del os.environ["RRT_RELEASE_ACQUISITION"]
                 release_workflow.accept_benchmarks(settings, tag, commit, selection, require_saved=True)
-                self.assertEqual((state / "revalidated.json").read_bytes(), accepted)
-                self.assertEqual((state / "acceptance.json").read_bytes(), accepted)
+                assert (state / "revalidated.json").read_bytes() == accepted
+                assert (state / "acceptance.json").read_bytes() == accepted
                 files = release_workflow._benchmark_files(settings, state, "fixture-{tag}.tar.gz", tag)
-                self.assertEqual(set(files), {"policy.json", "acceptance.json", f"fixture-{tag}.tar.gz"})
-                self.assertEqual(hashlib.sha256(files[f"fixture-{tag}.tar.gz"]).hexdigest(), json.loads(accepted)["archive_sha256"])
+                assert set(files) == {"policy.json", "acceptance.json", f"fixture-{tag}.tar.gz"}
+                assert hashlib.sha256(files[f"fixture-{tag}.tar.gz"]).hexdigest() == json.loads(accepted)["archive_sha256"]
                 configured = "{package}-{version}-benchmarks.tar.gz"
                 rendered = f"{native.package}-{tag.removeprefix('v')}-benchmarks.tar.gz"
                 versioned_files = release_workflow._benchmark_files(settings, state, configured, tag)
-                self.assertEqual(set(versioned_files), {"policy.json", "acceptance.json", rendered})
-                self.assertEqual(versioned_files[rendered], files[f"fixture-{tag}.tar.gz"])
+                assert set(versioned_files) == {"policy.json", "acceptance.json", rendered}
+                assert versioned_files[rendered] == files[f"fixture-{tag}.tar.gz"]
                 reviewed_digest = state / "reviewed.sha256"
                 reviewed_digest.write_bytes(b"original transfer digest\n")
                 renamed = release_workflow._benchmark_files(settings, state, reviewed_digest.name, tag)
-                self.assertEqual(renamed[reviewed_digest.name], files[f"fixture-{tag}.tar.gz"])
-                self.assertEqual(reviewed_digest.read_bytes(), b"original transfer digest\n")
+                assert renamed[reviewed_digest.name] == files[f"fixture-{tag}.tar.gz"]
+                assert reviewed_digest.read_bytes() == b"original transfer digest\n"
 
-    def test_candidate_retention_uses_two_fresh_checks_and_preserves_originals_on_failure(self):
+    def test_candidate_retention_uses_two_fresh_checks_and_preserves_originals_on_failure(self, subtests):
         from research_repo_tools.candidate_reuse import retain_candidate_release
         from research_repo_tools.dependency_provenance import check_release_dependencies
 
-        evidence, policy, native, _, accepted, _ = self.candidate_fixture(generated=True)
+        evidence, policy, native, _, accepted, _ = self.candidate_fixture(subtests, generated=True)
         destination = self.root / "retained space" / "acceptance.json"
         policy_output = destination.parent / "policy.json"
         native_output = destination.parent / "native.json"
@@ -3550,11 +3540,11 @@ class TestCandidatePublication(AcquisitionCase):
         )
         with patch("research_repo_tools.dependency_provenance.check_release_dependencies", wraps=check_release_dependencies) as checks:
             result = retain_candidate_release(self.root, evidence, policy, native, lambda endpoint: {}, **options)
-        self.assertEqual(result, accepted)
-        self.assertEqual(checks.call_count, 2)
-        self.assertEqual(destination.read_bytes(), accepted)
-        self.assertEqual(policy_output.read_bytes(), serialize_candidate_policy(policy))
-        self.assertEqual(json.loads(native_output.read_bytes()), json.loads(accepted)["native"])
+        assert result == accepted
+        assert checks.call_count == 2
+        assert destination.read_bytes() == accepted
+        assert policy_output.read_bytes() == serialize_candidate_policy(policy)
+        assert json.loads(native_output.read_bytes()) == json.loads(accepted)["native"]
         before = {path: path.read_bytes() for path in (destination, policy_output, native_output)}
         calls = []
 
@@ -3566,22 +3556,22 @@ class TestCandidatePublication(AcquisitionCase):
 
         with (
             patch("research_repo_tools.dependency_provenance.check_release_dependencies", side_effect=changed_registry),
-            self.assertRaisesRegex(ValueError, "yanked"),
+            pytest.raises(ValueError, match="yanked"),
         ):
             retain_candidate_release(self.root, evidence, policy, native, lambda endpoint: {}, **options)
-        self.assertEqual(len(calls), 2)
-        self.assertEqual({path: path.read_bytes() for path in before}, before)
+        assert len(calls) == 2
+        assert {path: path.read_bytes() for path in before} == before
         policy_output.write_bytes(b"conflicting original")
-        with self.assertRaisesRegex(ValueError, "different evidence"):
+        with pytest.raises(ValueError, match="different evidence"):
             retain_candidate_release(self.root, evidence, policy, native, lambda endpoint: {}, **options)
-        self.assertEqual(destination.read_bytes(), before[destination])
-        self.assertEqual(policy_output.read_bytes(), b"conflicting original")
+        assert destination.read_bytes() == before[destination]
+        assert policy_output.read_bytes() == b"conflicting original"
 
-    def test_candidate_retention_rechecks_attachment_after_final_dependency_guard(self):
+    def test_candidate_retention_rechecks_attachment_after_final_dependency_guard(self, subtests):
         from research_repo_tools.candidate_reuse import retain_candidate_release
         from research_repo_tools.dependency_provenance import check_release_dependencies
 
-        evidence, policy, native, _, accepted, _ = self.candidate_fixture(generated=True)
+        evidence, policy, native, _, accepted, _ = self.candidate_fixture(subtests, generated=True)
         attachment = self.root / "attachment.json"
         attachment.write_bytes(b"original")
         destination = self.root / "retained" / "acceptance.json"
@@ -3606,37 +3596,37 @@ class TestCandidatePublication(AcquisitionCase):
             return result
 
         def verify_attachment(payload):
-            self.assertEqual(payload, accepted)
+            assert payload == accepted
             phases.append("attachment")
             if attachment.read_bytes() != b"original":
                 raise ValueError("attachment changed")
 
         with patch("research_repo_tools.dependency_provenance.check_release_dependencies", side_effect=dependencies):
             result = retain_candidate_release(self.root, evidence, policy, native, lambda endpoint: {}, verify_acceptance=verify_attachment, **options)
-            self.assertEqual(result, accepted)
-            self.assertEqual(phases, ["dependencies", "attachment", "dependencies", "attachment"])
-            self.assertEqual(destination.read_bytes(), accepted)
-            self.assertEqual(policy_output.read_bytes(), serialize_candidate_policy(policy))
-            self.assertEqual(json.loads(native_output.read_bytes()), json.loads(accepted)["native"])
+            assert result == accepted
+            assert phases == ["dependencies", "attachment", "dependencies", "attachment"]
+            assert destination.read_bytes() == accepted
+            assert policy_output.read_bytes() == serialize_candidate_policy(policy)
+            assert json.loads(native_output.read_bytes()) == json.loads(accepted)["native"]
             change_attachment = True
             for existing in (True, False):
-                with self.subTest(existing=existing):
+                with subtests.test(existing=existing):
                     if not existing:
                         for path in (destination, policy_output, native_output):
                             path.unlink()
                     before = {path: path.read_bytes() if path.exists() else None for path in (destination, policy_output, native_output)}
                     attachment.write_bytes(b"original")
                     phases.clear()
-                    with self.assertRaisesRegex(ValueError, "attachment changed"):
+                    with pytest.raises(ValueError, match="attachment changed"):
                         retain_candidate_release(self.root, evidence, policy, native, lambda endpoint: {}, verify_acceptance=verify_attachment, **options)
-                    self.assertEqual(phases, ["dependencies", "attachment", "dependencies", "attachment"])
-                    self.assertEqual({path: path.read_bytes() if path.exists() else None for path in before}, before)
+                    assert phases == ["dependencies", "attachment", "dependencies", "attachment"]
+                    assert {path: path.read_bytes() if path.exists() else None for path in before} == before
 
-    def test_candidate_retention_checks_handoff_again_after_final_dependency_guard(self):
+    def test_candidate_retention_checks_handoff_again_after_final_dependency_guard(self, subtests):
         from research_repo_tools.candidate_reuse import retain_candidate_release
         from research_repo_tools.dependency_provenance import check_release_dependencies
 
-        evidence, policy, native, _, _, _ = self.candidate_fixture(generated=True)
+        evidence, policy, native, _, _, _ = self.candidate_fixture(subtests, generated=True)
         destination = self.root / "guarded acceptance.json"
         source = self.root / "external handoff.json"
         source.write_bytes(b"original")
@@ -3655,7 +3645,7 @@ class TestCandidatePublication(AcquisitionCase):
 
         with (
             patch("research_repo_tools.dependency_provenance.check_release_dependencies", side_effect=dependencies),
-            self.assertRaisesRegex(ValueError, "handoff changed"),
+            pytest.raises(ValueError, match="handoff changed"),
         ):
             retain_candidate_release(
                 self.root,
@@ -3669,15 +3659,15 @@ class TestCandidatePublication(AcquisitionCase):
                 publication_sha256=self.publication_digest,
                 verify_inputs=unchanged,
             )
-        self.assertFalse(destination.exists())
+        assert not destination.exists()
 
-    def test_offline_candidate_preflight_binds_original_evidence_and_lists_source_changes(self):
+    def test_offline_candidate_preflight_binds_original_evidence_and_lists_source_changes(self, resources, subtests):
         from research_repo_tools.candidate_reuse import preflight_candidate_release
 
-        evidence, policy, _, provider, accepted, mapping = self.candidate_fixture(generated=True)
+        evidence, policy, _, provider, accepted, mapping = self.candidate_fixture(subtests, generated=True)
         pending = replace(policy, commit=None)
         assert policy.commit is not None
-        owner = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        owner = Path(resources.enter_context(tempfile.TemporaryDirectory())).resolve()
         payload, manifest = serialize_evidence(evidence)
         originals = {
             "run.json": payload,
@@ -3713,29 +3703,26 @@ class TestCandidatePublication(AcquisitionCase):
             assertion,
         ]
         provider.reset_mock()
-        self.enterContext(patch("research_repo_tools.dependency_provenance.check_release_dependencies", side_effect=AssertionError("offline")))
-        self.enterContext(patch("research_repo_tools.release_validation.api", side_effect=AssertionError("offline")))
-        self.enterContext(patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("preflight must not measure")))
+        resources.enter_context(patch("research_repo_tools.dependency_provenance.check_release_dependencies", side_effect=AssertionError("offline")))
+        resources.enter_context(patch("research_repo_tools.release_validation.api", side_effect=AssertionError("offline")))
+        resources.enter_context(patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("preflight must not measure")))
         result = preflight_candidate_release(self.root, evidence, pending, commit=policy.commit, **options)
-        self.assertEqual(list(result.changed_paths), json.loads(accepted)["binding"]["changed"])
+        assert list(result.changed_paths) == json.loads(accepted)["binding"]["changed"]
         with patch("sys.stdout", new_callable=io.StringIO) as output:
-            self.assertEqual(main(command), 0)
-        self.assertEqual(
-            json.loads(output.getvalue()),
-            {
-                "schema": "research-repo-tools/candidate-preflight/v1",
-                "commit": policy.commit,
-                "identity": policy.identity,
-                "changed_paths": list(result.changed_paths),
-            },
-        )
+            assert main(command) == 0
+        assert json.loads(output.getvalue()) == {
+            "schema": "research-repo-tools/candidate-preflight/v1",
+            "commit": policy.commit,
+            "identity": policy.identity,
+            "changed_paths": list(result.changed_paths),
+        }
         with patch("sys.stderr", new_callable=io.StringIO) as errors:
-            self.assertEqual(main([*command[:-1], "0" * 64]), 1)
-        self.assertIn("trusted Step 1 handoff", errors.getvalue())
+            assert main([*command[:-1], "0" * 64]) == 1
+        assert "trusted Step 1 handoff" in errors.getvalue()
         for name in ("run.json", "evidence.json", "publication.json"):
             (owner / name).write_bytes(originals[name] + b"!")
-            with self.subTest(name=name), patch("sys.stderr", new_callable=io.StringIO):
-                self.assertEqual(main(command), 1)
+            with subtests.test(name=name), patch("sys.stderr", new_callable=io.StringIO):
+                assert main(command) == 1
             (owner / name).write_bytes(originals[name])
         publication = json.loads(self.publication_receipt)
         raw_path = f"{publication['archive']}/runs/{policy.identity}/run.json"
@@ -3752,20 +3739,20 @@ class TestCandidatePublication(AcquisitionCase):
                 patch("research_repo_tools.source_exports.select_files", return_value=tuple(sorted(files))),
                 patch("sys.stderr", new_callable=io.StringIO) as errors,
             ):
-                self.assertEqual(main(command), 1)
-                self.assertIn(diagnostic, errors.getvalue())
+                assert main(command) == 1
+                assert diagnostic in errors.getvalue()
                 for name in changes:
-                    self.assertIn(name, errors.getvalue())
+                    assert name in errors.getvalue()
             for name in changes:
                 if name in mapping["final"]:
                     (self.root / name).write_bytes(mapping["final"][name])
                 else:
                     (self.root / name).unlink()
-        self.assertEqual({p.name: p.read_bytes() for p in owner.iterdir()}, originals)
+        assert {p.name: p.read_bytes() for p in owner.iterdir()} == originals
         provider.assert_not_called()
 
-    def test_committed_evidence_rejects_tampering_inputs_history_indexes_and_approval_drift(self):
-        evidence, policy, native, provider, accepted, mapping = self.candidate_fixture(generated=True)
+    def test_committed_evidence_rejects_tampering_inputs_history_indexes_and_approval_drift(self, subtests):
+        evidence, policy, native, provider, accepted, mapping = self.candidate_fixture(subtests, generated=True)
         options: dict[str, Any] = {
             "acquisition_sha256": acquisition_assertion_digest(policy),
             "publication_receipt": self.publication_receipt,
@@ -3805,14 +3792,14 @@ class TestCandidatePublication(AcquisitionCase):
                 damaged_tree = {path.relative_to(self.root): path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
                 try:
                     with (
-                        self.subTest(path=name),
+                        subtests.test(path=name),
                         patch("research_repo_tools.source_exports._git", side_effect=git_model({**mapping, "final": files})),
                         patch("research_repo_tools.source_exports.select_files", return_value=tuple(sorted(files))),
-                        self.assertRaisesRegex(ValueError, diagnostic),
+                        pytest.raises(ValueError, match=diagnostic),
                     ):
                         verify_candidate_release(self.root, evidence, policy, native, lambda endpoint: {}, **options)
                     provider.assert_not_called()
-                    self.assertEqual({path.relative_to(self.root): path.read_bytes() for path in self.root.rglob("*") if path.is_file()}, damaged_tree)
+                    assert {path.relative_to(self.root): path.read_bytes() for path in self.root.rglob("*") if path.is_file()} == damaged_tree
                 finally:
                     if original is None:
                         path.unlink(missing_ok=True)
@@ -3824,7 +3811,7 @@ class TestCandidatePublication(AcquisitionCase):
                 ({"publication_receipt": None}, "requires a publication receipt and independently trusted"),
             ):
                 changed_options: dict[str, Any] = {**options, **changes}
-                with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, diagnostic):
+                with subtests.test(changes=changes), pytest.raises(ValueError, match=diagnostic):
                     verify_candidate_release(self.root, evidence, policy, native, lambda endpoint: {}, **changed_options)
             # Even a newly asserted digest cannot turn an arbitrary JSON path
             # into a supported publisher role or redefine its configuration.
@@ -3832,7 +3819,7 @@ class TestCandidatePublication(AcquisitionCase):
             forged["outputs"]["tooling/settings.json"] = next(iter(forged["outputs"].values()))
             data = deterministic_json(forged)
             forged_options: dict[str, Any] = {**options, "publication_receipt": data, "publication_sha256": hashlib.sha256(data).hexdigest()}
-            with self.assertRaisesRegex(ValueError, "generated outputs fields"):
+            with pytest.raises(ValueError, match="generated outputs fields"):
                 verify_candidate_release(
                     self.root,
                     evidence,
@@ -3843,18 +3830,18 @@ class TestCandidatePublication(AcquisitionCase):
                 )
             provider.assert_not_called()
             # Every rejected case leaves the original approved state usable.
-            self.assertEqual(verify_candidate_release(self.root, evidence, policy, native, lambda endpoint: {}, **options), accepted)
+            assert verify_candidate_release(self.root, evidence, policy, native, lambda endpoint: {}, **options) == accepted
             provider.return_value = deterministic_json({"artifact": {"id": 124}, "commit": "c" * 40})
-            with self.assertRaisesRegex(ValueError, "approved"):
+            with pytest.raises(ValueError, match="approved"):
                 verify_candidate_release(self.root, evidence, policy, native, lambda endpoint: {}, **options)
 
-    @unittest.skipIf(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", "Git-mutating fixture disabled")
-    def test_committed_evidence_native_commit_and_merge(self):
+    @pytest.mark.skipif(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", reason="Git-mutating fixture disabled")
+    def test_committed_evidence_native_commit_and_merge(self, subtests):
         from research_repo_tools.candidate_reuse import preflight_candidate_release
         from research_repo_tools.process import run_git_bytes
         from research_repo_tools.selection import select_files
 
-        evidence, policy, native, provider, _, mapping = self.candidate_fixture(generated=True)
+        evidence, policy, native, provider, _, mapping = self.candidate_fixture(subtests, generated=True)
         checkout = self.root / "native merge café"
         checkout.mkdir()
         environment = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
@@ -3913,10 +3900,10 @@ class TestCandidatePublication(AcquisitionCase):
                 "publication_receipt": self.publication_receipt,
                 "publication_sha256": self.publication_digest,
             }
-            self.assertEqual(preflight_candidate_release(checkout, evidence, pending, commit=preparation, **preflight_options).commit, preparation)
+            assert preflight_candidate_release(checkout, evidence, pending, commit=preparation, **preflight_options).commit == preparation
             readme = checkout / "README.md"
             readme.write_bytes(mapping["final"]["README.md"] + b"edited")
-            with self.assertRaisesRegex(ValueError, "dirty"):
+            with pytest.raises(ValueError, match="dirty"):
                 preflight_candidate_release(checkout, evidence, pending, commit=preparation, **preflight_options)
             readme.write_bytes(mapping["final"]["README.md"])
             git("switch", "main")
@@ -3934,11 +3921,11 @@ class TestCandidatePublication(AcquisitionCase):
                 publication_receipt=self.publication_receipt,
                 publication_sha256=self.publication_digest,
             )
-            self.assertEqual(json.loads(accepted)["binding"]["final"]["revision"], final)
-        self.assertEqual(before, self.log.read_bytes())
+            assert json.loads(accepted)["binding"]["final"]["revision"] == final
+        assert before == self.log.read_bytes()
 
-    def test_publication_capture_rejects_changed_original_history_and_self_derived_evidence(self):
-        evidence, policy, _, _, _, _ = self.candidate_fixture(generated=True)
+    def test_publication_capture_rejects_changed_original_history_and_self_derived_evidence(self, subtests):
+        evidence, policy, _, _, _, _ = self.candidate_fixture(subtests, generated=True)
         # Restore the exact pre-promotion output states from the independently
         # captured original tree, while keeping the acquired scratch bytes.
         for name, prior in self.prior_publication.items():
@@ -3952,23 +3939,23 @@ class TestCandidatePublication(AcquisitionCase):
         history_index.write_bytes(original_index + b"altered original history\r\n")
         # Even structurally valid history must retain the acquisition tree's
         # original bytes; it cannot become a new trusted publication baseline.
-        with self.assertRaisesRegex(ValueError, "publication input"):
+        with pytest.raises(ValueError, match="publication input"):
             plan_candidate_publication(self.root, "run.json", "evidence.json", policy, acquisition_sha256=acquisition_assertion_digest(policy))
         history_index.write_bytes(original_index)
-        with self.assertRaisesRegex(ValueError, "trusted Step 1"):
+        with pytest.raises(ValueError, match="trusted Step 1"):
             plan_candidate_publication(self.root, "run.json", "evidence.json", policy, acquisition_sha256="0" * 64)
         payload, _ = self.original_evidence_bytes
         (self.root / "run.json").write_bytes(payload + b" ")
-        with self.assertRaisesRegex(ValueError, "payload does not match its recorded SHA-256 digest"):
+        with pytest.raises(ValueError, match="payload does not match its recorded SHA-256 digest"):
             plan_candidate_publication(self.root, "run.json", "evidence.json", policy, acquisition_sha256=acquisition_assertion_digest(policy))
         (self.root / "run.json").write_bytes(payload)
         before = {path.relative_to(self.root): path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
         _, receipt = plan_candidate_publication(self.root, "run.json", "evidence.json", policy, acquisition_sha256=acquisition_assertion_digest(policy))
-        self.assertEqual(receipt, self.publication_receipt)
-        self.assertEqual({path.relative_to(self.root): path.read_bytes() for path in self.root.rglob("*") if path.is_file()}, before)
+        assert receipt == self.publication_receipt
+        assert {path.relative_to(self.root): path.read_bytes() for path in self.root.rglob("*") if path.is_file()} == before
 
-    def test_candidate_assertions_remain_frozen_after_caller_mutates_observations(self):
-        _, original, _, _, _, _ = self.candidate_fixture()
+    def test_candidate_assertions_remain_frozen_after_caller_mutates_observations(self, subtests):
+        _, original, _, _, _, _ = self.candidate_fixture(subtests)
         observations = [list(item) for item in original.observations]
         policy = replace(original, observations=observations)
         retained = serialize_candidate_policy(policy)
@@ -3976,23 +3963,23 @@ class TestCandidatePublication(AcquisitionCase):
         observations[0][0] = 0
         observations[0][2] = "invalid phase"
         observations.clear()
-        self.assertEqual(serialize_candidate_policy(policy), retained)
-        self.assertEqual(acquisition_assertion_digest(policy), digest)
-        self.assertEqual(policy.observations, original.observations)
+        assert serialize_candidate_policy(policy) == retained
+        assert acquisition_assertion_digest(policy) == digest
+        assert policy.observations == original.observations
 
-    def test_candidate_requires_final_commit_before_release_or_archive_operations(self):
-        evidence, final, native, provider, accepted, _ = self.candidate_fixture()
+    def test_candidate_requires_final_commit_before_release_or_archive_operations(self, subtests):
+        evidence, final, native, provider, accepted, _ = self.candidate_fixture(subtests)
         pending = replace(final, commit=None)
         provider.reset_mock()
-        with self.assertRaisesRegex(ValueError, "selected final commit"):
+        with pytest.raises(ValueError, match="selected final commit"):
             verify_candidate_release(self.root, evidence, pending, native, lambda endpoint: {}, acquisition_sha256=acquisition_assertion_digest(pending))
-        with self.assertRaisesRegex(ValueError, "selected final commit"):
+        with pytest.raises(ValueError, match="selected final commit"):
             verify_candidate_archive(self.root / "not-opened.tar.gz", pending, accepted)
         provider.assert_not_called()
 
-    @unittest.skipIf(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", "Git-mutating fixture disabled")
-    def test_candidate_public_api_rejects_staged_changes_with_clean_working_bytes(self):
-        evidence, policy, native, provider, _, _ = self.candidate_fixture()
+    @pytest.mark.skipif(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", reason="Git-mutating fixture disabled")
+    def test_candidate_public_api_rejects_staged_changes_with_clean_working_bytes(self, subtests):
+        evidence, policy, native, provider, _, _ = self.candidate_fixture(subtests)
         checkout = self.root / "index-checkout"
         checkout.mkdir()
 
@@ -4030,25 +4017,209 @@ class TestCandidatePublication(AcquisitionCase):
         tracked.write_bytes(b"staged\r\n")
         git("add", "source.txt")
         tracked.write_bytes(b"original\r\n")
-        self.assertEqual(git("diff", "HEAD", "--", "source.txt"), b"")
-        self.assertTrue(git("diff", "--cached", "--", "source.txt"))
+        assert git("diff", "HEAD", "--", "source.txt") == b""
+        assert git("diff", "--cached", "--", "source.txt")
         provider.reset_mock()
         with (
             patch("research_repo_tools.candidate_reuse.require_release_checkout", wraps=require_release_checkout),
-            self.assertRaisesRegex(ValueError, "checkout is dirty"),
+            pytest.raises(ValueError, match="checkout is dirty"),
         ):
             verify_candidate_release(checkout, evidence, policy, native, lambda endpoint: {}, acquisition_sha256=acquisition_assertion_digest(policy))
         provider.assert_not_called()
 
-    def test_candidate_rechecks_checkout_after_native_verification(self):
-        evidence, policy, native, provider, _, _ = self.candidate_fixture()
+    def test_candidate_rechecks_checkout_after_native_verification(self, subtests):
+        evidence, policy, native, provider, _, _ = self.candidate_fixture(subtests)
         provider.reset_mock()
         self.checkout_guard.side_effect = [None, ValueError("checkout changed during verification")]
-        with self.assertRaisesRegex(ValueError, "checkout changed"):
+        with pytest.raises(ValueError, match="checkout changed"):
             verify_candidate_release(self.root, evidence, policy, native, lambda endpoint: {}, acquisition_sha256=acquisition_assertion_digest(policy))
         provider.assert_called_once()
 
-    def test_dispatched_published_candidate_verifies_the_original_acquisition_and_signed_crate(self):
+    def test_checkout_free_python_benchmark_matches_both_accepted_distributions(self, resources, subtests):
+        from research_repo_tools.release_assets import GitHubRelease, serialize_release_target
+        from research_repo_tools.release_evidence import PythonDistributionPolicy
+        from research_repo_tools.release_staging import staged_inventory
+        from tests.fixtures.release_evidence import interface_policy
+        from tests.fixtures.wheels import fixture_wheel
+
+        evidence, policy, native_policy, provider, accepted, _ = self.candidate_fixture(subtests)
+        assert policy.commit is not None
+        target = ReleaseTarget(policy.repository, policy.tag, 17, policy.commit, policy.tag)
+        workspace = Path(resources.enter_context(tempfile.TemporaryDirectory())).resolve()
+        version = target.tag[1:]
+        metadata = f"Metadata-Version: 2.4\nName: fixture\nVersion: {version}\n".encode()
+        sdist = io.BytesIO()
+        with tarfile.open(fileobj=sdist, mode="w:gz") as tar:
+            member = tarfile.TarInfo(f"fixture-{version}/PKG-INFO")
+            member.size = len(metadata)
+            tar.addfile(member, io.BytesIO(metadata))
+        files = {f"fixture-{version}-py3-none-any.whl": fixture_wheel("fixture", version, "py3-none-any"), f"fixture-{version}.tar.gz": sdist.getvalue()}
+        native = json.loads(accepted)["native"]
+        native.update(schema="research-repo-tools/release-selection/v1", files={name: hashlib.sha256(data).hexdigest() for name, data in files.items()})
+        native["policy"].update(guarantee="python-distributions")
+        accepted = deterministic_json({**json.loads(accepted), "native": native})
+        for name, data in zip(
+            ("run.json", "evidence.json", "policy.json", "acceptance.json"),
+            (*serialize_evidence(evidence), serialize_candidate_policy(policy), accepted),
+            strict=True,
+        ):
+            (workspace / name).write_bytes(data)
+        archive = "benchmark.tar.gz"
+        publish_publication(plan_candidate_archive(workspace, "run.json", "evidence.json", "policy.json", "acceptance.json", archive))
+        files.update({name: (workspace / name).read_bytes() for name in (archive, "policy.json", "acceptance.json")})
+        target_file = workspace / "target.json"
+        target_file.write_bytes(serialize_release_target(target))
+        event = workspace / "event.json"
+        env = dict(
+            GITHUB_EVENT_NAME="workflow_dispatch",
+            GITHUB_RUN_ATTEMPT="1",
+            GITHUB_REPOSITORY=policy.repository,
+            GITHUB_SHA=target.commit,
+            GITHUB_REF=f"refs/tags/{target.tag}",
+            GITHUB_EVENT_PATH=str(event),
+        )
+        cmd = [
+            "--root",
+            str(workspace),
+            "release",
+            "workflow",
+            "check-python-benchmark",
+            "--target",
+            target_file.name,
+            "--package",
+            "fixture",
+            "--benchmark-asset",
+            archive,
+            "--repository",
+            target.repository,
+            "--preflight-attempt",
+            "1",
+        ]
+        log = self.log.read_bytes()
+
+        def observe(payloads, *, replacement=False, wrong_digest=False, command=cmd):
+            assets = {name: dict(id=i, size=len(data), sha256=hashlib.sha256(data).hexdigest()) for i, (name, data) in enumerate(payloads.items(), 10)}
+            transfer = deterministic_json(
+                dict(
+                    schema="research-repo-tools/release-asset-batch/v1",
+                    state="complete",
+                    dependencies_sha256="0" * 64,
+                    target=json.loads(target_file.read_bytes()),
+                    assets=assets,
+                    inputs={n: {"size": a["size"], "sha256": a["sha256"]} for n, a in assets.items()},
+                )
+            )
+            digest = hashlib.sha256(transfer).hexdigest()
+            inventory = staged_inventory(target, transfer, digest)
+            assert inventory == {(n, a["id"], a["size"], a["sha256"]) for n, a in assets.items()}
+            live = tuple((n, i + int(replacement), size, hashed) for n, i, size, hashed in inventory)
+            release = GitHubRelease(
+                target.repository,
+                target.tag,
+                target.release_id,
+                True,
+                False,
+                False,
+                live,
+                title=target.tag,
+                asset_states=tuple((i, "uploaded") for _, i, _, _ in live),
+            )
+            event.write_bytes(
+                deterministic_json({"inputs": {"tag": target.tag, "transfer": transfer.decode(), "digest": "f" * 64 if wrong_digest else digest}})
+            )
+            by_id = {a["id"]: payloads[n] for n, a in assets.items()}
+            with (
+                patch("research_repo_tools.release_assets._remote_commit", return_value=target.commit),
+                patch("research_repo_tools.release_assets._release_by_id", return_value=release),
+                patch("research_repo_tools.release_staging._download", side_effect=lambda root, repository, identifier, size: by_id[identifier]),
+                redirect_stderr(io.StringIO()) as errors,
+            ):
+                return main(command), errors.getvalue()
+
+        with patch.dict(os.environ, env), chdir(self.root):
+            assert observe(files) == (0, "")
+            staged = workspace / "staged"
+            staged.mkdir()
+            for name, data in files.items():
+                (staged / name).write_bytes(data)
+            publishing = workspace / "pyproject.toml"
+            publishing.write_bytes(
+                b'[tool.research-repo-tools.publishing]\nregistry="pypi"\npackage="fixture"\nrepository="example/library"\nrequired-checks=[{name="ci",app-id=1}]\n'
+            )
+            distributions = PythonDistributionPolicy(("fixture-{version}-py3-none-any.whl", "fixture-{version}.tar.gz"))
+            python_policy = replace(native_policy, guarantee="python-distributions", package_kind="python", distributions=distributions)
+            native_config = interface_policy(workspace, python_policy)
+            provider.return_value = deterministic_json(native)
+            workflow = "benchmarks.yml"
+            with (
+                patch.dict(os.environ, GITHUB_WORKFLOW_REF=f"{target.repository}/.github/workflows/{workflow}@refs/tags/{target.tag}"),
+                patch("research_repo_tools.staged_benchmark._configuration", return_value={"benchmark-asset": archive, "benchmark-workflow": workflow}),
+                patch("research_repo_tools.staged_benchmark._native_policy_bytes", return_value=native_config.read_bytes()) as read_native,
+                patch("research_repo_tools.staged_benchmark._checkout") as checkout,
+            ):
+                command = ["--root", str(self.root), "--config", str(publishing), "release", "workflow", "check-benchmark", "--directory", str(staged)]
+                assert observe(files, command=command) == (0, "")
+                checkout.assert_called_once_with(self.root, "fixture", version, target.commit, path_in_vcs=python_policy.path_in_vcs, package_kind="python")
+                assert provider.call_args.kwargs["expected"] == deterministic_json(native)
+                (staged / "unreviewed.txt").write_bytes(b"extra")
+                code, detail = observe(files, command=command)
+                assert code == 1
+                assert "differs from the full transfer inventory" in detail
+                (staged / "unreviewed.txt").unlink()
+                publishing.write_bytes(publishing.read_bytes().replace(b'registry="pypi"\n', b""))
+                read_native.return_value = interface_policy(workspace, native_policy).read_bytes()
+                code, detail = observe(files, command=command)
+                assert code == 1
+                assert "staged benchmarks require native Python distributions or independently signed Cargo archive evidence" in detail
+            other_package = {**native, "package": {"name": "other", "version": version}}
+            code, detail = observe({**files, "acceptance.json": deterministic_json({**json.loads(accepted), "native": other_package})})
+            assert code == 1
+            assert "expected native Python distribution acceptance for the selected release" in detail
+            for option, invalid, diagnostic in (
+                ("--package", "bad package", "Python distribution package name"),
+                ("--benchmark-asset", "../other.tar.gz", "portable plain filename"),
+                ("--benchmark-asset", "missing.tar.gz", "missing from the staged transfer"),
+            ):
+                invalid_command = cmd.copy()
+                invalid_command[cmd.index(option) + 1] = invalid
+                with (
+                    subtests.test(option=option, invalid=invalid),
+                    patch("research_repo_tools.staged_benchmark.receive_release_assets") as receive,
+                    redirect_stdout(io.StringIO()) as out,
+                ):
+                    code, detail = observe(files, command=invalid_command)
+                    assert code == 1
+                    assert diagnostic in detail
+                    assert out.getvalue() == ""
+                    receive.assert_not_called()
+            with patch.dict(os.environ), redirect_stdout(io.StringIO()) as out:
+                del os.environ["GITHUB_EVENT_PATH"]
+                assert observe(files) == (1, "research-repo-tools: release workflow requires GITHUB_EVENT_PATH\n")
+                assert out.getvalue() == ""
+            for name in native["files"]:
+                code, error = observe({**files, name: b"substitute"})
+                assert code == 1
+                assert "differs from the accepted native distributions" in error
+                code, detail = observe({n: data for n, data in files.items() if n != name})
+                assert code == 1
+                assert "expected exactly the accepted distributions" in detail
+            code, detail = observe({**files, "extra.json": b"extra"})
+            assert code == 1
+            assert "expected exactly the accepted distributions" in detail
+            assert observe(files, replacement=True) == (1, "research-repo-tools: release assets differ from the reviewed inventory\n")
+            assert observe(files, wrong_digest=True) == (1, "research-repo-tools: staged batch differs from the trusted transfer\n")
+            for key, value, diagnostic in (
+                ("GITHUB_RUN_ATTEMPT", "2", "preflight attempt or captured draft differs"),
+                ("GITHUB_SHA", "d" * 40, "dispatch differs from the approved repository, tag or commit"),
+                ("GITHUB_REF", "refs/heads/main", "dispatch differs from the approved repository, tag or commit"),
+            ):
+                with patch.dict(os.environ, {key: value}):
+                    code, detail = observe(files)
+                    assert code == 1
+                    assert diagnostic in detail
+        assert self.log.read_bytes() == log
+
+    def test_dispatched_published_candidate_verifies_the_original_acquisition_and_signed_crate(self, resources, subtests):
         from research_repo_tools import config
         from research_repo_tools.published_event import verify_published_candidate
         from research_repo_tools.registry import RegistryVersion
@@ -4060,12 +4231,12 @@ class TestCandidatePublication(AcquisitionCase):
         from tests.fixtures.release_evidence import Provider as NativeProvider
         from tests.fixtures.release_evidence import interface_policy
 
-        evidence, policy, native, verify_native, _, _ = self.candidate_fixture(generated=True)
+        evidence, policy, native, verify_native, _, _ = self.candidate_fixture(subtests, generated=True)
         assert policy.commit is not None
         version = policy.tag.removeprefix("v")
         native = replace(native, guarantee="cargo-archive")
         checkout = self.root
-        owner = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        owner = Path(resources.enter_context(tempfile.TemporaryDirectory())).resolve()
         target = ReleaseTarget(policy.repository, policy.tag, 17, policy.commit)
         event = EventProvider(
             TagPushPolicy(target.repository, ".github/workflows/publish.yml", "Publish", (("published-release", ("Verify source",)),)), target
@@ -4085,7 +4256,7 @@ class TestCandidatePublication(AcquisitionCase):
         producer.retain(manifest, (owner / crate).read_bytes())
         # Exercise the installed native verifier against its own signed artifact.
         verify_native.side_effect = verify_release_evidence
-        self.enterContext(patch("research_repo_tools.release_validation.subprocess.run", side_effect=producer.execute))
+        resources.enter_context(patch("research_repo_tools.release_validation.subprocess.run", side_effect=producer.execute))
         accepted = verify_candidate_release(
             checkout,
             evidence,
@@ -4174,24 +4345,24 @@ class TestCandidatePublication(AcquisitionCase):
         )
 
         def read(endpoint, *, repository):
-            self.assertEqual(repository, target.repository)
+            assert repository == target.repository
             return (event if any(part in endpoint for part in ("publish.yml", "/101", "/201")) else producer).read(endpoint)
 
         def execute(command, **kwargs):
             return (event if "/201/zip" in command[-1] else producer).execute(command, **kwargs)
 
         def download(root, repo, identifier, limit):
-            self.assertEqual((root, repo), (checkout, target.repository))
+            assert (root, repo) == (checkout, target.repository)
             (name,) = (name for name, item in inventory.items() if item["id"] == identifier)
             return payloads[name]
 
-        self.enterContext(patch("research_repo_tools.release_assets._remote_commit", return_value=target.commit))
-        observation = self.enterContext(patch("research_repo_tools.release_assets._release_by_id", return_value=release))
-        self.enterContext(patch("research_repo_tools.release_assets.lookup_release", return_value=release))
-        self.enterContext(patch("research_repo_tools.release_assets._download", side_effect=download))
-        self.enterContext(patch("research_repo_tools.published_event.api", side_effect=read))
-        self.enterContext(patch("research_repo_tools.release_validation.subprocess.run", side_effect=execute))
-        self.enterContext(patch("research_repo_tools.release_publishing.check_release_source", return_value=target.commit))
+        resources.enter_context(patch("research_repo_tools.release_assets._remote_commit", return_value=target.commit))
+        observation = resources.enter_context(patch("research_repo_tools.release_assets._release_by_id", return_value=release))
+        resources.enter_context(patch("research_repo_tools.release_assets.lookup_release", return_value=release))
+        resources.enter_context(patch("research_repo_tools.release_assets._download", side_effect=download))
+        resources.enter_context(patch("research_repo_tools.published_event.api", side_effect=read))
+        resources.enter_context(patch("research_repo_tools.release_validation.subprocess.run", side_effect=execute))
+        resources.enter_context(patch("research_repo_tools.release_publishing.check_release_source", return_value=target.commit))
         cmd = [
             "--root",
             str(owner),
@@ -4230,7 +4401,7 @@ class TestCandidatePublication(AcquisitionCase):
         def restore_policy_files(*args, **kwargs):
             accepted = verify_candidate_release(*args, **kwargs)
             for policy_path, original in policy_files.items():
-                self.assertEqual(policy_path.read_bytes(), b"schema = 99\n")
+                assert policy_path.read_bytes() == b"schema = 99\n"
                 policy_path.write_bytes(original)
             return accepted
 
@@ -4238,8 +4409,8 @@ class TestCandidatePublication(AcquisitionCase):
             patch("research_repo_tools.candidate_reuse.verify_candidate_release", side_effect=restore_policy_files),
             patch("research_repo_tools.release_interfaces._read_candidate_input", side_effect=replace_policies_after_capture),
         ):
-            self.assertEqual(main(cmd), 0)
-        self.assertEqual(len(event.downloads), 1)
+            assert main(cmd) == 0
+        assert len(event.downloads) == 1
 
         def replace_reproduction(*args, **kwargs):
             accepted = verify_candidate_release(*args, **kwargs)
@@ -4257,13 +4428,13 @@ class TestCandidatePublication(AcquisitionCase):
                 reproduced_archive=owner / crate,
                 reproduced_tools=tools,
             )
-            self.assertEqual((owner / crate).read_bytes(), b"another packaging run")
+            assert (owner / crate).read_bytes() == b"another packaging run"
             (owner / crate).write_bytes(payloads[crate])
             with patch("sys.stderr", new_callable=io.StringIO) as error:
-                self.assertEqual(main(cmd), 1)
-                self.assertIn("reproduced Cargo archive changed during verification", error.getvalue())
+                assert main(cmd) == 1
+                assert "reproduced Cargo archive changed during verification" in error.getvalue()
         (owner / crate).write_bytes(payloads[crate])
-        self.assertEqual(self.log.read_bytes(), before)
+        assert self.log.read_bytes() == before
         dispatch = owner / "dispatch.json"
         dispatch.write_bytes(deterministic_json({"inputs": {"tag": target.tag, "transfer": transfer.decode(), "proof": json.dumps(proof)}}))
         hosted = ["--root", str(checkout), "--config", str(owner / "pyproject.toml"), "release", "workflow", "check-dispatch", "--target-dir", str(owner)]
@@ -4288,11 +4459,19 @@ class TestCandidatePublication(AcquisitionCase):
             )
 
         stage_event()
-        staged_env = {**env, "GITHUB_WORKFLOW_REF": f"{target.repository}/.github/workflows/release-benchmarks.yml@refs/tags/{target.tag}"}
+        staged_env = {
+            **env,
+            "GITHUB_RUN_ID": "101",
+            "GITHUB_WORKFLOW_REF": f"{target.repository}/.github/workflows/release-benchmarks.yml@refs/tags/{target.tag}",
+        }
         commands = hosted[: hosted.index("check-dispatch")]
-        receive = [*commands, "receive-benchmark", "--directory", str(incoming), "--repository", target.repository]
-        verify = [*commands, "check-benchmark", "--directory", str(incoming)]
+        receive = [*commands, "receive-benchmark", "--directory", os.path.relpath(incoming, checkout), "--repository", target.repository]
+        verify = [*commands, "check-benchmark", "--directory", os.path.relpath(incoming, checkout)]
+        confirm = [*commands, "confirm-benchmark", "--repository", target.repository]
+        caller = owner / "caller" / "working directory"
+        caller.mkdir(parents=True)
         with (
+            chdir(caller),
             patch.dict(os.environ, staged_env),
             patch.object(observation, "return_value", replace(release, draft=True, immutable=False, title=target.tag)),
             patch("research_repo_tools.release_staging._download", side_effect=download),
@@ -4303,50 +4482,120 @@ class TestCandidatePublication(AcquisitionCase):
             patch("research_repo_tools.staged_benchmark._native_policy_bytes", return_value=policy_files[owner / "evidence.toml"]),
             patch("research_repo_tools.staged_benchmark._checkout") as observed_source,
         ):
-            self.assertEqual(main(receive), 0)
-            self.assertEqual(main(verify), 0)
-            self.assertEqual(main(verify), 0)
-            self.assertEqual(self.log.read_bytes(), before)
-            self.assertEqual(observed_source.call_args.args, (checkout, native.package, version, target.commit))
+            assert main(receive) == 0
+            assert main(verify) == 0
+            assert main(verify) == 0
+            # Replacing a live asset with identical bytes changes only its provider identity.
+            draft = observation.return_value
+            name, identifier, size, digest = draft.assets[0]
+            replacement = replace(
+                draft,
+                assets=((name, identifier + 1000, size, digest), *draft.assets[1:]),
+                asset_states=tuple((i + 1000 if i == identifier else i, state) for i, state in draft.asset_states),
+            )
+            with patch("research_repo_tools.release_staging._download", side_effect=AssertionError("confirmation downloaded asset bytes")):
+                assert main(confirm) == 0
+                with patch("research_repo_tools.release_assets._release_by_id", return_value=replacement), redirect_stderr(io.StringIO()) as errors:
+                    assert main(confirm) == 1
+                    assert "differ from the reviewed inventory" in errors.getvalue()
+            assert self.log.read_bytes() == before
+            assert observed_source.call_args.args == (checkout, native.package, version, target.commit)
+            output = owner / "fetch-step-output"
+            with (
+                patch.dict(os.environ, GITHUB_RUN_ATTEMPT="2", GITHUB_OUTPUT=str(output)),
+                patch("research_repo_tools.registry_dispatch._benchmark_recovery", return_value=({"run_attempt": 2}, ["verified prior failure"])) as history,
+            ):
+                inputs = json.loads(dispatch.read_bytes())["inputs"]
+                recovery_target = replace(target, expected_title=target.tag)
+                for command in (receive, verify, confirm):
+                    with subtests.test(command=command[len(commands)]):
+                        output.write_bytes(b"")
+                        history.reset_mock(side_effect=True)
+                        assert main(command) == 0
+                        history.assert_called_once_with(recovery_target, "release-benchmarks.yml", 101, inputs)
+                        history.reset_mock()
+                        history.side_effect = ValueError("benchmark recovery differs from the retained authorization")
+                        with redirect_stderr(io.StringIO()) as error:
+                            assert main(command) == 1
+                        assert "benchmark recovery differs from the retained authorization" in error.getvalue()
+                        history.assert_called_once_with(recovery_target, "release-benchmarks.yml", 101, inputs)
+                        assert output.read_bytes() == b""
+                        history.side_effect = subprocess.TimeoutExpired("gh", 120)
+                        assert main(command) == 1
+                        assert output.read_bytes() == (b"" if command == verify else b"transient_read=true\n")
+                history.reset_mock(side_effect=True)
+                history.return_value = ({"run_attempt": 2}, [])
+                for command in (receive, verify, confirm):
+                    with subtests.test(unapproved=command[len(commands)]), redirect_stderr(io.StringIO()) as error:
+                        assert main(command) == 1
+                        assert "recovery differs from the current benchmark dispatch attempt" in error.getvalue()
+                history.reset_mock()
+                with (
+                    patch.dict(os.environ, GITHUB_WORKFLOW_REF=f"{target.repository}/.github/workflows/release-benchmarks.yml@refs/heads/main"),
+                    redirect_stderr(io.StringIO()) as error,
+                ):
+                    assert main(confirm) == 1
+                    assert "expected the original benchmark dispatch attempt" in error.getvalue()
+                dispatch.write_bytes(deterministic_json({"inputs": {**inputs, "digest": "f" * 64}}))
+                with redirect_stderr(io.StringIO()) as error:
+                    assert main(confirm) == 1
+                    assert "staged batch differs from the trusted transfer" in error.getvalue()
+                stage_event()
+                history.assert_not_called()
+            output.write_bytes(b"")
+            with patch.dict(os.environ, GITHUB_OUTPUT=str(output)):
+                with patch("research_repo_tools.release_assets._release_by_id", return_value=replacement):
+                    assert main(confirm) == 1
+                    assert output.read_bytes() == b""
+                with patch("research_repo_tools.release_assets._release_by_id", side_effect=subprocess.TimeoutExpired("gh", 600)):
+                    assert main(confirm) == 1
+                    assert output.read_bytes() == b"transient_read=true\n"
+                output.write_bytes(b"")
+                with patch("research_repo_tools.release_staging._download", side_effect=ValueError("changed content")):
+                    assert main(receive) == 1
+                    assert output.read_bytes() == b""
+                with patch("research_repo_tools.release_staging._download", side_effect=subprocess.TimeoutExpired("gh", 600)):
+                    assert main(receive) == 1
+                    assert output.read_bytes() == b"transient_read=true\n"
             malformed_dispatch = json.loads(dispatch.read_bytes())
             malformed_dispatch["inputs"]["transfer"] = staged
             dispatch.write_bytes(deterministic_json(malformed_dispatch))
             with patch("sys.stderr", new_callable=io.StringIO) as error:
-                self.assertEqual(main(receive), 1)
-                self.assertIn("expected the serialized original benchmark transfer", error.getvalue())
+                assert main(receive) == 1
+                assert "expected the serialized original benchmark transfer" in error.getvalue()
             stage_event()
             with patch.dict(os.environ, {"GITHUB_WORKFLOW_REF": f"{target.repository}/.github/workflows/other.yml@refs/tags/{target.tag}"}):
                 with patch("sys.stderr", new_callable=io.StringIO) as error:
-                    self.assertEqual(main(verify), 1)
-                    self.assertIn("requires the configured workflow", error.getvalue())
+                    assert main(verify) == 1
+                    assert "requires the configured workflow" in error.getvalue()
             extra = incoming / "unexpected.txt"
             extra.write_bytes(b"unreviewed")
             with patch("sys.stderr", new_callable=io.StringIO) as error:
-                self.assertEqual(main(verify), 1)
-                self.assertIn("requires the complete staged crate, archive, policy and acceptance", error.getvalue())
+                assert main(verify) == 1
+                assert "requires the complete staged crate, archive, policy and acceptance" in error.getvalue()
             extra.unlink()
-            for key, value in (("GITHUB_RUN_ATTEMPT", "2"), ("GITHUB_SHA", "0" * 40), ("GITHUB_REF", "refs/tags/v9.0.0")):
-                with self.subTest(changed=key), patch.dict(os.environ, {key: value}):
-                    self.assertEqual(main(receive), 1)
-                    self.assertEqual(main(verify), 1)
+            for key, value in (("GITHUB_SHA", "0" * 40), ("GITHUB_REF", "refs/tags/v9.0.0")):
+                with subtests.test(changed=key), patch.dict(os.environ, {key: value}):
+                    assert main(receive) == 1
+                    assert main(verify) == 1
             staged["assets"][crate]["id"] += 500
             stage_event()
-            self.assertEqual(main(receive), 1)
+            assert main(receive) == 1
             staged["assets"][crate]["id"] -= 500
             stage_event()
             (incoming / crate).write_bytes(b"changed")
-            self.assertEqual(main(verify), 1)
+            assert main(verify) == 1
             renewed = json.loads(accepted)
             renewed["native"]["artifact"]["id"] += 1
             for name, data in ((crate, b"changed"), ("acceptance.json", deterministic_json(renewed))):
                 original = json.loads(deterministic_json(staged))
-                self.assertNotEqual(data, payloads[name])
+                assert data != payloads[name]
                 (incoming / name).write_bytes(data)
                 item = {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
                 staged["inputs"][name] = item
                 staged["assets"][name].update(item)
                 stage_event()
-                self.assertEqual(main(verify), 1)
+                assert main(verify) == 1
                 (incoming / name).write_bytes(payloads[name])
                 staged = original
         dispatch.write_bytes(frozen_event)
@@ -4369,11 +4618,11 @@ class TestCandidatePublication(AcquisitionCase):
                         observation.return_value = replace(release, prerelease=True)
                     return RegistryVersion(registry, package, version, present=False)
 
-                with self.subTest(race=race), patch("research_repo_tools.registry_dispatch.lookup_version", side_effect=registry_lookup) as lookup:
+                with subtests.test(race=race), patch("research_repo_tools.registry_dispatch.lookup_version", side_effect=registry_lookup) as lookup:
                     with patch("sys.stderr", new_callable=io.StringIO) as error:
-                        self.assertEqual(main(hosted), int(diagnostic is not None), error.getvalue())
+                        assert main(hosted) == int(diagnostic is not None), error.getvalue()
                         if diagnostic:
-                            self.assertIn(diagnostic, error.getvalue())
+                            assert diagnostic in error.getvalue()
                     lookup.assert_called_once()
         # A failed release event has no receipt ZIP. Recover from the release-specific
         # title in the original provider run and verify the same reviewed candidate.
@@ -4403,7 +4652,7 @@ class TestCandidatePublication(AcquisitionCase):
                 return {"total_count": 1, "workflow_runs": [dict(rerun)]}
             return read(endpoint, repository=repository)
 
-        failed_job = dict(
+        failed_job: dict[str, Any] = dict(
             event.jobs[0],
             conclusion="failure",
             steps=[
@@ -4436,29 +4685,29 @@ class TestCandidatePublication(AcquisitionCase):
             def recover():
                 registry_dispatch.recover_event(settings, target, owner, run=101, target_dir=owner)
 
-            with patch.dict(failed_job, conclusion="success"), self.assertRaisesRegex(ValueError, "expected completed/failure"):
+            with patch.dict(failed_job, conclusion="success"), pytest.raises(ValueError, match="expected completed/failure"):
                 recover()
-            self.assertFalse(receipt_path.exists())
+            assert not receipt_path.exists()
             for change in (
                 {"display_title": "Verify published release v9.0.0 (release 101)"},
                 {"id": 102},
                 {"event": "workflow_dispatch"},
                 {"head_sha": "f" * 40},
             ):
-                with patch.dict(failed, change), self.assertRaisesRegex(ValueError, "published event run differs"):
+                with patch.dict(failed, change), pytest.raises(ValueError, match="published event run differs"):
                     recover()
-                self.assertFalse(receipt_path.exists())
-            with patch.dict(failed_job["steps"][1], conclusion="failure"), self.assertRaisesRegex(ValueError, "required step"):
+                assert not receipt_path.exists()
+            with patch.dict(failed_job["steps"][1], conclusion="failure"), pytest.raises(ValueError, match="required step"):
                 recover()
-            with patch.dict(failed_job["steps"][0], conclusion="success"), self.assertRaisesRegex(ValueError, "missing failed setup"):
+            with patch.dict(failed_job["steps"][0], conclusion="success"), pytest.raises(ValueError, match="missing failed setup"):
                 recover()
-            with patch.object(event, "artifacts", [event.artifact]), self.assertRaisesRegex(ValueError, "original receipt artifact conflicts"):
+            with patch.object(event, "artifacts", [event.artifact]), pytest.raises(ValueError, match="original receipt artifact conflicts"):
                 recover()
-            with patch.object(event, "workflow_text", b"on: {release: {types: [published]}}\n"), self.assertRaisesRegex(ValueError, "run-name bound"):
+            with patch.object(event, "workflow_text", b"on: {release: {types: [published]}}\n"), pytest.raises(ValueError, match="run-name bound"):
                 recover()
-            self.assertFalse(receipt_path.exists())
+            assert not receipt_path.exists()
             native_record.write_bytes(b"{}")
-            with self.assertRaisesRegex(ValueError, "native selection differs"):
+            with pytest.raises(ValueError, match="native selection differs"):
                 recover()
             native_record.write_bytes(accepted_native)
             check_candidate = registry_dispatch._check_candidate
@@ -4477,10 +4726,10 @@ class TestCandidatePublication(AcquisitionCase):
 
                 with (
                     patch.object(registry_dispatch, "_check_candidate", side_effect=candidate_with_changing_handoff),
-                    self.assertRaisesRegex(ValueError, diagnostic),
+                    pytest.raises(ValueError, match=diagnostic),
                 ):
                     recover()
-                self.assertFalse(receipt_path.exists())
+                assert not receipt_path.exists()
                 if original is None:
                     path.unlink()
                 else:
@@ -4490,6 +4739,41 @@ class TestCandidatePublication(AcquisitionCase):
             reject_change_during_recheck(owner / "transfer.json", b"{}", "staging transfer changed")
             reject_change_during_recheck(owner / crate, b"other crate", "reviewed evidence changed")
             reject_change_during_recheck(owner / "published-event.json", b"{}", "conflicts with the original published-event selection")
+            retention_steps = [dict(step, conclusion=result) for step, result in zip(failed_job["steps"], ("success", "success", "failure"), strict=True)]
+            with patch.object(event, "jobs", [failed_job, failed_job]), pytest.raises(ValueError, match="ambiguous original published verification steps"):
+                recover()
+            assert not receipt_path.exists()
+            for steps, diagnostic in (
+                ([retention_steps[0], retention_steps[2], retention_steps[1]], "retention must follow"),
+                ([*retention_steps, dict(name="Other check", status="completed", conclusion="failure")], "only failed step"),
+            ):
+                with subtests.test(diagnostic=diagnostic), patch.dict(failed_job, steps=steps), pytest.raises(ValueError, match=diagnostic):
+                    recover()
+                assert not receipt_path.exists()
+            with patch.dict(failed_job, steps=retention_steps):
+                for artifacts in ([], [event.artifact]):
+                    with subtests.test(stored=bool(artifacts)), patch.object(event, "artifacts", artifacts):
+                        recover()
+                        retained = receipt_path.read_bytes()
+                        recover()
+                        assert receipt_path.read_bytes() == retained
+                        dispatch.write_bytes(deterministic_json({"inputs": {"tag": target.tag, "transfer": transfer.decode(), "proof": retained.decode()}}))
+                        with patch(
+                            "research_repo_tools.registry_dispatch.lookup_version",
+                            return_value=RegistryVersion("crates-io", native.package, version, present=False),
+                        ):
+                            assert main(hosted) == 0
+                        with patch.object(event, "artifacts", [event.artifact, event.artifact]), pytest.raises(ValueError, match="conflicts"):
+                            recover()
+                        assert receipt_path.read_bytes() == retained
+                        receipt_path.unlink()
+                with patch.object(event, "artifacts", [{**event.artifact, "expired": True}]), pytest.raises(ValueError):
+                    recover()
+                assert not receipt_path.exists()
+                changed = {**event.artifact, "digest": "sha256:" + "f" * 64}
+                with patch.object(event, "artifacts", [changed]), pytest.raises(ValueError, match="original receipt changed"):
+                    recover()
+                assert not receipt_path.exists()
             recover()
             frozen = receipt_path.read_bytes()
             (owner / "draft").mkdir()
@@ -4500,7 +4784,7 @@ class TestCandidatePublication(AcquisitionCase):
                 patch("research_repo_tools.release_workflow.run_git_command", return_value=subprocess.CompletedProcess([], 0, target.commit, "")),
                 patch("research_repo_tools.release_workflow.require_release_checkout"),
             ):
-                self.assertEqual(
+                assert (
                     main(
                         [
                             "--config",
@@ -4516,23 +4800,34 @@ class TestCandidatePublication(AcquisitionCase):
                             "--target-dir",
                             str(owner),
                         ]
-                    ),
-                    0,
+                    )
+                    == 0
                 )
-            self.assertEqual(receipt_path.read_bytes(), frozen)
+            assert receipt_path.read_bytes() == frozen
             recovered = json.loads(frozen)
-            self.assertEqual((recovered["run"], recovered["attempt"]), (101, 1))
-            self.assertNotIn("artifact", recovered)
+            assert (recovered["run"], recovered["attempt"]) == (101, 1)
+            assert "artifact" not in recovered
+            dispatch.unlink()
             with (
                 patch(
                     "research_repo_tools.registry_dispatch.lookup_version", return_value=RegistryVersion("crates-io", native.package, version, present=False)
                 ),
-                patch("research_repo_tools.registry_dispatch._history", return_value=[]),
-                patch("research_repo_tools.registry_dispatch._dispatch") as send,
+                patch("research_repo_tools.registry_dispatch._history", return_value=[]) as history,
+                patch(
+                    "research_repo_tools.registry_dispatch.run_command_bytes", return_value=subprocess.CompletedProcess([], 0, b'{"workflow_run_id":333}')
+                ) as send,
             ):
                 registry_dispatch.upload(settings, target, owner)
-                self.assertEqual(send.call_args.args[3]["proof"].encode(), frozen)
-                self.assertEqual(send.call_args.args[3]["transfer"].encode(), transfer)
+                inputs = json.loads(dispatch.read_bytes())["inputs"]
+                assert inputs["proof"].encode() == frozen
+                assert inputs["transfer"].encode() == transfer
+                history.return_value = [dict(id=333, run_attempt=1, status="in_progress", conclusion=None)]
+                with redirect_stdout(io.StringIO()) as out:
+                    registry_dispatch.upload(settings, target, owner)
+                assert "Continue the existing registry deployment" in out.getvalue()
+                with patch.dict(failed_job, id=999), pytest.raises(ValueError, match="differs from the original provider records"):
+                    registry_dispatch.upload(settings, target, owner)
+                send.assert_called_once()
             for supplied, expected in (
                 (recovered, None),
                 ({**recovered, "artifact": 201}, "registry dispatch proof fields"),
@@ -4548,9 +4843,9 @@ class TestCandidatePublication(AcquisitionCase):
                     ),
                     patch("sys.stderr", new_callable=io.StringIO) as error,
                 ):
-                    self.assertEqual(main(hosted), int(expected is not None), error.getvalue())
+                    assert main(hosted) == int(expected is not None), error.getvalue()
                     if expected:
-                        self.assertIn(expected, error.getvalue())
+                        assert expected in error.getvalue()
             dispatch.write_bytes(deterministic_json({"inputs": {"tag": target.tag, "transfer": transfer.decode(), "proof": frozen.decode()}}))
 
             def change_attempt(registry, package, version):
@@ -4561,12 +4856,12 @@ class TestCandidatePublication(AcquisitionCase):
                 patch("research_repo_tools.registry_dispatch.lookup_version", side_effect=change_attempt),
                 patch("sys.stderr", new_callable=io.StringIO) as error,
             ):
-                self.assertEqual(main(hosted), 1)
-                self.assertIn("changed during recovery", error.getvalue())
+                assert main(hosted) == 1
+                assert "changed during recovery" in error.getvalue()
             observation.return_value = replace(release, assets=assets[:-1])
-            with self.assertRaisesRegex(ValueError, "reviewed inventory"):
+            with pytest.raises(ValueError, match="reviewed inventory"):
                 recover()
-            self.assertEqual(receipt_path.read_bytes(), frozen)
+            assert receipt_path.read_bytes() == frozen
         observation.return_value = release
         for filename, bad, diagnostic in (
             ("proof.json", deterministic_json({**proof, "acquisition": "9" * 64}), "assertions differ from trusted Step 1 handoff"),
@@ -4576,19 +4871,19 @@ class TestCandidatePublication(AcquisitionCase):
             (crate, b"changed reproduction", "Cargo archive is not a readable"),
         ):
             original = (owner / filename).read_bytes()
-            with self.subTest(filename=filename, diagnostic=diagnostic), patch("sys.stderr", new_callable=io.StringIO) as error:
+            with subtests.test(filename=filename, diagnostic=diagnostic), patch("sys.stderr", new_callable=io.StringIO) as error:
                 (owner / filename).write_bytes(bad)
-                self.assertEqual(main(cmd), 1)
-                self.assertIn(diagnostic, error.getvalue())
+                assert main(cmd) == 1
+                assert diagnostic in error.getvalue()
                 (owner / filename).write_bytes(original)
-        self.assertEqual(self.log.read_bytes(), before)
+        assert self.log.read_bytes() == before
 
-    def test_candidate_forwards_cargo_reproduction_and_preserves_native_rejection(self):
-        evidence, policy, native, provider, accepted, _ = self.candidate_fixture()
+    def test_candidate_forwards_cargo_reproduction_and_preserves_native_rejection(self, subtests):
+        evidence, policy, native, provider, accepted, _ = self.candidate_fixture(subtests)
         archive = self.root / "reproduced.crate"
         tools = {"cargo": "fixture-cargo", "rustc": "fixture-rustc"}
         native = replace(native, guarantee="cargo-archive")
-        self.assertEqual(
+        assert (
             verify_candidate_release(
                 self.root,
                 evidence,
@@ -4599,15 +4894,15 @@ class TestCandidatePublication(AcquisitionCase):
                 expected=accepted,
                 reproduced_archive=archive,
                 reproduced_tools=tools,
-            ),
-            accepted,
+            )
+            == accepted
         )
-        self.assertEqual(provider.call_args.args[0], native)
-        self.assertEqual(provider.call_args.kwargs["expected"], deterministic_json(json.loads(accepted)["native"]))
-        self.assertEqual(provider.call_args.kwargs["reproduced_archive"], archive)
-        self.assertEqual(provider.call_args.kwargs["reproduced_tools"], tools)
+        assert provider.call_args.args[0] == native
+        assert provider.call_args.kwargs["expected"] == deterministic_json(json.loads(accepted)["native"])
+        assert provider.call_args.kwargs["reproduced_archive"] == archive
+        assert provider.call_args.kwargs["reproduced_tools"] == tools
         provider.side_effect = ValueError("Cargo reproduction bytes or tools differ from retained validation")
-        with self.assertRaisesRegex(ValueError, "Cargo reproduction"):
+        with pytest.raises(ValueError, match="Cargo reproduction"):
             verify_candidate_release(
                 self.root,
                 evidence,
@@ -4619,14 +4914,14 @@ class TestCandidatePublication(AcquisitionCase):
                 reproduced_tools=tools,
             )
 
-    def test_candidate_binding_reuses_one_acquisition_after_final_merge(self):
-        evidence, policy, native, provider, accepted, mapping = self.candidate_fixture()
-        self.assertEqual(serialize_candidate_policy(parse_candidate_policy(serialize_candidate_policy(policy))), serialize_candidate_policy(policy))
+    def test_candidate_binding_reuses_one_acquisition_after_final_merge(self, subtests):
+        evidence, policy, native, provider, accepted, mapping = self.candidate_fixture(subtests)
+        assert serialize_candidate_policy(parse_candidate_policy(serialize_candidate_policy(policy))) == serialize_candidate_policy(policy)
         receipt = json.loads(accepted)
-        self.assertEqual(receipt["binding"]["changed"], ["README.md"])
-        self.assertEqual(receipt["binding"]["candidate"]["revision"], "b" * 40)
-        self.assertTrue(receipt["binding"]["candidate"]["dirty"])
-        self.assertEqual(receipt["binding"]["final"]["revision"], "c" * 40)
+        assert receipt["binding"]["changed"] == ["README.md"]
+        assert receipt["binding"]["candidate"]["revision"] == "b" * 40
+        assert receipt["binding"]["candidate"]["dirty"]
+        assert receipt["binding"]["final"]["revision"] == "c" * 40
         payload, manifest = serialize_evidence(evidence)
         for name, data in (
             ("run.json", payload),
@@ -4637,26 +4932,26 @@ class TestCandidatePublication(AcquisitionCase):
             (self.root / name).write_bytes(data)
         before = self.log.read_bytes()
         with patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("no acquisition or preflight")):
-            self.assertEqual(
+            assert (
                 verify_candidate_release(
                     self.root, evidence, policy, native, lambda endpoint: {}, acquisition_sha256=acquisition_assertion_digest(policy), expected=accepted
-                ),
-                accepted,
+                )
+                == accepted
             )
-            self.assertEqual(provider.call_args.kwargs["expected"], deterministic_json(receipt["native"]))
+            assert provider.call_args.kwargs["expected"] == deterministic_json(receipt["native"])
             for _ in range(2):
                 publish_publication(plan_candidate_archive(self.root, "run.json", "evidence.json", "policy.json", "accepted.json", "release.tar.gz"))
                 retained = verify_candidate_archive(
                     self.root / "release.tar.gz", policy, accepted, target=ReleaseTarget("example/library", PAIR.current, 7, "c" * 40)
                 )
-                self.assertEqual(serialize_evidence(retained), (payload, manifest))
+                assert serialize_evidence(retained) == (payload, manifest)
             (self.root / "release.tar.gz").write_bytes(b"replaced before approval")
-            with self.assertRaisesRegex(ValueError, "artifact bytes changed"):
+            with pytest.raises(ValueError, match="artifact bytes changed"):
                 verify_candidate_archive(self.root / "release.tar.gz", policy, accepted)
-        self.assertEqual(before, self.log.read_bytes())
+        assert before == self.log.read_bytes()
 
-    def test_candidate_cli_freezes_and_revalidates_step_two_without_acquisition(self):
-        evidence, policy, native, provider, accepted, _ = self.candidate_fixture()
+    def test_candidate_cli_freezes_and_revalidates_step_two_without_acquisition(self, subtests):
+        evidence, policy, native, provider, accepted, _ = self.candidate_fixture(subtests)
         payload, manifest = serialize_evidence(evidence)
         for name, data in (("run.json", payload), ("evidence.json", manifest), ("policy.json", serialize_candidate_policy(policy))):
             (self.root / name).write_bytes(data)
@@ -4688,10 +4983,10 @@ class TestCandidatePublication(AcquisitionCase):
             patch("research_repo_tools.release_interfaces.require_release_checkout"),
             patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("Step 2 must not gate or measure")),
         ):
-            self.assertEqual(main([*args, "--output", "step-two.json"]), 0)
-            self.assertEqual((self.root / "step-two.json").read_bytes(), accepted)
-            self.assertEqual(main([*args, "--acceptance", "step-two.json", "--output", "approval.json"]), 0)
-            self.assertEqual((self.root / "approval.json").read_bytes(), accepted)
+            assert main([*args, "--output", "step-two.json"]) == 0
+            assert (self.root / "step-two.json").read_bytes() == accepted
+            assert main([*args, "--acceptance", "step-two.json", "--output", "approval.json"]) == 0
+            assert (self.root / "approval.json").read_bytes() == accepted
             # Explicit Python identity must also reach the candidate command,
             # even while the benchmark source retains its Cargo package.
             (self.root / "pyproject.toml").write_text(
@@ -4699,14 +4994,14 @@ class TestCandidatePublication(AcquisitionCase):
             )
             configuration = self.root / "native.toml"
             configuration.write_bytes(b'package-kind="python"\n' + configuration.read_bytes().replace(b'package="fixture"', b'package="python-fixture"'))
-            self.assertEqual(main([*args, "--output", "python-step-two.json"]), 0)
-            self.assertEqual(provider.call_args.args[0].package_kind, "python")
-            self.assertEqual(provider.call_args.args[0].package, "python-fixture")
-            self.assertEqual(list(Path(caller).iterdir()), [])
-        self.assertEqual(before, self.log.read_bytes())
+            assert main([*args, "--output", "python-step-two.json"]) == 0
+            assert provider.call_args.args[0].package_kind == "python"
+            assert provider.call_args.args[0].package == "python-fixture"
+            assert list(Path(caller).iterdir()) == []
+        assert before == self.log.read_bytes()
 
-    def test_candidate_binding_rejects_final_inputs_and_stale_independent_assertions(self):
-        evidence, policy, native, provider, accepted, mapping = self.candidate_fixture()
+    def test_candidate_binding_rejects_final_inputs_and_stale_independent_assertions(self, subtests):
+        evidence, policy, native, provider, accepted, mapping = self.candidate_fixture(subtests)
         for name, data in (
             ("revision", b"changed"),
             ("bench.py", b"changed"),
@@ -4730,9 +5025,10 @@ class TestCandidatePublication(AcquisitionCase):
                 with (
                     patch("research_repo_tools.source_exports._git", side_effect=git_model(changed)),
                     patch("research_repo_tools.source_exports.select_files", return_value=tuple(sorted(files))),
-                    self.subTest(name=name, data=data),
-                    self.assertRaisesRegex(
-                        ValueError, "release dependency provenance: Expected '='" if name == "Cargo.toml" and data == b"changed" else "undeclared final-tree"
+                    subtests.test(name=name, data=data),
+                    pytest.raises(
+                        ValueError,
+                        match="release dependency provenance: Expected '='" if name == "Cargo.toml" and data == b"changed" else "undeclared final-tree",
                     ),
                 ):
                     verify_candidate_release(self.root, evidence, policy, native, lambda endpoint: {}, acquisition_sha256=acquisition_assertion_digest(policy))
@@ -4748,22 +5044,22 @@ class TestCandidatePublication(AcquisitionCase):
             replace(policy, measurement=replace(policy.measurement, outputs=())),
             replace(policy, acquisition_owner="github-actions"),
         ):
-            with self.subTest(changed=changed), self.assertRaises(ValueError):
+            with subtests.test(changed=changed), pytest.raises(ValueError):
                 verify_candidate_release(
                     self.root, evidence, changed, native, lambda endpoint: {}, acquisition_sha256=acquisition_assertion_digest(policy), expected=accepted
                 )
         provider.return_value = deterministic_json({"artifact": {"id": 124}, "commit": "c" * 40})
-        with self.assertRaisesRegex(ValueError, "approved"):
+        with pytest.raises(ValueError, match="approved"):
             verify_candidate_release(
                 self.root, evidence, policy, native, lambda endpoint: {}, acquisition_sha256=acquisition_assertion_digest(policy), expected=accepted
             )
-        with self.assertRaisesRegex(ValueError, "report/document"):
+        with pytest.raises(ValueError, match="report/document"):
             replace(policy.measurement, outputs=("bench.py",))
         for name in ("Cargo.toml", "settings.json", "build.py", "CMakeLists.txt"):
-            with self.subTest(name=name), self.assertRaises(ValueError):
+            with subtests.test(name=name), pytest.raises(ValueError):
                 replace(policy.measurement, outputs=(name,))
         suite = policy.measurement.suites[0]
-        with self.assertRaisesRegex(ValueError, "overlaps"):
+        with pytest.raises(ValueError, match="overlaps"):
             replace(
                 policy.measurement,
                 suites=(
@@ -4779,11 +5075,11 @@ class TestCandidatePublication(AcquisitionCase):
         # A candidate cannot substitute its own freshly computed acceptance
         # assertions for the Step 1 pin retained by the acquisition owner.
         self_derived = replace(policy, acquisition_owner="github-actions")
-        with self.assertRaisesRegex(ValueError, "trusted Step 1"):
+        with pytest.raises(ValueError, match="trusted Step 1"):
             verify_candidate_release(self.root, evidence, self_derived, native, lambda endpoint: {}, acquisition_sha256=acquisition_assertion_digest(policy))
 
 
-class TestProgress(unittest.TestCase):
+class TestProgress:
     def test_long_finite_cadence_keeps_stage_events(self) -> None:
         events = []
         waiting = Event()
@@ -4798,23 +5094,23 @@ class TestProgress(unittest.TestCase):
 
         reporter = ProgressReporter(mode="none", cadence=sys.float_info.max, observer=events.append)
         with patch("research_repo_tools.performance_progress.Event", ObservedStop), reporter.stage("preparation"):
-            self.assertTrue(waiting.wait(5))
-        self.assertEqual([event["event"] for event in events], ["started", "finished"])
+            assert waiting.wait(5)
+        assert [event["event"] for event in events] == ["started", "finished"]
 
-    def test_invalid_inventory_or_duration_preserves_the_previous_budget(self):
+    def test_invalid_inventory_or_duration_preserves_the_previous_budget(self, subtests):
         events = []
         reporter = ProgressReporter(mode="none", observer=events.append)
         reporter.budget({"build": 2})
         reporter.accept("build", 1, 0)
         invalid_budgets = (({1: 1}, None, None), ({"build": 1}, {"xy": 1}, None), ({"build": 1}, None, False))
         for counts, inventory, duration in invalid_budgets:
-            with self.subTest(counts=counts, inventory=inventory, duration=duration), self.assertRaises(ValueError):
+            with subtests.test(counts=counts, inventory=inventory, duration=duration), pytest.raises(ValueError):
                 reporter.budget(cast(Any, counts), duration, inventory=cast(Any, inventory))
-        with self.assertRaises(ValueError):
+        with pytest.raises(ValueError):
             reporter.accept("build", 1, True)
-        self.assertEqual((reporter.total, reporter.completed, len(events)), (2, 1, 2))
+        assert (reporter.total, reporter.completed, len(events)) == (2, 1, 2)
         reporter.accept("build", 1, 0)
-        self.assertEqual(events[-1]["remaining"], 0)
+        assert events[-1]["remaining"] == 0
 
     def test_observer_owns_its_event_without_changing_streamed_json(self) -> None:
         observed = []
@@ -4827,9 +5123,9 @@ class TestProgress(unittest.TestCase):
         reporter = ProgressReporter(mode="json", stream=stream, observer=consume)
         reporter.budget({"build": 1}, inventory={("core", "current"): 1})
         event = json.loads(stream.getvalue())
-        self.assertEqual(observed, [event])
-        self.assertEqual(event["event"], "budget")
-        self.assertEqual(event["inventory"], [{"suite": "core", "phase": "current", "total": 1, "completed": 0, "remaining": 1}])
+        assert observed == [event]
+        assert event["event"] == "budget"
+        assert event["inventory"] == [{"suite": "core", "phase": "current", "total": 1, "completed": 0, "remaining": 1}]
 
     def test_failed_output_name_validation_scales_with_file_count(self):
         work = []
@@ -4842,15 +5138,15 @@ class TestProgress(unittest.TestCase):
                     (root / f"{index:03}.bin").write_bytes(b"\x00\xff\r\n")
                 with patch("unicodedata.normalize", wraps=normalize) as observed:
                     result = capture_failed_output(root)
-                self.assertEqual(result["status"], "retained")
-                self.assertEqual(len(result["files"]), count)
+                assert result["status"] == "retained"
+                assert len(result["files"]) == count
                 work.append(observed.call_count)
-        self.assertGreater(work[0], 0)
-        self.assertLessEqual(work[1], 3 * work[0], "doubling files must not revalidate every previous name")
+        assert work[0] > 0
+        assert work[1] <= 3 * work[0], "doubling files must not revalidate every previous name"
 
-    def test_failed_output_retains_prefix_on_portable_aliases_or_read_failure(self):
+    def test_failed_output_retains_prefix_on_portable_aliases_or_read_failure(self, subtests):
         for first, later in (("A.bin", "a.bin"), ("e\u0301.bin", "\u00e9.bin"), ("Data/a.bin", "data/b.bin")):
-            with self.subTest(first=first, later=later), tempfile.TemporaryDirectory() as temporary:
+            with subtests.test(first=first, later=later), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary).resolve()
                 path = root / first
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -4860,8 +5156,8 @@ class TestProgress(unittest.TestCase):
                 entries = [(path.parent, [], [path.name]), ((root / later).parent, [], [(root / later).name])]
                 with patch.object(Path, "walk", return_value=iter(entries)):
                     result = capture_failed_output(root)
-                self.assertEqual(result["status"], "unavailable")
-                self.assertEqual(result["files"], {first: base64.b64encode(b"\x00\xff\r\n").decode("ascii")})
+                assert result["status"] == "unavailable"
+                assert result["files"] == {first: base64.b64encode(b"\x00\xff\r\n").decode("ascii")}
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
             (root / "a.bin").write_bytes(b"\x00\xff\r\n")
@@ -4876,8 +5172,8 @@ class TestProgress(unittest.TestCase):
 
             with patch.object(Path, "open", fail_open):
                 result = capture_failed_output(root)
-            self.assertEqual(result["status"], "unavailable")
-            self.assertEqual(result["files"], {"a.bin": base64.b64encode(b"\x00\xff\r\n").decode("ascii")})
+            assert result["status"] == "unavailable"
+            assert result["files"] == {"a.bin": base64.b64encode(b"\x00\xff\r\n").decode("ascii")}
 
     def test_preparation_failure_survives_failed_terminal_reporting(self) -> None:
         reporting = OSError("progress stream failed")
@@ -4889,15 +5185,15 @@ class TestProgress(unittest.TestCase):
         reporter = ProgressReporter(mode="none", observer=observer)
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
-            with self.assertRaises(ExceptionGroup) as caught:
+            with pytest.raises(ExceptionGroup) as caught:
                 measure_pair(root, plan(root / "calls.log"), PAIR, resume=True, progress=reporter)
-            original, secondary = caught.exception.exceptions
-            self.assertIsInstance(original, ValueError)
-            self.assertIn("resume requires an explicit checkpoint", str(original))
-            self.assertIs(secondary, reporting)
-            self.assertEqual(list(root.iterdir()), [])
+            original, secondary = caught.value.exceptions
+            assert isinstance(original, ValueError)
+            assert "resume requires an explicit checkpoint" in str(original)
+            assert secondary is reporting
+            assert list(root.iterdir()) == []
 
-    def test_failed_progress_reporting_preserves_failure_and_interruption(self) -> None:
+    def test_failed_progress_reporting_preserves_failure_and_interruption(self, subtests) -> None:
         for original in (ValueError("acquisition failed"), KeyboardInterrupt("acquisition interrupted")):
             reporting = OSError("progress stream failed")
 
@@ -4906,12 +5202,12 @@ class TestProgress(unittest.TestCase):
                     raise reporting
 
             reporter = ProgressReporter(mode="none", observer=observer)
-            with self.subTest(original=original), self.assertRaises(BaseExceptionGroup) as caught:
+            with subtests.test(original=original), pytest.raises(BaseExceptionGroup) as caught:
                 with reporter.stage("acquisition"):
                     raise original
-            self.assertEqual(caught.exception.exceptions, (original, reporting))
+            assert caught.value.exceptions == (original, reporting)
 
-    def test_heartbeat_errors_reach_the_caller_after_the_worker_stops(self) -> None:
+    def test_heartbeat_errors_reach_the_caller_after_the_worker_stops(self, subtests) -> None:
         for original in (None, ValueError("native command failed"), KeyboardInterrupt("native command interrupted")):
             observed = Event()
             events = []
@@ -4925,26 +5221,26 @@ class TestProgress(unittest.TestCase):
 
             reporter = ProgressReporter(mode="none", cadence=1, observer=observer)
             with (
-                self.subTest(original=original),
+                subtests.test(original=original),
                 patch("threading.excepthook") as uncaught,
-                self.assertRaises(OSError if original is None else BaseExceptionGroup) as caught,
+                pytest.raises(OSError if original is None else BaseExceptionGroup) as caught,
             ):
                 with reporter.stage("acquisition"):
-                    self.assertTrue(observed.wait(10), "heartbeat did not run")
+                    assert observed.wait(10), "heartbeat did not run"
                     if original is not None:
                         raise original
             if original is None:
-                self.assertIs(caught.exception, reporting)
+                assert caught.value is reporting
             else:
-                assert isinstance(caught.exception, BaseExceptionGroup)
-                self.assertEqual(caught.exception.exceptions, (original, reporting))
+                assert isinstance(caught.value, BaseExceptionGroup)
+                assert caught.value.exceptions == (original, reporting)
             uncaught.assert_not_called()
-            self.assertEqual(events[-1], "interrupted" if isinstance(original, KeyboardInterrupt) else "failed")
-            self.assertNotIn("finished", events)
+            assert events[-1] == ("interrupted" if isinstance(original, KeyboardInterrupt) else "failed")
+            assert "finished" not in events
 
-    def test_checkpoint_cleanup_preserves_errors_and_retained_recovery_state(self) -> None:
+    def test_checkpoint_cleanup_preserves_errors_and_retained_recovery_state(self, subtests) -> None:
         for original in (None, ValueError("acquisition failed"), KeyboardInterrupt("interrupted")):
-            with self.subTest(original=original), tempfile.TemporaryDirectory() as temporary:
+            with subtests.test(original=original), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary).resolve() / "checkpoint"
                 lock = root / ".writer"
                 rmdir = Path.rmdir
@@ -4958,30 +5254,30 @@ class TestProgress(unittest.TestCase):
 
                 with (
                     patch.object(Path, "rmdir", fail_cleanup),
-                    self.assertRaises(OSError if original is None else BaseExceptionGroup) as caught,
+                    pytest.raises(OSError if original is None else BaseExceptionGroup) as caught,
                 ):
                     with open_checkpoint(root, {"fixture": "one"}, ("shared",), resume=False) as journal:
                         journal.accept("shared", {"complete": True})
                         if original is not None:
                             raise original
                 if original is not None:
-                    assert isinstance(caught.exception, BaseExceptionGroup)
-                    self.assertIs(caught.exception.exceptions[0], original)
-                    recovery = caught.exception.exceptions[1]
+                    assert isinstance(caught.value, BaseExceptionGroup)
+                    assert caught.value.exceptions[0] is original
+                    recovery = caught.value.exceptions[1]
                 else:
-                    recovery = caught.exception
-                self.assertIs(recovery, cleanup_error)
-                self.assertIn(str(lock), " ".join(cleanup_error.__notes__))
-                self.assertIn(str(lock), format_exception_diagnostics(caught.exception))
-                self.assertTrue(lock.is_dir())
+                    recovery = caught.value
+                assert recovery is cleanup_error
+                assert str(lock) in " ".join(cleanup_error.__notes__)
+                assert str(lock) in format_exception_diagnostics(caught.value)
+                assert lock.is_dir()
                 assert journal is not None
-                with self.assertRaisesRegex(ValueError, "closed"):
+                with pytest.raises(ValueError, match="closed"):
                     journal.read()
-                with self.assertRaisesRegex(ValueError, "unresolved writer"), open_checkpoint(root, {"fixture": "one"}, ("shared",), resume=True):
-                    self.fail("cleanup failure silently released ownership")
+                with pytest.raises(ValueError, match="unresolved writer"), open_checkpoint(root, {"fixture": "one"}, ("shared",), resume=True):
+                    pytest.fail("cleanup failure silently released ownership")
                 lock.rmdir()  # Explicit owner recovery retains the completed unit.
                 with open_checkpoint(root, {"fixture": "one"}, ("shared",), resume=True) as resumed:
-                    self.assertEqual(resumed.read(), {"shared": {"complete": True}})
+                    assert resumed.read() == {"shared": {"complete": True}}
 
     def test_default_heartbeat_waits_five_minutes_and_stage_events_are_immediate(self) -> None:
         now = [0.0]
@@ -4990,50 +5286,50 @@ class TestProgress(unittest.TestCase):
         reporter.budget({"shared": 1})
         now[0] = 299
         reporter.emit("heartbeat")
-        self.assertEqual([event["event"] for event in events], ["budget"])
+        assert [event["event"] for event in events] == ["budget"]
         now[0] = 300
         reporter.emit("heartbeat")
-        self.assertEqual([event["event"] for event in events], ["budget", "heartbeat"])
+        assert [event["event"] for event in events] == ["budget", "heartbeat"]
         with reporter.stage("acquisition", phase="current"):
-            self.assertEqual(events[-1]["event"], "started")
-        self.assertEqual(events[-1]["event"], "finished")
-        self.assertEqual(events[-1]["elapsed_seconds"], 300)
+            assert events[-1]["event"] == "started"
+        assert events[-1]["event"] == "finished"
+        assert events[-1]["elapsed_seconds"] == 300
 
-    def test_cli_heartbeat_defaults_and_shorter_or_longer_overrides(self) -> None:
+    def test_cli_heartbeat_defaults_and_shorter_or_longer_overrides(self, subtests) -> None:
         for command in ("measure", "release"):
             outputs = ["--payload", "run.json", "--manifest", "evidence.json"] if command == "measure" else []
             for arguments, expected in (([], 300), (["--progress-cadence", "60"], 60), (["--progress-cadence", "600"], 600)):
-                with self.subTest(command=command, arguments=arguments):
+                with subtests.test(command=command, arguments=arguments):
                     options = parser().parse_args(["performance", command, "measurement.toml", *outputs, *arguments])
                     reporter = ProgressReporter(mode="none", cadence=options.progress_cadence)
-                    self.assertEqual(reporter.cadence, expected)
+                    assert reporter.cadence == expected
 
     def test_checkpoint_handle_expires_with_its_exclusive_owner(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve() / "checkpoint"
             with open_checkpoint(root, {"fixture": "one"}, ("shared",), resume=False) as expired:
-                self.assertEqual(expired.read(), {})
+                assert expired.read() == {}
             with open_checkpoint(root, {"fixture": "one"}, ("shared",), resume=True) as current:
-                with self.assertRaisesRegex(ValueError, "closed"):
+                with pytest.raises(ValueError, match="closed"):
                     expired.accept("shared", {"fixture": "expired"})
-                with self.assertRaisesRegex(ValueError, "closed"):
+                with pytest.raises(ValueError, match="closed"):
                     expired.read()
-                self.assertEqual(current.read(), {})
+                assert current.read() == {}
                 current.accept("shared", {"fixture": "current"})
-                self.assertEqual(current.read(), {"shared": {"fixture": "current"}})
+                assert current.read() == {"shared": {"fixture": "current"}}
 
     def test_unknown_zero_count_work_is_rejected_without_mutation(self) -> None:
         events = []
         reporter = ProgressReporter(mode="none", observer=events.append)
         reporter.suite, reporter.phase = "suite", "current"
         reporter.budget({"known": 1}, inventory={("suite", "current"): 1})
-        with self.assertRaisesRegex(ValueError, "inventory"):
+        with pytest.raises(ValueError, match="inventory"):
             reporter.accept("unknown", 0, 0)
         reporter.emit("snapshot", force=True)
-        self.assertEqual(events[-1]["completed"], 0)
-        self.assertEqual(events[-1]["remaining"], 1)
+        assert events[-1]["completed"] == 0
+        assert events[-1]["remaining"] == 1
         reporter.accept("known", 1, 1)
-        self.assertEqual(events[-1]["remaining"], 0)
+        assert events[-1]["remaining"] == 0
 
     def test_fake_clock_counts_unknown_eta_cadence_and_json_contract(self) -> None:
         now = [0.0]
@@ -5042,22 +5338,22 @@ class TestProgress(unittest.TestCase):
         reporter.budget({"shared": 4, "unseen": 2}, 30)
         for _ in range(100):
             reporter.emit("heartbeat")
-        self.assertEqual(len(output.getvalue().splitlines()), 1)
+        assert len(output.getvalue().splitlines()) == 1
         reporter.accept("shared", 2, 10)
         event = json.loads(output.getvalue().splitlines()[-1])
-        self.assertEqual(event["completed"], 2)
-        self.assertIsNone(event["eta_seconds"])
+        assert event["completed"] == 2
+        assert event["eta_seconds"] is None
         reporter.accept("unseen", 2, 20)
-        self.assertEqual(json.loads(output.getvalue().splitlines()[-1])["eta_seconds"], 10)
+        assert json.loads(output.getvalue().splitlines()[-1])["eta_seconds"] == 10
         now[0] = 6
         reporter.emit("heartbeat")
-        self.assertEqual(json.loads(output.getvalue().splitlines()[-1])["elapsed_seconds"], 6)
-        with self.assertRaisesRegex(ValueError, "exceeds"):
+        assert json.loads(output.getvalue().splitlines()[-1])["elapsed_seconds"] == 6
+        with pytest.raises(ValueError, match="exceeds"):
             reporter.accept("shared", 3, 1)
-        with self.assertRaises(KeyboardInterrupt), reporter.stage("acquisition", suite="shared", phase="current"):
+        with pytest.raises(KeyboardInterrupt), reporter.stage("acquisition", suite="shared", phase="current"):
             raise KeyboardInterrupt()
         last = json.loads(output.getvalue().splitlines()[-1])
-        self.assertEqual((last["event"], last["state"], last["remaining"]), ("interrupted", "acquisition", 2))
+        assert (last["event"], last["state"], last["remaining"]) == ("interrupted", "acquisition", 2)
 
     def test_unrepresentable_eta_keeps_validated_work_and_emits_json(self) -> None:
         output = io.StringIO()
@@ -5065,33 +5361,33 @@ class TestProgress(unittest.TestCase):
         reporter.budget({"shared": 3})
         reporter.accept("shared", 1, sys.float_info.max)
         event = json.loads(output.getvalue().splitlines()[-1])
-        self.assertEqual(event["completed"], 1)
-        self.assertIsNone(event["eta_seconds"])
-        self.assertIsNone(event["compatible_eta_seconds"])
-        self.assertEqual(event["eta_reason"], "estimate exceeds finite range")
+        assert event["completed"] == 1
+        assert event["eta_seconds"] is None
+        assert event["compatible_eta_seconds"] is None
+        assert event["eta_reason"] == "estimate exceeds finite range"
         reporter.accept("shared", 2, 1)
-        self.assertEqual(json.loads(output.getvalue().splitlines()[-1])["eta_seconds"], 0)
+        assert json.loads(output.getvalue().splitlines()[-1])["eta_seconds"] == 0
 
     def test_native_failure_partial_files_never_advance_completion(self) -> None:
         events = []
         reporter = ProgressReporter(mode="none", observer=events.append)
         reporter.budget({"work": 2})
-        with self.assertRaises(subprocess.CalledProcessError), reporter.stage("acquisition", phase="current"):
+        with pytest.raises(subprocess.CalledProcessError), reporter.stage("acquisition", phase="current"):
             run_command_live(sys.executable, ("-c", "raise SystemExit(3)"))
-        self.assertEqual(events[-1]["event"], "failed")
-        self.assertEqual(events[-1]["completed"], 0)
-        self.assertEqual(events[-1]["remaining"], 2)
+        assert events[-1]["event"] == "failed"
+        assert events[-1]["completed"] == 0
+        assert events[-1]["remaining"] == 2
 
     def test_checkpoint_path_and_interrupted_commit(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve() / "checkpoint"
             with open_checkpoint(root, {"fixture": "one"}, ("shared",), resume=False) as journal:
-                with self.assertRaisesRegex(ValueError, "writer"):
+                with pytest.raises(ValueError, match="writer"):
                     with open_checkpoint(root, {"fixture": "one"}, ("shared",), resume=True):
-                        self.fail("concurrent owner accepted")
-                with patch("research_repo_tools.files._replace_path", side_effect=OSError("interrupted commit")), self.assertRaises(OSError):
+                        pytest.fail("concurrent owner accepted")
+                with patch("research_repo_tools.files._replace_path", side_effect=OSError("interrupted commit")), pytest.raises(OSError):
                     journal.accept("shared", {"fixture": True})
-                self.assertEqual(journal.read(), {})
+                assert journal.read() == {}
 
     def test_checkpoint_resumes_after_long_unit_staging_is_interrupted(self) -> None:
         from research_repo_tools.files import _open_sibling_temporary
@@ -5107,11 +5403,7 @@ class TestProgress(unittest.TestCase):
                         os.close(fd)
                         staged.write_bytes(b"incomplete")
             with open_checkpoint(root, {}, units, resume=True) as journal:
-                self.assertEqual(journal.read(), {units[0]: {"retained": True}})
+                assert journal.read() == {units[0]: {"retained": True}}
                 (root / (".unrelated." + "a" * 24 + ".tmp")).touch()
-                with self.assertRaisesRegex(ValueError, "unexpected checkpoint entry"):
+                with pytest.raises(ValueError, match="unexpected checkpoint entry"):
                     journal.read()
-
-
-if __name__ == "__main__":
-    unittest.main()

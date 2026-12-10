@@ -339,6 +339,68 @@ SHA-256 hex digest of the exact bytes of the local `benchmark-dispatch.json`. If
 you can reconstruct the receipt from that ID and the saved request. If the original ID is unknown, preserve the handoff for reconciliation.
 Review and publication authenticate the live run, hosted input artifact and successful verifier for that original attempt.
 
+### Adopt the v0.3.7 staged benchmark workflow
+
+In each repository that stages release benchmarks, include the workflow update in the same adoption PR as the RRT pin and lockfile.
+Render the workflow from the new pin into a new file and compare it with the checked-in copy. Substitute the repository owner and name.
+
+```sh
+just templates release-benchmarks.yml --owner OWNER --repository REPO --output release-benchmarks.next.yml
+diff -u .github/workflows/release-benchmarks.yml release-benchmarks.next.yml
+```
+
+Install the rendered workflow at the configured path and remove the comparison file. Preserve the consumer's native CI policy, acquisition
+settings and archive name. Remove the old `benchmark-job` and `benchmark-step` overrides from `tooling/release-workflow.toml`.
+Replace any repository-local final draft check with the shared job. Check the rendered sequence in the adoption PR:
+`runtime`, `fetch`, `verify`, then `confirm-draft`. On the next staged release, retain the successful run with the release evidence.
+Repositories that publish without staged benchmarks only need the applicable parts of the pin upgrade.
+
+The final job reads the numeric draft ID, the tag's commit and the complete inventory after the staged bytes have been verified.
+It checks each asset's ID, name, size, digest and uploaded state. Deleting and uploading identical bytes creates a new ID and fails confirmation.
+The job uses the authenticated runtime and reads only metadata from the draft. Review and publication require both verification jobs to succeed
+on the same attempt and recheck their recorded job IDs. Finish an in-progress release with its original locked controller and tagged workflow.
+
+### Resume a terminal benchmark fetch failure
+
+When the generated workflow records **Confirm exhausted GitHub read retries** during initial retrieval or final draft confirmation,
+run `just release-benchmarks "$TAG" --resume-fetch "$BENCHMARK_RUN_ID"`.
+Keep the commit directory, staged assets and original measurements. The command authenticates the dispatch receipt,
+checks the complete live draft inventory and records the failed draft read, its job and reason and the next attempt in
+`benchmark-recovery-ATTEMPT.json` before requesting a full rerun of the same workflow run.
+Review and publication recheck each failed attempt, its authorization and the successful verifier's input receipt and job ID.
+If GitHub explicitly rejects the request, the command reports the HTTP status and releases the claim. Correct the reported problem
+(for example, grant the credential Actions write access after HTTP 403), then repeat the same command from the original handoff.
+If the process stops or loses the response, keep the claim and inspect the original run for the authorized attempt.
+Once that attempt appears, repeat the same command to continue it. The previous attempt can still show failure while GitHub processes a rerun request.
+
+To reconcile a claim for an unsent or rejected request, first ensure all controllers for this handoff have exited. Match the request to its repository,
+run ID and attempt using the controller's request log. Confirm that the request never left the controller or that GitHub explicitly
+rejected that POST (HTTP 400, 401, 403, 404, 405, 422 or 429). Check the original run again for the authorized attempt.
+If it has not started and that evidence accounts for the request, move the claim to a separate evidence directory alongside the
+request log, correct the cause and repeat the same command. Without that evidence, preserve the claim and hold publication.
+Missing receipts, a failed content check or a workflow without evidence of exhausted retries also require a publication hold.
+
+### Verify a staged Python benchmark
+
+The generated release-benchmarks workflow checks either signed Cargo archives or Python distributions against the configured native CI policy.
+For a Python workflow with a separate draft preflight, run the installed verifier outside the release checkout after that job succeeds. Pass the captured target file,
+that job's attempt output, the package name and the benchmark asset name from the consumer's release policy.
+
+```bash
+research-repo-tools release workflow check-python-benchmark \
+  --repository "$GITHUB_REPOSITORY" --package "$PACKAGE" --benchmark-asset "$BENCHMARK_ASSET" \
+  --target target.json --preflight-attempt "$PREFLIGHT_ATTEMPT"
+```
+
+The command reads the original Actions dispatch inputs, matches the numeric draft and asset IDs, and retrieves the complete
+transfer into a temporary directory. It compares each distribution's SHA-256 with the frozen native acceptance and verifies
+the benchmark archive against the retained acquisition policy. The transfer digest must come from the independently approved
+handoff. A provider-backed acceptance retains that guarantee. Live signature verification belongs to the original native evidence gate.
+
+For programmatic review, `release_staging.staged_inventory(target, transfer, transfer_sha256)` returns a
+`frozenset` of `(name, asset_id, size, sha256)` after validating the complete transfer against the expected target and digest.
+Compare this set with the live draft inventory at review.
+
 ## Interrupted acquisition and limitations
 
 Schema-6 recovery retains a contiguous completed trial prefix and the contiguous

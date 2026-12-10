@@ -3,29 +3,25 @@
 import contextlib
 import io
 import os
-import runpy
 import subprocess
 import tempfile
-import unittest
 from pathlib import Path
-from typing import Any, cast, override
+from typing import Any, cast
 from unittest.mock import patch
+
+import pytest
 
 from research_repo_tools import config, selection
 from research_repo_tools.cli import main
 from research_repo_tools.text_lines import check_lines, inspect_lines
-
-_SUPPORT = Path(__file__).resolve().with_name("fixture_environment.py")
-if not _SUPPORT.is_file():
-    _SUPPORT = Path(__file__).resolve().parents[1] / "fixture_environment.py"
-git_environment = runpy.run_path(str(_SUPPORT))["git_environment"]
+from tests.fixture_environment import git_environment
 
 
-class TestRawLines(unittest.TestCase):
-    @override
-    def setUp(self) -> None:
+class TestRawLines:
+    @pytest.fixture(autouse=True)
+    def prepare_raw_lines(self, resources) -> None:
         self.temporary = tempfile.TemporaryDirectory(prefix="raw text café ")
-        self.addCleanup(self.temporary.cleanup)
+        resources.callback(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
         self.source = self.root / "source with spaces.md"
 
@@ -37,55 +33,53 @@ class TestRawLines(unittest.TestCase):
         self.source.write_bytes(payload)
         with self.inventory(b"source with spaces.md\0"):
             result = check_lines(self.root, limit=4, include=("*.md",))
-        self.assertEqual(result.files, 1)
-        self.assertEqual([(item.line, item.length) for item in result.violations], [(3, 5), (5, 5), (6, 9), (8, 5)])
-        self.assertEqual(str(result.violations[0]), "source with spaces.md:3: line length 5 exceeds 4")
-        self.assertEqual(self.source.read_bytes(), payload)
+        assert result.files == 1
+        assert [(item.line, item.length) for item in result.violations] == [(3, 5), (5, 5), (6, 9), (8, 5)]
+        assert str(result.violations[0]) == "source with spaces.md:3: line length 5 exceeds 4"
+        assert self.source.read_bytes() == payload
 
-    def test_empty_selection_and_invalid_limits(self) -> None:
+    def test_empty_selection_and_invalid_limits(self, subtests) -> None:
         with self.inventory(b""):
-            self.assertEqual(check_lines(self.root, limit=1).violations, ())
+            assert check_lines(self.root, limit=1).violations == ()
             output = io.StringIO()
             with contextlib.redirect_stdout(output):
-                self.assertEqual(main(["--root", str(self.root), "files", "check-lines", "--limit", "1"]), 0)
-            self.assertEqual(output.getvalue(), "No matching files.\n")
+                assert main(["--root", str(self.root), "files", "check-lines", "--limit", "1"]) == 0
+            assert output.getvalue() == "No matching files.\n"
         for limit in (0, -1, True, 1.2):
-            with self.subTest(limit=limit), self.assertRaisesRegex(ValueError, "positive integer"):
+            with subtests.test(limit=limit), pytest.raises(ValueError, match="positive integer"):
                 check_lines(self.root, limit=cast(Any, limit))
 
-    def test_configuration_override_and_violation_status(self) -> None:
+    def test_configuration_override_and_violation_status(self, subtests) -> None:
         self.source.write_bytes(b"12345\n67890")
         manifest = self.root / "pyproject.toml"
         manifest.write_text('[tool.research-repo-tools.text]\nline-limit=4\ninclude=["*.md"]\nexclude=["history/**"]\n', encoding="utf-8", newline="\n")
         original = manifest.read_bytes(), self.source.read_bytes()
         error = io.StringIO()
         with self.inventory(b"source with spaces.md\0"), contextlib.redirect_stderr(error):
-            self.assertEqual(main(["--root", str(self.root), "files", "check-lines"]), 1)
-            self.assertEqual(main(["--root", str(self.root), "files", "check-lines", "--limit", "5"]), 0)
-        self.assertEqual(
-            error.getvalue().splitlines(), ["source with spaces.md:1: line length 5 exceeds 4", "source with spaces.md:2: line length 5 exceeds 4"]
-        )
-        self.assertEqual((manifest.read_bytes(), self.source.read_bytes()), original)
+            assert main(["--root", str(self.root), "files", "check-lines"]) == 1
+            assert main(["--root", str(self.root), "files", "check-lines", "--limit", "5"]) == 0
+        assert error.getvalue().splitlines() == ["source with spaces.md:1: line length 5 exceeds 4", "source with spaces.md:2: line length 5 exceeds 4"]
+        assert (manifest.read_bytes(), self.source.read_bytes()) == original
         for data in ({"line-limit": True}, {"include": "*.md"}, {"unknown": 1}, {"line-limit": 0}):
-            with self.subTest(data=data), self.assertRaises(ValueError):
+            with subtests.test(data=data), pytest.raises(ValueError):
                 config.parse({"text": data}, root=self.root)
 
     def test_discovery_and_decode_fail_closed(self) -> None:
         with patch.object(selection, "run_git_bytes", side_effect=subprocess.CalledProcessError(8, ["git"])):
-            with self.assertRaises(subprocess.CalledProcessError):
+            with pytest.raises(subprocess.CalledProcessError):
                 check_lines(self.root, limit=10)
         for inventory in (b"unterminated", b"../escape\0"):
-            with self.inventory(inventory), self.assertRaises(ValueError):
+            with self.inventory(inventory), pytest.raises(ValueError):
                 check_lines(self.root, limit=10)
         self.source.write_bytes(b"bad\xff")
-        with self.inventory(b"source with spaces.md\0"), self.assertRaisesRegex(ValueError, "source with spaces.md.*UTF-8"):
+        with self.inventory(b"source with spaces.md\0"), pytest.raises(ValueError, match="source with spaces.md.*UTF-8"):
             check_lines(self.root, limit=10)
-        with self.assertRaisesRegex(ValueError, "UTF-8"):
+        with pytest.raises(ValueError, match="UTF-8"):
             inspect_lines(self.root / "missing", limit=10)
 
-    @unittest.skipIf(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", "Git mutations disabled")
-    def test_native_git_selection_tracked_new_ignored_and_excluded(self) -> None:
-        self.enterContext(patch.dict(os.environ, git_environment(), clear=True))
+    @pytest.mark.skipif(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", reason="Git mutations disabled")
+    def test_native_git_selection_tracked_new_ignored_and_excluded(self, resources) -> None:
+        resources.enter_context(patch.dict(os.environ, git_environment(), clear=True))
 
         def git(*args: str) -> None:
             subprocess.run(["git", *args], cwd=self.root, check=True, capture_output=True, timeout=30)
@@ -99,10 +93,6 @@ class TestRawLines(unittest.TestCase):
         (self.root / "ignored.md").write_bytes(b"long long long")
         before = subprocess.check_output(["git", "ls-files", "--stage", "-z"], cwd=self.root, timeout=30)
         result = check_lines(self.root, limit=4, include=("*.md",), exclude=("history.md",))
-        self.assertEqual(result.files, 2)
-        self.assertEqual([item.path for item in result.violations], ["new café.md", self.source.name])
-        self.assertEqual(subprocess.check_output(["git", "ls-files", "--stage", "-z"], cwd=self.root, timeout=30), before)
-
-
-if __name__ == "__main__":
-    unittest.main()
+        assert result.files == 2
+        assert [item.path for item in result.violations] == ["new café.md", self.source.name]
+        assert subprocess.check_output(["git", "ls-files", "--stage", "-z"], cwd=self.root, timeout=30) == before

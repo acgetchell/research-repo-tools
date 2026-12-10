@@ -99,7 +99,9 @@ gitleaks = "8.30.1"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = ["--import-mode=importlib", "--strict-markers"]
+python_files = ["test_*.py", "public_*_consumer.py"]
+collect_imported_tests = false
+addopts = ["--import-mode=importlib", "--strict-markers", "--ignore=tests/toolchain/public_python_minimum_consumer.py"]
 
 [tool.coverage.run]
 branch = true

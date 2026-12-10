@@ -35,7 +35,7 @@ class Provider:
         self.after_download = lambda: None
         self.workflow = {"id": 7, "path": self.policy.workflow, "name": self.policy.workflow_name, "state": "active"}
         self.workflow_text = b'name: Prepare draft\non:\n  push:\n    tags: ["v*"]\njobs: {}\n'
-        self.run = {
+        self.run: dict[str, Any] = {
             "id": 101,
             "run_attempt": 1,
             "workflow_id": 7,

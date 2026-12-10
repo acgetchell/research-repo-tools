@@ -25,7 +25,7 @@ import time
 import tomllib
 import zipfile
 import zlib
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from email.parser import BytesParser
@@ -61,6 +61,7 @@ else:
 
 __all__ = [
     "ArtifactBackup",
+    "RunAttemptPolicy",
     "ValidationPolicy",
     "api",
     "artifact_identity",
@@ -68,12 +69,14 @@ __all__ = [
     "download_artifact",
     "parse_release_json",
     "read_pages",
+    "read_run_attempt",
     "redact_release_diagnostic",
     "select_main_run",
     "validate_jobs",
     "validate_run",
     "verify_attestation",
     "verify_distributions",
+    "verify_run_attempt",
 ]
 
 REPOSITORY = "acgetchell/research-repo-tools"
@@ -87,6 +90,7 @@ _DEFAULT_WAIT_ATTEMPTS = 241
 _DEFAULT_WAIT_INTERVAL = 30
 _MAX_WAIT_ATTEMPTS = 721
 _GH_EXECUTABLE = ContextVar("release_gh_executable", default="gh")
+_GH_READ_DEADLINE = ContextVar[float | None]("release_gh_read_deadline", default=None)
 _RECOVERY = (
     "Rerun ALL jobs of the original main-push {workflow} run for this exact commit within GitHub's 30-day rerun window, then retry preparation. "
     "After that window, land a new reviewed commit on main and follow the explicitly authorized unpublished-candidate correction procedure; preserve published releases. "
@@ -284,6 +288,26 @@ class ValidationPolicy:
             raise ValueError("branch must be an explicit portable branch name")
 
 
+@dataclass(frozen=True, slots=True)
+class RunAttemptPolicy:
+    """Pin the provider and numeric repository/workflow identities for branch-based Actions jobs."""
+
+    validation: ValidationPolicy
+    repository_id: int
+    workflow_id: int
+    app_id: int
+    event: str = "push"
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.validation, ValidationPolicy):
+            raise TypeError("validation must be a ValidationPolicy")
+        _integer(self.repository_id, "repository ID")
+        _integer(self.workflow_id, "workflow ID")
+        _integer(self.app_id, "GitHub App ID")
+        if not isinstance(self.event, str) or re.fullmatch(r"[a-z][a-z0-9_]*", self.event) is None:
+            raise ValueError("expected an explicit Actions event name")
+
+
 POLICY = ValidationPolicy(
     REPOSITORY,
     ".github/workflows/ci.yml",
@@ -311,27 +335,39 @@ POLICY = ValidationPolicy(
 )
 
 
+def _transient_read(error: subprocess.TimeoutExpired | subprocess.CalledProcessError) -> bool:
+    if isinstance(error, subprocess.TimeoutExpired):
+        return True
+    diagnostic = error.stderr or ""
+    if isinstance(diagnostic, bytes):
+        diagnostic = diagnostic.decode("utf-8", "replace")
+    status = re.search(r"\bHTTP (\d{3})\b", diagnostic)
+    if status:
+        return status[1] in {"408", "429", "500", "502", "503", "504"}
+    return any(message in diagnostic.lower() for message in ("tls handshake timeout", "connection reset by peer", "i/o timeout"))
+
+
+def _remaining_seconds(deadline: float | None) -> float:
+    if deadline is None:
+        return math.inf
+    seconds = deadline - time.monotonic()
+    if seconds <= 0:
+        raise ValueError("deadline expired while verifying the workflow attempt")
+    return seconds
+
+
 def retry_github_read[T](description: str, read: Callable[[], T]) -> T:
     """Retry only an explicitly read-only transport call, before parsing its evidence."""
     for attempt in range(3):
         try:
             return read()
         except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as error:
-            if isinstance(error, subprocess.CalledProcessError):
-                diagnostic = error.stderr or ""
-                if isinstance(diagnostic, bytes):
-                    diagnostic = diagnostic.decode("utf-8", "replace")
-                status = re.search(r"\bHTTP (\d{3})\b", diagnostic)
-                if status:
-                    transient = status[1] in {"408", "429", "500", "502", "503", "504"}
-                else:
-                    transient = any(message in diagnostic.lower() for message in ("tls handshake timeout", "connection reset by peer", "i/o timeout"))
-                if not transient:
-                    raise
+            if not _transient_read(error):
+                raise
             if attempt == 2:
                 error.add_note(f"GitHub read {description} failed after 3 attempts. Resume the same step from the original checkout and handoff.")
                 raise
-            time.sleep(2**attempt)
+            time.sleep(min(2**attempt, _remaining_seconds(_GH_READ_DEADLINE.get())))
     raise AssertionError("unreachable GitHub retry state")
 
 
@@ -346,7 +382,8 @@ def gh(*args: str, cwd: Path | None = None) -> str:
         executable = str(Path(selected).absolute())
 
     def invoke() -> str:
-        return subprocess.run([executable, *args], cwd=cwd, check=True, capture_output=True, text=True, encoding="utf-8", timeout=120).stdout
+        timeout = min(120, _remaining_seconds(_GH_READ_DEADLINE.get()))
+        return subprocess.run([executable, *args], cwd=cwd, check=True, capture_output=True, text=True, encoding="utf-8", timeout=timeout).stdout
 
     if args[:2] in (("repo", "view"), ("attestation", "verify")) or (
         args[:1] == ("api",) and all(arg in ("--paginate", "--slurp") or not arg.startswith("-") for arg in args)
@@ -375,7 +412,7 @@ def read_pages(read: Callable[[str], Any], endpoint: str, field: str) -> list[di
     for page in range(1, 101):
         data = _object(read(f"{endpoint}{separator}per_page=100&page={page}"), endpoint)
         entries = data.get(field)
-        if not isinstance(entries, list) or any(not isinstance(entry, dict) for entry in entries):
+        if not isinstance(entries, list) or len(entries) > 100 or any(not isinstance(entry, dict) for entry in entries):
             raise ValueError(f"invalid {field} listing")
         if "total_count" in data:
             count = data["total_count"]
@@ -383,7 +420,8 @@ def read_pages(read: Callable[[str], Any], endpoint: str, field: str) -> list[di
                 raise ValueError(f"invalid {field} total count")
             totals.add(count)
         result.extend(entries)
-        if len(entries) < 100:
+        # At the read limit a full page needs an explicit total to prove completeness.
+        if len(entries) < 100 or (page == 100 and "total_count" in data):
             if totals and totals != {len(result)}:
                 raise ValueError(f"incomplete or changing {field} pagination")
             return result
@@ -413,6 +451,16 @@ def _canonical_main_run(policy: ValidationPolicy, run: dict[str, Any]) -> dict[s
 
 def validate_run(policy: ValidationPolicy, run: dict[str, Any], commit: str, workflow: dict[str, Any], *, completed: bool = True) -> None:
     """Reject PRs, forks, dispatches and workflow/ref/commit/attempt mismatches."""
+    _validate_branch_run(policy, run, commit, workflow, event="push", completed=completed)
+
+
+def _run_recovery(policy: ValidationPolicy, event: object) -> str:
+    if event == "push":
+        return _RECOVERY.format(workflow=policy.workflow_name)
+    return f"Rerun ALL jobs of the original {policy.workflow_name} run for this exact commit, then retry verification."
+
+
+def _validate_branch_run(policy: ValidationPolicy, run: dict[str, Any], commit: str, workflow: dict[str, Any], *, event: str, completed: bool) -> None:
     _commit(commit)
     repository, head = _object(run.get("repository"), "run.repository"), _object(run.get("head_repository"), "run.head_repository")
     repo_id = _integer(repository.get("id"), "repository ID")
@@ -428,14 +476,15 @@ def validate_run(policy: ValidationPolicy, run: dict[str, Any], commit: str, wor
     if (
         _integer(run.get("workflow_id"), "run workflow ID") != workflow_id
         or _canonical_main_run(policy, run).get("path") != policy.workflow
-        or run.get("event") != "push"
+        or run.get("event") != event
         or run.get("head_branch") != policy.branch
         or run.get("head_sha") != commit
-        or run.get("pull_requests", []) != []
+        or (event == "push" and run.get("pull_requests", []) != [])
     ):
-        raise ValueError(f"expected the exact commit's trusted main-push {policy.workflow_name} run")
+        kind = "main-push" if event == "push" else event
+        raise ValueError(f"expected the exact commit's trusted {kind} {policy.workflow_name} run")
     if completed and (run.get("status") != "completed" or run.get("conclusion") != "success"):
-        raise ValueError(f"validation run {run['id']} attempt {run['run_attempt']} is not successful; {_RECOVERY.format(workflow=policy.workflow_name)}")
+        raise ValueError(f"validation run {run['id']} attempt {run['run_attempt']} is not successful; {_run_recovery(policy, event)}")
 
 
 def select_main_run(
@@ -484,26 +533,28 @@ def select_main_run(
     )
 
 
-def validate_jobs(policy: ValidationPolicy, run: dict[str, Any], jobs: list[dict[str, Any]]) -> dict[str, int]:
+def validate_jobs(policy: ValidationPolicy, run: Mapping[str, Any], jobs: Sequence[Mapping[str, Any]]) -> dict[str, int]:
     """Require every producer/validator in this attempt, including installed checks.
 
     A failed-jobs-only or individual-job rerun omits the original producer and is
     rejected. A full rerun produces a new artifact and evidence for the new attempt.
     """
-    return _validate_jobs(policy.required_steps, policy.runner_labels, run, jobs, recovery=_RECOVERY.format(workflow=policy.workflow_name))
+    return _validate_jobs(policy.required_steps, policy.runner_labels, run, jobs, recovery=_run_recovery(policy, run.get("event", "push")))
 
 
 def _validate_jobs(
     required_steps: tuple[tuple[str, tuple[str, ...]], ...],
     runner_labels: tuple[tuple[str, tuple[str, ...]], ...],
-    run: dict[str, Any],
-    jobs: list[dict[str, Any]],
+    run: Mapping[str, Any],
+    jobs: Sequence[Mapping[str, Any]],
     *,
     recovery: str,
     job_conclusions: Mapping[str, str] | None = None,
     step_conclusions: Mapping[tuple[str, str], str] | None = None,
 ) -> dict[str, int]:
     """Check each required job, runner, and step against the selected workflow attempt and return the verified job IDs."""
+    if any(not isinstance(job.get("name"), str) or not job["name"] for job in jobs):
+        raise ValueError("expected a nonempty job name in workflow attempt")
     result = {}
     for name, steps in required_steps:
         matches = [job for job in jobs if job.get("name") == name]
@@ -536,6 +587,142 @@ def _validate_jobs(
         result[name] = _integer(job.get("id"), "job ID")
     if len(set(result.values())) != len(result):
         raise ValueError("validation job IDs are not unique")
+    return result
+
+
+def _provider_check(repository: str, app_id: int, run: dict[str, Any], name: str, url: object, check: dict[str, Any]) -> int:
+    identifier = _integer(check.get("id"), "check ID")
+    if (
+        url != f"https://api.github.com/repos/{repository}/check-runs/{identifier}"
+        or check.get("name") != name
+        or _integer(_object(check.get("app"), "check app").get("id"), "app ID") != app_id
+        or check.get("head_sha") != run["head_sha"]
+        or _integer(_object(check.get("check_suite"), "check suite").get("id"), "suite ID") != _integer(run.get("check_suite_id"), "run check suite")
+        or (check.get("status"), check.get("conclusion")) != ("completed", "success")
+    ):
+        raise ValueError(f"check {name} has a different provider, run, job or conclusion")
+    return identifier
+
+
+def read_run_attempt(policy: RunAttemptPolicy, commit: str, run_id: int, attempt: int, read: Callable[[str], Any], *, completed: bool = True) -> dict[str, Any]:
+    """Read the exact current run for artifact validation or a final identity check."""
+    _integer(run_id, "run ID")
+    _integer(attempt, "run attempt")
+    validation = policy.validation
+    workflow = _object(read(f"actions/workflows/{PurePosixPath(validation.workflow).name}"), "workflow")
+    run = _object(read(f"actions/runs/{run_id}"), "current workflow run")
+    _validate_branch_run(validation, run, commit, workflow, event=policy.event, completed=completed)
+    if not completed and (run.get("status"), run.get("conclusion")) not in (("in_progress", None), ("completed", "success")):
+        raise ValueError("producer must be running or successfully completed")
+    if (workflow["id"], run["repository"]["id"]) != (policy.workflow_id, policy.repository_id):
+        raise ValueError("run differs from the configured repository or workflow ID")
+    if (run["id"], run["run_attempt"]) != (run_id, attempt):
+        raise ValueError("current run or attempt differs from the selection")
+    _integer(run.get("check_suite_id"), "run check suite")
+    return run
+
+
+def _successful_attempt(policy: RunAttemptPolicy, commit: str, workflow: dict[str, Any], read: Callable[[str], Any]) -> tuple[int, int] | None:
+    """Return the sole successful attempt once all matching runs are terminal."""
+    validation = policy.validation
+    endpoint = f"actions/workflows/{policy.workflow_id}/runs?event={policy.event}&branch={quote(validation.branch, safe='')}&head_sha={commit}"
+    candidates = read_pages(read, endpoint, "workflow_runs")
+    for candidate in candidates:
+        _validate_branch_run(validation, candidate, commit, workflow, event=policy.event, completed=False)
+        if candidate["repository"]["id"] != policy.repository_id:
+            raise ValueError("run differs from the configured repository ID")
+        if candidate.get("status") not in ("queued", "in_progress", "waiting", "requested", "pending", "completed"):
+            raise ValueError("invalid validation run status")
+    successes = [item for item in candidates if (item["status"], item.get("conclusion")) == ("completed", "success")]
+    if len(successes) > 1:
+        raise ValueError("ambiguous successful workflow runs")
+    if not candidates or any(item["status"] != "completed" for item in candidates):
+        return None
+    if not successes:
+        raise ValueError("no successful workflow run")
+    return _integer(successes[0]["id"], "run ID"), _integer(successes[0]["run_attempt"], "run attempt")
+
+
+def verify_run_attempt(
+    policy: RunAttemptPolicy,
+    commit: str,
+    read: Callable[[str], Any],
+    *,
+    run_attempt: tuple[int, int] | None = None,
+    expected: Mapping[str, Any] | None = None,
+    completed: bool = True,
+    deadline: float | None = None,
+    interval: float = 15,
+) -> dict[str, Any]:
+    """Select or reobserve one current attempt and its required provider-backed jobs.
+
+    Pass expected to compare every retained identity after consuming artifacts. The result
+    uses the workflow/run/attempt/check_suite/jobs/provider fields of the original
+    security selection. An absolute time.monotonic deadline can span several calls.
+    The GitHub API transport shares this deadline. Custom transports must bound their own blocking calls.
+    With no deadline, never wait for pending runs.
+    completed=False supports inspecting completed jobs inside a still-running producer.
+    """
+    _commit(commit)
+    outer_deadline = _GH_READ_DEADLINE.get()
+    if deadline is None:
+        deadline = outer_deadline
+    if deadline is not None:
+        if not math.isfinite(deadline) or not math.isfinite(interval) or interval <= 0:
+            raise ValueError("expected a finite monotonic deadline and positive polling interval")
+        if outer_deadline is not None:
+            deadline = min(deadline, outer_deadline)
+
+    def observe(endpoint: str) -> Any:
+        with _GH_READ_DEADLINE.set(deadline):
+            _remaining_seconds(deadline)
+            try:
+                value = read(endpoint)
+            except Exception:
+                _remaining_seconds(deadline)
+                raise
+            _remaining_seconds(deadline)
+            return value
+
+    validation = policy.validation
+    if expected is not None:
+        if run_attempt is not None:
+            raise ValueError("select an exact run attempt or recheck a retained selection")
+        run_attempt = (_integer(expected.get("run"), "retained run ID"), _integer(expected.get("attempt"), "retained attempt"))
+    discovery_workflow = None
+    if run_attempt is None:
+        if not completed:
+            raise ValueError("an in-progress producer requires an explicit run and attempt")
+        discovery_workflow = _object(observe(f"actions/workflows/{PurePosixPath(validation.workflow).name}"), "workflow")
+        if _workflow_id(validation, discovery_workflow) != policy.workflow_id:
+            raise ValueError("workflow differs from the configured workflow ID")
+        while (run_attempt := _successful_attempt(policy, commit, discovery_workflow, observe)) is None:
+            if deadline is None:
+                raise ValueError("no completed unambiguous workflow run")
+            time.sleep(min(interval, _remaining_seconds(deadline)))
+    identifier, attempt = run_attempt
+    run = read_run_attempt(policy, commit, identifier, attempt, observe, completed=completed)
+    suite = run["check_suite_id"]
+    jobs = read_pages(observe, f"actions/runs/{identifier}/attempts/{attempt}/jobs", "jobs")
+    selected = validate_jobs(validation, run, jobs)
+    prefix = f"https://api.github.com/repos/{validation.repository}/check-runs/"
+    for job in jobs:
+        name = job.get("name")
+        if name not in selected:
+            continue
+        url = job.get("check_run_url")
+        match = re.fullmatch(re.escape(prefix) + r"([1-9][0-9]*)", url) if isinstance(url, str) else None
+        if match is None:
+            raise ValueError(f"{name} has an untrusted check-run URL")
+        check = _object(observe(f"check-runs/{match[1]}"), "provider check")
+        _provider_check(validation.repository, policy.app_id, run, name, url, check)
+    if discovery_workflow is not None and _successful_attempt(policy, commit, discovery_workflow, observe) != run_attempt:
+        raise ValueError("automatic workflow selection changed during verification")
+    if read_run_attempt(policy, commit, identifier, attempt, observe, completed=completed)["check_suite_id"] != suite:
+        raise ValueError("check suite changed during workflow verification")
+    result = {"workflow": policy.workflow_id, "run": identifier, "attempt": attempt, "check_suite": suite, "jobs": selected, "provider": policy.app_id}
+    if expected is not None and not _same_json(result, dict(expected)):
+        raise ValueError("provider-backed jobs or run identity differ from the retained selection")
     return result
 
 

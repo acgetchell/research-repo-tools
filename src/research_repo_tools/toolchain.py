@@ -530,11 +530,16 @@ def report(statuses: list[Status], *, json_output: bool = False, stream=None) ->
     return all(status.ok for status in statuses)
 
 
-def run_command(runtime: Runtime, command: list[str]) -> int:
-    """Use the same managed paths that check verified; never install implicitly."""
+def run_command(runtime: Runtime, command: Sequence[str]) -> int:
+    """Execute one argument vector with the verified managed paths and return its exit status."""
+    if not isinstance(command, Sequence) or isinstance(command, (str, bytes)):
+        raise TypeError("command must be a sequence of individual arguments")
+    command = list(command)
+    if any(not isinstance(arg, str) or "\0" in arg for arg in command):  # ty: ignore[redundant-condition-strict]  Validate untyped argument vectors before tool probes.
+        raise TypeError("command arguments must be strings without NUL")
     if command[:1] == ["--"]:
         command = command[1:]
-    if not command:
+    if not command or not command[0]:
         raise ValueError("toolchain run requires a command after --")
     if command[0] in {"gitleaks", "osv-scanner"} and not any(tool.name == command[0] for tool in runtime.plan.binaries):
         raise ValueError(f"{command[0]} requires an exact pin in toolchain.binaries; declare it and run just setup")

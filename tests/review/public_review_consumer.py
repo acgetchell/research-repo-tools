@@ -8,13 +8,12 @@ import os
 import subprocess
 import sys
 import tempfile
-import unittest
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
-from typing import override
 from unittest.mock import patch
 
+import pytest
 from packaging.version import Version
 
 from research_repo_tools import _review_identity, _review_pending, cli, process, review
@@ -111,11 +110,11 @@ class GitFixture:
         return subprocess.CompletedProcess(args, 0, value, b"")
 
 
-class TestReviewConsumer(unittest.TestCase):
-    @override
-    def setUp(self) -> None:
+class TestReviewConsumer:
+    @pytest.fixture(autouse=True)
+    def prepare_review_consumer(self, resources) -> None:
         self.stack = contextlib.ExitStack()
-        self.addCleanup(self.stack.close)
+        resources.callback(self.stack.close)
         self.area = Path(self.stack.enter_context(tempfile.TemporaryDirectory(prefix="review café "))).resolve()
         self.root = self.area / "consumer"
         self.root.mkdir()
@@ -154,7 +153,6 @@ class TestReviewConsumer(unittest.TestCase):
 
     def start(self, *, base: str | None = None) -> ConsentRequired:
         result = review.start(self.root, base=base, pending_path=self.pending, output=self.output.append)
-        self.assertIsInstance(result, ConsentRequired)
         assert isinstance(result, ConsentRequired)
         return result
 
@@ -164,25 +162,25 @@ class TestReviewConsumer(unittest.TestCase):
 
     def test_free_first_scoped_paid_resume_and_one_use(self) -> None:
         result = self.start(base="main")
-        self.assertEqual((result.repository, result.head, result.base_commit), (str(self.root), SHA, self.git.base.decode()))
-        self.assertEqual(result.quote.terms(), (1, 25, "b" * 40))
-        self.assertNotIn("--use-credits", self.calls[0])
+        assert (result.repository, result.head, result.base_commit) == (str(self.root), SHA, self.git.base.decode())
+        assert result.quote.terms() == (1, 25, "b" * 40)
+        assert "--use-credits" not in self.calls[0]
         self.results = [QUOTE, COMPLETE]
         approval = self.approval(result)
-        self.assertEqual(review.resume(self.pending, approval, output=self.output.append), CompletedReview(0, ("café.py",)))
-        self.assertEqual(len(self.calls), 3)
-        self.assertEqual(self.calls[1], self.calls[0])
-        self.assertEqual(self.calls[2], [*self.calls[0], "--use-credits"])
-        self.assertFalse(any(arg in self.calls[2] for arg in ("--fresh", "--gate", QUOTE["command"])))
-        self.assertIn(event(COMPLETE), b"".join(self.output))
-        with self.assertRaisesRegex(ValueError, "already used"):
+        assert review.resume(self.pending, approval, output=self.output.append) == CompletedReview(0, ("café.py",))
+        assert len(self.calls) == 3
+        assert self.calls[1] == self.calls[0]
+        assert self.calls[2] == [*self.calls[0], "--use-credits"]
+        assert not any(arg in self.calls[2] for arg in ("--fresh", "--gate", QUOTE["command"]))
+        assert event(COMPLETE) in b"".join(self.output)
+        with pytest.raises(ValueError, match="already used"):
             review.resume(self.pending, approval, output=self.output.append)
-        self.assertEqual(len(self.calls), 3)
-        self.assertFalse((self.root / "compromised").exists())
+        assert len(self.calls) == 3
+        assert not (self.root / "compromised").exists()
 
-    def test_dirty_and_git_context_changes_reject_approval(self) -> None:
+    def test_dirty_and_git_context_changes_reject_approval(self, subtests) -> None:
         for change in ("bytes", "untracked", "instructions", "configuration", "index", "head", "base", "branch", "git-config", "provider"):
-            with self.subTest(change=change), contextlib.ExitStack() as scope:
+            with subtests.test(change=change), contextlib.ExitStack() as scope:
                 self.pending = self.area / f"{change}.json"
                 self.results = [QUOTE]
                 result = self.start(base="main")
@@ -202,28 +200,28 @@ class TestReviewConsumer(unittest.TestCase):
                     changed = self.git.config + b"local\0file:.git/config\0core.autocrlf\ntrue\0" if change == "git-config" else b"1" * 40
                     scope.enter_context(patch.object(self.git, name, changed))
                 count = len(self.calls)
-                with self.assertRaisesRegex(ValueError, "inputs changed"):
+                with pytest.raises(ValueError, match="inputs changed"):
                     review.resume(self.pending, self.approval(result), output=self.output.append)
-                self.assertEqual(len(self.calls), count)
+                assert len(self.calls) == count
 
-    def test_changed_price_returns_new_pending_without_payment(self) -> None:
+    def test_changed_price_returns_new_pending_without_payment(self, resources) -> None:
         result = self.start()
         self.results = [{**QUOTE, "maximumCostCents": 50}]
         changed = review.resume(self.pending, self.approval(result), output=self.output.append)
-        self.assertIsInstance(changed, ConsentRequired)
+        assert isinstance(changed, ConsentRequired)
         assert isinstance(changed, ConsentRequired) and changed.pending_path is not None
         path = Path(changed.pending_path)
-        self.addCleanup(path.parent.rmdir)
-        self.addCleanup(path.unlink)
-        self.assertNotEqual(result.pending_identity, changed.pending_identity)
-        self.assertEqual(changed.quote.terms()[1], 50)
-        self.assertFalse(any("--use-credits" in args for args in self.calls))
+        resources.callback(path.parent.rmdir)
+        resources.callback(path.unlink)
+        assert result.pending_identity != changed.pending_identity
+        assert changed.quote.terms()[1] == 50
+        assert not any("--use-credits" in args for args in self.calls)
 
     def test_refresh_can_complete_using_included_capacity(self) -> None:
         result = self.start()
         self.results = [COMPLETE]
-        self.assertIsInstance(review.resume(self.pending, self.approval(result), output=self.output.append), CompletedReview)
-        self.assertFalse(any("--use-credits" in args for args in self.calls))
+        assert isinstance(review.resume(self.pending, self.approval(result), output=self.output.append), CompletedReview)
+        assert not any("--use-credits" in args for args in self.calls)
 
     def test_changes_during_refresh_stop_before_paid_effect(self) -> None:
         result = self.start()
@@ -232,91 +230,91 @@ class TestReviewConsumer(unittest.TestCase):
         def edited(chunk: bytes) -> None:
             (self.root / "cafe.py").write_bytes(b"edited during refresh\n")
 
-        self.assertIsInstance(review.resume(self.pending, self.approval(result), output=edited), FailedReview)
-        self.assertEqual(len(self.calls), 2)
-        self.assertNotIn("--use-credits", self.calls[-1])
+        assert isinstance(review.resume(self.pending, self.approval(result), output=edited), FailedReview)
+        assert len(self.calls) == 2
+        assert "--use-credits" not in self.calls[-1]
 
     def test_uncertain_paid_outcome_never_retries(self) -> None:
         result = self.start()
         self.results = [QUOTE, 9]
-        self.assertIsInstance(review.resume(self.pending, self.approval(result), output=self.output.append), UncertainReview)
-        self.assertEqual(len(self.calls), 3)
-        with self.assertRaisesRegex(ValueError, "already used"):
+        assert isinstance(review.resume(self.pending, self.approval(result), output=self.output.append), UncertainReview)
+        assert len(self.calls) == 3
+        with pytest.raises(ValueError, match="already used"):
             review.resume(self.pending, self.approval(result), output=self.output.append)
-        self.assertEqual(len(self.calls), 3)
+        assert len(self.calls) == 3
 
-    def test_uncertain_paid_timeout_interruption_and_callback_failure(self) -> None:
+    def test_uncertain_paid_timeout_interruption_and_callback_failure(self, subtests) -> None:
         for failure in (
             FailedReview(124, "timed out"),
             FailedReview(130, "interrupted"),
             FailedReview(1, "incomplete"),
             RuntimeError("output callback failed"),
         ):
-            with self.subTest(failure=failure):
+            with subtests.test(failure=failure):
                 self.pending = self.area / f"uncertain-{len(self.calls)}.json"
                 self.results = [QUOTE]
                 selected = self.start()
                 refreshed = ReviewQuote(deterministic_json(QUOTE))
                 with patch.object(review, "stream_review", side_effect=[refreshed, failure]) as invoke:
-                    self.assertIsInstance(review.resume(self.pending, self.approval(selected), output=self.output.append), UncertainReview)
-                self.assertEqual(invoke.call_count, 2)
-                self.assertTrue(self.pending.with_name(self.pending.name + ".used").is_file())
+                    assert isinstance(review.resume(self.pending, self.approval(selected), output=self.output.append), UncertainReview)
+                assert invoke.call_count == 2
+                assert self.pending.with_name(self.pending.name + ".used").is_file()
 
     def test_environment_changes_and_missing_acknowledgment_cannot_spend(self) -> None:
         # Installed fixtures already set a config entry for hook isolation.
         # Capture a distinct starting value before testing the original edit.
         with patch.dict(os.environ, {"GIT_CONFIG_COUNT": "0"}):
             result = self.start()
-            with patch.dict(os.environ, {"GIT_CONFIG_COUNT": "1"}), self.assertRaisesRegex(ValueError, "inputs changed"):
+            with patch.dict(os.environ, {"GIT_CONFIG_COUNT": "1"}), pytest.raises(ValueError, match="inputs changed"):
                 review.resume(self.pending, self.approval(result), output=self.output.append)
-            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            with contextlib.redirect_stderr(io.StringIO()), pytest.raises(SystemExit):
                 cli.main(["--root", str(self.root), "review", "resume", str(self.pending), "--approve", result.pending_identity or ""])
-        self.assertEqual(len(self.calls), 1)
+        assert len(self.calls) == 1
 
     def test_large_included_scope_has_no_consumer_file_limit(self) -> None:
         self.results = [{**COMPLETE, "reviewedFiles": [f"file-{index}.py" for index in range(150)]}]
         result = review.start(self.root, base=None, output=self.output.append)
-        self.assertIsInstance(result, CompletedReview)
-        self.assertNotIn("--use-credits", self.calls[0])
+        assert isinstance(result, CompletedReview)
+        assert "--use-credits" not in self.calls[0]
 
     def test_denial_without_provider_and_copied_record_rejected(self) -> None:
         result = self.start()
         copied = self.area / "copied.json"
         copied.write_bytes(self.pending.read_bytes())
-        with self.assertRaisesRegex(ValueError, "moved"):
+        with pytest.raises(ValueError, match="moved"):
             review.resume(copied, self.approval(result), output=self.output.append)
         with patch.object(review, "_provider", side_effect=AssertionError("denial must not launch provider")):
             assert result.pending_identity is not None
-            self.assertEqual(review.deny(self.pending), ReviewDenied(result.pending_identity))
-        with self.assertRaisesRegex(ValueError, "already used"):
+            assert review.deny(self.pending) == ReviewDenied(result.pending_identity)
+        with pytest.raises(ValueError, match="already used"):
             review.resume(self.pending, self.approval(result), output=self.output.append)
-        self.assertEqual(len(self.calls), 1)
+        assert len(self.calls) == 1
 
-    def test_unknown_price_remains_quote_but_cannot_resume(self) -> None:
+    def test_unknown_price_remains_quote_but_cannot_resume(self, subtests) -> None:
         for key in ("billableFilesCount", "maximumCostCents", "confirmationHeadCommitId"):
-            with self.subTest(key=key):
+            with subtests.test(key=key):
                 self.pending = self.area / f"missing-{key}.json"
                 self.results = [{name: value for name, value in QUOTE.items() if name != key}]
                 result = self.start()
                 count = len(self.calls)
-                with self.assertRaisesRegex(ValueError, "quote lacks"):
+                with pytest.raises(ValueError, match="quote lacks"):
                     review.resume(self.pending, self.approval(result), output=self.output.append)
-                self.assertEqual(len(self.calls), count)
+                assert len(self.calls) == count
 
-    def test_cap_required_wrong_approval_and_record_tampering(self) -> None:
+    def test_cap_required_wrong_approval_and_record_tampering(self, subtests) -> None:
         result = self.start()
         approval = self.approval(result)
         for changes in ({"accept_unenforced_quote": False}, {"currency": "$"}, {"review_kind": "unknown"}, {"terms_source": ""}):
-            with self.subTest(changes=changes), self.assertRaises(ValueError):
+            with subtests.test(changes=changes), pytest.raises(ValueError):
                 replace(approval, **changes)
-        with self.assertRaisesRegex(ValueError, "does not match"):
+        with pytest.raises(ValueError, match="does not match"):
             review.resume(self.pending, replace(approval, pending_identity="1" * 64), output=self.output.append)
         data = json.loads(self.pending.read_bytes())
         data["base"] = "main"
         self.pending.write_bytes(deterministic_json(data))
-        with self.assertRaisesRegex(ValueError, "does not match"):
+        with pytest.raises(ValueError, match="does not match"):
             review.resume(self.pending, approval, output=self.output.append)
-        self.assertEqual(len(self.calls), 1)
+        assert len(self.calls) == 1
 
     def test_atomic_one_use_reservation(self) -> None:
         from concurrent.futures import ThreadPoolExecutor
@@ -332,35 +330,35 @@ class TestReviewConsumer(unittest.TestCase):
                 return False
 
         with ThreadPoolExecutor(max_workers=2) as pool:
-            self.assertEqual(sorted(pool.map(attempt, range(2))), [False, True])
+            assert sorted(pool.map(attempt, range(2))) == [False, True]
 
-    def test_selection_rejects_submodules_unmerged_and_inside_state(self) -> None:
+    def test_selection_rejects_submodules_unmerged_and_inside_state(self, subtests) -> None:
         for attribute, value in (("stage", b"2"), ("mode", b"160000")):
-            with self.subTest(attribute=attribute), patch.object(self.git, attribute, value), self.assertRaisesRegex(ValueError, "merged index"):
+            with subtests.test(attribute=attribute), patch.object(self.git, attribute, value), pytest.raises(ValueError, match="merged index"):
                 self.start()
-        with self.assertRaisesRegex(ValueError, "outside the Git worktree"):
+        with pytest.raises(ValueError, match="outside the Git worktree"):
             review.start(self.root, base=None, pending_path=self.root / "pending.json", output=self.output.append)
-        self.assertEqual(self.calls, [])
+        assert self.calls == []
 
     def test_old_provider_completion_is_not_clean(self) -> None:
         self.provider = replace(self.provider, version=Version("0.7.6"))
         self.results = [COMPLETE]
-        self.assertIsInstance(review.start(self.root, base=None, output=self.output.append), FailedReview)
+        assert isinstance(review.start(self.root, base=None, output=self.output.append), FailedReview)
 
     def test_cli_quote_and_denial_terminal_contract(self) -> None:
         buffer = io.BytesIO()
         with contextlib.redirect_stdout(io.TextIOWrapper(buffer, encoding="utf-8", newline="\n")) as output:
-            self.assertEqual(cli.main(["--root", str(self.root), "review", "uncommitted", "--pending", str(self.pending)]), 3)
+            assert cli.main(["--root", str(self.root), "review", "uncommitted", "--pending", str(self.pending)]) == 3
             output.flush()
             body = buffer.getvalue()
         terminal = json.loads(body.splitlines()[-1])
-        self.assertEqual(terminal["status"], "consent_required")
-        self.assertIsNone(terminal["currency"])
-        self.assertIsNone(terminal["review_kind"])
-        self.assertFalse(terminal["server_enforced_cap"])
+        assert terminal["status"] == "consent_required"
+        assert terminal["currency"] is None
+        assert terminal["review_kind"] is None
+        assert not terminal["server_enforced_cap"]
         with contextlib.redirect_stdout(io.StringIO()) as denied:
-            self.assertEqual(cli.main(["--root", str(self.root), "review", "deny", str(self.pending)]), 4)
-        self.assertEqual(json.loads(denied.getvalue())["status"], "denied")
+            assert cli.main(["--root", str(self.root), "review", "deny", str(self.pending)]) == 4
+        assert json.loads(denied.getvalue())["status"] == "denied"
 
     def test_cli_explicit_scoped_resume(self) -> None:
         result = self.start()
@@ -387,9 +385,9 @@ class TestReviewConsumer(unittest.TestCase):
             )
             output.flush()
             body = buffer.getvalue()
-        self.assertEqual(status, 0)
-        self.assertEqual(json.loads(body.splitlines()[-1])["status"], "completed")
-        self.assertEqual(self.calls[-1], [*self.calls[0], "--use-credits"])
+        assert status == 0
+        assert json.loads(body.splitlines()[-1])["status"] == "completed"
+        assert self.calls[-1] == [*self.calls[0], "--use-credits"]
 
     def test_cli_relative_pending_paths_use_root_for_start_deny_and_resume(self) -> None:
         caller = self.area / "caller" / "nested"
@@ -398,17 +396,17 @@ class TestReviewConsumer(unittest.TestCase):
         with contextlib.chdir(caller), io.TextIOWrapper(io.BytesIO(), encoding="utf-8", newline="\n") as output, contextlib.redirect_stdout(output):
             arguments = ["--root", str(self.root), "review"]
             pending = "../pending.json"
-            self.assertEqual(cli.main([*arguments, "uncommitted", "--pending", pending]), 3)
-            self.assertTrue(self.pending.is_file())
-            self.assertFalse(unexpected.exists())
-            self.assertEqual(cli.main([*arguments, "deny", pending]), 4)
-            self.assertEqual(json.loads(self.pending.with_name("pending.json.used").read_bytes())["action"], "denied")
+            assert cli.main([*arguments, "uncommitted", "--pending", pending]) == 3
+            assert self.pending.is_file()
+            assert not unexpected.exists()
+            assert cli.main([*arguments, "deny", pending]) == 4
+            assert json.loads(self.pending.with_name("pending.json.used").read_bytes())["action"] == "denied"
             self.pending = self.area / "resume.json"
             self.results = [QUOTE]
-            self.assertEqual(cli.main([*arguments, "uncommitted", "--pending", "../resume.json"]), 3)
+            assert cli.main([*arguments, "uncommitted", "--pending", "../resume.json"]) == 3
             selected = _review_pending.load(self.pending)
             self.results = [QUOTE, COMPLETE]
-            self.assertEqual(
+            assert (
                 cli.main(
                     [
                         *arguments,
@@ -424,10 +422,10 @@ class TestReviewConsumer(unittest.TestCase):
                         "synthetic confirmed terms",
                         "--accept-unenforced-quote",
                     ]
-                ),
-                0,
+                )
+                == 0
             )
-            self.assertFalse((caller.parent / "resume.json").exists())
+            assert not (caller.parent / "resume.json").exists()
 
     def test_text_only_cli_capture_preserves_split_multibyte_provider_records(self) -> None:
         message = '{"type":"status","message":"café"}\n'.encode()
@@ -438,10 +436,10 @@ class TestReviewConsumer(unittest.TestCase):
             return CompletedReview(findings=0, reviewed_files=())
 
         with patch.object(review, "stream_review", side_effect=stream), contextlib.redirect_stdout(io.StringIO()) as output:
-            self.assertEqual(cli.main(["--root", str(self.root), "review", "uncommitted"]), 0)
+            assert cli.main(["--root", str(self.root), "review", "uncommitted"]) == 0
         records = [json.loads(line) for line in output.getvalue().splitlines()]
-        self.assertEqual(records[0]["message"], "café")
-        self.assertEqual(records[1]["status"], "completed")
+        assert records[0]["message"] == "café"
+        assert records[1]["status"] == "completed"
 
     def test_exit_one_preserves_findings_and_oversized_file(self) -> None:
         path = "docs/history/runs/initial/run.json"
@@ -457,15 +455,15 @@ class TestReviewConsumer(unittest.TestCase):
         ]
         self.exit_code = 1
         with contextlib.redirect_stdout(io.StringIO()) as output, contextlib.redirect_stderr(io.StringIO()) as errors:
-            self.assertEqual(cli.main(["--root", str(self.root), "review", "branch", "--base", "main"]), 1)
+            assert cli.main(["--root", str(self.root), "review", "branch", "--base", "main"]) == 1
         records = [json.loads(line) for line in output.getvalue().splitlines()]
-        self.assertEqual([record for record in records if record["type"] == "finding"], self.findings)
+        assert [record for record in records if record["type"] == "finding"] == self.findings
         result = records[-1]
-        self.assertEqual((result["type"], result["status"], result["findings"], result["unreviewed_file_count"]), ("rrt_review_result", "incomplete", 2, 1))
-        self.assertEqual(result["unreviewed_files"], [{"path": path, "reason": "diff_too_large"}])
+        assert (result["type"], result["status"], result["findings"], result["unreviewed_file_count"]) == ("rrt_review_result", "incomplete", 2, 1)
+        assert result["unreviewed_files"] == [{"path": path, "reason": "diff_too_large"}]
         for detail in (path, "diff_too_large", "2 findings", "skipped 1 file", "Reduce the oversized file diff"):
-            self.assertIn(detail, errors.getvalue())
-        self.assertEqual(len(self.calls), 1)
+            assert detail in errors.getvalue()
+        assert len(self.calls) == 1
 
     def test_paid_partial_review_retains_coverage_and_requires_reconciliation(self) -> None:
         selected = self.start()
@@ -473,13 +471,13 @@ class TestReviewConsumer(unittest.TestCase):
         self.exit_code = 1
         result = review.resume(self.pending, self.approval(selected), output=self.output.append)
         with contextlib.redirect_stdout(io.StringIO()) as output, contextlib.redirect_stderr(io.StringIO()) as errors:
-            self.assertEqual(review.report(result), 5)
+            assert review.report(result) == 5
         record = json.loads(output.getvalue())
-        self.assertEqual((record["status"], record["findings"], record["unreviewed_file_count"]), ("uncertain", 0, 2))
-        self.assertEqual(record["unreviewed_files"], [{"path": "large.py", "reason": "diff_too_large"}])
-        self.assertIn("large.py", errors.getvalue())
-        self.assertIn("reconcile CodeRabbit usage", errors.getvalue())
-        self.assertEqual(len(self.calls), 3)
+        assert (record["status"], record["findings"], record["unreviewed_file_count"]) == ("uncertain", 0, 2)
+        assert record["unreviewed_files"] == [{"path": "large.py", "reason": "diff_too_large"}]
+        assert "large.py" in errors.getvalue()
+        assert "reconcile CodeRabbit usage" in errors.getvalue()
+        assert len(self.calls) == 3
 
     def test_lowercase_filename_in_provider_warning(self) -> None:
         path = "docs/performance/runs/runs/d07027f4d34144015cbb9d2b5f9f97e82469e6ee9220755737dd6198b9bf05fa/run.json"
@@ -497,14 +495,14 @@ class TestReviewConsumer(unittest.TestCase):
         ]
         self.exit_code = 1
         with contextlib.redirect_stdout(io.StringIO()) as output, contextlib.redirect_stderr(io.StringIO()) as errors:
-            self.assertEqual(cli.main(["--root", str(self.root), "review", "branch", "--base", "main"]), 1)
+            assert cli.main(["--root", str(self.root), "review", "branch", "--base", "main"]) == 1
         records = [json.loads(line) for line in output.getvalue().splitlines()]
-        self.assertIn(self.findings[0], records)
+        assert self.findings[0] in records
         details = records[-1]
-        self.assertEqual((details["status"], details["findings"], details["unreviewed_file_count"]), ("incomplete", 1, 1))
-        self.assertEqual(details["unreviewed_files"], [{"path": path, "reason": "diff_too_large"}])
+        assert (details["status"], details["findings"], details["unreviewed_file_count"]) == ("incomplete", 1, 1)
+        assert details["unreviewed_files"] == [{"path": path, "reason": "diff_too_large"}]
         for detail in ("1 finding and skipped 1 file", path, "diff_too_large"):
-            self.assertIn(detail, errors.getvalue())
+            assert detail in errors.getvalue()
 
     def test_unterminated_provider_records_remain_separate_during_resume(self) -> None:
         selected = self.start()
@@ -513,20 +511,20 @@ class TestReviewConsumer(unittest.TestCase):
         buffer = io.BytesIO()
         with contextlib.redirect_stdout(io.TextIOWrapper(buffer, encoding="utf-16", newline="\r\n")) as output:
             result = review.resume(self.pending, self.approval(selected))
-            self.assertEqual(review.report(result), 0)
+            assert review.report(result) == 0
             output.flush()
             records = [json.loads(line) for line in buffer.getvalue().splitlines()]
-        self.assertEqual([record["type"] for record in records], ["status", "action_required", "status", "complete", "rrt_review_result"])
-        self.assertEqual(records[-1]["status"], "completed")
+        assert [record["type"] for record in records] == ["status", "action_required", "status", "complete", "rrt_review_result"]
+        assert records[-1]["status"] == "completed"
 
-    @unittest.skipIf(os.name == "nt", "Windows names exclude line breaks")
+    @pytest.mark.skipif(os.name == "nt", reason="Windows names exclude line breaks")
     def test_checkout_with_trailing_newline_preserves_native_path(self) -> None:
         moved = self.root.with_name("consumer\n")
         self.root.rename(moved)
         self.root = moved
         self.git.root = moved
         result = self.start()
-        self.assertEqual(result.repository, str(moved))
+        assert result.repository == str(moved)
 
     def test_explicit_base_tolerates_provider_saved_preference(self) -> None:
         def remember_base(chunk: bytes) -> None:
@@ -534,30 +532,29 @@ class TestReviewConsumer(unittest.TestCase):
 
         self.git.config = b"local\0file:.git/config\0coderabbit.basebranch\nold-base\0"
         result = review.start(self.root, base="main", pending_path=self.pending, output=remember_base)
-        self.assertIsInstance(result, ConsentRequired)
         assert isinstance(result, ConsentRequired)
         self.results = [QUOTE, COMPLETE]
-        self.assertIsInstance(review.resume(self.pending, self.approval(result), output=self.output.append), CompletedReview)
-        self.assertEqual(len(self.calls), 3)
+        assert isinstance(review.resume(self.pending, self.approval(result), output=self.output.append), CompletedReview)
+        assert len(self.calls) == 3
 
     def test_implicit_base_preference_remains_bound(self) -> None:
         result = self.start()
         self.git.config += b"local\0file:.git/config\0coderabbit.basebranch\nchanged\0"
-        with self.assertRaisesRegex(ValueError, "inputs changed"):
+        with pytest.raises(ValueError, match="inputs changed"):
             review.resume(self.pending, self.approval(result), output=self.output.append)
-        self.assertEqual(len(self.calls), 1)
+        assert len(self.calls) == 1
 
     def test_default_pending_rejects_checkout_temp_without_creating_state(self) -> None:
         with patch.object(tempfile, "gettempdir", return_value=str(self.root)), patch.object(tempfile, "mkdtemp", wraps=tempfile.mkdtemp) as create:
-            with self.assertRaisesRegex(ValueError, "outside the Git worktree"):
+            with pytest.raises(ValueError, match="outside the Git worktree"):
                 _review_pending.destination(None, self.root)
         create.assert_not_called()
 
     def test_checkout_temp_stops_before_provider_even_with_explicit_pending(self) -> None:
         # The provider stdout spool must also remain outside its input inventory.
-        with patch.object(tempfile, "gettempdir", return_value=str(self.root)), self.assertRaisesRegex(ValueError, "outside the Git worktree"):
+        with patch.object(tempfile, "gettempdir", return_value=str(self.root)), pytest.raises(ValueError, match="outside the Git worktree"):
             self.start()
-        self.assertEqual(self.calls, [])
+        assert self.calls == []
 
     def test_pending_record_round_trips_native_path_surrogates(self) -> None:
         # Exercise the on-disk format even when the host cannot create this name.
@@ -568,33 +565,33 @@ class TestReviewConsumer(unittest.TestCase):
             saved = _review_pending.save(path, root=root, base=None, observed=identity, quote=ReviewQuote(deterministic_json(QUOTE)))
         payload = create.call_args.args[1]
         restored = _review_pending._parse_record(payload, path)
-        self.assertEqual((restored.path, restored.root, restored.worktree), (path, root, identity.worktree))
-        self.assertEqual(restored.identity, saved.pending_identity)
-        self.assertEqual(restored.quote, saved.quote)
-        self.assertEqual(saved.repository, str(root))
+        assert (restored.path, restored.root, restored.worktree) == (path, root, identity.worktree)
+        assert restored.identity == saved.pending_identity
+        assert restored.quote == saved.quote
+        assert saved.repository == str(root)
 
-    def test_pending_record_rejects_malformed_provider_terms(self) -> None:
+    def test_pending_record_rejects_malformed_provider_terms(self, subtests) -> None:
         self.start()
         original = self.pending.read_bytes()
         term = b'"promotionTerms": "synthetic fixture only"'
-        self.assertIn(term, original)
+        assert term in original
         for replacement in (rb'"promotionTerms": "\udcff"', b'"promotionTerms": NaN', term + b", " + term):
-            with self.subTest(replacement=replacement):
+            with subtests.test(replacement=replacement):
                 self.pending.write_bytes(original.replace(term, replacement))
-                with self.assertRaises(ValueError):
+                with pytest.raises(ValueError):
                     _review_pending.load(self.pending)
 
     def test_pending_serialized_size_is_checked_before_publication(self) -> None:
         identity = _review_identity.ReviewIdentity(self.root, "f" * 64, SHA, None, 1)
         quote = ReviewQuote(deterministic_json(QUOTE | {"promotionTerms": "é" * 400_000}))
-        with self.assertRaisesRegex(ValueError, "pending review.*byte limit"):
+        with pytest.raises(ValueError, match="pending review.*byte limit"):
             _review_pending.save(self.pending, root=self.root, base=None, observed=identity, quote=quote)
-        self.assertFalse(self.pending.exists())
+        assert not self.pending.exists()
         quote = ReviewQuote(deterministic_json(QUOTE | {"promotionTerms": "é" * 300_000}))
         saved = _review_pending.save(self.pending, root=self.root, base=None, observed=identity, quote=quote)
-        self.assertEqual(_review_pending.load(self.pending).quote, quote)
+        assert _review_pending.load(self.pending).quote == quote
         assert saved.pending_identity is not None
-        self.assertEqual(review.deny(self.pending), ReviewDenied(saved.pending_identity))
+        assert review.deny(self.pending) == ReviewDenied(saved.pending_identity)
 
     def test_pending_and_temporary_storage_reject_filesystem_aliases(self) -> None:
         alias = self.area / "alias"
@@ -607,22 +604,22 @@ class TestReviewConsumer(unittest.TestCase):
 
         # An identity model exercises the guard even on case-sensitive hosts.
         with patch.object(Path, "samefile", samefile):
-            with self.assertRaisesRegex(ValueError, "outside the Git worktree"):
+            with pytest.raises(ValueError, match="outside the Git worktree"):
                 _review_pending.destination(parent / "pending.json", self.root)
-            with patch.object(tempfile, "gettempdir", return_value=str(parent)), self.assertRaisesRegex(ValueError, "outside the Git worktree"):
+            with patch.object(tempfile, "gettempdir", return_value=str(parent)), pytest.raises(ValueError, match="outside the Git worktree"):
                 self.start()
-        self.assertEqual(self.calls, [])
-        self.assertFalse((parent / "pending.json").exists())
+        assert self.calls == []
+        assert not (parent / "pending.json").exists()
 
     def test_native_case_alias_cannot_store_review_state(self) -> None:
         alias = self.root.with_name(self.root.name.upper())
         if not alias.exists() or not alias.samefile(self.root):
-            self.skipTest("native filesystem is case-sensitive")
-        with self.assertRaisesRegex(ValueError, "outside the Git worktree"):
+            pytest.skip("native filesystem is case-sensitive")
+        with pytest.raises(ValueError, match="outside the Git worktree"):
             _review_pending.destination(alias / "pending.json", self.root)
-        with patch.object(tempfile, "gettempdir", return_value=str(alias)), self.assertRaisesRegex(ValueError, "outside the Git worktree"):
+        with patch.object(tempfile, "gettempdir", return_value=str(alias)), pytest.raises(ValueError, match="outside the Git worktree"):
             self.start()
-        self.assertEqual(self.calls, [])
+        assert self.calls == []
 
     def test_windows_case_only_staged_rename(self) -> None:
         self.git.tree_paths.append(b"Name.py")
@@ -636,31 +633,31 @@ class TestReviewConsumer(unittest.TestCase):
         with patch.object(_review_identity, "observe_paths", windows_inventory):
             selected = self.start()
             self.results = [QUOTE, COMPLETE]
-            self.assertIsInstance(review.resume(self.pending, self.approval(selected), output=self.output.append), CompletedReview)
+            assert isinstance(review.resume(self.pending, self.approval(selected), output=self.output.append), CompletedReview)
             self.git.tree_paths.remove(b"Name.py")
             self.git.tree_paths.append(b"name.py")
             self.results = [QUOTE]
             self.pending = self.area / "changed-head-spelling.json"
-            self.assertNotEqual(selected.content_identity, self.start().content_identity)
+            assert selected.content_identity != self.start().content_identity
 
-    @unittest.skipIf(os.name == "nt", "Windows path policy requires UTF-8")
+    @pytest.mark.skipif(os.name == "nt", reason="Windows path policy requires UTF-8")
     def test_non_utf8_checkout_quote_and_resume_when_supported(self) -> None:
         moved = self.root.with_name(os.fsdecode(b"consumer-\xff"))
         try:
             self.root.rename(moved)
         except OSError as error:
             if sys.platform == "darwin" and error.errno in {errno.EILSEQ, errno.ENOTSUP}:
-                self.skipTest("native filesystem rejects non-UTF-8 names")
+                pytest.skip("native filesystem rejects non-UTF-8 names")
             raise
         self.root = self.git.root = moved
         result = self.start()
-        self.assertEqual(result.repository, str(moved))
+        assert result.repository == str(moved)
         self.results = [QUOTE, COMPLETE]
-        self.assertIsInstance(review.resume(self.pending, self.approval(result), output=self.output.append), CompletedReview)
+        assert isinstance(review.resume(self.pending, self.approval(result), output=self.output.append), CompletedReview)
 
-    def test_staged_file_directory_replacements_preserve_deleted_identity(self) -> None:
+    def test_staged_file_directory_replacements_preserve_deleted_identity(self, subtests) -> None:
         for old, new in ((b"file-to-directory", b"file-to-directory/child"), (b"directory-to-file/child", b"directory-to-file")):
-            with self.subTest(old=old), contextlib.ExitStack() as scope:
+            with subtests.test(old=old), contextlib.ExitStack() as scope:
                 scope.enter_context(patch.object(self.git, "tree_paths", [*self.git.tree_paths, old]))
                 scope.enter_context(patch.object(self.git, "tracked", [*self.git.tracked, new]))
                 leaf = self.root / os.fsdecode(new)
@@ -672,10 +669,10 @@ class TestReviewConsumer(unittest.TestCase):
                     result = self.start()
                 inventory = fingerprint.call_args.args[0]
                 values = {item.name: item.value for item in inventory.observations}
-                self.assertEqual(values[old], MissingPath())
-                self.assertEqual(values[new], RegularFile(b"replacement\r\n", False))
+                assert values[old] == MissingPath()
+                assert values[new] == RegularFile(b"replacement\r\n", False)
                 self.results = [QUOTE, COMPLETE]
-                self.assertIsInstance(review.resume(self.pending, self.approval(result), output=self.output.append), CompletedReview)
+                assert isinstance(review.resume(self.pending, self.approval(result), output=self.output.append), CompletedReview)
 
     def test_native_fixture_discards_inherited_git_overrides(self) -> None:
         overrides = {
@@ -698,39 +695,38 @@ class TestReviewConsumer(unittest.TestCase):
         }
         with patch.dict(os.environ, overrides):
             environment = fixture_git_environment()
-        self.assertFalse(set(overrides) & environment.keys())
-        self.assertEqual(environment["GIT_CONFIG_NOSYSTEM"], "1")
-        self.assertEqual(environment["GIT_CONFIG_GLOBAL"], os.devnull)
-        self.assertEqual(environment.get("PATH"), os.environ.get("PATH"))
+        assert not set(overrides) & environment.keys()
+        assert environment["GIT_CONFIG_NOSYSTEM"] == "1"
+        assert environment["GIT_CONFIG_GLOBAL"] == os.devnull
+        assert environment.get("PATH") == os.environ.get("PATH")
 
 
-class TestAgentEvents(unittest.TestCase):
+class TestAgentEvents:
     def test_oversized_blank_line_is_bounded(self) -> None:
-        with self.assertRaisesRegex(ValueError, "byte limit"):
+        with pytest.raises(ValueError, match="byte limit"):
             AgentEvents().feed(b" " * (1024 * 1024 + 1) + b"\n")
 
-    def test_quote_does_not_mask_abnormal_process_exit(self) -> None:
+    def test_quote_does_not_mask_abnormal_process_exit(self, subtests) -> None:
         for code, expected in ((9, 9), (-15, 143)):
-            with self.subTest(code=code):
+            with subtests.test(code=code):
                 parser = AgentEvents()
                 parser.feed(event(QUOTE))
                 result = parser.finish(code)
-                self.assertIsInstance(result, FailedReview)
                 assert isinstance(result, FailedReview)
-                self.assertEqual(result.exit_code, expected)
+                assert result.exit_code == expected
         for code in (0, 1):
             parser = AgentEvents()
             parser.feed(event(QUOTE))
-            self.assertIsInstance(parser.finish(code), ReviewQuote)
+            assert isinstance(parser.finish(code), ReviewQuote)
 
     def test_split_unicode_crlf_and_final_fragment(self) -> None:
         parser = AgentEvents()
         payload = event({"type": "finding", "comment": "café", "codegenInstructions": "untrusted commands"}) + event(COMPLETE).rstrip(b"\r\n")
         for byte in payload:
             parser.feed(bytes([byte]))
-        self.assertEqual(parser.finish(0), CompletedReview(0, ("café.py",)))
+        assert parser.finish(0) == CompletedReview(0, ("café.py",))
 
-    def test_incomplete_error_missing_and_malformed_are_not_clean(self) -> None:
+    def test_incomplete_error_missing_and_malformed_are_not_clean(self, subtests) -> None:
         for value in (
             {**COMPLETE, "outcome": "failed"},
             {**COMPLETE, "outcome": []},
@@ -742,51 +738,51 @@ class TestAgentEvents(unittest.TestCase):
             {"type": "error"},
             {"type": "status"},
         ):
-            with self.subTest(value=value):
+            with subtests.test(value=value):
                 parser = AgentEvents()
                 parser.feed(event(value))
-                self.assertIsInstance(parser.finish(0), FailedReview)
+                assert isinstance(parser.finish(0), FailedReview)
         for payload in (b"not JSON\n", b'{"type":"complete","type":"error"}\n', b"x" * (1024 * 1024 + 1)):
-            with self.subTest(prefix=payload[:30]), self.assertRaises(ValueError):
+            with subtests.test(prefix=payload[:30]), pytest.raises(ValueError):
                 AgentEvents().feed(payload)
 
-    def test_reused_skipped_warning_and_nonzero_outcomes(self) -> None:
+    def test_reused_skipped_warning_and_nonzero_outcomes(self, subtests) -> None:
         for changes in (
             {"reused": True},
             {"status": "review_skipped", "reviewedFiles": []},
             {"outcome": "completed_with_warnings"},
             {"persistence": {"status": "failed"}},
         ):
-            with self.subTest(changes=changes):
+            with subtests.test(changes=changes):
                 parser = AgentEvents()
                 parser.feed(event({**COMPLETE, **changes}))
-                self.assertIsInstance(parser.finish(0), CompletedReview)
+                assert isinstance(parser.finish(0), CompletedReview)
         for status, expected in ((9, 9), (-15, 143)):
             parser = AgentEvents()
             parser.feed(event(COMPLETE))
             failed = parser.finish(status)
             assert isinstance(failed, FailedReview)
-            self.assertEqual(failed.exit_code, expected)
+            assert failed.exit_code == expected
 
-    def test_malformed_completion_is_not_reported_as_valid_partial_coverage(self) -> None:
+    def test_malformed_completion_is_not_reported_as_valid_partial_coverage(self, subtests) -> None:
         for invalid in ({"reviewedFiles": "source.py"}, {"reused": "false"}):
             parser = AgentEvents()
             parser.feed(event({**COMPLETE, "unreviewedFileCount": 1, **invalid}))
             result = parser.finish(1)
-            with self.subTest(invalid=invalid):
-                self.assertIsInstance(result, FailedReview)
-                self.assertNotIsInstance(result, IncompleteReview)
+            with subtests.test(invalid=invalid):
+                assert isinstance(result, FailedReview)
+                assert not isinstance(result, IncompleteReview)
 
-    def test_conflicting_terminal_events_and_invalid_quote(self) -> None:
+    def test_conflicting_terminal_events_and_invalid_quote(self, subtests) -> None:
         parser = AgentEvents()
         parser.feed(event(QUOTE))
-        with self.assertRaisesRegex(ValueError, "conflicting"):
+        with pytest.raises(ValueError, match="conflicting"):
             parser.feed(event(COMPLETE))
         for key, value in (("billableFilesCount", True), ("maximumCostCents", -1), ("confirmationHeadCommitId", "unknown"), ("action", "execute_shell")):
-            with self.subTest(key=key), self.assertRaises(ValueError):
+            with subtests.test(key=key), pytest.raises(ValueError):
                 ReviewQuote(deterministic_json({**QUOTE, key: value})).terms()
 
-    def test_descendant_stdout_handle_preserves_review_result_and_eventual_cleanup(self) -> None:
+    def test_descendant_stdout_handle_preserves_review_result_and_eventual_cleanup(self, subtests) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             spools = root / "spools"
@@ -802,7 +798,7 @@ class TestAgentEvents(unittest.TestCase):
                 f"pathlib.Path({str(closed)!r}).touch()\n"
             )
             for mode in ("completed", "timeout", "interrupted"):
-                with self.subTest(mode=mode):
+                with subtests.test(mode=mode):
                     for signal in (ready, release, closed):
                         signal.unlink(missing_ok=True)
                     expected_output = heartbeat + (event(COMPLETE) if mode == "completed" else b"")
@@ -840,11 +836,11 @@ class TestAgentEvents(unittest.TestCase):
                         f" while any(pathlib.Path({str(spools)!r}).iterdir()) and time.monotonic()<deadline: time.sleep(0.01)\n"
                     )
                     result = subprocess.run([sys.executable, "-I", "-c", body], capture_output=True, timeout=15)
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(result.stdout, expected_output)
-                    self.assertEqual(list(spools.iterdir()), [])
+                    assert result.returncode == 0, result.stderr
+                    assert result.stdout == expected_output
+                    assert list(spools.iterdir()) == []
 
-    def test_timeout_and_interrupt_cleanup_real_child(self) -> None:
+    def test_timeout_and_interrupt_cleanup_real_child(self, resources) -> None:
         children: list[subprocess.Popen[bytes] | subprocess.Popen[str]] = []
         popen = subprocess.Popen
 
@@ -853,7 +849,7 @@ class TestAgentEvents(unittest.TestCase):
             children.append(child)
             return child
 
-        self.enterContext(patch("research_repo_tools._review_stream.subprocess.Popen", launch))
+        resources.enter_context(patch("research_repo_tools._review_stream.subprocess.Popen", launch))
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             script = root / "child.py"
@@ -864,28 +860,28 @@ class TestAgentEvents(unittest.TestCase):
             python = Path(getattr(sys, "_base_executable", sys.executable))
             output: list[bytes] = []
             result = stream_review(python, [str(script)], cwd=root, env=dict(os.environ), output=output.append, timeout=1)
-            self.assertEqual(result, FailedReview(124, "CodeRabbit timed out; review is unavailable"))
-            self.assertIn(b'"heartbeat"', b"".join(output))
-            self.assertEqual(json.loads(b"".join(output))["pid"], children[-1].pid)
-            self.assertIsNotNone(children[-1].poll())
+            assert result == FailedReview(124, "CodeRabbit timed out; review is unavailable")
+            assert b'"heartbeat"' in b"".join(output)
+            assert json.loads(b"".join(output))["pid"] == children[-1].pid
+            assert children[-1].poll() is not None
 
             interrupted_output = bytearray()
 
             def interrupt(chunk: bytes) -> None:
                 interrupted_output.extend(chunk)
                 if b"\n" in interrupted_output:
-                    self.assertEqual(json.loads(interrupted_output)["pid"], children[-1].pid)
+                    assert json.loads(interrupted_output)["pid"] == children[-1].pid
                     raise KeyboardInterrupt
 
             result = stream_review(python, [str(script)], cwd=root, env=dict(os.environ), output=interrupt, timeout=10)
-            self.assertEqual(result, FailedReview(130, "CodeRabbit review interrupted"))
-            self.assertIsNotNone(children[-1].poll())
+            assert result == FailedReview(130, "CodeRabbit review interrupted")
+            assert children[-1].poll() is not None
 
 
-@unittest.skipIf(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", "disposable Git fixture mutations disabled")
-class TestNativeGitReviewIdentity(unittest.TestCase):
-    def test_release_review_worktree_excludes_only_the_verified_payload(self) -> None:
-        area = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+@pytest.mark.skipif(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", reason="disposable Git fixture mutations disabled")
+class TestNativeGitReviewIdentity:
+    def test_release_review_worktree_excludes_only_the_verified_payload(self, resources) -> None:
+        area = Path(resources.enter_context(tempfile.TemporaryDirectory())).resolve()
         root, scoped = area / "release", area / "review"
         root.mkdir()
         environment = fixture_git_environment()
@@ -911,16 +907,16 @@ class TestNativeGitReviewIdentity(unittest.TestCase):
         git(scoped, "--literal-pathspecs", "restore", "--source=HEAD", "--staged", "--worktree", "--", raw)
         git(scoped, "diff", "--cached", "--quiet", prepared, "--", ".", f":(top,exclude,literal){raw}")
         git(scoped, "--literal-pathspecs", "diff", "--cached", "--quiet", "main", "--", raw)
-        self.assertEqual(git(scoped, "diff", "--name-only", "-z", "main"), sibling.encode() + b"\0")
-        self.assertFalse((scoped / raw).exists())
-        self.assertEqual((root / raw).read_bytes(), payload)
+        assert git(scoped, "diff", "--name-only", "-z", "main") == sibling.encode() + b"\0"
+        assert not (scoped / raw).exists()
+        assert (root / raw).read_bytes() == payload
         parser = AgentEvents()
         parser.feed(event({**COMPLETE, "reviewedFiles": [], "unreviewedFileCount": 1, "unreviewedFiles": [{"filename": sibling, "reason": "diff_too_large"}]}))
         with contextlib.redirect_stdout(io.StringIO()) as output, contextlib.redirect_stderr(io.StringIO()):
             incomplete = parser.finish(1)
             assert isinstance(incomplete, IncompleteReview)
-            self.assertEqual(review.report(incomplete), 1)
-        self.assertEqual(json.loads(output.getvalue())["unreviewed_files"], [{"path": sibling, "reason": "diff_too_large"}])
+            assert review.report(incomplete) == 1
+        assert json.loads(output.getvalue())["unreviewed_files"] == [{"path": sibling, "reason": "diff_too_large"}]
 
     def test_staged_file_directory_replacements(self) -> None:
         with tempfile.TemporaryDirectory(prefix="native replacements café ") as directory:
@@ -949,13 +945,13 @@ class TestNativeGitReviewIdentity(unittest.TestCase):
             index = root / ".git/index"
             staged_index = index.read_bytes()
             observed = _review_identity.capture(root, "main", instructions, provider="fixture", env=environment)
-            self.assertEqual(observed.selected_paths, 6)  # Four current paths plus two HEAD-only deletions.
+            assert observed.selected_paths == 6  # Four current paths plus two HEAD-only deletions.
             first.write_bytes(b"changed first replacement\n")
             changed = _review_identity.capture(root, "main", instructions, provider="fixture", env=environment)
-            self.assertNotEqual(observed.digest, changed.digest)
+            assert observed.digest != changed.digest
             second.write_bytes(b"changed second replacement\n")
-            self.assertNotEqual(changed.digest, _review_identity.capture(root, "main", instructions, provider="fixture", env=environment).digest)
-            self.assertEqual(index.read_bytes(), staged_index)
+            assert changed.digest != _review_identity.capture(root, "main", instructions, provider="fixture", env=environment).digest
+            assert index.read_bytes() == staged_index
 
     def test_real_git_selection_index_and_worktree_bytes(self) -> None:
         with tempfile.TemporaryDirectory(prefix="native review café ") as directory:
@@ -973,21 +969,17 @@ class TestNativeGitReviewIdentity(unittest.TestCase):
             index = root / ".git" / "index"
             original_index = index.read_bytes()
             first = _review_identity.capture(root, "main", instructions, provider="fixture", env=environment)
-            self.assertEqual(index.read_bytes(), original_index)
+            assert index.read_bytes() == original_index
             (root / "café file.txt").write_bytes(b"changed unstaged\r\n")
             dirty = _review_identity.capture(root, "main", instructions, provider="fixture", env=environment)
-            self.assertNotEqual(first.digest, dirty.digest)
-            self.assertEqual(index.read_bytes(), original_index)
+            assert first.digest != dirty.digest
+            assert index.read_bytes() == original_index
             process.run_git_bytes(["-c", "core.autocrlf=false", "add", "."], cwd=root, env=environment)
             staged_index = index.read_bytes()
             staged = _review_identity.capture(root, "main", instructions, provider="fixture", env=environment)
-            self.assertNotEqual(staged.digest, dirty.digest)
-            self.assertEqual(index.read_bytes(), staged_index)
+            assert staged.digest != dirty.digest
+            assert index.read_bytes() == staged_index
             (root / "untracked café.txt").write_bytes(b"new\0bytes\n")
             untracked = _review_identity.capture(root, "main", instructions, provider="fixture", env=environment)
-            self.assertNotEqual(untracked.digest, staged.digest)
-            self.assertEqual(index.read_bytes(), staged_index)
-
-
-if __name__ == "__main__":
-    unittest.main()
+            assert untracked.digest != staged.digest
+            assert index.read_bytes() == staged_index

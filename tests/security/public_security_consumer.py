@@ -7,10 +7,11 @@ import os
 import subprocess
 import tempfile
 import tomllib
-import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
+
+import pytest
 
 from research_repo_tools import config, python_baseline, security, semgrep_scan
 from research_repo_tools.cli import main
@@ -18,7 +19,7 @@ from research_repo_tools.semgrep_docs import rust_blocks
 from research_repo_tools.toolchain_config import load
 
 
-class TestSharedCapabilities(unittest.TestCase):
+class TestSharedCapabilities:
     @staticmethod
     def _fixture_history(args, **kwargs):
         if "config" in args:
@@ -45,32 +46,32 @@ class TestSharedCapabilities(unittest.TestCase):
                 patch.object(security, "_binary", side_effect=AssertionError("report summary invoked a scanner")),
                 redirect_stdout(io.StringIO()) as stdout,
             ):
-                self.assertEqual(main(arguments), 0)
-                self.assertIn('history "logs/run café.json":9:5-9:8 "fixture-rule" at commit ' + "a" * 40, stdout.getvalue())
-                self.assertIn('working "logs/current.json":9:3-9:6 "fixture-rule"', stdout.getvalue())
-                self.assertIn('working "logs/windows.json":9:4-9:7 "fixture-rule"', stdout.getvalue())
-                self.assertNotIn("research-secret-scan-", stdout.getvalue())
-                self.assertNotIn("_SECRET", stdout.getvalue())
+                assert main(arguments) == 0
+                assert 'history "logs/run café.json":9:5-9:8 "fixture-rule" at commit ' + "a" * 40 in stdout.getvalue()
+                assert 'working "logs/current.json":9:3-9:6 "fixture-rule"' in stdout.getvalue()
+                assert 'working "logs/windows.json":9:4-9:7 "fixture-rule"' in stdout.getvalue()
+                assert "research-secret-scan-" not in stdout.getvalue()
+                assert "_SECRET" not in stdout.getvalue()
                 working.write_bytes(json.dumps([{**current, "Secret": "UNREDACTED_SECRET"}]).encode())
                 with redirect_stdout(io.StringIO()) as failed, redirect_stderr(io.StringIO()) as errors:
-                    self.assertEqual(main(arguments), 1)
-                self.assertEqual(failed.getvalue(), "")
-                self.assertIn("unredacted secret", errors.getvalue())
-                self.assertNotIn("_SECRET", errors.getvalue())
+                    assert main(arguments) == 1
+                assert failed.getvalue() == ""
+                assert "unredacted secret" in errors.getvalue()
+                assert "_SECRET" not in errors.getvalue()
                 valid = json.dumps([{**current, "MATCH_SECRET": 1}]).encode()
                 working.write_bytes(valid)
-                self.assertEqual(main(arguments), 0)
+                assert main(arguments) == 0
                 working.write_bytes(valid.replace(b'"MATCH_SECRET": 1', b'"MATCH_SECRET": 2, "MATCH_SECRET": 1'))
                 with redirect_stdout(io.StringIO()) as failed, redirect_stderr(io.StringIO()) as errors:
-                    self.assertEqual(main(arguments), 1)
-                self.assertEqual(failed.getvalue(), "")
-                self.assertIn(working.name, errors.getvalue())
-                self.assertNotIn("MATCH_SECRET", errors.getvalue())
+                    assert main(arguments) == 1
+                assert failed.getvalue() == ""
+                assert working.name in errors.getvalue()
+                assert "MATCH_SECRET" not in errors.getvalue()
                 working.unlink()
                 with redirect_stdout(io.StringIO()) as failed, redirect_stderr(io.StringIO()) as errors:
-                    self.assertEqual(main(arguments), 1)
-                self.assertEqual(failed.getvalue(), "")
-                self.assertIn(working.name, errors.getvalue())
+                    assert main(arguments) == 1
+                assert failed.getvalue() == ""
+                assert working.name in errors.getvalue()
 
     @staticmethod
     def secret_finding(commit, path, column, rule="fixture-rule"):
@@ -106,32 +107,32 @@ class TestSharedCapabilities(unittest.TestCase):
 
             def git(args, *, cwd, env, check=True):
                 nonlocal history, captured_refs
-                self.assertNotIn("GIT_DIR", env)
-                self.assertNotIn("GIT_WORK_TREE", env)
+                assert "GIT_DIR" not in env
+                assert "GIT_WORK_TREE" not in env
                 if "config" in args:
-                    self.assertFalse(check)
+                    assert not check
                     return subprocess.CompletedProcess(args, 1, b"", b"")
                 if "--is-shallow-repository" in args:
-                    self.assertEqual(cwd, root)
+                    assert cwd == root
                     output = b"false\n"
                 elif args == ["--no-pager", "rev-parse", "--git-path", "info/attributes"]:
-                    self.assertEqual(cwd, root)
+                    assert cwd == root
                     output = b".git/info/attributes\n"
                 elif "show-ref" in args:
-                    self.assertIn(cwd, (root, history))
+                    assert cwd in (root, history)
                     output = refs if cwd == root else captured_refs
                 elif "rev-list" in args:
-                    self.assertIn(cwd, (root, history))
+                    assert cwd in (root, history)
                     output = b"a" * 40 + b"\n"
                 elif "clone" in args:
-                    self.assertEqual(cwd, root)
-                    self.assertIn("--mirror", args)
-                    self.assertEqual(Path(args[-2]), root)
+                    assert cwd == root
+                    assert "--mirror" in args
+                    assert Path(args[-2]) == root
                     history, captured_refs = Path(args[-1]), refs
                     output = b""
                 else:
-                    self.assertEqual(cwd, root)
-                    self.assertEqual(args, ["--no-pager", "rev-parse", "--verify", "HEAD"])
+                    assert cwd == root
+                    assert args == ["--no-pager", "rev-parse", "--verify", "HEAD"]
                     output = b"a" * 40 + b"\n"
                 return subprocess.CompletedProcess(args, 0, output, b"")
 
@@ -144,27 +145,27 @@ class TestSharedCapabilities(unittest.TestCase):
                 extension = document["Extend"] if is_candidate else document["extend"]
                 retained_leaf = None
                 if extension.get("useDefault"):
-                    self.assertTrue(create_baseline)
+                    assert create_baseline
                     baseline.write_bytes(b"[extend]\nuseDefault = true\n")
                 else:
                     parent = Path(extension["Path"] if is_candidate else extension["path"])
                     retained_leaf = Path(tomllib.loads(parent.read_text(encoding="utf-8"))["extend"]["path"])
-                    self.assertTrue(parent.is_absolute() and retained_leaf.is_absolute())
-                    self.assertNotEqual(retained_leaf, leaf)
-                    self.assertEqual(retained_leaf.read_bytes(), leaf_bytes)
+                    assert parent.is_absolute() and retained_leaf.is_absolute()
+                    assert retained_leaf != leaf
+                    assert retained_leaf.read_bytes() == leaf_bytes
                 calls.append((mode, target, is_candidate, retained_leaf))
-                self.assertIn("--exit-code=3", args)
-                self.assertIn("--redact=100", args)
-                self.assertNotIn("--timeout=300", args)
-                self.assertEqual(kwargs["timeout"], 300)
-                self.assertEqual(kwargs["env"], {"FIXTURE": "1"})
+                assert "--exit-code=3" in args
+                assert "--redact=100" in args
+                assert "--timeout=300" not in args
+                assert kwargs["timeout"] == 300
+                assert kwargs["env"] == {"FIXTURE": "1"}
                 if mode == "dir":
-                    self.assertEqual(args[1], ".")
-                    self.assertEqual((target / source.name).read_bytes(), b"retained fixture\r\n")
+                    assert args[1] == "."
+                    assert (target / source.name).read_bytes() == b"retained fixture\r\n"
                     path, commit = source.name, ""
                 else:
-                    self.assertEqual(target, history)
-                    self.assertEqual(Path(args[1]), history)
+                    assert target == history
+                    assert Path(args[1]) == history
                     path, commit = source.name, "a" * 40
                 records = [self.secret_finding(commit, path, 7)]
                 if not is_candidate:
@@ -197,82 +198,82 @@ class TestSharedCapabilities(unittest.TestCase):
                 change_extension = False
                 create_baseline = False
                 with redirect_stdout(io.StringIO()) as stdout:
-                    self.assertEqual(main(arguments), 0)
+                    assert main(arguments) == 0
                 output = stdout.getvalue()
-                self.assertEqual(inventory.call_count, 1)
-                self.assertEqual(inventory.call_args.args, (root,))
-                self.assertEqual(inventory.call_args.kwargs["exclude"], ("**/*.bin",))
-                self.assertNotIn("GIT_DIR", inventory.call_args.kwargs["env"])
-                self.assertEqual([(mode, proposed) for mode, _, proposed, _ in calls], [("git", False), ("dir", False), ("git", True), ("dir", True)])
-                self.assertEqual(calls[1][1], calls[3][1])
-                self.assertEqual(len({retained for _, _, _, retained in calls}), 1)
-                self.assertIn('Suppressed: 2 finding(s)\n  history "run café.json":9:2', output)
-                self.assertIn('Introduced: 2 finding(s)\n  history "run café.json":9:9', output)
-                self.assertIn('Matching locations: 2 finding(s)\n  history "run café.json":9:7', output)
-                self.assertIn("Review matching rule IDs and locations whenever a detection rule changes.", output)
-                self.assertNotIn("_SECRET", output)
-                self.assertNotIn(str(calls[1][1]), output)
-                self.assertEqual(candidate.read_bytes(), candidate_bytes)
-                self.assertFalse((root / "target").exists())
+                assert inventory.call_count == 1
+                assert inventory.call_args.args == (root,)
+                assert inventory.call_args.kwargs["exclude"] == ("**/*.bin",)
+                assert "GIT_DIR" not in inventory.call_args.kwargs["env"]
+                assert [(mode, proposed) for mode, _, proposed, _ in calls] == [("git", False), ("dir", False), ("git", True), ("dir", True)]
+                assert calls[1][1] == calls[3][1]
+                assert len({retained for _, _, _, retained in calls}) == 1
+                assert 'Suppressed: 2 finding(s)\n  history "run café.json":9:2' in output
+                assert 'Introduced: 2 finding(s)\n  history "run café.json":9:9' in output
+                assert 'Matching locations: 2 finding(s)\n  history "run café.json":9:7' in output
+                assert "Review matching rule IDs and locations whenever a detection rule changes." in output
+                assert "_SECRET" not in output
+                assert str(calls[1][1]) not in output
+                assert candidate.read_bytes() == candidate_bytes
+                assert not (root / "target").exists()
 
                 exit_code = 1
                 with redirect_stdout(io.StringIO()) as failed, redirect_stderr(io.StringIO()) as errors:
-                    self.assertEqual(main(arguments), 1)
-                self.assertEqual(failed.getvalue(), "")
-                self.assertIn("history scan failed during policy comparison", errors.getvalue())
-                self.assertNotIn("_SECRET", errors.getvalue())
+                    assert main(arguments) == 1
+                assert failed.getvalue() == ""
+                assert "history scan failed during policy comparison" in errors.getvalue()
+                assert "_SECRET" not in errors.getvalue()
 
                 exit_code = 3
                 move_ref = True
                 source.write_bytes(b"retained fixture\r\n")
                 with redirect_stdout(io.StringIO()) as failed, redirect_stderr(io.StringIO()) as errors:
-                    self.assertEqual(main([*arguments, "--baseline", str(baseline)]), 1)
-                self.assertEqual(failed.getvalue(), "")
-                self.assertIn("Git refs changed during Gitleaks scanning", errors.getvalue())
+                    assert main([*arguments, "--baseline", str(baseline)]) == 1
+                assert failed.getvalue() == ""
+                assert "Git refs changed during Gitleaks scanning" in errors.getvalue()
 
                 move_ref = False
                 change_extension = True
                 source.write_bytes(b"retained fixture\r\n")
                 with redirect_stdout(io.StringIO()) as failed, redirect_stderr(io.StringIO()) as errors:
-                    self.assertEqual(main(arguments), 1)
-                self.assertEqual(failed.getvalue(), "")
-                self.assertIn("Gitleaks configuration changed during policy comparison", errors.getvalue())
-                self.assertIn(leaf.name, errors.getvalue())
-                self.assertNotIn("# changed inherited policy", errors.getvalue())
+                    assert main(arguments) == 1
+                assert failed.getvalue() == ""
+                assert "Gitleaks configuration changed during policy comparison" in errors.getvalue()
+                assert leaf.name in errors.getvalue()
+                assert "# changed inherited policy" not in errors.getvalue()
 
                 leaf.write_bytes(b"[invalid")
                 with redirect_stderr(io.StringIO()) as errors:
-                    self.assertEqual(main(arguments), 1)
-                self.assertIn(leaf.name, errors.getvalue())
-                self.assertNotIn("[invalid", errors.getvalue())
+                    assert main(arguments) == 1
+                assert leaf.name in errors.getvalue()
+                assert "[invalid" not in errors.getvalue()
                 leaf.write_bytes(leaf_bytes)
                 candidate.write_bytes(b'"extend.path" = "policy inputs/parent.toml"\n')
                 with redirect_stderr(io.StringIO()) as errors:
-                    self.assertEqual(main(arguments), 1)
-                self.assertIn(candidate.name, errors.getvalue())
-                self.assertIn("[extend] table", errors.getvalue())
+                    assert main(arguments) == 1
+                assert candidate.name in errors.getvalue()
+                assert "[extend] table" in errors.getvalue()
                 missing = "missing candidate.toml"
                 with redirect_stderr(io.StringIO()) as errors:
-                    self.assertEqual(main(["--root", str(root), "security", "check-exceptions", missing]), 1)
-                self.assertIn(missing, errors.getvalue())
+                    assert main(["--root", str(root), "security", "check-exceptions", missing]) == 1
+                assert missing in errors.getvalue()
                 candidate.write_bytes(candidate_bytes)
                 baseline.unlink()
                 baseline.mkdir()
                 with redirect_stderr(io.StringIO()) as errors:
-                    self.assertEqual(main(arguments), 1)
-                self.assertIn(baseline.name, errors.getvalue())
-                self.assertIn("regular file", errors.getvalue())
+                    assert main(arguments) == 1
+                assert baseline.name in errors.getvalue()
+                assert "regular file" in errors.getvalue()
                 baseline.rmdir()
                 change_extension = False
                 create_baseline = True
                 source.write_bytes(b"retained fixture\r\n")
                 with redirect_stdout(io.StringIO()) as failed, redirect_stderr(io.StringIO()) as errors:
-                    self.assertEqual(main(arguments), 1)
-                self.assertEqual(failed.getvalue(), "")
-                self.assertIn("Gitleaks configuration changed during policy comparison", errors.getvalue())
-                self.assertIn(baseline.name, errors.getvalue())
+                    assert main(arguments) == 1
+                assert failed.getvalue() == ""
+                assert "Gitleaks configuration changed during policy comparison" in errors.getvalue()
+                assert baseline.name in errors.getvalue()
 
-    def test_gitleaks_preflight_failure_and_partial_scan_invalidate_old_reports(self):
+    def test_gitleaks_preflight_failure_and_partial_scan_invalidate_old_reports(self, subtests):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             (root / "source.txt").write_bytes(b"fixture\n")
@@ -284,7 +285,7 @@ class TestSharedCapabilities(unittest.TestCase):
             notes.write_bytes(b"unrelated report\n")
 
             def native(binary, args, **kwargs):
-                self.assertIn("--exit-code=3", args)
+                assert "--exit-code=3" in args
                 fmt = args[args.index("--report-format") + 1]
                 result = [] if fmt == "json" else {"version": "2.1.0", "runs": [{"tool": {}, "results": []}]}
                 if fmt == "json" and native_status == 3:
@@ -299,29 +300,29 @@ class TestSharedCapabilities(unittest.TestCase):
                 patch.object(security, "run_command_bytes", side_effect=native) as run,
             ):
                 for failure in ("invalid policy", "partial scan", "invalid history identity"):
-                    with self.subTest(failure=failure), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors:
+                    with subtests.test(failure=failure), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors:
                         native_status = 0
-                        self.assertEqual(security.scan_secrets(settings, output=output.name), 0)
-                        self.assertIsNone(security.show_secret_findings(settings, reports=output.name))
+                        assert security.scan_secrets(settings, output=output.name) == 0
+                        assert security.show_secret_findings(settings, reports=output.name) is None
                         run.reset_mock()
                         if failure == "invalid policy":
                             policy.write_bytes(b"[invalid")
-                            with self.assertRaisesRegex(ValueError, "valid UTF-8 TOML"):
+                            with pytest.raises(ValueError, match="valid UTF-8 TOML"):
                                 security.scan_secrets(settings, output=output.name)
                             run.assert_not_called()
                             policy.unlink()
                         elif failure == "partial scan":
                             native_status = 1
-                            self.assertEqual(security.scan_secrets(settings, output=output.name), 2)
-                            self.assertIn("scan did not complete", errors.getvalue())
+                            assert security.scan_secrets(settings, output=output.name) == 2
+                            assert "scan did not complete" in errors.getvalue()
                         else:
                             native_status = 3
-                            self.assertEqual(security.scan_secrets(settings, output=output.name), 2)
-                            self.assertIn("incomplete", errors.getvalue())
+                            assert security.scan_secrets(settings, output=output.name) == 2
+                            assert "incomplete" in errors.getvalue()
                         expected = {notes} if native_status != 3 else {notes, output / "gitleaks-working.json"}
-                        self.assertEqual(set(output.iterdir()), expected)
-                        self.assertNotIn("RAW_SECRET", errors.getvalue())
-                        with self.assertRaisesRegex(ValueError, "gitleaks-history.json"):
+                        assert set(output.iterdir()) == expected
+                        assert "RAW_SECRET" not in errors.getvalue()
+                        with pytest.raises(ValueError, match="gitleaks-history.json"):
                             security.show_secret_findings(settings, reports=output.name)
 
     def test_gitleaks_findings_do_not_mask_a_later_native_timeout(self):
@@ -334,8 +335,8 @@ class TestSharedCapabilities(unittest.TestCase):
                 history = args[0] == "git"
                 fmt = args[args.index("--report-format") + 1]
                 if history and fmt == "sarif":
-                    self.assertEqual(kwargs["timeout"], 300)
-                    self.assertNotIn("--timeout=300", args)
+                    assert kwargs["timeout"] == 300
+                    assert "--timeout=300" not in args
                     raise subprocess.TimeoutExpired(binary, kwargs["timeout"])
                 result = [self.secret_finding("a" * 40, "source.txt", 1)] if history else []
                 if fmt == "sarif":
@@ -351,14 +352,16 @@ class TestSharedCapabilities(unittest.TestCase):
                 redirect_stdout(io.StringIO()) as stdout,
                 redirect_stderr(io.StringIO()) as errors,
             ):
-                self.assertEqual(security.scan_secrets(settings), 124)
-                self.assertIn("Gitleaks (history): 1 finding(s)", stdout.getvalue())
-                self.assertIn("scan timed out", errors.getvalue())
-            self.assertEqual(
-                {path.name for path in (root / "target" / "security").iterdir()}, {"gitleaks-history.json", "gitleaks-working.json", "gitleaks-working.sarif"}
-            )
+                assert security.scan_secrets(settings) == 124
+                assert "Gitleaks (history): 1 finding(s)" in stdout.getvalue()
+                assert "scan timed out" in errors.getvalue()
+            assert {path.name for path in (root / "target" / "security").iterdir()} == {
+                "gitleaks-history.json",
+                "gitleaks-working.json",
+                "gitleaks-working.sarif",
+            }
 
-    def test_cli_findings_are_actionable_once_per_scan_and_never_echo_matches(self):
+    def test_cli_findings_are_actionable_once_per_scan_and_never_echo_matches(self, subtests):
         for scanner in ("osv", "secrets", "semgrep"):
             for behavior, expected in (
                 ("findings", 1),
@@ -369,7 +372,7 @@ class TestSharedCapabilities(unittest.TestCase):
                 ("missing-json", 23),
                 ("timeout", 124),
             ):
-                with self.subTest(scanner=scanner, behavior=behavior), tempfile.TemporaryDirectory(prefix="scan café ") as directory:
+                with subtests.test(scanner=scanner, behavior=behavior), tempfile.TemporaryDirectory(prefix="scan café ") as directory:
                     if scanner == "secrets" and behavior == "malformed":
                         expected = 2
                     root = Path(directory).resolve()
@@ -499,47 +502,47 @@ class TestSharedCapabilities(unittest.TestCase):
                             if scanner == "semgrep"
                             else ["security", scanner, *(["uv.lock"] if scanner == "osv" else [])]
                         )
-                        self.assertEqual(main(["--root", str(root), *command]), expected)
+                        assert main(["--root", str(root), *command]) == expected
                     output = stdout.getvalue() + stderr.getvalue()
-                    self.assertNotIn("_SECRET", output)
+                    assert "_SECRET" not in output
                     if fallback and scanner == "semgrep":
-                        self.assertIn("no report published", output)
-                        self.assertEqual(list((root / "target").rglob("*.sarif")), [])
+                        assert "no report published" in output
+                        assert list((root / "target").rglob("*.sarif")) == []
                     elif found:
-                        self.assertIn("1 finding(s)", output)
-                        self.assertIn("exit 1", output)
-                        self.assertNotIn("exit 0", output)
-                        self.assertIn(".sarif", output)
+                        assert "1 finding(s)" in output
+                        assert "exit 1" in output
+                        assert "exit 0" not in output
+                        assert ".sarif" in output
                         if fallback:
-                            self.assertIn("exit 23", output)
-                            self.assertEqual(list((root / "target").rglob("*.json")), [])
-                            self.assertEqual(len(list((root / "target").rglob("*.sarif"))), 2 if scanner == "secrets" else 1)
+                            assert "exit 23" in output
+                            assert list((root / "target").rglob("*.json")) == []
+                            assert len(list((root / "target").rglob("*.sarif"))) == (2 if scanner == "secrets" else 1)
                         else:
-                            self.assertIn(".json", output)
+                            assert ".json" in output
                         if scanner == "osv" and not fallback:
-                            self.assertIn("uv.lock", output)
-                            self.assertIn("fixture", output)
-                            self.assertIn("1.2.3", output)
-                            self.assertEqual(output.count("FAKE-VULN"), 1)
+                            assert "uv.lock" in output
+                            assert "fixture" in output
+                            assert "1.2.3" in output
+                            assert output.count("FAKE-VULN") == 1
                         else:
-                            self.assertIn("source café.py", output)
-                            self.assertIn(":7", output)
-                            self.assertEqual(output.count("FAKE-RULE"), 2 if scanner == "secrets" else 1)
+                            assert "source café.py" in output
+                            assert ":7" in output
+                            assert output.count("FAKE-RULE") == (2 if scanner == "secrets" else 1)
                             if scanner == "secrets":
-                                self.assertIn("Gitleaks (history)", output)
-                                self.assertIn("Gitleaks (working tree)", output)
+                                assert "Gitleaks (history)" in output
+                                assert "Gitleaks (working tree)" in output
                     elif scanner == "secrets" and behavior == "error":
-                        self.assertIn("exit 23); no report published", output)
-                        self.assertEqual(list((root / "target").rglob("gitleaks-*")), [])
+                        assert "exit 23); no report published" in output
+                        assert list((root / "target").rglob("gitleaks-*")) == []
                     elif behavior in {"clean", "error"}:
-                        self.assertIn("0 finding(s)", output)
-                        self.assertIn(f"exit {expected}", output)
+                        assert "0 finding(s)" in output
+                        assert f"exit {expected}" in output
                     elif behavior == "timeout":
-                        self.assertIn("timed out", output)
+                        assert "timed out" in output
                     else:
-                        self.assertIn("no report published", output)
+                        assert "no report published" in output
 
-    def test_report_directories_reject_links_before_mutation(self):
+    def test_report_directories_reject_links_before_mutation(self, subtests):
         with tempfile.TemporaryDirectory(prefix="report links ") as directory:
             root = Path(directory).resolve()
             (root / "uv.lock").write_bytes(b"version = 1\n")
@@ -554,15 +557,15 @@ class TestSharedCapabilities(unittest.TestCase):
             alias = root / "output link"
             if os.name == "nt":
                 subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(alias), str(external)], capture_output=True, check=True)
-                self.assertTrue(alias.is_junction())
+                assert alias.is_junction()
             else:
                 alias.symlink_to(external, target_is_directory=True)
-                self.assertTrue(alias.is_symlink())
-            self.assertEqual(alias.resolve(), external)
+                assert alias.is_symlink()
+            assert alias.resolve() == external
             settings = config.parse({"semgrep": {"config": "rules.yml"}}, root=root)
             for scanner in ("osv", "secrets", "semgrep"):
                 for suffix in ("", "nested", "new/child"):
-                    with self.subTest(scanner=scanner, suffix=suffix):
+                    with subtests.test(scanner=scanner, suffix=suffix):
                         output = str(alias / suffix)
                         with (
                             patch.object(security, "security_inventory", return_value=("uv.lock",)),
@@ -571,7 +574,7 @@ class TestSharedCapabilities(unittest.TestCase):
                             patch.object(semgrep_scan.semgrep_tool, "setup", return_value=root / "semgrep"),
                             patch.object(security, "run_command_bytes", return_value=subprocess.CompletedProcess([], 0, b"", b"")) as run,
                         ):
-                            with self.assertRaisesRegex(ValueError, "report directory.*(?:symlink|junction)"):
+                            with pytest.raises(ValueError, match="report directory.*(?:symlink|junction)"):
                                 if scanner == "osv":
                                     security.scan_osv(settings, ("uv.lock",), output=output)
                                 elif scanner == "secrets":
@@ -579,16 +582,16 @@ class TestSharedCapabilities(unittest.TestCase):
                                 else:
                                     semgrep_scan.scan(settings, include=("*.py",), output=output)
                             run.assert_not_called()
-                        self.assertFalse((external / "new").exists())
-                        self.assertEqual(original, {path.relative_to(external): path.read_bytes() for path in external.rglob("*") if path.is_file()})
+                        assert not (external / "new").exists()
+                        assert original == {path.relative_to(external): path.read_bytes() for path in external.rglob("*") if path.is_file()}
 
-    def test_numbered_reports_are_removed_before_scanning(self):
-        self._assert_numbered_reports_removed(linked=False)
+    def test_numbered_reports_are_removed_before_scanning(self, subtests):
+        self._assert_numbered_reports_removed(subtests, linked=False)
 
-    def test_numbered_report_symlinks_are_removed_without_following_targets(self):
-        self._assert_numbered_reports_removed(linked=True)
+    def test_numbered_report_symlinks_are_removed_without_following_targets(self, subtests):
+        self._assert_numbered_reports_removed(subtests, linked=True)
 
-    def _assert_numbered_reports_removed(self, *, linked):
+    def _assert_numbered_reports_removed(self, subtests, *, linked):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             (root / "uv.lock").write_bytes(b"version = 1\n")
@@ -598,7 +601,7 @@ class TestSharedCapabilities(unittest.TestCase):
             external.write_bytes(b"external report\n")
             settings = config.parse({"semgrep": {"config": "rules.yml"}}, root=root)
             for scanner, prefix in (("osv", "osv-"), ("semgrep", "")):
-                with self.subTest(scanner=scanner):
+                with subtests.test(scanner=scanner):
                     output = root / scanner
                     output.mkdir()
                     stale = [output / f"{prefix}{index}.{fmt}" for index in (0, 1, 12) for fmt in ("json", "sarif")]
@@ -610,10 +613,10 @@ class TestSharedCapabilities(unittest.TestCase):
                                 path.symlink_to(external if index % 2 else root / "absent.json")
                             except OSError as error:
                                 if getattr(error, "winerror", None) == 1314:
-                                    self.skipTest("native symlink fixtures require Windows symlink privileges")
+                                    pytest.skip("native symlink fixtures require Windows symlink privileges")
                                 raise
-                            self.assertTrue(path.is_symlink())
-                            self.assertEqual(path.exists(), bool(index % 2))
+                            assert path.is_symlink()
+                            assert path.exists() == bool(index % 2)
                         else:
                             path.write_bytes(b"previous report\n")
                     for path in preserved:
@@ -624,10 +627,10 @@ class TestSharedCapabilities(unittest.TestCase):
 
                     def native(_binary, _args, **_kwargs):
                         if scanner == "osv":
-                            self.assertTrue(all(not path.exists() and not path.is_symlink() for path in stale))
+                            assert all(not path.exists() and not path.is_symlink() for path in stale)
                         else:
-                            self.assertTrue(all(path.exists() or path.is_symlink() for path in stale))
-                        self.assertTrue(all(path.read_bytes() == b"previous report\n" for path in preserved))
+                            assert all(path.exists() or path.is_symlink() for path in stale)
+                        assert all(path.read_bytes() == b"previous report\n" for path in preserved)
                         # A failed native scan must not leave reports from a larger inventory.
                         return subprocess.CompletedProcess([], 19, b"", b"")
 
@@ -643,18 +646,18 @@ class TestSharedCapabilities(unittest.TestCase):
                             if prefix
                             else semgrep_scan.scan(settings, include=("*.py",), output=scanner)
                         )
-                    self.assertEqual(status, 19)
-                    self.assertEqual(run.call_count, 2 if scanner == "osv" else 1)
+                    assert status == 19
+                    assert run.call_count == (2 if scanner == "osv" else 1)
                     if scanner == "osv":
-                        self.assertEqual((nested / f"{prefix}12.json").read_bytes(), b"nested report\n")
+                        assert (nested / f"{prefix}12.json").read_bytes() == b"nested report\n"
                     else:
-                        self.assertEqual(list(output.iterdir()), [])
-                    self.assertEqual(external.read_bytes(), b"external report\n")
+                        assert list(output.iterdir()) == []
+                    assert external.read_bytes() == b"external report\n"
 
     def test_installed_baseline_authority_and_nonmutating_drift(self):
         authority = python_baseline.baseline()
-        self.assertEqual(authority.requirement, importlib.metadata.metadata("research-repo-tools")["Requires-Python"])
-        self.assertEqual(authority.package_version, importlib.metadata.version("research-repo-tools"))
+        assert authority.requirement == importlib.metadata.metadata("research-repo-tools")["Requires-Python"]
+        assert authority.package_version == importlib.metadata.version("research-repo-tools")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             manifest = (
@@ -665,14 +668,14 @@ class TestSharedCapabilities(unittest.TestCase):
             )
             (root / "pyproject.toml").write_text(manifest, encoding="utf-8", newline="\n")
             (root / ".python-version").write_bytes(authority.selected.encode() + b"\r\n")
-            self.assertEqual(python_baseline.drift(root), ())
+            assert python_baseline.drift(root) == ()
             tools = load(config.load(root=root))
-            self.assertEqual([tool.name for tool in tools.binaries], ["gitleaks", "osv-scanner"])
+            assert [tool.name for tool in tools.binaries] == ["gitleaks", "osv-scanner"]
             (root / ".python-version").write_bytes(b"3.13\r\n")
             before = {path.name: path.read_bytes() for path in root.iterdir()}
-            with self.assertRaisesRegex(ValueError, "shared Python drift"):
+            with pytest.raises(ValueError, match="shared Python drift"):
                 load(config.load(root=root))
-            self.assertEqual(before, {path.name: path.read_bytes() for path in root.iterdir()})
+            assert before == {path.name: path.read_bytes() for path in root.iterdir()}
 
     def test_lockfile_coverage_and_native_status(self):
         with tempfile.TemporaryDirectory(prefix="consumer with spaces ") as directory:
@@ -682,7 +685,7 @@ class TestSharedCapabilities(unittest.TestCase):
 
             def native(binary, args, **kwargs):
                 args_seen.append(args)
-                self.assertEqual(args[args.index("--lockfile") + 1], ":" + str(root / "uv.lock"))
+                assert args[args.index("--lockfile") + 1] == ":" + str(root / "uv.lock")
                 value = (
                     {"results": [{"source": {"path": str(root / "uv.lock")}, "packages": [{"package": {"name": "example"}}]}]}
                     if args[args.index("--format") + 1] == "json"
@@ -696,17 +699,17 @@ class TestSharedCapabilities(unittest.TestCase):
                 patch.object(security, "_binary", return_value=(Path("osv-scanner"), {})),
                 patch.object(security, "run_command_bytes", side_effect=native),
             ):
-                self.assertEqual(security.scan_osv(config.parse({}, root=root), ("uv.lock",)), 19)
-            self.assertEqual(len(args_seen), 2)
-            self.assertEqual(len(list((root / "target/security").iterdir())), 2)
+                assert security.scan_osv(config.parse({}, root=root), ("uv.lock",)) == 19
+            assert len(args_seen) == 2
+            assert len(list((root / "target/security").iterdir())) == 2
 
     def test_documentation_bytes_and_original_line_numbers(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "docs.rs"
             original = b"//! Documentation\r\n//! ```rust\r\n//! # let value = 1;\r\n//! assert_eq!(value, 1);\r\n//! ```\r\n"
             path.write_bytes(original)
-            self.assertEqual(rust_blocks(path), ("\n\nlet value = 1;\nassert_eq!(value, 1);\n",))
-            self.assertEqual(path.read_bytes(), original)
+            assert rust_blocks(path) == ("\n\nlet value = 1;\nassert_eq!(value, 1);\n",)
+            assert path.read_bytes() == original
 
     def test_malformed_osv_sarif_invocations_fail_without_publishing(self):
         with tempfile.TemporaryDirectory(prefix="scanner consumer ") as directory:
@@ -729,9 +732,5 @@ class TestSharedCapabilities(unittest.TestCase):
                 patch.object(security, "_binary", return_value=(root / "osv-scanner", {})),
                 patch.object(security, "run_command_bytes", side_effect=native),
             ):
-                self.assertEqual(security.scan_osv(settings, ("uv.lock",)), 1)
-                self.assertFalse((root / "target/security/osv-0.sarif").exists())
-
-
-if __name__ == "__main__":
-    unittest.main()
+                assert security.scan_osv(settings, ("uv.lock",)) == 1
+                assert not (root / "target/security/osv-0.sarif").exists()

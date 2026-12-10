@@ -8,14 +8,14 @@ import subprocess
 import sys
 import tempfile
 import tomllib
-import unittest
 import urllib.error
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import override
 from unittest.mock import patch
+
+import pytest
 
 from research_repo_tools import (
     archives,
@@ -37,7 +37,7 @@ from research_repo_tools.toolchain_clean import apply_clean, plan_clean
 from research_repo_tools.toolchain_config import CargoTool, RustToolchain, Toolchain, load
 
 
-class TestToolchainConsumer(unittest.TestCase):
+class TestToolchainConsumer:
     def test_isolated_release_runtime_filters_before_probe_and_preserves_dispatch(self):
         with tempfile.TemporaryDirectory(prefix="release runtime café ") as directory:
             parent = Path(directory).resolve()
@@ -77,18 +77,18 @@ class TestToolchainConsumer(unittest.TestCase):
 
             def dispatch(args, settings):
                 paths = os.environ["PATH"].split(os.pathsep)
-                self.assertIn(str(legitimate), paths)
-                self.assertTrue(all(Path(entry).is_absolute() and not Path(entry).resolve().is_relative_to(root) for entry in paths))
-                self.assertNotIn("PYTHONPATH", os.environ)
-                self.assertEqual(release_validation._GH_EXECUTABLE.get(), str(gh))
-                self.assertEqual(os.environ["GITHUB_RUN_ID"], "123")
-                self.assertEqual(os.environ["GITHUB_RUN_ATTEMPT"], "2")
-                self.assertEqual(os.environ["GITHUB_OUTPUT"], str(parent / "actions output"))
-                self.assertEqual(settings.root, root)
-                self.assertEqual(args.checkout, checkout)
-                self.assertEqual(args.output, output)
-                self.assertEqual(args.commit, "a" * 40)
-                self.assertEqual(args.configuration, "config with spaces.toml")
+                assert str(legitimate) in paths
+                assert all(Path(entry).is_absolute() and not Path(entry).resolve().is_relative_to(root) for entry in paths)
+                assert "PYTHONPATH" not in os.environ
+                assert release_validation._GH_EXECUTABLE.get() == str(gh)
+                assert os.environ["GITHUB_RUN_ID"] == "123"
+                assert os.environ["GITHUB_RUN_ATTEMPT"] == "2"
+                assert os.environ["GITHUB_OUTPUT"] == str(parent / "actions output")
+                assert settings.root == root
+                assert args.checkout == checkout
+                assert args.output == output
+                assert args.commit == "a" * 40
+                assert args.configuration == "config with spaces.toml"
                 return 19
 
             with (
@@ -98,7 +98,7 @@ class TestToolchainConsumer(unittest.TestCase):
                 patch.object(toolchain, "_probe", wraps=toolchain._probe) as probe,
                 patch.object(release_interfaces, "run", side_effect=dispatch),
             ):
-                self.assertEqual(
+                assert (
                     cli.main(
                         [
                             "--root",
@@ -117,22 +117,22 @@ class TestToolchainConsumer(unittest.TestCase):
                             "--output",
                             str(output),
                         ]
-                    ),
-                    19,
+                    )
+                    == 19
                 )
-                self.assertEqual(Path(probe.call_args.args[0]).resolve(), uv.resolve())
-                self.assertFalse(probe.call_args.kwargs["cwd"].is_relative_to(root))
-                self.assertNotIn("PYTHONPATH", probe.call_args.kwargs["env"])
-                self.assertEqual(os.environ["PATH"], environment["PATH"])
-                self.assertEqual(os.environ["PYTHONPATH"], str(root))
-                self.assertEqual(release_validation._GH_EXECUTABLE.get(), "gh")
+                assert Path(probe.call_args.args[0]).resolve() == uv.resolve()
+                assert not probe.call_args.kwargs["cwd"].is_relative_to(root)
+                assert "PYTHONPATH" not in probe.call_args.kwargs["env"]
+                assert os.environ["PATH"] == environment["PATH"]
+                assert os.environ["PYTHONPATH"] == str(root)
+                assert release_validation._GH_EXECUTABLE.get() == "gh"
                 probe.reset_mock()
                 with (
                     patch.dict(os.environ, {"UV_PYTHON_INSTALL_DIR": str(root / ".venv")}),
-                    self.assertRaisesRegex(ValueError, "UV_PYTHON_INSTALL_DIR must be an absolute managed location outside"),
+                    pytest.raises(ValueError, match="UV_PYTHON_INSTALL_DIR must be an absolute managed location outside"),
                     release_runtime.isolated_release_runtime(config.load(root=root)),
                 ):
-                    self.fail("unsafe runtime must never dispatch")
+                    pytest.fail("unsafe runtime must never dispatch")
                 probe.assert_not_called()
 
     def test_cargo_build_cache_reuses_compilation_without_reusing_installations(self):
@@ -166,19 +166,19 @@ class TestToolchainConsumer(unittest.TestCase):
                     ):
                         runtime.sync()
                     args = install.call_args.args[1]
-                    self.assertIn("--locked", args)
-                    self.assertIn(f"={version}", args)
+                    assert "--locked" in args
+                    assert f"={version}" in args
                     commands.append(args)
             targets = [args[args.index("--target-dir") + 1] for args in commands]
-            self.assertEqual(targets[0], targets[1])
-            self.assertEqual(len(set(targets)), 3)
-            self.assertTrue(all(Path(target).is_relative_to(build_home) for target in targets))
-            self.assertEqual(len({args[args.index("--root") + 1] for args in commands}), 4)
-            self.assertFalse(build_home.exists(), "inspection or command planning created a cache")
+            assert targets[0] == targets[1]
+            assert len(set(targets)) == 3
+            assert all(Path(target).is_relative_to(build_home) for target in targets)
+            assert len({args[args.index("--root") + 1] for args in commands}) == 4
+            assert not build_home.exists(), "inspection or command planning created a cache"
 
     def test_cargo_build_cache_override_requires_an_absolute_path(self):
         with patch.dict(os.environ, {"RESEARCH_REPO_TOOLS_CARGO_BUILD_HOME": "relative-cache"}):
-            with self.assertRaisesRegex(ValueError, "CARGO_BUILD_HOME must be absolute"):
+            with pytest.raises(ValueError, match="CARGO_BUILD_HOME must be absolute"):
                 toolchain.Runtime(Toolchain(Path.cwd(), "0.13.6", "3.15", None, ()))
 
     def test_adoption_plan_snapshots_mutable_inputs(self):
@@ -202,13 +202,13 @@ class TestToolchainConsumer(unittest.TestCase):
             replacements[0][0] = "another.toml"
             inventory.clear()
             groups.clear()
-            self.assertEqual(plan.originals, (("pyproject.toml", b"original\r\n"),))
-            self.assertEqual(plan.replacements, (("pyproject.toml", b"candidate\n"),))
-            self.assertEqual(plan.inventory, ("pyproject.toml",))
-            self.assertEqual(plan.groups, ("notebooks",))
-            self.assertEqual(plan.changed_paths, ("pyproject.toml",))
+            assert plan.originals == (("pyproject.toml", b"original\r\n"),)
+            assert plan.replacements == (("pyproject.toml", b"candidate\n"),)
+            assert plan.inventory == ("pyproject.toml",)
+            assert plan.groups == ("notebooks",)
+            assert plan.changed_paths == ("pyproject.toml",)
 
-    def test_adoption_plan_rejects_uncaptured_or_unsafe_replacements(self):
+    def test_adoption_plan_rejects_uncaptured_or_unsafe_replacements(self, subtests):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             plan = python_adoption.PythonAdoptionPlan(
@@ -232,36 +232,36 @@ class TestToolchainConsumer(unittest.TestCase):
                 {"notebook_group": "notebooks"},
                 {"tools": replace(plan.tools, root=root / "another")},
             ):
-                with self.subTest(updates=updates), self.assertRaises(ValueError):
+                with subtests.test(updates=updates), pytest.raises(ValueError):
                     replace(plan, **updates)
 
     def test_binary_release_rejects_ambiguous_draft_status(self):
         payload = b'{"draft":true,"draft":false,"prerelease":false,"tag_name":"v1.0.0"}'
         with patch.object(prebuilt_tools.urllib.request, "urlopen", return_value=io.BytesIO(payload)):
-            with self.assertRaisesRegex(ValueError, "duplicate"):
+            with pytest.raises(ValueError, match="duplicate"):
                 prebuilt_tools.release_metadata("gitleaks", "latest")
 
-    def test_registry_rejects_ambiguous_or_nonfinite_release_metadata(self):
+    def test_registry_rejects_ambiguous_or_nonfinite_release_metadata(self, subtests):
         for payload in (
             b'{"name":"git-cliff","vers":"3.0.0","yanked":true,"yanked":false}',
             b'{"name":"git-cliff","vers":"3.0.0","yanked":false,"unknown":NaN}',
             b"[" * 2000 + b"0" + b"]" * 2000,
         ):
-            with self.subTest(payload=payload[:80]):
+            with subtests.test(payload=payload[:80]):
                 with patch.object(toolchain_upgrade.urllib.request, "urlopen", return_value=io.BytesIO(payload)):
-                    with self.assertRaises(ValueError):
+                    with pytest.raises(ValueError):
                         toolchain_upgrade.latest_stable("git-cliff")
 
     def test_registry_accepts_unicode_separators_in_future_fields(self):
         payload = '{"name":"git-cliff","vers":"3.0.0","yanked":false,"future":"before\u2028after"}\n'.encode()
         with patch.object(toolchain_upgrade.urllib.request, "urlopen", return_value=io.BytesIO(payload)):
-            self.assertEqual(toolchain_upgrade.latest_stable("git-cliff"), "3.0.0")
+            assert toolchain_upgrade.latest_stable("git-cliff") == "3.0.0"
 
-    def test_adoption_preserves_unicode_prose_and_removes_only_real_target_mirrors(self):
+    def test_adoption_preserves_unicode_prose_and_removes_only_real_target_mirrors(self, subtests):
         authority = python_baseline.baseline()
         for separator in ("\x85", "\u2028", "\u2029"):
             for newline in ("\n", "\r\n"):
-                with self.subTest(separator=separator, newline=newline), tempfile.TemporaryDirectory() as directory:
+                with subtests.test(separator=separator, newline=newline), tempfile.TemporaryDirectory() as directory:
                     root = Path(directory).resolve()
                     prose = f'a{separator}b{separator}c{separator}d\ntarget-version = "py313"\npython-version = "3.13"\n'
                     prefix = f'note = """{prose}"""\n'
@@ -290,18 +290,18 @@ class TestToolchainConsumer(unittest.TestCase):
                         patch.object(python_adoption, "run_safe_command", side_effect=execute),
                     ):
                         plan = python_adoption.plan_python_adoption(config.load(root=root))
-                    self.assertEqual({path.name: path.read_bytes() for path in root.iterdir()}, before)
+                    assert {path.name: path.read_bytes() for path in root.iterdir()} == before
                     candidate = dict(plan.replacements)["pyproject.toml"].decode()
-                    self.assertTrue(candidate.startswith(prefix.replace("\n", newline)))
+                    assert candidate.startswith(prefix.replace("\n", newline))
                     document = tomllib.loads(candidate)
-                    self.assertEqual(document["note"], prose)
-                    self.assertEqual(document["tool"]["ruff"], {"line-length": 100})
-                    self.assertEqual(document["tool"]["ty"]["environment"], {})
-                    self.assertEqual(document["dependency-groups"]["tooling"], [f"research-repo-tools=={authority.package_version}"])
+                    assert document["note"] == prose
+                    assert document["tool"]["ruff"] == {"line-length": 100}
+                    assert document["tool"]["ty"]["environment"] == {}
+                    assert document["dependency-groups"]["tooling"] == [f"research-repo-tools=={authority.package_version}"]
 
-    def test_adoption_interrupts_preserve_original_environment_or_report_recovery(self):
+    def test_adoption_interrupts_preserve_original_environment_or_report_recovery(self, subtests):
         for phase in ("backup", "restore-before", "restore-after"):
-            with self.subTest(phase=phase), tempfile.TemporaryDirectory(prefix="adoption interrupt ") as directory:
+            with subtests.test(phase=phase), tempfile.TemporaryDirectory(prefix="adoption interrupt ") as directory:
                 root = Path(directory).resolve()
                 manifest = root / "pyproject.toml"
                 manifest.write_bytes(b"original declarations\r\n")
@@ -344,26 +344,26 @@ class TestToolchainConsumer(unittest.TestCase):
                     patch.object(toolchain.Runtime, "environment", return_value={}),
                     patch.object(python_adoption, "_sync", side_effect=failed_sync),
                     patch.object(Path, "rename", interrupted_rename),
-                    self.assertRaises(BaseException) as caught,
+                    pytest.raises(BaseException) as caught,
                 ):
                     python_adoption.apply_python_adoption(plan)
-                self.assertEqual(manifest.read_bytes(), b"original declarations\r\n")
+                assert manifest.read_bytes() == b"original declarations\r\n"
                 backups = list(root.glob(".venv.rrt-backup-*"))
                 if phase == "restore-before":
-                    assert isinstance(caught.exception, BaseExceptionGroup)
-                    self.assertIs(caught.exception.exceptions[0], failure)
-                    recovery = caught.exception.exceptions[1]
+                    assert isinstance(caught.value, BaseExceptionGroup)
+                    assert caught.value.exceptions[0] is failure
+                    recovery = caught.value.exceptions[1]
                     assert isinstance(recovery, files.RecoveryError)
                     assert recovery.backup is not None
-                    self.assertIs(recovery.__cause__, interrupt)
-                    self.assertEqual(backups, [recovery.backup])
-                    self.assertEqual((recovery.backup / "pyvenv.cfg").read_bytes(), original)
-                    self.assertFalse(environment.exists())
+                    assert recovery.__cause__ is interrupt
+                    assert backups == [recovery.backup]
+                    assert (recovery.backup / "pyvenv.cfg").read_bytes() == original
+                    assert not environment.exists()
                 else:
-                    self.assertIs(caught.exception, interrupt if phase == "backup" else failure)
-                    self.assertEqual((environment / "pyvenv.cfg").read_bytes(), original)
-                    self.assertEqual(backups, [])
-                self.assertEqual(sorted(path.name for path in root.iterdir()), [".venv" if not backups else backups[0].name, manifest.name])
+                    assert caught.value is (interrupt if phase == "backup" else failure)
+                    assert (environment / "pyvenv.cfg").read_bytes() == original
+                    assert backups == []
+                assert sorted(path.name for path in root.iterdir()) == [".venv" if not backups else backups[0].name, manifest.name]
 
     def test_adoption_keeps_helper_permissions_and_refuses_linked_environment(self):
         with tempfile.TemporaryDirectory(prefix="adoption consumer ") as directory:
@@ -387,8 +387,8 @@ class TestToolchainConsumer(unittest.TestCase):
 
             def execute(_command, args, *, cwd, **_kwargs):
                 if args[0] == "lock":
-                    self.assertEqual((cwd / helper.name).stat().st_mode & 0o111, helper.stat().st_mode & 0o111)
-                    self.assertEqual((cwd / helper.name).read_bytes(), helper.read_bytes())
+                    assert (cwd / helper.name).stat().st_mode & 0o111 == helper.stat().st_mode & 0o111
+                    assert (cwd / helper.name).read_bytes() == helper.read_bytes()
                     (cwd / "uv.lock").write_bytes(b"candidate lock\n")
                 return subprocess.CompletedProcess([], 0, "", "")
 
@@ -405,18 +405,18 @@ class TestToolchainConsumer(unittest.TestCase):
                 environment = root / ".venv"
                 if os.name == "nt":
                     subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(environment), str(other)], capture_output=True, check=True)
-                    self.assertTrue(environment.is_junction())
+                    assert environment.is_junction()
                 else:
                     environment.symlink_to(other, target_is_directory=True)
-                    self.assertTrue(environment.is_symlink())
-                self.assertEqual(environment.resolve(), other)
+                    assert environment.is_symlink()
+                assert environment.resolve() == other
                 runner.reset_mock()
-                with self.assertRaisesRegex(ValueError, "regular project virtual environment"):
+                with pytest.raises(ValueError, match="regular project virtual environment"):
                     python_adoption.apply_python_adoption(plan)
                 runner.assert_not_called()
-            self.assertEqual(before, {name: (root / name).read_bytes() for name in inventory})
-            self.assertEqual((other / "pyvenv.cfg").read_bytes(), b"external environment\r\n")
-            self.assertFalse((root / "uv.lock").exists())
+            assert before == {name: (root / name).read_bytes() for name in inventory}
+            assert (other / "pyvenv.cfg").read_bytes() == b"external environment\r\n"
+            assert not (root / "uv.lock").exists()
 
     def test_relative_retention_root_uses_consumer_root(self):
         with tempfile.TemporaryDirectory(prefix="retention roots ") as directory:
@@ -435,10 +435,10 @@ class TestToolchainConsumer(unittest.TestCase):
                 runtime = toolchain.Runtime(load(settings))
                 obsolete = runtime.cargo_root(runtime.plan.cargo[0]).with_name("2.13.0")
                 obsolete.mkdir(parents=True)
-                self.assertEqual([item.path for item in plan_clean(settings).removals], [obsolete])
-                self.assertEqual(plan_clean(settings, keep_roots=(Path("../retained"),)).removals, ())
-                self.assertEqual(cli.main(["--root", str(consumer), "toolchain", "clean", "--keep-root", "../retained", "--apply"]), 0)
-                self.assertTrue(obsolete.is_dir())
+                assert [item.path for item in plan_clean(settings).removals] == [obsolete]
+                assert plan_clean(settings, keep_roots=(Path("../retained"),)).removals == ()
+                assert cli.main(["--root", str(consumer), "toolchain", "clean", "--keep-root", "../retained", "--apply"]) == 0
+                assert obsolete.is_dir()
 
     def test_private_python_alias_removal_preserves_user_store(self):
         with tempfile.TemporaryDirectory(prefix="python cleanup spaces ") as directory:
@@ -457,11 +457,11 @@ class TestToolchainConsumer(unittest.TestCase):
                 alias = old.with_name(key.replace("3.13.7", "3.13"))
                 if os.name == "nt":
                     subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(alias), str(old)], capture_output=True, check=True)
-                    self.assertTrue(alias.is_junction())
+                    assert alias.is_junction()
                 else:
                     alias.symlink_to(old, target_is_directory=True)
-                    self.assertTrue(alias.is_symlink())
-                self.assertEqual(alias.resolve(), old)
+                    assert alias.is_symlink()
+                assert alias.resolve() == old
                 user = root / "user Python"
                 user.mkdir()
                 (user / "sentinel").write_bytes(b"user-owned")
@@ -469,10 +469,10 @@ class TestToolchainConsumer(unittest.TestCase):
 
                 def inventory(_command, args, **kwargs):
                     if args[:2] == ["python", "list"]:
-                        self.assertEqual(kwargs["env"]["UV_PYTHON_INSTALL_DIR"], str(runtime.base / "python"))
+                        assert kwargs["env"]["UV_PYTHON_INSTALL_DIR"] == str(runtime.base / "python")
                         output = json.dumps([entry])
                     else:
-                        self.assertEqual(args[:2], ["tool", "dir"])
+                        assert args[:2] == ["tool", "dir"]
                         output = str(root / "tools")
                     return subprocess.CompletedProcess([], 0, output, "")
 
@@ -481,11 +481,11 @@ class TestToolchainConsumer(unittest.TestCase):
                     patch.object(toolchain_clean, "run_safe_command", side_effect=inventory),
                 ):
                     preview = plan_clean(settings)
-                    self.assertEqual([entry.path for entry in preview.removals], [alias, old])
+                    assert [entry.path for entry in preview.removals] == [alias, old]
                     apply_clean(preview, settings)
-                self.assertFalse(alias.exists() or alias.is_symlink() or alias.is_junction())
-                self.assertFalse(old.exists())
-                self.assertEqual((user / "sentinel").read_bytes(), b"user-owned")
+                assert not (alias.exists() or alias.is_symlink() or alias.is_junction())
+                assert not old.exists()
+                assert (user / "sentinel").read_bytes() == b"user-owned"
 
     def test_preview_and_apply_keep_current_and_unowned_installations(self):
         with tempfile.TemporaryDirectory(prefix="cleanup consumer spaces ") as directory:
@@ -508,33 +508,33 @@ class TestToolchainConsumer(unittest.TestCase):
                     path.mkdir(parents=True)
                     (path / "sentinel").write_bytes(b"owned fixture\r\n")
                 preview = plan_clean(settings)
-                self.assertEqual({entry.path for entry in preview.removals}, set(stale))
-                self.assertTrue(all(path.is_dir() for path in stale))
-                self.assertEqual(cli.main(["--root", str(root), "toolchain", "clean"]), 0)
-                self.assertTrue(all(path.is_dir() for path in stale))
+                assert {entry.path for entry in preview.removals} == set(stale)
+                assert all(path.is_dir() for path in stale)
+                assert cli.main(["--root", str(root), "toolchain", "clean"]) == 0
+                assert all(path.is_dir() for path in stale)
                 apply_clean(preview, settings)
-                self.assertTrue(all(not path.exists() for path in stale))
-                self.assertTrue(all((path / "sentinel").read_bytes() == b"owned fixture\r\n" for path in retained))
-                self.assertEqual(plan_clean(settings).removals, ())
+                assert all(not path.exists() for path in stale)
+                assert all((path / "sentinel").read_bytes() == b"owned fixture\r\n" for path in retained)
+                assert plan_clean(settings).removals == ()
 
 
 class _SharingViolation(PermissionError):
     winerror = 32
 
 
-class TestManagedReleaseConsumer(unittest.TestCase):
+class TestManagedReleaseConsumer:
     """The supported CLI authenticates only metadata and repairs verified caches."""
 
-    @override
-    def setUp(self):
-        directory = self.enterContext(tempfile.TemporaryDirectory(prefix="managed release consumer "))
+    @pytest.fixture(autouse=True)
+    def prepare_managed_release_consumer(self, resources):
+        directory = resources.enter_context(tempfile.TemporaryDirectory(prefix="managed release consumer "))
         self.root = Path(directory).resolve()
         (self.root / "pyproject.toml").write_bytes(
             b'[tool.uv]\nrequired-version="==0.12.19"\n[tool.research-repo-tools.toolchain.binaries]\nosv-scanner="2.6.0"\n'
         )
         (self.root / ".python-version").write_bytes(b"3.15\n")
         self.originals = {path: path.read_bytes() for path in self.root.iterdir()}
-        self.enterContext(
+        resources.enter_context(
             patch.dict(os.environ, {"RESEARCH_REPO_TOOLS_HOME": str(self.root / "managed"), "GITHUB_TOKEN": "synthetic-github", "GH_TOKEN": "synthetic-gh"})
         )
         runtime = toolchain.Runtime(load(config.load(root=self.root)))
@@ -555,8 +555,8 @@ class TestManagedReleaseConsumer(unittest.TestCase):
         self.probes = []
 
         def metadata(request, *, timeout):
-            self.assertEqual(request.full_url, "https://api.github.com/repos/google/osv-scanner/releases/tags/v2.6.0")
-            self.assertEqual(request.get_header("Authorization"), "Bearer synthetic-github")
+            assert request.full_url == "https://api.github.com/repos/google/osv-scanner/releases/tags/v2.6.0"
+            assert request.get_header("Authorization") == "Bearer synthetic-github"
             self.requests.append(request.full_url)
             if self.failure == "metadata":
                 raise urllib.error.URLError("synthetic-github and synthetic-gh denied")
@@ -568,12 +568,12 @@ class TestManagedReleaseConsumer(unittest.TestCase):
 
         class AssetOpener:
             def open(opener, url, *, timeout):
-                self.assertEqual(url, self.url)  # Asset downloads carry no authenticated Request.
+                assert url == self.url  # Asset downloads carry no authenticated Request.
                 self.downloads.append(url)
                 return AssetResponse(b"damaged transfer" if self.failure == "checksum" else self.payload)
 
         def probe(command, args, *, cwd, env, **kwargs):
-            self.assertEqual(args, ["--version"])
+            assert args == ["--version"]
             self.probes.append(Path(command))
             if self.failure == "sharing" and len(self.probes) == 1:
                 raise _SharingViolation("staged executable is in use")
@@ -587,41 +587,41 @@ class TestManagedReleaseConsumer(unittest.TestCase):
             )
             return process.run_command(sys.executable, ["-I", "-X", "utf8", "-c", code, command], cwd=cwd, env=env)
 
-        self.enterContext(patch.object(prebuilt_tools.urllib.request, "urlopen", side_effect=metadata))
-        self.enterContext(patch.object(archives.urllib.request, "build_opener", return_value=AssetOpener()))
-        self.enterContext(patch.object(prebuilt_tools, "run_safe_command", side_effect=probe))
+        resources.enter_context(patch.object(prebuilt_tools.urllib.request, "urlopen", side_effect=metadata))
+        resources.enter_context(patch.object(archives.urllib.request, "build_opener", return_value=AssetOpener()))
+        resources.enter_context(patch.object(prebuilt_tools, "run_safe_command", side_effect=probe))
         # Binary-only sync must work even when ordinary tools are unavailable.
         for name in ("sync", "inspect", "uv_status", "python_status"):
-            self.enterContext(patch.object(toolchain.Runtime, name, side_effect=AssertionError(f"binary sync called {name}")))
+            resources.enter_context(patch.object(toolchain.Runtime, name, side_effect=AssertionError(f"binary sync called {name}")))
 
     def invoke(self):
         stdout, stderr = io.StringIO(), io.StringIO()
         with redirect_stdout(stdout), redirect_stderr(stderr):
             status = cli.main(["--root", str(self.root), "toolchain", "sync-binaries"])
-        self.assertEqual({path: path.read_bytes() for path in self.originals}, self.originals)
-        self.assertFalse((self.root / ".venv").exists())
-        self.assertEqual(os.environ["GITHUB_TOKEN"], "synthetic-github")
-        self.assertEqual(os.environ["GH_TOKEN"], "synthetic-gh")
-        self.assertNotIn("synthetic-github", stdout.getvalue() + stderr.getvalue())
-        self.assertNotIn("synthetic-gh", stdout.getvalue() + stderr.getvalue())
+        assert {path: path.read_bytes() for path in self.originals} == self.originals
+        assert not (self.root / ".venv").exists()
+        assert os.environ["GITHUB_TOKEN"] == "synthetic-github"
+        assert os.environ["GH_TOKEN"] == "synthetic-gh"
+        assert "synthetic-github" not in stdout.getvalue() + stderr.getvalue()
+        assert "synthetic-gh" not in stdout.getvalue() + stderr.getvalue()
         return status, stdout.getvalue(), stderr.getvalue()
 
     def test_cold_warm_and_damaged_caches_use_exact_pins_and_credential_free_children(self):
-        self.assertEqual(self.invoke()[0], 0)
-        self.assertEqual(self.target.read_bytes(), self.payload)
-        self.assertEqual(len(self.requests), 1)
-        self.assertEqual(len(self.downloads), 1)
-        self.assertEqual(len(self.probes), 2)  # Staged candidate, then published file.
-        self.assertEqual(self.invoke()[0], 0)
-        self.assertEqual(len(self.requests), 1)
-        self.assertEqual(len(self.downloads), 1)
-        self.assertEqual(self.probes[-1], self.target)
+        assert self.invoke()[0] == 0
+        assert self.target.read_bytes() == self.payload
+        assert len(self.requests) == 1
+        assert len(self.downloads) == 1
+        assert len(self.probes) == 2  # Staged candidate, then published file.
+        assert self.invoke()[0] == 0
+        assert len(self.requests) == 1
+        assert len(self.downloads) == 1
+        assert self.probes[-1] == self.target
         self.target.write_bytes(b"damaged cached binary")
-        self.assertEqual(self.invoke()[0], 0)
-        self.assertEqual(self.target.read_bytes(), self.payload)
-        self.assertEqual(len(self.requests), 2)
-        self.assertEqual(len(self.downloads), 2)
-        self.assertEqual(len(self.probes), 6)
+        assert self.invoke()[0] == 0
+        assert self.target.read_bytes() == self.payload
+        assert len(self.requests) == 2
+        assert len(self.downloads) == 2
+        assert len(self.probes) == 6
 
     def test_sync_recovers_from_a_sharing_violation_at_probe_and_publication(self):
         self.failure = "sharing"
@@ -641,60 +641,56 @@ class TestManagedReleaseConsumer(unittest.TestCase):
 
         with patch.object(os, "replace", side_effect=replace_with_contention):
             status, _, stderr = self.invoke()
-        self.assertEqual(status, 0, stderr)
-        self.assertEqual(self.target.read_bytes(), self.payload)
-        self.assertEqual(len(publications), 2)
-        self.assertEqual(publications[0], publications[1])
-        self.assertEqual(self.probes, [publications[0], publications[0], self.target])
-        self.assertEqual(self.downloads, [self.url])
+        assert status == 0, stderr
+        assert self.target.read_bytes() == self.payload
+        assert len(publications) == 2
+        assert publications[0] == publications[1]
+        assert self.probes == [publications[0], publications[0], self.target]
+        assert self.downloads == [self.url]
 
-    def test_persistent_lock_and_unrelated_permission_error_preserve_cached_binary(self):
+    def test_persistent_lock_and_unrelated_permission_error_preserve_cached_binary(self, subtests):
         self.target.parent.mkdir(parents=True)
         self.target.write_bytes(b"previous cached binary")
         replace = os.replace
         for error in (_SharingViolation("persistent lock"), PermissionError("access denied")):
-            with self.subTest(error=error):
+            with subtests.test(error=error):
                 attempts = []
 
                 def fail_publication(source, destination):
                     if Path(destination) == self.target:
                         attempts.append(source)
-                        self.assertLess(len(attempts), 20, "unbounded publication retries")
+                        assert len(attempts) < 20, "unbounded publication retries"
                         raise error
                     return replace(source, destination)
 
                 with patch.object(os, "replace", side_effect=fail_publication), patch("time.sleep"):
                     status, _, stderr = self.invoke()
-                self.assertEqual(status, 1)
-                self.assertIn(str(error), stderr)
-                self.assertEqual(self.target.read_bytes(), b"previous cached binary")
-                self.assertEqual(list(self.target.parent.iterdir()), [self.target])
+                assert status == 1
+                assert str(error) in stderr
+                assert self.target.read_bytes() == b"previous cached binary"
+                assert list(self.target.parent.iterdir()) == [self.target]
                 if isinstance(error, _SharingViolation):
-                    self.assertGreater(len(attempts), 1)
+                    assert len(attempts) > 1
                 else:
-                    self.assertEqual(len(attempts), 1)
+                    assert len(attempts) == 1
 
-    def test_lookup_checksum_and_probe_failures_preserve_cache_and_redact_diagnostics(self):
+    def test_lookup_checksum_and_probe_failures_preserve_cache_and_redact_diagnostics(self, subtests):
         self.target.parent.mkdir(parents=True)
         for failure, expected in (("metadata", "lookup failed"), ("checksum", "does not match its recorded SHA-256 digest"), ("probe", "exit status 19")):
-            with self.subTest(failure=failure):
+            with subtests.test(failure=failure):
                 self.failure = failure
                 self.target.write_bytes(b"previous cached binary")
                 self.probes.clear()
                 status, stdout, stderr = self.invoke()
-                self.assertEqual(status, 1)
-                self.assertEqual(stdout, "")
-                self.assertIn(expected, stderr)
+                assert status == 1
+                assert stdout == ""
+                assert expected in stderr
                 if failure in {"metadata", "probe"}:
-                    self.assertIn("[REDACTED]", stderr)
-                self.assertEqual(self.target.read_bytes(), b"previous cached binary")
-                self.assertEqual(list(self.target.parent.iterdir()), [self.target])
+                    assert "[REDACTED]" in stderr
+                assert self.target.read_bytes() == b"previous cached binary"
+                assert list(self.target.parent.iterdir()) == [self.target]
                 if failure in {"metadata", "checksum"}:
-                    self.assertEqual(self.probes, [self.target])
+                    assert self.probes == [self.target]
         self.failure = None
-        self.assertEqual(self.invoke()[0], 0)
-        self.assertEqual(self.target.read_bytes(), self.payload)
-
-
-if __name__ == "__main__":
-    unittest.main()
+        assert self.invoke()[0] == 0
+        assert self.target.read_bytes() == self.payload

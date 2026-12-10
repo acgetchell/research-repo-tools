@@ -8,11 +8,11 @@ import shlex
 import subprocess
 import sys
 import tempfile
-import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
-from typing import override
 from unittest.mock import patch
+
+import pytest
 
 from research_repo_tools import action_updates, cli, files
 from research_repo_tools.changelog import template
@@ -22,11 +22,11 @@ OLD = "1" * 40
 NEW = "2" * 40
 
 
-class TestActionsConsumer(unittest.TestCase):
-    @override
-    def setUp(self):
+class TestActionsConsumer:
+    @pytest.fixture(autouse=True)
+    def prepare_actions_consumer(self, resources):
         self.temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temporary.cleanup)
+        resources.callback(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
         self.policy = self.root / "selected.json"
         self.policy.write_bytes(json.dumps({"github_owned_allowed": False, "verified_allowed": False, "patterns_allowed": ["approved/action@*"]}).encode())
@@ -53,15 +53,15 @@ class TestActionsConsumer(unittest.TestCase):
         for refs in (original, original.replace(OLD.encode(), NEW.encode())):
             self.workflow.write_bytes(refs)
             code, _, error = self.invoke("check", "--policy", str(self.update_policy), "ci.yml")
-            self.assertEqual(code, int(refs != original), error)
+            assert code == int(refs != original), error
             if refs != original:
-                self.assertIn("differs from the reviewed release", error)
+                assert "differs from the reviewed release" in error
         self.workflow.write_bytes(original)
         with patch.object(action_updates, "resolve", return_value=(NEW, "v1.0.0")):
             code, _, error = self.invoke("update", "--policy", str(self.update_policy), "ci.yml")
-        self.assertEqual(code, 1)
-        self.assertIn("upstream resolution differs", error)
-        self.assertEqual(self.workflow.read_bytes(), original)
+        assert code == 1
+        assert "upstream resolution differs" in error
+        assert self.workflow.read_bytes() == original
 
     def invoke(self, *arguments):
         stdout, stderr = io.StringIO(), io.StringIO()
@@ -95,38 +95,38 @@ class TestActionsConsumer(unittest.TestCase):
             patch.object(action_updates, "resolve", side_effect=AssertionError("offline check resolved latest")),
         ):
             status, output, error = self.invoke("check", "--policy", str(self.update_policy), "ci.yml", "composites", str(composite))
-        self.assertEqual(status, 0, error)
-        self.assertIn("1 identities in 2 files", output)
-        self.assertEqual({path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}, before)
+        assert status == 0, error
+        assert "1 identities in 2 files" in output
+        assert {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()} == before
 
-    def test_workflow_only_bump_reports_stale_composite_and_each_kind_of_drift(self):
+    def test_workflow_only_bump_reports_stale_composite_and_each_kind_of_drift(self, subtests):
         self.consistency_policy()
         composite = self.root / "action.yml"
         composite.write_bytes(f"runs:\n  using: composite\n  steps:\n    - uses: approved/action@{OLD} # v1.0.0\n".encode())
         original = self.workflow.read_bytes()
         for sha, tag in ((NEW, "v1.0.0"), (OLD, "v2.0.0"), (NEW, "v2.0.0")):
-            with self.subTest(sha=sha, tag=tag):
+            with subtests.test(sha=sha, tag=tag):
                 changed = original.replace(OLD.encode(), sha.encode()).replace(b"v1.0.0", tag.encode())
                 self.workflow.write_bytes(changed)
                 status, output, error = self.invoke("check", "--policy", str(self.update_policy), "ci.yml", "action.yml")
-                self.assertEqual(status, 1)
-                self.assertEqual(output, "")
+                assert status == 1
+                assert output == ""
                 for diagnostic in ("inconsistent approved/action", "ci.yml:7", "action.yml:4", OLD, sha, "v1.0.0", tag):
-                    self.assertIn(diagnostic, error)
-                self.assertEqual(self.workflow.read_bytes(), changed)
-                self.assertIn(f"approved/action@{OLD} # v1.0.0".encode(), composite.read_bytes())
+                    assert diagnostic in error
+                assert self.workflow.read_bytes() == changed
+                assert f"approved/action@{OLD} # v1.0.0".encode() in composite.read_bytes()
 
-    def test_explicit_policy_tag_must_match_even_with_a_single_workflow_pin(self):
+    def test_explicit_policy_tag_must_match_even_with_a_single_workflow_pin(self, subtests):
         before = self.workflow.read_bytes()
         for target, expected in (("v1.0.0", 0), ("latest", 0), ("v2.0.0", 1), ("1.0.0", 1)):
-            with self.subTest(target=target):
+            with subtests.test(target=target):
                 self.consistency_policy(target)
                 status, _, error = self.invoke("check", "--policy", str(self.update_policy), "ci.yml")
-                self.assertEqual(status, expected, error)
+                assert status == expected, error
                 if expected:
                     for diagnostic in ("ci.yml:7", "version comment 'v1.0.0'", f"explicit policy tag '{target}'", "updates.toml"):
-                        self.assertIn(diagnostic, error)
-                self.assertEqual(self.workflow.read_bytes(), before)
+                        assert diagnostic in error
+                assert self.workflow.read_bytes() == before
 
     def test_consistency_identities_are_independent_of_update_and_compatibility_targets(self):
         self.update_policy.write_bytes(
@@ -134,43 +134,43 @@ class TestActionsConsumer(unittest.TestCase):
             b'[compatibility."unrelated/wrapper"]\npath="support/versions"\ntool="scanner"\n'
         )
         status, _, error = self.invoke("check", "--policy", str(self.update_policy), "ci.yml")
-        self.assertEqual(status, 0, error)
+        assert status == 0, error
 
-    def test_missing_identity_names_the_declared_scan_scope(self):
+    def test_missing_identity_names_the_declared_scan_scope(self, subtests):
         self.update_policy.write_bytes(b'[actions]\n[consistency]\nactions=["approved/action/Nested"]\n')
         for scope in (("ci.yml",), ("empty workflows",)):
-            with self.subTest(scope=scope):
+            with subtests.test(scope=scope):
                 (self.root / "empty workflows").mkdir(exist_ok=True)
                 status, _, error = self.invoke("check", "--policy", str(self.update_policy), *scope)
-                self.assertEqual(status, 1)
-                self.assertIn("approved/action/Nested", error)
-                self.assertIn("configured scope", error)
+                assert status == 1
+                assert "approved/action/Nested" in error
+                assert "configured scope" in error
                 # Config resolves the CLI root, including Windows short names.
-                self.assertIn(str(self.root.resolve() / scope[0]), error)
+                assert str(self.root.resolve() / scope[0]) in error
 
-    def test_missing_identity_reports_scope_from_a_resolved_root_alias(self):
+    def test_missing_identity_reports_scope_from_a_resolved_root_alias(self, subtests):
         (self.root / "nested").mkdir()
         alias = self.root / "nested" / ".."
-        self.assertNotEqual(str(alias), str(alias.resolve()))
-        self.assertTrue(alias.samefile(self.root))
+        assert str(alias) != str(alias.resolve())
+        assert alias.samefile(self.root)
         with patch.object(self, "root", alias):
-            self.test_missing_identity_names_the_declared_scan_scope()
+            self.test_missing_identity_names_the_declared_scan_scope(subtests)
 
-    def test_invalid_policy_identities_name_the_file_and_section(self):
+    def test_invalid_policy_identities_name_the_file_and_section(self, subtests):
         for section, declaration in (
             ("actions", '[actions]\n"approved/*"="latest"\n'),
             ("compatibility", '[actions]\n[compatibility."approved/*"]\npath="support/versions"\ntool="scanner"\n'),
         ):
-            with self.subTest(section=section):
+            with subtests.test(section=section):
                 self.update_policy.write_bytes(declaration.encode())
                 for command in ("check", "update"):
                     status, output, error = self.invoke(command, "--policy", str(self.update_policy), "ci.yml")
-                    self.assertEqual(status, 1)
-                    self.assertEqual(output, "")
-                    self.assertIn(str(self.update_policy), error)
-                    self.assertIn(f"{section}.approved/*", error)
-                    self.assertIn("expected exact owner/repo", error)
-                    self.assertNotIn("Traceback", error)
+                    assert status == 1
+                    assert output == ""
+                    assert str(self.update_policy) in error
+                    assert f"{section}.approved/*" in error
+                    assert "expected exact owner/repo" in error
+                    assert "Traceback" not in error
 
     def test_packaged_check_uses_provisioned_environment_without_sync(self):
         self.consistency_policy()
@@ -203,11 +203,11 @@ class TestActionsConsumer(unittest.TestCase):
                 encoding="utf-8",
                 check=False,
             )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("Actions pin consistency passed", result.stdout)
-        self.assertEqual({path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}, before)
+        assert result.returncode == 0, result.stderr
+        assert "Actions pin consistency passed" in result.stdout
+        assert {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()} == before
 
-    def test_malformed_selected_pins_report_file_and_line(self):
+    def test_malformed_selected_pins_report_file_and_line(self, subtests):
         self.consistency_policy()
         for scalar, diagnostic in (
             ("approved/action@v1 # v1", "full commit SHA"),
@@ -220,22 +220,22 @@ class TestActionsConsumer(unittest.TestCase):
             ("approved/action", "unsupported uses reference"),
             (f"approved/action/../bad@{OLD} # v1", "expected exact"),
         ):
-            with self.subTest(scalar=scalar):
+            with subtests.test(scalar=scalar):
                 before = f"jobs:\n  call:\n    uses: {scalar}\n".encode()
                 self.workflow.write_bytes(before)
                 status, output, error = self.invoke("check", "--policy", str(self.update_policy), "ci.yml")
-                self.assertEqual(status, 1)
-                self.assertEqual(output, "")
-                self.assertIn("ci.yml:3", error)
-                self.assertIn(diagnostic, error)
-                self.assertNotIn("Traceback", error)
-                self.assertEqual(self.workflow.read_bytes(), before)
+                assert status == 1
+                assert output == ""
+                assert "ci.yml:3" in error
+                assert diagnostic in error
+                assert "Traceback" not in error
+                assert self.workflow.read_bytes() == before
 
-    def test_packaged_recipes_share_workflow_only_or_explicit_composite_scope(self):
+    def test_packaged_recipes_share_workflow_only_or_explicit_composite_scope(self, subtests):
         source = template("justfile")
         justfile = self.root / "justfile"
         for composite in (None, ".github/actions/café setup/action.yml"):
-            with self.subTest(composite=composite):
+            with subtests.test(composite=composite):
                 configured = source
                 if composite is not None:
                     configured = configured.replace(
@@ -253,29 +253,26 @@ class TestActionsConsumer(unittest.TestCase):
                         check=True,
                     )
                     arguments = shlex.split(result.stderr)
-                    self.assertEqual(
-                        arguments[arguments.index("actions") :],
-                        [
-                            "actions",
-                            command,
-                            "--policy",
-                            ".github/action-updates.toml",
-                            ".github/workflows",
-                            *([composite] if composite else []),
-                            *(["$@"] if command == "update" else []),
-                        ],
-                    )
+                    assert arguments[arguments.index("actions") :] == [
+                        "actions",
+                        command,
+                        "--policy",
+                        ".github/action-updates.toml",
+                        ".github/workflows",
+                        *([composite] if composite else []),
+                        *(["$@"] if command == "update" else []),
+                    ]
 
     def test_allowlist_checks_job_calls_and_sequence_steps(self):
         original = self.workflow.read_bytes()
-        self.assertEqual(self.invoke("allowlist", "--policy", str(self.policy), str(self.workflow))[0], 0)
+        assert self.invoke("allowlist", "--policy", str(self.policy), str(self.workflow))[0] == 0
         self.workflow.write_bytes(original + f"  call:\r\n    uses: other/repo/.github/workflows/test.yml@{OLD}\r\n".encode())
         before = self.workflow.read_bytes()
         status, _, error = self.invoke("allowlist", "--policy", str(self.policy), str(self.workflow))
-        self.assertEqual(status, 1)
-        self.assertIn("ci.yml:12", error)
-        self.assertIn("no approved identity 'other/repo/.github/workflows/test.yml'", error)
-        self.assertEqual(self.workflow.read_bytes(), before)
+        assert status == 1
+        assert "ci.yml:12" in error
+        assert "no approved identity 'other/repo/.github/workflows/test.yml'" in error
+        assert self.workflow.read_bytes() == before
 
     def test_publishing_policy_retains_exact_authentication_commit(self):
         auth = "rust-lang/crates-io-auth-action"
@@ -291,17 +288,17 @@ class TestActionsConsumer(unittest.TestCase):
         self.workflow.write_bytes(original)
         args = ("allowlist", "--policy", str(self.policy), str(self.workflow))
         status, _, error = self.invoke(*args)
-        self.assertEqual(status, 0, error)
+        assert status == 0, error
         changed = original.replace(f"{auth}@{sha}".encode(), f"{auth}@{NEW}".encode())
         self.workflow.write_bytes(changed)
         status, output, error = self.invoke(*args)
-        self.assertEqual(status, 1)
-        self.assertEqual(output, "")
-        self.assertIn(f"permitted references: {auth}@{sha}", error)
-        self.assertNotIn("@*", error)
-        self.assertEqual(self.workflow.read_bytes(), changed)
+        assert status == 1
+        assert output == ""
+        assert f"permitted references: {auth}@{sha}" in error
+        assert "@*" not in error
+        assert self.workflow.read_bytes() == changed
 
-    def test_exact_constraints_on_steps_job_calls_and_composites(self):
+    def test_exact_constraints_on_steps_job_calls_and_composites(self, subtests):
         sha = "abcdef01" * 5
         action = "approved/action/Nested"
         self.policy.write_bytes(
@@ -315,17 +312,17 @@ class TestActionsConsumer(unittest.TestCase):
             ("runs:\n  using: composite\n  steps:\n    - uses:", "runs.steps[0].uses"),
         ]:
             for ref in (sha, sha.upper(), NEW, sha[:7], "v1", "main", "bad ref", f"{sha}@other"):
-                with self.subTest(context=context, ref=ref):
+                with subtests.test(context=context, ref=ref):
                     before = f"{prefix} '{action}@{ref}'\n".encode()
                     self.workflow.write_bytes(before)
                     status, _, error = self.invoke("allowlist", "--policy", str(self.policy), str(self.workflow))
                     expected = 0 if ref.lower() == sha else 1
-                    self.assertEqual(status, expected, error)
+                    assert status == expected, error
                     if expected:
-                        self.assertIn("ci.yml:", error)
-                        self.assertIn(f"{action}@{ref}", error)
-                        self.assertNotIn("@*", error)
-                    self.assertEqual(self.workflow.read_bytes(), before)
+                        assert "ci.yml:" in error
+                        assert f"{action}@{ref}" in error
+                        assert "@*" not in error
+                    assert self.workflow.read_bytes() == before
 
     def test_composite_allowlist_handles_styles_aliases_and_exact_nested_identity(self):
         composite = self.root / "action.yml"
@@ -341,30 +338,30 @@ class TestActionsConsumer(unittest.TestCase):
         composite.write_bytes(original)
         args = ("allowlist", "--policy", str(self.policy), str(self.workflow), str(composite))
         status, _, error = self.invoke(*args)
-        self.assertEqual(status, 1)
-        self.assertIn("action.yml:17", error)
-        self.assertIn("runs.steps[8].uses", error)
-        self.assertIn("no approved identity 'approved/action/nested'", error)
+        assert status == 1
+        assert "action.yml:17" in error
+        assert "runs.steps[8].uses" in error
+        assert "no approved identity 'approved/action/nested'" in error
         self.policy.write_bytes(
             json.dumps(
                 {"github_owned_allowed": False, "verified_allowed": False, "patterns_allowed": [f"approved/action@{OLD}", f"approved/action/nested@{OLD}"]}
             ).encode()
         )
         status, _, error = self.invoke(*args)
-        self.assertEqual(status, 0, error)
+        assert status == 0, error
         composite.write_bytes(original.replace(f"approved/action@{OLD}".encode(), f"approved/action@{NEW}".encode(), 1))
         status, _, error = self.invoke(*args)
-        self.assertEqual(status, 1)
-        self.assertIn("action.yml:6", error)
-        self.assertIn("runs.steps[0].uses", error)
-        self.assertIn("runs.steps[1].uses", error)
+        assert status == 1
+        assert "action.yml:6" in error
+        assert "runs.steps[0].uses" in error
+        assert "runs.steps[1].uses" in error
 
-    def test_composite_update_previews_and_publishes_only_selected_reference_bytes(self):
+    def test_composite_update_previews_and_publishes_only_selected_reference_bytes(self, subtests):
         directory = self.root / "actions" / "setup"
         directory.mkdir(parents=True)
         composite = directory / "action.yaml"
         for newline in ("\n", "\r\n"):
-            with self.subTest(newline=repr(newline)):
+            with subtests.test(newline=repr(newline)):
                 original = (
                     (
                         "\ufeffname: café setup\ndescription: 🧪 keep these bytes\nruns:\n  using: composite\n  steps:\n"
@@ -379,23 +376,23 @@ class TestActionsConsumer(unittest.TestCase):
                 before_workflow = self.workflow.read_bytes()
                 args = ("update", "--policy", str(self.update_policy), str(self.workflow), str(directory.parent))
                 with patch.object(action_updates, "resolve", return_value=(NEW, "v2.0.0")):
-                    self.assertEqual(self.invoke(*args, "--dry-run")[0], 0)
-                    self.assertEqual(self.invoke(*args, "--check")[0], 1)
-                    self.assertEqual(composite.read_bytes(), original)
-                    self.assertEqual(self.workflow.read_bytes(), before_workflow)
+                    assert self.invoke(*args, "--dry-run")[0] == 0
+                    assert self.invoke(*args, "--check")[0] == 1
+                    assert composite.read_bytes() == original
+                    assert self.workflow.read_bytes() == before_workflow
                     status, report, error = self.invoke(*args)
-                    self.assertEqual(status, 0, error)
-                    self.assertIn("runs.steps[0].uses", report)
-                    self.assertIn("Skipped", report)
+                    assert status == 0, error
+                    assert "runs.steps[0].uses" in report
+                    assert "Skipped" in report
                     expected = original.replace(f'approved/action@{OLD}" # v1.0.0'.encode(), f'approved/action@{NEW}" # v2.0.0'.encode())
-                    self.assertEqual(composite.read_bytes(), expected)
+                    assert composite.read_bytes() == expected
                     expected_workflow = before_workflow.replace(f"approved/action@{OLD}' # v1.0.0".encode(), f"approved/action@{NEW}' # v2.0.0".encode())
-                    self.assertEqual(self.workflow.read_bytes(), expected_workflow)
-                    self.assertEqual(self.invoke(*args, "--check")[0], 0)
-                    self.assertEqual(composite.read_bytes(), expected)
+                    assert self.workflow.read_bytes() == expected_workflow
+                    assert self.invoke(*args, "--check")[0] == 0
+                    assert composite.read_bytes() == expected
                 self.workflow.write_bytes(before_workflow)
 
-    def test_invalid_composite_aborts_updates_to_all_inputs(self):
+    def test_invalid_composite_aborts_updates_to_all_inputs(self, subtests):
         # Sort after ci.yml so a valid workflow candidate is prepared first.
         composite = self.root / "z-action.yml"
         workflow_before = self.workflow.read_bytes()
@@ -405,43 +402,43 @@ class TestActionsConsumer(unittest.TestCase):
             f"&pin approved/action@{OLD} # v1",
             f">-\n        approved/action@{OLD}\n      # v1",
         ):
-            with self.subTest(scalar=scalar):
+            with subtests.test(scalar=scalar):
                 before = f"runs:\n  using: composite\n  steps:\n    - uses: {scalar}\n".encode()
                 composite.write_bytes(before)
                 with patch.object(action_updates, "resolve", return_value=(NEW, "v2.0.0")):
                     status, output, error = self.invoke("update", "--policy", str(self.update_policy), str(self.workflow), str(composite))
-                self.assertEqual(status, 1, error)
-                self.assertIn("action.yml:", error)
-                self.assertNotIn("Applied", output)
-                self.assertNotIn("Update ", output)
-                self.assertEqual(composite.read_bytes(), before)
-                self.assertEqual(self.workflow.read_bytes(), workflow_before)
+                assert status == 1, error
+                assert "action.yml:" in error
+                assert "Applied" not in output
+                assert "Update " not in output
+                assert composite.read_bytes() == before
+                assert self.workflow.read_bytes() == workflow_before
 
     def test_preview_check_apply_and_idempotence_keep_other_bytes(self):
         def run(command, arguments, **_kwargs):
-            self.assertEqual(command, "gh")
-            self.assertEqual(arguments[0], "api")
+            assert command == "gh"
+            assert arguments[0] == "api"
             endpoint = arguments[1]
             if endpoint.endswith("/releases/latest"):
                 value = {"draft": False, "prerelease": False, "tag_name": "v2.0.0"}
             else:
-                self.assertTrue(endpoint.endswith("/git/ref/tags/v2.0.0"), endpoint)
+                assert endpoint.endswith("/git/ref/tags/v2.0.0"), endpoint
                 value = {"ref": "refs/tags/v2.0.0", "object": {"type": "commit", "sha": NEW}}
             return subprocess.CompletedProcess([command, *arguments], 0, json.dumps(value), "")
 
         before = self.workflow.read_bytes()
         args = ("update", "--policy", str(self.update_policy), str(self.workflow))
         with patch.object(action_updates, "run_safe_command", side_effect=run):
-            self.assertEqual(self.invoke(*args, "--dry-run")[0], 0)
-            self.assertEqual(self.invoke(*args, "--check")[0], 1)
-            self.assertEqual(self.workflow.read_bytes(), before)
+            assert self.invoke(*args, "--dry-run")[0] == 0
+            assert self.invoke(*args, "--check")[0] == 1
+            assert self.workflow.read_bytes() == before
             status, report, error = self.invoke(*args)
-            self.assertEqual(status, 0, error)
-            self.assertIn(f"{OLD} (# v1.0.0) -> {NEW} (# v2.0.0)", report)
+            assert status == 0, error
+            assert f"{OLD} (# v1.0.0) -> {NEW} (# v2.0.0)" in report
             expected = before.replace(f"approved/action@{OLD}' # v1.0.0".encode(), f"approved/action@{NEW}' # v2.0.0".encode())
-            self.assertEqual(self.workflow.read_bytes(), expected)
-            self.assertEqual(self.invoke(*args, "--check")[0], 0)
-            self.assertEqual(self.workflow.read_bytes(), expected)
+            assert self.workflow.read_bytes() == expected
+            assert self.invoke(*args, "--check")[0] == 0
+            assert self.workflow.read_bytes() == expected
 
     def test_retained_wrapper_uses_upstream_support_and_authoritative_tool_pin(self):
         wrapper = "example/wrapper"
@@ -453,11 +450,11 @@ class TestActionsConsumer(unittest.TestCase):
             data = {"encoding": "base64", "content": base64.b64encode(content).decode()}
             with patch.object(action_updates, "run_safe_command", return_value=subprocess.CompletedProcess([], 0, json.dumps(data), "")):
                 result, _, error = self.invoke(*args)
-            self.assertEqual(result, status, error)
+            assert result == status, error
             if status:
-                self.assertIn("does not support tool version 1.2.3", error)
+                assert "does not support tool version 1.2.3" in error
 
-    def test_failed_lookup_preserves_workflow_and_has_no_completion_report(self):
+    def test_failed_lookup_preserves_workflow_and_has_no_completion_report(self, subtests):
         before = self.workflow.read_bytes()
         for payload in (
             "invalid JSON",
@@ -465,26 +462,26 @@ class TestActionsConsumer(unittest.TestCase):
             '{"draft":false,"prerelease":false,"tag_name":"v2.0.0","unknown":NaN}',
             "[" * 2000 + "0" + "]" * 2000,
         ):
-            with self.subTest(payload=payload[:80]):
+            with subtests.test(payload=payload[:80]):
                 with patch.object(action_updates, "run_safe_command", return_value=subprocess.CompletedProcess([], 0, payload, "")) as command:
                     status, output, error = self.invoke("update", "--policy", str(self.update_policy), str(self.workflow))
-                self.assertEqual(status, 1)
-                self.assertIn("GitHub API returned invalid JSON", error)
-                self.assertEqual(command.call_count, 1)
-                self.assertNotIn("Applied", output)
-                self.assertEqual(self.workflow.read_bytes(), before)
+                assert status == 1
+                assert "GitHub API returned invalid JSON" in error
+                assert command.call_count == 1
+                assert "Applied" not in output
+                assert self.workflow.read_bytes() == before
 
-    def test_decoder_limits_report_policy_path_and_preserve_workflow(self):
+    def test_decoder_limits_report_policy_path_and_preserve_workflow(self, subtests):
         before = self.workflow.read_bytes()
         for payload in (b"[" * 2000 + b"0" + b"]" * 2000, b'{"number":' + b"1" * 10000 + b"}"):
-            with self.subTest(payload_length=len(payload)):
+            with subtests.test(payload_length=len(payload)):
                 self.policy.write_bytes(payload)
                 status, output, error = self.invoke("allowlist", "--policy", str(self.policy), str(self.workflow))
-                self.assertEqual(status, 1)
-                self.assertIn("selected.json", error)
-                self.assertNotIn("Traceback", error)
-                self.assertEqual(output, "")
-                self.assertEqual(self.workflow.read_bytes(), before)
+                assert status == 1
+                assert "selected.json" in error
+                assert "Traceback" not in error
+                assert output == ""
+                assert self.workflow.read_bytes() == before
 
     def test_staging_edit_to_unchanged_input_prevents_all_publication(self):
         before = self.workflow.read_bytes()
@@ -505,14 +502,10 @@ class TestActionsConsumer(unittest.TestCase):
             patch.object(files, "_stage_bytes", side_effect=edit_during_staging),
         ):
             status, output, error = self.invoke("update", "--policy", str(self.update_policy), str(self.workflow), str(other))
-        self.assertEqual(status, 1)
-        self.assertIn("file changed before publication", error)
-        self.assertNotIn("Applied", output)
-        self.assertNotIn("Update ", output)
-        self.assertEqual(self.workflow.read_bytes(), before)
-        self.assertEqual(other.read_bytes(), edited)
-        self.assertEqual(sorted(path.name for path in self.root.iterdir()), names)
-
-
-if __name__ == "__main__":
-    unittest.main()
+        assert status == 1
+        assert "file changed before publication" in error
+        assert "Applied" not in output
+        assert "Update " not in output
+        assert self.workflow.read_bytes() == before
+        assert other.read_bytes() == edited
+        assert sorted(path.name for path in self.root.iterdir()) == names

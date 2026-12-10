@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 from collections.abc import Callable
@@ -13,6 +14,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Literal
 
+from research_repo_tools._diagnostics import format_exception_diagnostics, workflow_diagnostic
 from research_repo_tools.config import Config
 from research_repo_tools.evidence import _digest, _object, deterministic_json, sha256
 from research_repo_tools.files import _publish_new_file, publish_directory
@@ -33,7 +35,7 @@ from research_repo_tools.registry import lookup_version
 from research_repo_tools.release_assets import GitHubRelease, ReleaseTarget, _sha, parse_release_target
 from research_repo_tools.release_backup import acquisition_directory
 from research_repo_tools.release_publishing import _compare_crate, _settings, check_reviewed_release, validate_event
-from research_repo_tools.release_staging import _read, verify_published_inventory
+from research_repo_tools.release_staging import _check_existing_assets, _read, verify_published_inventory
 from research_repo_tools.release_validation import (
     ValidationPolicy,
     _integer,
@@ -45,7 +47,7 @@ from research_repo_tools.release_validation import (
     parse_release_json,
     read_pages,
 )
-from research_repo_tools.release_workflow import _configuration, _digest_file, _retain, _verify
+from research_repo_tools.release_workflow import _configuration, _digest_file, _retain, _runner_value, _verify
 
 __all__: list[str] = []
 
@@ -222,6 +224,14 @@ def _require_dispatch_capacity(inputs: dict[str, str]) -> None:
         raise ValueError("workflow dispatch inputs exceed GitHub's 65,535-character limit")
 
 
+def _remove_unsent_claim(claim: Path, error: ExecutableNotFoundError) -> None:
+    # Executable discovery failed before a child existed or any bytes were sent.
+    try:
+        claim.unlink(missing_ok=True)
+    except OSError as cleanup:
+        raise ValueError(f"No workflow request was sent ({error}). Could not remove its claim at {claim}: {cleanup}") from error
+
+
 def _dispatch(settings: Config, target: ReleaseTarget, workflow: str, inputs: dict[str, str], journal: Path) -> None:
     _require_dispatch_capacity(inputs)
     request = json.dumps({"ref": target.tag, "inputs": inputs}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -248,15 +258,9 @@ def _dispatch(settings: Config, target: ReleaseTarget, workflow: str, inputs: di
             cwd=settings.root,
         )
     except ExecutableNotFoundError as error:
-        # Executable discovery failed before a child existed or any bytes were sent.
-        try:
-            journal.unlink(missing_ok=True)
-        except OSError as cleanup:
-            raise ValueError(f"No workflow request was sent ({error}). Could not remove its claim at {journal}: {cleanup}") from error
+        _remove_unsent_claim(journal, error)
         raise
     except (subprocess.SubprocessError, OSError) as error:
-        from research_repo_tools._diagnostics import format_exception_diagnostics, workflow_diagnostic
-
         diagnostic = workflow_diagnostic(format_exception_diagnostics(error), single_line=True)
         raise ValueError(f"dispatch outcome is uncertain; inspect the original workflow run before retrying the request at {journal}: {diagnostic}") from error
     try:
@@ -275,12 +279,14 @@ def _benchmark_inputs(target: ReleaseTarget, transfer: bytes) -> dict[str, str]:
     return {"tag": target.tag, "transfer": transfer.decode("utf-8"), "digest": sha256(transfer)}
 
 
-def _benchmark_run(target: ReleaseTarget, workflow: str, identifier: int) -> dict[str, Any]:
-    run = _object(api(f"actions/runs/{identifier}", repository=target.repository), "original benchmark run")
+def _benchmark_run(target: ReleaseTarget, workflow: str, identifier: int, *, attempt: int | None = 1, historical: bool = False) -> dict[str, Any]:
+    endpoint = f"actions/runs/{identifier}" + (f"/attempts/{attempt}" if historical else "")
+    run = _object(api(endpoint, repository=target.repository), "original benchmark run")
+    observed_attempt = _dispatch_attempt(run.get("run_attempt"))
     path = f".github/workflows/{workflow}"
     if (
         _integer(run.get("id"), "benchmark run ID") != identifier
-        or _integer(run.get("run_attempt"), "benchmark run attempt") != 1
+        or (attempt is not None and observed_attempt != attempt)
         or run.get("event") != "workflow_dispatch"
         or run.get("head_sha") != target.commit
         or run.get("head_branch") != target.tag
@@ -305,9 +311,11 @@ def _benchmark_run_id(receipt: Path, request: bytes) -> int:
     return _integer(saved["run"], "original benchmark dispatch ID")
 
 
-def benchmarks(settings: Config, target: ReleaseTarget, state: Path, config: dict[str, str], *, recover_run: int | None = None) -> None:
+def benchmarks(
+    settings: Config, target: ReleaseTarget, state: Path, config: dict[str, str], *, recover_run: int | None = None, resume_fetch: int | None = None
+) -> None:
     if "benchmark-workflow" not in config:
-        if recover_run is not None:
+        if recover_run is not None or resume_fetch is not None:
             raise ValueError("no benchmark workflow is configured for receipt recovery")
         print("This release has no benchmark attachment.")
         return
@@ -317,7 +325,7 @@ def benchmarks(settings: Config, target: ReleaseTarget, state: Path, config: dic
     journal = state / "benchmark-dispatch.json"
     receipt = journal.with_suffix(".run.json")
     if not journal.exists(follow_symlinks=False):
-        if recover_run is not None or receipt.exists(follow_symlinks=False):
+        if recover_run is not None or resume_fetch is not None or receipt.exists(follow_symlinks=False):
             raise ValueError(f"benchmark recovery requires the original request at {journal}")
         _dispatch(settings, target, workflow, inputs, journal)
         return
@@ -326,7 +334,15 @@ def benchmarks(settings: Config, target: ReleaseTarget, state: Path, config: dic
         identifier = _benchmark_run_id(receipt, request)
         if recover_run not in (None, identifier):
             raise ValueError("benchmark dispatch receipt differs from the selected run")
-        _benchmark_run(target, workflow, identifier)
+        if resume_fetch is not None:
+            if resume_fetch != identifier:
+                raise ValueError("benchmark recovery must select the original dispatch ID")
+            _resume_benchmark(settings, target, state, workflow, inputs, identifier)
+            return
+        if (state / "benchmark-recovery-2.json").exists():
+            _benchmark_recovery(target, workflow, identifier, inputs, state=state)
+        else:
+            _benchmark_run(target, workflow, identifier)
     else:
         if recover_run is None:
             raise ValueError(f"benchmark dispatch outcome is uncertain; identify the original run for {journal} and use --recover-run RUN_ID")
@@ -344,6 +360,147 @@ def benchmarks(settings: Config, target: ReleaseTarget, state: Path, config: dic
             raise ValueError("benchmark request or transfer changed during receipt recovery")
         _retain(receipt, deterministic_json({"run": identifier, "request_sha256": sha256(request)}))
     print(f"Inspect the original benchmark run at https://github.com/{target.repository}/actions/runs/{identifier}")
+
+
+_RETAIN = "Retain original benchmark dispatch inputs"
+_RETRIEVE = "Retrieve exact independently selected draft assets"
+_UPLOAD = "Upload inert candidate input"
+_VERIFY = "Verify original acquisition and full frozen acceptance"
+_CONFIRM = "Confirm live draft inventory"
+_TRANSIENT = "Confirm exhausted GitHub read retries"
+
+
+def _failed_fetch(target: ReleaseTarget, workflow: str, inputs: dict[str, str], identifier: int, attempt: int, workflow_id: int) -> bytes:
+    run = _benchmark_run(target, workflow, identifier, attempt=attempt, historical=True)
+    if (_integer(run.get("workflow_id"), "workflow ID"), run.get("status"), run.get("conclusion")) != (workflow_id, "completed", "failure"):
+        raise ValueError("expected a terminal draft read failure from the selected benchmark workflow")
+    jobs = _completed_dispatch_jobs(target, identifier, attempt)
+    names = [job.get("name") for job in jobs]
+    if any(not isinstance(name, str) or not name for name in names) or len(set(names)) != len(jobs) or "verify" not in names:
+        raise ValueError("ambiguous benchmark job history")
+    failed = [job for job in jobs if job.get("conclusion") == "failure"]
+    if len(failed) != 1 or failed[0]["name"] not in {"fetch", "confirm-draft"}:
+        raise ValueError("benchmark draft retrieval or confirmation must be the only failed job")
+    failed_job = failed[0]["name"]
+    early = failed_job == "fetch"
+    failed_step = _RETRIEVE if early else _CONFIRM
+    gates = {
+        "runtime": (_RETAIN,),
+        "fetch": (_RETRIEVE, _TRANSIENT, _UPLOAD) if early else (_RETRIEVE, _UPLOAD),
+        "verify": () if early else (_VERIFY,),
+        "confirm-draft": () if early else (_CONFIRM, _TRANSIENT),
+    }
+    job_conclusions = {"fetch": "failure", "verify": "skipped", "confirm-draft": "skipped"} if early else {"confirm-draft": "failure"}
+    step_conclusions = {(failed_job, failed_step): "failure"}
+    if early:
+        step_conclusions["fetch", _UPLOAD] = "skipped"
+    job_ids = _validate_jobs(
+        tuple(gates.items()),
+        (),
+        run,
+        jobs,
+        recovery="inspect the original benchmark draft read failure",
+        job_conclusions=job_conclusions,
+        step_conclusions=step_conclusions,
+    )
+    if any(step.get("conclusion") not in ("success", "skipped") for step in failed[0]["steps"] if step.get("name") != failed_step):
+        raise ValueError("benchmark draft read must be the only failed step")
+    if any(job.get("conclusion") not in ("success", "skipped") for job in jobs if job["name"] != failed_job):
+        raise ValueError("benchmark draft read must be the only failed job")
+    receipt = _dispatch_input_artifact(target, run, inputs, kind="benchmark")
+    return deterministic_json(
+        {
+            "reason": "exhausted GitHub read retries",
+            "failed_job": failed_job,
+            "run": identifier,
+            "original_attempt": 1,
+            "failed_attempt": attempt,
+            "recovery_attempt": attempt + 1,
+            "workflow": workflow_id,
+            "transfer": inputs["digest"],
+            "jobs": job_ids,
+            "receipt": receipt,
+        }
+    )
+
+
+def _benchmark_recovery(
+    target: ReleaseTarget, workflow: str, identifier: int, inputs: dict[str, str], *, state: Path | None = None
+) -> tuple[dict[str, Any], list[str]]:
+    read = partial(api, repository=target.repository)
+    run = _benchmark_run(target, workflow, identifier, attempt=None)
+    definition = _object(read(f"actions/workflows/{workflow}"), "benchmark workflow")
+    workflow_id = _workflow_identity(f".github/workflows/{workflow}", None, definition)
+    if _integer(run.get("workflow_id"), "workflow ID") != workflow_id:
+        raise ValueError("benchmark recovery workflow ID differs")
+    history = read_pages(read, f"actions/workflows/{workflow}/runs?event=workflow_dispatch&branch={target.tag}&head_sha={target.commit}", "workflow_runs")
+    if [_integer(candidate.get("id"), "benchmark run ID") for candidate in history] != [identifier]:
+        raise ValueError("ambiguous original benchmark dispatch history")
+    prior = []
+    for attempt in range(1, run["run_attempt"]):
+        proof = _failed_fetch(target, workflow, inputs, identifier, attempt, workflow_id)
+        if state is not None and _read(state / f"benchmark-recovery-{attempt + 1}.json", 4096) != proof:
+            raise ValueError("benchmark recovery differs from the retained authorization")
+        prior.append(sha256(proof))
+    return _current_dispatch(target, run, "benchmark attempt changed during recovery"), prior
+
+
+def _resume_benchmark(settings: Config, target: ReleaseTarget, state: Path, workflow: str, inputs: dict[str, str], identifier: int) -> None:
+    from research_repo_tools.release_assets import _observe_release_target, _require_reviewed_inventory
+    from research_repo_tools.release_staging import review_digest, staged_inventory
+
+    run, _ = _benchmark_recovery(target, workflow, identifier, inputs, state=state)
+    attempt = run["run_attempt"]
+    if attempt > 1 and (_active_dispatch(run) or (run.get("status"), run.get("conclusion")) == ("completed", "success")):
+        print(f"Inspect benchmark recovery at https://github.com/{target.repository}/actions/runs/{identifier}/attempts/{attempt}")
+        return
+    if (run.get("status"), run.get("conclusion")) != ("completed", "failure"):
+        raise ValueError("benchmark recovery requires a terminal failed run")
+    proof = _failed_fetch(target, workflow, inputs, identifier, attempt, run["workflow_id"])
+    transfer = inputs["transfer"].encode("utf-8")
+    inventory = staged_inventory(target, transfer, inputs["digest"])
+    draft = _observe_release_target(settings.root, target, checkout=settings.root)
+    _require_reviewed_inventory(draft, inventory)
+    if review_digest(draft, inputs["digest"]) != _digest_file(state / "staged-content.sha256"):
+        raise ValueError("draft differs from the original staged handoff")
+    current = _current_dispatch(target, run, "benchmark attempt changed before recovery")
+    if (current.get("status"), current.get("conclusion")) != ("completed", "failure"):
+        raise ValueError("benchmark attempt changed before recovery")
+    journal = state / "benchmark-dispatch.json"
+    request = _benchmark_request(journal, target, inputs)
+    if _benchmark_run_id(journal.with_suffix(".run.json"), request) != identifier or _read(state / "transfer.json", 1024 * 1024) != transfer:
+        raise ValueError("original benchmark handoff changed before recovery")
+    next_attempt = _dispatch_attempt(attempt + 1)
+    claim = state / f"benchmark-recovery-{next_attempt}.json"
+    try:
+        _publish_new_file(claim, proof)
+    except FileExistsError:
+        if _read(claim, 4096) != proof:
+            raise ValueError("conflicting benchmark recovery claim") from None
+        raise ValueError(f"benchmark rerun outcome is uncertain; inspect run {identifier} for attempt {next_attempt} and preserve {claim}") from None
+    try:
+        run_command_bytes("gh", ["api", "--include", "--method", "POST", f"repos/{target.repository}/actions/runs/{identifier}/rerun"], cwd=settings.root)
+    except ExecutableNotFoundError as error:
+        _remove_unsent_claim(claim, error)
+        raise
+    except (OSError, subprocess.SubprocessError) as error:
+        # gh --include puts the HTTP status on the first stdout line. A body or
+        # stderr message mentioning another status does not establish rejection.
+        if isinstance(error, subprocess.CalledProcessError) and isinstance(error.stdout, bytes):
+            rejected = re.match(rb"HTTP/\d+(?:\.\d+)? (400|401|403|404|405|422|429)(?:[ \r\n]|$)", error.stdout)
+            if rejected:
+                status = rejected[1].decode("ascii")
+                try:
+                    claim.unlink(missing_ok=True)
+                except OSError as cleanup:
+                    raise ValueError(f"GitHub rejected the benchmark rerun (HTTP {status}); could not release the claim at {claim}: {cleanup}") from error
+                raise ValueError(f"GitHub rejected the benchmark rerun (HTTP {status}); correct the rejection and retry --resume-fetch {identifier}") from error
+        detail = error.stderr if isinstance(error, (subprocess.CalledProcessError, subprocess.TimeoutExpired)) else None
+        if isinstance(detail, bytes):
+            detail = detail.decode("utf-8", "replace")
+        diagnostic = workflow_diagnostic(detail or str(error), single_line=True)
+        raise ValueError(f"benchmark rerun outcome is uncertain; inspect run {identifier} and preserve {claim}: {diagnostic}") from error
+    print(f"Requested benchmark run {identifier} attempt {next_attempt} after the transient draft read failure in attempt {attempt}.")
 
 
 def verify_benchmark(settings: Config, target: ReleaseTarget, transfer: bytes | None, *, record_review: bool) -> None:
@@ -366,18 +523,29 @@ def verify_benchmark(settings: Config, target: ReleaseTarget, transfer: bytes | 
     if not receipt.is_file():
         raise ValueError("benchmark dispatch outcome is uncertain; recover the original run with just release-benchmarks TAG --recover-run RUN_ID")
     identifier = _benchmark_run_id(receipt, request)
-    run = _benchmark_run(target, workflow, identifier)
+    recovery = []
+    if (state / "benchmark-recovery-2.json").exists(follow_symlinks=False):
+        run, recovery = _benchmark_recovery(target, workflow, identifier, inputs, state=state)
+        if not recovery or (state / f"benchmark-recovery-{run['run_attempt'] + 1}.json").exists(follow_symlinks=False):
+            raise ValueError("benchmark recovery has not reached its authorized attempt")
+    else:
+        run = _benchmark_run(target, workflow, identifier)
+    attempt = run["run_attempt"]
     read = partial(api, repository=target.repository)
     definition = _object(read(f"actions/workflows/{workflow}"), "configured benchmark workflow")
     workflow_id = _workflow_identity(f".github/workflows/{workflow}", None, definition)
     if _integer(run.get("workflow_id"), "benchmark workflow ID") != workflow_id:
         raise ValueError("benchmark run differs from the configured workflow ID")
     if (run.get("status"), run.get("conclusion")) != ("completed", "success"):
-        raise ValueError(f"benchmark run {identifier} attempt 1 has not succeeded ({run.get('status')}, {run.get('conclusion')})")
-    job = config.get("benchmark-job", "verify")
-    step = config.get("benchmark-step", "Verify original acquisition and full frozen acceptance")
-    jobs = read_pages(read, f"actions/runs/{identifier}/attempts/1/jobs", "jobs")
-    verified = _validate_jobs(((job, (step,)),), (), run, jobs, recovery="inspect the original benchmark verifier")
+        raise ValueError(f"benchmark run {identifier} attempt {attempt} has not succeeded ({run.get('status')}, {run.get('conclusion')})")
+    job = config.get("benchmark-job", "confirm-draft")
+    step = config.get("benchmark-step", _CONFIRM if job == "confirm-draft" else _VERIFY)
+    jobs = read_pages(read, f"actions/runs/{identifier}/attempts/{attempt}/jobs", "jobs")
+    gates = {"verify": (_VERIFY,), "confirm-draft": (_CONFIRM,)}
+    if recovery:
+        gates.update({"runtime": (_RETAIN,), "fetch": (_RETRIEVE, _UPLOAD)})
+    gates[job] = tuple(dict.fromkeys((*gates.get(job, ()), step)))
+    verified = _validate_jobs(tuple(gates.items()), (), run, jobs, recovery="inspect the original benchmark verifier")
     artifact = _dispatch_input_artifact(target, run, inputs, kind="benchmark")
     current = _current_dispatch(target, run, "benchmark run identity changed during verification")
     if (current.get("status"), current.get("conclusion")) != ("completed", "success"):
@@ -391,17 +559,23 @@ def verify_benchmark(settings: Config, target: ReleaseTarget, transfer: bytes | 
             "workflow": workflow,
             "workflow_id": workflow_id,
             "run": identifier,
-            "attempt": 1,
+            "attempt": attempt,
+            **({"recovery": recovery} if recovery else {}),
+            "jobs": verified,
             "job": verified[job],
             "receipt": artifact,
             "transfer_sha256": inputs["digest"],
         }
     )
+    if recovery:
+        latest, confirmed = _benchmark_recovery(target, workflow, identifier, inputs, state=state)
+        if confirmed != recovery or (latest.get("status"), latest.get("conclusion")) != ("completed", "success"):
+            raise ValueError("benchmark recovery changed during verification")
     reviewed = state / "reviewed-benchmark.json"
     if record_review:
         _retain(reviewed, selection)
-        print(f"Verified benchmark run {identifier} attempt 1, job {verified[job]}, for transfer {inputs['digest']}")
-    elif not reviewed.is_file() or _read(reviewed, 4096) != selection:
+        print(f"Verified benchmark run {identifier} attempt {attempt}, job {verified[job]}, for transfer {inputs['digest']}")
+    elif not reviewed.is_file() or _read(reviewed, len(selection)) != selection:
         raise ValueError("benchmark verification differs from the original draft review; check the handoff and run just release-review")
 
 
@@ -415,7 +589,8 @@ def _recover_dispatch_receipt(
 
 def _dispatch_input_artifact(target: ReleaseTarget, run: dict[str, Any], inputs: dict[str, Any], *, kind: Literal["registry", "benchmark"]) -> dict[str, Any]:
     identifier = run["id"]
-    if run["run_attempt"] != 1:
+    attempt = _dispatch_attempt(run["run_attempt"])
+    if kind == "registry" and attempt != 1:
         raise ValueError(f"ambiguous {kind} dispatch; restoring a missing receipt requires the original attempt")
     _integer(run.get("workflow_id"), "dispatch workflow ID")
     repository = _object(run.get("repository"), "dispatch repository")
@@ -427,7 +602,7 @@ def _dispatch_input_artifact(target: ReleaseTarget, run: dict[str, Any], inputs:
     ):
         raise ValueError(f"{kind} dispatch repository differs from the target")
     read = partial(api, repository=target.repository)
-    name = f"{kind}-dispatch-{identifier}-1"
+    name = f"{kind}-dispatch-{identifier}-{attempt}"
     artifacts = read_pages(read, f"actions/runs/{identifier}/artifacts", "artifacts")
     matches = [item for item in artifacts if item.get("name") == name]
     if len(matches) > 1 or (not matches and run.get("status") == "completed"):
@@ -443,7 +618,7 @@ def _dispatch_input_artifact(target: ReleaseTarget, run: dict[str, Any], inputs:
         member = f"{kind}-dispatch.json"
         download_artifact(target.repository, artifact, output, (member,), max_bytes=limit)
         recorded = parse_release_json(_read(output / member, limit))
-    if recorded != {"run": str(identifier), "attempt": "1", "inputs": inputs}:
+    if recorded != {"run": str(identifier), "attempt": str(attempt), "inputs": inputs}:
         raise ValueError("the workflow's dispatch inputs differ from the retained request")
     return artifact
 
@@ -494,7 +669,7 @@ def recover_event(settings: Config, target: ReleaseTarget, state: Path, *, run: 
         raise ValueError("event recovery requires an immutable Cargo release with frozen benchmark and signed native acceptance")
     transfer = _read(state / "transfer.json", 1024 * 1024)
     verify_published_inventory(settings.root, target, transfer, transfer_sha256=_digest_file(state / "reviewed.sha256"))
-    selected, _ = _failed_event(policy, target, run, partial(api, repository=target.repository))
+    selected, _, _ = _failed_event(policy, target, run, partial(api, repository=target.repository))
 
     def reviewed_proof() -> str:
         accepted = _object(parse_release_json(_read(state / "acceptance.json", 1024 * 1024)), "reviewed acceptance")
@@ -567,7 +742,8 @@ def upload(settings: Config, target: ReleaseTarget, state: Path, *, failed_run: 
                 raise ValueError("missing published-event proof in the original dispatch request")
             selected = _event_selection(_object(parse_release_json(proof), "original published-event proof"))
             if isinstance(selected, _RecoveredEvent):
-                _recheck_recovery(policy, target, selected, partial(api, repository=target.repository))()
+                _, recheck = _recheck_recovery(policy, target, selected, partial(api, repository=target.repository))
+                recheck()
             else:
                 verify_published_event(policy, target, selected, partial(api, repository=target.repository))
             print(f"Continue the existing registry deployment at {url}")
@@ -580,7 +756,8 @@ def upload(settings: Config, target: ReleaseTarget, state: Path, *, failed_run: 
         selected = _event_selection(_object(parse_release_json(original), "recovered event proof"))
         if not isinstance(selected, _RecoveredEvent) or policy.benchmark_asset is None or registry != "crates-io":
             raise ValueError("invalid recovered Cargo event")
-        _recheck_recovery(policy, target, selected, partial(api, repository=target.repository))()
+        _, recheck = _recheck_recovery(policy, target, selected, partial(api, repository=target.repository))
+        recheck()
         inputs = _registry_inputs(settings.root, policy, target.tag, state, transfer, selected)
         if inputs["proof"].encode("utf-8") != original:
             raise ValueError("reviewed evidence differs from the reconstructed event receipt")
@@ -657,20 +834,20 @@ def _verify_hosted(settings: Config, args: argparse.Namespace) -> int | None:
         raise ValueError("registry dispatch requires a configured registry")
     if os.environ.get("GITHUB_REPOSITORY") != publishing.repository:
         raise ValueError("unexpected workflow repository")
-    event = _object(parse_release_json(_read(Path(os.environ["GITHUB_EVENT_PATH"]), 1024 * 1024)), "workflow event")
-    commit = _sha(os.environ["GITHUB_SHA"])
-    policy = _policy(settings, commit)
-    ref = os.environ["GITHUB_REF"]
+    event = _object(parse_release_json(_read(Path(_runner_value("GITHUB_EVENT_PATH")), 1024 * 1024)), "workflow event")
+    commit = _sha(_runner_value("GITHUB_SHA"))
+    ref = _runner_value("GITHUB_REF")
+    event_name = _runner_value("GITHUB_EVENT_NAME")
     if args.operation == "event-receipt":
-        if os.environ["GITHUB_EVENT_NAME"] != "release" or os.environ["GITHUB_RUN_ATTEMPT"] != "1":
+        if event_name != "release" or _runner_value("GITHUB_RUN_ATTEMPT") != "1":
             raise ValueError("expected original published release event")
+        run_id = _runner_number("GITHUB_RUN_ID")
         source = validate_event(event, publishing.repository, commit, ref)
+        policy = _policy(settings, commit)
         observed = check_reviewed_release(settings, source.tag, event=source, require_crate_asset=publishing.registry == "crates-io")
         if not observed.immutable:
             raise ValueError("registry dispatch requires an immutable release")
-        receipt = dict(
-            repository=publishing.repository, tag=source.tag, commit=commit, release_id=source.release_id, run=os.environ["GITHUB_RUN_ID"], attempt="1"
-        )
+        receipt = dict(repository=publishing.repository, tag=source.tag, commit=commit, release_id=source.release_id, run=str(run_id), attempt="1")
         if policy.benchmark_asset is not None:
             digests = {name: digest for name, _, _, digest in observed.assets}
             receipt.update(
@@ -679,9 +856,10 @@ def _verify_hosted(settings: Config, args: argparse.Namespace) -> int | None:
             )
         _retain(args.output, deterministic_json(receipt))
         return None
-    if os.environ["GITHUB_EVENT_NAME"] != "workflow_dispatch":
+    if event_name != "workflow_dispatch":
         raise ValueError("expected a registry workflow dispatch")
     attempt = _dispatch_attempt(_runner_number("GITHUB_RUN_ATTEMPT"))
+    policy = _policy(settings, commit)
     inputs = _object(event.get("inputs"), "registry dispatch inputs", {"tag", "transfer", "proof"})
     serialized, selected = inputs["transfer"], inputs["proof"]
     if not isinstance(serialized, str) or not isinstance(selected, str):
@@ -740,7 +918,11 @@ def _verify_hosted(settings: Config, args: argparse.Namespace) -> int | None:
         _require_registry_rerun(target, history, _runner_number("GITHUB_RUN_ID"), attempt)
     if lookup_version(publishing.registry_destination, publishing.package, target.tag[1:]).present:
         raise ValueError("registry version already exists; verify its checksum before recovery")
-    with publish_directory(args.output) if args.output is not None else nullcontext() as stage:
+    output = nullcontext()
+    if args.output is not None:
+        verified = {name: (len(data), sha256(data)) for name, data in files.items()}
+        output = publish_directory(args.output, verify_existing=partial(_check_existing_assets, verified))
+    with output as stage:
         if stage is not None:
             if not any(name.endswith(".whl") for name in files) or not any(name.endswith(".tar.gz") for name in files):
                 raise ValueError("expected the signed Python wheel and source distribution")

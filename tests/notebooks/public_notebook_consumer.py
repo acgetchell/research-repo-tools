@@ -4,27 +4,24 @@ import ast
 import contextlib
 import io
 import json
-import sys
 import tempfile
-import unittest
 import warnings
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, override
+from typing import Any
 from unittest.mock import patch
 
-if __package__ in (None, ""):
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+import pytest
 
 from research_repo_tools.cli import main
 from tests.fixtures.notebooks import code
 
 
-class Consumer(unittest.TestCase):
-    @override
-    def setUp(self):
+class Consumer:
+    @pytest.fixture(autouse=True)
+    def prepare_consumer(self, resources):
         self.temporary = tempfile.TemporaryDirectory(prefix="notebook consumer ")
-        self.addCleanup(self.temporary.cleanup)
+        resources.callback(self.temporary.cleanup)
         self.root = Path(self.temporary.name).resolve()
         self.path = self.root / "analysis with spaces.ipynb"
 
@@ -47,7 +44,7 @@ class Consumer(unittest.TestCase):
 
 
 class TestExecutionPreflight(Consumer):
-    def test_installed_notebook_extra_resolves_node_annotations(self):
+    def test_installed_notebook_extra_resolves_node_annotations(self, subtests):
         from typing import get_type_hints
 
         from nbformat import NotebookNode
@@ -55,12 +52,11 @@ class TestExecutionPreflight(Consumer):
         from research_repo_tools import notebooks
 
         for owner in (notebooks.Notebook, notebooks.clear_node, notebooks.generated_state, notebooks.serialize):
-            with self.subTest(owner=owner.__name__):
-                self.assertIs(get_type_hints(owner)["node"], NotebookNode)
+            with subtests.test(owner=owner.__name__):
+                assert get_type_hints(owner)["node"] is NotebookNode
 
-    @override
-    def setUp(self):
-        super().setUp()
+    @pytest.fixture(autouse=True)
+    def prepare_execution_preflight(self, prepare_consumer):
         self.path = self.root / "notebooks" / "analysis with spaces.ipynb"
         self.path.parent.mkdir()
         self.write([code("raise AssertionError('must not execute')\n")])
@@ -78,14 +74,14 @@ class TestExecutionPreflight(Consumer):
             contextlib.redirect_stderr(err),
         ):
             status = main(["--root", str(self.root), "notebooks", "execute", *map(str, paths), "--output-dir", output_dir])
-        self.assertEqual(status, 1)
-        self.assertEqual(out.getvalue(), "")
-        self.assertIn(message, err.getvalue())
+        assert status == 1
+        assert out.getvalue() == ""
+        assert message in err.getvalue()
         runtime.assert_not_called()
         execute.assert_not_called()
         publish.assert_not_called()
-        self.assertEqual(set(self.root.rglob("*")), entries)
-        self.assertEqual({path: path.read_bytes() for path in originals}, originals)
+        assert set(self.root.rglob("*")) == entries
+        assert {path: path.read_bytes() for path in originals} == originals
 
     def test_clear_preserves_a_notebook_edited_before_publication(self):
         from research_repo_tools import files
@@ -104,12 +100,12 @@ class TestExecutionPreflight(Consumer):
         errors = io.StringIO()
         with patch.object(files, "replace_many", side_effect=publish), contextlib.redirect_stderr(errors):
             status = main(["--root", str(self.root), "notebooks", "clear", str(self.path)])
-        self.assertEqual(status, 1, errors.getvalue())
-        self.assertIn("changed before publication", errors.getvalue())
-        self.assertIsNotNone(concurrent_payload)
-        self.assertEqual(self.path.read_bytes(), concurrent_payload)
+        assert status == 1, errors.getvalue()
+        assert "changed before publication" in errors.getvalue()
+        assert concurrent_payload is not None
+        assert self.path.read_bytes() == concurrent_payload
 
-    def test_output_root_and_all_ancestors_are_checked_before_any_kernel(self):
+    def test_output_root_and_all_ancestors_are_checked_before_any_kernel(self, subtests):
         second = self.path.parent / "blocked" / "second.ipynb"
         second.parent.mkdir()
         second.write_bytes(self.path.read_bytes())
@@ -119,30 +115,30 @@ class TestExecutionPreflight(Consumer):
             ("nested-output", self.root / "nested-output/notebooks/blocked"),
         )
         for output_dir, blocker in cases:
-            with self.subTest(output_dir=output_dir):
+            with subtests.test(output_dir=output_dir):
                 if not blocker.exists():
                     blocker.parent.mkdir(parents=True, exist_ok=True)
                     blocker.write_bytes(b"preserve blocker\r\n\x00\xff")
-                self.assertTrue(blocker.is_file())
+                assert blocker.is_file()
                 if output_dir == "nested-output":
                     prior = blocker.parent / self.path.name
                     prior.write_bytes(b"previous notebook artifact\r\n")
                     prior.with_suffix(".report.json").write_bytes(b"previous report\r\n")
                 self.assert_execution_rejected([self.path, second], output_dir=output_dir, message="notebook artifact parent is not a directory")
 
-    def test_portable_case_and_unicode_selections_fail_on_every_filesystem(self):
+    def test_portable_case_and_unicode_selections_fail_on_every_filesystem(self, subtests):
         for names in (("Analysis.ipynb", "analysis.ipynb"), ("caf\u00e9.ipynb", "cafe\u0301.ipynb")):
-            with self.subTest(names=names):
+            with subtests.test(names=names):
                 first, alias = (self.path.parent / name for name in names)
                 first.write_bytes(self.path.read_bytes())
                 if alias.exists():
                     # Native case/normalization-insensitive volumes expose the
                     # same source through both spellings; do not rewrite it.
-                    self.assertTrue(first.samefile(alias))
+                    assert first.samefile(alias)
                 else:
                     # Distinct entries still collide under the portable policy.
                     alias.write_bytes(first.read_bytes())
-                    self.assertFalse(first.samefile(alias))
+                    assert not first.samefile(alias)
                 self.assert_execution_rejected([first, alias], output_dir="artifacts", message="duplicate target paths")
 
     def test_portable_artifact_alias_of_another_source_fails_before_execution(self):
@@ -163,10 +159,10 @@ class TestExecutionPreflight(Consumer):
             linked_parent.symlink_to(real_parent, target_is_directory=True)
         except OSError as error:
             if getattr(error, "winerror", None) == 1314:
-                self.skipTest(f"native symlink privilege unavailable: {error}")
+                pytest.skip(f"native symlink privilege unavailable: {error}")
             raise
-        self.assertTrue(linked_parent.is_symlink())
-        self.assertEqual(linked_parent.resolve(), real_parent)
+        assert linked_parent.is_symlink()
+        assert linked_parent.resolve() == real_parent
         prior = real_parent / self.path.name
         prior.write_bytes(b"previous notebook artifact\r\n")
         prior.with_suffix(".report.json").write_bytes(b"previous report\r\n")
@@ -177,8 +173,8 @@ class TestInspection(Consumer):
     def test_counts_physical_source_lines_in_string_and_array_cells(self):
         self.write([code(""), code(["x = 'a\u2028b\x85c'\r", "\ny = 1\rz = 2"], "mixed"), code("\n\n", "blank")])
         status, out, err = self.run_cli("inspect", "--json", "--no-preview")
-        self.assertEqual((status, err), (0, ""))
-        self.assertEqual([cell["source_lines"] for cell in json.loads(out)["notebooks"][0]["cells"]], [0, 3, 2])
+        assert (status, err) == (0, "")
+        assert [cell["source_lines"] for cell in json.loads(out)["notebooks"][0]["cells"]] == [0, 3, 2]
 
     def test_one_shot_selection_is_inspected_and_empty_selection_is_rejected(self):
         from research_repo_tools.notebook_inspect import inspect
@@ -187,8 +183,8 @@ class TestInspection(Consumer):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             inspect(iter([self.path]), as_json=True)
-        self.assertEqual([item["path"] for item in json.loads(out.getvalue())["notebooks"]], [str(self.path)])
-        with self.assertRaisesRegex(ValueError, "at least one"):
+        assert [item["path"] for item in json.loads(out.getvalue())["notebooks"]] == [str(self.path)]
+        with pytest.raises(ValueError, match="at least one"):
             inspect(iter(()), as_json=True)
 
     def test_invalid_output_policy_fails_before_notebook_inspection(self):
@@ -196,15 +192,15 @@ class TestInspection(Consumer):
 
         outputs = json.loads('"typo"')
         with patch.object(notebooks, "selected", side_effect=AssertionError("must reject policy before reading notebooks")):
-            with self.assertRaisesRegex(ValueError, "notebooks.outputs must be clear or preserve"):
+            with pytest.raises(ValueError, match="notebooks.outputs must be clear or preserve"):
                 notebooks.check([self.path], outputs=outputs)
 
-    def test_notebook_settings_construction_and_replacement_preserve_policies(self):
+    def test_notebook_settings_construction_and_replacement_preserve_policies(self, subtests):
         from research_repo_tools.config import NotebookSettings
 
         defaults = NotebookSettings()
-        self.assertEqual(defaults.outputs, "clear")
-        self.assertEqual(replace(defaults, outputs="preserve").outputs, "preserve")
+        assert defaults.outputs == "clear"
+        assert replace(defaults, outputs="preserve").outputs == "preserve"
         # Deliberately malformed runtime inputs from untyped callers.
         cases: tuple[tuple[dict[str, Any], str], ...] = (
             ({"outputs": "typo"}, "notebooks.outputs"),
@@ -219,13 +215,13 @@ class TestInspection(Consumer):
             ({"reset": {}}, "notebooks.reset"),
         )
         for changes, message in cases:
-            with self.subTest(changes=changes):
-                with self.assertRaisesRegex(ValueError, message):
+            with subtests.test(changes=changes):
+                with pytest.raises(ValueError, match=message):
                     NotebookSettings(**changes)
-                with self.assertRaisesRegex(ValueError, message):
+                with pytest.raises(ValueError, match=message):
                     replace(defaults, **changes)
 
-    def test_nested_notebook_settings_retain_invariants_and_own_collections(self):
+    def test_nested_notebook_settings_retain_invariants_and_own_collections(self, subtests):
         from research_repo_tools.config import NotebookAdvice, NotebookLab, NotebookReset
 
         rules = json.loads('["E", "F"]')
@@ -233,8 +229,8 @@ class TestInspection(Consumer):
         advice, reset = NotebookAdvice(ruff_rules=rules), NotebookReset(sources=paths, scratch=paths, checkpoints=paths)
         rules.append("invalid rule")
         paths.append("\0")
-        self.assertEqual(advice.ruff_rules, ("E", "F"))
-        self.assertEqual((reset.sources, reset.scratch, reset.checkpoints), (("notebooks",),) * 3)
+        assert advice.ruff_rules == ("E", "F")
+        assert (reset.sources, reset.scratch, reset.checkpoints) == (("notebooks",),) * 3
         cases: tuple[tuple[Any, dict[str, Any], str], ...] = (
             (NotebookAdvice, {"descriptive_ids": "false"}, "descriptive-ids"),
             (NotebookAdvice, {"strict": 1}, "strict"),
@@ -248,10 +244,10 @@ class TestInspection(Consumer):
             (NotebookReset, {"checkpoints": ["\0"]}, "literal paths"),
         )
         for constructor, changes, message in cases:
-            with self.subTest(constructor=constructor.__name__, changes=changes):
-                with self.assertRaisesRegex(ValueError, message):
+            with subtests.test(constructor=constructor.__name__, changes=changes):
+                with pytest.raises(ValueError, match=message):
                     constructor(**changes)
-                with self.assertRaisesRegex(ValueError, message):
+                with pytest.raises(ValueError, match=message):
                     replace(constructor(), **changes)
 
     def test_repair_inventory_preserves_positions_existing_ids_bytes_and_privacy(self):
@@ -261,43 +257,43 @@ class TestInspection(Consumer):
         missing["execution_count"] = 7
         original = self.write([missing, code(cell_id="reused"), code(cell_id="reused"), code(cell_id="invalid id"), None], minor=2)
         status, out, err = self.run_cli("inspect", "--json", "--no-preview")
-        self.assertEqual((status, err), (0, ""))
-        self.assertNotIn("secret source", out)
-        self.assertNotIn("private stored output", out)
+        assert (status, err) == (0, "")
+        assert "secret source" not in out
+        assert "private stored output" not in out
         report = json.loads(out)
-        self.assertEqual(report["schema"], 1)
+        assert report["schema"] == 1
         notebook = report["notebooks"][0]
-        self.assertEqual(notebook["path"], str(self.path))
-        self.assertTrue(notebook["problems"])
+        assert notebook["path"] == str(self.path)
+        assert notebook["problems"]
         cells = notebook["cells"]
-        self.assertEqual([cell["number"] for cell in cells], [1, 2, 3, 4, 5])
-        self.assertEqual([cell["id_status"] for cell in cells], ["missing", "existing", "duplicate", "invalid", "missing"])
-        self.assertIsNone(cells[0]["id"])
-        self.assertEqual(cells[3]["id"], "invalid id")
-        self.assertEqual((cells[0]["source_lines"], cells[0]["output_count"], cells[0]["execution_count"]), (2, 1, 7))
-        self.assertNotIn("preview", cells[0])
-        self.assertEqual(self.path.read_bytes(), original)
+        assert [cell["number"] for cell in cells] == [1, 2, 3, 4, 5]
+        assert [cell["id_status"] for cell in cells] == ["missing", "existing", "duplicate", "invalid", "missing"]
+        assert cells[0]["id"] is None
+        assert cells[3]["id"] == "invalid id"
+        assert (cells[0]["source_lines"], cells[0]["output_count"], cells[0]["execution_count"]) == (2, 1, 7)
+        assert "preview" not in cells[0]
+        assert self.path.read_bytes() == original
         status, out, err = self.run_cli("inspect")
-        self.assertEqual(status, 0, err)
-        self.assertIn("secret source second line", out)
-        self.assertIn("cell 5", out)
-        self.assertIn("(missing)", out)
-        self.assertNotIn("private stored output", out)
-        self.assertEqual(self.path.read_bytes(), original)
+        assert status == 0, err
+        assert "secret source second line" in out
+        assert "cell 5" in out
+        assert "(missing)" in out
+        assert "private stored output" not in out
+        assert self.path.read_bytes() == original
 
     def test_malformed_fields_are_reported_without_serializing_arbitrary_values(self):
         private = {"sensitive": "must not leak"}
         original = self.write([{"cell_type": private, "id": private, "source": [private], "metadata": []}, code()])
         status, out, err = self.run_cli("inspect", "--json")
-        self.assertEqual((status, err), (0, ""))
-        self.assertNotIn("must not leak", out)
+        assert (status, err) == (0, "")
+        assert "must not leak" not in out
         cell = json.loads(out)["notebooks"][0]["cells"][0]
-        self.assertEqual(cell["id_status"], "invalid")
-        self.assertIsNone(cell["source_lines"])
-        self.assertGreaterEqual(len(cell["problems"]), 4)
-        self.assertEqual(self.path.read_bytes(), original)
+        assert cell["id_status"] == "invalid"
+        assert cell["source_lines"] is None
+        assert len(cell["problems"]) >= 4
+        assert self.path.read_bytes() == original
 
-    def test_unreadable_or_ambiguous_input_fails_without_partial_json(self):
+    def test_unreadable_or_ambiguous_input_fails_without_partial_json(self, subtests):
         for raw in (
             b'{"nbformat":4,"nbformat":4,"cells":[]}',
             b'{"nbformat":4,"cells":[],"value":1e999}',
@@ -307,45 +303,45 @@ class TestInspection(Consumer):
             b"\xff",
             b"{",
         ):
-            with self.subTest(raw=raw):
+            with subtests.test(raw=raw):
                 self.path.write_bytes(raw)
                 status, out, err = self.run_cli("inspect", "--json")
-                self.assertEqual((status, out), (1, ""))
-                self.assertIn(str(self.path), err)
-                self.assertEqual(self.path.read_bytes(), raw)
+                assert (status, out) == (1, "")
+                assert str(self.path) in err
+                assert self.path.read_bytes() == raw
         self.write([code()])
         status, out, err = self.run_cli("inspect", "missing.ipynb", "--json")
-        self.assertEqual((status, out), (1, ""))
+        assert (status, out) == (1, "")
 
-    def test_duplicate_keys_never_expose_private_payloads(self):
+    def test_duplicate_keys_never_expose_private_payloads(self, subtests):
         for field in ("source", "metadata", "outputs"):
-            with self.subTest(field=field):
+            with subtests.test(field=field):
                 private = '{"private marker":1,"private marker":2}'
                 value = '[{"data":{"application/json":' + private + "}}]" if field == "outputs" else private
                 raw = ('{"nbformat":4,"cells":[{"' + field + '":' + value + "}]}").encode()
                 self.path.write_bytes(raw)
                 status, out, err = self.run_cli("inspect", "--json", "--no-preview")
-                self.assertEqual((status, out), (1, ""))
-                self.assertIn("duplicate JSON key", err)
-                self.assertNotIn("private marker", err)
-                self.assertEqual(self.path.read_bytes(), raw)
+                assert (status, out) == (1, "")
+                assert "duplicate JSON key" in err
+                assert "private marker" not in err
+                assert self.path.read_bytes() == raw
 
-    def test_non_finite_numbers_never_expose_private_payloads(self):
+    def test_non_finite_numbers_never_expose_private_payloads(self, subtests):
         for field in ("source", "metadata", "outputs"):
             for token in ("8675309123456789e999", "-8675309123456789e999", "NaN", "Infinity", "-Infinity"):
-                with self.subTest(field=field, token=token):
+                with subtests.test(field=field, token=token):
                     private = '{"private marker":' + token + "}"
                     value = '[{"data":{"application/json":' + private + "}}]" if field == "outputs" else private
                     raw = ('{"nbformat":4,"cells":[{"' + field + '":' + value + "}]}").encode()
                     self.path.write_bytes(raw)
                     status, out, err = self.run_cli("inspect", "--json", "--no-preview")
-                    self.assertEqual((status, out), (1, ""))
-                    self.assertIn("non-finite JSON number", err)
-                    self.assertNotIn(token, err)
-                    self.assertNotIn("private marker", err)
-                    self.assertEqual(self.path.read_bytes(), raw)
+                    assert (status, out) == (1, "")
+                    assert "non-finite JSON number" in err
+                    assert token not in err
+                    assert "private marker" not in err
+                    assert self.path.read_bytes() == raw
 
-    def test_unicode_strings_are_validated_without_exposing_private_values(self):
+    def test_unicode_strings_are_validated_without_exposing_private_values(self, subtests):
         for fields in (
             {"metadata": {"private marker": "\ud800"}},
             {"metadata": {"\udfff": "private marker"}},
@@ -353,19 +349,19 @@ class TestInspection(Consumer):
             {"source": ["\udfff"]},
             {"outputs": [{"output_type": "stream", "name": "stdout", "text": "\ud800"}]},
         ):
-            with self.subTest(fields=list(fields)):
+            with subtests.test(fields=list(fields)):
                 original = self.write([{**code(), **fields}])
                 status, out, err = self.run_cli("inspect", "--json", "--no-preview")
-                self.assertEqual((status, out), (1, ""))
-                self.assertIn("unpaired Unicode surrogate", err)
-                self.assertNotIn("private marker", err)
-                self.assertEqual(self.path.read_bytes(), original)
+                assert (status, out) == (1, "")
+                assert "unpaired Unicode surrogate" in err
+                assert "private marker" not in err
+                assert self.path.read_bytes() == original
         original = self.write([code('text = "😀"')])
-        self.assertIn(b"\\ud83d\\ude00", original)
+        assert b"\\ud83d\\ude00" in original
         status, out, err = self.run_cli("inspect", "--json")
-        self.assertEqual((status, err), (0, ""))
-        self.assertIn("😀", json.loads(out)["notebooks"][0]["cells"][0]["preview"])
-        self.assertEqual(self.path.read_bytes(), original)
+        assert (status, err) == (0, "")
+        assert "😀" in json.loads(out)["notebooks"][0]["cells"][0]["preview"]
+        assert self.path.read_bytes() == original
 
 
 class TestAdvice(Consumer):
@@ -378,13 +374,13 @@ class TestAdvice(Consumer):
         out, err = io.StringIO(), io.StringIO()
         with patch("research_repo_tools.notebooks._execute") as execute, contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             status = main(["--root", str(self.root), "notebooks", "execute", str(self.path)])
-        self.assertEqual(status, 1)
-        self.assertEqual(out.getvalue(), "")
-        self.assertIn("unpaired Unicode surrogate", err.getvalue())
-        self.assertNotIn("private marker", err.getvalue())
+        assert status == 1
+        assert out.getvalue() == ""
+        assert "unpaired Unicode surrogate" in err.getvalue()
+        assert "private marker" not in err.getvalue()
         execute.assert_not_called()
-        self.assertFalse((self.root / "target").exists())
-        self.assertEqual(self.path.read_bytes(), original)
+        assert not (self.root / "target").exists()
+        assert self.path.read_bytes() == original
 
     def test_generated_and_positional_identity_are_only_advice(self):
         original = self.write(
@@ -394,16 +390,16 @@ class TestAdvice(Consumer):
                 code(cell_id="calculate-value"),
             ]
         )
-        self.assertEqual(self.run_cli("check")[0], 0)
+        assert self.run_cli("check")[0] == 0
         status, out, err = self.run_cli("advise")
-        self.assertEqual(status, 0, err)
-        self.assertIn("cell 1 (a0b1c2d3)", err)
-        self.assertIn("cell 2 (cell-2)", err)
-        self.assertNotIn("cell 3", err)
-        self.assertEqual(self.run_cli("advise", "--strict")[0], 1)
+        assert status == 0, err
+        assert "cell 1 (a0b1c2d3)" in err
+        assert "cell 2 (cell-2)" in err
+        assert "cell 3" not in err
+        assert self.run_cli("advise", "--strict")[0] == 1
         self.configure("descriptive-ids=false\nstrict=true\n")
-        self.assertEqual(self.run_cli("advise")[0], 0)
-        self.assertEqual(self.path.read_bytes(), original)
+        assert self.run_cli("advise")[0] == 0
+        assert self.path.read_bytes() == original
 
     def test_native_ruff_annotations_exceptions_and_consumer_library_policy(self):
         self.configure(
@@ -415,14 +411,14 @@ class TestAdvice(Consumer):
             [code("import pandas as pd\nimport csv\n\ndef calculate(value):\n    try:\n        return value + 1\n    except Exception:\n        return 0\n")]
         )
         status, out, err = self.run_cli("advise")
-        self.assertEqual(status, 0, err)
+        assert status == 0, err
         for message in ("ANN001", "ANN201", "BLE001", "TID251", "Prefer Polars", "cell 1 (calculate-value)"):
-            self.assertIn(message, err)
-        self.assertEqual(self.run_cli("advise", "--strict")[0], 1)
-        self.assertEqual(self.path.read_bytes(), original)
-        self.assertFalse((self.root / ".ruff_cache").exists())
+            assert message in err
+        assert self.run_cli("advise", "--strict")[0] == 1
+        assert self.path.read_bytes() == original
+        assert not (self.root / ".ruff_cache").exists()
         self.configure("descriptive-ids=false\n")
-        self.assertEqual(self.run_cli("advise")[2], "")
+        assert self.run_cli("advise")[2] == ""
 
     def test_magic_skips_are_informational_and_no_cell_can_execute(self):
         self.configure('descriptive-ids=false\nsubprocess-timeout=true\nruff-rules=["ANN"]\nstrict=true\n')
@@ -437,99 +433,99 @@ class TestAdvice(Consumer):
             ]
         )
         status, out, err = self.run_cli("advise")
-        self.assertEqual(status, 0, err)
-        self.assertEqual(sum(line.startswith("INFO ") and "ruff advice:" not in line for line in err.splitlines()), 3)
-        self.assertNotIn("WARNING", err)
-        self.assertFalse(sentinel.exists())
-        self.assertEqual(self.path.read_bytes(), original)
+        assert status == 0, err
+        assert sum(line.startswith("INFO ") and "ruff advice:" not in line for line in err.splitlines()) == 3
+        assert "WARNING" not in err
+        assert not sentinel.exists()
+        assert self.path.read_bytes() == original
 
     def test_timeout_advice_is_opt_in_and_distinguishes_explicit_bounds(self):
         original = self.write(
             [code('import subprocess\nsubprocess.run(["tool"])\n"Δ"; subprocess.check_output(["tool"], timeout=None)\nsubprocess.run(["tool"], timeout=10)\n')]
         )
-        self.assertEqual(self.run_cli("advise")[2], "")
+        assert self.run_cli("advise")[2] == ""
         self.configure("subprocess-timeout=true\n")
         status, out, err = self.run_cli("advise", "--strict")
-        self.assertEqual(status, 1)
-        self.assertEqual(err.count("WARNING"), 2)
-        self.assertIn("(calculate-value):2:1", err)
-        self.assertIn("(calculate-value):3:6", err)
-        self.assertEqual(self.path.read_bytes(), original)
+        assert status == 1
+        assert err.count("WARNING") == 2
+        assert "(calculate-value):2:1" in err
+        assert "(calculate-value):3:6" in err
+        assert self.path.read_bytes() == original
 
-    def test_timeout_advice_suppresses_parser_warnings_without_skipping_valid_cells(self):
+    def test_timeout_advice_suppresses_parser_warnings_without_skipping_valid_cells(self, subtests):
         source = r'pattern = "\q"' + '\nsubprocess.run(["tool"])\n'
         with warnings.catch_warnings(record=True, action="always", category=SyntaxWarning) as emitted:
             ast.parse(source)
-        self.assertEqual([item.category for item in emitted], [SyntaxWarning])
+        assert [item.category for item in emitted] == [SyntaxWarning]
         self.configure("descriptive-ids=false\nsubprocess-timeout=true\n")
         original = self.write([code(source), code("if True print(1)", "invalid-syntax")])
         for action in ("always", "error"):
-            with self.subTest(action=action):
+            with subtests.test(action=action):
                 with warnings.catch_warnings(record=True, action=action, category=SyntaxWarning) as emitted:
                     status, out, err = self.run_cli("advise", "--strict")
-                    self.assertEqual(emitted, [])
+                    assert emitted == []
                     # The caller's warning policy still applies after advice.
                     if action == "error":
-                        with self.assertRaises(SyntaxError):
+                        with pytest.raises(SyntaxError):
                             ast.parse(source)
                     else:
                         ast.parse(source)
-                        self.assertEqual([item.category for item in emitted], [SyntaxWarning])
-                self.assertEqual(status, 1)
-                self.assertIn("cell 1 (calculate-value):2:1: subprocess-timeout", err)
-                self.assertEqual(err.count("WARNING"), 1)
-                self.assertEqual(err.count("INFO"), 1)
-                self.assertIn("cell 2 (invalid-syntax): plain-AST timeout advice skipped", err)
-                self.assertIn("1 advisory warning(s), 1 skipped cell(s)", out)
-                self.assertNotIn("SyntaxWarning", err)
-                self.assertEqual(self.path.read_bytes(), original)
+                        assert [item.category for item in emitted] == [SyntaxWarning]
+                assert status == 1
+                assert "cell 1 (calculate-value):2:1: subprocess-timeout" in err
+                assert err.count("WARNING") == 1
+                assert err.count("INFO") == 1
+                assert "cell 2 (invalid-syntax): plain-AST timeout advice skipped" in err
+                assert "1 advisory warning(s), 1 skipped cell(s)" in out
+                assert "SyntaxWarning" not in err
+                assert self.path.read_bytes() == original
 
     def test_invalid_ruff_configuration_and_syntax_are_always_errors(self):
         self.configure('ruff-rules=["NOTARULE999"]\n')
         self.write([code()])
         status, out, err = self.run_cli("advise")
-        self.assertEqual(status, 1)
-        self.assertIn("ERROR", err)
+        assert status == 1
+        assert "ERROR" in err
         self.configure('ruff-rules=["ANN"]\n')
         self.write([code("if True print(1)")])
         status, out, err = self.run_cli("advise")
-        self.assertEqual(status, 1)
-        self.assertIn("invalid-syntax", err)
+        assert status == 1
+        assert "invalid-syntax" in err
 
-    def test_inspection_does_not_weaken_strict_commands(self):
+    def test_inspection_does_not_weaken_strict_commands(self, subtests):
         broken = code()
         del broken["id"]
         original = self.write([broken], minor=2)
-        self.assertEqual(self.run_cli("inspect")[0], 0)
+        assert self.run_cli("inspect")[0] == 0
         for action in ("advise", "check", "clear", "execute", "lint"):
-            with self.subTest(action=action):
+            with subtests.test(action=action):
                 status, out, err = self.run_cli(action)
-                self.assertEqual(status, 1)
-                self.assertIn("nbformat 4.5", err)
-                self.assertEqual(self.path.read_bytes(), original)
-        self.assertFalse((self.root / "target").exists())
+                assert status == 1
+                assert "nbformat 4.5" in err
+                assert self.path.read_bytes() == original
+        assert not (self.root / "target").exists()
 
 
 class TestIdPattern(Consumer):
     def test_configured_pattern_cli_override_and_broad_default_preserve_existing_ids(self):
         original = self.write([code("value = 1", cell_id="Calculate_Value")])
         status, _out, err = self.run_cli("lint")
-        self.assertEqual(status, 0, err)
+        assert status == 0, err
         (self.root / "pyproject.toml").write_text(
             "[tool.research-repo-tools.notebooks]\nid-pattern='[a-z0-9]+(?:-[a-z0-9]+)*'\n",
             encoding="utf-8",
             newline="\n",
         )
         status, out, err = self.run_cli("lint")
-        self.assertEqual((status, out), (1, ""))
-        self.assertIn("cell 1 (Calculate_Value): id-pattern", err)
+        assert (status, out) == (1, "")
+        assert "cell 1 (Calculate_Value): id-pattern" in err
         status, _out, err = self.run_cli("lint", "--id-pattern", "[A-Za-z_]+")
-        self.assertEqual(status, 0, err)
-        self.assertEqual(self.path.read_bytes(), original)
+        assert status == 0, err
+        assert self.path.read_bytes() == original
         original = self.write([code("value = 1", cell_id="calculate-value")])
         status, _out, err = self.run_cli("lint")
-        self.assertEqual(status, 0, err)
-        self.assertEqual(self.path.read_bytes(), original)
+        assert status == 0, err
+        assert self.path.read_bytes() == original
 
 
 class TestInstallPolicy(Consumer):
@@ -555,11 +551,11 @@ class TestInstallPolicy(Consumer):
         ]
         original = self.write([code(source, f"wrapper-{index}") for index, source in enumerate(installing, 1)])
         status, _out, err = self.run_cli("lint")
-        self.assertEqual(status, 1, err)
-        self.assertEqual(err.count("dependency-install"), len(installing), err)
+        assert status == 1, err
+        assert err.count("dependency-install") == len(installing), err
         for index, source in enumerate(installing, 1):
-            self.assertIn(f"cell {index} (wrapper-{index}):{len(source.splitlines())}:1: dependency-install", err)
-        self.assertEqual(self.path.read_bytes(), original)
+            assert f"cell {index} (wrapper-{index}):{len(source.splitlines())}:1: dependency-install" in err
+        assert self.path.read_bytes() == original
 
         readonly = [
             "!pip list",
@@ -581,23 +577,23 @@ class TestInstallPolicy(Consumer):
         ]
         original = self.write([code(source, f"readonly-{index}") for index, source in enumerate(readonly, 1)])
         status, _out, err = self.run_cli("lint")
-        self.assertEqual(status, 0, err)
-        self.assertNotIn("dependency-install", err)
-        self.assertEqual(self.path.read_bytes(), original)
+        assert status == 0, err
+        assert "dependency-install" not in err
+        assert self.path.read_bytes() == original
 
-    def test_unicode_string_separators_preserve_installed_policy_line_numbers(self):
+    def test_unicode_string_separators_preserve_installed_policy_line_numbers(self, subtests):
         (self.root / "pyproject.toml").write_bytes(b'[project]\nrequires-python=">=3.15"\n[tool.research-repo-tools.notebooks]\nprohibit-installs=true\n')
         for separator in ("\f", "\x85", "\u2028", "\u2029"):
-            with self.subTest(separator=repr(separator)):
+            with subtests.test(separator=repr(separator)):
                 source = f'message = "before{separator}after"\nexample = "!pip install ignored"\n!pip install never-executed'
                 original = self.write([code(source, "physical-lines")])
                 status, _out, err = self.run_cli("lint")
-                self.assertEqual(status, 1, err)
-                self.assertIn("cell 1 (physical-lines):3:1: dependency-install", err)
-                self.assertEqual(err.count("dependency-install"), 1, err)
-                self.assertEqual(self.path.read_bytes(), original)
+                assert status == 1, err
+                assert "cell 1 (physical-lines):3:1: dependency-install" in err
+                assert err.count("dependency-install") == 1, err
+                assert self.path.read_bytes() == original
 
-    def test_positional_and_truthy_shell_arguments_are_checked_without_execution(self):
+    def test_positional_and_truthy_shell_arguments_are_checked_without_execution(self, subtests):
         (self.root / "pyproject.toml").write_bytes(b'[project]\nrequires-python=">=3.15"\n[tool.research-repo-tools.notebooks]\nprohibit-installs=true\n')
         for windows in (False, True):
             for function in ("Popen", "run"):
@@ -608,21 +604,21 @@ class TestInstallPolicy(Consumer):
                         "    -1,\n    None,\n    None,\n    None,\n    None,\n    None,\n    True,\n"
                         f"    {shell},\n" + ("    check=True,\n    timeout=10,\n" if function == "run" else "") + ")"
                     )
-                    with self.subTest(windows=windows, function=function, shell=shell), patch("research_repo_tools.notebook_policy._WINDOWS", windows):
+                    with subtests.test(windows=windows, function=function, shell=shell), patch("research_repo_tools.notebook_policy._WINDOWS", windows):
                         original = self.write([code(source, "positional-shell")])
                         status, _out, err = self.run_cli("lint")
-                        self.assertEqual("dependency-install" in err, bool(shell))
-                        self.assertEqual(status, int(shell), err)
-                        self.assertEqual(self.path.read_bytes(), original)
+                        assert ("dependency-install" in err) == bool(shell)
+                        assert status == int(shell), err
+                        assert self.path.read_bytes() == original
             source = 'import subprocess\n\nsubprocess.Popen("echo safe & pip install never-executed", shell=1)'
-            with self.subTest(windows=windows, keyword=True), patch("research_repo_tools.notebook_policy._WINDOWS", windows):
+            with subtests.test(windows=windows, keyword=True), patch("research_repo_tools.notebook_policy._WINDOWS", windows):
                 original = self.write([code(source, "truthy-shell")])
                 status, _out, err = self.run_cli("lint")
-                self.assertEqual(status, 1, err)
-                self.assertIn("cell 1 (truthy-shell):3:1: dependency-install", err)
-                self.assertEqual(self.path.read_bytes(), original)
+                assert status == 1, err
+                assert "cell 1 (truthy-shell):3:1: dependency-install" in err
+                assert self.path.read_bytes() == original
 
-    def test_host_shell_and_direct_string_commands_have_distinct_install_rules(self):
+    def test_host_shell_and_direct_string_commands_have_distinct_install_rules(self, subtests):
         (self.root / "pyproject.toml").write_bytes(b'[project]\nrequires-python=">=3.15"\n[tool.research-repo-tools.notebooks]\nprohibit-installs=true\n')
         for windows in (False, True):
             cases = (
@@ -635,14 +631,14 @@ class TestInstallPolicy(Consumer):
                 ('import subprocess\n\nsubprocess.run("pip install never-executed", check=True, timeout=10)', windows),
             )
             for source, expected in cases:
-                with self.subTest(windows=windows, source=source), patch("research_repo_tools.notebook_policy._WINDOWS", windows):
+                with subtests.test(windows=windows, source=source), patch("research_repo_tools.notebook_policy._WINDOWS", windows):
                     original = self.write([code(source, "native-command-grammar")])
                     status, _out, err = self.run_cli("lint")
-                    self.assertEqual("dependency-install" in err, expected)
-                    self.assertEqual(status, int(expected), err)
-                    self.assertEqual(self.path.read_bytes(), original)
+                    assert ("dependency-install" in err) == expected
+                    assert status == int(expected), err
+                    assert self.path.read_bytes() == original
 
-    def test_shell_comments_and_windows_quoted_carets_preserve_install_boundaries(self):
+    def test_shell_comments_and_windows_quoted_carets_preserve_install_boundaries(self, subtests):
         (self.root / "pyproject.toml").write_bytes(b'[project]\nrequires-python=">=3.15"\n[tool.research-repo-tools.notebooks]\nprohibit-installs=true\n')
         cases = (
             (False, "!echo ok;# comment; pip install never-executed", False),
@@ -650,26 +646,26 @@ class TestInstallPolicy(Consumer):
             (True, "import os\nos.system('echo \"^\" & pip install never-executed')", True),
         )
         for windows, source, expected in cases:
-            with self.subTest(windows=windows, source=source), patch("research_repo_tools.notebook_policy._WINDOWS", windows):
+            with subtests.test(windows=windows, source=source), patch("research_repo_tools.notebook_policy._WINDOWS", windows):
                 original = self.write([code(source, "shell-boundaries")])
                 status, _out, err = self.run_cli("lint")
-                self.assertEqual("dependency-install" in err, expected)
+                assert ("dependency-install" in err) == expected
                 if expected:
-                    self.assertEqual(status, 1)
+                    assert status == 1
                 else:
-                    self.assertEqual(status, 0, err)
-                self.assertEqual(self.path.read_bytes(), original)
+                    assert status == 0, err
+                assert self.path.read_bytes() == original
 
-    def test_quoted_shell_separators_do_not_block_installed_lint(self):
+    def test_quoted_shell_separators_do_not_block_installed_lint(self, subtests):
         (self.root / "pyproject.toml").write_bytes(b'[project]\nrequires-python=">=3.15"\n[tool.research-repo-tools.notebooks]\nprohibit-installs=true\n')
         for operator in (";", "&&", "||", "|", "&"):
-            with self.subTest(operator=operator):
+            with subtests.test(operator=operator):
                 original = self.write([code(f'!echo "{operator}" pip install never-executed', "quoted-operator")])
                 status, _out, err = self.run_cli("lint")
-                self.assertEqual(status, 0, err)
-                self.assertEqual(self.path.read_bytes(), original)
+                assert status == 0, err
+                assert self.path.read_bytes() == original
 
-    def test_shell_cell_multiline_literals_and_continuations_keep_original_lines(self):
+    def test_shell_cell_multiline_literals_and_continuations_keep_original_lines(self, subtests):
         (self.root / "pyproject.toml").write_bytes(b'[project]\nrequires-python=">=3.15"\n[tool.research-repo-tools.notebooks]\nprohibit-installs=true\n')
         cases = (
             ("%%bash\nprintf '%s\\n' '\npip install never-executed\n'", None),
@@ -693,85 +689,81 @@ class TestInstallPolicy(Consumer):
             ("%%bash\npip install never-executed\nprintf '%s\\n' $'it\\'s'", 2),
         )
         for source, line in cases:
-            with self.subTest(source=source):
+            with subtests.test(source=source):
                 original = self.write([code(source, "multiline-shell")])
                 status, _out, err = self.run_cli("lint")
-                self.assertEqual(status, int(line is not None), err)
+                assert status == int(line is not None), err
                 if line is None:
-                    self.assertNotIn("dependency-install", err)
+                    assert "dependency-install" not in err
                 else:
-                    self.assertIn(f"cell 1 (multiline-shell):{line}:1: dependency-install", err)
-                    self.assertEqual(err.count("dependency-install"), 1, err)
-                self.assertEqual(self.path.read_bytes(), original)
+                    assert f"cell 1 (multiline-shell):{line}:1: dependency-install" in err
+                    assert err.count("dependency-install") == 1, err
+                assert self.path.read_bytes() == original
 
-    def test_installed_lint_models_shell_vectors_without_executing_them(self):
+    def test_installed_lint_models_shell_vectors_without_executing_them(self, subtests):
         (self.root / "pyproject.toml").write_bytes(b'[project]\nrequires-python=">=3.15"\n[tool.research-repo-tools.notebooks]\nprohibit-installs=true\n')
         source = 'import subprocess\n\nsubprocess.run(["echo", "&&", "pip", "install", "never-executed"], shell=True, check=True, timeout=10)'
         original = self.write([code(source, "shell-vector")])
         for windows in (False, True):
-            with self.subTest(windows=windows), patch("research_repo_tools.notebook_policy._WINDOWS", windows):
+            with subtests.test(windows=windows), patch("research_repo_tools.notebook_policy._WINDOWS", windows):
                 status, _out, err = self.run_cli("lint")
                 if windows:
-                    self.assertEqual(status, 1)
-                    self.assertIn("cell 1 (shell-vector):3:1: dependency-install", err)
+                    assert status == 1
+                    assert "cell 1 (shell-vector):3:1: dependency-install" in err
                 else:
-                    self.assertNotIn("dependency-install", err)
-                self.assertEqual(self.path.read_bytes(), original)
+                    assert "dependency-install" not in err
+                assert self.path.read_bytes() == original
 
-    def test_installed_install_detection_ignores_parser_warning_policy(self):
+    def test_installed_install_detection_ignores_parser_warning_policy(self, subtests):
         (self.root / "pyproject.toml").write_bytes(b'[project]\nrequires-python=">=3.15"\n[tool.research-repo-tools.notebooks]\nprohibit-installs=true\n')
         original = self.write([code('import subprocess\npattern = "\\q"\nsubprocess.run(["pip", "install", "never-executed"])', "warning-policy")])
         for action in ("always", "error"):
-            with self.subTest(action=action), warnings.catch_warnings(record=True) as caught:
+            with subtests.test(action=action), warnings.catch_warnings(record=True) as caught:
                 warnings.simplefilter(action, SyntaxWarning)
                 filters = list(warnings.filters)
                 status, _out, err = self.run_cli("lint")
-                self.assertEqual(status, 1)
-                self.assertIn("cell 1 (warning-policy):3:1: dependency-install", err)
-                self.assertEqual(warnings.filters, filters)
-            self.assertEqual(caught, [])
-            self.assertEqual(self.path.read_bytes(), original)
+                assert status == 1
+                assert "cell 1 (warning-policy):3:1: dependency-install" in err
+                assert warnings.filters == filters
+            assert caught == []
+            assert self.path.read_bytes() == original
 
     def test_literal_subprocess_arguments_do_not_become_shell_commands(self):
         (self.root / "pyproject.toml").write_bytes(b'[project]\nrequires-python=">=3.15"\n[tool.research-repo-tools.notebooks]\nprohibit-installs=true\n')
         source = 'import subprocess\n\nsubprocess.run(\n    ["echo", ";", "pip", "install", "never-executed"],\n    check=True,\n    timeout=10,\n)'
         original = self.write([code(source, "literal-arguments")])
         status, _out, err = self.run_cli("lint")
-        self.assertEqual(status, 0, err)
-        self.assertEqual(self.path.read_bytes(), original)
+        assert status == 0, err
+        assert self.path.read_bytes() == original
 
-    def test_installed_lint_checks_wrapped_windows_commands_and_python_after_magics(self):
+    def test_installed_lint_checks_wrapped_windows_commands_and_python_after_magics(self, subtests):
         (self.root / "pyproject.toml").write_bytes(b'[project]\nrequires-python=">=3.15"\n[tool.research-repo-tools.notebooks]\nprohibit-installs=true\n')
         for source, line in (
             (r'!sudo env MODE=test "C:\Program Files\Python\Scripts\PIP.EXE" install never-executed', 1),
             ("%matplotlib inline\nimport subprocess\nsubprocess.run(args=['pip', 'install', 'never-executed'])", 3),
         ):
-            with self.subTest(source=source):
+            with subtests.test(source=source):
                 original = self.write([code(source, "mixed-install")])
                 status, _out, err = self.run_cli("lint")
-                self.assertEqual(status, 1)
-                self.assertIn(f"cell 1 (mixed-install):{line}:1: dependency-install", err)
-                self.assertEqual(self.path.read_bytes(), original)
+                assert status == 1
+                assert f"cell 1 (mixed-install):{line}:1: dependency-install" in err
+                assert self.path.read_bytes() == original
 
     def test_installed_lint_blocks_install_cells_without_execution_or_rewriting(self):
         (self.root / "pyproject.toml").write_bytes(b'[project]\nrequires-python=">=3.15"\n[tool.research-repo-tools.notebooks]\nprohibit-installs=true\n')
         original = self.write([code("%pip install package-that-must-not-be-installed\n", "environment-policy")])
         status, _out, err = self.run_cli("lint")
-        self.assertEqual(status, 1)
-        self.assertIn("cell 1 (environment-policy)", err)
-        self.assertIn("dependency-install", err)
-        self.assertEqual(self.path.read_bytes(), original)
+        assert status == 1
+        assert "cell 1 (environment-policy)" in err
+        assert "dependency-install" in err
+        assert self.path.read_bytes() == original
         original = self.write([code("import subprocess\nsubprocess.run(args=['uv', 'pip', 'install', 'never-executed'])\n", "keyword-install")])
         status, _out, err = self.run_cli("lint")
-        self.assertEqual(status, 1)
-        self.assertIn("cell 1 (keyword-install)", err)
-        self.assertIn("dependency-install", err)
-        self.assertEqual(self.path.read_bytes(), original)
+        assert status == 1
+        assert "cell 1 (keyword-install)" in err
+        assert "dependency-install" in err
+        assert self.path.read_bytes() == original
         original = self.write([code('message = """example\n%pip install never-executed\n"""\n')])
         status, _out, err = self.run_cli("lint")
-        self.assertNotIn("dependency-install", err)
-        self.assertEqual(self.path.read_bytes(), original)
-
-
-if __name__ == "__main__":
-    unittest.main()
+        assert "dependency-install" not in err
+        assert self.path.read_bytes() == original

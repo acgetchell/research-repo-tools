@@ -140,6 +140,9 @@ def test_literal_installs_have_stable_source_diagnostics_and_do_not_change_bytes
         'message = """\n%matplotlib inline\nsubprocess.run(["pip", "install", "numpy"])\n"""',
         r'!"C:\Program Files\echo.exe" pip install numpy',
         "!sudo env MODE=test pip show install",
+        r"!echo \; pip install numpy",
+        "!echo safe # comment; pip install numpy",
+        "!echo ok;# comment; pip install numpy",
     ],
 )
 def test_noninstalling_code_and_multiline_strings_are_not_flagged(tmp_path, source):
@@ -310,14 +313,6 @@ def test_quoted_shell_operators_remain_literal_arguments(tmp_path, operator, quo
         item = notebook(tmp_path, f"{prefix}echo {quote}{operator}{quote} pip install numpy")
         assert install_diagnostics(item) == []
         assert item.path.read_bytes() == item.original
-
-
-@pytest.mark.parametrize(
-    "source",
-    [r"!echo \; pip install numpy", "!echo safe # comment; pip install numpy", "!echo ok;# comment; pip install numpy"],
-)
-def test_escaped_operators_and_comments_do_not_create_commands(tmp_path, source):
-    assert install_diagnostics(notebook(tmp_path, source)) == []
 
 
 def test_shell_comment_does_not_hide_the_next_line(tmp_path):

@@ -12,14 +12,14 @@ import subprocess
 import sys
 import tempfile
 import tomllib
-import unittest
 import urllib.error
 from dataclasses import replace
 from email.message import Message
 from pathlib import Path
-from typing import Any, cast, override
+from typing import Any, cast
 from unittest.mock import Mock, patch
 
+import pytest
 import yaml
 
 from research_repo_tools import _registry_requests, changelog, cli, config, registry, release_metadata, toolchain, toolchain_config, update_release
@@ -38,7 +38,7 @@ from research_repo_tools.release_publishing import (
 )
 
 
-class TestPublishingConsumer(unittest.TestCase):
+class TestPublishingConsumer:
     def test_visibility_cli_checks_completed_assets_and_checksum_without_a_checkout(self):
         repository, tag, name = "example/project", "v1.2.3", "benchmark-1.2.3.tar.gz"
         version_url = "https://crates.io/api/v1/crates/sample/1.2.3"
@@ -59,8 +59,8 @@ class TestPublishingConsumer(unittest.TestCase):
         version = json.dumps({"version": {"crate": "sample", "num": "1.2.3", "yanked": False, "checksum": checksum}}).encode()
 
         def github(program, arguments, *, cwd, **kwargs):
-            self.assertEqual(program, "gh")
-            self.assertTrue(cwd.samefile(self.root))
+            assert program == "gh"
+            assert cwd.samefile(self.root)
             match arguments:
                 case ["release", "view", "v1.2.3", "--repo", "example/project", "--json", "databaseId,tagName"]:
                     body = {"databaseId": 9, "tagName": tag}
@@ -106,26 +106,26 @@ class TestPublishingConsumer(unittest.TestCase):
             patch("research_repo_tools.changelog.notes", side_effect=AssertionError("unexpected notes generation")),
             contextlib.redirect_stdout(io.StringIO()) as output,
         ):
-            self.assertEqual(cli.main(args), 0)
-            self.assertIn(checksum, output.getvalue())
-            self.assertEqual([call.args[0] for call in registry_get.call_args_list], [version_url, version_url])
-            self.assertEqual(provider.call_count, 8)
+            assert cli.main(args) == 0
+            assert checksum in output.getvalue()
+            assert [call.args[0] for call in registry_get.call_args_list] == [version_url, version_url]
+            assert provider.call_count == 8
 
             asset["state"] = "starter"
             registry_get.reset_mock()
             with contextlib.redirect_stderr(io.StringIO()) as errors:
-                self.assertEqual(cli.main(args), 1)
+                assert cli.main(args) == 1
             registry_get.assert_not_called()
-            self.assertIn("empty or incomplete", errors.getvalue())
+            assert "empty or incomplete" in errors.getvalue()
 
             asset["state"] = "uploaded"
             registry_get.side_effect = [b"{"]
             with contextlib.redirect_stderr(io.StringIO()) as errors:
-                self.assertEqual(cli.main(args), 1)
+                assert cli.main(args) == 1
             registry_get.assert_called_once()
-            self.assertIn("malformed JSON", errors.getvalue())
+            assert "malformed JSON" in errors.getvalue()
 
-    def test_captured_draft_id_is_preserved_through_publication_and_event_gate(self):
+    def test_captured_draft_id_is_preserved_through_publication_and_event_gate(self, subtests):
         class CapturedTarget(ReleaseTarget):
             def __bool__(self) -> bool:
                 return False
@@ -143,35 +143,35 @@ class TestPublishingConsumer(unittest.TestCase):
             patch("research_repo_tools.release_workflow._released_workflow_policy", return_value=None),
             patch("research_repo_tools.release_publishing._publish_release", return_value=replace(draft, draft=False, immutable=True)) as publish,
         ):
-            with contextlib.redirect_stdout(io.StringIO()) as progress, self.assertRaises(ValueError):
+            with contextlib.redirect_stdout(io.StringIO()) as progress, pytest.raises(ValueError):
                 publish_reviewed_release(settings, "v1.2.3", target=target)
-            self.assertEqual(progress.getvalue().splitlines(), ["Running initial checks on release metadata, CI results, and the GitHub draft."])
+            assert progress.getvalue().splitlines() == ["Running initial checks on release metadata, CI results, and the GitHub draft."]
             publish.assert_not_called()
             lookup.return_value = draft
-            with self.assertRaisesRegex(ValueError, "reviewed inventory"):
+            with pytest.raises(ValueError, match="reviewed inventory"):
                 publish_reviewed_release(settings, "v1.2.3", target=target, expected_assets=frozenset({("crate", 99, 10, "1" * 64)}))
             publish.assert_not_called()
             publish_reviewed_release(settings, "v1.2.3", target=target)
             publish.assert_called_once_with(settings.root, target)
             lookup.return_value = replace(draft, identifier=10, draft=False, immutable=True)
-            with self.assertRaises(ValueError):
+            with pytest.raises(ValueError):
                 check_reviewed_release(settings, "v1.2.3", event=ReviewedRelease("v1.2.3", sha, 10), target=target)
             lookup.return_value = replace(draft, draft=False, immutable=True)
-            self.assertEqual(check_reviewed_release(settings, "v1.2.3", event=ReviewedRelease("v1.2.3", sha, 9), target=target).identifier, 9)
+            assert check_reviewed_release(settings, "v1.2.3", event=ReviewedRelease("v1.2.3", sha, 9), target=target).identifier == 9
             for changed in (replace(target, commit="b" * 40), replace(target, repository="other/project"), replace(target, tag="v1.2.4")):
-                with self.subTest(target=changed), self.assertRaises(ValueError):
+                with subtests.test(target=changed), pytest.raises(ValueError):
                     check_reviewed_release(settings, "v1.2.3", target=changed)
 
     def test_installed_cli_final_verification_keeps_target_relative_to_explicit_root(self):
         target = ReleaseTarget("example/project", "v1.2.3", 9, "a" * 40, "v1.2.3")
         (self.root / "captured.json").write_bytes(serialize_release_target(target))
         with patch("research_repo_tools.release_publishing.verify_publication") as verify, contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(cli.main(["--root", str(self.root), "release", "verify", "v1.2.3", "--target", "captured.json"]), 0)
-        self.assertEqual(verify.call_args.kwargs["target"], target)
-        self.assertTrue(verify.call_args.args[0].root.samefile(self.root))
+            assert cli.main(["--root", str(self.root), "release", "verify", "v1.2.3", "--target", "captured.json"]) == 0
+        assert verify.call_args.kwargs["target"] == target
+        assert verify.call_args.args[0].root.samefile(self.root)
         with patch("research_repo_tools.release_publishing.publish_reviewed_release") as publish, contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(cli.main(["--root", str(self.root), "release", "publish", "v1.2.3", "--target", "captured.json", "--approve"]), 0)
-        self.assertEqual(publish.call_args.kwargs["target"], target)
+            assert cli.main(["--root", str(self.root), "release", "publish", "v1.2.3", "--target", "captured.json", "--approve"]) == 0
+        assert publish.call_args.kwargs["target"] == target
 
     def published_event_environment(self):
         event = self.root / "event.json"
@@ -186,7 +186,7 @@ class TestPublishingConsumer(unittest.TestCase):
             "GITHUB_REF": "refs/tags/v1.2.3",
         }
 
-    def test_cli_target_reads_are_bounded_before_parsing_or_release_effects(self):
+    def test_cli_target_reads_are_bounded_before_parsing_or_release_effects(self, subtests):
         target = self.root / "large target café.json"
         target.write_bytes(b" " * (2 * 1024 * 1024))
         original_open = Path.open
@@ -199,8 +199,8 @@ class TestPublishingConsumer(unittest.TestCase):
                     original_read = stream.read
 
                     def bounded_read(size=-1):
-                        self.assertGreater(size, 0, "target must never be read without a byte bound")
-                        self.assertLessEqual(size, 1024 * 1024 + 1)
+                        assert size > 0, "target must never be read without a byte bound"
+                        assert size <= 1024 * 1024 + 1
                         payload = original_read(size)
                         reads.append(len(payload))
                         return payload
@@ -244,7 +244,7 @@ class TestPublishingConsumer(unittest.TestCase):
             commands.append((arguments, "research_repo_tools.release_interfaces.revalidate_release_target"))
         for arguments, handler in commands:
             with (
-                self.subTest(arguments=arguments),
+                subtests.test(arguments=arguments),
                 patch.dict(os.environ, environment),
                 patch.object(Path, "open", tracked_open),
                 patch("research_repo_tools.release_assets.parse_release_target") as parse,
@@ -252,14 +252,14 @@ class TestPublishingConsumer(unittest.TestCase):
                 patch("research_repo_tools.release_interfaces.resolve_revision", return_value="a" * 40),
                 patch("research_repo_tools.release_interfaces.require_release_checkout"),
                 patch(handler) as effect,
-                self.assertRaisesRegex(ValueError, "release target exceeds the byte limit"),
+                pytest.raises(ValueError, match="release target exceeds the byte limit"),
             ):
                 cli.run(cli.parser().parse_args(arguments), self.settings("pypi"))
-            self.assertEqual(parse.call_count, 0)
+            assert parse.call_count == 0
             effect.assert_not_called()
-        self.assertEqual(reads, [1024 * 1024 + 1] * len(commands))
+        assert reads == [1024 * 1024 + 1] * len(commands)
 
-    def test_cli_release_handlers_preserve_optional_and_maximum_size_targets(self):
+    def test_cli_release_handlers_preserve_optional_and_maximum_size_targets(self, subtests):
         target = ReleaseTarget("example/project", "v1.2.3", 9, "a" * 40, "v1.2.3")
         (self.root / "captured.json").write_bytes(serialize_release_target(target).ljust(1024 * 1024, b" "))
         environment = self.published_event_environment()
@@ -271,18 +271,18 @@ class TestPublishingConsumer(unittest.TestCase):
                 if selected:
                     arguments.extend(["--target", "captured.json"])
                 with (
-                    self.subTest(action=action, selected=selected),
+                    subtests.test(action=action, selected=selected),
                     patch.dict(os.environ, environment),
                     patch(f"research_repo_tools.release_publishing.{handler}") as effect,
                     contextlib.redirect_stdout(io.StringIO()),
                 ):
-                    self.assertEqual(cli.run(cli.parser().parse_args(arguments), self.settings("pypi")), 0)
+                    assert cli.run(cli.parser().parse_args(arguments), self.settings("pypi")) == 0
                 effect.assert_called_once()
-                self.assertEqual(effect.call_args.kwargs.get("target"), target if selected else None)
+                assert effect.call_args.kwargs.get("target") == (target if selected else None)
                 if not selected and action != "verify":
-                    self.assertNotIn("target", effect.call_args.kwargs)
+                    assert "target" not in effect.call_args.kwargs
 
-    def test_declared_release_assertions_preserve_note_content_and_lifecycle(self):
+    def test_declared_release_assertions_preserve_note_content_and_lifecycle(self, subtests):
         settings = self.settings("pypi", **{"expected-title": "tag", "generated-notes": True, "require-immutable": True})
         sha = "a" * 40
         release = GitHubRelease("example/project", "v1.2.3", 9, False, True, False, (), title="v1.2.3", body="- Authored notes.\n")
@@ -309,8 +309,8 @@ class TestPublishingConsumer(unittest.TestCase):
         ):
             for body in ("- Authored notes.", "- Authored notes.\n", "- Authored notes.\r\n"):
                 current = replace(release, body=body)
-                with self.subTest(body=body), patch("research_repo_tools.release_publishing.lookup_release", return_value=current):
-                    self.assertEqual(check_reviewed_release(settings, "v1.2.3"), current)
+                with subtests.test(body=body), patch("research_repo_tools.release_publishing.lookup_release", return_value=current):
+                    assert check_reviewed_release(settings, "v1.2.3") == current
             for changed in (
                 replace(release, title="changed"),
                 replace(release, title=None),
@@ -322,19 +322,19 @@ class TestPublishingConsumer(unittest.TestCase):
                 replace(release, immutable=None),
                 replace(release, immutable=1),
             ):
-                with self.subTest(changed=changed), patch("research_repo_tools.release_publishing.lookup_release", return_value=changed):
-                    with self.assertRaises(ValueError):
+                with subtests.test(changed=changed), patch("research_repo_tools.release_publishing.lookup_release", return_value=changed):
+                    with pytest.raises(ValueError):
                         check_reviewed_release(settings, "v1.2.3")
             for immutable in (False, True):
                 draft = replace(release, draft=True, immutable=immutable)
-                with self.subTest(immutable=immutable), patch("research_repo_tools.release_publishing.lookup_release", return_value=draft):
+                with subtests.test(immutable=immutable), patch("research_repo_tools.release_publishing.lookup_release", return_value=draft):
                     if immutable:
-                        with self.assertRaises(ValueError):
+                        with pytest.raises(ValueError):
                             check_reviewed_release(settings, "v1.2.3", draft=True)
                     else:
-                        self.assertEqual(check_reviewed_release(settings, "v1.2.3", draft=True), draft)
+                        assert check_reviewed_release(settings, "v1.2.3", draft=True) == draft
 
-    def test_final_publication_assertions_reject_drift_before_effect_and_after_registry(self):
+    def test_final_publication_assertions_reject_drift_before_effect_and_after_registry(self, subtests):
         settings = self.settings("pypi", **{"expected-title": "tag", "generated-notes": True, "require-immutable": True})
         sha = "a" * 40
         draft = GitHubRelease("example/project", "v1.2.3", 9, True, False, False, (), title="v1.2.3", body="notes\n")
@@ -346,19 +346,19 @@ class TestPublishingConsumer(unittest.TestCase):
             patch("research_repo_tools.changelog.notes", return_value=("notes\n", self.root / "CHANGELOG.md", "heading")),
             patch("research_repo_tools.release_publishing._publish_release") as publish,
         ):
-            with self.assertRaisesRegex(ValueError, "generated changelog"):
+            with pytest.raises(ValueError, match="generated changelog"):
                 publish_reviewed_release(settings, "v1.2.3")
             publish.assert_not_called()
         published = replace(draft, draft=False, immutable=True)
         for changed in (replace(published, identifier=10), replace(published, body="edited"), replace(published, immutable=False)):
             with (
-                self.subTest(changed=changed),
+                subtests.test(changed=changed),
                 patch("research_repo_tools.release_publishing.lookup_release", side_effect=[published, changed]),
                 patch("research_repo_tools.release_publishing._remote_commit", return_value=sha),
                 patch("research_repo_tools.release_publishing.wait_for_version", return_value=registry.RegistryVersion("pypi", "sample", "1.2.3", True)),
                 patch("research_repo_tools.changelog.notes", return_value=("notes\n", self.root / "CHANGELOG.md", "heading")),
             ):
-                with self.assertRaises(ValueError):
+                with pytest.raises(ValueError):
                     verify_publication(settings, "v1.2.3", target=ReleaseTarget("example/project", "v1.2.3", 9, sha))
 
     def test_all_unmet_checks_have_actionable_exact_commit_diagnostics(self):
@@ -388,29 +388,29 @@ class TestPublishingConsumer(unittest.TestCase):
                     "html_url": f"https://github.com/example/project/runs/{identifier}?token=secret",
                 }
             )
-        with self.assertRaises(ValueError) as caught:
+        with pytest.raises(ValueError) as caught:
             require_checks([{"total_count": len(runs), "check_runs": runs}], sha, checks)
-        message = str(caught.exception)
-        self.assertIn(sha, message)
+        message = str(caught.value)
+        assert sha in message
         for name in ("running", "queued", "failed", "cancelled", "missing", "ambiguous", "wrong-provider"):
-            self.assertIn(f"required check '{name}' (app ID 15368)", message)
-        self.assertIn("pending/running", message)
-        self.assertIn("status='in_progress', conclusion=None", message)
-        self.assertIn("conclusion='cancelled'", message)
+            assert f"required check '{name}' (app ID 15368)" in message
+        assert "pending/running" in message
+        assert "status='in_progress', conclusion=None" in message
+        assert "conclusion='cancelled'" in message
         wrong_provider = next(line for line in message.splitlines() if "required check 'wrong-provider'" in line)
-        self.assertIn("missing; same name observed from app IDs [27, 28]", wrong_provider)
-        self.assertIn("check ID 7, status='completed', conclusion='success', https://github.com/example/project/runs/7", wrong_provider)
-        self.assertIn("check ID 8, status='queued', conclusion=None, https://github.com/example/project/runs/8", wrong_provider)
-        self.assertIn("ambiguous (2 results)", message)
-        self.assertIn("https://github.com/example/project/runs/1", message)
-        self.assertIn("Wait for the existing run to succeed, then manually retry", message)
-        self.assertNotIn("secret", message)
-        self.assertNotIn("required check 'passed'", message)
+        assert "missing; same name observed from app IDs [27, 28]" in wrong_provider
+        assert "check ID 7, status='completed', conclusion='success', https://github.com/example/project/runs/7" in wrong_provider
+        assert "check ID 8, status='queued', conclusion=None, https://github.com/example/project/runs/8" in wrong_provider
+        assert "ambiguous (2 results)" in message
+        assert "https://github.com/example/project/runs/1" in message
+        assert "Wait for the existing run to succeed, then manually retry" in message
+        assert "secret" not in message
+        assert "required check 'passed'" not in message
 
-    @override
-    def setUp(self):
+    @pytest.fixture(autouse=True)
+    def prepare_publishing_consumer(self, resources):
         self.temporary = tempfile.TemporaryDirectory(prefix="published consumer café ")
-        self.addCleanup(self.temporary.cleanup)
+        resources.callback(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
 
     def settings(self, registry_name, **fields):
@@ -427,24 +427,23 @@ class TestPublishingConsumer(unittest.TestCase):
             root=self.root,
         )
 
-    def test_release_assertions_load_from_standalone_and_pyproject_toml(self):
+    def test_release_assertions_load_from_standalone_and_pyproject_toml(self, subtests):
         policy = (
             'registry="pypi"\npackage="sample"\nrepository="example/project"\n'
             'required-checks=[{name="native",app-id=15368}]\n'
             'expected-title="tag"\ngenerated-notes=true\nrequire-immutable=true\n'
         )
         for filename, section in (("research.toml", "publishing"), ("pyproject.toml", "tool.research-repo-tools.publishing")):
-            with self.subTest(filename=filename):
+            with subtests.test(filename=filename):
                 path = self.root / filename
                 path.write_text(f"[{section}]\n" + policy, encoding="utf-8", newline="\n")
                 settings = config.load(path, root=self.root).publishing
-                self.assertIsNotNone(settings)
                 assert settings is not None
-                self.assertEqual(settings.expected_title, "tag")
-                self.assertIs(settings.generated_notes, True)
-                self.assertIs(settings.require_immutable, True)
+                assert settings.expected_title == "tag"
+                assert settings.generated_notes is True
+                assert settings.require_immutable is True
 
-    def test_release_assertions_reject_invalid_public_configuration_values(self):
+    def test_release_assertions_reject_invalid_public_configuration_values(self, subtests):
         for field, value in (
             ("expected-title", "release"),
             ("generated-notes", 1),
@@ -453,10 +452,10 @@ class TestPublishingConsumer(unittest.TestCase):
             ("require-immutable", "false"),
         ):
             diagnostic = "expected-title must be 'tag'" if field == "expected-title" else "must be booleans"
-            with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, diagnostic):
+            with subtests.test(field=field, value=value), pytest.raises(ValueError, match=diagnostic):
                 self.settings("pypi", **{field: value})
 
-    def test_release_gate_rejects_hidden_checkout_changes_before_remote_queries(self):
+    def test_release_gate_rejects_hidden_checkout_changes_before_remote_queries(self, subtests):
         sha = "a" * 40
         (self.root / "pyproject.toml").write_bytes(b'[project]\nname="sample"\nversion="1.2.3"\n')
         (self.root / "CHANGELOG.md").write_bytes(b"# Changelog\n\n## [1.2.3] - 2026-09-01\n\n- Authored notes.\n")
@@ -476,9 +475,9 @@ class TestPublishingConsumer(unittest.TestCase):
             heads = []
 
             def git(command, args, **kwargs):
-                self.assertTrue(Path(command).is_absolute())
-                self.assertIn("--no-optional-locks", args)
-                self.assertIn("core.fsmonitor=false", args)
+                assert Path(command).is_absolute()
+                assert "--no-optional-locks" in args
+                assert "core.fsmonitor=false" in args
                 if "rev-parse" in args:
                     heads.append(True)
                     output = ("b" * 40 if damage == "head" and len(heads) > 1 else sha).encode()
@@ -487,14 +486,14 @@ class TestPublishingConsumer(unittest.TestCase):
                 elif "submodule" in args:
                     output = b"h child\0" if damage == "child-index" else b"H child\0"
                 elif "status" in args:
-                    self.assertIn("--ignore-submodules=none", args)
+                    assert "--ignore-submodules=none" in args
                     output = b" M child\0" if damage == "submodule" else b""
                 else:
-                    self.fail(f"unexpected Git command: {args}")
+                    pytest.fail(f"unexpected Git command: {args}")
                 return subprocess.CompletedProcess(args, 0, output, b"")
 
             with (
-                self.subTest(damage=damage),
+                subtests.test(damage=damage),
                 patch("research_repo_tools.release_publishing.run_git_command", return_value=subprocess.CompletedProcess([], 0, sha, "")),
                 patch("research_repo_tools.release_assets.run_command_bytes", git),
                 patch("research_repo_tools.release_publishing._remote_commit", return_value=sha) as remote_commit,
@@ -502,9 +501,9 @@ class TestPublishingConsumer(unittest.TestCase):
                 patch("research_repo_tools.release_publishing.lookup_release", return_value=release),
             ):
                 if damage is None:
-                    self.assertEqual(check_reviewed_release(self.settings("pypi"), "v1.2.3"), release)
+                    assert check_reviewed_release(self.settings("pypi"), "v1.2.3") == release
                 else:
-                    with self.assertRaisesRegex(ValueError, "observed release checkout"):
+                    with pytest.raises(ValueError, match="observed release checkout"):
                         check_reviewed_release(self.settings("pypi"), "v1.2.3")
                     remote_commit.assert_not_called()
 
@@ -521,13 +520,13 @@ class TestPublishingConsumer(unittest.TestCase):
                 raise interrupt
             return result
 
-        with patch.object(Path, "replace", interrupted_replace), self.assertRaises(KeyboardInterrupt) as caught:
+        with patch.object(Path, "replace", interrupted_replace), pytest.raises(KeyboardInterrupt) as caught:
             cli.main(["--root", str(self.root), "changelog", "normalize"])
-        self.assertIs(caught.exception, interrupt)
-        self.assertEqual(path.read_bytes(), original)
-        self.assertEqual(set(self.root.iterdir()), {self.root / path.name})
+        assert caught.value is interrupt
+        assert path.read_bytes() == original
+        assert set(self.root.iterdir()) == {self.root / path.name}
 
-    def test_installed_sync_changelog_date_preserves_unicode_prose_and_exact_bytes(self):
+    def test_installed_sync_changelog_date_preserves_unicode_prose_and_exact_bytes(self, subtests):
         (self.root / "pyproject.toml").write_text('[project]\nname="sample"\nversion="1.2.3"\n', encoding="utf-8", newline="\n")
         (self.root / "CITATION.cff").write_text("version: 1.2.3\ndate-released: 2026-09-07\n", encoding="utf-8", newline="\n")
         path = self.root / "CHANGELOG.md"
@@ -537,18 +536,18 @@ class TestPublishingConsumer(unittest.TestCase):
         )
         for newline in ("\n", "\r\n"):
             for final_newline in (False, True):
-                with self.subTest(newline=newline, final_newline=final_newline):
+                with subtests.test(newline=newline, final_newline=final_newline):
                     text = (source + ("\n" if final_newline else "")).replace("\n", newline)
                     path.write_bytes(text.encode("utf-8"))
                     before = {item: item.read_bytes() for item in self.root.iterdir()}
                     before[path] = text.replace(" - 2000-01-01", " - 2026-09-07").encode("utf-8")
                     args = ["v1.2.3", "--repo-root", str(self.root), "--sync-changelog-date"]
-                    self.assertEqual(update_release.main(args), 0)
-                    self.assertEqual({item: item.read_bytes() for item in self.root.iterdir()}, before)
-                    self.assertEqual(update_release.main(args), 0)
-                    self.assertEqual({item: item.read_bytes() for item in self.root.iterdir()}, before)
+                    assert update_release.main(args) == 0
+                    assert {item: item.read_bytes() for item in self.root.iterdir()} == before
+                    assert update_release.main(args) == 0
+                    assert {item: item.read_bytes() for item in self.root.iterdir()} == before
 
-    def test_installed_generation_applies_dates_after_unicode_separators(self):
+    def test_installed_generation_applies_dates_after_unicode_separators(self, subtests):
         policy = self.root / "research.toml"
         policy.write_text('[changelog]\nowner="example"\nrepository="project"\n', encoding="utf-8", newline="\n")
         path = self.root / "CHANGELOG.md"
@@ -560,17 +559,17 @@ class TestPublishingConsumer(unittest.TestCase):
         expected = generated.replace(" - 2000-01-01", " - 2026-09-07").replace(" - 2000-01-02", " - 2026-09-06") + " - 2026-09-05\n"
         args = ["--config", str(policy), "changelog", "generate", "--tag", "v1.2.3", "--date", "2026-09-07"]
         for newline in ("\n", "\r\n"):
-            with self.subTest(newline=newline):
+            with subtests.test(newline=newline):
                 path.write_bytes(original.encode("utf-8"))
                 with patch(
                     "research_repo_tools.changelog.run_safe_command", return_value=subprocess.CompletedProcess([], 0, generated.replace("\n", newline), "")
                 ):
-                    self.assertEqual(changelog.generate(config.load(policy), tag="v1.2.3", released="2026-09-07", dry_run=True), expected)
-                    self.assertEqual(path.read_bytes(), original.encode("utf-8"))
-                    self.assertEqual(cli.main(args), 0)
-                    self.assertEqual(path.read_bytes(), expected.encode("utf-8"))
-                    self.assertEqual(cli.main(["--config", str(policy), "changelog", "generate"]), 0)
-                    self.assertEqual(path.read_bytes(), expected.encode("utf-8"))
+                    assert changelog.generate(config.load(policy), tag="v1.2.3", released="2026-09-07", dry_run=True) == expected
+                    assert path.read_bytes() == original.encode("utf-8")
+                    assert cli.main(args) == 0
+                    assert path.read_bytes() == expected.encode("utf-8")
+                    assert cli.main(["--config", str(policy), "changelog", "generate"]) == 0
+                    assert path.read_bytes() == expected.encode("utf-8")
 
     def test_installed_version_diagnostic_keeps_heading_text_after_unicode_separators(self):
         (self.root / "pyproject.toml").write_text('[project]\nname="sample"\nversion="1.2.3"\n', encoding="utf-8", newline="\n")
@@ -579,11 +578,11 @@ class TestPublishingConsumer(unittest.TestCase):
         source = f"# Changelog\n\nBefore\u2028heading.\n\n## [Unreleased]\n\n- Earlier\x85body\u2029text.\n\n{heading}\n"
         path.write_bytes(source.replace("\n", "\r\n").encode("utf-8"))
         mismatches = release_metadata.find_version_mismatches(self.root)
-        self.assertEqual(len(mismatches), 1)
+        assert len(mismatches) == 1
         reference = mismatches[0].reference
-        self.assertEqual(reference.kind, release_metadata.ReferenceKind.CHANGELOG)
-        self.assertEqual(reference.line, 9)
-        self.assertEqual(reference.text, heading)
+        assert reference.kind == release_metadata.ReferenceKind.CHANGELOG
+        assert reference.line == 9
+        assert reference.text == heading
 
     def test_installed_normalization_preserves_literal_email_entities(self):
         path = self.root / "CHANGELOG.md"
@@ -597,10 +596,10 @@ class TestPublishingConsumer(unittest.TestCase):
         path.write_bytes(source.replace("\n", "\r\n").encode("utf-8"))
         expected = source.replace("&lt;author@example.com&gt;", "<author@example.com>").encode("utf-8")
         args = ["--root", str(self.root), "changelog", "normalize"]
-        self.assertEqual(cli.main(args), 0)
-        self.assertEqual(path.read_bytes(), expected)
-        self.assertEqual(cli.main(args), 0)
-        self.assertEqual(path.read_bytes(), expected)
+        assert cli.main(args) == 0
+        assert path.read_bytes() == expected
+        assert cli.main(args) == 0
+        assert path.read_bytes() == expected
 
     def test_installed_normalizer_preserves_a_linked_detail_and_its_code(self):
         from markdown_it import MarkdownIt
@@ -614,16 +613,16 @@ class TestPublishingConsumer(unittest.TestCase):
         )
         path.write_bytes(source.replace("\n", "\r\n").encode())
         args = ["--root", str(self.root), "changelog", "normalize"]
-        self.assertEqual(cli.main(args), 0)
+        assert cli.main(args) == 0
         result = path.read_bytes()
         text = result.decode()
-        self.assertNotIn("### Merged Pull Requests", text)
-        self.assertIn(f"\n---\n\n- Next {commit}", text)
-        self.assertEqual(text.count("\n---\n"), 1)
+        assert "### Merged Pull Requests" not in text
+        assert f"\n---\n\n- Next {commit}" in text
+        assert text.count("\n---\n") == 1
         blocks = MarkdownIt("commonmark").parse(text)
-        self.assertEqual([block.content for block in blocks if block.type == "code_block"], ["```text\n  literal\n```\n"])
-        self.assertEqual(cli.main(args), 0)
-        self.assertEqual(path.read_bytes(), result)
+        assert [block.content for block in blocks if block.type == "code_block"] == ["```text\n  literal\n```\n"]
+        assert cli.main(args) == 0
+        assert path.read_bytes() == result
 
     def test_generated_archive_has_its_own_heading_targets(self):
         history = (
@@ -634,12 +633,12 @@ class TestPublishingConsumer(unittest.TestCase):
         archive = self.root / "docs/archives/changelog/1.0.md"
         with patch.object(changelog, "_run_cliff", return_value=history):
             root = changelog.generate(settings)
-            self.assertIn("docs/archives/changelog/1.0.md#verify-1", root)
-            self.assertIn(b"#### Verify\n\nFirst.\n\n#### Verify (1)\n\nSecond.", archive.read_bytes())
+            assert "docs/archives/changelog/1.0.md#verify-1" in root
+            assert b"#### Verify\n\nFirst.\n\n#### Verify (1)\n\nSecond." in archive.read_bytes()
 
-    def test_python_and_rust_final_metadata_and_cli_contract(self):
+    def test_python_and_rust_final_metadata_and_cli_contract(self, subtests):
         for registry_name in ["pypi", "crates-io"]:
-            with self.subTest(registry=registry_name):
+            with subtests.test(registry=registry_name):
                 manifest = self.root / ("pyproject.toml" if registry_name == "pypi" else "Cargo.toml")
                 manifest.write_text(
                     f'[{"project" if registry_name == "pypi" else "package"}]\nname="sample"\nversion="1.2.3"\n', encoding="utf-8", newline="\n"
@@ -649,13 +648,13 @@ class TestPublishingConsumer(unittest.TestCase):
                 before = manifest.read_bytes()
                 check_metadata(settings, "v1.2.3")
                 with contextlib.redirect_stdout(io.StringIO()):
-                    self.assertEqual(cli.run(cli.parser().parse_args(["release", "check", "v1.2.3"]), settings), 0)
-                    self.assertEqual(cli.run(cli.parser().parse_args(["release", "check", "v1.2.3", "--previous-release", "v1.2.2"]), settings), 0)
-                with self.assertRaisesRegex(ValueError, "metadata validation failed"), contextlib.redirect_stderr(io.StringIO()):
+                    assert cli.run(cli.parser().parse_args(["release", "check", "v1.2.3"]), settings) == 0
+                    assert cli.run(cli.parser().parse_args(["release", "check", "v1.2.3", "--previous-release", "v1.2.2"]), settings) == 0
+                with pytest.raises(ValueError, match="metadata validation failed"), contextlib.redirect_stderr(io.StringIO()):
                     cli.run(cli.parser().parse_args(["release", "check", "v1.2.3", "--previous-release", "v1.2.3"]), settings)
-                with self.assertRaises(ValueError):
+                with pytest.raises(ValueError):
                     check_metadata(settings, "v1.2.4")
-                self.assertEqual(manifest.read_bytes(), before)
+                assert manifest.read_bytes() == before
                 manifest.unlink()
 
     def test_github_only_automatic_package_names_follow_the_selected_manifest(self):
@@ -667,7 +666,7 @@ class TestPublishingConsumer(unittest.TestCase):
         (self.root / "pyproject.toml").write_bytes(b'[project]\nname="my_tool"\nversion="1.2.3"\n')
         check_metadata(settings, "v1.2.3")
         (self.root / "Cargo.toml").write_bytes(b'[package]\nname="my_tool"\nversion="1.2.3"\n')
-        with self.assertRaisesRegex(ValueError, "manifest package differs"):
+        with pytest.raises(ValueError, match="manifest package differs"):
             check_metadata(settings, "v1.2.3")
 
     def test_github_only_trailing_underscore_is_valid_only_for_a_cargo_package(self):
@@ -679,34 +678,34 @@ class TestPublishingConsumer(unittest.TestCase):
         check_metadata(settings, "v1.2.3")
         cargo.unlink()
         (self.root / "pyproject.toml").write_bytes(b'[project]\nname="sample_"\nversion="1.2.3"\n')
-        with self.assertRaisesRegex(ValueError, "invalid"):
+        with pytest.raises(ValueError, match="invalid"):
             check_metadata(settings, "v1.2.3")
 
-    def test_release_event_and_paginated_exact_commit_evidence(self):
+    def test_release_event_and_paginated_exact_commit_evidence(self, subtests):
         sha = "a" * 40
         event = {
             "action": "published",
             "repository": {"full_name": "example/project"},
             "release": {"id": 9, "tag_name": "v1.2.3", "draft": False, "prerelease": False},
         }
-        self.assertEqual(validate_event(event, "example/project", sha, "refs/tags/v1.2.3").commit, sha)
+        assert validate_event(event, "example/project", sha, "refs/tags/v1.2.3").commit == sha
         event["release"]["prerelease"] = True
-        with self.assertRaises(ValueError):
+        with pytest.raises(ValueError):
             validate_event(event, "example/project", sha, "refs/tags/v1.2.3")
         checks = (RequiredCheck("native", 15368),)
         run: dict[str, object] = {"id": 7, "name": "native", "app": {"id": 15368}, "head_sha": sha, "status": "completed", "conclusion": "success"}
         require_checks([{"total_count": 1, "check_runs": [run]}], sha, checks)
         run["conclusion"] = "failure"
-        with self.assertRaises(ValueError):
+        with pytest.raises(ValueError):
             require_checks([{"total_count": 1, "check_runs": [run]}], sha, checks)
         run["conclusion"] = "success"
         for provider, required_id in [(15368.0, 15368), (True, 1)]:
-            with self.subTest(provider=provider):
+            with subtests.test(provider=provider):
                 run["app"] = {"id": provider}
-                with self.assertRaises(ValueError):
+                with pytest.raises(ValueError):
                     require_checks([{"total_count": 1, "check_runs": [run]}], sha, (RequiredCheck("native", required_id),))
 
-    def test_registry_rejects_ambiguous_nonfinite_and_deep_json(self):
+    def test_registry_rejects_ambiguous_nonfinite_and_deep_json(self, subtests):
         class Response(io.BytesIO):
             status = 200
             url = "https://crates.io/api/v1/crates/sample/1.2.3"
@@ -714,14 +713,14 @@ class TestPublishingConsumer(unittest.TestCase):
         version = b'"version":{"crate":"sample","num":"1.2.3","yanked":false,"checksum":"' + b"a" * 64 + b'"}'
         depth = sys.getrecursionlimit() + 100
         for extra in [b'"version":{},', b'"extra":NaN,', b'"extra":' + b"[" * depth + b"0" + b"]" * depth + b","]:
-            with self.subTest(prefix=extra[:20]):
+            with subtests.test(prefix=extra[:20]):
 
                 def response(request, **kwargs):
-                    self.assertEqual(request.full_url, Response.url)
+                    assert request.full_url == Response.url
                     return Response(b"{" + extra + version + b"}")
 
                 with patch("research_repo_tools._registry_requests._OPENER.open", response):
-                    with self.assertRaises(registry.RegistryLookupError):
+                    with pytest.raises(registry.RegistryLookupError):
                         registry.lookup_version("crates-io", "sample", "1.2.3")
 
     def test_cli_gate_rejects_ambiguous_event_before_remote_checks(self):
@@ -746,9 +745,9 @@ class TestPublishingConsumer(unittest.TestCase):
         stdout, stderr = io.StringIO(), io.StringIO()
         with patch.dict(os.environ, environment), patch("research_repo_tools.release_publishing.check_reviewed_release") as gate:
             with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
-                self.assertEqual(cli.main(["--config", str(policy), "release", "gate", "v1.2.3"]), 1)
-        self.assertEqual(stdout.getvalue(), "")
-        self.assertIn("duplicate JSON field", stderr.getvalue())
+                assert cli.main(["--config", str(policy), "release", "gate", "v1.2.3"]) == 1
+        assert stdout.getvalue() == ""
+        assert "duplicate JSON field" in stderr.getvalue()
         gate.assert_not_called()
 
     def test_changed_draft_blocks_mutation_after_final_recheck(self):
@@ -760,7 +759,7 @@ class TestPublishingConsumer(unittest.TestCase):
             patch("research_repo_tools.release_publishing.run_git_command", return_value=subprocess.CompletedProcess([], 0, "a" * 40, "")),
             patch("research_repo_tools.release_assets.run_command_bytes") as command,
         ):
-            with self.assertRaisesRegex(ValueError, "mutable stable draft"):
+            with pytest.raises(ValueError, match="mutable stable draft"):
                 publish_reviewed_release(self.settings("crates-io"), "v1.2.3")
         command.assert_not_called()
 
@@ -776,16 +775,16 @@ class TestPublishingConsumer(unittest.TestCase):
             patch("research_repo_tools.dependency_provenance.check_release_dependencies", side_effect=[(), ValueError("upstream crate was yanked")]) as proof,
             patch("research_repo_tools.release_publishing._publish_release", return_value=replace(draft, draft=False)) as publish,
         ):
-            with self.assertRaisesRegex(ValueError, "upstream crate was yanked"):
+            with pytest.raises(ValueError, match="upstream crate was yanked"):
                 publish_reviewed_release(self.settings("crates-io"), "v1.2.3")
-            self.assertEqual(source.call_count, 2)
-            self.assertEqual(proof.call_count, 2)
+            assert source.call_count == 2
+            assert proof.call_count == 2
             publish.assert_not_called()
 
             proof.reset_mock(side_effect=True)
             proof.return_value = ()
             publish_reviewed_release(self.settings("crates-io"), "v1.2.3")
-            self.assertEqual(proof.call_count, 2)
+            assert proof.call_count == 2
             publish.assert_called_once()
 
     def test_exact_registry_http_errors_and_post_upload_timeout(self):
@@ -793,29 +792,29 @@ class TestPublishingConsumer(unittest.TestCase):
             raise urllib.error.HTTPError(request.full_url, 404, "missing", Message(), None)
 
         with patch("research_repo_tools._registry_requests._OPENER.open", absent):
-            self.assertFalse(registry.lookup_version("crates-io", "sample", "1.2.3").present)
+            assert not registry.lookup_version("crates-io", "sample", "1.2.3").present
 
         def unavailable(request, **kwargs):
             raise urllib.error.HTTPError(request.full_url, 429, "rate limited", Message(), None)
 
         with patch("research_repo_tools._registry_requests._OPENER.open", unavailable):
-            with self.assertRaises(registry.RegistryLookupError):
+            with pytest.raises(registry.RegistryLookupError):
                 registry.lookup_version("crates-io", "sample", "1.2.3")
         release = GitHubRelease("example/project", "v1.2.3", 9, False, False, False, ())
-        with self.assertRaisesRegex(registry.RegistryLookupError, "checksum"):
+        with pytest.raises(registry.RegistryLookupError, match="checksum"):
             registry.RegistryVersion("crates-io", "sample", "1.2.3", True)  # ty: ignore[no-matching-overload]  Test untyped construction.
         absent_result = registry.RegistryVersion("crates-io", "sample", "1.2.3", False)
         visible = registry.RegistryVersion("crates-io", "sample", "1.2.3", True, "c" * 64)
-        self.assertEqual(visible.status, registry.PublishedCrate("c" * 64))
-        self.assertEqual(replace(visible, status=registry.AbsentVersion("crates-io")), absent_result)
+        assert visible.status == registry.PublishedCrate("c" * 64)
+        assert replace(visible, status=registry.AbsentVersion("crates-io")) == absent_result
         with patch("research_repo_tools.release_publishing.lookup_release", return_value=release), patch("research_repo_tools.registry.time.sleep"):
             with patch("research_repo_tools.registry.lookup_version", side_effect=[absent_result, visible]):
                 verify_publication(self.settings("crates-io"), "v1.2.3", attempts=2, interval=0)
             with patch("research_repo_tools.registry.lookup_version", return_value=absent_result):
-                with self.assertRaisesRegex(ValueError, "not yet visible"):
+                with pytest.raises(ValueError, match="not yet visible"):
                     verify_publication(self.settings("crates-io"), "v1.2.3", attempts=2, interval=0)
 
-    def test_crates_io_workflow_rejects_missing_or_mismatched_retained_archive(self):
+    def test_crates_io_workflow_rejects_missing_or_mismatched_retained_archive(self, subtests):
         tag = "v1.2.3"
         commit = "a" * 40
         repository = "example/project"
@@ -854,15 +853,15 @@ class TestPublishingConsumer(unittest.TestCase):
                 "research_repo_tools.registry.lookup_version", return_value=registry.RegistryVersion("crates-io", "sample", "1.2.3", True, checksum)
             ) as lookup,
         ):
-            self.assertEqual(command("gate"), (0, "", ""))
+            assert command("gate") == (0, "", "")
             lookup.assert_not_called()
-            self.assertEqual(command("verify"), (0, "Verified published GitHub Release and registry version v1.2.3.\n", ""))
+            assert command("verify") == (0, "Verified published GitHub Release and registry version v1.2.3.\n", "")
             lookup.assert_called_once_with("crates-io", "sample", "1.2.3")
             lookup.return_value = replace(lookup.return_value, checksum="b" * 64)
             with patch("research_repo_tools.dependency_provenance.check_release_dependencies", side_effect=AssertionError("post-upload dependency lookup")):
                 status, stdout, stderr = command("verify", "--publication-only")
-            self.assertEqual((status, stdout), (1, ""))
-            self.assertIn(f"expected {checksum} from the retained .crate", stderr)
+            assert (status, stdout) == (1, "")
+            assert f"expected {checksum} from the retained .crate" in stderr
 
             lookup.reset_mock()
             for broken, message in (
@@ -871,22 +870,22 @@ class TestPublishingConsumer(unittest.TestCase):
                 (replace(release, assets=((asset[0], asset[1], asset[2], None),)), "requires an uploaded sample-1.2.3.crate with a SHA-256"),
                 (replace(release, asset_states=((14, "starter"),)), "requires an uploaded sample-1.2.3.crate with a SHA-256"),
             ):
-                with self.subTest(broken=broken):
+                with subtests.test(broken=broken):
                     github.return_value = broken
                     for action in ("gate", "verify"):
                         status, stdout, stderr = command(action)
-                        self.assertEqual((status, stdout), (1, ""))
-                        self.assertIn(message, stderr)
+                        assert (status, stdout) == (1, "")
+                        assert message in stderr
             lookup.assert_not_called()
 
             github.side_effect = [release, replace(release, assets=((asset[0], asset[1], asset[2], "b" * 64),))]
             status, stdout, stderr = command("verify")
-            self.assertEqual((status, stdout), (1, ""))
-            self.assertIn("retained crate SHA-256 changed during registry verification", stderr)
+            assert (status, stdout) == (1, "")
+            assert "retained crate SHA-256 changed during registry verification" in stderr
 
-    def test_registry_closes_http_error_responses(self):
+    def test_registry_closes_http_error_responses(self, subtests):
         for code in [404, 429]:
-            with self.subTest(code=code):
+            with subtests.test(code=code):
                 body = io.BytesIO(b"registry response")
                 error = urllib.error.HTTPError("https://crates.io/api/v1/crates/sample/1.2.3", code, "unavailable", Message(), body)
 
@@ -895,28 +894,28 @@ class TestPublishingConsumer(unittest.TestCase):
 
                 with patch("research_repo_tools._registry_requests._OPENER.open", failed):
                     if code == 404:
-                        self.assertFalse(registry.lookup_version("crates-io", "sample", "1.2.3").present)
+                        assert not registry.lookup_version("crates-io", "sample", "1.2.3").present
                     else:
-                        with self.assertRaises(registry.RegistryLookupError):
+                        with pytest.raises(registry.RegistryLookupError):
                             registry.lookup_version("crates-io", "sample", "1.2.3")
-                self.assertTrue(body.closed)
+                assert body.closed
 
-    def test_registry_cleanup_failure_preserves_request_error_and_never_proves_absence(self):
+    def test_registry_cleanup_failure_preserves_request_error_and_never_proves_absence(self, subtests):
         for code in (404, 429):
-            with self.subTest(code=code), io.BytesIO(b"registry response") as body:
+            with subtests.test(code=code), io.BytesIO(b"registry response") as body:
                 error = urllib.error.HTTPError("https://crates.io/api/v1/crates/sample/1.2.3", code, "unavailable", Message(), body)
                 cleanup = OSError("close failed")
                 with (
                     patch("research_repo_tools._registry_requests._OPENER.open", side_effect=error) as transport,
                     patch.object(error, "close", side_effect=cleanup) as close,
-                    self.assertRaisesRegex(ExceptionGroup, "HTTP request and response cleanup failed") as caught,
+                    pytest.raises(ExceptionGroup, match="HTTP request and response cleanup failed") as caught,
                 ):
                     registry.wait_for_version("crates-io", "sample", "1.2.3", attempts=3)
-                self.assertEqual(caught.exception.exceptions, (error, cleanup))
+                assert caught.value.exceptions == (error, cleanup)
                 transport.assert_called_once()
                 close.assert_called_once_with()
 
-    def test_truncated_registry_metadata_restarts_and_exhaustion_stops_publication_polling(self):
+    def test_truncated_registry_metadata_restarts_and_exhaustion_stops_publication_polling(self, subtests):
         def response(url: str, body: bytes, length: int) -> http.client.HTTPResponse:
             socket = Mock()
             socket.makefile.return_value = io.BytesIO(f"HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n".encode() + body)
@@ -932,41 +931,41 @@ class TestPublishingConsumer(unittest.TestCase):
         for recover in (True, False):
             parts = [response(url, b"partial", 100), response(url, complete, len(complete))] if recover else [response(url, b"partial", 100) for _ in range(3)]
             with (
-                self.subTest(recover=recover),
+                subtests.test(recover=recover),
                 patch.dict(os.environ, RRT_REGISTRY_TIMEOUT_SECONDS="60"),
                 patch.object(_registry_requests._OPENER, "open", side_effect=parts) as opener,
                 patch.object(_registry_requests.time, "sleep") as wait,
             ):
                 if recover:
-                    self.assertTrue(registry.wait_for_version("pypi", "sample", "1.2.3", attempts=3).present)
+                    assert registry.wait_for_version("pypi", "sample", "1.2.3", attempts=3).present
                 else:
-                    with self.assertRaisesRegex(registry.TransientRegistryError, "pypi.org sample/1.2.3.*truncated response body"):
+                    with pytest.raises(registry.TransientRegistryError, match="pypi.org sample/1.2.3.*truncated response body"):
                         registry.wait_for_version("pypi", "sample", "1.2.3", attempts=3)
-                self.assertEqual(opener.call_count, len(parts))
-                self.assertEqual([call.args[0] for call in wait.call_args_list], [1] if recover else [1, 2])
-                self.assertTrue(all(item.closed for item in parts))
+                assert opener.call_count == len(parts)
+                assert [call.args[0] for call in wait.call_args_list] == ([1] if recover else [1, 2])
+                assert all(item.closed for item in parts)
 
         index = "https://registry.example/pypi"
         truncated = response(f"{index}/pypi/sample/1.2.3/json", b"{}", 100)
         with (
             patch.object(_registry_requests._OPENER, "open", return_value=truncated) as get,
-            self.assertRaisesRegex(registry.TransientRegistryError, "configured-index registry response was truncated"),
+            pytest.raises(registry.TransientRegistryError, match="configured-index registry response was truncated"),
         ):
             registry.lookup_version("pypi", "sample", "1.2.3", index_url=index)
         get.assert_called_once()
-        self.assertTrue(truncated.closed)
+        assert truncated.closed
 
-    def test_protected_registry_upload_requires_verification_from_the_current_dispatch_attempt(self):
+    def test_protected_registry_upload_requires_verification_from_the_current_dispatch_attempt(self, subtests):
         shell = get_safe_executable("sh")
         for workflow in ("publish-crates.yml", "publish-python.yml"):
             jobs = yaml.safe_load(changelog.template(workflow, owner="example", repository="project"))["jobs"]
-            self.assertEqual(jobs["verify"]["outputs"]["attempt"], "${{ github.run_attempt }}")
+            assert jobs["verify"]["outputs"]["attempt"] == "${{ github.run_attempt }}"
             publish = jobs["publish"]
-            self.assertEqual(publish["needs"], "verify")
+            assert publish["needs"] == "verify"
             guard = publish["steps"][0]
-            self.assertEqual(guard["env"], {"VERIFIED_ATTEMPT": "${{ needs.verify.outputs.attempt }}"})
+            assert guard["env"] == {"VERIFIED_ATTEMPT": "${{ needs.verify.outputs.attempt }}"}
             for current, verified, status in (("1", "1", 0), ("2", "2", 0), ("2", "1", 1), ("2", "", 1)):
-                with self.subTest(workflow=workflow, current=current, verified=verified):
+                with subtests.test(workflow=workflow, current=current, verified=verified):
                     result = subprocess.run(
                         [shell, "-eu", "-c", guard["run"]],
                         cwd=self.root,
@@ -974,51 +973,51 @@ class TestPublishingConsumer(unittest.TestCase):
                         capture_output=True,
                         timeout=30,
                     )
-                    self.assertEqual(result.returncode, status, result.stderr)
+                    assert result.returncode == status, result.stderr
                     if status:
-                        self.assertIn(b"Rerun all jobs of the original dispatch", result.stderr)
+                        assert b"Rerun all jobs of the original dispatch" in result.stderr
 
     def test_installed_resources_and_bounded_dependency_policy(self):
         for name in ["RECOVERING_RELEASES.md", "RELEASING.md", "publish-crates.yml", "publish-python.yml", "publishing.toml"]:
             rendered = changelog.template(name, owner="example", repository="project")
-            self.assertNotIn("__OWNER__", rendered)
-            self.assertTrue(rendered.strip())
+            assert "__OWNER__" not in rendered
+            assert rendered.strip()
         for policy, condition in [("concise", 'entry_body and group != "Dependencies"'), ("preserve", "entry_body")]:
             rendered = changelog.template("cliff.toml", dependency_bodies=policy)
-            self.assertIn("{%", tomllib.loads(rendered)["changelog"]["body"])
-            self.assertIn(f"if {condition}", rendered)
-        with self.assertRaises(ValueError):
+            assert "{%" in tomllib.loads(rendered)["changelog"]["body"]
+            assert f"if {condition}" in rendered
+        with pytest.raises(ValueError):
             config.parse({"changelog": {"dependency-bodies": "deps-dev"}}, root=self.root)
 
-    def test_installed_release_recipes_forward_tag_preflight_and_use_the_managed_cache(self):
+    def test_installed_release_recipes_forward_tag_preflight_and_use_the_managed_cache(self, subtests):
         (self.root / "justfile").write_text(changelog.template("justfile"), encoding="utf-8", newline="\n")
         recipes = inspect_justfile(self.root)
-        self.assertFalse(recipes.aliases)
+        assert not recipes.aliases
         for recipe in ["release-tag", "release-tag-preview", "release-update"]:
-            self.assertNotIn(recipe, recipes.recipes)
+            assert recipe not in recipes.recipes
         for cargo in (False, True):
             if cargo:
                 (self.root / "Cargo.toml").write_bytes(b"[workspace]\nmembers=[]\n")
                 fetch = dry_run(self.root, "release-cargo-fetch", []).stderr
-                self.assertIn("toolchain run --tool cargo -- cargo fetch --locked", fetch)
+                assert "toolchain run --tool cargo -- cargo fetch --locked" in fetch
             for recipe in ["tag", "tag-preview"]:
-                with self.subTest(recipe=recipe, cargo=cargo):
+                with subtests.test(recipe=recipe, cargo=cargo):
                     output = dry_run(self.root, recipe, ["v1.2.3", "--commit", "a" * 40]).stderr
-                    self.assertIn('changelog tag "$@"', output)
-                    self.assertEqual("toolchain run --tool cargo" in output, cargo)
-                    self.assertEqual("--dry-run" in output, recipe == "tag-preview")
+                    assert 'changelog tag "$@"' in output
+                    assert ("toolchain run --tool cargo" in output) == cargo
+                    assert ("--dry-run" in output) == (recipe == "tag-preview")
         (self.root / "Cargo.toml").unlink()
         manifest = self.root / "crates" / "app" / "Cargo.toml"
         manifest.parent.mkdir(parents=True)
         manifest.write_bytes(b"[workspace]\nmembers=[]\n")
         recipe = self.root / "justfile"
         recipe.write_bytes(recipe.read_bytes().replace(b'release_cargo := path_exists("Cargo.toml")', b'release_cargo := "true"'))
-        self.assertIn("toolchain run --tool cargo", dry_run(self.root, "tag", ["v1.2.3"]).stderr)
-        self.assertIn("toolchain run --tool cargo", dry_run(self.root, "release-dependencies", []).stderr)
+        assert "toolchain run --tool cargo" in dry_run(self.root, "tag", ["v1.2.3"]).stderr
+        assert "toolchain run --tool cargo" in dry_run(self.root, "release-dependencies", []).stderr
         for arguments in [["v1.2.3"], ["v1.2.3", "--previous-release", "v1.2.2", "--date", "2026-09-01", "--dry-run"]]:
-            with self.subTest(arguments=arguments):
-                self.assertIn('release update "$@"', dry_run(self.root, "update-version", arguments).stderr)
-        self.assertIn('release workflow verify "$@"', dry_run(self.root, "release-verify", ["v1.2.3"]).stderr)
+            with subtests.test(arguments=arguments):
+                assert 'release update "$@"' in dry_run(self.root, "update-version", arguments).stderr
+        assert 'release workflow verify "$@"' in dry_run(self.root, "release-verify", ["v1.2.3"]).stderr
 
     def test_tag_preview_stdout_contains_only_the_annotation(self):
         notes = "Release notes for café.\n"
@@ -1030,7 +1029,7 @@ class TestPublishingConsumer(unittest.TestCase):
         ):
             preflight.return_value.problems = ()
             status = cli.main(["--root", str(self.root), "changelog", "tag", "v1.2.3", "--commit", "a" * 40, "--dry-run"])
-        self.assertEqual((status, output.getvalue(), errors.getvalue()), (0, notes, ""))
+        assert (status, output.getvalue(), errors.getvalue()) == (0, notes, "")
 
     def test_tag_metadata_failure_preserves_preview_and_force_in_recovery_command(self):
         policy = self.root / "reviewer's policy.toml"
@@ -1042,23 +1041,23 @@ class TestPublishingConsumer(unittest.TestCase):
             patch.object(changelog, "tag") as tag,
             contextlib.redirect_stderr(io.StringIO()) as errors,
         ):
-            self.assertEqual(cli.main(tag_args), 1)
-            self.assertIn("commit and review the correction", errors.getvalue())
-            self.assertIn("Retry in a POSIX shell", errors.getvalue())
-            self.assertIn("just tag-preview v1.2.3 --commit REVIEWED_COMMIT --force", errors.getvalue())
+            assert cli.main(tag_args) == 1
+            assert "commit and review the correction" in errors.getvalue()
+            assert "Retry in a POSIX shell" in errors.getvalue()
+            assert "just tag-preview v1.2.3 --commit REVIEWED_COMMIT --force" in errors.getvalue()
             root_arg = str(self.root.resolve())
             globals_ = ["--root", root_arg, "--config", str(policy)]
-            self.assertEqual(cli.main([*globals_, *tag_args]), 1)
+            assert cli.main([*globals_, *tag_args]) == 1
             recovery_args = ["REVIEWED_COMMIT" if value == commit else value for value in tag_args]
-            self.assertEqual(shlex.split(errors.getvalue().splitlines()[-1]), ["research-repo-tools", *globals_, *recovery_args])
+            assert shlex.split(errors.getvalue().splitlines()[-1]) == ["research-repo-tools", *globals_, *recovery_args]
         tag.assert_not_called()
 
-    def test_tag_cli_checks_reviewed_commit_and_resumes_after_offline_preflight(self):
+    def test_tag_cli_checks_reviewed_commit_and_resumes_after_offline_preflight(self, subtests):
         if os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1":
-            self.skipTest("disposable Git mutations disabled")
+            pytest.skip("disposable Git mutations disabled")
         timeout_key = "RRT_REGISTRY_TIMEOUT_SECONDS"
         for cargo in (False, True):
-            with self.subTest(cargo=cargo):
+            with subtests.test(cargo=cargo):
                 checkout = self.root / ("cargo" if cargo else "python")
                 checkout.mkdir()
                 environment = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_") and key.upper() != timeout_key}
@@ -1099,9 +1098,9 @@ class TestPublishingConsumer(unittest.TestCase):
                     return result, out.getvalue(), err.getvalue()
 
                 status, _, errors = invoke("a" * 40)
-                self.assertEqual(status, 1, errors)
-                self.assertIn("differs from the captured commit", errors)
-                self.assertEqual(git("--no-pager", "tag", "--list"), "")
+                assert status == 1, errors
+                assert "differs from the captured commit" in errors
+                assert git("--no-pager", "tag", "--list") == ""
 
                 if cargo:
                     package = {"id": "sample", "name": "sample", "version": "1.2.3", "manifest_path": str(checkout / "Cargo.toml"), "source": None}
@@ -1113,22 +1112,22 @@ class TestPublishingConsumer(unittest.TestCase):
                     ):
                         cargo_command.side_effect = subprocess.CalledProcessError(101, ["cargo", "metadata"], stderr=b"cold cache: failed to download")
                         status, _, errors = invoke(commit)
-                        self.assertEqual(status, 1, errors)
-                        self.assertIn("cold cache: failed to download", errors)
-                        self.assertIn("just release-cargo-fetch", errors)
-                        self.assertIn("Resume in a POSIX shell", errors)
-                        self.assertIn(f"--commit {commit}", errors)
-                        self.assertEqual(git("--no-pager", "tag", "--list"), "")
+                        assert status == 1, errors
+                        assert "cold cache: failed to download" in errors
+                        assert "just release-cargo-fetch" in errors
+                        assert "Resume in a POSIX shell" in errors
+                        assert f"--commit {commit}" in errors
+                        assert git("--no-pager", "tag", "--list") == ""
                         cargo_command.side_effect = None
                         cargo_command.return_value = subprocess.CompletedProcess([], 0, json.dumps(graph), "")
                         status, output, errors = invoke(json.loads(retained.read_bytes())["commit"])
-                        self.assertIn("--offline", cargo_command.call_args.args[1])
-                        self.assertEqual(cargo_command.call_args.kwargs["env"]["CARGO_HOME"], str(self.root / "managed"))
+                        assert "--offline" in cargo_command.call_args.args[1]
+                        assert cargo_command.call_args.kwargs["env"]["CARGO_HOME"] == str(self.root / "managed")
                 else:
                     status, _, errors = invoke(commit, timeout_override="901")
-                    self.assertEqual(status, 1)
-                    self.assertIn("from 1 to 900", errors)
-                    self.assertEqual(git("--no-pager", "tag", "--list"), "")
+                    assert status == 1
+                    assert "from 1 to 900" in errors
+                    assert git("--no-pager", "tag", "--list") == ""
                     reviewed = json.loads(retained.read_bytes())
                     launcher = (
                         'import sys; from research_repo_tools.cli import main; sys.stdout.reconfigure(encoding="cp1252", errors="strict"); sys.exit(main())'
@@ -1142,19 +1141,19 @@ class TestPublishingConsumer(unittest.TestCase):
                         timeout=30,
                     )
                     status, output, errors = resumed.returncode, resumed.stdout.decode("cp1252"), resumed.stderr.decode("utf-8")
-                self.assertEqual(status, 0, errors)
-                self.assertIn(f"Created local annotated tag v1.2.3 at {commit}", output)
+                assert status == 0, errors
+                assert f"Created local annotated tag v1.2.3 at {commit}" in output
                 display = annotation if cargo else annotation.encode("cp1252", "backslashreplace").decode("cp1252")
-                self.assertIn(display, output)
-                self.assertEqual(git("--no-pager", "rev-parse", "v1.2.3^{commit}"), commit)
-                self.assertIn(annotation, git("--no-pager", "cat-file", "tag", "v1.2.3"))
+                assert display in output
+                assert git("--no-pager", "rev-parse", "v1.2.3^{commit}") == commit
+                assert annotation in git("--no-pager", "cat-file", "tag", "v1.2.3")
 
     def test_installed_cli_generation_with_real_external_generator(self):
         # Synthetic git-cliff context avoids creating Git objects or refs. Hosted
         # changelog CI supplies the external generator; base installations need
         # no Cargo executable to exercise the other public contracts above.
         if shutil.which("git-cliff") is None:
-            self.skipTest("external git-cliff is required for generation")
+            pytest.skip("external git-cliff is required for generation")
         body = (
             "Ruff [notes](https://github.com/astral-sh/ruff/releases/tag/0.16.9).\n"
             "Ty [comparison](https://github.com/astral-sh/ty/compare/0.0.83...0.0.84).\n"
@@ -1276,37 +1275,37 @@ class TestPublishingConsumer(unittest.TestCase):
         def history(_args, *, input, cwd):
             # Match the immutable Git messages to the same synthetic commit identities.
             history_commits = [commit for release in context for commit in release["commits"]]
-            self.assertEqual(set(input.decode("ascii").splitlines()), {commit["id"] for commit in history_commits})
-            self.assertTrue(cwd.samefile(self.root))
+            assert set(input.decode("ascii").splitlines()) == {commit["id"] for commit in history_commits}
+            assert cwd.samefile(self.root)
             fields = [field for commit in history_commits for field in (commit["id"], commit["raw_message"])]
             return subprocess.CompletedProcess([], 0, ("\0".join(fields) + "\0").encode(), b"")
 
         commits[-1]["raw_message"] += "\n\nCloses #17\nFixes example/other#19"
         args = ["--config", str(self.root / "research.toml"), "changelog", "generate", "--tag", "v1.2.3", "--date", "2026-09-01"]
         with patch("research_repo_tools.changelog_issues.run_git_bytes", history), patch("research_repo_tools.changelog.run_safe_command", generate):
-            self.assertEqual(cli.main(args), 0)
+            assert cli.main(args) == 0
             before = (self.root / "CHANGELOG.md").read_bytes()
-            self.assertEqual(cli.main(args), 0)
+            assert cli.main(args) == 0
         result = before.decode("utf-8")
-        self.assertIn("## [1.2.3] - 2026-09-01", result)
+        assert "## [1.2.3] - 2026-09-01" in result
         changed = result.split("### Changed\n\n", 1)[1].split("\n### ", 1)[0]
-        self.assertTrue(changed.startswith("- Ship reporting tools"))
-        self.assertIn("Closes [#17](https://github.com/example/project/issues/17), [example/other#19](https://github.com/example/other/issues/19).", changed)
-        self.assertIn("\n\n#### feat(export): add CSV output\n\n- Write one row per observation.\n  Keep its label.", changed)
-        self.assertEqual(changed.count("- **fix: validate rows**"), 2)
-        self.assertIn("- **fix: validate rows**\n\n  - Reject missing labels.", changed)
-        self.assertIn("- **fix: validate rows**\n\n  - Reject missing values.", changed)
-        self.assertIn("### Dependencies", result)
-        self.assertIn("Ruff [notes]", result)
-        self.assertIn("Ty [comparison]", result)
-        self.assertIn("setuptools [changelog]", result)
-        self.assertIn("Return `Result<T>`.\n  Migrate explicitly.", result)
+        assert changed.startswith("- Ship reporting tools")
+        assert "Closes [#17](https://github.com/example/project/issues/17), [example/other#19](https://github.com/example/other/issues/19)." in changed
+        assert "\n\n#### feat(export): add CSV output\n\n- Write one row per observation.\n  Keep its label." in changed
+        assert changed.count("- **fix: validate rows**") == 2
+        assert "- **fix: validate rows**\n\n  - Reject missing labels." in changed
+        assert "- **fix: validate rows**\n\n  - Reject missing values." in changed
+        assert "### Dependencies" in result
+        assert "Ruff [notes]" in result
+        assert "Ty [comparison]" in result
+        assert "setuptools [changelog]" in result
+        assert "Return `Result<T>`.\n  Migrate explicitly." in result
         summary = result.split("### ⚠️ Breaking Changes\n\n", 1)[1].split("\n### ", 1)[0]
         expected = description.replace("<", "&lt;").replace(">", "&gt;").replace("\n", "\n  ")
-        self.assertIn("- " + expected, summary)
-        self.assertNotIn("Refs", summary)
-        self.assertIn("fn value<T>() -> Result<T, E>;", result)
-        self.assertEqual((self.root / "CHANGELOG.md").read_bytes(), before)
+        assert "- " + expected in summary
+        assert "Refs" not in summary
+        assert "fn value<T>() -> Result<T, E>;" in result
+        assert (self.root / "CHANGELOG.md").read_bytes() == before
 
         # Repeat with the citation-owned default through the same real generator.
         policy = self.root / "research.toml"
@@ -1319,10 +1318,10 @@ class TestPublishingConsumer(unittest.TestCase):
             patch("research_repo_tools.changelog.run_safe_command", generate),
             contextlib.redirect_stdout(io.StringIO()),
         ):
-            self.assertEqual(cli.main(args[:-2]), 0)
-            self.assertEqual(cli.main(args[:-2]), 0)
-            self.assertEqual(cli.main([*args[:-2], "--dry-run"]), 0)
-        self.assertEqual({path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}, snapshot)
+            assert cli.main(args[:-2]) == 0
+            assert cli.main(args[:-2]) == 0
+            assert cli.main([*args[:-2], "--dry-run"]) == 0
+        assert {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()} == snapshot
 
         # Ordinary package installations also render navigable repeat headings.
         for field in ("message", "raw_message"):
@@ -1333,11 +1332,11 @@ class TestPublishingConsumer(unittest.TestCase):
             patch("research_repo_tools.changelog.run_safe_command", generate),
             contextlib.redirect_stdout(io.StringIO()) as preview,
         ):
-            self.assertEqual(cli.main([*args, "--dry-run"]), 0)
-        self.assertIn("#### fix: validate rows (1)", preview.getvalue())
-        self.assertIn("[Second validation](CHANGELOG.md#fix-validate-rows-1)", preview.getvalue())
-        self.assertIn("Closes #88", preview.getvalue())
-        self.assertNotIn("/issues/88)", preview.getvalue())
+            assert cli.main([*args, "--dry-run"]) == 0
+        assert "#### fix: validate rows (1)" in preview.getvalue()
+        assert "[Second validation](CHANGELOG.md#fix-validate-rows-1)" in preview.getvalue()
+        assert "Closes #88" in preview.getvalue()
+        assert "/issues/88)" not in preview.getvalue()
 
         # Upgrade a retained archive written when plain squash titles had no body.
         title = "Introduce samples (#98)"
@@ -1346,15 +1345,15 @@ class TestPublishingConsumer(unittest.TestCase):
         source.write_text(json.dumps(context), encoding="utf-8", newline="\n")
         archive_path = self.root / "docs/archives/changelog/1.1.md"
         with patch("research_repo_tools.changelog_issues.run_git_bytes", history), patch("research_repo_tools.changelog.run_safe_command", generate):
-            self.assertEqual(cli.main(args), 0)
-            self.assertNotIn("Preserve sample weights.", archive_path.read_text(encoding="utf-8"))
+            assert cli.main(args) == 0
+            assert "Preserve sample weights." not in archive_path.read_text(encoding="utf-8")
             archived["message"] = archived["raw_message"]
             source.write_text(json.dumps(context), encoding="utf-8", newline="\n")
-            self.assertEqual(cli.main(args), 0)
+            assert cli.main(args) == 0
             migrated = archive_path.read_bytes()
-            self.assertIn(b"Preserve sample weights.", migrated)
-            self.assertEqual(cli.main(args), 0)
-            self.assertEqual(archive_path.read_bytes(), migrated)
+            assert b"Preserve sample weights." in migrated
+            assert cli.main(args) == 0
+            assert archive_path.read_bytes() == migrated
 
     def test_managed_cargo_home_preserves_oidc_token_and_failed_publish_status(self):
         plan = toolchain_config.Toolchain(self.root, "0.12.23", "3.14", toolchain_config.RustToolchain("1.98.0", (), (), "minimal"), ())
@@ -1366,18 +1365,14 @@ class TestPublishingConsumer(unittest.TestCase):
             patch.object(runtime, "uv_status", return_value=status),
         ):
             environment = runtime._environment()
-            self.assertEqual(environment["CARGO_HOME"], str(runtime.manager / "cargo"))
-            self.assertNotEqual(environment["CARGO_HOME"], str(user_home))
-            self.assertEqual(environment["CARGO_REGISTRY_TOKEN"], "inert temporary token")
+            assert environment["CARGO_HOME"] == str(runtime.manager / "cargo")
+            assert environment["CARGO_HOME"] != str(user_home)
+            assert environment["CARGO_REGISTRY_TOKEN"] == "inert temporary token"
             with (
                 patch.object(runtime, "inspect", return_value=[]),
                 patch.object(runtime, "environment", return_value=environment),
                 patch("research_repo_tools.toolchain.resolve_executable", return_value=Path(sys.executable)),
                 patch("research_repo_tools.toolchain.run_safe_command", return_value=subprocess.CompletedProcess([], 101)) as command,
             ):
-                self.assertEqual(toolchain.run_command(runtime, ["cargo", "publish", "--locked", "--registry", "crates-io"]), 101)
-                self.assertEqual(command.call_args.kwargs["env"]["CARGO_REGISTRY_TOKEN"], "inert temporary token")
-
-
-if __name__ == "__main__":
-    unittest.main()
+                assert toolchain.run_command(runtime, ["cargo", "publish", "--locked", "--registry", "crates-io"]) == 101
+                assert command.call_args.kwargs["env"]["CARGO_REGISTRY_TOKEN"] == "inert temporary token"

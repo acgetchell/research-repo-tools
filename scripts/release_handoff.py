@@ -16,7 +16,7 @@ from research_repo_tools._console import console_text, write_stdout
 from research_repo_tools._diagnostics import format_exception_diagnostics
 from research_repo_tools._git_checkout import READ_ONLY_OPTIONS, git_context
 from research_repo_tools.files import _publish_new_file
-from research_repo_tools.process import run_command_bytes
+from research_repo_tools.process import ExecutableNotFoundError, run_command_bytes
 from research_repo_tools.release_backup import _distribution_selection, accept_distribution_evidence, handoff_directory
 from research_repo_tools.release_summary import render_distribution_summary
 from research_repo_tools.release_validation import REPOSITORY, api, redact_release_diagnostic
@@ -269,7 +269,7 @@ def _workflow(root: Path, args: argparse.Namespace) -> None:
 
 def main() -> int:
     """Run one maintainer handoff and print its comment URL or target path."""
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = cli._CommandParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("draft").add_argument("tag")
     from research_repo_tools.release_workflow import add_commands
@@ -295,7 +295,7 @@ def main() -> int:
         else:
             output = record_evidence(root, args.issue)
         write_stdout(f"{output}\n".encode("utf-8"))
-    except (OSError, ValueError, subprocess.SubprocessError, release_assets.ReleasePublicationUnknownError) as error:
+    except (ExecutableNotFoundError, OSError, ValueError, subprocess.SubprocessError, release_assets.ReleasePublicationUnknownError) as error:
         print(console_text(redact_release_diagnostic(format_exception_diagnostics(error)), sys.stderr), file=sys.stderr)
         return 1
     return 0

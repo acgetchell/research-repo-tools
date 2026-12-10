@@ -9,13 +9,14 @@ import json
 import os
 import subprocess
 import tempfile
-import unittest
 import zipfile
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
+
+import pytest
 
 from research_repo_tools import cli, config, release_workflow
 from research_repo_tools.process import run_git_bytes
@@ -202,7 +203,7 @@ class Provider:
         raise AssertionError(f"unexpected command: {args}")
 
 
-class TestReuseConsumer(unittest.TestCase):
+class TestReuseConsumer:
     def settings(self, root):
         (root / "pyproject.toml").write_bytes(b'[project]\nname="sample"\nversion="1.2.3"\n')
         (root / "CHANGELOG.md").write_bytes(b"# Changelog\n\n## [1.2.3] - 2026-10-25\n\n- Authored notes.\n")
@@ -230,19 +231,19 @@ class TestReuseConsumer(unittest.TestCase):
     def test_custom_run_name_is_distinct_from_the_static_workflow(self):
         provider = self.provider()
         provider.run.update(name="Validate pull request 9", display_title="Validate pull request 9")
-        self.assertTrue(self.verify(provider))
+        assert self.verify(provider)
 
     def test_equal_tree_different_commit_and_approval_success(self):
         provider = self.provider()
         saved = self.verify(provider)
         record = json.loads(saved)
-        self.assertEqual(record["release_commit"], RELEASE)
-        self.assertEqual(record["checkout"], CHECKOUT)
-        self.assertNotEqual(record["release_commit"], record["checkout"])
-        self.assertEqual(record["tree"], TREE)
-        self.assertEqual(record["jobs"], {"linux": 20, "macos": 21, "windows": 22, "sign": 23})
-        self.assertEqual(record["artifact"]["id"], 42)
-        self.assertEqual(self.verify(provider, expected=saved), saved)
+        assert record["release_commit"] == RELEASE
+        assert record["checkout"] == CHECKOUT
+        assert record["release_commit"] != record["checkout"]
+        assert record["tree"] == TREE
+        assert record["jobs"] == {"linux": 20, "macos": 21, "windows": 22, "sign": 23}
+        assert record["artifact"]["id"] == 42
+        assert self.verify(provider, expected=saved) == saved
         command = next(command for command in provider.commands if command[1:3] == ["attestation", "verify"])
         for option, value in (
             ("--signer-digest", CHECKOUT),
@@ -250,8 +251,8 @@ class TestReuseConsumer(unittest.TestCase):
             ("--source-ref", "refs/pull/9/merge"),
             ("--repo", "example/project"),
         ):
-            self.assertEqual(command[command.index(option) + 1], value)
-        self.assertIn("--deny-self-hosted-runners", command)
+            assert command[command.index(option) + 1] == value
+        assert "--deny-self-hosted-runners" in command
 
     def test_reuse_contracts_remain_frozen_after_caller_mutates_digest_pairs(self):
         contracts = [(name, [list(item) for item in values]) for name, values in POLICY.contracts]
@@ -263,10 +264,10 @@ class TestReuseConsumer(unittest.TestCase):
         contracts.clear()
         with patch("research_repo_tools.release_validation.subprocess.run", provider.execute):
             actual = verify_ci_reuse(policy, RELEASE, provider.read, now=NOW, expected=expected)
-        self.assertEqual(actual, expected)
-        self.assertEqual(policy.contracts, POLICY.contracts)
+        assert actual == expected
+        assert policy.contracts == POLICY.contracts
 
-    def test_rejects_observed_context_checkout_or_external_input_differences(self):
+    def test_rejects_observed_context_checkout_or_external_input_differences(self, subtests):
         for key, value in (
             ("checkout", HEAD),
             ("tree", "f" * 40),
@@ -280,20 +281,20 @@ class TestReuseConsumer(unittest.TestCase):
             ("tools", "0" * 64),
             ("job_id", 999),
         ):
-            with self.subTest(key=key):
+            with subtests.test(key=key):
                 provider = Provider()
                 provider.receipts["linux"][key] = value
-                with self.assertRaisesRegex(ValueError, "observed checkout"):
+                with pytest.raises(ValueError, match="observed checkout"):
                     provider.seal()
                 provider = self.provider()
                 document = json.loads(provider.files["reuse.json"])
                 document["observations"]["linux"][key] = value
                 provider.files["reuse.json"] = encode(document)
                 provider.repack()
-                with self.assertRaisesRegex(ValueError, "signed reuse observations"):
+                with pytest.raises(ValueError, match="signed reuse observations"):
                     self.verify(provider)
 
-    def test_wrong_tree_base_relationship_or_trust_rejects(self):
+    def test_wrong_tree_base_relationship_or_trust_rejects(self, subtests):
         changes = [
             ("target", "tree", {"sha": "f" * 40}),
             ("target", "parents", [{"sha": "f" * 40}]),
@@ -319,13 +320,13 @@ class TestReuseConsumer(unittest.TestCase):
             ("artifact", "workflow_run", {"id": 99}),
         ]
         for item, field, value in changes:
-            with self.subTest(item=item, field=field):
+            with subtests.test(item=item, field=field):
                 provider = self.provider()
                 getattr(provider, item)[field] = value
-                with self.assertRaises(ValueError):
+                with pytest.raises(ValueError):
                     self.verify(provider)
 
-    def test_complete_native_jobs_and_current_provider_checks_are_required(self):
+    def test_complete_native_jobs_and_current_provider_checks_are_required(self, subtests):
         for damage in (
             "missing",
             "duplicate",
@@ -341,7 +342,7 @@ class TestReuseConsumer(unittest.TestCase):
             "newer-failure",
             "ambiguous",
         ):
-            with self.subTest(damage=damage):
+            with subtests.test(damage=damage):
                 provider = self.provider()
                 job, check = provider.jobs[2], provider.checks[2]
                 if damage == "missing":
@@ -370,20 +371,20 @@ class TestReuseConsumer(unittest.TestCase):
                     check["conclusion"] = "failure"
                 else:
                     provider.checks.append({**check, "id": 999})
-                with self.assertRaises(ValueError):
+                with pytest.raises(ValueError):
                     self.verify(provider)
 
-    def test_stale_future_and_naive_timestamps_reject(self):
+    def test_stale_future_and_naive_timestamps_reject(self, subtests):
         for created in ((NOW - timedelta(days=2)).isoformat(), (NOW + timedelta(seconds=1)).isoformat(), "2026-10-25T11:00:00", "not a date"):
-            with self.subTest(created=created):
+            with subtests.test(created=created):
                 provider = self.provider()
                 provider.run["created_at"] = created
-                with self.assertRaises(ValueError):
+                with pytest.raises(ValueError):
                     self.verify(provider)
 
-    def test_approval_pins_policy_artifact_manifest_and_run(self):
+    def test_approval_pins_policy_artifact_manifest_and_run(self, subtests):
         for damage in ("artifact", "manifest", "attempt", "policy", "target", "jobs", "checks"):
-            with self.subTest(damage=damage):
+            with subtests.test(damage=damage):
                 provider = self.provider()
                 saved = self.verify(provider)
                 if damage == "artifact":
@@ -406,13 +407,13 @@ class TestReuseConsumer(unittest.TestCase):
                     else:
                         record["release_commit"] = HEAD
                     saved = encode(record)
-                with self.assertRaises(ValueError):
+                with pytest.raises(ValueError):
                     self.verify(provider, expected=saved)
 
     def test_signature_failure_and_damaged_bytes_never_become_approval(self):
         provider = self.provider()
         provider.payload += b"changed"
-        with self.assertRaisesRegex(ValueError, "SHA-256|size"):
+        with pytest.raises(ValueError, match="SHA-256|size"):
             self.verify(provider)
         provider = self.provider()
         execute = provider.execute
@@ -423,7 +424,7 @@ class TestReuseConsumer(unittest.TestCase):
             return execute(args, **kwargs)
 
         provider.execute = reject_signature
-        with self.assertRaises(subprocess.CalledProcessError):
+        with pytest.raises(subprocess.CalledProcessError):
             self.verify(provider)
 
     def test_race_during_transport_rejects(self):
@@ -437,10 +438,10 @@ class TestReuseConsumer(unittest.TestCase):
             return result
 
         provider.execute = change_after_download
-        with self.assertRaises(ValueError):
+        with pytest.raises(ValueError):
             self.verify(provider)
 
-    def test_policy_requires_complete_pinned_execution(self):
+    def test_policy_requires_complete_pinned_execution(self, subtests):
         for values in (
             {"workflow_sha256": "main"},
             {"max_age_seconds": True},
@@ -450,7 +451,7 @@ class TestReuseConsumer(unittest.TestCase):
             {"validation": replace(VALIDATION, runner_labels=())},
             {"signing_job": VALIDATION.required_steps[0]},
         ):
-            with self.subTest(values=values), self.assertRaises(ValueError):
+            with subtests.test(values=values), pytest.raises(ValueError):
                 replace(POLICY, **values)
         table = {
             "workflow": VALIDATION.workflow,
@@ -462,7 +463,7 @@ class TestReuseConsumer(unittest.TestCase):
             ],
             "signing-job": {"name": "sign", "steps": ["Seal", "Sign", "Upload"]},
         }
-        self.assertEqual(parse_reuse_policy(table, "example/project"), POLICY)
+        assert parse_reuse_policy(table, "example/project") == POLICY
         publishing = {
             "registry": "pypi",
             "package": "sample",
@@ -473,13 +474,13 @@ class TestReuseConsumer(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             parsed = config.parse({"publishing": publishing}, root=Path(temporary)).publishing
             assert parsed is not None
-            self.assertEqual(parsed.reuse, POLICY)
-        with self.assertRaisesRegex(ValueError, "strict subset"):
+            assert parsed.reuse == POLICY
+        with pytest.raises(ValueError, match="strict subset"):
             replace(
                 PublishingSettings("pypi", "sample", "example/project", tuple(RequiredCheck(name, 15368) for name in ("linux", "macos", "windows"))),
                 reuse=POLICY,
             )
-        with self.assertRaisesRegex(ValueError, "unknown"):
+        with pytest.raises(ValueError, match="unknown"):
             parse_reuse_policy({**table, "allow-forks": True}, "example/project")
 
     def test_release_gate_defaults_to_exact_commit_and_preserves_package_assets(self):
@@ -545,30 +546,30 @@ class TestReuseConsumer(unittest.TestCase):
                 patch("research_repo_tools.release_publishing.verify_ci_reuse", side_effect=lambda *args, **kwargs: verify_ci_reuse(*args, now=NOW, **kwargs)),
                 contextlib.redirect_stdout(io.StringIO()),
             ):
-                with self.assertRaisesRegex(ValueError, "linux.*missing"):
+                with pytest.raises(ValueError, match="linux.*missing"):
                     check_reviewed_release(settings, "v1.2.3")
-                self.assertEqual(check_reviewed_release(settings, "v1.2.3", reuse_evidence=saved), release)
-                with self.assertRaisesRegex(ValueError, "linux.*missing"):
+                assert check_reviewed_release(settings, "v1.2.3", reuse_evidence=saved) == release
+                with pytest.raises(ValueError, match="linux.*missing"):
                     release_workflow.run_workflow(settings, args, prepared=prepared)
                 publish.assert_not_called()
                 exact.append({**exact[0], "id": 801, "name": "linux", "conclusion": "failure"})
-                with self.assertRaisesRegex(ValueError, "linux.*unsuccessful"):
+                with pytest.raises(ValueError, match="linux.*unsuccessful"):
                     check_reviewed_release(settings, "v1.2.3", reuse_evidence=saved)
                 exact.pop()
                 exact[0]["conclusion"] = "cancelled"
-                with self.assertRaisesRegex(ValueError, "release-package.*unsuccessful"):
+                with pytest.raises(ValueError, match="release-package.*unsuccessful"):
                     check_reviewed_release(settings, "v1.2.3", reuse_evidence=saved)
                 exact[0]["conclusion"] = "success"
                 lookup.return_value = replace(release, assets=())
-                with self.assertRaisesRegex(ValueError, "asset"):
+                with pytest.raises(ValueError, match="asset"):
                     check_reviewed_release(settings, "v1.2.3", reuse_evidence=saved)
                 # The unchanged exact-commit path remains a successful fallback.
                 lookup.return_value = release
                 exact.extend({**exact[0], "id": 801 + i, "name": name} for i, name in enumerate(("linux", "macos", "windows")))
-                self.assertEqual(check_reviewed_release(settings, "v1.2.3"), release)
+                assert check_reviewed_release(settings, "v1.2.3") == release
                 release_workflow.run_workflow(settings, args, prepared=prepared)
                 publish.assert_called_once()
-                self.assertEqual(publish.call_args.kwargs["reuse_evidence"], saved)
+                assert publish.call_args.kwargs["reuse_evidence"] == saved
 
     def test_publication_rechecks_the_same_selection_before_any_mutation(self):
         provider = self.provider()
@@ -582,9 +583,9 @@ class TestReuseConsumer(unittest.TestCase):
                 patch("research_repo_tools.release_publishing.lookup_release", return_value=draft),
                 patch("research_repo_tools.release_publishing._publish_release") as publish,
             ):
-                with self.assertRaisesRegex(ValueError, "approved reuse changed"):
+                with pytest.raises(ValueError, match="approved reuse changed"):
                     publish_reviewed_release(settings, "v1.2.3", reuse_evidence=saved)
-                self.assertEqual([call.kwargs["reuse_evidence"] for call in gate.call_args_list], [saved, saved])
+                assert [call.kwargs["reuse_evidence"] for call in gate.call_args_list] == [saved, saved]
                 publish.assert_not_called()
 
     def test_cli_saves_explicit_selection_without_overwrite_and_passes_it_to_publication(self):
@@ -602,19 +603,19 @@ class TestReuseConsumer(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()),
                 contextlib.redirect_stderr(io.StringIO()),
             ):
-                self.assertEqual(cli.main(args), 0)
-                self.assertEqual(output.read_bytes(), saved)
-                self.assertEqual(verify.call_args.kwargs, {"pull_request": 9, "run_id": 123, "attempt": 2})
-                self.assertNotEqual(cli.main(args), 0)
-                self.assertEqual(output.read_bytes(), saved)
+                assert cli.main(args) == 0
+                assert output.read_bytes() == saved
+                assert verify.call_args.kwargs == {"pull_request": 9, "run_id": 123, "attempt": 2}
+                assert cli.main(args) != 0
+                assert output.read_bytes() == saved
                 verify.assert_called_once()
                 with patch("research_repo_tools.release_publishing.publish_reviewed_release") as publish:
-                    self.assertEqual(cli.main(["release", "publish", "v1.2.3", "--approve", "--reuse-evidence", str(output)]), 0)
-                    self.assertEqual(publish.call_args.kwargs, {"reuse_evidence": saved})
+                    assert cli.main(["release", "publish", "v1.2.3", "--approve", "--reuse-evidence", str(output)]) == 0
+                    assert publish.call_args.kwargs == {"reuse_evidence": saved}
                 output.unlink()
                 verify.side_effect = ValueError("evidence rejected")
-                self.assertEqual(cli.main(args), 1)
-                self.assertFalse(output.exists())
+                assert cli.main(args) == 1
+                assert not output.exists()
 
     def test_cli_preserves_dangling_approval_symlink_before_verification(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -626,7 +627,7 @@ class TestReuseConsumer(unittest.TestCase):
                 output.symlink_to(target)
             except OSError as error:
                 if getattr(error, "winerror", None) == 1314:
-                    self.skipTest("Windows symlink privilege is unavailable")
+                    pytest.skip("Windows symlink privilege is unavailable")
                 raise
             original_link = output.readlink()
             with (
@@ -634,16 +635,14 @@ class TestReuseConsumer(unittest.TestCase):
                 patch("research_repo_tools.release_reuse.verify_ci_reuse", return_value=b"approval") as verify,
                 contextlib.redirect_stderr(io.StringIO()) as errors,
             ):
-                self.assertEqual(
-                    cli.main(["release", "reuse", RELEASE, "--attempt", "2", "--output", str(output), "--pull-request", "9", "--run-id", "123"]), 1
-                )
-            self.assertIn("already exists", errors.getvalue())
+                assert cli.main(["release", "reuse", RELEASE, "--attempt", "2", "--output", str(output), "--pull-request", "9", "--run-id", "123"]) == 1
+            assert "already exists" in errors.getvalue()
             verify.assert_not_called()
-            self.assertTrue(output.is_symlink())
-            self.assertEqual(output.readlink(), original_link)
-            self.assertFalse(target.exists())
+            assert output.is_symlink()
+            assert output.readlink() == original_link
+            assert not target.exists()
 
-    def test_cli_rejects_approval_inside_checkout_before_verification(self):
+    def test_cli_rejects_approval_inside_checkout_before_verification(self, subtests):
         with tempfile.TemporaryDirectory(prefix="reuse destination café ") as temporary:
             root = Path(temporary).resolve() / "checkout"
             root.mkdir()
@@ -651,11 +650,11 @@ class TestReuseConsumer(unittest.TestCase):
             alias = root.parent / "checkout-alias"
             if os.name == "nt":
                 subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(alias), str(root)], check=True, capture_output=True, timeout=30)
-                self.assertTrue(alias.is_junction())
+                assert alias.is_junction()
             else:
                 alias.symlink_to(root, target_is_directory=True)
-                self.assertTrue(alias.is_symlink())
-            self.assertTrue(alias.samefile(root))
+                assert alias.is_symlink()
+            assert alias.samefile(root)
 
             before = {path.name: path.read_bytes() for path in root.iterdir()}
             outputs = [
@@ -668,25 +667,23 @@ class TestReuseConsumer(unittest.TestCase):
             ]
             case_alias = root.with_name("CHECKOUT")
             if case_alias.exists():
-                self.assertTrue(case_alias.samefile(root))
+                assert case_alias.samefile(root)
                 outputs.append(case_alias / "approval.json")
             for output in outputs:
                 with (
-                    self.subTest(output=output),
+                    subtests.test(output=output),
                     contextlib.chdir(root),
                     patch("research_repo_tools.cli.config.load", return_value=settings),
                     patch("research_repo_tools.release_reuse.verify_ci_reuse", return_value=b"approval") as verify,
                     contextlib.redirect_stdout(io.StringIO()) as stdout,
                     contextlib.redirect_stderr(io.StringIO()) as stderr,
                 ):
-                    self.assertEqual(
-                        cli.main(["release", "reuse", RELEASE, "--attempt", "2", "--output", str(output), "--pull-request", "9", "--run-id", "123"]), 1
-                    )
-                    self.assertIn("outside the reviewed checkout", stderr.getvalue())
-                    self.assertEqual(stdout.getvalue(), "")
+                    assert cli.main(["release", "reuse", RELEASE, "--attempt", "2", "--output", str(output), "--pull-request", "9", "--run-id", "123"]) == 1
+                    assert "outside the reviewed checkout" in stderr.getvalue()
+                    assert stdout.getvalue() == ""
                     verify.assert_not_called()
-                    self.assertEqual({path.name: path.read_bytes() for path in root.iterdir()}, before)
-            self.assertTrue(alias.samefile(root))
+                    assert {path.name: path.read_bytes() for path in root.iterdir()} == before
+            assert alias.samefile(root)
 
     def test_cli_reuse_paths_are_relative_to_explicit_root(self):
         saved = self.verify(self.provider())
@@ -703,7 +700,7 @@ class TestReuseConsumer(unittest.TestCase):
                 patch("research_repo_tools.release_reuse.verify_ci_reuse", return_value=saved),
                 contextlib.redirect_stdout(io.StringIO()),
             ):
-                self.assertEqual(
+                assert (
                     cli.main(
                         [
                             "--root",
@@ -720,19 +717,17 @@ class TestReuseConsumer(unittest.TestCase):
                             "--run-id",
                             "123",
                         ]
-                    ),
-                    0,
+                    )
+                    == 0
                 )
-                self.assertEqual(output.read_bytes(), saved)
+                assert output.read_bytes() == saved
                 # A conflicting caller-relative file must never be read.
                 (caller.parent / "approval.json").write_bytes(b"wrong approval")
                 with patch("research_repo_tools.release_publishing.publish_reviewed_release") as publish:
-                    self.assertEqual(
-                        cli.main(["--root", str(checkout), "release", "publish", "v1.2.3", "--approve", "--reuse-evidence", "../approval.json"]), 0
-                    )
-                    self.assertEqual(publish.call_args.kwargs, {"reuse_evidence": saved})
+                    assert cli.main(["--root", str(checkout), "release", "publish", "v1.2.3", "--approve", "--reuse-evidence", "../approval.json"]) == 0
+                    assert publish.call_args.kwargs == {"reuse_evidence": saved}
 
-    @unittest.skipIf(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", "disposable Git mutations explicitly disabled")
+    @pytest.mark.skipif(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", reason="disposable Git mutations explicitly disabled")
     def test_manifest_observes_real_clean_merge_checkout_without_changing_index(self):
         environment = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
         environment.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
@@ -788,13 +783,9 @@ class TestReuseConsumer(unittest.TestCase):
             receipts = {name: {**value, "checkout": merge, "tree": tree} for name, value in provider.receipts.items()}
             before = (root / ".git/index").read_bytes()
             manifest = create_reuse_manifest(POLICY, root, 9, 123, 2, receipts, read)
-            self.assertEqual(json.loads(manifest)["checkout"], merge)
-            self.assertEqual(json.loads(manifest)["tree"], tree)
-            self.assertEqual((root / ".git/index").read_bytes(), before)
+            assert json.loads(manifest)["checkout"] == merge
+            assert json.loads(manifest)["tree"] == tree
+            assert (root / ".git/index").read_bytes() == before
             path.write_bytes(b"dirty\n")
-            with self.assertRaisesRegex(ValueError, "observed release checkout"):
+            with pytest.raises(ValueError, match="observed release checkout"):
                 create_reuse_manifest(POLICY, root, 9, 123, 2, receipts, read)
-
-
-if __name__ == "__main__":
-    unittest.main()

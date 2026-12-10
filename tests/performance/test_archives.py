@@ -26,6 +26,8 @@ def tar_asset(path: Path, entries: list[tuple[str, bytes | str]]) -> None:
                 entry.type = {"symlink": tarfile.SYMTYPE, "hardlink": tarfile.LNKTYPE, "fifo": tarfile.FIFOTYPE, "dir": tarfile.DIRTYPE}[data]
                 entry.linkname = "../outside"
                 archive.addfile(entry)
+    with tarfile.open(path) as archive:
+        assert archive.getnames() == [name for name, _ in entries], "TAR fixture changed its member names"
 
 
 @pytest.mark.parametrize(

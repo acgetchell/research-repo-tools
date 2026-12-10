@@ -675,7 +675,9 @@ def load(path: Path | None = None, root: Path | None = None) -> Config:
         raise ValueError(f"configuration must be a regular file: {filename}")
     try:
         document = tomllib.loads(filename.read_text(encoding="utf-8"))
-    except (tomllib.TOMLDecodeError, UnicodeError) as error:
+    except tomllib.TOMLDecodeError as error:
+        raise tomllib.TOMLDecodeError(f"invalid TOML configuration {filename}: {error.msg}", error.doc, error.pos) from error
+    except UnicodeError as error:
         raise ValueError(f"invalid TOML configuration {filename}: {error}") from error
     data = _table(document.get("tool", {}), f"{filename}: tool").get("research-repo-tools", {}) if filename.name == "pyproject.toml" else document
     return parse(data, root=root or filename.parent)

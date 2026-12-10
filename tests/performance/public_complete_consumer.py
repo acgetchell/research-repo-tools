@@ -11,7 +11,6 @@ import subprocess
 import sys
 import tempfile
 import tomllib
-import unittest
 import xml.etree.ElementTree as ET
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
@@ -25,8 +24,7 @@ from typing import override
 from unittest.mock import patch
 from urllib.parse import unquote
 
-if __package__ in (None, ""):
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+import pytest
 
 from research_repo_tools import process
 from research_repo_tools.cli import main
@@ -348,33 +346,33 @@ source="tag"
     return config
 
 
-class TestCompleteConsumer(unittest.TestCase):
+class TestCompleteConsumer:
     def test_measurement_commands_preserve_the_interpreter_path(self):
         python = r"C:\build tools\🧪\python.exe"
         with tempfile.TemporaryDirectory() as directory, patch.object(sys, "executable", python):
             plan = fixture(Path(directory))
         for phase in (plan.baseline, plan.current):
-            self.assertEqual((phase.command[0], phase.gate[0]), (python, python))
+            assert (phase.command[0], phase.gate[0]) == (python, python)
 
-    def test_complete_plan_checks_nested_types_before_reading_fields(self):
+    def test_complete_plan_checks_nested_types_before_reading_fields(self, subtests):
         with tempfile.TemporaryDirectory() as directory:
             plan = fixture(Path(directory))
             for fields in ({"baseline": None}, {"current": "phase"}, {"measurement": None, "schema": 4, "saved_sample": "retained"}):
-                with self.subTest(fields=fields), self.assertRaisesRegex(TypeError, "measurement settings and two phases"):
+                with subtests.test(fields=fields), pytest.raises(TypeError, match="measurement settings and two phases"):
                     replace(plan, **fields)
 
-    def test_measurement_context_rejects_nontext_before_namespace_checks(self):
+    def test_measurement_context_rejects_nontext_before_namespace_checks(self, subtests):
         valid = MeasurementConfig(("benchmark",), ("source",), ("harness",), context=(("suite", "full"),))
         for key in (None, 1, True, b"suite", ("suite",)):
-            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "context name"):
+            with subtests.test(key=key), pytest.raises(ValueError, match="context name"):
                 replace(valid, context=((key, "full"),))
-        with self.assertRaisesRegex(ValueError, "context suite"):
+        with pytest.raises(ValueError, match="context suite"):
             replace(valid, context=(("suite", 1),))
-        with self.assertRaisesRegex(ValueError, "captured metadata"):
+        with pytest.raises(ValueError, match="captured metadata"):
             replace(valid, context=(("tool.python", "asserted"),))
-        self.assertEqual(valid.context, (("suite", "full"),))
+        assert valid.context == (("suite", "full"),)
 
-    def test_minimum_release_configuration_and_numeric_boundary(self):
+    def test_minimum_release_configuration_and_numeric_boundary(self, subtests):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             fixture(root)
@@ -386,23 +384,23 @@ class TestCompleteConsumer(unittest.TestCase):
                     else original.replace("schema=2", f"schema={schema}")
                 )
                 for spelling in ("1.2.3", "v1.2.3"):
-                    with self.subTest(schema=schema, spelling=spelling):
+                    with subtests.test(schema=schema, spelling=spelling):
                         (root / "benchmark.toml").write_text(f'minimum-release="{spelling}"\n' + source, encoding="utf-8", newline="\n")
                         loaded = load_measurement(root, "benchmark.toml")
                         settings = loaded if isinstance(loaded, MeasurementConfig) else loaded.measurement
-                        self.assertEqual(settings.minimum_release, "v1.2.3")
+                        assert settings.minimum_release == "v1.2.3"
                         for tag in ("v1.2.3", "1.2.4", "v1.10.0", "v2.0.0"):
                             settings.validate_release(tag)
                         for tag in ("v0.99.99", "v1.2.2"):
-                            with self.assertRaisesRegex(ValueError, "requires v1.2.3 or newer"):
+                            with pytest.raises(ValueError, match="requires v1.2.3 or newer"):
                                 settings.validate_release(tag)
                 for invalid in ('"v1.2"', '"v1.2.3-rc.1"', '"v01.2.3"', "true", "[1, 2, 3]"):
-                    with self.subTest(schema=schema, invalid=invalid):
+                    with subtests.test(schema=schema, invalid=invalid):
                         (root / "benchmark.toml").write_text(f"minimum-release={invalid}\n" + source, encoding="utf-8", newline="\n")
-                        with self.assertRaises(ValueError):
+                        with pytest.raises(ValueError):
                             load_measurement(root, "benchmark.toml")
 
-    def test_minimum_release_rejects_acquisition_before_side_effects(self):
+    def test_minimum_release_rejects_acquisition_before_side_effects(self, subtests):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             plan = fixture(root)
@@ -412,17 +410,17 @@ class TestCompleteConsumer(unittest.TestCase):
             # worktrees, captured-harness writes, discovery, gates and timing.
             absent = root / "absent"
             for pair in (ReleasePair("v1.1.0", "v0.9.9"), ReleasePair("v0.9.9", "v1.0.0")):
-                with self.subTest(pair=pair):
+                with subtests.test(pair=pair):
                     for configuration in (plan, plan.measurement):
-                        with self.assertRaisesRegex(ValueError, "requires v1.0.0 or newer"):
+                        with pytest.raises(ValueError, match="requires v1.0.0 or newer"):
                             measure_pair(absent, configuration, pair, allow_git_mutations=True)
-                    with self.assertRaisesRegex(ValueError, "requires v1.0.0 or newer"):
+                    with pytest.raises(ValueError, match="requires v1.0.0 or newer"):
                         measure_prepared_pair(absent / "baseline", absent / "current", plan, pair)
-            with self.assertRaisesRegex(ValueError, "requires v1.0.0 or newer"):
+            with pytest.raises(ValueError, match="requires v1.0.0 or newer"):
                 measure_checkout(absent, plan.measurement, "v0.9.9", mode="tag")
-            self.assertEqual({path: path.read_bytes() for path in root.rglob("*") if path.is_file()}, before)
+            assert {path: path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
 
-    def test_installed_cli_minimum_release_leaves_outputs_and_git_untouched(self):
+    def test_installed_cli_minimum_release_leaves_outputs_and_git_untouched(self, subtests):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             fixture(root)
@@ -430,7 +428,7 @@ class TestCompleteConsumer(unittest.TestCase):
             configuration.write_bytes(b'minimum-release="v1.0.0"\n' + configuration.read_bytes())
             before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
             for current, baseline in (("v1.1.0", "v0.9.9"), ("v0.9.9", "v1.0.0")):
-                with self.subTest(current=current, baseline=baseline):
+                with subtests.test(current=current, baseline=baseline):
                     result = subprocess.run(
                         [
                             sys.executable,
@@ -455,13 +453,13 @@ class TestCompleteConsumer(unittest.TestCase):
                         capture_output=True,
                         timeout=30,
                     )
-                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-                    self.assertIn(b"requires v1.0.0 or newer", result.stderr)
-                    self.assertFalse((root / ".git").exists())
-                    self.assertFalse((root / "output").exists())
-                    self.assertEqual({path: path.read_bytes() for path in root.rglob("*") if path.is_file()}, before)
+                    assert result.returncode == 1, result.stdout + result.stderr
+                    assert b"requires v1.0.0 or newer" in result.stderr
+                    assert not (root / ".git").exists()
+                    assert not (root / "output").exists()
+                    assert {path: path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
 
-    def test_report_policy_cannot_alias_mutable_outputs(self):
+    def test_report_policy_cannot_alias_mutable_outputs(self, subtests):
         with tempfile.TemporaryDirectory() as directory:
             parent = Path(directory)
             evidence = measured(parent / "measurement")
@@ -474,7 +472,7 @@ class TestCompleteConsumer(unittest.TestCase):
                     ("history/README.md", "current.md"),
                 )
             ):
-                with self.subTest(policy=policy, current=current):
+                with subtests.test(policy=policy, current=current):
                     root = parent / str(index)
                     publish_evidence(evidence, root / "run.json", root / "manifest.json")
                     policy_path = root / policy
@@ -486,20 +484,20 @@ class TestCompleteConsumer(unittest.TestCase):
                         newline="\n",
                     )
                     before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
-                    with self.assertRaisesRegex(ValueError, "duplicate|alias"):
+                    with pytest.raises(ValueError, match="duplicate|alias"):
                         load_run_report_plan(root, "report.toml", payload="run.json", manifest="manifest.json")
-                    self.assertEqual({path: path.read_bytes() for path in root.rglob("*") if path.is_file()}, before)
+                    assert {path: path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
 
-    @unittest.skipIf(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", "Git mutations disabled by local policy")
-    def test_installed_cli_declarative_measure_save_retain_render_publish(self):
-        self._declarative_workflow(native=True)
+    @pytest.mark.skipif(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", reason="Git mutations disabled by local policy")
+    def test_installed_cli_declarative_measure_save_retain_render_publish(self, resources):
+        self._declarative_workflow(resources, native=True)
 
-    def test_prepared_sources_then_installed_cli_save_retain_render_publish(self):
-        self._declarative_workflow(native=False)
+    def test_prepared_sources_then_installed_cli_save_retain_render_publish(self, resources):
+        self._declarative_workflow(resources, native=False)
 
-    def _declarative_workflow(self, *, native):
+    def _declarative_workflow(self, resources, *, native):
         if native:
-            self.enterContext(patch.dict(os.environ, git_environment(), clear=True))
+            resources.enter_context(patch.dict(os.environ, git_environment(), clear=True))
         with tempfile.TemporaryDirectory(prefix="consumer café ") as directory:
             root = Path(directory).resolve() / "consumer"
             fixture(root)
@@ -584,7 +582,7 @@ source="tag"
                     capture_output=True,
                     timeout=120,
                 )
-                self.assertEqual(result.returncode, status, result.stdout.decode("utf-8") + result.stderr.decode("utf-8"))
+                assert result.returncode == status, result.stdout.decode("utf-8") + result.stderr.decode("utf-8")
                 return result
 
             if native:
@@ -631,10 +629,10 @@ source="tag"
             cli("promote", "report.toml")
             identities = ("--baseline-release", "v1.0.0", "--baseline-revision", baseline, "--current-release", "v1.1.0", "--current-revision", current)
             cli("publish", "publish.toml", *identities, "--artifacts-only")
-            self.assertIn(b"\nold\n", (root / "README.md").read_bytes())
+            assert b"\nold\n" in (root / "README.md").read_bytes()
             cli("publish", "publish.toml", *identities)
-            self.assertIn(b"history/runs/", (root / "README.md").read_bytes())
-            self.assertIn(b"Peer 2.0.0", (root / "figures/timings.svg").read_bytes())
+            assert b"history/runs/" in (root / "README.md").read_bytes()
+            assert b"Peer 2.0.0" in (root / "figures/timings.svg").read_bytes()
             cli("publish", "publish.toml", *identities, "--check")
             expected_identities = {"baseline": ("v1.0.0", baseline), "current": ("v1.1.0", current)}
             # Every source/harness membership edit invalidates a planned publication.
@@ -647,13 +645,13 @@ source="tag"
                         path.write_bytes(original + b"\n")
                     else:
                         path.unlink()
-                    with self.assertRaises((ValueError, FileNotFoundError)):
+                    with pytest.raises((ValueError, FileNotFoundError)):
                         publish_publication(pending)
                     path.write_bytes(original)
             pending = load_publication(root, "publish.toml", identities=expected_identities)
             policy_bytes = (root / "benchmark.toml").read_bytes()
             (root / "benchmark.toml").write_bytes(policy_bytes + b"\n")
-            with self.assertRaisesRegex(ValueError, "changed"):
+            with pytest.raises(ValueError, match="changed"):
                 publish_publication(pending)
             (root / "benchmark.toml").write_bytes(policy_bytes)
             # Exercise discovery and saved verification separately from isolated measurement.
@@ -676,20 +674,20 @@ raw-files=["benchmark.json", "estimates.json", "sample.json", "tukey.json"]
             before = (root / "README.md").read_bytes()
             (root / "src/added.txt").write_bytes(b"new source")
             cli("publish", "publish.toml", *identities, status=1)
-            self.assertEqual((root / "README.md").read_bytes(), before)
+            assert (root / "README.md").read_bytes() == before
             cli("promote", "report.toml", "--payload", "scratch/run.json", "--manifest", "scratch/evidence.json", status=1)
 
-    def test_independent_measurement_policy_rejects_self_consistent_but_ineligible_runs(self):
+    def test_independent_measurement_policy_rejects_self_consistent_but_ineligible_runs(self, subtests):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             evidence = measured(root)
             plan = load_measurement(root / "current", "benchmark.toml")
             assert isinstance(plan, CommonHarnessPlan)
-            self.assertEqual(validate_run_policy(evidence, plan), validate_run_evidence(evidence))
+            assert validate_run_policy(evidence, plan) == validate_run_evidence(evidence)
             # A later acquisition floor does not rewrite or invalidate retained
             # provenance that satisfies the independently declared run policy.
             raised_floor = replace(plan, measurement=replace(plan.measurement, minimum_release="v2.0.0"))
-            self.assertEqual(validate_run_policy(evidence, raised_floor), validate_run_evidence(evidence))
+            assert validate_run_policy(evidence, raised_floor) == validate_run_evidence(evidence)
             run = validate_run_evidence(evidence)
             assert isinstance(run, CompleteRun)
             alternatives = [
@@ -714,10 +712,10 @@ raw-files=["benchmark.json", "estimates.json", "sample.json", "tukey.json"]
                     )
                 )
             for candidate in alternatives:
-                with self.subTest(candidate=candidate), self.assertRaises(ValueError):
+                with subtests.test(candidate=candidate), pytest.raises(ValueError):
                     validate_run_policy(evidence, candidate)
             for current_release in ("v1.0.0", "1.0.0"):
-                with self.subTest(current_release=current_release):
+                with subtests.test(current_release=current_release):
                     same_source = dict(evidence.sources)
                     same_source["current"] = replace(
                         same_source["current"],
@@ -725,17 +723,17 @@ raw-files=["benchmark.json", "estimates.json", "sample.json", "tukey.json"]
                         context=tuple((key, current_release if key == "release" else value) for key, value in same_source["current"].context),
                     )
                     identical = replace(evidence, sources=tuple(same_source.items()))
-                    self.assertEqual(validate_run_evidence(identical), run)
+                    assert validate_run_evidence(identical) == run
                     for release in (False, True):
-                        with self.subTest(release=release), self.assertRaisesRegex(ValueError, "distinct source"):
+                        with subtests.test(release=release), pytest.raises(ValueError, match="distinct source"):
                             validate_run_policy(identical, plan, release=release)
                     same_source["current"] = replace(same_source["current"], source_sha256="7" * 64)
                     local = replace(evidence, sources=tuple(same_source.items()))
-                    self.assertEqual(validate_run_policy(local, plan), run)
-                    with self.assertRaisesRegex(ValueError, "cannot be promoted"):
+                    assert validate_run_policy(local, plan) == run
+                    with pytest.raises(ValueError, match="cannot be promoted"):
                         validate_run_policy(local, plan, release=True)
 
-    def test_release_report_rejects_equivalent_release_labels_without_writes(self):
+    def test_release_report_rejects_equivalent_release_labels_without_writes(self, subtests):
         with tempfile.TemporaryDirectory() as directory:
             parent = Path(directory)
             evidence = measured(parent)
@@ -744,19 +742,19 @@ raw-files=["benchmark.json", "estimates.json", "sample.json", "tukey.json"]
                 b'schema=2\ncurrent="current.md"\narchive="history"\ntitle="Timings"\nmeasurement="benchmark.toml"\nrelease=true\n'
             )
             for baseline, current in (("v1.0.0", "1.0.0"), ("1.0.0", "v1.0.0")):
-                with self.subTest(baseline=baseline, current=current):
+                with subtests.test(baseline=baseline, current=current):
                     sources = dict(evidence.sources)
                     for phase, label in (("baseline", baseline), ("current", current)):
                         sources[phase] = replace(
                             sources[phase], context=tuple((key, label if key == "release" else value) for key, value in sources[phase].context)
                         )
                     local = replace(evidence, sources=tuple(sources.items()))
-                    self.assertEqual(validate_run_evidence(local), validate_run_evidence(evidence))
+                    assert validate_run_evidence(local) == validate_run_evidence(evidence)
                     publish_evidence(local, root / "run.json", root / "manifest.json")
                     before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
-                    with self.assertRaisesRegex(ValueError, "cannot be promoted"):
+                    with pytest.raises(ValueError, match="cannot be promoted"):
                         load_run_report_plan(root, "report.toml", payload="run.json", manifest="manifest.json")
-                    self.assertEqual({path: path.read_bytes() for path in root.rglob("*") if path.is_file()}, before)
+                    assert {path: path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
 
     def test_historical_same_release_identical_source_run_remains_readable(self):
         evidence = retained_fixture()
@@ -767,7 +765,7 @@ raw-files=["benchmark.json", "estimates.json", "sample.json", "tukey.json"]
             context=tuple((key, "v1.0.0" if key == "release" else value) for key, value in sources["current"].context),
         )
         evidence = replace(evidence, sources=tuple(sources.items()))
-        self.assertTrue(all("measurement-declaration" not in dict(source.context) for _, source in evidence.sources))
+        assert all("measurement-declaration" not in dict(source.context) for _, source in evidence.sources)
         identity = run_identity(evidence)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -775,10 +773,10 @@ raw-files=["benchmark.json", "estimates.json", "sample.json", "tukey.json"]
             (root / "report.toml").write_bytes(b'schema=2\ncurrent="current.md"\narchive="history"\ntitle="Timing"\n')
             publish_publication(load_run_report_plan(root, "report.toml", payload="run.json", manifest="manifest.json"))
             before = {path: path.read_bytes() for path in (root / "history").rglob("*") if path.is_file()}
-            self.assertEqual(load_latest_run(root, "history"), evidence)
-            self.assertEqual(json.loads((root / "history/latest.json").read_bytes())["run"]["id"], identity)
-            self.assertFalse(load_run_report_plan(root, "report.toml").changed_paths)
-            self.assertEqual({path: path.read_bytes() for path in before}, before)
+            assert load_latest_run(root, "history") == evidence
+            assert json.loads((root / "history/latest.json").read_bytes())["run"]["id"] == identity
+            assert not load_run_report_plan(root, "report.toml").changed_paths
+            assert {path: path.read_bytes() for path in before} == before
 
     def test_discovered_selectors_retain_diagnostics_and_independent_required_ids(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -800,7 +798,7 @@ raw-files=["benchmark.json", "estimates.json", "sample.json", "tukey.json"]
             with patch("research_repo_tools.measurement.resolve_revision", return_value="a" * 40):
                 evidence = measure_prepared_pair(baseline, current, plan, ReleasePair("v1.1.0", "v1.0.0"))
             run = validate_run_policy(evidence, plan)
-            self.assertEqual(run.series[-1].rows, (("library / 2", "library / 2"),))
+            assert run.series[-1].rows == (("library / 2", "library / 2"),)
             changed = json.loads(evidence.payload)
             changed["phases"]["baseline"]["cases"] = changed["phases"]["baseline"]["cases"][:1]
             changed["phases"]["baseline"]["policy"]["expected"] = ["library / 2"]
@@ -813,9 +811,9 @@ raw-files=["benchmark.json", "estimates.json", "sample.json", "tukey.json"]
             sources["baseline"] = replace(sources["baseline"], context=tuple(context.items()))
             shortened = replace(evidence, payload=deterministic_json(changed), sources=tuple(sources.items()))
             validate_run_evidence(shortened)  # The payload's own policy is self-consistent.
-            with self.assertRaisesRegex(ValueError, "required IDs"):
+            with pytest.raises(ValueError, match="required IDs"):
                 validate_run_policy(shortened, plan)
-            with self.assertRaises(ValueError):
+            with pytest.raises(ValueError):
                 DiscoveredSeries("empty", "current", ("absent*",)).resolve(("library / 2",))
 
     def test_reusable_publication_identities_recorded_labels_and_render_only(self):
@@ -830,39 +828,39 @@ raw-files=["benchmark.json", "estimates.json", "sample.json", "tukey.json"]
             identities = {"baseline": ("v1.0.0", "a" * 40), "current": ("v1.1.0", "b" * 40)}
             # Today's dependency file is deliberately unrelated to retained peer labels.
             (root / "Cargo.lock").write_bytes(b'[[package]]\nname="reference"\nversion="99.0.0"\n')
-            with self.assertRaisesRegex(ValueError, "independent"):
+            with pytest.raises(ValueError, match="independent"):
                 load_publication(root, "publication.toml")
             original = (root / "README.md").read_bytes()
             for name in ("run.json", "envelope.json"):
                 (root / name).unlink()
             plan = load_publication(root, "publication.toml", identities=identities, artifacts_only=True)
             publish_publication(plan)
-            self.assertEqual((root / "README.md").read_bytes(), original)
-            self.assertIn(b"Peer 2.0.0", (root / "figures/coordinates.svg").read_bytes())
-            self.assertIn(b"Library v1.0.0", (root / "figures/coordinates.svg").read_bytes())
+            assert (root / "README.md").read_bytes() == original
+            assert b"Peer 2.0.0" in (root / "figures/coordinates.svg").read_bytes()
+            assert b"Library v1.0.0" in (root / "figures/coordinates.svg").read_bytes()
             (root / "publication.toml").write_text(config.replace('csv="exports/timings.csv"', 'csv="readme.md"'), encoding="utf-8", newline="\n")
-            with self.assertRaisesRegex(ValueError, "alias|duplicate"):
+            with pytest.raises(ValueError, match="alias|duplicate"):
                 load_publication(root, "publication.toml", identities=identities, artifacts_only=True)
-            self.assertEqual((root / "README.md").read_bytes(), original)
+            assert (root / "README.md").read_bytes() == original
             (root / "publication.toml").write_text(config, encoding="utf-8", newline="\n")
             for candidate in (
                 identities | {"baseline": ("v9.0.0", "a" * 40)},
                 identities | {"current": ("v1.1.0", "c" * 40)},
             ):
-                with self.assertRaisesRegex(ValueError, "provenance differs"):
+                with pytest.raises(ValueError, match="provenance differs"):
                     load_publication(root, "publication.toml", identities=candidate)
             (root / "README.md").unlink()
             publish_publication(load_publication(root, "publication.toml", identities=identities, artifacts_only=True))
-            self.assertFalse((root / "README.md").exists())
+            assert not (root / "README.md").exists()
             pending = load_publication(root, "publication.toml", identities=identities, artifacts_only=True)
             (root / "history/latest.json").write_bytes((root / "history/latest.json").read_bytes() + b"\n")
-            with self.assertRaisesRegex(ValueError, "changed"):
+            with pytest.raises(ValueError, match="changed"):
                 publish_publication(pending)
 
-    @unittest.skipUnless(shutil.which("rumdl"), "native rumdl is not installed")
-    def test_first_formatted_publication_resolves_new_csv_and_svg_without_writes(self):
+    @pytest.mark.skipif(shutil.which("rumdl") is None, reason="native rumdl is not installed")
+    def test_first_formatted_publication_resolves_new_csv_and_svg_without_writes(self, subtests):
         for newline in (b"\n", b"\r\n"):
-            with self.subTest(newline=newline), tempfile.TemporaryDirectory(prefix="publication café ") as directory:
+            with subtests.test(newline=newline), tempfile.TemporaryDirectory(prefix="publication café ") as directory:
                 root = Path(directory).resolve()
                 config = presentation_fixture(root)
                 (root / "README.md").write_bytes(b"# Fixture\n<!-- BEGIN -->\nold\n<!-- END -->\n".replace(b"\n", newline))
@@ -870,15 +868,15 @@ raw-files=["benchmark.json", "estimates.json", "sample.json", "tukey.json"]
                 (root / "publication.toml").write_text(config.replace("schema=2", 'schema=2\nformatter="format.toml"'), encoding="utf-8", newline="\n")
                 before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
                 plan = load_publication(root, "publication.toml")
-                self.assertEqual({path: path.read_bytes() for path in root.rglob("*") if path.is_file()}, before)
-                self.assertFalse((root / "exports").exists())
-                self.assertFalse((root / "figures").exists())
+                assert {path: path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
+                assert not (root / "exports").exists()
+                assert not (root / "figures").exists()
                 publish_publication(plan)
                 for name in ("exports/timings.csv", "figures/ratios.svg", "figures/coordinates.svg"):
-                    self.assertEqual((root / name).read_bytes(), dict(plan.outputs)[name])
-                self.assertIn(b"[Selected timings CSV](exports/timings.csv)", (root / "README.md").read_bytes())
-                self.assertNotIn(b"\r", (root / "README.md").read_bytes())
-                self.assertEqual(publish_publication(load_publication(root, "publication.toml")), ())
+                    assert (root / name).read_bytes() == dict(plan.outputs)[name]
+                assert b"[Selected timings CSV](exports/timings.csv)" in (root / "README.md").read_bytes()
+                assert b"\r" not in (root / "README.md").read_bytes()
+                assert publish_publication(load_publication(root, "publication.toml")) == ()
 
     def test_formatter_failure_and_changed_configuration_preserve_publication(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -889,17 +887,17 @@ raw-files=["benchmark.json", "estimates.json", "sample.json", "tukey.json"]
             (root / "publication.toml").write_text(config.replace("schema=2", 'schema=2\nformatter="format.toml"'), encoding="utf-8", newline="\n")
             before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
             with patch("research_repo_tools.postprocess_changelog.format_markdown", side_effect=RuntimeError("formatter failed")):
-                with self.assertRaisesRegex(RuntimeError, "formatter failed"):
+                with pytest.raises(RuntimeError, match="formatter failed"):
                     load_publication(root, "publication.toml")
-            self.assertEqual({path: path.read_bytes() for path in root.rglob("*") if path.is_file()}, before)
+            assert {path: path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
             with patch("research_repo_tools.postprocess_changelog.format_markdown", side_effect=lambda text, *_, **__: text.replace("\r\n", "\n")) as formatter:
                 plan = load_publication(root, "publication.toml")
             formatter.assert_called_once()
-            self.assertNotIn(b"\r", dict(plan.outputs)["README.md"])
+            assert b"\r" not in dict(plan.outputs)["README.md"]
             (root / "format.toml").write_bytes(b"[global]\nline-length=80\n")
-            with self.assertRaisesRegex(ValueError, "changed"):
+            with pytest.raises(ValueError, match="changed"):
                 publish_publication(plan)
-            self.assertEqual((root / "README.md").read_bytes(), before[root / "README.md"])
+            assert (root / "README.md").read_bytes() == before[root / "README.md"]
 
     def test_readme_generated_links_fit_raw_line_limit_without_changing_destinations(self):
         with tempfile.TemporaryDirectory(prefix="publication café ") as directory:
@@ -923,29 +921,29 @@ raw-files=["benchmark.json", "estimates.json", "sample.json", "tukey.json"]
             with patch("research_repo_tools.publication.verify_tagged_files", return_value="b" * 40) as tags:
                 plan = load_publication(root, "publication.toml")
                 publish_publication(plan)
-                self.assertEqual(publish_publication(load_publication(root, "publication.toml")), ())
-            self.assertTrue(tags.called)
-            self.assertEqual(plan.git_checks[-1].tag, "v1.1.0")
+                assert publish_publication(load_publication(root, "publication.toml")) == ()
+            assert tags.called
+            assert plan.git_checks[-1].tag == "v1.1.0"
             document = (root / "README.md").read_bytes()
-            self.assertTrue(document.startswith(prefix))
-            self.assertTrue(document.endswith(suffix))
-            self.assertEqual(inspect_lines(root / "README.md", limit=160), ())
-            self.assertIn(b"Selection coverage:\n\n- Old", document)
-            self.assertIn(b"Complete evidence is retained independently.\n- [Complete run evidence]", document)
-            self.assertEqual({path: path.read_bytes() for path in before}, before)
+            assert document.startswith(prefix)
+            assert document.endswith(suffix)
+            assert inspect_lines(root / "README.md", limit=160) == ()
+            assert b"Selection coverage:\n\n- Old" in document
+            assert b"Complete evidence is retained independently.\n- [Complete run evidence]" in document
+            assert {path: path.read_bytes() for path in before} == before
             references = dict(re.findall(r"^\[(rrt-performance-link-[0-9]+)\]:\n  <([^\n]+)>$", document.decode("utf-8"), re.MULTILINE))
-            self.assertNotIn("rrt-performance-link-1", references)
-            self.assertNotIn("rrt-performance-link-2", references)
+            assert "rrt-performance-link-1" not in references
+            assert "rrt-performance-link-2" not in references
             identity = run_identity(load_latest_run(root, "history"))
             expected = {
                 f"https://github.com/example/scientific-library/blob/v1.1.0/history/runs/{identity}/run.json",
                 f"https://github.com/example/scientific-library/blob/v1.1.0/history/runs/{identity}/evidence.json",
                 "https://raw.githubusercontent.com/example/scientific-library/v1.1.0/figures/coordinates.svg",
             }
-            self.assertEqual(set(references.values()), expected)
-            self.assertIn(b"[Selected timings CSV](https://github.com/example/scientific-library/blob/v1.1.0/exports/timings.csv)", document)
+            assert set(references.values()) == expected
+            assert b"[Selected timings CSV](https://github.com/example/scientific-library/blob/v1.1.0/exports/timings.csv)" in document
             for name in references:
-                self.assertEqual(document.count(f"][{name}]".encode()), 1)
+                assert document.count(f"][{name}]".encode()) == 1
 
     def test_reference_name_selection_rejects_concurrent_document_change(self):
         from research_repo_tools.publication import plan_publication
@@ -960,45 +958,45 @@ raw-files=["benchmark.json", "estimates.json", "sample.json", "tukey.json"]
                 return plan_publication(*args, **kwargs)
 
             with patch("research_repo_tools.publication_config.plan_publication", side_effect=changed_document):
-                with self.assertRaisesRegex(ValueError, "document changed"):
+                with pytest.raises(ValueError, match="document changed"):
                     load_publication(root, "publication.toml")
-            self.assertEqual((root / "README.md").read_bytes(), replacement)
-            self.assertFalse((root / "figures").exists())
+            assert (root / "README.md").read_bytes() == replacement
+            assert not (root / "figures").exists()
 
     def test_presentation_template_is_available_from_installed_cli(self):
         output = io.StringIO()
         with redirect_stdout(output):
-            self.assertEqual(main(["templates", "complete-publication.toml"]), 0)
+            assert main(["templates", "complete-publication.toml"]) == 0
         raw = tomllib.loads(output.getvalue())
-        self.assertEqual(raw["schema"], 2)
-        self.assertEqual(len(raw["series"]), 3)
-        self.assertEqual(raw["plot"]["y-scale"], "log")
+        assert raw["schema"] == 2
+        assert len(raw["series"]) == 3
+        assert raw["plot"]["y-scale"] == "log"
 
     def test_presentation_preserves_phases_intervals_identity_and_bytes(self):
         evidence, layout = retained_fixture(), presentation_layout()
         table = render_run_table(evidence, layout)
-        self.assertIn("Peer: baseline phase, v1.0.0, revision " + "a" * 40, table)
-        self.assertIn("5 ns [4.5, 5.5] (0.95 confidence)", table)
-        self.assertIn("| 2 | 50 |", table)
-        self.assertIn("1 phase cases omitted", table)
-        self.assertIn(run_identity(evidence), table)
+        assert "Peer: baseline phase, v1.0.0, revision " + "a" * 40 in table
+        assert "5 ns [4.5, 5.5] (0.95 confidence)" in table
+        assert "| 2 | 50 |" in table
+        assert "1 phase cases omitted" in table
+        assert run_identity(evidence) in table
         csv_bytes = serialize_run_csv(evidence, layout)
-        self.assertNotIn(b"\r", csv_bytes)
+        assert b"\r" not in csv_bytes
         records = list(csv.DictReader(io.StringIO(csv_bytes.decode("utf-8"))))
         peer = records[-1]
-        self.assertEqual((peer["phase"], peer["revision"], peer["release"], peer["run_id"]), ("baseline", "a" * 40, "v1.0.0", run_identity(evidence)))
-        self.assertEqual((peer["point"], peer["lower"], peer["upper"], peer["confidence_level"]), ("10.0", "9.0", "11.0", "0.95"))
+        assert (peer["phase"], peer["revision"], peer["release"], peer["run_id"]) == ("baseline", "a" * 40, "v1.0.0", run_identity(evidence))
+        assert (peer["point"], peer["lower"], peer["upper"], peer["confidence_level"]) == ("10.0", "9.0", "11.0", "0.95")
         plot = CoordinatePlot("Timing <&>", "Size", "Timing", "log", "log")
         svg = render_coordinate_svg(evidence, layout, plot)
-        self.assertEqual(svg, render_coordinate_svg(evidence, layout, plot))
-        self.assertEqual(csv_bytes, serialize_run_csv(evidence, layout))
-        self.assertNotIn(b"\r", svg)
+        assert svg == render_coordinate_svg(evidence, layout, plot)
+        assert csv_bytes == serialize_run_csv(evidence, layout)
+        assert b"\r" not in svg
         tree = ET.fromstring(svg)
-        self.assertEqual(tree.attrib["data-run-id"], run_identity(evidence))
-        self.assertEqual(tree.findtext("{http://www.w3.org/2000/svg}title"), "Timing <&>")
-        self.assertEqual(len(tree.findall(".//{http://www.w3.org/2000/svg}circle")), 3)
-        self.assertIn("Peer: baseline phase", tree.findtext("{http://www.w3.org/2000/svg}desc") or "")
-        self.assertEqual(ET.fromstring(render_run_ratios(evidence, layout)).attrib["data-run-id"], run_identity(evidence))
+        assert tree.attrib["data-run-id"] == run_identity(evidence)
+        assert tree.findtext("{http://www.w3.org/2000/svg}title") == "Timing <&>"
+        assert len(tree.findall(".//{http://www.w3.org/2000/svg}circle")) == 3
+        assert "Peer: baseline phase" in (tree.findtext("{http://www.w3.org/2000/svg}desc") or "")
+        assert ET.fromstring(render_run_ratios(evidence, layout)).attrib["data-run-id"] == run_identity(evidence)
 
     def test_table_default_output_is_preserved(self):
         evidence, layout = retained_fixture(), presentation_layout()
@@ -1020,8 +1018,8 @@ Selection coverage:
 - Library &lt;new&gt; &amp; fast: 1 selected; 0 unavailable rows; 0 phase cases omitted. Complete evidence is retained independently.
 - Peer: 1 selected; 0 unavailable rows; 1 phase cases omitted. Complete evidence is retained independently.
 """
-        self.assertEqual(render_run_table(evidence, layout), expected)
-        self.assertEqual(render_run_table(evidence, layout, style=RunTableStyle()), expected)
+        assert render_run_table(evidence, layout) == expected
+        assert render_run_table(evidence, layout, style=RunTableStyle()) == expected
 
     def test_table_compact_ratio_only_headings_and_unchanged_evidence(self):
         evidence, initial = retained_fixture(), presentation_layout()
@@ -1036,44 +1034,42 @@ Selection coverage:
         )
         before, csv_before = serialize_evidence(evidence), serialize_run_csv(evidence, layout)
         table = render_run_table(evidence, layout, style=style)
-        self.assertIn(
-            "| Dimension &#124; &lt;n&gt; | Library old | Library &lt;new&gt; &amp; fast | Peer | Old / new | Peer &lt;&amp;&gt; &#124; speedup |", table
-        )
-        self.assertIn("| Size &#124; two | 10<br>[9, 11] | 5<br>[4.5, 5.5] | 10<br>[9, 11] | 2× | 2× |", table)
-        self.assertEqual(table.count("95%"), 1)
-        self.assertEqual(table.count(" ns"), 1)
-        self.assertNotIn("time reduction", table.lower())
-        self.assertIn("numerator time / denominator time", table)
-        self.assertIn("Peer &lt;&amp;&gt; &#124; speedup: ratio; numerator = Peer; denominator = Library &lt;new&gt; &amp; fast.", table)
-        self.assertIn("Peer: baseline phase", table)
-        self.assertIn("recorded marginal timing intervals; ratios are point estimates", table)
-        self.assertIn(run_identity(evidence), table)
-        self.assertEqual(table, render_run_table(evidence, layout, style=style))
-        self.assertEqual(serialize_evidence(evidence), before)
-        self.assertEqual(serialize_run_csv(evidence, layout), csv_before)
+        assert "| Dimension &#124; &lt;n&gt; | Library old | Library &lt;new&gt; &amp; fast | Peer | Old / new | Peer &lt;&amp;&gt; &#124; speedup |" in table
+        assert "| Size &#124; two | 10<br>[9, 11] | 5<br>[4.5, 5.5] | 10<br>[9, 11] | 2× | 2× |" in table
+        assert table.count("95%") == 1
+        assert table.count(" ns") == 1
+        assert "time reduction" not in table.lower()
+        assert "numerator time / denominator time" in table
+        assert "Peer &lt;&amp;&gt; &#124; speedup: ratio; numerator = Peer; denominator = Library &lt;new&gt; &amp; fast." in table
+        assert "Peer: baseline phase" in table
+        assert "recorded marginal timing intervals; ratios are point estimates" in table
+        assert run_identity(evidence) in table
+        assert table == render_run_table(evidence, layout, style=style)
+        assert serialize_evidence(evidence) == before
+        assert serialize_run_csv(evidence, layout) == csv_before
 
-    def test_table_statistic_confidence_and_interval_placement(self):
+    def test_table_statistic_confidence_and_interval_placement(self, subtests):
         evidence, initial = retained_fixture(mean_offset=2, confidence_level=0.9), presentation_layout()
         for statistic, timing, ratio, reduction in (("median", "10", "2", "50"), ("mean", "12", "1.71429", "41.6667")):
             for intervals in ("inline", "below"):
                 for legend in (False, True):
-                    with self.subTest(statistic=statistic, intervals=intervals, legend=legend):
+                    with subtests.test(statistic=statistic, intervals=intervals, legend=legend):
                         layout = replace(initial, statistic=statistic)
                         style = RunTableStyle(intervals=intervals, timing_legend=legend)
                         table = render_run_table(evidence, layout, style=style)
                         separator = "<br>" if intervals == "below" else " "
-                        self.assertIn(f"| {timing}{'' if legend else ' ns'}{separator}[", table)
-                        self.assertIn(f"Statistic: {statistic}.", table)
-                        self.assertIn("Confidence level: 90%." if legend else "(0.9 confidence)", table)
-                        self.assertNotIn("95%", table)
-                        self.assertNotIn("0.95 confidence", table)
-                        self.assertIn(f"| {ratio} | {reduction} |", table)
+                        assert f"| {timing}{'' if legend else ' ns'}{separator}[" in table
+                        assert f"Statistic: {statistic}." in table
+                        assert ("Confidence level: 90%." if legend else "(0.9 confidence)") in table
+                        assert "95%" not in table
+                        assert "0.95 confidence" not in table
+                        assert f"| {ratio} | {reduction} |" in table
         for level, label in ((0.9555, "95.55%"), (0.9999999, "99.99999%")):
-            with self.subTest(level=level):
+            with subtests.test(level=level):
                 table = render_run_table(retained_fixture(confidence_level=level), initial, style=RunTableStyle(timing_legend=True))
-                self.assertIn(f"Confidence level: {label}.", table)
+                assert f"Confidence level: {label}." in table
 
-    def test_table_confidence_is_independent_of_decimal_context(self):
+    def test_table_confidence_is_independent_of_decimal_context(self, subtests):
         layout, style = presentation_layout(), RunTableStyle(timing_legend=True)
         for level, label in (
             (0.9, "90"),
@@ -1085,16 +1081,16 @@ Selection coverage:
         ):
             evidence = retained_fixture(confidence_level=level)
             expected = render_run_table(evidence, layout, style=style)
-            self.assertIn(f"Confidence level: {label}%.", expected)
+            assert f"Confidence level: {label}%." in expected
             for precision in (2, 6):
-                with self.subTest(level=level, precision=precision), localcontext(prec=precision, Emin=-1, Emax=1) as context:
+                with subtests.test(level=level, precision=precision), localcontext(prec=precision, Emin=-1, Emax=1) as context:
                     context.traps[Inexact] = True
                     context.traps[Rounded] = True
                     context.clear_flags()
-                    self.assertEqual(render_run_table(evidence, layout, style=style), expected)
-                    self.assertFalse(any(context.flags.values()))
+                    assert render_run_table(evidence, layout, style=style) == expected
+                    assert not any(context.flags.values())
 
-    def test_table_independent_comparison_columns_and_unavailable_rows(self):
+    def test_table_independent_comparison_columns_and_unavailable_rows(self, subtests):
         evidence, initial = retained_fixture(), presentation_layout()
         layout = replace(
             initial,
@@ -1108,26 +1104,26 @@ Selection coverage:
             (("reduction", "ratio"), "| -100 | 0.5&#124;&lt;x&gt; |"),
             ((), "(0.95 confidence) |"),
         ):
-            with self.subTest(columns=columns):
+            with subtests.test(columns=columns):
                 style = RunTableStyle(comparison_columns=columns, ratio_suffix="|<x>", reduction_headings=("Reduction <&>",))
                 table = render_run_table(evidence, layout, style=style)
-                self.assertIn(expected, table)
-                self.assertIn("| Eight | " + " | ".join(["unavailable"] * (3 + len(columns))) + " |", table)
-                self.assertIn("1 unavailable rows", table)
+                assert expected in table
+                assert "| Eight | " + " | ".join(["unavailable"] * (3 + len(columns))) + " |" in table
+                assert "1 unavailable rows" in table
                 if "reduction" in columns:
-                    self.assertIn("Reduction &lt;&amp;&gt;: reduction; numerator = Library &lt;new&gt; &amp; fast; denominator = Library old.", table)
-                    self.assertIn("100 × (numerator − denominator) / numerator", table)
+                    assert "Reduction &lt;&amp;&gt;: reduction; numerator = Library &lt;new&gt; &amp; fast; denominator = Library old." in table
+                    assert "100 × (numerator − denominator) / numerator" in table
                 else:
-                    self.assertNotIn("Reduction &lt;&amp;&gt;", table)
+                    assert "Reduction &lt;&amp;&gt;" not in table
 
     def test_timing_only_table_skips_arithmetic_for_hidden_comparison_columns(self):
         evidence = retained_fixture(baseline_point=1e-308)
         result = render_run_table(evidence, presentation_layout(), style=RunTableStyle(comparison_columns=()))
-        self.assertIn("1e-308 ns", result)
-        self.assertIn("5 ns", result)
-        self.assertNotIn("time reduction", result.lower())
+        assert "1e-308 ns" in result
+        assert "5 ns" in result
+        assert "time reduction" not in result.lower()
 
-    def test_table_style_rejects_invalid_fields_and_heading_counts(self):
+    def test_table_style_rejects_invalid_fields_and_heading_counts(self, subtests):
         invalid = (
             {"row_heading": ""},
             {"row_heading": "line\nbreak"},
@@ -1142,28 +1138,28 @@ Selection coverage:
             {"ratio_suffix": None},
         )
         for fields in invalid:
-            with self.subTest(fields=fields), self.assertRaises(ValueError):
+            with subtests.test(fields=fields), pytest.raises(ValueError):
                 RunTableStyle(**fields)  # ty: ignore[invalid-argument-type]  Exercise untyped runtime callers.
         evidence, layout = retained_fixture(), presentation_layout()
         for style in (RunTableStyle(ratio_headings=("A", "B")), RunTableStyle(reduction_headings=("A", "B"))):
-            with self.assertRaisesRegex(ValueError, "headings must match"):
+            with pytest.raises(ValueError, match="headings must match"):
                 render_run_table(evidence, layout, style=style)
-        with self.assertRaises(TypeError):
+        with pytest.raises(TypeError):
             render_run_table(evidence, layout, style={})  # ty: ignore[invalid-argument-type]  Exercise untyped runtime callers.
 
-    def test_table_mixed_confidence_evidence_is_rejected_before_rendering(self):
+    def test_table_mixed_confidence_evidence_is_rejected_before_rendering(self, subtests):
         original, other = retained_fixture(), retained_fixture(confidence_level=0.9)
         raw, changed = json.loads(original.payload), json.loads(other.payload)
         raw["phases"]["current"] = changed["phases"]["current"]
         evidence = replace(original, payload=deterministic_json(raw))
         for intervals in ("inline", "below"):
             for legend in (False, True):
-                with self.subTest(intervals=intervals, legend=legend), self.assertRaisesRegex(ValueError, "matching measurement policies"):
+                with subtests.test(intervals=intervals, legend=legend), pytest.raises(ValueError, match="matching measurement policies"):
                     render_run_table(evidence, presentation_layout(), style=RunTableStyle(intervals=intervals, timing_legend=legend))
 
-    def test_table_style_publication_configuration(self):
+    def test_table_style_publication_configuration(self, subtests):
         for archive in (False, True):
-            with self.subTest(archive=archive), tempfile.TemporaryDirectory() as directory:
+            with subtests.test(archive=archive), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory).resolve()
                 config = presentation_fixture(root, archive=archive).replace('svg="figures/ratios.svg"\n', "")
                 config = config.replace(
@@ -1185,16 +1181,16 @@ ratio-suffix="×"
                     (root / "envelope.json").unlink()
                 before = {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()}
                 plan = load_publication(root, "publication.toml")
-                self.assertIn("README.md: SHA-256", preview_publication(plan))
-                self.assertEqual(before, {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()})
-                self.assertEqual(len(publish_publication(plan)), 3)
+                assert "README.md: SHA-256" in preview_publication(plan)
+                assert before == {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()}
+                assert len(publish_publication(plan)) == 3
                 document = (root / "README.md").read_bytes()
-                self.assertIn(b"| Dimension |", document)
-                self.assertIn(b"| Size &#124; two | 10<br>[9, 11] | 5<br>[4.5, 5.5] | 10<br>[9, 11] | 2\xc3\x97 | 2\xc3\x97 |", document)
-                self.assertEqual(document.count(b"Confidence level: 95%."), 1)
-                self.assertEqual(publish_publication(load_publication(root, "publication.toml")), ())
+                assert b"| Dimension |" in document
+                assert b"| Size &#124; two | 10<br>[9, 11] | 5<br>[4.5, 5.5] | 10<br>[9, 11] | 2\xc3\x97 | 2\xc3\x97 |" in document
+                assert document.count(b"Confidence level: 95%.") == 1
+                assert publish_publication(load_publication(root, "publication.toml")) == ()
 
-    def test_table_style_configuration_rejection_preserves_inputs(self):
+    def test_table_style_configuration_rejection_preserves_inputs(self, subtests):
         invalid = (
             'row-heading=""',
             'intervals="none"',
@@ -1215,12 +1211,12 @@ ratio-suffix="×"
             root = Path(directory).resolve()
             config = presentation_fixture(root)
             for field in invalid:
-                with self.subTest(field=field):
+                with subtests.test(field=field):
                     (root / "publication.toml").write_text(config + "\n[table]\n" + field + "\n", encoding="utf-8", newline="\n")
                     before = {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()}
-                    with self.assertRaises(ValueError):
+                    with pytest.raises(ValueError):
                         load_publication(root, "publication.toml")
-                    self.assertEqual(before, {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()})
+                    assert before == {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()}
 
     def test_presentation_multiple_coordinates_order_and_missing_cells(self):
         original = retained_fixture()
@@ -1239,46 +1235,44 @@ ratio-suffix="×"
         series = tuple(replace(item, rows=(*item.rows, ("eight", item.rows[0][1].replace(" / 2", " / 8")))) for item in initial.series)
         layout = replace(initial, series=series, rows=(RunRow("eight", "Eight", 8), *initial.rows))
         table = render_run_table(evidence, layout)
-        self.assertLess(table.index("| Eight |"), table.index("| Size &#124; two |"))
+        assert table.index("| Eight |") < table.index("| Size &#124; two |")
         svg = render_coordinate_svg(evidence, layout, CoordinatePlot("Timing", "Size", "Timing"))
-        self.assertEqual(len(ET.fromstring(svg).findall(".//{http://www.w3.org/2000/svg}circle")), 6)
-        self.assertIn(b'cx="900.000000"', svg)
+        assert len(ET.fromstring(svg).findall(".//{http://www.w3.org/2000/svg}circle")) == 6
+        assert b'cx="900.000000"' in svg
         missing = replace(layout, missing="unavailable", series=(*series[:2], replace(series[2], rows=(series[2].rows[0],))))
-        self.assertIn("unavailable", render_run_table(evidence, missing))
-        self.assertIn("unavailable", serialize_run_csv(evidence, missing).decode())
-        self.assertEqual(
-            len(ET.fromstring(render_coordinate_svg(evidence, missing, CoordinatePlot("T", "X", "Y"))).findall(".//{http://www.w3.org/2000/svg}circle")), 5
-        )
-        with self.assertRaises(ValueError):
+        assert "unavailable" in render_run_table(evidence, missing)
+        assert "unavailable" in serialize_run_csv(evidence, missing).decode()
+        assert len(ET.fromstring(render_coordinate_svg(evidence, missing, CoordinatePlot("T", "X", "Y"))).findall(".//{http://www.w3.org/2000/svg}circle")) == 5
+        with pytest.raises(ValueError):
             replace(missing, missing="error")
 
-    def test_presentation_invalid_coordinates_units_and_mappings_fail(self):
+    def test_presentation_invalid_coordinates_units_and_mappings_fail(self, subtests):
         evidence, layout = retained_fixture(), presentation_layout()
         for coordinate in (True, "2", float("nan"), float("inf"), 10**1000):
-            with self.subTest(coordinate=coordinate), self.assertRaises(ValueError):
+            with subtests.test(coordinate=coordinate), pytest.raises(ValueError):
                 RunRow("x", "X", coordinate)  # ty: ignore[invalid-argument-type]  Exercise untyped runtime callers.
         for changed in (
             replace(layout, unit="ms"),
             replace(layout, series=(replace(layout.series[0], name="missing"), *layout.series[1:]), comparisons=()),
             replace(layout, series=(replace(layout.series[0], rows=(("two", "reference / 2"),)), *layout.series[1:])),
         ):
-            with self.assertRaises(ValueError):
+            with pytest.raises(ValueError):
                 render_run_table(evidence, changed)
-        with self.assertRaises(ValueError):
+        with pytest.raises(ValueError):
             replace(layout, statistic="mode")
-        with self.assertRaises(ValueError):
+        with pytest.raises(ValueError):
             SeriesSelection("X", "X", (("a", "id"), ("b", "id")))
-        with self.assertRaises(ValueError):
+        with pytest.raises(ValueError):
             CoordinatePlot("T", "X", "Y", "sqrt")  # ty: ignore[invalid-argument-type]  Exercise untyped runtime callers.
         for coordinate in (None, 0, -1):
-            with self.assertRaises(ValueError):
+            with pytest.raises(ValueError):
                 render_coordinate_svg(evidence, replace(layout, rows=(RunRow("two", "Two", coordinate),)), CoordinatePlot("T", "X", "Y", "log"))
-        with self.assertRaisesRegex(ValueError, "XML"):
+        with pytest.raises(ValueError, match="XML"):
             render_coordinate_svg(evidence, layout, CoordinatePlot("bad\ufffe", "X", "Y"))
 
-    def test_presentation_publication_preview_and_offline_archive_selection(self):
+    def test_presentation_publication_preview_and_offline_archive_selection(self, subtests):
         for archive in (False, True):
-            with self.subTest(archive=archive), tempfile.TemporaryDirectory() as directory:
+            with subtests.test(archive=archive), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory).resolve()
                 presentation_fixture(root, archive=archive)
                 if archive:
@@ -1286,20 +1280,20 @@ ratio-suffix="×"
                     (root / "envelope.json").unlink()
                 original = (root / "README.md").read_bytes()
                 plan = load_publication(root, "publication.toml")
-                self.assertIn("coordinates.svg", preview_publication(plan))
-                self.assertFalse((root / "figures").exists())
-                self.assertEqual(len(publish_publication(plan)), 4)
+                assert "coordinates.svg" in preview_publication(plan)
+                assert not (root / "figures").exists()
+                assert len(publish_publication(plan)) == 4
                 document = (root / "README.md").read_bytes()
-                self.assertTrue(document.startswith(b"\xef\xbb\xbf# Fixture\r\n<!-- BEGIN -->"))
-                self.assertTrue(document.endswith(b"<!-- END -->\r\n\xfftail\r\n"))
-                self.assertIn(b"Complete run evidence", document)
+                assert document.startswith(b"\xef\xbb\xbf# Fixture\r\n<!-- BEGIN -->")
+                assert document.endswith(b"<!-- END -->\r\n\xfftail\r\n")
+                assert b"Complete run evidence" in document
                 if archive:
-                    self.assertIn(b"history/runs/", document)
+                    assert b"history/runs/" in document
                     load_latest_run(root, "history")
-                self.assertNotEqual(document, original)
-                self.assertEqual(publish_publication(load_publication(root, "publication.toml")), ())
+                assert document != original
+                assert publish_publication(load_publication(root, "publication.toml")) == ()
 
-    def test_presentation_rejected_inputs_and_failed_transaction_preserve_all_files(self):
+    def test_presentation_rejected_inputs_and_failed_transaction_preserve_all_files(self, subtests):
         invalid = [
             ('statistic="median"', 'statistic="mode"'),
             ('unit="ns"', 'unit="ms"'),
@@ -1314,15 +1308,15 @@ ratio-suffix="×"
             ('release="v1.0.0"', 'release="v0.9.0"'),
         ]
         for old, new in invalid:
-            with self.subTest(new=new), tempfile.TemporaryDirectory() as directory:
+            with subtests.test(new=new), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory).resolve()
                 config = presentation_fixture(root)
                 (root / "publication.toml").write_text(config.replace(old, new), encoding="utf-8", newline="\n")
                 before = {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()}
-                with self.assertRaises((ValueError, FileNotFoundError)):
+                with pytest.raises((ValueError, FileNotFoundError)):
                     load_publication(root, "publication.toml")
-                self.assertEqual(before, {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()})
-                self.assertFalse((root / "figures").exists())
+                assert before == {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()}
+                assert not (root / "figures").exists()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             presentation_fixture(root)
@@ -1340,9 +1334,9 @@ ratio-suffix="×"
                 return real_replace(source, destination)
 
             before = {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()}
-            with patch("research_repo_tools.files.os.replace", side_effect=fail_second), self.assertRaises(OSError):
+            with patch("research_repo_tools.files.os.replace", side_effect=fail_second), pytest.raises(OSError):
                 publish_publication(plan)
-            self.assertEqual(before, {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()})
+            assert before == {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()}
 
     def test_presentation_retained_selection_detects_changed_pointer_and_reserves_history(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1351,15 +1345,15 @@ ratio-suffix="×"
             plan = load_publication(root, "publication.toml")
             pointer = root / "history/latest.json"
             pointer.write_bytes(pointer.read_bytes() + b"\n")
-            with self.assertRaisesRegex(ValueError, "changed after planning"):
+            with pytest.raises(ValueError, match="changed after planning"):
                 publish_publication(plan)
-            self.assertFalse((root / "figures").exists())
+            assert not (root / "figures").exists()
             for old, new in [
                 ('csv="exports/timings.csv"', 'csv="history/extra.csv"'),
                 ('archive="history"', 'archive="history"\npayload="missing.json"\nmanifest="missing-envelope.json"'),
             ]:
                 (root / "publication.toml").write_text(config.replace(old, new), encoding="utf-8", newline="\n")
-                with self.assertRaises(ValueError):
+                with pytest.raises(ValueError):
                     load_publication(root, "publication.toml")
 
     def test_presentation_retained_selection_rejects_new_partial_history(self):
@@ -1370,13 +1364,13 @@ ratio-suffix="×"
             extra = root / "history/runs" / ("f" * 64)
             extra.mkdir()
             (extra / "run.json").write_bytes(b"partial")
-            with self.assertRaisesRegex(ValueError, "partial retained"):
+            with pytest.raises(ValueError, match="partial retained"):
                 publish_publication(plan)
-            self.assertFalse((root / "figures").exists())
+            assert not (root / "figures").exists()
 
-    def test_presentation_freshness_and_future_tag_checks_include_all_artifacts(self):
+    def test_presentation_freshness_and_future_tag_checks_include_all_artifacts(self, subtests):
         for name in ("source.rs", "harness.rs"):
-            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+            with subtests.test(name=name), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory).resolve()
                 config = presentation_fixture(root)
                 (root / "source.rs").write_bytes(b"original source\r\n")
@@ -1400,43 +1394,45 @@ ratio-suffix="×"
                 (root / "publication.toml").write_text(config, encoding="utf-8", newline="\n")
                 with patch("research_repo_tools.publication.run_git_bytes", return_value=subprocess.CompletedProcess([], 1, b"", b"")):
                     plan = load_publication(root, "publication.toml")
-                    self.assertEqual(plan.git_checks[-1].tag, "v1.1.0")
+                    assert plan.git_checks[-1].tag == "v1.1.0"
                     document = dict(plan.outputs)["README.md"]
-                    self.assertIn(b"working-tree snapshot based on commit " + b"b" * 40, document)
-                    self.assertRegex(document, rb"measured source SHA-256\s+" + digest.encode())
+                    assert b"working-tree snapshot based on commit " + b"b" * 40 in document
+                    assert re.search(rb"measured source SHA-256\s+" + digest.encode(), document) is not None
                     svg = ET.fromstring(dict(plan.outputs)["figures/coordinates.svg"])
                     description = svg.find("{http://www.w3.org/2000/svg}desc")
                     assert description is not None and description.text is not None
-                    self.assertIn(digest, description.text)
+                    assert digest in description.text
                     legends = [
                         element.text for element in svg.iter("{http://www.w3.org/2000/svg}text") if element.text is not None and "working tree" in element.text
                     ]
-                    self.assertEqual(len(legends), 3)
-                    self.assertTrue(all(len(text) < 120 and digest not in text for text in legends))
+                    assert len(legends) == 3
+                    assert all(len(text) < 120 and digest not in text for text in legends)
                     ratio_svg = ET.fromstring(dict(plan.outputs)["figures/ratios.svg"])
                     ratio_description = ratio_svg.findtext("{http://www.w3.org/2000/svg}desc", "")
                     ratio_heading = ratio_svg.findtext(".//{http://www.w3.org/2000/svg}text", "")
                     for role, label, revision in (("Numerator", "Library old", "a" * 40), ("Denominator", "Library <new> & fast", "b" * 40)):
-                        self.assertRegex(ratio_description, rf"{role}: {label} \([^)]*based on commit {revision}; measured source SHA-256 {digest}\)")
-                        self.assertIn(f"working tree based on {revision[:12]})", ratio_heading)
-                    self.assertNotIn(digest, ratio_heading)
+                        assert (
+                            re.search(rf"{role}: {label} \([^)]*based on commit {revision}; measured source SHA-256 {digest}\)", ratio_description) is not None
+                        )
+                        assert f"working tree based on {revision[:12]})" in ratio_heading
+                    assert digest not in ratio_heading
                     for artifact in ("figures/coordinates.svg", "figures/ratios.svg", "exports/timings.csv", "run.json", "envelope.json"):
-                        self.assertIn(artifact, plan.git_checks[-1].paths)
+                        assert artifact in plan.git_checks[-1].paths
                     (root / name).write_bytes(b"changed source\n")
-                    with self.assertRaisesRegex(ValueError, "changed after planning"):
+                    with pytest.raises(ValueError, match="changed after planning"):
                         publish_publication(plan)
-                    self.assertFalse((root / "figures").exists())
-                    with self.assertRaisesRegex(ValueError, "differ from"):
+                    assert not (root / "figures").exists()
+                    with pytest.raises(ValueError, match="differ from"):
                         load_publication(root, "publication.toml")
                     (root / name).write_bytes(b"original source\r\n")
                     plan = load_publication(root, "publication.toml")
                 with (
                     patch("research_repo_tools.publication.run_git_bytes", return_value=subprocess.CompletedProcess([], 0, b"", b"")),
                     patch("research_repo_tools.publication.verify_tagged_files", side_effect=ValueError("tag bytes differ")),
-                    self.assertRaisesRegex(ValueError, "tag bytes differ"),
+                    pytest.raises(ValueError, match="tag bytes differ"),
                 ):
                     publish_publication(plan)
-                self.assertFalse((root / "figures").exists())
+                assert not (root / "figures").exists()
 
     def test_presentation_current_only_raw_case_is_retained_and_links_are_portable(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1458,38 +1454,38 @@ ratio-suffix="×"
             original_payload, original_envelope = (root / "run.json").read_bytes(), (root / "envelope.json").read_bytes()
             publish_publication(load_publication(root, "publication.toml"))
             document = (root / "docs/read mé.md").read_bytes()
-            self.assertIn(b"../exports/timings%20m%C3%A9.csv", document)
-            self.assertIn(b"../run.json", document)
-            self.assertIn(b"1 phase cases omitted", document)
-            self.assertEqual((root / "run.json").read_bytes(), original_payload)
-            self.assertEqual((root / "envelope.json").read_bytes(), original_envelope)
+            assert b"../exports/timings%20m%C3%A9.csv" in document
+            assert b"../run.json" in document
+            assert b"1 phase cases omitted" in document
+            assert (root / "run.json").read_bytes() == original_payload
+            assert (root / "envelope.json").read_bytes() == original_envelope
             retained = validate_run_evidence(parse_evidence(original_payload, original_envelope))
             assert isinstance(retained, CompleteRun)
-            self.assertIn("current-only", retained.phases[1][1].policy.expected)
+            assert "current-only" in retained.phases[1][1].policy.expected
 
     def test_presentation_axes_remain_finite_and_missing_rows_break_lines(self):
         from research_repo_tools.run_presentation import _axis
 
         for values in ([-1e308, 1e308], [1e308, math.nextafter(1e308, math.inf)], [5e-324, 1e-323]):
             axis = _axis(values, "linear")
-            self.assertEqual((axis(values[0]), axis(values[-1])), (0.0, 1.0))
+            assert (axis(values[0]), axis(values[-1])) == (0.0, 1.0)
         layout = replace(
             presentation_layout(), rows=(RunRow("low", "Low", -1e308), RunRow("two", "Two", 0), RunRow("high", "High", 1e308)), missing="unavailable"
         )
         svg = render_coordinate_svg(retained_fixture(), layout, CoordinatePlot("Finite", "X", "Y"))
-        self.assertNotIn(b"nan", svg)
-        self.assertNotIn(b"inf", svg)
-        self.assertEqual(len(ET.fromstring(svg).findall(".//{http://www.w3.org/2000/svg}circle")), 3)
-        with self.assertRaisesRegex(ValueError, "unique coordinates"):
+        assert b"nan" not in svg
+        assert b"inf" not in svg
+        assert len(ET.fromstring(svg).findall(".//{http://www.w3.org/2000/svg}circle")) == 3
+        with pytest.raises(ValueError, match="unique coordinates"):
             render_coordinate_svg(
                 retained_fixture(),
                 replace(layout, rows=(RunRow("low", "Low", 0), RunRow("two", "Two", 0), RunRow("high", "High", 1))),
                 CoordinatePlot("T", "X", "Y"),
             )
 
-    def test_required_discovery_compatibility_is_checked_before_gates(self):
+    def test_required_discovery_compatibility_is_checked_before_gates(self, subtests):
         for matching in (True, False, "missing"):
-            with self.subTest(matching=matching), tempfile.TemporaryDirectory() as directory:
+            with subtests.test(matching=matching), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 current, baseline = root / "current", root / "baseline"
                 plan = fixture(current)
@@ -1512,11 +1508,9 @@ ratio-suffix="×"
                     if matching is True:
                         evidence = measure_prepared_pair(baseline, current, plan, ReleasePair("v1.1.0", "v1.0.0"))
                         validate_run_evidence(evidence)
-                        self.assertEqual(
-                            dict(evidence.sources[0][1].context)["discovery-inventory"], dict(evidence.sources[1][1].context)["discovery-inventory"]
-                        )
+                        assert dict(evidence.sources[0][1].context)["discovery-inventory"] == dict(evidence.sources[1][1].context)["discovery-inventory"]
                     else:
-                        with patch("research_repo_tools.common_measurement.run_command_live") as live, self.assertRaisesRegex(ValueError, "before timing"):
+                        with patch("research_repo_tools.common_measurement.run_command_live") as live, pytest.raises(ValueError, match="before timing"):
                             measure_prepared_pair(baseline, current, plan, ReleasePair("v1.1.0", "v1.0.0"))
                         live.assert_not_called()
 
@@ -1554,15 +1548,15 @@ ratio-suffix="×"
                 evidence = measure_prepared_pair(baseline, current, plan, ReleasePair("v1.1.0", "v1.0.0"))
             run = validate_run_evidence(evidence)
             assert isinstance(run, CompleteRun)
-            self.assertEqual(len(dict(run.phases)["current"].cases), 1)
+            assert len(dict(run.phases)["current"].cases) == 1
 
-    def test_retained_environments_preserve_constructor_invariants(self):
+    def test_retained_environments_preserve_constructor_invariants(self, subtests):
         evidence = retained_fixture()
         for environment in ({"A": "1", "a": "2"}, {"INVALID=KEY": "1"}, {" KEY": "1"}, {"KEY\v": "1"}, {"KEY": "\0"}):
-            with self.subTest(environment=environment):
+            with subtests.test(environment=environment):
                 name, source = evidence.sources[0]
                 changed = replace(source, context=tuple({**dict(source.context), "environment": json.dumps(environment)}.items()))
-                with self.assertRaises(ValueError):
+                with pytest.raises(ValueError):
                     validate_run_evidence(replace(evidence, sources=((name, changed), evidence.sources[1])))
         name, source = evidence.sources[0]
         changed = replace(source, context=tuple({**dict(source.context), "environment": '{"EMPTY":""}'}.items()))
@@ -1591,7 +1585,7 @@ if '--list' in sys.argv:
             (current / "benchmark.toml").write_text(config, encoding="utf-8", newline="\n")
             plan = load_measurement(current, "benchmark.toml")
             assert isinstance(plan, CommonHarnessPlan)
-            self.assertIsInstance(plan.baseline.policy, DiscoveryPolicy)
+            assert isinstance(plan.baseline.policy, DiscoveryPolicy)
             shutil.copytree(current, baseline)
             (baseline / "src/point.txt").write_bytes(b"10")
             with patch("research_repo_tools.measurement.resolve_revision", return_value="a" * 40):
@@ -1600,17 +1594,17 @@ if '--list' in sys.argv:
             assert isinstance(run, CompleteRun)
             for phase, source in evidence.sources:
                 inventory = parse_inventory(dict(source.context)["discovery-inventory"].encode("utf-8"))
-                self.assertEqual(inventory.expected, dict(run.phases)[phase].policy.expected)
-                self.assertFalse(any((root / phase).rglob("private-list-output")))
+                assert inventory.expected == dict(run.phases)[phase].policy.expected
+                assert not any((root / phase).rglob("private-list-output"))
             context = dict(evidence.sources[0][1].context)
             context["discovery-inventory"] = context["discovery-inventory"].replace("library / 2", "wrong ID")
             altered = replace(evidence.sources[0][1], context=tuple(context.items()))
-            with self.assertRaisesRegex(ValueError, "discovered inventory differs"):
+            with pytest.raises(ValueError, match="discovered inventory differs"):
                 validate_run_evidence(replace(evidence, sources=((evidence.sources[0][0], altered), evidence.sources[1])))
 
-    def test_discovery_missing_series_or_leaked_output_stops_before_gates(self):
+    def test_discovery_missing_series_or_leaked_output_stops_before_gates(self, subtests):
         for failure in ("missing series", "leaked output"):
-            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
+            with subtests.test(failure=failure), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 current, baseline = root / "current", root / "baseline"
                 plan = fixture(current)
@@ -1628,19 +1622,19 @@ if '--list' in sys.argv:
                 with (
                     patch("research_repo_tools.measurement.resolve_revision", return_value="a" * 40),
                     patch("research_repo_tools.common_measurement.run_command_live") as live,
-                    self.assertRaisesRegex(ValueError, "omits series IDs|discovery produced timing output"),
+                    pytest.raises(ValueError, match="omits series IDs|discovery produced timing output"),
                 ):
                     measure_prepared_pair(baseline, current, plan, ReleasePair("v1.1.0", "v1.0.0"))
                 live.assert_not_called()
                 if failure == "leaked output":
-                    self.assertTrue((baseline / "target/criterion").is_dir())
+                    assert (baseline / "target/criterion").is_dir()
 
     def test_generic_cpu_labels_do_not_become_known_provenance(self):
         # Replace only the process module's provider; global OS identity is intact.
         for reported in ("arm64", "unavailable", "unknown"):
             provider = SimpleNamespace(system=lambda: "Windows", machine=lambda: "arm64", processor=lambda: "arm64")
             with patch.object(process, "platform", provider), patch.dict(process.os.environ, {"PROCESSOR_IDENTIFIER": reported}):
-                self.assertEqual(process.cpu_description(), "unavailable")
+                assert process.cpu_description() == "unavailable"
 
     def test_common_harness_samples_reference_phase_and_exact_bytes(self):
         with tempfile.TemporaryDirectory(prefix="complete café ") as directory:
@@ -1648,32 +1642,33 @@ if '--list' in sys.argv:
             evidence = measured(root, same_label=True)
             run = validate_run_evidence(evidence)
             assert isinstance(run, CompleteRun)
-            self.assertEqual(parse_run(serialize_run(run)), run)
+            assert parse_run(serialize_run(run)) == run
             baseline, current = dict(run.phases)["baseline"], dict(run.phases)["current"]
-            self.assertEqual(len(baseline.cases), 2)
-            self.assertEqual(len(current.cases), 1)
-            self.assertEqual(baseline.cases[0].full_id, "library / 2")
-            self.assertEqual(baseline.cases[0].storage_path, "library_2")
-            self.assertTrue(baseline.cases[0].sample.endswith(b"\r\n"))
-            self.assertEqual(baseline.cases[0].estimate("mean").point, 10)
-            self.assertEqual(current.cases[0].estimate("median").point, 5)
+            assert len(baseline.cases) == 2
+            assert len(current.cases) == 1
+            assert baseline.cases[0].full_id == "library / 2"
+            assert baseline.cases[0].storage_path == "library_2"
+            assert baseline.cases[0].sample.endswith(b"\r\n")
+            assert baseline.cases[0].estimate("mean").point == 10
+            assert current.cases[0].estimate("median").point == 5
             sources = dict(evidence.sources)
-            self.assertEqual(sources["baseline"].harness_sha256, sources["current"].harness_sha256)
-            self.assertNotEqual(dict(sources["baseline"].context)["original-source-sha256"], sources["baseline"].source_sha256)
+            assert sources["baseline"].harness_sha256 == sources["current"].harness_sha256
+            assert dict(sources["baseline"].context)["original-source-sha256"] != sources["baseline"].source_sha256
             report = render_run(evidence).decode()
-            self.assertIn("Reference reused: measured in **baseline**", report)
-            self.assertIn("Mean", report)
-            self.assertIn("Median", report)
-            with self.assertRaisesRegex(ValueError, "unmeasured"):
+            assert "Reference reused: measured in **baseline**" in report
+            assert "Mean" in report
+            assert "Median" in report
+            with pytest.raises(ValueError, match="unmeasured"):
                 CompleteRun(run.phases, (RunSeries("false rerun", "current", (("size 2", "reference / 2"),)),))
             wrong = replace(sources["baseline"], context=tuple({**dict(sources["baseline"].context), "phase": "current"}.items()))
-            with self.assertRaisesRegex(ValueError, "attributed"):
+            with pytest.raises(ValueError, match="attributed"):
                 validate_run_evidence(replace(evidence, sources=(("baseline", wrong), ("current", sources["current"]))))
-            with self.assertRaisesRegex(ValueError, "unknown"):
-                run_unknown = replace(run, compatible=("harness_sha256", "context.unknown"))
-                validate_run_evidence(replace(evidence, payload=serialize_run(run_unknown)))
+            run_unknown = replace(run, compatible=("harness_sha256", "context.unknown"))
+            unknown_evidence = replace(evidence, payload=serialize_run(run_unknown))
+            with pytest.raises(ValueError, match="required run provenance differs or is unknown"):
+                validate_run_evidence(unknown_evidence)
 
-    def test_recorded_provenance_unknowns_escaping_redaction_and_offline_determinism(self):
+    def test_recorded_provenance_unknowns_escaping_redaction_and_offline_determinism(self, subtests):
         with patch("research_repo_tools.common_measurement.capture_provenance", side_effect=AssertionError("retained setup must not probe")):
             evidence = retained_fixture()
         run = validate_run_evidence(evidence)
@@ -1720,23 +1715,23 @@ if '--list' in sys.argv:
             patch.dict(os.environ, {"API_TOKEN": "publisher-secret"}),
         ):
             report = render_run(evidence).decode()
-            self.assertEqual(render_run(evidence).decode(), report)
-        self.assertEqual(serialize_evidence(evidence), original)
-        self.assertIn("Reference reused: measured in **baseline**", report)
+            assert render_run(evidence).decode() == report
+        assert serialize_evidence(evidence) == original
+        assert "Reference reused: measured in **baseline**" in report
         baseline, current = report.split("### Baseline phase", 1)[1].split("### Current phase", 1)
         baseline_rows, current_rows = report_rows(baseline), report_rows(current)
-        self.assertIn(("Dependency: reference", "2.0.0"), baseline_rows)
-        self.assertIn(("Dependency versions", "not recorded"), current_rows)
-        self.assertIn(("Tools / toolchain", "not recorded"), current_rows)
-        self.assertIn(("Tool: missing", "not recorded"), baseline_rows)
-        self.assertIn(("Measurement mode", "not recorded"), baseline_rows)
-        self.assertIn(("CPU", "not recorded"), baseline_rows)
-        self.assertIn(("Logical threads", "8"), current_rows)
-        self.assertIn("rustc 1.90<br>host: &lt;arm64&gt;&#124;&#96;&#42;", report)
-        self.assertIn("&lt;script&gt;&#124;&#96;&#42;", report)
-        self.assertIn('"--phase", "baseline"', baseline.replace("&quot;", '"'))
-        self.assertIn('"--phase", "current"', current.replace("&quot;", '"'))
-        self.assertEqual(report_rows(report).count(("Independent correctness gate", "passed")), 2)
+        assert ("Dependency: reference", "2.0.0") in baseline_rows
+        assert ("Dependency versions", "not recorded") in current_rows
+        assert ("Tools / toolchain", "not recorded") in current_rows
+        assert ("Tool: missing", "not recorded") in baseline_rows
+        assert ("Measurement mode", "not recorded") in baseline_rows
+        assert ("CPU", "not recorded") in baseline_rows
+        assert ("Logical threads", "8") in current_rows
+        assert "rustc 1.90<br>host: &lt;arm64&gt;&#124;&#96;&#42;" in report
+        assert "&lt;script&gt;&#124;&#96;&#42;" in report
+        assert '"--phase", "baseline"' in baseline.replace("&quot;", '"')
+        assert '"--phase", "current"' in current.replace("&quot;", '"')
+        assert report_rows(report).count(("Independent correctness gate", "passed")) == 2
         for secret in (
             "recorded-secret",
             "another-secret",
@@ -1747,24 +1742,24 @@ if '--list' in sys.argv:
             "publisher-secret",
             "PRIVATE CONTEXT",
         ):
-            self.assertNotIn(secret, report)
-        self.assertNotIn("77", next(row[1] for row in baseline_rows if row[0] == "Environment overrides (names only)"))
-        self.assertNotIn("\x1b", report)
-        self.assertIn("Evidence links: publication paths not supplied.", report)
+            assert secret not in report
+        assert "77" not in next(row[1] for row in baseline_rows if row[0] == "Environment overrides (names only)")
+        assert "\x1b" not in report
+        assert "Evidence links: publication paths not supplied." in report
         for phase, source in evidence.sources:
             section = baseline if phase == "baseline" else current
-            self.assertIn(source.source_sha256, section)
-            self.assertIn(dict(source.context)["original-source-sha256"], section)
-            self.assertIn(source.harness_sha256, section)
-        with self.assertRaisesRegex(ValueError, "paths together"):
+            assert source.source_sha256 is not None and source.source_sha256 in section
+            assert dict(source.context)["original-source-sha256"] in section
+            assert source.harness_sha256 is not None and source.harness_sha256 in section
+        with pytest.raises(ValueError, match="paths together"):
             render_run(evidence, report_path="report.md")
         for path in ("../report.md", "C:/report.md", "docs\\report.md", "https://example.test/report.md"):
-            with self.subTest(path=path), self.assertRaises(ValueError):
+            with subtests.test(path=path), pytest.raises(ValueError):
                 render_run(evidence, report_path=path, payload_path="run.json", manifest_path="evidence.json")
-        with self.assertRaises(ValueError):
+        with pytest.raises(ValueError):
             render_run(evidence, title="Injected\n# heading")
 
-    def test_publication_relative_links_resolve_to_exact_retained_bytes(self):
+    def test_publication_relative_links_resolve_to_exact_retained_bytes(self, subtests):
         with tempfile.TemporaryDirectory(prefix="links café ") as directory:
             root = Path(directory).resolve()
             evidence = retained_fixture()
@@ -1780,32 +1775,31 @@ if '--list' in sys.argv:
                 report = report_path.read_text(encoding="utf-8")
                 links = [report.split(f"[{label}](", 1)[1].split(")", 1)[0] for label in ("run payload", "evidence envelope")]
                 linked = [(report_path.parent / unquote(link)).resolve() for link in links]
-                self.assertEqual(linked, [archive / f"runs/{identity}/run.json", archive / f"runs/{identity}/evidence.json"])
-                self.assertEqual(tuple(path.read_bytes() for path in linked), expected)
-                self.assertTrue(all("\\" not in link and " " not in link and "#" not in link for link in links))
-            self.assertIn("../../history/caf%C3%A9%20retained%20%28%2396%29/", (root / "reports/deep/café report.md").read_text(encoding="utf-8"))
+                assert linked == [archive / f"runs/{identity}/run.json", archive / f"runs/{identity}/evidence.json"]
+                assert tuple(path.read_bytes() for path in linked) == expected
+                assert all("\\" not in link and " " not in link and "#" not in link for link in links)
+            assert "../../history/caf%C3%A9%20retained%20%28%2396%29/" in (root / "reports/deep/café report.md").read_text(encoding="utf-8")
             (root / "new.json").unlink()
             (root / "manifest.json").unlink()
             with patch("research_repo_tools.host_metadata.capture_host", side_effect=AssertionError("offline must not probe")):
-                self.assertFalse(load_run_report_plan(root, "report.toml").changed_paths)
+                assert not load_run_report_plan(root, "report.toml").changed_paths
             index = json.loads((archive / "index.json").read_bytes())
-            self.assertEqual(index["schema"], "research-repo-tools/run-index/v2")
-            self.assertEqual(index["runs"][0]["report_renderer"], 4)
+            assert index["schema"] == "research-repo-tools/run-index/v2"
+            assert index["runs"][0]["report_renderer"] == 4
             before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
             for renderer in (True, 0, 5, "2", None):
-                with self.subTest(renderer=renderer):
+                with subtests.test(renderer=renderer):
                     index["runs"][0]["report_renderer"] = renderer
                     (archive / "index.json").write_bytes(deterministic_json(index))
-                    with self.assertRaisesRegex(ValueError, "renderer"):
+                    with pytest.raises(ValueError, match="renderer"):
                         load_run_report_plan(root, "report.toml")
-                    self.assertEqual(
-                        {path: path.read_bytes() for path in before if path.name != "index.json"},
-                        {path: data for path, data in before.items() if path.name != "index.json"},
-                    )
+                    assert {path: path.read_bytes() for path in before if path.name != "index.json"} == {
+                        path: data for path, data in before.items() if path.name != "index.json"
+                    }
             (archive / "index.json").write_bytes(before[archive / "index.json"])
             retained = archive / f"runs/{identity}/report.md"
             retained.write_bytes(retained.read_bytes().replace(b"run.json", b"other.json"))
-            with self.assertRaisesRegex(ValueError, "report do not match"):
+            with pytest.raises(ValueError, match="report do not match"):
                 load_latest_run(root, "history/café retained (#96)")
 
     def test_wide_report_preserves_cells_and_evidence_with_bounded_lines(self):
@@ -1832,26 +1826,26 @@ if '--list' in sys.argv:
             (root / "report.toml").write_bytes(b'schema=2\ncurrent="docs/current.md"\narchive="docs/history"\ntitle="Timing"\n')
             with patch("research_repo_tools.host_metadata.capture_host", side_effect=AssertionError("offline must not probe")):
                 publish_publication(load_run_report_plan(root, "report.toml", payload="run.json", manifest="evidence.json"))
-                self.assertFalse(load_run_report_plan(root, "report.toml").changed_paths)
+                assert not load_run_report_plan(root, "report.toml").changed_paths
             retained = root / "docs/history/runs" / run_identity(evidence)
             for path in (root / "docs/current.md", retained / "report.md", root / "docs/history/README.md"):
-                self.assertEqual(inspect_lines(path, limit=160), (), path)
+                assert inspect_lines(path, limit=160) == (), path
             for path in (root / "docs/current.md", retained / "report.md"):
                 report = path.read_text(encoding="utf-8")
-                self.assertTrue(report.startswith("<!-- research-repo-tools/run-report/v4 -->"))
-                self.assertNotIn("<script>", report)
+                assert report.startswith("<!-- research-repo-tools/run-report/v4 -->")
+                assert "<script>" not in report
                 rows = report_rows(report)
                 expected = (label, "10 ns [9, 11] (0.95 confidence)", "5 ns [4.5, 5.5] (0.95 confidence)", "10 ns [9, 11] (0.95 confidence)")
-                self.assertEqual(rows.count(expected), 2)
-                self.assertEqual(rows.count(("Tool: criterion", tool)), 2)
-                self.assertEqual([json.loads(row[1]) for row in rows if row[0] == "Measurement command (argv)"], [argv, argv])
-            self.assertEqual(((retained / "run.json").read_bytes(), (retained / "evidence.json").read_bytes()), original)
-            self.assertEqual(serialize_evidence(load_latest_run(root, "docs/history")), original)
+                assert rows.count(expected) == 2
+                assert rows.count(("Tool: criterion", tool)) == 2
+                assert [json.loads(row[1]) for row in rows if row[0] == "Measurement command (argv)"] == [argv, argv]
+            assert ((retained / "run.json").read_bytes(), (retained / "evidence.json").read_bytes()) == original
+            assert serialize_evidence(load_latest_run(root, "docs/history")) == original
 
-    def test_known_credentials_are_redacted_before_argv_serialization(self):
+    def test_known_credentials_are_redacted_before_argv_serialization(self, subtests):
         evidence = retained_fixture()
         for secret in ('opaque"value', "opaque\\value"):
-            with self.subTest(secret=secret):
+            with subtests.test(secret=secret):
                 sources = []
                 for phase, source in evidence.sources:
                     context = {**dict(source.context), "environment": json.dumps({"API_TOKEN": secret})}
@@ -1861,15 +1855,15 @@ if '--list' in sys.argv:
                 retained = replace(evidence, sources=tuple(sources))
                 original = serialize_evidence(retained)
                 report = unescape(render_run(retained).decode())
-                self.assertIn("prefix:[redacted]:suffix", report)
-                self.assertNotIn(json.dumps(secret)[1:-1], report)
-                self.assertNotIn(secret, report)
-                self.assertEqual(serialize_evidence(retained), original)
+                assert "prefix:[redacted]:suffix" in report
+                assert json.dumps(secret)[1:-1] not in report
+                assert secret not in report
+                assert serialize_evidence(retained) == original
 
-    def test_access_and_private_key_values_are_redacted_from_recorded_commands(self):
+    def test_access_and_private_key_values_are_redacted_from_recorded_commands(self, subtests):
         evidence = retained_fixture()
         for name in ("access-key", "private-key", "ACCESS_KEY", "PRIVATE_KEY", "accesskey", "privatekey"):
-            with self.subTest(name=name):
+            with subtests.test(name=name):
                 sources = []
                 for phase, source in evidence.sources:
                     context = {**dict(source.context), "environment": json.dumps({name.upper().replace("-", "_"): "env-value"})}
@@ -1884,14 +1878,14 @@ if '--list' in sys.argv:
                     ("Gate command (argv)", ["gate", f"--{name}", "[redacted]", f"{name}=[redacted]"]),
                 ):
                     commands = [row[1] for row in report_rows(report) if row[0] == label]
-                    self.assertEqual([json.loads(command) for command in commands], [expected, expected])
-                self.assertEqual(serialize_evidence(retained), original)
+                    assert [json.loads(command) for command in commands] == [expected, expected]
+                assert serialize_evidence(retained) == original
 
-    def test_powershell_inline_programs_are_omitted_for_native_parameter_spellings(self):
+    def test_powershell_inline_programs_are_omitted_for_native_parameter_spellings(self, subtests):
         evidence = retained_fixture()
         for executable in ("pwsh", "C:\\Windows\\powershell.exe"):
             for switch in ("-command", "-COMMAND", "-Com", "-c", "-encodedcommand", "-EncodedCommand", "-enc", "-ec", "-e", "-cwa"):
-                with self.subTest(executable=executable, switch=switch):
+                with subtests.test(executable=executable, switch=switch):
                     sources = []
                     for phase, source in evidence.sources:
                         argv = json.dumps([executable, switch, "OPAQUE BODY", "OPAQUE REST"])
@@ -1900,12 +1894,12 @@ if '--list' in sys.argv:
                     retained = replace(evidence, sources=tuple(sources))
                     original = serialize_evidence(retained)
                     report = render_run(retained).decode()
-                    self.assertNotIn("OPAQUE BODY", report)
-                    self.assertNotIn("OPAQUE REST", report)
-                    self.assertIn(switch, report)
-                    self.assertEqual(serialize_evidence(retained), original)
+                    assert "OPAQUE BODY" not in report
+                    assert "OPAQUE REST" not in report
+                    assert switch in report
+                    assert serialize_evidence(retained) == original
 
-    def test_shell_inline_programs_are_omitted_for_combined_and_native_switches(self):
+    def test_shell_inline_programs_are_omitted_for_combined_and_native_switches(self, subtests):
         evidence = retained_fixture()
         commands = (
             (["bash", "-lc", "printf OPAQUE BODY", "argument"], ["bash", "-lc", "[redacted]", "[redacted]"]),
@@ -1927,7 +1921,7 @@ if '--list' in sys.argv:
             (["cmd.exe", "/d", "script.cmd", "argument"], ["cmd.exe", "/d", "script.cmd", "argument"]),
         )
         for argv, expected in commands:
-            with self.subTest(argv=argv):
+            with subtests.test(argv=argv):
                 sources = []
                 for phase, source in evidence.sources:
                     context = {**dict(source.context), "command": json.dumps(argv), "gate-command": json.dumps(argv)}
@@ -1937,24 +1931,24 @@ if '--list' in sys.argv:
                 report = render_run(retained).decode()
                 for label in ("Measurement command (argv)", "Gate command (argv)"):
                     recorded = [row[1] for row in report_rows(report) if row[0] == label]
-                    self.assertEqual([json.loads(command) for command in recorded], [expected, expected])
-                self.assertEqual(serialize_evidence(retained), original)
+                    assert [json.loads(command) for command in recorded] == [expected, expected]
+                assert serialize_evidence(retained) == original
 
-    def test_current_report_cannot_alias_reserved_history_directory(self):
+    def test_current_report_cannot_alias_reserved_history_directory(self, subtests):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             evidence = retained_fixture()
             publish_evidence(evidence, root / "new.json", root / "manifest.json")
             for archive, current in (("history", "history/RUNS/current.md"), ("history", "HISTORY/runs/current.md"), ("café", "cafe\u0301/runs/current.md")):
-                with self.subTest(archive=archive, current=current):
+                with subtests.test(archive=archive, current=current):
                     (root / "report.toml").write_bytes(f'schema=2\ncurrent="{current}"\narchive="{archive}"\ntitle="Timing"\n'.encode("utf-8"))
                     before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
-                    with self.assertRaisesRegex(ValueError, "overlapping target paths"):
+                    with pytest.raises(ValueError, match="overlapping target paths"):
                         load_run_report_plan(root, "report.toml", payload="new.json", manifest="manifest.json")
-                    self.assertEqual({path: path.read_bytes() for path in root.rglob("*") if path.is_file()}, before)
-                    self.assertFalse((root / archive / "runs").exists())
+                    assert {path: path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
+                    assert not (root / archive / "runs").exists()
 
-    def test_cli_render_file_links_external_evidence_and_stdout_is_unlinked(self):
+    def test_cli_render_file_links_external_evidence_and_stdout_is_unlinked(self, subtests):
         with tempfile.TemporaryDirectory(prefix="render café ") as directory:
             root = Path(directory).resolve()
             evidence = retained_fixture()
@@ -1964,29 +1958,29 @@ if '--list' in sys.argv:
             consumer.mkdir()
             base = ["--root", str(consumer), "performance", "render", str(payload), str(manifest)]
             for name in ("reports/deep/report.md", str(root / "external/report.md")):
-                with self.subTest(output=name), patch("research_repo_tools.host_metadata.capture_host", side_effect=AssertionError("offline must not probe")):
-                    self.assertEqual(main([*base, "--output", name]), 0)
+                with subtests.test(output=name), patch("research_repo_tools.host_metadata.capture_host", side_effect=AssertionError("offline must not probe")):
+                    assert main([*base, "--output", name]) == 0
                     output = Path(name) if Path(name).is_absolute() else consumer / name
                     report = output.read_text(encoding="utf-8")
                     for label, expected in (("run payload", payload), ("evidence envelope", manifest)):
                         link = report.split(f"[{label}](", 1)[1].split(")", 1)[0]
-                        self.assertEqual((output.parent / unquote(link)).resolve(), expected)
-                        self.assertEqual((output.parent / unquote(link)).read_bytes(), expected.read_bytes())
+                        assert (output.parent / unquote(link)).resolve() == expected
+                        assert (output.parent / unquote(link)).read_bytes() == expected.read_bytes()
             stream = io.StringIO()
             with redirect_stdout(stream):
-                self.assertEqual(main(base), 0)
-            self.assertIn("publication paths not supplied", stream.getvalue())
+                assert main(base) == 0
+            assert "publication paths not supplied" in stream.getvalue()
             # Model commonpath's native Windows different-drive rejection at
             # the owning seam; global OS identity and real paths stay intact.
             with patch("research_repo_tools.performance.commonpath", side_effect=ValueError("different drives")):
-                self.assertEqual(main([*base, "--output", "unlinked.md"]), 0)
-            self.assertIn("publication paths not supplied", (consumer / "unlinked.md").read_text(encoding="utf-8"))
+                assert main([*base, "--output", "unlinked.md"]) == 0
+            assert "publication paths not supplied" in (consumer / "unlinked.md").read_text(encoding="utf-8")
 
-    def test_historical_history_migrates_index_and_current_without_rewriting_retained_files(self):
+    def test_historical_history_migrates_index_and_current_without_rewriting_retained_files(self, subtests):
         # The original renderer 3 changed only the marker for this narrow report.
         wrapped_report = PROVENANCE_REPORT.replace("run-report/v2", "run-report/v3", 1)
         for renderer, report in ((1, LEGACY_REPORT), (2, PROVENANCE_REPORT), (3, wrapped_report)):
-            with self.subTest(renderer=renderer), tempfile.TemporaryDirectory() as directory:
+            with subtests.test(renderer=renderer), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 evidence = retained_fixture()
                 payload, manifest = serialize_evidence(evidence)
@@ -2008,23 +2002,23 @@ if '--list' in sys.argv:
                 (root / "report.toml").write_bytes(b'schema=2\ncurrent="current.md"\narchive="history"\ntitle="Timing"\n')
                 before = {path: path.read_bytes() for path in retained.iterdir()}
                 with patch("research_repo_tools.host_metadata.capture_host", side_effect=AssertionError("offline must not probe")):
-                    self.assertEqual(load_latest_run(root, "history"), evidence)
+                    assert load_latest_run(root, "history") == evidence
                     publish_publication(load_run_report_plan(root, "report.toml"))
-                    self.assertFalse(load_run_report_plan(root, "report.toml").changed_paths)
-                self.assertEqual({path: path.read_bytes() for path in retained.iterdir()}, before)
-                self.assertIn(b"Recorded measurement provenance", (root / "current.md").read_bytes())
+                    assert not load_run_report_plan(root, "report.toml").changed_paths
+                assert {path: path.read_bytes() for path in retained.iterdir()} == before
+                assert b"Recorded measurement provenance" in (root / "current.md").read_bytes()
                 index = json.loads((root / "history/index.json").read_bytes())
-                self.assertEqual(index["runs"], [{**entry, "report_renderer": renderer}])
+                assert index["runs"] == [{**entry, "report_renderer": renderer}]
                 publish_evidence(evidence, root / "new.json", root / "manifest.json")
                 publish_publication(load_run_report_plan(root, "report.toml", payload="new.json", manifest="manifest.json"))
-                self.assertEqual({path: path.read_bytes() for path in retained.iterdir()}, before)
+                assert {path: path.read_bytes() for path in retained.iterdir()} == before
                 second = retained_fixture(baseline_point=12)
                 publish_evidence(second, root / "new.json", root / "manifest.json")
                 publish_publication(load_run_report_plan(root, "report.toml", payload="new.json", manifest="manifest.json"))
-                self.assertEqual(load_latest_run(root, "history"), second)
-                self.assertEqual({path: path.read_bytes() for path in retained.iterdir()}, before)
+                assert load_latest_run(root, "history") == second
+                assert {path: path.read_bytes() for path in retained.iterdir()} == before
                 index = json.loads((root / "history/index.json").read_bytes())
-                self.assertEqual({item["report_renderer"] for item in index["runs"]}, {renderer, 4})
+                assert {item["report_renderer"] for item in index["runs"]} == {renderer, 4}
 
     def test_cli_measure_promote_repeat_runs_offline_and_corrupt_pointer(self):
         with tempfile.TemporaryDirectory(prefix="retention café ") as directory:
@@ -2046,7 +2040,7 @@ if '--list' in sys.argv:
                 patch("research_repo_tools.measurement.temporary_worktree", worktree),
                 patch("research_repo_tools.measurement.resolve_revision", return_value="a" * 40),
             ):
-                self.assertEqual(
+                assert (
                     main(
                         [
                             *base,
@@ -2062,37 +2056,37 @@ if '--list' in sys.argv:
                             "--report",
                             "target/report.md",
                         ]
-                    ),
-                    0,
+                    )
+                    == 0
                 )
             measured_report = (root / "target/report.md").read_text(encoding="utf-8")
-            self.assertIn("[run payload](run.json)", measured_report)
-            self.assertIn("[evidence envelope](evidence.json)", measured_report)
-            self.assertEqual(main([*base, "promote", "report.toml", "--payload", "target/run.json", "--manifest", "target/evidence.json"]), 0)
+            assert "[run payload](run.json)" in measured_report
+            assert "[evidence envelope](evidence.json)" in measured_report
+            assert main([*base, "promote", "report.toml", "--payload", "target/run.json", "--manifest", "target/evidence.json"]) == 0
             first = load_latest_run(root, "docs/runs")
             first_files = {path: path.read_bytes() for path in (root / "docs/runs/runs").rglob("*") if path.is_file()}
-            self.assertEqual(main([*base, "promote", "report.toml", "--payload", "target/run.json", "--manifest", "target/evidence.json"]), 0)
+            assert main([*base, "promote", "report.toml", "--payload", "target/run.json", "--manifest", "target/evidence.json"]) == 0
             # Change complete measurements while preserving the release pair.
             second = retained_fixture(baseline_point=12)
             publish_evidence(second, root / "target/run.json", root / "target/evidence.json")
-            self.assertEqual(main([*base, "promote", "report.toml", "--payload", "target/run.json", "--manifest", "target/evidence.json"]), 0)
-            self.assertNotEqual(run_identity(first), run_identity(second))
-            self.assertEqual(len(list((root / "docs/runs/runs").iterdir())), 2)
-            self.assertEqual(first_files, {path: path.read_bytes() for path in first_files})
+            assert main([*base, "promote", "report.toml", "--payload", "target/run.json", "--manifest", "target/evidence.json"]) == 0
+            assert run_identity(first) != run_identity(second)
+            assert len(list((root / "docs/runs/runs").iterdir())) == 2
+            assert first_files == {path: path.read_bytes() for path in first_files}
             shutil.rmtree(root / "target")
             with patch("research_repo_tools.host_metadata.capture_host", side_effect=AssertionError("offline must not probe")):
-                self.assertEqual(main([*base, "promote", "report.toml", "--check"]), 0)
-                self.assertEqual(load_latest_run(root, "docs/runs"), second)
+                assert main([*base, "promote", "report.toml", "--check"]) == 0
+                assert load_latest_run(root, "docs/runs") == second
             with redirect_stderr(io.StringIO()):
-                self.assertEqual(main([*base, "promote", "report.toml", "--payload", "target/run.json", "--manifest", "target/evidence.json"]), 1)
+                assert main([*base, "promote", "report.toml", "--payload", "target/run.json", "--manifest", "target/evidence.json"]) == 1
             pointer = root / "docs/runs/latest.json"
             pointer.write_bytes(pointer.read_bytes().replace(run_identity(second).encode(), b"0" * 64))
             before = (root / "docs/current.md").read_bytes()
-            with self.assertRaisesRegex(ValueError, "pointer"):
+            with pytest.raises(ValueError, match="pointer"):
                 load_latest_run(root, "docs/runs")
-            self.assertEqual((root / "docs/current.md").read_bytes(), before)
+            assert (root / "docs/current.md").read_bytes() == before
 
-    def test_completeness_rejects_missing_samples_statistics_intervals_and_duplicate_ids(self):
+    def test_completeness_rejects_missing_samples_statistics_intervals_and_duplicate_ids(self, subtests):
         policy = CompletePolicy(("semantic / id",), sample_count=3)
         benchmark = b'{"full_id":"semantic / id"}'
         estimates = deterministic_json(
@@ -2100,7 +2094,7 @@ if '--list' in sys.argv:
         )
         sample = b'{"iters":[1,2,3],"times":[2,4,6]}'
         valid = CompleteCase("sanitized", benchmark, estimates, sample)
-        self.assertEqual(CompleteSample(policy, (valid,)).cases, (valid,))
+        assert CompleteSample(policy, (valid,)).cases == (valid,)
         variants = [
             replace(valid, benchmark=b'{"full_id":"stale"}'),
             replace(valid, sample=b'{"iters":[1,2],"times":[2,4]}'),
@@ -2108,25 +2102,25 @@ if '--list' in sys.argv:
             replace(valid, estimates=b'{"median":{"point_estimate":2}}'),
         ]
         for variant in variants:
-            with self.subTest(variant=variant), self.assertRaises(ValueError):
+            with subtests.test(variant=variant), pytest.raises(ValueError):
                 CompleteSample(policy, (variant,))
-        with self.assertRaisesRegex(ValueError, "unique"):
+        with pytest.raises(ValueError, match="unique"):
             CompleteSample(policy, (valid, replace(valid, storage_path="another")))
         for raw in (b'{"iters":[1,2],"times":[2]}', b'{"iters":[0,2],"times":[2,4]}', b'{"iters":[1.5,2],"times":[2,4]}', b'{"iters":[1,2],"times":[true,4]}'):
-            with self.subTest(raw=raw), self.assertRaises(ValueError):
+            with subtests.test(raw=raw), pytest.raises(ValueError):
                 replace(valid, sample=raw)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             path = root / "sanitized/new"
             path.mkdir(parents=True)
             (path / "estimates.json").write_bytes(estimates)
-            with self.assertRaisesRegex(ValueError, "incomplete"):
+            with pytest.raises(ValueError, match="incomplete"):
                 collect_complete_sample(root, "new", policy)
 
-    def test_prepared_gate_progress_includes_post_command_validation(self):
+    def test_prepared_gate_progress_includes_post_command_validation(self, subtests):
         for phase in ("baseline", "current"):
             for outcome in ("exit", "source", "harness", "timing", "other-timing", "freshness", "interrupt", "success"):
-                with self.subTest(phase=phase, outcome=outcome), tempfile.TemporaryDirectory() as directory:
+                with subtests.test(phase=phase, outcome=outcome), tempfile.TemporaryDirectory() as directory:
                     root = Path(directory)
                     current, baseline = root / "current", root / "baseline"
                     plan = fixture(current)
@@ -2171,9 +2165,9 @@ if '--list' in sys.argv:
                             evidence = measure_prepared_pair(baseline, current, plan, ReleasePair("v1.1.0", "v1.0.0"), verify=verify, progress=reporter)
                             validate_run_policy(evidence, plan)
                         else:
-                            with self.assertRaisesRegex(KeyboardInterrupt if outcome == "interrupt" else ValueError, errors[outcome]):
+                            with pytest.raises(KeyboardInterrupt if outcome == "interrupt" else ValueError, match=errors[outcome]):
                                 measure_prepared_pair(baseline, current, plan, ReleasePair("v1.1.0", "v1.0.0"), verify=verify, progress=reporter)
-                            self.assertFalse(any(call.args[1] == ("bench.py",) for call in native.call_args_list))
+                            assert not any(call.args[1] == ("bench.py",) for call in native.call_args_list)
                     events = [json.loads(line) for line in output.getvalue().splitlines()]
                     gates = [event for event in events if event["state"] == "gate" and event["event"] != "budget"]
                     terminal = "finished" if outcome == "success" else "interrupted" if outcome == "interrupt" else "failed"
@@ -2182,15 +2176,15 @@ if '--list' in sys.argv:
                         expected.extend([("current", "started"), ("current", "finished")])
                     if outcome != "success":
                         expected[-1] = (phase, terminal)
-                    self.assertEqual([(event["phase"], event["event"]) for event in gates], expected)
-                    self.assertTrue(all(event["completed"] == 0 and event["remaining"] is None and event["suite"] is None for event in gates))
+                    assert [(event["phase"], event["event"]) for event in gates] == expected
+                    assert all(event["completed"] == 0 and event["remaining"] is None and event["suite"] is None for event in gates)
                     if outcome != "success":
-                        self.assertEqual(events[-1]["event"], terminal)
-                        self.assertFalse(any(event["event"] == "validated" or event["state"] in {"acquisition", "retention"} for event in events))
+                        assert events[-1]["event"] == terminal
+                        assert not any(event["event"] == "validated" or event["state"] in {"acquisition", "retention"} for event in events)
 
-    def test_failed_gate_runs_no_timing_and_source_mutation_rejects(self):
+    def test_failed_gate_runs_no_timing_and_source_mutation_rejects(self, subtests):
         for failure in ("baseline-gate", "current-gate", "source", "harness", "scratch", "other-scratch"):
-            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
+            with subtests.test(failure=failure), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 current, baseline = root / "current", root / "baseline"
                 plan = fixture(current)
@@ -2208,17 +2202,17 @@ if '--list' in sys.argv:
                     (baseline / "target/criterion/partial").mkdir(parents=True)
                 with (
                     patch("research_repo_tools.measurement.resolve_revision", return_value="a" * 40),
-                    self.assertRaises((ValueError, subprocess.CalledProcessError)) as raised,
+                    pytest.raises((ValueError, subprocess.CalledProcessError)) as raised,
                 ):
                     measure_prepared_pair(baseline, current, plan, ReleasePair("v1.1.0", "v1.0.0"))
                 if failure.endswith("-gate"):
-                    self.assertIn(f"{failure.removesuffix('-gate')} preflight gate failed", str(raised.exception))
-                    self.assertFalse((current / "target").exists())
-                    self.assertFalse((baseline / "target").exists())
+                    assert f"{failure.removesuffix('-gate')} preflight gate failed" in str(raised.value)
+                    assert not (current / "target").exists()
+                    assert not (baseline / "target").exists()
 
-    def test_declared_environment_compatibility_precedes_gates_and_timing(self):
+    def test_declared_environment_compatibility_precedes_gates_and_timing(self, subtests):
         for matching in (True, False):
-            with self.subTest(matching=matching), tempfile.TemporaryDirectory() as directory:
+            with subtests.test(matching=matching), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 current, baseline = root / "current", root / "baseline"
                 plan = fixture(current)
@@ -2236,18 +2230,18 @@ if '--list' in sys.argv:
                         evidence = measure_prepared_pair(baseline, current, plan, ReleasePair("v1.1.0", "v1.0.0"))
                         validate_run_evidence(evidence)
                         for _, source in evidence.sources:
-                            self.assertEqual(json.loads(dict(source.context)["environment"]), {"OMP_NUM_THREADS": "1"})
-                            self.assertEqual(dict(source.context)["gate-status"], "passed")
+                            assert json.loads(dict(source.context)["environment"]) == {"OMP_NUM_THREADS": "1"}
+                            assert dict(source.context)["gate-status"] == "passed"
                     else:
-                        with patch("research_repo_tools.common_measurement.run_command_live") as run, self.assertRaisesRegex(ValueError, "before timing"):
+                        with patch("research_repo_tools.common_measurement.run_command_live") as run, pytest.raises(ValueError, match="before timing"):
                             measure_prepared_pair(baseline, current, plan, ReleasePair("v1.1.0", "v1.0.0"))
                         run.assert_not_called()
-                        self.assertFalse((current / "target").exists())
-                        self.assertFalse((baseline / "target").exists())
+                        assert not (current / "target").exists()
+                        assert not (baseline / "target").exists()
 
-    def test_sample_names_can_also_name_groups_and_output_roots(self):
+    def test_sample_names_can_also_name_groups_and_output_roots(self, subtests):
         for root_name, storage in (("criterion", "new/case"), ("new", "case"), ("criterion", "new")):
-            with self.subTest(root_name=root_name, storage=storage), tempfile.TemporaryDirectory() as directory:
+            with subtests.test(root_name=root_name, storage=storage), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory) / root_name
                 sample = root / storage / "new"
                 sample.mkdir(parents=True)
@@ -2262,16 +2256,16 @@ if '--list' in sys.argv:
                     )
                 )
                 policy = CompletePolicy(("semantic / id",), sample_count=3)
-                self.assertEqual(collect_complete_sample(root, "new", policy).cases[0].storage_path, storage)
+                assert collect_complete_sample(root, "new", policy).cases[0].storage_path == storage
                 (sample / "sample.json").unlink()
-                with self.assertRaisesRegex(ValueError, "incomplete"):
+                with pytest.raises(ValueError, match="incomplete"):
                     collect_complete_sample(root, "new", policy)
 
-    def test_supplemental_names_fail_before_tree_access(self):
+    def test_supplemental_names_fail_before_tree_access(self, subtests):
         policy = CompletePolicy(("case",), sample_count=3)
         for names in (("../escape.json",), ("benchmark.json",), ("Extra.json", "extra.json"), ("café.json", "cafe\u0301.json")):
-            with self.subTest(names=names), patch.object(Path, "walk", side_effect=AssertionError("unexpected tree access")):
-                with self.assertRaises(ValueError):
+            with subtests.test(names=names), patch.object(Path, "walk", side_effect=AssertionError("unexpected tree access")):
+                with pytest.raises(ValueError):
                     collect_complete_sample(Path.cwd(), "new", policy, raw_files=names)
 
     def test_supplemental_bytes_remain_valid_after_caller_mutates_input_pairs(self):
@@ -2280,9 +2274,9 @@ if '--list' in sys.argv:
         case = replace(mixed_case("case", 3), raw_files=raw_files)
         raw_files[0][:] = ["../escape.json", b"not JSON"]
         raw_files.clear()
-        self.assertEqual(case.raw_files, (("tukey.json", retained),))
-        self.assertEqual(case.full_id, "case")
-        self.assertEqual(case.sample_count, 3)
+        assert case.raw_files == (("tukey.json", retained),)
+        assert case.full_id == "case"
+        assert case.sample_count == 3
 
     def test_supplemental_json_bytes_and_regular_file_preflight(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -2297,28 +2291,28 @@ if '--list' in sys.argv:
             retained = b"[1, 2, 3, 4]\r\n"
             extra.write_bytes(retained)
             result = collect_complete_sample(root, "new", policy, raw_files=("tukey.json",))
-            self.assertEqual(result.cases[0].raw_files, (("tukey.json", retained),))
+            assert result.cases[0].raw_files == (("tukey.json", retained),)
             original_is_file = Path.is_file
 
             def is_file(path, *args, **kwargs):
                 return False if path == extra else original_is_file(path, *args, **kwargs)
 
             with patch.object(Path, "is_file", is_file), patch.object(Path, "read_bytes", side_effect=AssertionError("read before file-kind validation")):
-                with self.assertRaisesRegex(ValueError, "regular JSON files"):
+                with pytest.raises(ValueError, match="regular JSON files"):
                     collect_complete_sample(root, "new", policy, raw_files=("tukey.json",))
             extra.write_bytes(b"not JSON")
-            with self.assertRaises(ValueError):
+            with pytest.raises(ValueError):
                 collect_complete_sample(root, "new", policy, raw_files=("tukey.json",))
             extra.unlink()
             extra.mkdir()
             with patch.object(Path, "read_bytes", side_effect=AssertionError("read before file-kind validation")):
-                with self.assertRaisesRegex(ValueError, "regular JSON files"):
+                with pytest.raises(ValueError, match="regular JSON files"):
                     collect_complete_sample(root, "new", policy, raw_files=("tukey.json",))
 
     def test_supplemental_fifo_fails_without_blocking(self):
         mkfifo = getattr(os, "mkfifo", None)
         if mkfifo is None:
-            self.skipTest("native FIFO fixture requires POSIX; portable nonregular-file model runs on every host")
+            pytest.skip("native FIFO fixture requires POSIX; portable nonregular-file model runs on every host")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             sample = root / "case" / "new"
@@ -2328,8 +2322,8 @@ if '--list' in sys.argv:
                 (sample / f"{name}.json").write_bytes(payload)
             extra = sample / "tukey.json"
             mkfifo(extra)
-            self.assertTrue(S_ISFIFO(extra.stat().st_mode))
-            self.assertFalse(extra.is_file())
+            assert S_ISFIFO(extra.stat().st_mode)
+            assert not extra.is_file()
             script = """import sys
 from pathlib import Path
 from research_repo_tools.complete_runs import CompletePolicy, collect_complete_sample
@@ -2343,7 +2337,7 @@ else:
             result = subprocess.run(
                 [sys.executable, "-I", "-B", "-X", "utf8", "-c", script, str(root)], capture_output=True, encoding="utf-8", timeout=10, check=False
             )
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            assert result.returncode == 0, result.stdout + result.stderr
 
     def test_profile_retains_native_toml_scalars_and_exact_source(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -2358,24 +2352,24 @@ else:
             unknown = HostMetadata(None, None, None, None, None, None)
             with patch("research_repo_tools.host_metadata.capture_host", return_value=unknown):
                 payload = capture_profile(root, "profile.toml")
-                self.assertEqual(capture_profile(root, "profile.toml"), payload)
+                assert capture_profile(root, "profile.toml") == payload
             declaration = json.loads(payload)["declarations"]["cargo-manifest"]
-            self.assertEqual(declaration["text"].encode("utf-8"), native)
+            assert declaration["text"].encode("utf-8") == native
             metadata = declaration["toml"]["package"]["metadata"]
             for key, kind, value in (
                 ("recorded", "date", "2026-10-05"),
                 ("local", "datetime", "2026-10-05T12:34:56.123456"),
                 ("offset", "datetime", "2026-10-05T12:34:56-07:00"),
             ):
-                self.assertEqual(metadata[key], {"toml_type": kind, "value": value})
+                assert metadata[key] == {"toml_type": kind, "value": value}
             nested = metadata["nested"][0]
-            self.assertEqual(nested["time"], {"toml_type": "time", "value": "12:34:56.123456"})
-            self.assertEqual(nested["floats"], [{"toml_type": "float", "value": value} for value in ("nan", "inf", "-inf")])
+            assert nested["time"] == {"toml_type": "time", "value": "12:34:56.123456"}
+            assert nested["floats"] == [{"toml_type": "float", "value": value} for value in ("nan", "inf", "-inf")]
 
     def test_host_unknowns_profile_native_declarations_and_cli_output(self):
         unknown = HostMetadata(None, None, None, None, None, None, (("missing", None),))
         with patch("research_repo_tools.host_metadata.capture_host", side_effect=AssertionError("must not recapture")):
-            self.assertEqual(parse_host(serialize_host(unknown)), unknown)
+            assert parse_host(serialize_host(unknown)) == unknown
         with tempfile.TemporaryDirectory(prefix="profiling café ") as directory:
             root = Path(directory).resolve()
             (root / "rust-toolchain.toml").write_bytes(b"[toolchain]\nchannel = '1.90.0' # native TOML\ncomponents=['clippy']\n")
@@ -2388,30 +2382,30 @@ else:
                 newline="\n",
             )
             profile = json.loads(capture_profile(root, "profile.toml"))
-            self.assertIsNone(profile["host"]["tools"]["missing"])
-            self.assertIn("Python", profile["host"]["tools"]["python"])
-            self.assertEqual(profile["declarations"]["cargo-manifest"]["toml"]["package"]["rust-version"], {"workspace": True})
-            self.assertEqual(profile["declarations"]["rust-toolchain"]["toml"]["toolchain"]["channel"], "1.90.0")
+            assert profile["host"]["tools"]["missing"] is None
+            assert "Python" in profile["host"]["tools"]["python"]
+            assert profile["declarations"]["cargo-manifest"]["toml"]["package"]["rust-version"] == {"workspace": True}
+            assert profile["declarations"]["rust-toolchain"]["toml"]["toolchain"]["channel"] == "1.90.0"
             host = capture_host(root)
-            self.assertTrue(host.logical_threads is None or host.logical_threads > 0)
+            assert host.logical_threads is None or host.logical_threads > 0
             base = ["--root", str(root), "performance"]
-            self.assertEqual(main([*base, "profile", "profile.toml", "--output", "results café/profile.json"]), 0)
-            self.assertEqual(main([*base, "host", "--output", "results café/host.json"]), 0)
+            assert main([*base, "profile", "profile.toml", "--output", "results café/profile.json"]) == 0
+            assert main([*base, "host", "--output", "results café/host.json"]) == 0
             parse_host((root / "results café/host.json").read_bytes())
             before = (root / "Cargo.toml").read_bytes()
             with redirect_stderr(io.StringIO()):
-                self.assertEqual(main([*base, "profile", "profile.toml", "--output", "Cargo.toml"]), 1)
-            self.assertEqual((root / "Cargo.toml").read_bytes(), before)
+                assert main([*base, "profile", "profile.toml", "--output", "Cargo.toml"]) == 1
+            assert (root / "Cargo.toml").read_bytes() == before
             fixture(root)
             configuration = (root / "profile.toml").read_text(encoding="utf-8").replace("schema=1", 'schema=1\nmeasurement="benchmark.toml"\nrelease="v1.1.0"')
             (root / "profile.toml").write_text(configuration, encoding="utf-8", newline="\n")
             with patch("research_repo_tools.measurement.resolve_revision", return_value="a" * 40):
                 captured = json.loads(capture_profile(root, "profile.toml"))
-                self.assertEqual(captured["source"]["revision"], "a" * 40)
-                self.assertEqual(captured["source"]["context"]["mode"], "profiling")
+                assert captured["source"]["revision"] == "a" * 40
+                assert captured["source"]["context"]["mode"] == "profiling"
                 with redirect_stderr(io.StringIO()):
-                    self.assertEqual(main([*base, "profile", "profile.toml", "--output", "src/point.txt"]), 1)
-                self.assertEqual((root / "src/point.txt").read_bytes(), b"5")
+                    assert main([*base, "profile", "profile.toml", "--output", "src/point.txt"]) == 1
+                assert (root / "src/point.txt").read_bytes() == b"5"
 
 
 COUNTS = (("library / 2", 10), ("geometry café / 15", 15), ("geometry / 20", 20), ("geometry / 25", 25), ("reference / 2", 100))
@@ -2470,17 +2464,17 @@ def sampling_evidence(run: CompleteRun, sources: tuple[tuple[str, Provenance], .
     return Evidence(serialize_run(run), run.schema, sources)
 
 
-class TestHeterogeneousConsumer(unittest.TestCase):
+class TestHeterogeneousConsumer:
     def test_default_run_constructor_preserves_uniform_v1_workflow(self):
         original = retained_fixture()
         parsed = parse_run(original.payload)
         run = CompleteRun(parsed.phases, parsed.series, parsed.compatible)
         evidence = Evidence(serialize_run(run), RUN_SCHEMA, original.sources)
-        self.assertEqual(RUN_SCHEMA, "research-repo-tools/complete-run/v1")
-        self.assertEqual(run.schema, RUN_SCHEMA)
-        self.assertEqual(evidence, original)
-        self.assertEqual(validate_run_evidence(evidence), run)
-        self.assertTrue(all("sampling-policy" not in dict(source.context) for _, source in evidence.sources))
+        assert RUN_SCHEMA == "research-repo-tools/complete-run/v1"
+        assert run.schema == RUN_SCHEMA
+        assert evidence == original
+        assert validate_run_evidence(evidence) == run
+        assert all("sampling-policy" not in dict(source.context) for _, source in evidence.sources)
 
     def test_default_common_plan_preserves_uniform_measurement_provenance(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -2488,71 +2482,70 @@ class TestHeterogeneousConsumer(unittest.TestCase):
             current, baseline = root / "current", root / "baseline"
             parsed = fixture(current)
             plan = CommonHarnessPlan(parsed.measurement, parsed.baseline, parsed.current, parsed.series)
-            self.assertEqual(plan.schema, 2)
+            assert plan.schema == 2
             shutil.copytree(current, baseline)
             with patch("research_repo_tools.measurement.resolve_revision", return_value="a" * 40):
                 evidence = measure_prepared_pair(baseline, current, plan, ReleasePair("v1.1.0", "v1.0.0"))
-            self.assertEqual(evidence.payload_schema, RUN_SCHEMA)
-            self.assertEqual(validate_run_evidence(evidence).schema, RUN_SCHEMA)
-            self.assertTrue(all("sampling-policy" not in dict(source.context) for _, source in evidence.sources))
+            assert evidence.payload_schema == RUN_SCHEMA
+            assert validate_run_evidence(evidence).schema == RUN_SCHEMA
+            assert all("sampling-policy" not in dict(source.context) for _, source in evidence.sources)
 
     def test_packaged_measurement_template_declares_exact_counts(self):
         output = io.StringIO()
         with redirect_stdout(output):
-            self.assertEqual(main(["templates", "common-benchmark.toml"]), 0)
+            assert main(["templates", "common-benchmark.toml"]) == 0
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "benchmark.toml").write_text(output.getvalue(), encoding="utf-8", newline="\n")
             plan = load_measurement(root, "benchmark.toml")
-        self.assertIsInstance(plan, CommonHarnessPlan)
         assert isinstance(plan, CommonHarnessPlan)
-        self.assertEqual(plan.schema, 3)
-        self.assertEqual(dict(plan.baseline.policy.sample_counts), {"library/workload": 10, "reference/workload": 100})
+        assert plan.schema == 3
+        assert dict(plan.baseline.policy.sample_counts) == {"library/workload": 10, "reference/workload": 100}
 
     def test_exact_counts_and_original_bytes_round_trip_through_public_api(self):
         policy = CompletePolicy(tuple(identity for identity, _ in COUNTS), sample_count=None, sample_counts=COUNTS)
         cases = tuple(mixed_case(identity, count) for identity, count in COUNTS)
         sample = CompleteSample(policy, cases)
-        self.assertEqual(tuple(policy.count_for(identity) for identity, _ in COUNTS), (10, 15, 20, 25, 100))
-        self.assertEqual(parse_policy(serialize_policy(policy)), policy)
+        assert tuple(policy.count_for(identity) for identity, _ in COUNTS) == (10, 15, 20, 25, 100)
+        assert parse_policy(serialize_policy(policy)) == policy
         run = CompleteRun((("baseline", sample), ("current", sample)), (RunSeries("Selected", "current", (("small", "library / 2"),)),), schema=RUN_SCHEMA_V2)
         evidence = sampling_evidence(run, retained_fixture().sources)
-        self.assertEqual(validate_run_evidence(evidence), run)
-        self.assertEqual(parse_run(serialize_run(run)), run)
-        self.assertEqual(evidence.payload_schema, "research-repo-tools/complete-run/v2")
-        self.assertEqual({case.full_id: case.sample_count for case in dict(parse_run(evidence.payload).phases)["current"].cases}, dict(COUNTS))
+        assert validate_run_evidence(evidence) == run
+        assert parse_run(serialize_run(run)) == run
+        assert evidence.payload_schema == "research-repo-tools/complete-run/v2"
+        assert {case.full_id: case.sample_count for case in dict(parse_run(evidence.payload).phases)["current"].cases} == dict(COUNTS)
         for actual in dict(parse_run(evidence.payload).phases)["current"].cases:
-            self.assertEqual(actual, next(case for case in cases if case.full_id == actual.full_id))
-        self.assertIn(run_identity(evidence), render_run(evidence).decode())
-        self.assertEqual(len(dict(run.phases)["current"].cases), 5)
-        self.assertEqual(policy.count_for("geometry café / 15"), 15)
-        with self.assertRaisesRegex(ValueError, "unexpected"):
+            assert actual == next(case for case in cases if case.full_id == actual.full_id)
+        assert run_identity(evidence) in render_run(evidence).decode()
+        assert len(dict(run.phases)["current"].cases) == 5
+        assert policy.count_for("geometry café / 15") == 15
+        with pytest.raises(ValueError, match="unexpected"):
             policy.count_for("stored_15")
         for uniform in (10, 100):
-            with self.assertRaisesRegex(ValueError, "raw samples"):
+            with pytest.raises(ValueError, match="raw samples"):
                 CompleteSample(CompletePolicy(policy.expected, sample_count=uniform), cases)
 
-    def test_policy_rejects_missing_extra_overlapping_and_invalid_assignments(self):
+    def test_policy_rejects_missing_extra_overlapping_and_invalid_assignments(self, subtests):
         expected = tuple(identity for identity, _ in COUNTS)
         for assignments in ((), COUNTS[:-1], (*COUNTS, ("unexpected", 10)), (*COUNTS, COUNTS[0])):
-            with self.subTest(assignments=assignments), self.assertRaises(ValueError):
+            with subtests.test(assignments=assignments), pytest.raises(ValueError):
                 CompletePolicy(expected, sample_count=None, sample_counts=assignments)
         for count in (True, 1, 0, -1, 10.0, "10", None):
-            with self.subTest(count=count), self.assertRaises(ValueError):
+            with subtests.test(count=count), pytest.raises(ValueError):
                 CompletePolicy(("case",), sample_count=None, sample_counts=(("case", count),))  # ty: ignore[invalid-argument-type]  Exercise untyped input.
         per_case = PerCaseCounts(COUNTS)
-        self.assertEqual(CompletePolicy(expected, sample_counts=COUNTS), CompletePolicy(expected, sampling=per_case))
-        self.assertEqual(CompletePolicy(expected).sampling, UniformCount(100))
-        with self.assertRaisesRegex(ValueError, "exactly one"):
+        assert CompletePolicy(expected, sample_counts=COUNTS) == CompletePolicy(expected, sampling=per_case)
+        assert CompletePolicy(expected).sampling == UniformCount(100)
+        with pytest.raises(ValueError, match="exactly one"):
             CompletePolicy(expected, sample_count=100, sampling=per_case)
-        with self.assertRaisesRegex(ValueError, "exactly one"):
+        with pytest.raises(ValueError, match="exactly one"):
             CompletePolicy(expected, sample_count=100, sample_counts=COUNTS)
         mutable = list(COUNTS)
         policy = CompletePolicy(expected, None, sample_counts=mutable)  # ty: ignore[invalid-argument-type]  Verify defensive copying.
         mutable.clear()
-        self.assertEqual(policy.sample_counts, tuple(sorted(COUNTS)))
+        assert policy.sample_counts == tuple(sorted(COUNTS))
 
-    def test_mixed_samples_still_require_inventory_counts_and_complete_intervals(self):
+    def test_mixed_samples_still_require_inventory_counts_and_complete_intervals(self, subtests):
         policy = CompletePolicy(tuple(identity for identity, _ in COUNTS), None, sample_counts=COUNTS)
         cases = tuple(mixed_case(identity, count) for identity, count in COUNTS)
         first = cases[0]
@@ -2565,14 +2558,14 @@ class TestHeterogeneousConsumer(unittest.TestCase):
             (replace(first, estimates=first.estimates.replace(b"0.95", b"0.9")), *cases[1:]),
             (replace(first, estimates=first.estimates.replace(b'"upper_bound":3', b'"upper_bound":0.5')), *cases[1:]),
         ):
-            with self.subTest(changed=changed), self.assertRaises(ValueError):
+            with subtests.test(changed=changed), pytest.raises(ValueError):
                 CompleteSample(policy, changed)
 
-    def test_phase_counts_are_independent_and_bound_into_provenance_and_identity(self):
+    def test_phase_counts_are_independent_and_bound_into_provenance_and_identity(self, subtests):
         old = retained_fixture()
         run = replace(parse_run(old.payload), schema=RUN_SCHEMA_V2)
         uniform = sampling_evidence(run, old.sources)
-        self.assertEqual(validate_run_evidence(uniform), run)
+        assert validate_run_evidence(uniform) == run
         phases = tuple(
             (
                 phase,
@@ -2582,43 +2575,43 @@ class TestHeterogeneousConsumer(unittest.TestCase):
         )
         explicit_run = replace(run, phases=phases)
         explicit = sampling_evidence(explicit_run, old.sources)
-        self.assertNotEqual(run_identity(uniform), run_identity(explicit))
-        self.assertEqual([sample.cases for _, sample in run.phases], [sample.cases for _, sample in explicit_run.phases])
-        with self.assertRaisesRegex(ValueError, "sampling policy differs"):
+        assert run_identity(uniform) != run_identity(explicit)
+        assert [sample.cases for _, sample in run.phases] == [sample.cases for _, sample in explicit_run.phases]
+        with pytest.raises(ValueError, match="sampling policy differs"):
             validate_run_evidence(replace(uniform, payload=explicit.payload))
         for missing in ("sampling-policy", "gate-status", "gate-command"):
             sources = tuple(
                 (name, replace(source, context=tuple((key, value) for key, value in source.context if key != missing))) for name, source in explicit.sources
             )
-            with self.subTest(missing=missing), self.assertRaises(ValueError):
+            with subtests.test(missing=missing), pytest.raises(ValueError):
                 validate_run_evidence(replace(explicit, sources=sources))
         policy = CompletePolicy(("case",), None, sample_counts=(("case", 10),))
         sample = CompleteSample(policy, (mixed_case("case", 10),))
         other = CompleteSample(replace(policy, sample_counts=(("case", 15),)), (mixed_case("case", 15),))
         independent = CompleteRun((("baseline", sample), ("current", other)), (RunSeries("Selected", "current", (("x", "case"),)),), schema=RUN_SCHEMA_V2)
         validate_run_evidence(sampling_evidence(independent, old.sources))
-        with self.assertRaisesRegex(ValueError, "uniform"):
+        with pytest.raises(ValueError, match="uniform"):
             replace(independent, schema=LEGACY_RUN_SCHEMA)
 
-    def test_old_schema_preserves_its_contract_and_does_not_invent_policy_provenance(self):
+    def test_old_schema_preserves_its_contract_and_does_not_invent_policy_provenance(self, subtests):
         evidence = retained_fixture()
         run = parse_run(evidence.payload)
-        self.assertEqual(run.schema, LEGACY_RUN_SCHEMA)
-        self.assertEqual(serialize_run(run), evidence.payload)
-        self.assertTrue(all("sampling-policy" not in dict(source.context) for _, source in evidence.sources))
-        self.assertTrue(all("sample_counts" not in phase["policy"] for phase in json.loads(evidence.payload)["phases"].values()))
+        assert run.schema == LEGACY_RUN_SCHEMA
+        assert serialize_run(run) == evidence.payload
+        assert all("sampling-policy" not in dict(source.context) for _, source in evidence.sources)
+        assert all("sample_counts" not in phase["policy"] for phase in json.loads(evidence.payload)["phases"].values())
         for schema in (RUN_SCHEMA_V2, "legacy/schema-3", "research-repo-tools/complete-run/v3"):
             raw = json.loads(evidence.payload)
             raw["schema"] = schema
-            with self.subTest(schema=schema), self.assertRaises(ValueError):
+            with subtests.test(schema=schema), pytest.raises(ValueError):
                 parse_run(deterministic_json(raw))
-        with self.assertRaisesRegex(ValueError, "schemas differ"):
+        with pytest.raises(ValueError, match="schemas differ"):
             validate_run_evidence(replace(evidence, payload_schema=RUN_SCHEMA_V2))
         explicit_run = replace(run, schema=RUN_SCHEMA_V2)
-        with self.assertRaisesRegex(ValueError, "sampling-policy"):
+        with pytest.raises(ValueError, match="sampling-policy"):
             validate_run_evidence(Evidence(serialize_run(explicit_run), RUN_SCHEMA_V2, evidence.sources))
 
-    def test_serialized_policy_and_run_reject_missing_extra_and_duplicate_fields(self):
+    def test_serialized_policy_and_run_reject_missing_extra_and_duplicate_fields(self, subtests):
         policy = CompletePolicy(tuple(identity for identity, _ in COUNTS), None, sample_counts=COUNTS)
         valid = json.loads(serialize_policy(policy))
         for changed in (
@@ -2634,36 +2627,36 @@ class TestHeterogeneousConsumer(unittest.TestCase):
             {**valid, "statistics": ["mean", "mean"]},
             {**valid, "unexpected": 10},
         ):
-            with self.subTest(policy=changed), self.assertRaises(ValueError):
+            with subtests.test(policy=changed), pytest.raises(ValueError):
                 parse_policy(deterministic_json(changed))
         payload = serialize_policy(policy).replace(b'"library / 2":10', b'"library / 2":10,"library / 2":10')
-        self.assertNotEqual(payload, serialize_policy(policy))
-        with self.assertRaisesRegex(ValueError, "duplicate JSON field"):
+        assert payload != serialize_policy(policy)
+        with pytest.raises(ValueError, match="duplicate JSON field"):
             parse_policy(payload)
         run = replace(parse_run(retained_fixture().payload), schema=RUN_SCHEMA_V2)
         raw = json.loads(serialize_run(run))
         del raw["phases"]["current"]["policy"]["sample_counts"]
-        with self.assertRaisesRegex(ValueError, "fields"):
+        with pytest.raises(ValueError, match="fields"):
             parse_run(deterministic_json(raw))
         raw = json.loads(retained_fixture().payload)
         raw["phases"]["current"]["policy"]["sample_counts"] = {}
-        with self.assertRaisesRegex(ValueError, "fields"):
+        with pytest.raises(ValueError, match="fields"):
             parse_run(deterministic_json(raw))
 
     def test_schema3_defaults_preserve_uniform_policy_and_legacy_plan_rules(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             old = fixture(root)
-            self.assertEqual(old.schema, 2)
+            assert old.schema == 2
             config = (root / "benchmark.toml").read_text(encoding="utf-8").replace("schema=2", "schema=3").replace("sample-count=3\n", "")
             (root / "benchmark.toml").write_text(config, encoding="utf-8", newline="\n")
             new = load_measurement(root, "benchmark.toml")
             assert isinstance(new, CommonHarnessPlan)
-            self.assertEqual(new.schema, 3)
-            self.assertEqual(new.baseline.policy.sample_count, 100)
-            self.assertEqual(new.current.policy.sample_counts, ())
-            self.assertEqual(parse_policy(serialize_policy(CompletePolicy(("case",)))), CompletePolicy(("case",)))
-            with self.assertRaisesRegex(ValueError, "uniform"):
+            assert new.schema == 3
+            assert new.baseline.policy.sample_count == 100
+            assert new.current.policy.sample_counts == ()
+            assert parse_policy(serialize_policy(CompletePolicy(("case",)))) == CompletePolicy(("case",))
+            with pytest.raises(ValueError, match="uniform"):
                 replace(new, schema=2, current=replace(new.current, policy=CompletePolicy(("library / 2",), sample_count=10)))
 
     def test_v2_policy_evidence_flows_through_document_and_figure_publication(self):
@@ -2689,15 +2682,15 @@ class TestHeterogeneousConsumer(unittest.TestCase):
             payload, manifest = serialize_evidence(evidence)
             plan = load_publication(root, "publication.toml")
             publish_publication(plan)
-            self.assertIn(run_identity(evidence).encode(), (root / "README.md").read_bytes())
-            self.assertEqual((root / "run.json").read_bytes(), payload)
-            self.assertEqual((root / "envelope.json").read_bytes(), manifest)
-            self.assertFalse(load_publication(root, "publication.toml").changed_paths)
-            self.assertEqual(ET.fromstring((root / "figures/coordinates.svg").read_bytes()).attrib["data-run-id"], run_identity(evidence))
+            assert run_identity(evidence).encode() in (root / "README.md").read_bytes()
+            assert (root / "run.json").read_bytes() == payload
+            assert (root / "envelope.json").read_bytes() == manifest
+            assert not load_publication(root, "publication.toml").changed_paths
+            assert ET.fromstring((root / "figures/coordinates.svg").read_bytes()).attrib["data-run-id"] == run_identity(evidence)
 
-    def test_native_mixed_measurement_discovery_and_cli_retention_on_installed_package(self):
+    def test_native_mixed_measurement_discovery_and_cli_retention_on_installed_package(self, subtests):
         for discovery in (False, True):
-            with self.subTest(discovery=discovery), tempfile.TemporaryDirectory(prefix="mixed café ") as directory:
+            with subtests.test(discovery=discovery), tempfile.TemporaryDirectory(prefix="mixed café ") as directory:
                 root = Path(directory).resolve()
                 current, baseline = root / "current", root / "baseline"
                 plan = heterogeneous_plan(current, discovery=discovery)
@@ -2710,28 +2703,28 @@ class TestHeterogeneousConsumer(unittest.TestCase):
                     patch("research_repo_tools.common_measurement.run_command_live", wraps=run_command_live) as live,
                 ):
                     evidence = measure_prepared_pair(baseline, current, plan, ReleasePair("v1.1.0", "v1.0.0"))
-                self.assertEqual([call.args[1][0] for call in live.call_args_list], ["gate.py", "gate.py", "bench.py", "bench.py"])
-                self.assertEqual(evidence.payload_schema, RUN_SCHEMA_V2)
+                assert [call.args[1][0] for call in live.call_args_list] == ["gate.py", "gate.py", "bench.py", "bench.py"]
+                assert evidence.payload_schema == RUN_SCHEMA_V2
                 run = validate_run_evidence(evidence)
                 assert isinstance(run, CompleteRun)
                 for phase, sample in run.phases:
-                    self.assertEqual(dict(sample.policy.sample_counts), dict(COUNTS))
-                    self.assertEqual(json.loads(dict(dict(evidence.sources)[phase].context)["sampling-policy"])["sample_counts"], dict(COUNTS))
+                    assert dict(sample.policy.sample_counts) == dict(COUNTS)
+                    assert json.loads(dict(dict(evidence.sources)[phase].context)["sampling-policy"])["sample_counts"] == dict(COUNTS)
                     for case in sample.cases:
                         for key in ("benchmark", "estimates", "sample"):
-                            self.assertEqual(getattr(case, key), (root / phase / "target/criterion" / case.storage_path / "new" / f"{key}.json").read_bytes())
+                            assert getattr(case, key) == (root / phase / "target/criterion" / case.storage_path / "new" / f"{key}.json").read_bytes()
                 publish_evidence(evidence, root / "run.json", root / "envelope.json")
                 (root / "report.toml").write_bytes(b'schema=2\ncurrent="docs/current.md"\narchive="history"\ntitle="Mixed timings"\n')
                 base = ["--root", str(root), "performance"]
-                self.assertEqual(main([*base, "render", "run.json", "envelope.json", "--output", "mixed.md"]), 0)
-                self.assertEqual(main([*base, "promote", "report.toml", "--payload", "run.json", "--manifest", "envelope.json"]), 0)
+                assert main([*base, "render", "run.json", "envelope.json", "--output", "mixed.md"]) == 0
+                assert main([*base, "promote", "report.toml", "--payload", "run.json", "--manifest", "envelope.json"]) == 0
                 before = {path: path.read_bytes() for path in (root / "history/runs").rglob("*") if path.is_file()}
                 shutil.rmtree(current / "target")
                 shutil.rmtree(baseline / "target")
                 with patch("research_repo_tools.host_metadata.capture_host", side_effect=AssertionError("offline must not probe")):
-                    self.assertEqual(main([*base, "promote", "report.toml", "--check"]), 0)
-                    self.assertEqual(load_latest_run(root, "history"), evidence)
-                self.assertEqual(before, {path: path.read_bytes() for path in before})
+                    assert main([*base, "promote", "report.toml", "--check"]) == 0
+                    assert load_latest_run(root, "history") == evidence
+                assert before == {path: path.read_bytes() for path in before}
 
     def test_schema3_cli_measure_publishes_complete_policy(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -2753,7 +2746,7 @@ class TestHeterogeneousConsumer(unittest.TestCase):
                 retained_fixture().sources,
             )
             with patch("research_repo_tools.performance_acquisition.measure_pair", return_value=retained) as measure:
-                self.assertEqual(
+                assert (
                     main(
                         [
                             "--root",
@@ -2769,13 +2762,13 @@ class TestHeterogeneousConsumer(unittest.TestCase):
                             "--manifest",
                             "envelope.json",
                         ]
-                    ),
-                    0,
+                    )
+                    == 0
                 )
-            self.assertEqual(measure.call_args.args[1], plan)
-            self.assertEqual(parse_evidence((root / "run.json").read_bytes(), (root / "envelope.json").read_bytes()), retained)
+            assert measure.call_args.args[1] == plan
+            assert parse_evidence((root / "run.json").read_bytes(), (root / "envelope.json").read_bytes()) == retained
 
-    def test_schema3_configuration_rejects_incomplete_or_ambiguous_maps_before_commands(self):
+    def test_schema3_configuration_rejects_incomplete_or_ambiguous_maps_before_commands(self, subtests):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             heterogeneous_plan(root)
@@ -2791,13 +2784,13 @@ class TestHeterogeneousConsumer(unittest.TestCase):
                 config.replace('"library / 2" = 10', '"library / 2" = 10, "library / 2" = 10'),
             ):
                 (root / "benchmark.toml").write_text(changed, encoding="utf-8", newline="\n")
-                with self.subTest(config=changed), patch("research_repo_tools.common_measurement.run_command_live") as live, self.assertRaises(ValueError):
+                with subtests.test(config=changed), patch("research_repo_tools.common_measurement.run_command_live") as live, pytest.raises(ValueError):
                     load_measurement(root, "benchmark.toml")
                 live.assert_not_called()
 
-    def test_discovered_count_coverage_and_required_policy_compatibility_precede_gates(self):
+    def test_discovered_count_coverage_and_required_policy_compatibility_precede_gates(self, subtests):
         for failure in ("missing", "extra", "compatibility"):
-            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
+            with subtests.test(failure=failure), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 current, baseline = root / "current", root / "baseline"
                 plan = heterogeneous_plan(current, discovery=True)
@@ -2817,15 +2810,15 @@ class TestHeterogeneousConsumer(unittest.TestCase):
                     patch("research_repo_tools.measurement.resolve_revision", return_value="a" * 40),
                     patch("research_repo_tools.common_measurement.run_command_live") as live,
                 ):
-                    with self.assertRaisesRegex(ValueError, "sample count inventory differs" if failure != "compatibility" else "before timing"):
+                    with pytest.raises(ValueError, match="sample count inventory differs" if failure != "compatibility" else "before timing"):
                         measure_prepared_pair(baseline, current, plan, ReleasePair("v1.1.0", "v1.0.0"))
                 live.assert_not_called()
-                self.assertFalse((current / "target/criterion").exists())
-                self.assertFalse((baseline / "target/criterion").exists())
+                assert not (current / "target/criterion").exists()
+                assert not (baseline / "target/criterion").exists()
 
-    def test_mixed_policy_still_runs_both_independent_gates_before_timing(self):
+    def test_mixed_policy_still_runs_both_independent_gates_before_timing(self, subtests):
         for phase in ("baseline", "current"):
-            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as directory:
+            with subtests.test(phase=phase), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 current, baseline = root / "current", root / "baseline"
                 plan = heterogeneous_plan(current)
@@ -2833,11 +2826,11 @@ class TestHeterogeneousConsumer(unittest.TestCase):
                 (root / phase / "src/point.txt").write_bytes(b"-1")
                 with (
                     patch("research_repo_tools.measurement.resolve_revision", return_value="a" * 40),
-                    self.assertRaisesRegex(ValueError, f"{phase} preflight gate failed"),
+                    pytest.raises(ValueError, match=f"{phase} preflight gate failed"),
                 ):
                     measure_prepared_pair(baseline, current, plan, ReleasePair("v1.1.0", "v1.0.0"))
-                self.assertFalse((current / "target/criterion").exists())
-                self.assertFalse((baseline / "target/criterion").exists())
+                assert not (current / "target/criterion").exists()
+                assert not (baseline / "target/criterion").exists()
 
     def test_saved_mixed_samples_keep_exact_bytes_and_cli_policy(self):
         with tempfile.TemporaryDirectory(prefix="saved café ") as directory:
@@ -2858,19 +2851,15 @@ class TestHeterogeneousConsumer(unittest.TestCase):
                 + "\n"
             )
             (root / "saved.toml").write_text(config, encoding="utf-8", newline="\n")
-            self.assertEqual(load_saved_sample(root, "saved.toml").policy, policy)
+            assert load_saved_sample(root, "saved.toml").policy == policy
             before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
-            self.assertEqual(main(["--root", str(root), "performance", "verify-saved", "saved.toml"]), 0)
-            self.assertEqual({path: path.read_bytes() for path in before}, before)
+            assert main(["--root", str(root), "performance", "verify-saved", "saved.toml"]) == 0
+            assert {path: path.read_bytes() for path in before} == before
             target = root / "criterion/stored_10/v1.1.0/sample.json"
             target.write_bytes(target.read_bytes().replace(b"\r\n", b"\n"))
-            with self.assertRaisesRegex(ValueError, "differs from fresh"):
+            with pytest.raises(ValueError, match="differs from fresh"):
                 validate_saved_sample(root / "criterion", "v1.1.0", policy)
             for changed in (config.replace("schema=2", "schema=1"), config.replace("schema=2", "schema=2\nsample-count=100")):
                 (root / "saved.toml").write_text(changed, encoding="utf-8", newline="\n")
-                with self.assertRaises(ValueError):
+                with pytest.raises(ValueError):
                     load_saved_sample(root, "saved.toml")
-
-
-if __name__ == "__main__":
-    unittest.main()

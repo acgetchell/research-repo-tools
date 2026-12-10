@@ -8,13 +8,14 @@ import json
 import os
 import subprocess
 import tempfile
-import unittest
 import urllib.error
 import urllib.response
 from email.message import Message
 from pathlib import Path
-from typing import Any, override
+from typing import Any
 from unittest.mock import patch
+
+import pytest
 
 from research_repo_tools import tooling_runtime as runtime
 from research_repo_tools.changelog import template
@@ -36,11 +37,11 @@ class RedirectResponse(urllib.response.addinfourl):
     msg = "Found"
 
 
-class TestToolingRuntime(unittest.TestCase):
-    @override
-    def setUp(self):
+class TestToolingRuntime:
+    @pytest.fixture(autouse=True)
+    def prepare_tooling_runtime(self, resources):
         temporary = tempfile.TemporaryDirectory(prefix="tooling source café ")
-        self.addCleanup(temporary.cleanup)
+        resources.callback(temporary.cleanup)
         self.root = Path(temporary.name)
         self.manifest = self.root / "pyproject.toml"
         self.original = b'[project]\nname="unchanged-consumer"\nversion="1.0.0"\n'
@@ -57,7 +58,7 @@ class TestToolingRuntime(unittest.TestCase):
         self.urls = []
 
         def open_request(request, **kwargs):
-            self.assertEqual(kwargs, {"timeout": 30})
+            assert kwargs == {"timeout": 30}
             url = request.full_url
             self.urls.append(url)
             if url not in self.responses:
@@ -65,107 +66,103 @@ class TestToolingRuntime(unittest.TestCase):
             return Response(url, self.responses[url])
 
         self.http_open = runtime.urllib.request.OpenerDirector.open
-        self.opener = self.enterContext(patch.object(runtime.urllib.request.OpenerDirector, "open", side_effect=open_request))
-        self.launch = self.enterContext(patch.object(runtime.subprocess, "run", return_value=subprocess.CompletedProcess([], 7)))
+        self.opener = resources.enter_context(patch.object(runtime.urllib.request.OpenerDirector, "open", side_effect=open_request))
+        self.launch = resources.enter_context(patch.object(runtime.subprocess, "run", return_value=subprocess.CompletedProcess([], 7)))
+        yield
+        self.check_source_files()
 
-    @override
-    def tearDown(self):
-        self.assertEqual(self.manifest.read_bytes(), self.original)
-        self.assertEqual(list(self.root.iterdir()), [self.manifest])
+    def check_source_files(self):
+        assert self.manifest.read_bytes() == self.original
+        assert list(self.root.iterdir()) == [self.manifest]
 
     def test_release_is_verified_before_launch_and_ambient_sources_cannot_replace_it(self):
         source = runtime.parse_source(release=VERSION)
-        self.assertIsInstance(source, runtime.ReleasePin)
+        assert isinstance(source, runtime.ReleasePin)
         with patch.dict(os.environ, {"UV_FIND_LINKS": "unpublished", "UV_INDEX": "https://private.invalid", "UV_PROJECT": "elsewhere"}):
-            self.assertEqual(runtime.run_tooling(source, ("release", "dependencies"), root=self.root, release_intent=True), 7)
-        self.assertEqual(self.urls, [f"https://pypi.org/pypi/{runtime.PACKAGE}/{VERSION}/json"])
+            assert runtime.run_tooling(source, ("release", "dependencies"), root=self.root, release_intent=True) == 7
+        assert self.urls == [f"https://pypi.org/pypi/{runtime.PACKAGE}/{VERSION}/json"]
         arguments = self.launch.call_args.args[0]
-        self.assertEqual(arguments[arguments.index("--from") + 1], "research-repo-tools==9.8.7")
-        self.assertEqual(arguments[-4:], ["--root", str(self.root.resolve()), "release", "dependencies"])
+        assert arguments[arguments.index("--from") + 1] == "research-repo-tools==9.8.7"
+        assert arguments[-4:] == ["--root", str(self.root.resolve()), "release", "dependencies"]
         environment = self.launch.call_args.kwargs["env"]
-        self.assertNotIn("UV_FIND_LINKS", environment)
-        self.assertNotIn("UV_INDEX", environment)
-        self.assertNotIn("UV_PROJECT", environment)
+        assert "UV_FIND_LINKS" not in environment
+        assert "UV_INDEX" not in environment
+        assert "UV_PROJECT" not in environment
 
     def test_existing_commit_selects_exact_git_requirement_and_declared_python(self):
         source = runtime.parse_source(github=REPOSITORY, commit=SHA)
-        self.assertIsInstance(source, runtime.GitHubPin)
-        self.assertEqual(runtime.run_tooling(source, ("toolchain", "check"), root=self.root), 7)
-        self.assertEqual(len(self.urls), 2)
+        assert isinstance(source, runtime.GitHubPin)
+        assert runtime.run_tooling(source, ("toolchain", "check"), root=self.root) == 7
+        assert len(self.urls) == 2
         arguments = self.launch.call_args.args[0]
-        self.assertEqual(arguments[arguments.index("--from") + 1], f"research-repo-tools @ git+https://github.com/{REPOSITORY}.git@{SHA}")
-        self.assertEqual(arguments[arguments.index("--python") + 1], ">=3.15")
+        assert arguments[arguments.index("--from") + 1] == f"research-repo-tools @ git+https://github.com/{REPOSITORY}.git@{SHA}"
+        assert arguments[arguments.index("--python") + 1] == ">=3.15"
 
-    def test_optional_extras_preserve_the_exact_source_selection(self):
+    def test_optional_extras_preserve_the_exact_source_selection(self, subtests):
         for source, requirement in (
             (runtime.ReleasePin(VERSION), f"research-repo-tools[python-tools]=={VERSION}"),
             (runtime.GitHubPin(REPOSITORY, SHA), f"research-repo-tools[python-tools] @ git+https://github.com/{REPOSITORY}.git@{SHA}"),
         ):
-            with self.subTest(source=source):
+            with subtests.test(source=source):
                 runtime.run_tooling(source, ("toolchain", "check"), root=self.root, extras=("python-tools",))
                 arguments = self.launch.call_args.args[0]
-                self.assertEqual(arguments[arguments.index("--from") + 1], requirement)
+                assert arguments[arguments.index("--from") + 1] == requirement
 
-    def test_declared_runtime_follows_an_exact_source_transition(self):
-        policy = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="trusted source policy "))) / "dependency-sources.toml"
+    def test_declared_runtime_follows_an_exact_source_transition(self, resources):
+        policy = Path(resources.enter_context(tempfile.TemporaryDirectory(prefix="trusted source policy "))) / "dependency-sources.toml"
         header = 'schema=1\n[projects.python]\necosystem="python"\n[sources.tooling]\nproject="python"\npackage="research-repo-tools"\n'
         policy.write_bytes((header + f'github="{REPOSITORY}"\ncommit="{SHA}"\n').encode())
         selector = ["--source-policy", str(policy), "--selection", "tooling", "--root", str(self.root)]
-        self.assertEqual(runtime.main([*selector, "--arguments-json", '["toolchain","check"]']), 7)
+        assert runtime.main([*selector, "--arguments-json", '["toolchain","check"]']) == 7
         command = self.launch.call_args.args[0]
-        self.assertEqual(command[command.index("--from") + 1], f"research-repo-tools @ git+https://github.com/{REPOSITORY}.git@{SHA}")
+        assert command[command.index("--from") + 1] == f"research-repo-tools @ git+https://github.com/{REPOSITORY}.git@{SHA}"
         self.launch.reset_mock()
         with contextlib.redirect_stderr(io.StringIO()) as errors:
-            self.assertEqual(runtime.main([*selector, "--release-intent", "--arguments-json", '["release","dependencies"]']), 1)
-        self.assertIn("exact published version", errors.getvalue())
+            assert runtime.main([*selector, "--release-intent", "--arguments-json", '["release","dependencies"]']) == 1
+        assert "exact published version" in errors.getvalue()
         self.launch.assert_not_called()
         policy.write_bytes((header + f'version="{VERSION}"\n').encode())
         release_args = ["release", "--isolated-runtime", "dependencies"]
         with patch.dict(os.environ, {"RRT_REGISTRY_TIMEOUT_SECONDS": "180"}):
-            self.assertEqual(runtime.main([*selector, "--release-intent", "--arguments-json", json.dumps(release_args)]), 7)
-        self.assertEqual(self.launch.call_args.kwargs["env"]["RRT_REGISTRY_TIMEOUT_SECONDS"], "180")
+            assert runtime.main([*selector, "--release-intent", "--arguments-json", json.dumps(release_args)]) == 7
+        assert self.launch.call_args.kwargs["env"]["RRT_REGISTRY_TIMEOUT_SECONDS"] == "180"
         command = self.launch.call_args.args[0]
-        self.assertEqual(
-            command[command.index("--from") + 1 :],
-            [
-                f"research-repo-tools=={VERSION}",
-                "python",
-                "-I",
-                "-m",
-                "research_repo_tools",
-                "--root",
-                str(self.root.resolve()),
-                *release_args,
-            ],
-        )
+        assert command[command.index("--from") + 1 :] == [
+            f"research-repo-tools=={VERSION}",
+            "python",
+            "-I",
+            "-m",
+            "research_repo_tools",
+            "--root",
+            str(self.root.resolve()),
+            *release_args,
+        ]
 
-    def test_pinned_runtime_flags_reach_python_independently_of_option_order(self):
+    def test_pinned_runtime_flags_reach_python_independently_of_option_order(self, subtests):
         for group_options in (
             ["--isolated-runtime", "--runtime-policy", "runtime.json"],
             ["--runtime-policy=runtime.json", "--isolated-runtime"],
         ):
             arguments = ["--config", "consumer.toml", "release", *group_options, "--runtime-policy-sha256", "a" * 64, "dependencies"]
-            with self.subTest(group_options=group_options):
-                self.assertEqual(runtime.run_tooling(runtime.ReleasePin(VERSION), tuple(arguments), root=self.root), 7)
+            with subtests.test(group_options=group_options):
+                assert runtime.run_tooling(runtime.ReleasePin(VERSION), tuple(arguments), root=self.root) == 7
                 command = self.launch.call_args.args[0]
-                self.assertEqual(
-                    command[command.index("python") :], ["python", "-I", "-B", "-m", "research_repo_tools", "--root", str(self.root.resolve()), *arguments]
-                )
+                assert command[command.index("python") :] == ["python", "-I", "-B", "-m", "research_repo_tools", "--root", str(self.root.resolve()), *arguments]
 
     def test_forwarded_arguments_cannot_select_the_bootstrap_interpreter(self):
         arguments = ("--config=release", "toolchain", "run", "example", "--", "release", "--isolated-runtime")
         runtime.run_tooling(runtime.ReleasePin(VERSION), arguments, root=self.root)
         command = self.launch.call_args.args[0]
-        self.assertEqual(command[command.index("--from") + 2 :], ["research-repo-tools", "--root", str(self.root.resolve()), *arguments])
+        assert command[command.index("--from") + 2 :] == ["research-repo-tools", "--root", str(self.root.resolve()), *arguments]
 
     def test_timeout_diagnostic_omits_private_child_arguments(self):
         self.launch.side_effect = subprocess.TimeoutExpired(["uvx", "private-argument"], 7200)
         with contextlib.redirect_stderr(io.StringIO()) as errors:
-            self.assertEqual(runtime.main([VERSION, "--dry-run"]), 1)
-        self.assertIn("7200 seconds", errors.getvalue())
-        self.assertNotIn("private-argument", errors.getvalue())
+            assert runtime.main([VERSION, "--dry-run"]) == 1
+        assert "7200 seconds" in errors.getvalue()
+        assert "private-argument" not in errors.getvalue()
 
-    def test_optional_github_credentials_are_sent_only_to_the_api(self):
+    def test_optional_github_credentials_are_sent_only_to_the_api(self, subtests):
         for lookup, primary, fallback, expected in (
             ("lookup-fixture", "primary-fixture", "fallback-fixture", "Bearer lookup-fixture"),
             ("", "primary-fixture", "fallback-fixture", "Bearer primary-fixture"),
@@ -173,72 +170,70 @@ class TestToolingRuntime(unittest.TestCase):
             ("", "", "", None),
         ):
             with (
-                self.subTest(lookup=lookup, primary=primary, fallback=fallback),
+                subtests.test(lookup=lookup, primary=primary, fallback=fallback),
                 patch.dict(os.environ, {"RRT_GITHUB_LOOKUP_TOKEN": lookup, "GITHUB_TOKEN": primary, "GH_TOKEN": fallback}),
             ):
                 self.opener.reset_mock()
                 for source in (runtime.GitHubPin(REPOSITORY, SHA), runtime.ReleasePin(VERSION)):
-                    self.assertEqual(runtime.run_tooling(source, ("toolchain", "check"), root=self.root), 7)
+                    assert runtime.run_tooling(source, ("toolchain", "check"), root=self.root) == 7
                     environment = self.launch.call_args.kwargs["env"]
-                    self.assertFalse("RRT_GITHUB_LOOKUP_TOKEN" in environment, "lookup-only credential reached the tooling environment")
-                    self.assertEqual(environment["GITHUB_TOKEN"], primary)
-                    self.assertEqual(environment["GH_TOKEN"], fallback)
+                    assert "RRT_GITHUB_LOOKUP_TOKEN" not in environment, "lookup-only credential reached the tooling environment"
+                    assert environment["GITHUB_TOKEN"] == primary
+                    assert environment["GH_TOKEN"] == fallback
                 requests = [call.args[0] for call in self.opener.call_args_list]
-                self.assertEqual(len(requests), 3)
-                self.assertEqual(requests[0].full_url, f"https://api.github.com/repos/{REPOSITORY}/git/commits/{SHA}")
-                self.assertEqual(requests[0].get_header("Authorization"), expected)
-                self.assertIsNone(requests[1].get_header("Authorization"))
-                self.assertIsNone(requests[2].get_header("Authorization"))
+                assert len(requests) == 3
+                assert requests[0].full_url == f"https://api.github.com/repos/{REPOSITORY}/git/commits/{SHA}"
+                assert requests[0].get_header("Authorization") == expected
+                assert requests[1].get_header("Authorization") is None
+                assert requests[2].get_header("Authorization") is None
 
-    def test_lookup_only_credentials_never_reach_legacy_offline_adoption(self):
+    def test_lookup_only_credentials_never_reach_legacy_offline_adoption(self, subtests):
         with tempfile.TemporaryDirectory() as temporary:
             metadata = Path(temporary) / "release.json"
             metadata.write_bytes(json.dumps(self.release).encode())
             for variable in ("RRT_GITHUB_LOOKUP_TOKEN", "rrt_github_lookup_token"):
-                with self.subTest(variable=variable), patch.dict(os.environ, {variable: "lookup-fixture", "GH_TOKEN": "explicit-tooling-fixture"}):
-                    self.assertEqual(runtime.main([VERSION, "--metadata-file", str(metadata), "--root", str(self.root), "--dry-run"]), 7)
+                with subtests.test(variable=variable), patch.dict(os.environ, {variable: "lookup-fixture", "GH_TOKEN": "explicit-tooling-fixture"}):
+                    assert runtime.main([VERSION, "--metadata-file", str(metadata), "--root", str(self.root), "--dry-run"]) == 7
                     environment = self.launch.call_args.kwargs["env"]
-                    self.assertFalse(any(key.upper() == "RRT_GITHUB_LOOKUP_TOKEN" for key in environment))
-                    self.assertEqual(environment["GH_TOKEN"], "explicit-tooling-fixture")
+                    assert not any(key.upper() == "RRT_GITHUB_LOOKUP_TOKEN" for key in environment)
+                    assert environment["GH_TOKEN"] == "explicit-tooling-fixture"
         self.opener.assert_not_called()
 
-    def test_saved_metadata_obeys_the_same_byte_limit_as_the_registry(self):
-        metadata = Path(self.enterContext(tempfile.TemporaryDirectory())) / "release.json"
+    def test_saved_metadata_obeys_the_same_byte_limit_as_the_registry(self, resources):
+        metadata = Path(resources.enter_context(tempfile.TemporaryDirectory())) / "release.json"
         data = json.dumps(self.release).encode().ljust(1024 * 1024)
         metadata.write_bytes(data)
         args = [VERSION, "--metadata-file", str(metadata), "--root", str(self.root), "--dry-run"]
-        self.assertEqual(runtime.main(args), 7)
+        assert runtime.main(args) == 7
         self.launch.reset_mock()
         metadata.write_bytes(data + b" ")
         with contextlib.redirect_stderr(io.StringIO()) as errors:
-            self.assertEqual(runtime.main(args), 1)
-        self.assertIn("byte limit", errors.getvalue())
+            assert runtime.main(args) == 1
+        assert "byte limit" in errors.getvalue()
         self.launch.assert_not_called()
         self.opener.assert_not_called()
 
-    def test_malformed_lookup_credentials_are_rejected_without_disclosing_them(self):
+    def test_malformed_lookup_credentials_are_rejected_without_disclosing_them(self, subtests):
         for credential in ("fixture-secret\r\ninjected", "fixture-secret\x01", "fixture-secret café", " fixture-secret"):
             with (
-                self.subTest(credential=repr(credential)),
+                subtests.test(credential=repr(credential)),
                 patch.dict(os.environ, {"RRT_GITHUB_LOOKUP_TOKEN": credential}),
                 contextlib.redirect_stderr(io.StringIO()) as errors,
             ):
-                self.assertEqual(
-                    runtime.main(["--github", REPOSITORY, "--commit", SHA, "--root", str(self.root), "--arguments-json", '["toolchain","check"]']), 1
-                )
-                self.assertIn("lookup credential", errors.getvalue())
-                self.assertNotIn("fixture-secret", errors.getvalue())
+                assert runtime.main(["--github", REPOSITORY, "--commit", SHA, "--root", str(self.root), "--arguments-json", '["toolchain","check"]']) == 1
+                assert "lookup credential" in errors.getvalue()
+                assert "fixture-secret" not in errors.getvalue()
         self.opener.assert_not_called()
         self.launch.assert_not_called()
 
-    def test_invalid_arguments_and_extras_fail_before_lookup(self):
+    def test_invalid_arguments_and_extras_fail_before_lookup(self, subtests):
         for arguments, extras in (((), ()), (("check\x00",), ()), (("check",), ("python-tools", "python-tools")), (("check",), ("x] @ bad",))):
-            with self.subTest(arguments=arguments, extras=extras), self.assertRaises(ValueError):
+            with subtests.test(arguments=arguments, extras=extras), pytest.raises(ValueError):
                 runtime.run_tooling(runtime.ReleasePin(VERSION), arguments, root=self.root, extras=extras)
         self.opener.assert_not_called()
         self.launch.assert_not_called()
 
-    def test_authenticated_redirect_is_rejected_before_contacting_a_second_host(self):
+    def test_authenticated_redirect_is_rejected_before_contacting_a_second_host(self, subtests):
         headers = Message()
         headers["Location"] = "https://other.example.invalid/collect"
         url = f"https://api.github.com/repos/{REPOSITORY}/git/commits/{SHA}"
@@ -246,34 +241,34 @@ class TestToolingRuntime(unittest.TestCase):
             response = RedirectResponse(io.BytesIO(b""), headers, url, 302)
             credentials = {"GITHUB_TOKEN": "", "RRT_GITHUB_LOOKUP_TOKEN": ""} | {variable: "fixture-token"}
             with (
-                self.subTest(variable=variable),
+                subtests.test(variable=variable),
                 patch.dict(os.environ, credentials),
                 patch.object(runtime.urllib.request.OpenerDirector, "open", new=self.http_open),
                 patch.object(runtime.urllib.request.HTTPSHandler, "https_open", return_value=response) as transport,
-                self.assertRaisesRegex(ValueError, "HTTP 302"),
+                pytest.raises(ValueError, match="HTTP 302"),
             ):
                 runtime.run_tooling(runtime.GitHubPin(REPOSITORY, SHA), ("toolchain", "check"), root=self.root)
             transport.assert_called_once()
             request = transport.call_args.args[0]
-            self.assertEqual(request.full_url, url)
-            self.assertEqual(request.get_header("Authorization"), "Bearer fixture-token")
-            self.assertTrue(response.closed)
+            assert request.full_url == url
+            assert request.get_header("Authorization") == "Bearer fixture-token"
+            assert response.closed
         self.launch.assert_not_called()
 
-    def test_nonexistent_version_and_commit_never_launch_or_fall_back(self):
+    def test_nonexistent_version_and_commit_never_launch_or_fall_back(self, subtests):
         for source in (runtime.ReleasePin("9.8.8"), runtime.GitHubPin(REPOSITORY, "b" * 40)):
-            with self.subTest(source=source), self.assertRaisesRegex(ValueError, "does not exist.*HTTP 404"):
+            with subtests.test(source=source), pytest.raises(ValueError, match="does not exist.*HTTP 404"):
                 runtime.run_tooling(source, ("toolchain", "check"), root=self.root)
-        self.assertEqual(len(self.urls), 2)
+        assert len(self.urls) == 2
         self.launch.assert_not_called()
 
     def test_git_release_intent_fails_before_lookup(self):
-        with self.assertRaisesRegex(ValueError, "development-only"):
+        with pytest.raises(ValueError, match="development-only"):
             runtime.run_tooling(runtime.GitHubPin(REPOSITORY, SHA), ("release", "gate", "v1.0.0"), root=self.root, release_intent=True)
         self.opener.assert_not_called()
         self.launch.assert_not_called()
 
-    def test_incomplete_floating_and_competing_sources_fail_at_parse(self):
+    def test_incomplete_floating_and_competing_sources_fail_at_parse(self, subtests):
         cases = (
             {},
             {"release": ">=9.8.7"},
@@ -288,12 +283,12 @@ class TestToolingRuntime(unittest.TestCase):
             {"github": "https://github.com/" + REPOSITORY, "commit": SHA},
         )
         for values in cases:
-            with self.subTest(values=values), self.assertRaises(ValueError):
+            with subtests.test(values=values), pytest.raises(ValueError):
                 runtime.parse_source(**values)
         self.opener.assert_not_called()
         self.launch.assert_not_called()
 
-    def test_missing_yanked_and_malformed_releases_never_launch(self):
+    def test_missing_yanked_and_malformed_releases_never_launch(self, subtests):
         url = f"https://pypi.org/pypi/{runtime.PACKAGE}/{VERSION}/json"
         for document in (
             {},
@@ -304,14 +299,14 @@ class TestToolingRuntime(unittest.TestCase):
             {"info": self.release["info"], "urls": [{**self.release["urls"][0], "size": True}]},
         ):
             self.responses[url] = json.dumps(document).encode()
-            with self.subTest(document=document), self.assertRaises(ValueError):
+            with subtests.test(document=document), pytest.raises(ValueError):
                 runtime.run_tooling(runtime.ReleasePin(VERSION), ("toolchain", "check"), root=self.root)
         self.responses[url] = json.dumps(self.release).removesuffix("}").encode() + b',"extra":1e9999}'
-        with self.assertRaisesRegex(ValueError, "non-finite"):
+        with pytest.raises(ValueError, match="non-finite"):
             runtime.run_tooling(runtime.ReleasePin(VERSION), ("toolchain", "check"), root=self.root)
         self.launch.assert_not_called()
 
-    def test_unverified_or_wrong_project_commit_never_launches(self):
+    def test_unverified_or_wrong_project_commit_never_launches(self, subtests):
         commit_url = f"https://api.github.com/repos/{REPOSITORY}/git/commits/{SHA}"
         manifest_url = f"https://raw.githubusercontent.com/{REPOSITORY}/{SHA}/pyproject.toml"
         for url, data in (
@@ -322,41 +317,35 @@ class TestToolingRuntime(unittest.TestCase):
         ):
             original = self.responses[url]
             self.responses[url] = data
-            with self.subTest(url=url, data=data), self.assertRaises(ValueError):
+            with subtests.test(url=url, data=data), pytest.raises(ValueError):
                 runtime.run_tooling(runtime.GitHubPin(REPOSITORY, SHA), ("toolchain", "check"), root=self.root)
             self.responses[url] = original
         self.launch.assert_not_called()
 
     def test_unavailable_lookup_never_launches(self):
         with patch.object(runtime.urllib.request.OpenerDirector, "open", side_effect=urllib.error.URLError("offline")):
-            with self.assertRaisesRegex(ValueError, "lookup failed"):
+            with pytest.raises(ValueError, match="lookup failed"):
                 runtime.run_tooling(runtime.ReleasePin(VERSION), ("toolchain", "check"), root=self.root)
         self.launch.assert_not_called()
 
     def test_truncated_lookup_is_a_clean_cli_failure_without_launch(self):
         with patch.object(Response, "read", side_effect=http.client.IncompleteRead(b"partial", 42)), contextlib.redirect_stderr(io.StringIO()) as errors:
-            self.assertEqual(runtime.main(["--version", VERSION, "--root", str(self.root), "--arguments-json", '["toolchain","check"]']), 1)
-        self.assertIn("lookup failed", errors.getvalue())
-        self.assertNotIn("Traceback", errors.getvalue())
+            assert runtime.main(["--version", VERSION, "--root", str(self.root), "--arguments-json", '["toolchain","check"]']) == 1
+        assert "lookup failed" in errors.getvalue()
+        assert "Traceback" not in errors.getvalue()
         self.launch.assert_not_called()
 
     def test_cli_json_arguments_are_literal_and_missing_sources_are_clean_errors(self):
         with contextlib.redirect_stderr(io.StringIO()) as errors:
-            self.assertEqual(runtime.main(["--version", "9.8.8", "--root", str(self.root), "--arguments-json", '["toolchain","check"]']), 1)
-        self.assertIn("does not exist", errors.getvalue())
-        self.assertNotIn("Traceback", errors.getvalue())
+            assert runtime.main(["--version", "9.8.8", "--root", str(self.root), "--arguments-json", '["toolchain","check"]']) == 1
+        assert "does not exist" in errors.getvalue()
+        assert "Traceback" not in errors.getvalue()
         self.launch.assert_not_called()
         literal = "$(touch should-not-exist); 'quoted'"
-        self.assertEqual(
-            runtime.main(["--version", VERSION, "--root", str(self.root), "--arguments-json", json.dumps(["toolchain", "run", "--", "echo", literal])]), 7
-        )
-        self.assertEqual(self.launch.call_args.args[0][-1], literal)
+        assert runtime.main(["--version", VERSION, "--root", str(self.root), "--arguments-json", json.dumps(["toolchain", "run", "--", "echo", literal])]) == 7
+        assert self.launch.call_args.args[0][-1] == literal
 
     def test_packaged_bootstrap_is_the_single_implementation_with_old_python_syntax(self):
         exported = template("python-bootstrap.py")
-        self.assertEqual(exported, Path(runtime.__file__).read_text(encoding="utf-8"))
+        assert exported == Path(runtime.__file__).read_text(encoding="utf-8")
         ast.parse(exported, feature_version=(3, 8))
-
-
-if __name__ == "__main__":
-    unittest.main()

@@ -8,11 +8,12 @@ import stat
 import subprocess
 import sys
 import tempfile
-import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
+
+import pytest
 
 from research_repo_tools.cli import main
 from research_repo_tools.complete_runs import CompletePolicy
@@ -52,8 +53,8 @@ def samples(root: Path) -> CompletePolicy:
     return CompletePolicy(IDS, sample_count=3)
 
 
-class TestCriterionConsumer(unittest.TestCase):
-    def test_saved_runtime_names_required_inventory_and_declared_storage(self):
+class TestCriterionConsumer:
+    def test_saved_runtime_names_required_inventory_and_declared_storage(self, subtests):
         with tempfile.TemporaryDirectory(prefix="saved café ") as directory:
             root = Path(directory)
             policy = samples(root / "release output")
@@ -71,29 +72,29 @@ sample-count=3
             (root / "saved.toml").write_text(configuration, encoding="utf-8", newline="\n")
             argv = ["--root", str(root), "performance", "verify-saved", "saved.toml", "--saved-sample", "v1.2.3", "--criterion-dir", "release output"]
             with redirect_stdout(io.StringIO()):
-                self.assertEqual(main(argv), 0)
+                assert main(argv) == 0
             plan = load_saved_sample(root, "saved.toml", saved_sample="v1.2.3", criterion_dir="release output")
-            self.assertEqual(plan.policy, policy)
+            assert plan.policy == policy
             for value in ("NEW", "../v1", "bad name", "v1;echo"):
-                with self.subTest(value=value), self.assertRaises(ValueError):
+                with subtests.test(value=value), pytest.raises(ValueError):
                     load_saved_sample(root, "saved.toml", saved_sample=value)
             for paths in (
                 ((IDS[0], "wrong"),),
                 ((IDS[0], "sanitized_1"), (IDS[1], "sanitized_0")),
                 ((IDS[0], "same"), (IDS[1], "SAME")),
             ):
-                with self.subTest(paths=paths), self.assertRaises(ValueError):
+                with subtests.test(paths=paths), pytest.raises(ValueError):
                     validate_saved_sample(root / "release output", "v1.2.3", policy, storage_paths=paths)
             # Fresh and saved agree with each other after the whole directory moves.
             (root / "release output/sanitized_0").rename(root / "release output/misplaced")
             with redirect_stderr(io.StringIO()) as errors:
-                self.assertEqual(main(argv), 1)
-            self.assertIn("required storage path", errors.getvalue())
+                assert main(argv) == 1
+            assert "required storage path" in errors.getvalue()
             (root / "inventory.json").write_bytes(serialize_inventory(CriterionInventory((("native", (IDS[0],)),))))
-            with self.assertRaisesRegex(ValueError, "omits required"):
+            with pytest.raises(ValueError, match="omits required"):
                 load_saved_sample(root, "saved.toml", saved_sample="v1.2.3")
 
-    def test_storage_paths_reject_name_aliases_and_component_overlaps_without_resolving(self):
+    def test_storage_paths_reject_name_aliases_and_component_overlaps_without_resolving(self, subtests):
         policy = CompletePolicy(IDS, sample_count=3)
         for left, right in (
             ("same", "same"),
@@ -102,28 +103,28 @@ sample-count=3
             ("group", "group/case"),
             ("CAF\u00c9/case", "cafe\u0301"),
         ):
-            with self.subTest(left=left, right=right), self.assertRaisesRegex(ValueError, "duplicate|overlapping"):
+            with subtests.test(left=left, right=right), pytest.raises(ValueError, match="duplicate|overlapping"):
                 SavedSamplePlan("criterion", "v1.2.3", policy, storage_paths=((IDS[0], left), (IDS[1], right)))
         for left, right in (("group", "group-extra"), ("CAF\u00c9/first", "cafe\u0301/second")):
             paths = ((IDS[1], right), (IDS[0], left))
-            with self.subTest(left=left, right=right), patch.object(Path, "resolve", side_effect=AssertionError("storage names must not resolve")):
+            with subtests.test(left=left, right=right), patch.object(Path, "resolve", side_effect=AssertionError("storage names must not resolve")):
                 plan = SavedSamplePlan("criterion", "v1.2.3", policy, storage_paths=paths)
-            self.assertEqual(plan.storage_paths, tuple(sorted(paths)))
+                assert plan.storage_paths == tuple(sorted(paths))
 
-    def test_native_record_boundaries_preserve_unicode_and_reject_controls(self):
+    def test_native_record_boundaries_preserve_unicode_and_reject_controls(self, subtests):
         identities = ("group\u0085case", "group\u2028case", "group\u2029case")
         for newline in ("\n", "\r\n"):
-            self.assertEqual(parse_benchmark_list(newline.join(f"{identity}: benchmark" for identity in identities)), identities)
+            assert parse_benchmark_list(newline.join(f"{identity}: benchmark" for identity in identities)) == identities
         for separator in ("\v", "\f", "\x1c", "\x1d", "\x1e", "\r"):
-            with self.subTest(separator=separator), self.assertRaises(ValueError):
+            with subtests.test(separator=separator), pytest.raises(ValueError):
                 parse_benchmark_list(f"prefix{separator}case: benchmark\n")
         with tempfile.TemporaryDirectory() as directory:
             code = "import json, sys; sys.stdout.buffer.write(json.loads(sys.argv[1]).encode('utf-8'))"
             listing = "\r\n".join(f"{identity}: benchmark" for identity in identities) + "\r\n"
             plan = DiscoveryPlan((DiscoveryCommand("unicode", (sys.executable, "-I", "-c", code, json.dumps(listing))),))
-            self.assertEqual(discover_inventory(Path(directory), plan).expected, identities)
+            assert discover_inventory(Path(directory), plan).expected == identities
 
-    def test_mixed_case_path_overlays_reach_native_children(self):
+    def test_mixed_case_path_overlays_reach_native_children(self, subtests):
         python = Path(sys.executable)
         selected = str(python.parent)
         code = (
@@ -134,31 +135,33 @@ sample-count=3
             root = Path(directory)
             inherited = {key: value for key, value in os.environ.items() if key.casefold() != "path"}
             for spelling in ("Path", "path", "inherited"):
-                with self.subTest(spelling=spelling):
+                with subtests.test(spelling=spelling):
                     environment = () if spelling == "inherited" else ((spelling, selected),)
                     base = inherited | ({"Path": selected} if spelling == "inherited" else {"PATH": str(root / "absent")})
                     command = DiscoveryCommand("path", (python.name, "-I", "-c", code, selected, python.name), environment=environment)
-                    self.assertEqual(discover_inventory(root, DiscoveryPlan((command,)), env=base).expected, ("case",))
+                    assert discover_inventory(root, DiscoveryPlan((command,)), env=base).expected == ("case",)
             ambiguous = inherited | {"PATH": selected, "Path": str(root / "absent")}
-            with self.assertRaisesRegex(ValueError, "unambiguous"):
+            with pytest.raises(ValueError, match="unambiguous"):
                 discover_inventory(root, DiscoveryPlan((replace(command, environment=()),)), env=ambiguous)
-            self.assertEqual(discover_inventory(root, DiscoveryPlan((replace(command, environment=(("path", selected),)),)), env=ambiguous).expected, ("case",))
+            assert discover_inventory(root, DiscoveryPlan((replace(command, environment=(("path", selected),)),)), env=ambiguous).expected == ("case",)
 
-    def test_raw_filenames_reject_case_and_unicode_aliases(self):
+    def test_raw_filenames_reject_case_and_unicode_aliases(self, subtests):
         policy = CompletePolicy(("case",), sample_count=3)
         for names in (("tukey.json", "TUKEY.json"), ("caf\u00e9.json", "cafe\u0301.json")):
-            with self.subTest(names=names), self.assertRaisesRegex(ValueError, "unique"):
+            with subtests.test(names=names), pytest.raises(ValueError, match="unique"):
                 SavedSamplePlan("criterion", "v1.2.3", policy, raw_files=(*RAW_FILES[:3], *names))
-        self.assertEqual(
-            SavedSamplePlan("criterion", "v1.2.3", policy, raw_files=(*RAW_FILES[:3], "café.json")).raw_files,
-            ("benchmark.json", "café.json", "estimates.json", "sample.json"),
+        assert SavedSamplePlan("criterion", "v1.2.3", policy, raw_files=(*RAW_FILES[:3], "café.json")).raw_files == (
+            "benchmark.json",
+            "café.json",
+            "estimates.json",
+            "sample.json",
         )
 
-    def test_nonregular_core_files_are_rejected_before_reading(self):
+    def test_nonregular_core_files_are_rejected_before_reading(self, subtests):
         original = Path.is_file
         for sample in ("new", "v1.2.3"):
             for filename in RAW_FILES[:3]:
-                with self.subTest(sample=sample, filename=filename), tempfile.TemporaryDirectory() as directory:
+                with subtests.test(sample=sample, filename=filename), tempfile.TemporaryDirectory() as directory:
                     root = Path(directory).resolve()
                     policy = samples(root)
                     target = root / "sanitized_0" / sample / filename
@@ -166,21 +169,21 @@ sample-count=3
                     def regular(path):
                         return False if path == target else original(path)
 
-                    with patch.object(Path, "is_file", regular), self.assertRaisesRegex(ValueError, "regular"):
+                    with patch.object(Path, "is_file", regular), pytest.raises(ValueError, match="regular"):
                         validate_saved_sample(root, "v1.2.3", policy)
 
     def test_native_fifo_core_file_rejection_is_bounded(self):
         mkfifo = getattr(os, "mkfifo", None)
         if mkfifo is None:
-            self.skipTest("native FIFO creation is unavailable")
+            pytest.skip("native FIFO creation is unavailable")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             samples(root)
             target = root / "sanitized_0/v1.2.3/sample.json"
             target.unlink()
             mkfifo(target)
-            self.assertTrue(stat.S_ISFIFO(target.stat().st_mode))
-            self.assertFalse(target.is_file())
+            assert stat.S_ISFIFO(target.stat().st_mode)
+            assert not target.is_file()
             code = (
                 "import sys\nfrom pathlib import Path\n"
                 "from research_repo_tools.complete_runs import CompletePolicy\n"
@@ -190,13 +193,13 @@ sample-count=3
                 "else:\n    raise AssertionError('FIFO accepted')\n"
             )
             result = subprocess.run([sys.executable, "-X", "utf8", "-c", code, str(root)], capture_output=True, timeout=5, check=True)
-            self.assertEqual(result.stdout, b"rejected nonregular core\n")
-            self.assertTrue(stat.S_ISFIFO(target.stat().st_mode))
+            assert result.stdout == b"rejected nonregular core\n"
+            assert stat.S_ISFIFO(target.stat().st_mode)
 
-    def test_list_semantic_ids_noise_newlines_and_rejections(self):
+    def test_list_semantic_ids_noise_newlines_and_rejections(self, subtests):
         for newline in ("\n", "\r\n"):
             output = newline.join(["Compiling fixture", "Gnuplot unavailable", *(f"{identity}: benchmark" for identity in reversed(IDS)), "", "test: test"])
-            self.assertEqual(parse_benchmark_list(output), IDS)
+            assert parse_benchmark_list(output) == IDS
         for output in (
             "noise only",
             ": benchmark",
@@ -207,9 +210,9 @@ sample-count=3
             "x\0: benchmark",
             "x: benchmark\nx: benchmark",
         ):
-            with self.subTest(output=output), self.assertRaises(ValueError):
+            with subtests.test(output=output), pytest.raises(ValueError):
                 parse_benchmark_list(output)
-        with self.assertRaises(TypeError):
+        with pytest.raises(TypeError):
             parse_benchmark_list(b"x: benchmark")
 
     def test_native_discovery_cwd_environment_and_private_output(self):
@@ -247,34 +250,34 @@ environment={{SELECTED="suite", criterion_home={json.dumps(str(retained))}}}
                 plan,
                 env=os.environ | {"SELECTED": "parent", "CRITERION_HOME": str(retained), "PYTHONUTF8": "0", "PYTHONIOENCODING": "ascii"},
             )
-            self.assertEqual(inventory.expected, IDS)
-            self.assertEqual(parse_inventory(serialize_inventory(inventory)), inventory)
-            self.assertEqual(evidence.read_bytes(), b"old evidence\r\n")
-            self.assertEqual(list(retained.iterdir()), [evidence])
+            assert inventory.expected == IDS
+            assert parse_inventory(serialize_inventory(inventory)) == inventory
+            assert evidence.read_bytes() == b"old evidence\r\n"
+            assert list(retained.iterdir()) == [evidence]
             for candidate, message in ((replace(plan, required=("missing",)), "omits required"), (replace(plan, excluded=("missing",)), "excluded IDs")):
-                with self.assertRaisesRegex(ValueError, message):
+                with pytest.raises(ValueError, match=message):
                     discover_inventory(root, candidate)
             duplicate = DiscoveryPlan((plan.suites[0], replace(plan.suites[0], name="another")))
-            with self.assertRaisesRegex(ValueError, "across suites"):
+            with pytest.raises(ValueError, match="across suites"):
                 discover_inventory(root, duplicate)
             excluded = discover_inventory(root, replace(plan, required=(), excluded=(IDS[0],)))
-            self.assertEqual(excluded.expected, (IDS[1],))
+            assert excluded.expected == (IDS[1],)
             with redirect_stdout(io.StringIO()):
-                self.assertEqual(main(["--root", str(root), "performance", "discover", "discovery.toml", "--output", "inventory.json"]), 0)
+                assert main(["--root", str(root), "performance", "discover", "discovery.toml", "--output", "inventory.json"]) == 0
             original = (root / "inventory.json").read_bytes()
             with redirect_stderr(io.StringIO()) as errors:
-                self.assertEqual(main(["--root", str(root), "performance", "discover", "discovery.toml", "--output", "inventory.json"]), 1)
-            self.assertIn("already exists", errors.getvalue())
-            self.assertEqual((root / "inventory.json").read_bytes(), original)
+                assert main(["--root", str(root), "performance", "discover", "discovery.toml", "--output", "inventory.json"]) == 1
+            assert "already exists" in errors.getvalue()
+            assert (root / "inventory.json").read_bytes() == original
 
     def test_discovery_failures_and_configuration_rejected_before_execution(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             command = DiscoveryCommand("suite", (sys.executable, "-c", "import sys; print('x: benchmark'); sys.exit(2)"), timeout=10)
-            with self.assertRaises(subprocess.CalledProcessError):
+            with pytest.raises(subprocess.CalledProcessError):
                 discover_inventory(root, DiscoveryPlan((command,)))
             slow = replace(command, command=(sys.executable, "-c", "import time; time.sleep(10)"), timeout=1)
-            with self.assertRaises(subprocess.TimeoutExpired):
+            with pytest.raises(subprocess.TimeoutExpired):
                 discover_inventory(root, DiscoveryPlan((slow,)))
             invalid = (
                 lambda: replace(command, command="native --list"),
@@ -289,15 +292,15 @@ environment={{SELECTED="suite", criterion_home={json.dumps(str(retained))}}}
             )
             with patch("research_repo_tools.criterion_inventory.run_command") as run:
                 for build in invalid:
-                    with self.assertRaises(ValueError):
+                    with pytest.raises(ValueError):
                         build()
                 (root / "bad.toml").write_bytes(b"schema=1\nsuites=[]\nunknown=1\n")
-                with self.assertRaises(ValueError):
+                with pytest.raises(ValueError):
                     load_discovery(root, "bad.toml")
                 run.assert_not_called()
             raw = json.loads(serialize_inventory(CriterionInventory((("suite", ("x",)),))))
             for key, value in (("schema", "unsupported"), ("suites", {"suite": "x"}), ("excluded", ["missing"]), ("extra", True)):
-                with self.assertRaises(ValueError):
+                with pytest.raises(ValueError):
                     parse_inventory(deterministic_json(raw | {key: value}))
 
     def test_saved_complete_bytes_and_cli_inventory_configuration(self):
@@ -305,23 +308,23 @@ environment={{SELECTED="suite", criterion_home={json.dumps(str(retained))}}}
             root = Path(directory)
             policy = samples(root / "criterion")
             result = validate_saved_sample(root / "criterion", "v1.2.3", policy, raw_files=RAW_FILES)
-            self.assertEqual(tuple(case.full_id for case in result.cases), IDS)
-            self.assertEqual(result.cases[0].storage_path, "sanitized_0")
-            self.assertTrue(result.cases[0].benchmark.endswith(b"\r\n"))
+            assert tuple(case.full_id for case in result.cases) == IDS
+            assert result.cases[0].storage_path == "sanitized_0"
+            assert result.cases[0].benchmark.endswith(b"\r\n")
             (root / "inventory.json").write_bytes(serialize_inventory(CriterionInventory((("suite", IDS),))))
             (root / "saved.toml").write_bytes(
                 b'schema=1\ncriterion-dir="criterion"\nsaved-sample="v1.2.3"\ninventory="inventory.json"\nsample-count=3\n'
                 b'raw-files=["benchmark.json","estimates.json","sample.json","tukey.json"]\n'
             )
-            self.assertEqual(load_saved_sample(root, "saved.toml").policy, policy)
+            assert load_saved_sample(root, "saved.toml").policy == policy
             with redirect_stdout(io.StringIO()) as output:
-                self.assertEqual(main(["--root", str(root), "performance", "verify-saved", "saved.toml"]), 0)
-            self.assertIn("Verified 2", output.getvalue())
+                assert main(["--root", str(root), "performance", "verify-saved", "saved.toml"]) == 0
+            assert "Verified 2" in output.getvalue()
 
-    def test_failed_saved_copy_after_success_and_each_raw_file(self):
+    def test_failed_saved_copy_after_success_and_each_raw_file(self, subtests):
         for filename in RAW_FILES:
             for failure in ("missing", "malformed", "newline"):
-                with self.subTest(filename=filename, failure=failure), tempfile.TemporaryDirectory() as directory:
+                with subtests.test(filename=filename, failure=failure), tempfile.TemporaryDirectory() as directory:
                     root = Path(directory)
                     policy = samples(root)
                     destination = root / "sanitized_0/v1.2.3" / filename
@@ -334,14 +337,14 @@ environment={{SELECTED="suite", criterion_home={json.dumps(str(retained))}}}
                     else:
                         destination.write_bytes(destination.read_bytes().replace(b"\r\n", b"\n"))
                     before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
-                    with self.assertRaises(ValueError):
+                    with pytest.raises(ValueError):
                         validate_saved_sample(root, "v1.2.3", policy, raw_files=RAW_FILES)
-                    self.assertEqual({path: path.read_bytes() for path in root.rglob("*") if path.is_file()}, before)
+                    assert {path: path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
 
-    def test_stale_extra_samples_and_statistical_policy_on_both_samples(self):
+    def test_stale_extra_samples_and_statistical_policy_on_both_samples(self, subtests):
         for sample in ("new", "v1.2.3"):
             for failure in ("extra", "identity", "count", "interval", "tukey"):
-                with self.subTest(sample=sample, failure=failure), tempfile.TemporaryDirectory() as directory:
+                with subtests.test(sample=sample, failure=failure), tempfile.TemporaryDirectory() as directory:
                     root = Path(directory)
                     policy = samples(root)
                     selected = root / "sanitized_0" / sample
@@ -360,25 +363,21 @@ environment={{SELECTED="suite", criterion_home={json.dumps(str(retained))}}}
                     else:
                         for name in ("new", "v1.2.3"):
                             (root / "sanitized_0" / name / "tukey.json").write_bytes(b"invalid identical JSON")
-                    with self.assertRaises(ValueError):
+                    with pytest.raises(ValueError):
                         validate_saved_sample(root, "v1.2.3", policy, raw_files=RAW_FILES)
 
-    def test_unsafe_names_raw_files_and_missing_inventory_never_modify_evidence(self):
+    def test_unsafe_names_raw_files_and_missing_inventory_never_modify_evidence(self, subtests):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             policy = samples(root)
             for name in ("new", "NEW", "base", "change", "report", "../escape", "a/b", "a\\b", "a:b", "CON", "trailing.", "with space"):
-                with self.subTest(name=name), self.assertRaises(ValueError):
+                with subtests.test(name=name), pytest.raises(ValueError):
                     validate_saved_sample(root, name, policy)
             for files in (("sample.json",), (*RAW_FILES, "tukey.json"), (*RAW_FILES, "../other.json"), (*RAW_FILES, "binary.bin")):
-                with self.assertRaises(ValueError):
+                with pytest.raises(ValueError):
                     SavedSamplePlan("criterion", "v1.2.3", policy, raw_files=files)
-            with self.assertRaisesRegex(ValueError, "distinct"):
+            with pytest.raises(ValueError, match="distinct"):
                 validate_saved_sample(root, "v1.2.3", policy, fresh_sample="V1.2.3")
             shutil.rmtree(root / "sanitized_0/v1.2.3")
-            with self.assertRaisesRegex(ValueError, "inventory differs"):
+            with pytest.raises(ValueError, match="inventory differs"):
                 validate_saved_sample(root, "v1.2.3", policy)
-
-
-if __name__ == "__main__":
-    unittest.main()

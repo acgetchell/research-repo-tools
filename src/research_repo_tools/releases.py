@@ -56,8 +56,8 @@ _CORE_FILES = ("Cargo.toml", "Cargo.lock", "pyproject.toml", "uv.lock", "CITATIO
 class ReleaseValidationError(ValueError):
     """A complete candidate failed shared, declarative, or adapter validation."""
 
-    def __init__(self, problems: Sequence[str]):
-        self.problems = tuple(problems)
+    def __init__(self, problems: Sequence[str]) -> None:
+        self.problems = (problems,) if isinstance(problems, str) else tuple(problems)
         super().__init__("prepared release metadata failed validation: " + "; ".join(self.problems))
 
 

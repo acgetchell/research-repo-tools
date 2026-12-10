@@ -8,6 +8,11 @@ from collections.abc import Mapping
 from pathlib import Path
 
 
+def pytest_environment() -> dict[str, str]:
+    """Keep a nested test run independent of the caller's pytest selection and plugins."""
+    return {name: value for name, value in os.environ.items() if not name.upper().startswith("PYTEST_")}
+
+
 def _windows_workflow_bash() -> str | None:
     """Search the Git for Windows bin and usr/bin layouts on PATH."""
     for entry in os.get_exec_path():

@@ -1,13 +1,11 @@
 """Reject stale or incomplete publication inputs before installation begins."""
 
-import importlib
 import io
 import os
 import subprocess
 import sys
 import tarfile
 import tomllib
-import unittest
 import zipfile
 from collections import Counter
 from contextlib import redirect_stderr, redirect_stdout
@@ -19,6 +17,7 @@ import pytest
 
 from tests.fixtures import load_script
 
+pytest_plugins = ("pytester",)
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -27,29 +26,29 @@ def install_checker():
     return load_script(ROOT / "scripts/check_install.py")
 
 
-def discovered_consumer_classes(suite: str) -> set[str]:
-    module = importlib.import_module(suite)
-    loader = unittest.TestLoader()
-    return {name for name, value in vars(module).items() if isinstance(value, type) and issubclass(value, unittest.TestCase) and loader.getTestCaseNames(value)}
+def collected_selections(pytester: pytest.Pytester, suite: str) -> set[str]:
+    """Return the top-level selectors for tests pytest actually collected."""
+    module = pytester.getmodulecol(ROOT / "tests" / suite, configargs=["--disable-plugin-autoload", "-p", "no:cacheprovider"])
+    return {node.name.partition("[")[0] for node in module.collect() if pytester.genitems([node])}
 
 
 @pytest.mark.parametrize(
     ("suite", "prefix", "base_classes"),
     [
-        ("tests.notebooks.public_notebook_consumer", "NOTEBOOK", ("TestInspection",)),
-        ("tests.papers.public_paper_consumer", "PAPER", ("TestDates", "TestMissingExtra")),
+        ("notebooks/public_notebook_consumer.py", "NOTEBOOK", ("TestInspection",)),
+        ("papers/public_paper_consumer.py", "PAPER", ("TestDates", "TestMissingExtra")),
     ],
 )
-def test_optional_consumer_selections_cover_each_class_once(install_checker, suite: str, prefix: str, base_classes: tuple[str, ...]) -> None:
+def test_optional_consumer_selections_cover_each_test_once(install_checker, pytester, suite: str, prefix: str, base_classes: tuple[str, ...]) -> None:
     base = getattr(install_checker, f"{prefix}_BASE_TESTS")
     extra = getattr(install_checker, f"{prefix}_EXTRA_TESTS")
     assert base == base_classes, "base-install contracts must run before optional dependencies are installed"
-    assert Counter((*base, *extra)) == Counter(discovered_consumer_classes(suite))
+    assert Counter((*base, *extra)) == Counter(collected_selections(pytester, suite))
 
 
-def test_installed_acquisition_selections_cover_each_class_once(install_checker) -> None:
-    classes = discovered_consumer_classes("tests.performance.public_suite_acquisition_consumer")
-    assert Counter(install_checker.ACQUISITION_TEST_CLASSES) == Counter(classes)
+def test_installed_acquisition_selections_cover_each_test_once(install_checker, pytester) -> None:
+    selectors = collected_selections(pytester, "performance/public_suite_acquisition_consumer.py")
+    assert Counter(install_checker.ACQUISITION_TEST_CLASSES) == Counter(selectors)
 
 
 @pytest.mark.parametrize(
@@ -134,7 +133,21 @@ def test_consumer_suite_outlasting_command_budget_completes_with_live_output(tmp
     assert raised.value.timeout == 300
     install_checker.run_consumer_suite(Path(sys.executable), [str(suite), "TestTransport"], cwd=tmp_path, env=env)
     actual, settings = calls[-1]
-    assert actual == [str(sys.executable), "-I", "-B", "-X", "utf8", "-u", str(suite), "TestTransport", "-v"]
+    assert actual == [
+        str(sys.executable),
+        "-I",
+        "-B",
+        "-X",
+        "utf8",
+        "-u",
+        "-m",
+        "pytest",
+        "--disable-plugin-autoload",
+        "-p",
+        "no:cacheprovider",
+        "-vs",
+        f"{suite}::TestTransport",
+    ]
     assert settings["timeout"] == 900
     assert settings["capture_output"] is False
     assert settings["check"] is True
@@ -162,27 +175,31 @@ def test_consumer_suite_hang_remains_bounded_and_reports_elapsed_time(tmp_path: 
 def test_consumer_suite_streams_verbose_utf8_stdout_and_stderr(tmp_path: Path, install_checker, capfd) -> None:
     suite = tmp_path / "consumer café.py"
     suite.write_text(
-        "import sys, unittest\n"
-        "class TestTransport(unittest.TestCase):\n"
-        "    def test_utf8(self):\n"
-        "        self.assertTrue(sys.flags.isolated)\n"
-        "        self.assertTrue(sys.dont_write_bytecode)\n"
-        "        self.assertTrue(sys.stdout.write_through)\n"
-        "        self.assertEqual(sys.stdout.encoding, 'utf-8')\n"
-        "        self.assertEqual(sys.stderr.encoding, 'utf-8')\n"
+        "import sys\n"
+        "class TestTransport:\n"
+        "    def test_utf8(self, tmp_path):\n"
+        "        assert tmp_path.is_dir()\n"
+        "        assert sys.flags.isolated and sys.dont_write_bytecode\n"
+        "        assert sys.stdout.write_through\n"
+        "        assert sys.stdout.encoding == sys.stderr.encoding == 'utf-8'\n"
         "        print('分析 café stdout')\n"
-        "        print('分析 café stderr', file=sys.stderr)\n"
-        "unittest.main()\n",
+        "        print('分析 café stderr', file=sys.stderr)\n",
         encoding="utf-8",
         newline="\n",
     )
-    env = {**os.environ, "PYTHONUTF8": "0", "PYTHONIOENCODING": "cp1252:strict", "PYTHONDONTWRITEBYTECODE": "0"}
+    env = {
+        **os.environ,
+        "PYTHONUTF8": "0",
+        "PYTHONIOENCODING": "cp1252:strict",
+        "PYTHONDONTWRITEBYTECODE": "0",
+        "PYTEST_ADDOPTS": "-k unrelated_outer_selection",
+    }
     install_checker.run_consumer_suite(Path(sys.executable), [str(suite), "TestTransport"], cwd=tmp_path, env=env)
     output = capfd.readouterr()
     assert "RUN:" in output.out and "END:" in output.out
     assert "分析 café stdout" in output.out
     assert "分析 café stderr" in output.err
-    assert "test_utf8" in output.err and "Ran 1 test" in output.err and "OK" in output.err
+    assert "test_utf8" in output.out and "1 passed" in output.out
     assert not (tmp_path / "__pycache__").exists()
 
 
@@ -311,7 +328,7 @@ def test_changelog_only_runs_one_installed_generation_contract_per_artifact(
     assert {python.parent.parent.parent.name for python, _ in calls} == {"wheel", "sdist"}
     for _, args in calls:
         assert Path(args[0]).name == "public_publishing_consumer.py"
-        assert args[1:] == ["TestPublishingConsumer.test_installed_cli_generation_with_real_external_generator"]
+        assert args[1:] == ["TestPublishingConsumer::test_installed_cli_generation_with_real_external_generator"]
     output = capsys.readouterr().out.splitlines()
     for artifact in ("wheel", "sdist"):
         assert f"PASS: installed {artifact} changelog CLI with real git-cliff" in output

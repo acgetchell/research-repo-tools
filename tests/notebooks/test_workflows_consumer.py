@@ -4,8 +4,6 @@ import os
 from unittest.mock import patch
 
 from tests.fixtures import notebooks
-from tests.notebooks.public_workflows_consumer import TestLaunch as TestLaunch
-from tests.notebooks.public_workflows_consumer import TestReset as TestReset
 
 
 def test_git_fixture_isolates_repository_configuration_and_hooks(tmp_path, monkeypatch):

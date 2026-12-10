@@ -26,7 +26,7 @@ concurrency:
 
 jobs:
   runtime:
-    if: github.repository == '__OWNER__/__REPOSITORY__' && github.run_attempt == '1'
+    if: github.repository == '__OWNER__/__REPOSITORY__'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -73,7 +73,8 @@ jobs:
   fetch:
     needs: runtime
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    # Allow the staged file downloads to finish their bounded retries.
+    timeout-minutes: 210
     permissions:
       actions: read
       contents: write
@@ -91,10 +92,15 @@ jobs:
     steps:
       - run: __INSTALL_RUNTIME__
       - name: Retrieve exact independently selected draft assets
+        id: retrieve
         env:
           GH_TOKEN: ${{ github.token }}
         working-directory: ${{ runner.temp }}
         run: python -I -m research_repo_tools release workflow receive-benchmark --repository '__OWNER__/__REPOSITORY__' --directory "$RUNNER_TEMP/incoming-candidate"
+
+      - name: Confirm exhausted GitHub read retries
+        if: failure() && steps.retrieve.outcome == 'failure' && steps.retrieve.outputs.transient_read == 'true'
+        run: echo 'Retrieval stopped after transient GitHub reads exhausted their retries.'
 
       - name: Upload inert candidate input
         id: upload
@@ -146,13 +152,45 @@ jobs:
           merge-multiple: true
           digest-mismatch: error
 
-      - name: Prepare the declared Cargo toolchain for dependency verification
-        run: |
-          research-repo-tools toolchain sync --tool cargo
-          research-repo-tools release cargo-fetch
       - name: Verify original acquisition and full frozen acceptance
         env:
           GH_TOKEN: ${{ github.token }}
-        run: >-
-          python -I -B -m research_repo_tools toolchain run --tool cargo --
-          research-repo-tools release workflow check-benchmark --directory "$RUNNER_TEMP/incoming-candidate"
+        shell: bash
+        run: |
+          command=(python -I -B -m research_repo_tools)
+          shopt -s nullglob
+          crates=("$RUNNER_TEMP/incoming-candidate/"*.crate)
+          if (( ${#crates[@]} )); then
+            research-repo-tools toolchain sync --tool cargo
+            research-repo-tools release cargo-fetch
+            command+=(toolchain run --tool cargo -- research-repo-tools)
+          fi
+          "${command[@]}" release workflow check-benchmark --directory "$RUNNER_TEMP/incoming-candidate"
+
+  confirm-draft:
+    needs: [runtime, verify]
+    runs-on: ubuntu-24.04
+    # The draft, inventory and tag reads each have a separate retry budget.
+    timeout-minutes: 120
+    permissions:
+      actions: read
+      contents: write
+    env:
+      HANDOFF_PREFIX: release-runtime
+      HANDOFF_ATTEMPT: ${{ needs.runtime.outputs.attempt }}
+      HANDOFF_ID: ${{ needs.runtime.outputs.runtime-id }}
+      HANDOFF_DIGEST: ${{ needs.runtime.outputs.runtime-digest }}
+      RUNTIME_DIGEST: ${{ needs.runtime.outputs.runtime-policy }}
+      RUNTIME_UV: ${{ needs.runtime.outputs.runtime-uv }}
+    steps:
+      - run: __INSTALL_RUNTIME__
+      - name: Confirm live draft inventory
+        id: confirm
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: ${{ runner.temp }}
+        run: python -I -m research_repo_tools release workflow confirm-benchmark --repository '__OWNER__/__REPOSITORY__'
+
+      - name: Confirm exhausted GitHub read retries
+        if: failure() && steps.confirm.outcome == 'failure' && steps.confirm.outputs.transient_read == 'true'
+        run: echo 'Confirmation stopped after transient GitHub reads exhausted their retries.'

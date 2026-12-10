@@ -5,22 +5,21 @@ import errno
 import io
 import json
 import os
-import runpy
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
-import unittest
+import tomllib
 from pathlib import Path
-from typing import Any, cast, override
+from typing import Any, cast
 from unittest.mock import patch
 
-from research_repo_tools.cli import entrypoint, main
+import pytest
 
-_SUPPORT = Path(__file__).resolve().with_name("fixture_environment.py")
-if not _SUPPORT.is_file():
-    _SUPPORT = Path(__file__).resolve().parents[1] / "fixture_environment.py"
-git_environment = runpy.run_path(str(_SUPPORT))["git_environment"]
+from research_repo_tools.cli import entrypoint, main
+from research_repo_tools.config import load
+from tests.fixture_environment import git_environment
 
 
 def template(name: str) -> str:
@@ -30,7 +29,7 @@ def template(name: str) -> str:
     return output.getvalue()
 
 
-class TestCommandStreams(unittest.TestCase):
+class TestCommandStreams:
     def test_closed_output_pipe_exits_without_an_interpreter_traceback(self):
         with tempfile.TemporaryDirectory() as directory:
             reader, writer = os.pipe()
@@ -43,9 +42,9 @@ class TestCommandStreams(unittest.TestCase):
                     timeout=30,
                     check=False,
                 )
-            self.assertEqual(result.returncode, 1, result.stderr)
-            self.assertNotIn(b"Traceback", result.stderr)
-            self.assertNotIn(b"Exception ignored", result.stderr)
+            assert result.returncode == 1, result.stderr
+            assert b"Traceback" not in result.stderr
+            assert b"Exception ignored" not in result.stderr
 
     def test_failed_stdout_flush_cannot_override_the_process_exit_status(self):
         # Model the Windows runtime's EINVAL without changing the process stdout descriptor.
@@ -57,44 +56,67 @@ class TestCommandStreams(unittest.TestCase):
             patch("research_repo_tools.cli.main", return_value=0),
         ):
             output.flush.side_effect = OSError(errno.EINVAL, "output pipe closed")
-            self.assertEqual(entrypoint(), 1)
-            self.assertIn("output pipe closed", error.getvalue())
+            assert entrypoint() == 1
+            assert "output pipe closed" in error.getvalue()
             writer.write(b"pending output")
             writer.flush()
-            self.assertEqual(os.fstat(original.fileno()).st_size, 0)
+            assert os.fstat(original.fileno()).st_size == 0
 
-    def test_malformed_default_configuration_identifies_its_path_before_export(self):
+    def test_malformed_default_configuration_identifies_its_path_before_export(self, subtests):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             manifest = root / "pyproject.toml"
             manifest.mkdir()
-            for shape in ("directory", "invalid TOML"):
+            for shape in ("directory", "invalid TOML", "invalid UTF-8"):
                 if shape == "invalid TOML":
                     manifest.rmdir()
                     manifest.write_bytes(b"[broken")
-                with self.subTest(shape=shape), contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
-                    self.assertEqual(main(["--root", directory, "templates", "justfile", "--output", "justfile"]), 1)
-                    self.assertEqual(out.getvalue(), "")
-                    self.assertIn(str(manifest), err.getvalue())
-                    self.assertFalse((root / "justfile").exists())
+                elif shape == "invalid UTF-8":
+                    manifest.write_bytes(b"title='\xff'")
+                with subtests.test(shape=shape), contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+                    assert main(["--root", directory, "templates", "justfile", "--output", "justfile"]) == 1
+                    assert out.getvalue() == ""
+                    assert str(manifest) in err.getvalue()
+                    assert not (root / "justfile").exists()
 
-    def test_shortened_approval_flags_fail_before_dispatch(self):
+    def test_config_load_preserves_toml_error_location_and_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            manifest = Path(directory) / "pyproject.toml"
+            content = "title = 'café'\n[broken"
+            manifest.write_bytes(content.encode("utf-8"))
+            with pytest.raises(tomllib.TOMLDecodeError) as failure:
+                load(root=manifest.parent)
+            assert failure.value.doc == content
+            assert (failure.value.pos, failure.value.lineno, failure.value.colno) == (len(content), 2, 8)
+            assert str(manifest) in str(failure.value)
+
+    @pytest.mark.parametrize("run_id", ["abc", "0"])
+    def test_benchmark_recovery_rejects_invalid_run_ids_before_dispatch(self, run_id, capsys):
+        with patch("research_repo_tools.cli.run") as dispatch, pytest.raises(SystemExit) as raised:
+            main(["release", "workflow", "benchmarks", "v1.0.0", "--resume-fetch", run_id])
+        assert raised.value.code == 2
+        output = capsys.readouterr()
+        assert "expected a positive GitHub ID" in output.err
+        assert output.out == ""
+        dispatch.assert_not_called()
+
+    def test_shortened_approval_flags_fail_before_dispatch(self, subtests):
         for args in (
             ["release", "publish", "v1.0.0", "--app"],
             ["notebooks", "reset", "--ap"],
             ["toolchain", "clean", "--ap"],
         ):
             with (
-                self.subTest(args=args),
+                subtests.test(args=args),
                 patch("research_repo_tools.cli.run") as dispatch,
                 contextlib.redirect_stdout(io.StringIO()) as output,
                 contextlib.redirect_stderr(io.StringIO()) as error,
-                self.assertRaises(SystemExit) as raised,
+                pytest.raises(SystemExit) as raised,
             ):
                 main(args)
-            self.assertEqual(raised.exception.code, 2)
-            self.assertIn("usage:", error.getvalue())
-            self.assertEqual(output.getvalue(), "")
+            assert raised.value.code == 2
+            assert "usage:" in error.getvalue()
+            assert output.getvalue() == ""
             dispatch.assert_not_called()
 
     def test_json_stdout_uses_utf8_and_lf_independently_of_console_settings(self):
@@ -105,28 +127,32 @@ class TestCommandStreams(unittest.TestCase):
                 io.TextIOWrapper(io.BytesIO(), encoding="utf-16", newline="\r\n") as stream,
                 contextlib.redirect_stdout(stream),
             ):
-                self.assertEqual(main(["--root", directory, "notebooks", "inspect", "test.ipynb", "--json"]), 0)
+                assert main(["--root", directory, "notebooks", "inspect", "test.ipynb", "--json"]) == 0
                 stream.flush()
                 raw = stream.buffer.getvalue()
-            self.assertEqual(json.loads(raw.decode("utf-8"))["notebooks"][0]["cells"], [])
-            self.assertTrue(raw.endswith(b"\n"))
-            self.assertNotIn(b"\r", raw)
+            assert json.loads(raw.decode("utf-8"))["notebooks"][0]["cells"] == []
+            assert raw.endswith(b"\n")
+            assert b"\r" not in raw
 
-    def test_main_restores_stream_policies_after_help_parse_errors_and_handlers(self):
-        for arguments in (("--help",), ["--unknown"], ["templates", "justfile"], ["templates", "missing-template"]):
-            with (
-                self.subTest(arguments=arguments),
-                io.TextIOWrapper(io.BytesIO(), encoding="ascii", errors="strict", newline="\n") as output,
-                io.TextIOWrapper(io.BytesIO(), encoding="ascii", errors="replace", newline="\n") as error,
-                contextlib.redirect_stdout(output),
-                contextlib.redirect_stderr(error),
-            ):
-                try:
-                    main(arguments)
-                except SystemExit as exit_status:
-                    self.assertIn(exit_status.code, (0, 2))
-                self.assertEqual((output.encoding, output.errors), ("ascii", "strict"))
-                self.assertEqual((error.encoding, error.errors), ("ascii", "replace"))
+    @pytest.mark.parametrize(
+        ("arguments", "parser_exit"),
+        [(("--help",), 0), (("--unknown",), 2), (("templates", "justfile"), None), (("templates", "missing-template"), 2)],
+    )
+    def test_main_restores_stream_policies_after_help_parse_errors_and_handlers(self, tmp_path, arguments, parser_exit):
+        with (
+            io.TextIOWrapper(io.BytesIO(), encoding="ascii", errors="strict", newline="\n") as output,
+            io.TextIOWrapper(io.BytesIO(), encoding="ascii", errors="replace", newline="\n") as error,
+            contextlib.redirect_stdout(output),
+            contextlib.redirect_stderr(error),
+        ):
+            if parser_exit is None:
+                assert main(["--root", str(tmp_path), *arguments]) == 0
+            else:
+                with pytest.raises(SystemExit) as raised:
+                    main(["--root", str(tmp_path), *arguments])
+                assert raised.value.code == parser_exit
+            assert (output.encoding, output.errors) == ("ascii", "strict")
+            assert (error.encoding, error.errors) == ("ascii", "replace")
 
     def test_interruption_propagates_without_changing_caller_streams(self):
         with (
@@ -135,11 +161,11 @@ class TestCommandStreams(unittest.TestCase):
             contextlib.redirect_stdout(io.StringIO()) as output,
             contextlib.redirect_stderr(error),
         ):
-            with self.assertRaises(KeyboardInterrupt):
+            with pytest.raises(KeyboardInterrupt):
                 main(["templates", "justfile"])
-            self.assertEqual(error.errors, "strict")
-            self.assertEqual(error.buffer.getvalue(), b"")
-        self.assertEqual(output.getvalue(), "")
+            assert error.errors == "strict"
+            assert error.buffer.getvalue() == b""
+        assert output.getvalue() == ""
 
     def test_non_ascii_failure_remains_readable_on_a_restricted_stream(self):
         with (
@@ -147,23 +173,23 @@ class TestCommandStreams(unittest.TestCase):
             patch("research_repo_tools.cli.run", side_effect=OSError("cannot write café/測定")),
             contextlib.redirect_stderr(error),
         ):
-            self.assertEqual(main(["templates", "justfile"]), 1)
+            assert main(["templates", "justfile"]) == 1
             error.flush()
-            self.assertEqual(error.buffer.getvalue(), b"research-repo-tools: cannot write caf\\xe9/\\u6e2c\\u5b9a\n")
-            self.assertEqual(error.errors, "strict")
+            assert error.buffer.getvalue() == b"research-repo-tools: cannot write caf\\xe9/\\u6e2c\\u5b9a\n"
+            assert error.errors == "strict"
 
 
-class TestCoverage(unittest.TestCase):
+class TestCoverage:
     def test_unknown_xml_encoding_reports_the_filename_without_a_traceback(self):
         with tempfile.TemporaryDirectory() as directory:
             report = Path(directory) / "broken.xml"
             report.write_bytes(b'<?xml version="1.0" encoding="unknown-codec"?><coverage/>')
             with contextlib.redirect_stdout(io.StringIO()) as output, contextlib.redirect_stderr(io.StringIO()) as error:
-                self.assertEqual(main(["--root", directory, "coverage", "report", "--report", report.name]), 1)
-            self.assertEqual(output.getvalue(), "")
-            self.assertIn(report.name, error.getvalue())
-            self.assertIn("unknown-codec", error.getvalue())
-            self.assertNotIn("Traceback", error.getvalue())
+                assert main(["--root", directory, "coverage", "report", "--report", report.name]) == 1
+            assert output.getvalue() == ""
+            assert report.name in error.getvalue()
+            assert "unknown-codec" in error.getvalue()
+            assert "Traceback" not in error.getvalue()
 
     def test_prefix_starting_with_dash_survives_cli_forwarding(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -174,17 +200,17 @@ class TestCoverage(unittest.TestCase):
             output, error = io.StringIO(), io.StringIO()
             with contextlib.redirect_stdout(output), contextlib.redirect_stderr(error):
                 status = main(["--root", str(root), "coverage", "report", "--report", "coverage.xml", "--prefix=-generated"])
-            self.assertEqual(status, 0)
-            self.assertEqual(output.getvalue(), "100.00%  -generated/a.rs\n")
-            self.assertEqual(error.getvalue(), "")
-            self.assertEqual(report.read_bytes(), payload)
+            assert status == 0
+            assert output.getvalue() == "100.00%  -generated/a.rs\n"
+            assert error.getvalue() == ""
+            assert report.read_bytes() == payload
 
 
-class TestPythonPolicy(unittest.TestCase):
-    @override
-    def setUp(self) -> None:
+class TestPythonPolicy:
+    @pytest.fixture(autouse=True)
+    def prepare_python_policy(self, resources) -> None:
         self.temporary = tempfile.TemporaryDirectory(prefix="python validation ")
-        self.addCleanup(self.temporary.cleanup)
+        resources.callback(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
         self.policy = template("python-validation.toml") + '\n[tool.ruff.lint.per-file-ignores]\n"tests/semgrep/negative.py"=["ANN001", "ANN201"]\n'
         self.write("pyproject.toml", self.policy)
@@ -208,8 +234,8 @@ class TestPythonPolicy(unittest.TestCase):
             if command[1:3] == ["--no-pager", "ls-files"]:
                 # Model only Git's NUL inventory; execute the public file runner
                 # and the native checker, with their actual consumer config.
-                self.assertEqual(command[3:8], ["--cached", "--others", "--exclude-standard", "-z", "--"])
-                self.assertEqual(command[8:], ["*.py", "*.pyi"])
+                assert command[3:8] == ["--cached", "--others", "--exclude-standard", "-z", "--"]
+                assert command[8:] == ["*.py", "*.pyi"]
                 names = sorted(path.relative_to(self.root).as_posix() for path in self.root.rglob("*") if path.suffix in {".py", ".pyi"})
                 return subprocess.CompletedProcess(command, 0, b"".join(name.encode() + b"\0" for name in names), b"")
             self.commands.append(list(command))
@@ -224,48 +250,48 @@ class TestPythonPolicy(unittest.TestCase):
         with patch("subprocess.run", side_effect=inventory_or_native), contextlib.redirect_stderr(io.StringIO()):
             return main(["--root", str(self.root), "python", action])
 
-    def test_complete_inventory_and_precise_exceptions(self) -> None:
+    def test_complete_inventory_and_precise_exceptions(self, subtests) -> None:
         for tool in ("ruff", "ty"):
-            with self.subTest(tool=tool):
-                self.assertEqual(self.check(tool), 0, "\n".join(self.diagnostics))
-                self.assertIn("./tests/semgrep/negative.py", self.commands[-1])
-                self.assertIn("./tests/semgrep/typed.py", self.commands[-1])
-                self.assertIn("./support.py", self.commands[-1])
-                self.assertIn("./tests/test_consumer.py", self.commands[-1])
-                self.assertIn("./types.pyi", self.commands[-1])
-                self.assertNotIn("--select", self.commands[-1])
+            with subtests.test(tool=tool):
+                assert self.check(tool) == 0, "\n".join(self.diagnostics)
+                assert "./tests/semgrep/negative.py" in self.commands[-1]
+                assert "./tests/semgrep/typed.py" in self.commands[-1]
+                assert "./support.py" in self.commands[-1]
+                assert "./tests/test_consumer.py" in self.commands[-1]
+                assert "./types.pyi" in self.commands[-1]
+                assert "--select" not in self.commands[-1]
 
     def test_new_python_files_and_annotation_only_imports_fail(self) -> None:
         self.write("new area/added.py", "def added(value):\n    return value\n")
         self.write("tests/semgrep/imports.py", "from pathlib import Path\n\n\ndef name(path: Path) -> str:\n    return path.name\n")
         self.write("tests/semgrep/quoted.py", 'def double(value: "int") -> int:\n    return value * 2\n')
-        self.assertEqual(self.check("ruff"), 1)
+        assert self.check("ruff") == 1
         diagnostics = "\n".join(self.diagnostics)
         for code in ("ANN001", "ANN201", "TC003", "UP037"):
-            self.assertIn(code, diagnostics)
-        self.assertIn("./new area/added.py", self.commands[-1])
+            assert code in diagnostics
+        assert "./new area/added.py" in self.commands[-1]
 
     def test_exception_does_not_hide_other_rules_or_other_files(self) -> None:
         self.write("tests/semgrep/negative.py", "def missing_annotation(value):\n    return undefined_name\n")
         self.write("tests/semgrep/another.py", "def unannotated(value):\n    return value\n")
-        self.assertEqual(self.check("ruff"), 1)
+        assert self.check("ruff") == 1
         for code in ("F821", "ANN001", "ANN201"):
-            self.assertIn(code, "\n".join(self.diagnostics))
+            assert code in "\n".join(self.diagnostics)
 
     def test_type_suppression_does_not_hide_neighboring_errors(self) -> None:
         self.write("tests/semgrep/typed.py", 'count: int = "deliberate"  # ty: ignore[invalid-assignment]\nother: int = "unexpected"\n')
-        self.assertEqual(self.check("ty"), 1)
-        self.assertIn("invalid-assignment", "\n".join(self.diagnostics))
-        self.assertIn("unexpected", "\n".join(self.diagnostics))
+        assert self.check("ty") == 1
+        assert "invalid-assignment" in "\n".join(self.diagnostics)
+        assert "unexpected" in "\n".join(self.diagnostics)
 
-    def test_forced_directory_exclusions_cannot_drop_selected_fixtures(self) -> None:
+    def test_forced_directory_exclusions_cannot_drop_selected_fixtures(self, subtests) -> None:
         policy = self.policy.replace("[tool.ruff]\n", '[tool.ruff]\nforce-exclude=true\nexclude=["tests/semgrep/**"]\n')
         self.write("pyproject.toml", policy + '\n[tool.ty.src]\nexclude=["tests/semgrep/**"]\n')
         self.write("tests/semgrep/added.py", 'def added(value):\n    return value\n\n\ncount: int = "wrong"\n')
         for tool, rule in (("ruff", "ANN001"), ("ty", "invalid-assignment")):
-            with self.subTest(tool=tool):
-                self.assertEqual(self.check(tool), 1)
-                self.assertIn(rule, "\n".join(self.diagnostics))
+            with subtests.test(tool=tool):
+                assert self.check(tool) == 1
+                assert rule in "\n".join(self.diagnostics)
 
     def test_all_requested_missing_annotation_rules_are_active(self) -> None:
         self.write(
@@ -277,9 +303,9 @@ class TestPythonPolicy(unittest.TestCase):
             "    @staticmethod\n    def static():\n        return 1\n\n"
             "    @classmethod\n    def create(cls):\n        return cls()\n",
         )
-        self.assertEqual(self.check("ruff"), 1)
+        assert self.check("ruff") == 1
         for code in ("ANN001", "ANN002", "ANN003", "ANN201", "ANN202", "ANN204", "ANN205", "ANN206"):
-            self.assertIn(code, "\n".join(self.diagnostics))
+            assert code in "\n".join(self.diagnostics)
 
     def test_deferred_type_checking_import_needs_no_future_import(self) -> None:
         self.write(
@@ -287,63 +313,63 @@ class TestPythonPolicy(unittest.TestCase):
             "from typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    from pathlib import Path\n\n\ndef name(path: Path) -> str:\n    return path.name\n",
         )
         for tool in ("ruff", "ty"):
-            self.assertEqual(self.check(tool), 0, "\n".join(self.diagnostics))
+            assert self.check(tool) == 0, "\n".join(self.diagnostics)
 
     def test_native_fix_settings_cannot_modify_checked_source(self) -> None:
         self.write("ruff.toml", 'fix=true\nfix-only=true\nforce-exclude=true\nexclude=["*.py"]\n[lint]\nselect=["F401"]\n')
         self.write("café space.py", "import os\r\n\r\nvalue = 1\r\n")
         before = {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
-        self.assertEqual(self.check("check"), 1)
-        self.assertIn("F401", "\n".join(self.diagnostics))
-        self.assertEqual(self.check("typecheck"), 0)
-        self.assertEqual(before, {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()})
-        self.assertFalse((self.root / ".ruff_cache").exists())
-        self.assertEqual(self.check("fix"), 0)
-        self.assertEqual((self.root / "café space.py").read_bytes(), b"value = 1\r\n")
+        assert self.check("check") == 1
+        assert "F401" in "\n".join(self.diagnostics)
+        assert self.check("typecheck") == 0
+        assert before == {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
+        assert not (self.root / ".ruff_cache").exists()
+        assert self.check("fix") == 0
+        assert (self.root / "café space.py").read_bytes() == b"value = 1\r\n"
 
     def test_format_failure_stops_before_lint_and_strict_types(self) -> None:
         self.write("bad.py", "import os\nvalue=1\n")
         before = (self.root / "bad.py").read_bytes()
-        self.assertEqual(self.check(), 1)
-        self.assertEqual(len(self.commands), 1)
-        self.assertEqual(self.commands[0][1:3], ["format", "--check"])
-        self.assertNotIn("F401", "\n".join(self.diagnostics))
-        self.assertEqual((self.root / "bad.py").read_bytes(), before)
+        assert self.check() == 1
+        assert len(self.commands) == 1
+        assert self.commands[0][1:3] == ["format", "--check"]
+        assert "F401" not in "\n".join(self.diagnostics)
+        assert (self.root / "bad.py").read_bytes() == before
 
     def test_ty_warning_is_an_error_and_cannot_be_relaxed_by_consumer(self) -> None:
         self.write("warn.py", "import nonexistent_module\n")
         self.write("ty.toml", '[rules]\nimport-not-found="warn"\n')
-        self.assertEqual(self.check("typecheck"), 1)
-        self.assertIn("error[import-not-found]", "\n".join(self.diagnostics))
-        self.assertIn("--error", self.commands[-1])
-        self.assertIn("all", self.commands[-1])
+        assert self.check("typecheck") == 1
+        assert "error[import-not-found]" in "\n".join(self.diagnostics)
+        assert "--error" in self.commands[-1]
+        assert "all" in self.commands[-1]
 
     def test_nested_native_configuration_is_honored(self) -> None:
         self.write("nested/ruff.toml", '[lint]\nselect=["F401"]\n[format]\nquote-style="single"\n')
         self.write("nested/café space.py", 'print("double")\n')
-        self.assertEqual(self.check("check"), 1)
-        self.assertEqual(self.check("fix"), 0)
-        self.assertEqual((self.root / "nested/café space.py").read_bytes(), b"print('double')\n")
-        self.assertEqual(self.check("check"), 0)
+        assert self.check("check") == 1
+        assert self.check("fix") == 0
+        assert (self.root / "nested/café space.py").read_bytes() == b"print('double')\n"
+        assert self.check("check") == 0
 
     def test_packaged_gate_retains_fixture_validation(self) -> None:
         recipes = template("justfile")
         self.write("justfile", recipes)
         just = shutil.which("just")
-        self.assertIsNotNone(just)
+        assert just is not None
         result = subprocess.run([str(just), "--dry-run", "ci"], cwd=self.root, capture_output=True, text=True, check=True)
         for command in (
             "research-repo-tools python check",
             "semgrep check-fixtures",
             "zizmor check",
         ):
-            self.assertIn(command, result.stderr)
+            assert command in result.stderr
 
 
-@unittest.skipIf(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", "Git mutations disabled by agent policy")
-class TestGitDiscovery(unittest.TestCase):
-    def test_tracked_and_new_nonignored_python_files_are_selected(self) -> None:
-        self.enterContext(patch.dict(os.environ, git_environment(), clear=True))
+@pytest.mark.skipif(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", reason="Git mutations disabled by agent policy")
+class TestGitDiscovery:
+    def test_tracked_and_new_nonignored_python_files_are_selected(self, resources) -> None:
+        resources.enter_context(patch.dict(os.environ, git_environment(), clear=True))
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             subprocess.run(["git", "init", "--quiet"], cwd=root, check=True)
@@ -355,12 +381,12 @@ class TestGitDiscovery(unittest.TestCase):
             (root / "ignored.py").write_bytes(b"")
             output = io.StringIO()
             with contextlib.redirect_stdout(output):
-                self.assertEqual(main(["--root", directory, "files", "list", "--include", "*.py"]), 0)
-            self.assertEqual(output.getvalue().splitlines(), ["nested/new.py", "tracked.py"])
+                assert main(["--root", directory, "files", "list", "--include", "*.py"]) == 0
+            assert output.getvalue().splitlines() == ["nested/new.py", "tracked.py"]
 
 
-class TestSelectionPreflight(unittest.TestCase):
-    def test_release_test_receipts_are_separate_from_inputs_before_probes_or_checks(self):
+class TestSelectionPreflight:
+    def test_release_test_receipts_are_separate_from_inputs_before_probes_or_checks(self, subtests):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
             receipts = root / "target/rrt-release-tests"
@@ -375,7 +401,7 @@ class TestSelectionPreflight(unittest.TestCase):
                     path = receipts / f"{stage}.json"
                     peer = receipts / ("ordinary.json" if stage == "slow" else "slow.json")
                     for role in ("configuration", "existing input", "future glob", "unrelated file"):
-                        with self.subTest(stage=stage, role=role):
+                        with subtests.test(stage=stage, role=role):
                             inputs = ["source"]
                             configuration = root / "checks.toml"
                             if role == "configuration":
@@ -394,14 +420,12 @@ class TestSelectionPreflight(unittest.TestCase):
                             configuration.write_bytes(declaration)
                             before = path.read_bytes() if path.exists() else None
                             with contextlib.redirect_stderr(io.StringIO()) as error:
-                                self.assertEqual(
-                                    main(["--root", str(root), "validation", "release-tests", configuration.relative_to(root).as_posix(), "ordinary"]), 1
-                                )
-                            self.assertRegex(error.getvalue(), "duplicate target|inputs must exclude|contains unrelated data")
+                                assert main(["--root", str(root), "validation", "release-tests", configuration.relative_to(root).as_posix(), "ordinary"]) == 1
+                            assert re.search("duplicate target|inputs must exclude|contains unrelated data", error.getvalue()) is not None
                             run.assert_not_called()
-                            self.assertEqual(configuration.read_bytes(), declaration)
-                            self.assertEqual(path.read_bytes() if path.exists() else None, before)
-                            self.assertFalse(peer.exists())
+                            assert configuration.read_bytes() == declaration
+                            assert (path.read_bytes() if path.exists() else None) == before
+                            assert not peer.exists()
                             path.unlink(missing_ok=True)
 
     def test_malformed_prerequisites_preserve_the_previous_success_before_any_probe(self):
@@ -420,18 +444,18 @@ class TestSelectionPreflight(unittest.TestCase):
                 patch("research_repo_tools.performance_release.run_git_bytes", return_value=subprocess.CompletedProcess([], 0, b"", b"")),
                 patch("research_repo_tools.validation.resolve_revision", return_value="a" * 40),
             ):
-                self.assertEqual(main(args), 0)
+                assert main(args) == 0
                 receipt = root / "target/rrt-release-tests/ordinary.json"
                 passed = receipt.read_bytes()
                 settings.write_bytes(b"prerequisites=42\n" + declaration)
                 errors = io.StringIO()
                 with patch("research_repo_tools.validation.run_command") as run, contextlib.redirect_stderr(errors):
-                    self.assertEqual(main(args), 1)
+                    assert main(args) == 1
                 run.assert_not_called()
-                self.assertIn("prerequisites", errors.getvalue())
-                self.assertEqual(receipt.read_bytes(), passed)
+                assert "prerequisites" in errors.getvalue()
+                assert receipt.read_bytes() == passed
 
-    def test_release_tests_stop_before_slow_checks_when_the_tool_or_declaration_cannot_be_verified(self):
+    def test_release_tests_stop_before_slow_checks_when_the_tool_or_declaration_cannot_be_verified(self, subtests):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
             settings = root / "checks.toml"
@@ -454,7 +478,7 @@ class TestSelectionPreflight(unittest.TestCase):
                 (b"", b"version\n", "tool version probe returned no output"),
                 (b"1.0", b"version\nordinary\n", "correctness declaration changed during validation"),
             ):
-                with self.subTest(version=version):
+                with subtests.test(version=version):
                     (root / "version").write_bytes(version)
                     (root / "calls").write_bytes(b"")
                     with (
@@ -462,11 +486,11 @@ class TestSelectionPreflight(unittest.TestCase):
                         patch("research_repo_tools.validation.resolve_revision", return_value="a" * 40),
                         contextlib.redirect_stderr(io.StringIO()) as errors,
                     ):
-                        self.assertEqual(main(args), 1)
-                    self.assertIn(diagnostic, errors.getvalue())
-                    self.assertEqual((root / "calls").read_bytes(), calls)
+                        assert main(args) == 1
+                    assert diagnostic in errors.getvalue()
+                    assert (root / "calls").read_bytes() == calls
                     for stage in ("ordinary", "slow"):
-                        self.assertFalse((root / "target/rrt-release-tests" / f"{stage}.json").exists())
+                        assert not (root / "target/rrt-release-tests" / f"{stage}.json").exists()
 
     def test_release_test_cache_tracks_native_executability(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -490,18 +514,18 @@ class TestSelectionPreflight(unittest.TestCase):
                 patch("research_repo_tools.performance_release.run_git_bytes", return_value=subprocess.CompletedProcess([], 0, b"", b"")),
                 patch("research_repo_tools.validation.resolve_revision", return_value="a" * 40),
             ):
-                self.assertEqual(main(args), 0)
-                self.assertEqual(main(args), 0)
-                self.assertEqual((root / "calls").read_bytes(), b"checked\n")
+                assert main(args) == 0
+                assert main(args) == 0
+                assert (root / "calls").read_bytes() == b"checked\n"
                 runner.chmod(0o644)
                 if os.name == "nt":
-                    self.assertEqual(main(args), 0)
-                    self.assertEqual((root / "calls").read_bytes(), b"checked\n")
+                    assert main(args) == 0
+                    assert (root / "calls").read_bytes() == b"checked\n"
                 else:
-                    self.assertFalse(os.access(runner, os.X_OK))
-                    self.assertEqual(main(args), 1)
-                    self.assertEqual((root / "calls").read_bytes(), b"checked\nchecked\n")
-                    self.assertFalse((root / "target/rrt-release-tests/ordinary.json").exists())
+                    assert not os.access(runner, os.X_OK)
+                    assert main(args) == 1
+                    assert (root / "calls").read_bytes() == b"checked\nchecked\n"
+                    assert not (root / "target/rrt-release-tests/ordinary.json").exists()
 
     def test_cargo_package_retains_only_the_common_dry_run_bytes(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -512,14 +536,14 @@ class TestSelectionPreflight(unittest.TestCase):
             conflict = False
 
             def cargo(program, args, *, cwd, env: dict[str, str] | None = None, **_):
-                self.assertEqual((program, cwd), ("cargo", root))
+                assert (program, cwd) == ("cargo", root)
                 if args[0] == "metadata":
                     metadata = {"name": "example", "version": "1.0.0", "description": "Example", "keywords": [], "categories": []}
                     return subprocess.CompletedProcess(args, 0, json.dumps({"packages": [metadata]}), "")
-                self.assertEqual(args[:7], ["publish", "--locked", "--dry-run", "--registry", "crates-io", "--package", "example"])
+                assert args[:7] == ["publish", "--locked", "--dry-run", "--registry", "crates-io", "--package", "example"]
                 calls.append("--all-features" in args)
                 assert env is not None
-                self.assertEqual(env["CARGO_BUILD_BUILD_DIR"], args[args.index("--target-dir") + 1])
+                assert env["CARGO_BUILD_BUILD_DIR"] == args[args.index("--target-dir") + 1]
                 for part in ("tmp-crate", "tmp-registry"):
                     path = Path(env["CARGO_BUILD_BUILD_DIR"]) / "package" / part / name
                     path.parent.mkdir(parents=True)
@@ -528,21 +552,21 @@ class TestSelectionPreflight(unittest.TestCase):
 
             args = ["--root", str(root), "validation", "cargo-package", "--package", "example", "--output", "retained"]
             with patch.dict(os.environ, CARGO_BUILD_BUILD_DIR=str(root / "unrelated")), patch("research_repo_tools.validation.run_command", side_effect=cargo):
-                self.assertEqual(main(args), 0)
-                self.assertEqual(calls, [False, True])
-                self.assertEqual((output / name).read_bytes(), b"original")
+                assert main(args) == 0
+                assert calls == [False, True]
+                assert (output / name).read_bytes() == b"original"
                 conflict = True
                 with contextlib.redirect_stderr(io.StringIO()) as error:
-                    self.assertEqual(main(args), 1)
-                self.assertIn("inconsistent archive bytes", error.getvalue())
-                self.assertEqual((output / name).read_bytes(), b"original")
+                    assert main(args) == 1
+                assert "inconsistent archive bytes" in error.getvalue()
+                assert (output / name).read_bytes() == b"original"
 
     def test_empty_selection_cannot_hide_an_invalid_batch_timeout(self):
         with tempfile.TemporaryDirectory() as directory, patch("research_repo_tools.selection.select_files", return_value=()) as select:
             with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
-                self.assertEqual(main(["--root", directory, "files", "run", "--timeout", "nan", "--", "lint"]), 1)
-            self.assertIn("timeout", err.getvalue())
-            self.assertEqual(out.getvalue(), "")
+                assert main(["--root", directory, "files", "run", "--timeout", "nan", "--", "lint"]) == 1
+            assert "timeout" in err.getvalue()
+            assert out.getvalue() == ""
             select.assert_not_called()
 
     def test_one_shot_include_and_exclude_patterns_reach_selection(self) -> None:
@@ -555,19 +579,16 @@ class TestSelectionPreflight(unittest.TestCase):
             result = subprocess.CompletedProcess([], 0, b"keep.py\0skip.py\0", b"")
             with patch("research_repo_tools.selection.run_git_bytes", return_value=result) as git:
                 selected = select_files(root, include=iter(["*.py"]), exclude=iter(["skip.py"]))
-            self.assertEqual(git.call_args.args[0][-2:], ["--", "*.py"])
-            self.assertEqual(selected, ("keep.py",))
+            assert git.call_args.args[0][-2:] == ["--", "*.py"]
+            assert selected == ("keep.py",)
 
-    def test_batching_rejects_scalar_filenames_and_preserves_iterable_names(self) -> None:
+    def test_batching_rejects_scalar_filenames_and_preserves_iterable_names(self, subtests) -> None:
         from research_repo_tools.selection import argument_batches
 
         for value in ("file.py", "", b"file.py", b""):
-            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "file arguments"):
+            with subtests.test(value=value), pytest.raises(ValueError, match="file arguments"):
                 argument_batches(["lint"], cast(Any, value))
-        self.assertEqual(
-            argument_batches(iter(["lint"]), iter(("café file.py", "-option.py")), batch_size=1),
-            (("lint", "./café file.py"), ("lint", "./-option.py")),
-        )
+        assert argument_batches(iter(["lint"]), iter(("café file.py", "-option.py")), batch_size=1) == (("lint", "./café file.py"), ("lint", "./-option.py"))
 
     def test_alias_identity_changes_are_not_reused_between_public_cli_calls(self) -> None:
         with tempfile.TemporaryDirectory(prefix="selection café ") as directory:
@@ -595,21 +616,21 @@ class TestSelectionPreflight(unittest.TestCase):
                 return status, output.getvalue(), error.getvalue()
 
             with patch("subprocess.run", side_effect=inventory):
-                self.assertEqual(select(), (0, "first/data.py\nsecond/data.py\n", ""))
+                assert select() == (0, "first/data.py\nsecond/data.py\n", "")
                 with patch.object(Path, "stat", stat):
                     status, output, error = select()
-                    self.assertEqual(status, 1)
-                    self.assertEqual(output, "")
-                    self.assertIn("duplicate target", error)
-                self.assertEqual(select(), (0, "first/data.py\nsecond/data.py\n", ""))
-            self.assertEqual(before, {path: path.read_bytes() for path in root.rglob("*.py")})
+                    assert status == 1
+                    assert output == ""
+                    assert "duplicate target" in error
+                assert select() == (0, "first/data.py\nsecond/data.py\n", "")
+            assert before == {path: path.read_bytes() for path in root.rglob("*.py")}
 
 
-class TestOfflineAudit(unittest.TestCase):
+class TestOfflineAudit:
     def test_installed_cli_produces_sarif_and_propagates_native_findings(self) -> None:
         # Real pinned scanner, offline; this is not evidence of online audits.
         scanner = shutil.which("zizmor")
-        self.assertIsNotNone(scanner)
+        assert scanner is not None
         version = subprocess.run([str(scanner), "--version"], capture_output=True, text=True, check=True).stdout.split()[1]
         with tempfile.TemporaryDirectory(prefix="audit consumer ") as directory:
             root = Path(directory)
@@ -624,16 +645,12 @@ class TestOfflineAudit(unittest.TestCase):
             )
             command = [sys.executable, "-m", "research_repo_tools", "--root", directory, "zizmor", "check", "--offline"]
             plain = subprocess.run(command, capture_output=True, check=False)
-            self.assertNotEqual(plain.returncode, 0)
-            self.assertIn(b"template-injection", plain.stdout)
-            self.assertIn(b"offline audits only", plain.stderr)
+            assert plain.returncode != 0
+            assert b"template-injection" in plain.stdout
+            assert b"offline audits only" in plain.stderr
             sarif = subprocess.run([*command, "--format", "sarif"], capture_output=True, check=True)
             report = json.loads(sarif.stdout)
-            self.assertEqual(report["version"], "2.1.0")
-            self.assertTrue(report["runs"][0]["results"])
-            self.assertIn(b"offline audits only", sarif.stderr)
-            self.assertIn("required online", template("VALIDATING_WORKFLOWS.md"))
-
-
-if __name__ == "__main__":
-    unittest.main()
+            assert report["version"] == "2.1.0"
+            assert report["runs"][0]["results"]
+            assert b"offline audits only" in sarif.stderr
+            assert "required online" in template("VALIDATING_WORKFLOWS.md")

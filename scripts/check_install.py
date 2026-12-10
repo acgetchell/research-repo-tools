@@ -46,12 +46,21 @@ def run_isolated(python: Path, arguments: list[str], *, cwd: Path, env: dict[str
 
 
 def run_consumer_suite(python: Path, arguments: list[str], *, cwd: Path, env: dict[str, str]) -> None:
-    """Bound an entire unittest suite separately and retain live test progress."""
+    """Run the selected installed contracts with live pytest output and a per-suite timeout."""
     label = " ".join((Path(arguments[0]).name, *arguments[1:]))
     print(f"RUN: {cwd.name} {label} (timeout {CONSUMER_TIMEOUT}s)", flush=True)
+    suite, *cases = arguments
+    selected = [f"{suite}::{case}" for case in cases] or [suite]
     started = time.monotonic()
     try:
-        run_isolated(python, ["-u", *arguments, "-v"], cwd=cwd, env=env, timeout=CONSUMER_TIMEOUT, capture_output=False)
+        run_isolated(
+            python,
+            ["-u", "-m", "pytest", "--disable-plugin-autoload", "-p", "no:cacheprovider", "-vs", *selected],
+            cwd=cwd,
+            env={k: v for k, v in env.items() if not k.upper().startswith("PYTEST_")},
+            timeout=CONSUMER_TIMEOUT,
+            capture_output=False,
+        )
     finally:
         print(f"END: {cwd.name} {label} ({time.monotonic() - started:.2f}s)", flush=True)
 
@@ -271,7 +280,9 @@ def check_python_update(consumer: Path, artifact: Path, registry_wheel: Path, ve
     assert (manifest.read_bytes(), (consumer / "uv.lock").read_bytes()) == snapshot
 
 
-def check_semgrep_update(consumer: Path, artifact: Path, version: str, uv: str, env: dict[str, str], constraints: list[str]) -> None:
+def check_semgrep_update(
+    consumer: Path, artifact: Path, version: str, uv: str, env: dict[str, str], constraints: list[str], suite: Path, pytest_requirement: str
+) -> None:
     """Run the managed updater from a real prior scanner lock and scan with the installed artifact."""
     consumer.mkdir()
     uv_version = run([uv, "--version"], cwd=consumer, env=env).split()[1]
@@ -309,8 +320,7 @@ def check_semgrep_update(consumer: Path, artifact: Path, version: str, uv: str, 
     run([uv, "sync", "--locked", "--managed-python", "--group", "dev"], cwd=consumer, env=env)
     assert f"Semgrep {expected}" in run([*cli, "semgrep", "setup"], cwd=consumer, env=env)
     original_lock = lock.read_bytes()
-    suite = consumer / "public_native_semgrep_consumer.py"
-    suite.write_bytes((ROOT / "tests/semgrep/public_native_semgrep_consumer.py").read_bytes())
+    run([uv, "pip", "install", "--python", str(python), pytest_requirement], cwd=consumer, env=env)
     # Semgrep can delegate to pysemgrep by name. Keep that child in this
     # consumer's environment even when the checkout has a newer scanner.
     local_env = {**env, "PATH": str(scripts) + os.pathsep + env.get("PATH", "")}
@@ -350,7 +360,7 @@ def check_update_bootstrap(consumer: Path, uv: str, just: Path, env: dict[str, s
     assert "intentionally_missing_native_backend" in result.stderr, result.stderr
 
 
-def check_git_calibration(consumer: Path, sdist: Path, suite: Path, uv: str, python: Path, env: dict[str, str], version: str) -> None:
+def check_git_calibration(consumer: Path, sdist: Path, suite: Path, uv: str, python: Path, env: dict[str, str], version: str, pytest_requirement: str) -> None:
     """Install the tested source from an exact Git commit through uv's normal consumer path."""
     supplier = consumer / "git supplier"
     with tarfile.open(sdist) as archive:
@@ -398,9 +408,10 @@ def check_git_calibration(consumer: Path, sdist: Path, suite: Path, uv: str, pyt
         cwd=project,
         env=env,
     )
+    run([uv, "pip", "install", "--python", str(installed), pytest_requirement], cwd=project, env=env)
     run_consumer_suite(
         installed,
-        [str(suite), "TestCalibration.test_trials_resume_and_offline_report"],
+        [str(suite), "TestCalibration::test_trials_resume_and_offline_report"],
         cwd=project,
         env=env | {"RRT_TEST_CALIBRATION_PROJECT": str(project), "RRT_TEST_CALIBRATION_COMMIT": commit},
     )
@@ -413,6 +424,7 @@ def check(dist: Path, *, changelog_only: bool = False) -> None:
     metadata = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     version = metadata["project"]["version"]
     expected_just = next(item.removeprefix("rust-just==") for item in metadata["project"]["dependencies"] if item.startswith("rust-just=="))
+    pytest_requirement = next(item for item in metadata["project"]["optional-dependencies"]["python-tools"] if item.startswith("pytest=="))
     validation_checkers = [next(item for item in metadata["dependency-groups"]["dev"] if isinstance(item, str) and item.startswith("zizmor=="))]
     wheel = dist / f"research_repo_tools-{version}-py3-none-any.whl"
     sdist = dist / f"research_repo_tools-{version}.tar.gz"
@@ -474,7 +486,9 @@ def check(dist: Path, *, changelog_only: bool = False) -> None:
             # Only the copied test tree is available to standalone fixture imports.
             tests = consumer / "consumer suites" / "tests"
             tests.mkdir(parents=True)
-            for support_file in ("__init__.py", "fixture_environment.py"):
+            # A single selected module must still discover the shared tests/conftest.py.
+            (tests.parent / "pytest.ini").write_bytes(b"[pytest]\ncollect_imported_tests = false\nverbosity_subtests = 0\n")
+            for support_file in ("__init__.py", "conftest.py", "fixture_environment.py"):
                 shutil.copyfile(ROOT / "tests" / support_file, tests / support_file)
             shutil.copytree(ROOT / "tests/fixtures", tests / "fixtures", ignore=shutil.ignore_patterns("__pycache__"))
             shutil.copyfile(ROOT / "rust-toolchain.toml", tests.parent / "rust-toolchain.toml")
@@ -492,27 +506,29 @@ def check(dist: Path, *, changelog_only: bool = False) -> None:
                 target.write_bytes(source.read_bytes())
                 return target
 
+            if not changelog_only:
+                smoke = consumer / "import smoke"
+                smoke.mkdir()
+                run_isolated(python, ["-c", BASE_SMOKE, str(ROOT)], cwd=smoke, env=local_env)
+            run([uv, "pip", "install", "--python", str(python), pytest_requirement], cwd=consumer, env=env)
             if changelog_only:
                 publishing_suite = copy_suite("releases/public_publishing_consumer.py")
                 run_consumer_suite(
                     python,
-                    [str(publishing_suite), "TestPublishingConsumer.test_installed_cli_generation_with_real_external_generator"],
+                    [str(publishing_suite), "TestPublishingConsumer::test_installed_cli_generation_with_real_external_generator"],
                     cwd=consumer,
                     env=local_env,
                 )
                 print(f"PASS: installed {name} changelog CLI with real git-cliff")
                 return
-            smoke = consumer / "import smoke"
-            smoke.mkdir()
-            run_isolated(python, ["-c", BASE_SMOKE, str(ROOT)], cwd=smoke, env=local_env)
             if artifact == sdist and env.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") != "1":
-                check_git_calibration(consumer, sdist, copy_suite("performance/public_calibration_consumer.py"), uv, python, env, version)
+                check_git_calibration(consumer, sdist, copy_suite("performance/public_calibration_consumer.py"), uv, python, env, version, pytest_requirement)
             import_suite = copy_suite("validation/public_import_consumer.py")
             run_consumer_suite(python, [str(import_suite)], cwd=consumer, env=local_env)
             notebook_suite = copy_suite("notebooks/public_notebook_consumer.py")
             run_consumer_suite(python, [str(notebook_suite), *NOTEBOOK_BASE_TESTS], cwd=consumer, env=local_env)
             # Run the same consumer suite against each installed artifact, using
-            # only documented imports and no source checkout or pytest dependency.
+            # the copied test tree and the package installed in this consumer.
             shutil.copytree(ROOT / "tests/dependencies/fixtures", tests / "dependencies/fixtures")
             for suite in (
                 "notebooks/public_workflows_consumer.py",
@@ -574,7 +590,16 @@ def check(dist: Path, *, changelog_only: bool = False) -> None:
                 cwd=consumer,
                 env=local_env,
             )
-            check_semgrep_update(consumer / "scanner consumer", artifact, version, uv, env, json.loads(installed_constraints))
+            check_semgrep_update(
+                consumer / "scanner consumer",
+                artifact,
+                version,
+                uv,
+                env,
+                json.loads(installed_constraints),
+                copy_suite("semgrep/public_native_semgrep_consumer.py"),
+                pytest_requirement,
+            )
             for suite in (
                 "toolchain/public_toolchain_consumer.py",
                 "toolchain/public_selected_tools_consumer.py",
@@ -739,7 +764,7 @@ def check(dist: Path, *, changelog_only: bool = False) -> None:
                 python,
                 [
                     str(copy_suite("dependencies/public_builds_consumer.py")),
-                    "TestSourceBuilds.test_two_python_projects_use_independent_locks_environments_and_receipts",
+                    "TestSourceBuilds::test_two_python_projects_use_independent_locks_environments_and_receipts",
                 ],
                 cwd=consumer,
                 env=local_env | {"RRT_TEST_NESTED_PYTHON_STORE": str(update_consumer / "managed Python")},

@@ -149,7 +149,9 @@ def _event_run(policy: PublishedEventPolicy, target: ReleaseTarget, workflow_id:
     return repository_id
 
 
-def _failed_event(policy: PublishedEventPolicy, target: ReleaseTarget, identifier: int, read: Callable[[str], Any]) -> tuple[_RecoveredEvent, int]:
+def _failed_event(
+    policy: PublishedEventPolicy, target: ReleaseTarget, identifier: int, read: Callable[[str], Any]
+) -> tuple[_RecoveredEvent, int, dict[str, object] | None]:
     """Bind the failed first attempt to its release even after a completed rerun."""
     identifier = _integer(identifier, "original published run ID")
     blob, workflow_id = _event_workflow(policy, target, read, recovery=True)
@@ -169,22 +171,42 @@ def _failed_event(policy: PublishedEventPolicy, target: ReleaseTarget, identifie
     if not {validate, retain} <= set(steps):
         raise ValueError("recovery requires the published verification and receipt retention gates")
     jobs = read_pages(read, f"actions/runs/{identifier}/attempts/1/jobs", "jobs")
+    matching_jobs = [item for item in jobs if item.get("name") == job]
+    if len(matching_jobs) != 1 or not isinstance(job_steps := matching_jobs[0].get("steps"), list) or any(not isinstance(s, dict) for s in job_steps):
+        raise ValueError("missing or ambiguous original published verification steps")
+    # The two positive histories differ in exactly where the job stopped.
+    verified = any(step.get("name") == validate and step.get("conclusion") == "success" for step in job_steps)
     required = _validate_jobs(
         policy.validation.required_steps,
         policy.validation.runner_labels,
         original,
         jobs,
-        recovery="Inspect the original published event; only a setup failure before verification is recoverable.",
+        recovery="Inspect the original published event; require a setup failure or a failed upload after successful verification.",
         job_conclusions={job: "failure"},
-        step_conclusions={(job, validate): "skipped", (job, retain): "skipped"},
+        step_conclusions={(job, validate): "success" if verified else "skipped", (job, retain): "failure" if verified else "skipped"},
     )
-    job_steps = next(item["steps"] for item in jobs if item["name"] == job)
     verify_index = next(index for index, step in enumerate(job_steps) if step.get("name") == validate)
-    if not any(step.get("status") == "completed" and step.get("conclusion") == "failure" for step in job_steps[:verify_index]):
+    retain_index = next(index for index, step in enumerate(job_steps) if step.get("name") == retain)
+    if retain_index <= verify_index:
+        raise ValueError("receipt retention must follow the published verification step")
+    if verified:
+        others = [step for step in job_steps if step.get("name") != retain] + [item for item in jobs if item.get("name") != job]
+        if any(item.get("status") != "completed" or item.get("conclusion") not in ("success", "skipped") for item in others):
+            raise ValueError("published receipt retention must be the only failed step")
+    elif not any(step.get("status") == "completed" and step.get("conclusion") == "failure" for step in job_steps[:verify_index]):
         raise ValueError("missing failed setup step before published verification")
-    artifacts = read_pages(read, f"actions/runs/{identifier}/artifacts", "artifacts")
-    if any(item.get("name") == f"{policy.artifact_prefix}-{identifier}-1" for item in artifacts):
+    name = f"{policy.artifact_prefix}-{identifier}-1"
+    matches = [item for item in read_pages(read, f"actions/runs/{identifier}/artifacts", "artifacts") if item.get("name") == name]
+    if len(matches) > 1 or (matches and not verified):
         raise ValueError("original receipt artifact conflicts with recovery")
+    artifact = None
+    receipt = None
+    if matches:
+        artifact = artifact_identity(matches[0], original, name, max_bytes=_RECEIPT_LIMIT)
+        detail = artifact_identity(read(f"actions/artifacts/{artifact['id']}"), original, name, max_bytes=_RECEIPT_LIMIT)
+        if detail != artifact:
+            raise ValueError("original receipt changed during retention recovery")
+        receipt = _read_event_receipt(policy, target, identifier, 1, artifact)
     latest = _object(read(f"actions/runs/{identifier}"), "current published event")
     if _event_run(policy, target, workflow_id, latest, identifier, attempt) != repo_id or latest.get("conclusion") != current.get("conclusion"):
         raise ValueError("published event changed during recovery")
@@ -199,10 +221,14 @@ def _failed_event(policy: PublishedEventPolicy, target: ReleaseTarget, identifie
         "jobs": required,
         "steps": job_steps,
     }
-    return _RecoveredEvent(identifier, 1, sha256(deterministic_json(record))), attempt
+    if artifact is not None:
+        record["receipt_artifact"] = artifact
+    return _RecoveredEvent(identifier, 1, sha256(deterministic_json(record))), attempt, receipt
 
 
-def _recheck_recovery(policy: PublishedEventPolicy, target: ReleaseTarget, selected: _RecoveredEvent, read: Callable[[str], Any]) -> Callable[[], None]:
+def _recheck_recovery(
+    policy: PublishedEventPolicy, target: ReleaseTarget, selected: _RecoveredEvent, read: Callable[[str], Any]
+) -> tuple[dict[str, object] | None, Callable[[], None]]:
     snapshot = _failed_event(policy, target, selected.run, read)
     if snapshot[0] != selected:
         raise ValueError("reconstructed published event differs from the original provider records")
@@ -211,7 +237,7 @@ def _recheck_recovery(policy: PublishedEventPolicy, target: ReleaseTarget, selec
         if _failed_event(policy, target, selected.run, read) != snapshot:
             raise ValueError("published event identity changed during recovery")
 
-    return recheck
+    return snapshot[2], recheck
 
 
 def _event_snapshot(
@@ -248,26 +274,32 @@ def _receive_event(
     policy: PublishedEventPolicy, target: ReleaseTarget, selection: PublishedEventSelection, read: Callable[[str], Any]
 ) -> tuple[dict[str, object], Callable[[], None]]:
     snapshot = _event_snapshot(policy, target, selection, read)
-    with tempfile.TemporaryDirectory(prefix="published-event-") as directory:
-        destination = Path(directory) / "receipt"
-        download_artifact(target.repository, snapshot[-1], destination, (policy.receipt_member,), max_bytes=_RECEIPT_LIMIT)
-        receipt = _object(parse_release_json((destination / policy.receipt_member).read_bytes()), "published event receipt")
-    expected = {
-        "repository": target.repository,
-        "tag": target.tag,
-        "commit": target.commit,
-        "release_id": target.release_id,
-        "run": str(selection.run),
-        "attempt": str(selection.attempt),
-    }
-    if any(type(receipt.get(key)) is not type(value) or receipt[key] != value for key, value in expected.items()):
-        raise ValueError("published event receipt does not identify the independently selected release")
+    receipt = _read_event_receipt(policy, target, selection.run, selection.attempt, snapshot[-1])
 
     def recheck() -> None:
         if _event_snapshot(policy, target, selection, read) != snapshot:
             raise ValueError("published event identity changed during verification")
 
     return receipt, recheck
+
+
+def _read_event_receipt(policy: PublishedEventPolicy, target: ReleaseTarget, run: int, attempt: int, artifact: dict[str, Any]) -> dict[str, object]:
+    with tempfile.TemporaryDirectory(prefix="published-event-") as directory:
+        destination = Path(directory) / "receipt"
+        download_artifact(target.repository, artifact, destination, (policy.receipt_member,), max_bytes=_RECEIPT_LIMIT)
+        receipt = _object(parse_release_json((destination / policy.receipt_member).read_bytes()), "published event receipt")
+    expected = {
+        "repository": target.repository,
+        "tag": target.tag,
+        "commit": target.commit,
+        "release_id": target.release_id,
+        "run": str(run),
+        "attempt": str(attempt),
+    }
+    if any(type(receipt.get(key)) is not type(value) or receipt[key] != value for key, value in expected.items()):
+        raise ValueError("published event receipt does not identify the independently selected release")
+
+    return receipt
 
 
 def _event_selection(proof: Mapping[str, object]) -> PublishedEventSelection | _RecoveredEvent:
@@ -345,7 +377,7 @@ def _verify_published_candidate(
     release = verify_published_inventory(config.root, target, transfer, transfer_sha256=transfer_sha256)
     receipt = None
     if isinstance(selection, _RecoveredEvent):
-        recheck_event = _recheck_recovery(event_policy, target, selection, read)
+        receipt, recheck_event = _recheck_recovery(event_policy, target, selection, read)
     else:
         receipt, recheck_event = _receive_event(event_policy, target, selection, read)
     crate = f"{package}-{target.tag.removeprefix('v')}.crate"

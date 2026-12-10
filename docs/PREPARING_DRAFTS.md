@@ -289,10 +289,9 @@ fetch job uses contents write to read the mutable draft by ID and authenticates
 the complete transfer on both sides of the download. The verify job has contents, checks and Actions read. At the exact tag
 commit it checks the retained acquisition and archive against the frozen
 acceptance and compares the staged crate to the independently signed CI bytes.
-The verifier reports elapsed time. If the original hosted retrieval or
-verification fails, preserve the staged transfer, acquisition and run ID for
-manual reconciliation. Review and publication require successful verification
-in that original attempt. `--recover-run` restores a lost dispatch response.
+The checkout-free `confirm-draft` job then checks the live draft and asset IDs, sizes, digests and upload states against the original transfer.
+Review and publication require both jobs to succeed on the same attempt. Keep the staged transfer, acquisition and run ID for recovery.
+[Workflow adoption and recovery](REUSING_BENCHMARKS.md#adopt-the-v037-staged-benchmark-workflow)
 
 The Cargo publisher separately packages the exact checkout on the pre-approval
 runner with `cargo publish --dry-run`. On the protected runner it repeats

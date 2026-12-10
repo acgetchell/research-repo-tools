@@ -6,7 +6,6 @@ import io
 import json
 import os
 import shlex
-import subprocess
 from pathlib import Path
 
 import pytest
@@ -16,15 +15,13 @@ from research_repo_tools import cli, release_interfaces, release_validation
 from research_repo_tools.changelog import template
 from research_repo_tools.release_assets import ReleaseTarget, parse_release_target
 from research_repo_tools.release_receipts import TagSource, retrieve_draft_receipt
-from tests.fixture_environment import workflow_bash
 from tests.fixtures.receipts import Provider
 from tests.fixtures.release_evidence import COMMIT, AuthenticatedDraft
-from tests.releases.public_evidence_consumer import TestDraftWorkflowShell as TestDraftWorkflowShell
 
 SHA = "a" * 40
 
 
-def test_benchmark_dispatch_retains_the_original_receipt_before_bootstrap(tmp_path):
+def test_benchmark_dispatch_retains_the_original_receipt_before_bootstrap(tmp_path, run_workflow_step):
     jobs = yaml.safe_load(template("release-benchmarks.yml", owner="example", repository="package"))["jobs"]
     record, retain, checkout = jobs["runtime"]["steps"][:3]
     assert '"$GITHUB_EVENT_PATH"' in record["run"]
@@ -32,18 +29,29 @@ def test_benchmark_dispatch_retains_the_original_receipt_before_bootstrap(tmp_pa
     assert retain["with"]["name"] == "benchmark-dispatch-${{ github.run_id }}-${{ github.run_attempt }}"
     assert retain["with"]["path"] == "${{ runner.temp }}/benchmark-dispatch.json"
     assert checkout["uses"].startswith("actions/checkout@")
+    assert "run_attempt" not in jobs["runtime"]["if"]
+    retrieve = next(step for step in jobs["fetch"]["steps"] if step.get("id") == "retrieve")
+    assert "release workflow receive-benchmark" in retrieve["run"]
+    marker = next(step for step in jobs["fetch"]["steps"] if step.get("name") == "Confirm exhausted GitHub read retries")
+    assert marker["if"] == "failure() && steps.retrieve.outcome == 'failure' && steps.retrieve.outputs.transient_read == 'true'"
     assert jobs["fetch"]["permissions"] == {"actions": "read", "contents": "write"}
     assert all("checkout@" not in step.get("uses", "") for step in jobs["fetch"]["steps"])
     assert all(permission == "read" for permission in jobs["verify"]["permissions"].values())
-    bash = workflow_bash()
+    confirm = jobs["confirm-draft"]
+    assert set(confirm["needs"]) == {"runtime", "verify"}
+    assert confirm["permissions"] == jobs["fetch"]["permissions"]
+    assert confirm["env"] == jobs["fetch"]["env"]
+    assert all("checkout@" not in step.get("uses", "") for step in confirm["steps"])
+    confirmation = next(step for step in confirm["steps"] if step.get("id") == "confirm")
+    assert confirmation["name"] == "Confirm live draft inventory"
+    assert "release workflow confirm-benchmark --repository 'example/package'" in confirmation["run"]
+    assert next(step["if"] for step in confirm["steps"] if step.get("name") == marker["name"]) == marker["if"].replace("retrieve", "confirm")
     inputs = {"tag": "v1.2.3", "transfer": "original", "digest": "a" * 64}
     (tmp_path / "event.json").write_bytes(json.dumps({"inputs": inputs}).encode())
     env = dict(os.environ, RELEASE_TAG=inputs["tag"], GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="1", GITHUB_EVENT_PATH="event.json", RUNNER_TEMP=".")
     receipt = tmp_path / "benchmark-dispatch.json"
     for workflow_ref in ("refs/heads/main", "refs/tags/v1.2.3"):
-        result = subprocess.run(
-            [bash, "-eu"], input=record["run"].encode(), cwd=tmp_path, env=env | {"GITHUB_REF": workflow_ref}, capture_output=True, timeout=30
-        )
+        result = run_workflow_step(record["run"], cwd=tmp_path, env=env | {"GITHUB_REF": workflow_ref}, timeout=30)
         if workflow_ref == "refs/heads/main":
             assert result.returncode != 0 and b"Select the release tag" in result.stderr
             assert not receipt.exists()

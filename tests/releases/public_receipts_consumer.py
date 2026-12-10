@@ -5,16 +5,12 @@ import copy
 import hashlib
 import io
 import json
-import sys
 import tempfile
-import unittest
 from dataclasses import replace
 from pathlib import Path
-from typing import override
 from unittest.mock import patch
 
-if __package__ in (None, ""):
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+import pytest
 
 from research_repo_tools import cli
 from research_repo_tools.published_event import PublishedEventPolicy, PublishedEventSelection, verify_published_event
@@ -25,9 +21,9 @@ from tests.fixtures import directory_alias
 from tests.fixtures.receipts import COMMIT, POLICY, SOURCE, Provider
 
 
-class TestDraftReceipts(unittest.TestCase):
-    @override
-    def setUp(self):
+class TestDraftReceipts:
+    @pytest.fixture(autouse=True)
+    def prepare_draft_receipts(self):
         self.provider = Provider()
 
     def retrieve(self, *, selection=DiscoverOriginal(), policy=POLICY):
@@ -37,18 +33,18 @@ class TestDraftReceipts(unittest.TestCase):
     def test_original_dotted_tag_annotated_source_and_frozen_retry(self):
         self.provider.annotated = True
         result = self.retrieve()
-        self.assertEqual(result.target, self.provider.target)
+        assert result.target == self.provider.target
         record = json.loads(result.selection)
-        self.assertEqual((record["run"]["id"], record["run"]["run_attempt"], record["artifact"]["id"]), (101, 1, 201))
-        self.assertEqual(record["source"], {"ref": SOURCE.ref, "commit": COMMIT})
-        self.assertEqual(record["target_sha256"], hashlib.sha256(result.target_bytes).hexdigest())
-        self.assertEqual(record["receipt_sha256"], hashlib.sha256(result.receipt_bytes).hexdigest())
-        self.assertIn(f"git/tags/{'d' * 40}", self.provider.calls)
+        assert (record["run"]["id"], record["run"]["run_attempt"], record["artifact"]["id"]) == (101, 1, 201)
+        assert record["source"] == {"ref": SOURCE.ref, "commit": COMMIT}
+        assert record["target_sha256"] == hashlib.sha256(result.target_bytes).hexdigest()
+        assert record["receipt_sha256"] == hashlib.sha256(result.receipt_bytes).hexdigest()
+        assert f"git/tags/{'d' * 40}" in self.provider.calls
         self.provider.calls.clear()
         # A new run does not replace the frozen run, even if discovery would fail.
         self.provider.history = [dict(self.provider.run, id=102)]
-        self.assertEqual(self.retrieve(selection=FrozenReceipt(result.selection)), result)
-        self.assertFalse(any("/runs?" in call or "/artifacts?" in call for call in self.provider.calls))
+        assert self.retrieve(selection=FrozenReceipt(result.selection)) == result
+        assert not any("/runs?" in call or "/artifacts?" in call for call in self.provider.calls)
 
     def published(self):
         policy = PublishedEventPolicy(
@@ -65,12 +61,12 @@ class TestDraftReceipts(unittest.TestCase):
         selection = PublishedEventSelection(101, 1, 201, provider.artifact["digest"])
         return provider, policy, selection, receipt
 
-    def test_published_event_confirms_the_original_artifact_and_hosted_steps(self):
+    def test_published_event_confirms_the_original_artifact_and_hosted_steps(self, resources, subtests):
         provider, policy, selection, receipt = self.published()
-        self.enterContext(patch("research_repo_tools.release_validation.subprocess.run", side_effect=provider.execute))
-        self.assertEqual(verify_published_event(policy, provider.target, selection, provider.read), receipt)
+        resources.enter_context(patch("research_repo_tools.release_validation.subprocess.run", side_effect=provider.execute))
+        assert verify_published_event(policy, provider.target, selection, provider.read) == receipt
         for field, change in (("workflow_id", 17), ("event", "workflow_dispatch"), ("run_attempt", 2), ("display_title", POLICY.workflow_name)):
-            with self.subTest(field=field), patch.dict(provider.run, {field: change}), self.assertRaisesRegex(ValueError, "published event run"):
+            with subtests.test(field=field), patch.dict(provider.run, {field: change}), pytest.raises(ValueError, match="published event run"):
                 verify_published_event(policy, provider.target, selection, provider.read)
         failures = [
             (provider.workflow, {"name": "Other publisher"}, "workflow identity"),
@@ -81,16 +77,16 @@ class TestDraftReceipts(unittest.TestCase):
             (provider.jobs[1], {"steps": []}, "required step"),
         ]
         for record, change, diagnostic in failures:
-            with self.subTest(change=change), patch.dict(record, change), self.assertRaisesRegex(ValueError, diagnostic):
+            with subtests.test(change=change), patch.dict(record, change), pytest.raises(ValueError, match=diagnostic):
                 verify_published_event(policy, provider.target, selection, provider.read)
         provider.workflow_text = b"on: {release: {types: [edited, published]}}\n"
-        with self.assertRaisesRegex(ValueError, "published release event"):
+        with pytest.raises(ValueError, match="published release event"):
             verify_published_event(policy, provider.target, selection, provider.read)
-        self.assertEqual(len(provider.downloads), 1)
-        with self.assertRaisesRegex(ValueError, "original release event attempt"):
+        assert len(provider.downloads) == 1
+        with pytest.raises(ValueError, match="original release event attempt"):
             replace(selection, attempt=2)
 
-    def test_published_event_rechecks_provider_identity_after_receipt_download(self):
+    def test_published_event_rechecks_provider_identity_after_receipt_download(self, subtests):
         for source in ("workflow", "rerun", "job", "receipt", "digest"):
             provider, policy, selection, receipt = self.published()
             if source == "workflow":
@@ -110,9 +106,9 @@ class TestDraftReceipts(unittest.TestCase):
                 provider.retain({"published-release.json": json.dumps(dict(receipt, release_id=True)).encode()})
                 selection = replace(selection, digest=provider.artifact["digest"])
             with (
-                self.subTest(source=source),
+                subtests.test(source=source),
                 patch("research_repo_tools.release_validation.subprocess.run", side_effect=provider.execute),
-                self.assertRaises(ValueError),
+                pytest.raises(ValueError),
             ):
                 verify_published_event(policy, provider.target, selection, provider.read)
 
@@ -127,34 +123,34 @@ class TestDraftReceipts(unittest.TestCase):
 
         with (
             patch("research_repo_tools.release_validation.subprocess.run", side_effect=provider.execute),
-            self.assertRaisesRegex(ValueError, "published event run"),
+            pytest.raises(ValueError, match="published event run"),
         ):
             verify_published_event(policy, provider.target, selection, read)
-        self.assertEqual(len(provider.downloads), 1)
+        assert len(provider.downloads) == 1
 
-    def test_branch_tag_collisions_require_source_workflow_with_tag_only_push(self):
+    def test_branch_tag_collisions_require_source_workflow_with_tag_only_push(self, subtests):
         for trigger in ("on: push", "on: [push]", "on: {push: {}}", 'on: {push: {branches: ["v1.2.3"]}}', 'on: {push: {tags: ["v*"], branches: ["*"]}}'):
-            with self.subTest(trigger=trigger):
+            with subtests.test(trigger=trigger):
                 self.provider = Provider()
                 self.provider.workflow_text = (trigger + "\njobs: {}\n").encode()
-                with self.assertRaises(ValueError):
+                with pytest.raises(ValueError):
                     self.retrieve()
-                self.assertEqual(self.provider.downloads, [])
+                assert self.provider.downloads == []
 
-    def test_source_workflow_rejects_duplicate_keys_merges_and_recursive_aliases(self):
+    def test_source_workflow_rejects_duplicate_keys_merges_and_recursive_aliases(self, subtests):
         for text in (
             'on: {push: {tags: ["v*"]}}\non: push\n',
             'on: {push: {tags: ["v*"], tags: ["*"]}}\n',
             'on: {push: {<<: {tags: ["v*"]}}}\n',
             "on: &loop {push: *loop}\n",
         ):
-            with self.subTest(text=text):
+            with subtests.test(text=text):
                 self.provider.workflow_text = text.encode()
-                with self.assertRaises(ValueError):
+                with pytest.raises(ValueError):
                     self.retrieve()
-        self.assertEqual(self.provider.downloads, [])
+        assert self.provider.downloads == []
 
-    def test_run_identity_rejections_precede_download(self):
+    def test_run_identity_rejections_precede_download(self, subtests):
         for field, value in (
             ("id", 102),
             ("id", True),
@@ -175,38 +171,38 @@ class TestDraftReceipts(unittest.TestCase):
             ("head_repository", {"id": 5, "full_name": POLICY.repository}),
             ("head_repository", {"id": 4, "full_name": "fork/package"}),
         ):
-            with self.subTest(field=field, value=value):
+            with subtests.test(field=field, value=value):
                 self.provider = Provider()
                 self.provider.run[field] = value
-                with self.assertRaises(ValueError):
+                with pytest.raises(ValueError):
                     self.retrieve(selection=OriginalRun(101))
-                self.assertEqual(self.provider.downloads, [])
+                assert self.provider.downloads == []
 
     def test_custom_run_name_is_distinct_from_the_static_workflow(self):
         self.provider.run.update(name="Prepare original v1.2.3 draft", display_title="Prepare original v1.2.3 draft")
-        self.assertEqual(self.retrieve().target, self.provider.target)
+        assert self.retrieve().target == self.provider.target
         self.provider.workflow["name"] = "Unexpected workflow"
-        with self.assertRaisesRegex(ValueError, "workflow identity"):
+        with pytest.raises(ValueError, match="workflow identity"):
             self.retrieve()
 
-    def test_missing_ambiguous_and_paginated_history_never_selects_latest(self):
+    def test_missing_ambiguous_and_paginated_history_never_selects_latest(self, subtests):
         for history in ([], [101, 101], [101, 102]):
-            with self.subTest(history=history):
+            with subtests.test(history=history):
                 self.provider = Provider()
                 self.provider.history = [dict(self.provider.run, id=identifier) for identifier in history]
-                with self.assertRaises(ValueError):
+                with pytest.raises(ValueError):
                     self.retrieve()
         self.provider = Provider()
         self.provider.history = [dict(self.provider.run, id=index, head_branch="unrelated") for index in range(1000, 1100)] + [self.provider.run]
-        self.assertEqual(self.retrieve().target.release_id, 91)
-        self.assertIn("actions/workflows/7/runs?per_page=100&page=2", self.provider.calls)
+        assert self.retrieve().target.release_id == 91
+        assert "actions/workflows/7/runs?per_page=100&page=2" in self.provider.calls
         self.provider.history.append(dict(self.provider.run, id=102, head_sha="b" * 40, conclusion="failure"))
-        with self.assertRaises(ValueError):
+        with pytest.raises(ValueError):
             self.retrieve()
         # Explicit manual recovery still verifies the complete selected identity.
-        self.assertEqual(self.retrieve(selection=OriginalRun(101)).target.release_id, 91)
+        assert self.retrieve(selection=OriginalRun(101)).target.release_id == 91
 
-    def test_job_and_required_step_failures(self):
+    def test_job_and_required_step_failures(self, subtests):
         for mutation in (
             "missing-job",
             "failed-job",
@@ -218,7 +214,7 @@ class TestDraftReceipts(unittest.TestCase):
             "duplicate-job",
             "duplicate-step",
         ):
-            with self.subTest(mutation=mutation):
+            with subtests.test(mutation=mutation):
                 self.provider = Provider()
                 job = self.provider.jobs[-1]
                 if mutation == "missing-job":
@@ -235,30 +231,30 @@ class TestDraftReceipts(unittest.TestCase):
                     job["steps"].append(copy.deepcopy(job["steps"][-1]))
                 else:
                     job["steps"][-1]["conclusion"] = "failure" if mutation == "failed-step" else "skipped"
-                with self.assertRaises(ValueError):
+                with pytest.raises(ValueError):
                     self.retrieve()
-                self.assertEqual(self.provider.downloads, [])
+                assert self.provider.downloads == []
 
-    def test_artifact_identity_missing_expired_replaced_and_unbound_digest(self):
+    def test_artifact_identity_missing_expired_replaced_and_unbound_digest(self, subtests):
         for field, value in (("expired", True), ("name", "draft-receipt-101-2"), ("digest", None), ("size_in_bytes", 0), ("workflow_run", {"id": 102})):
-            with self.subTest(field=field):
+            with subtests.test(field=field):
                 self.provider = Provider()
                 self.provider.artifact[field] = value
-                with self.assertRaises(ValueError):
+                with pytest.raises(ValueError):
                     self.retrieve()
-                self.assertEqual(self.provider.downloads, [])
+                assert self.provider.downloads == []
         self.provider = Provider()
         frozen = FrozenReceipt(self.retrieve().selection)
         self.provider.artifact["id"] = 202
-        with self.assertRaisesRegex(ValueError, "identity changed"):
+        with pytest.raises(ValueError, match="identity changed"):
             self.retrieve(selection=frozen)
 
-    def test_zip_digest_and_exact_inert_inventory_are_verified(self):
+    def test_zip_digest_and_exact_inert_inventory_are_verified(self, subtests):
         self.provider.zip += b"changed"
-        with self.assertRaisesRegex(ValueError, "ZIP size or SHA-256"):
+        with pytest.raises(ValueError, match="ZIP size or SHA-256"):
             self.retrieve()
         for name in ("extra.py", "../target.json", "target.json/", "TARGET.json"):
-            with self.subTest(name=name):
+            with subtests.test(name=name):
                 self.provider = Provider()
                 self.provider.retain(
                     {
@@ -267,10 +263,10 @@ class TestDraftReceipts(unittest.TestCase):
                         name: b"inert",
                     }
                 )
-                with self.assertRaises(ValueError):
+                with pytest.raises(ValueError):
                     self.retrieve()
 
-    def test_authenticated_bytes_still_require_captured_target_consistency(self):
+    def test_authenticated_bytes_still_require_captured_target_consistency(self, subtests):
         for field, value in (
             ("state", "pending"),
             ("release_id", True),
@@ -280,16 +276,16 @@ class TestDraftReceipts(unittest.TestCase):
             ("title", "changed"),
             ("notes_sha256", "bad"),
         ):
-            with self.subTest(field=field):
+            with subtests.test(field=field):
                 self.provider = Provider()
                 self.provider.receipt[field] = value
                 self.provider.retain()
-                with self.assertRaises(ValueError):
+                with pytest.raises(ValueError):
                     self.retrieve()
 
-    def test_retry_rejects_changed_attempt_jobs_workflow_and_source(self):
+    def test_retry_rejects_changed_attempt_jobs_workflow_and_source(self, subtests):
         for mutation in ("attempt", "job", "workflow", "tag", "bytes"):
-            with self.subTest(mutation=mutation):
+            with subtests.test(mutation=mutation):
                 self.provider = Provider()
                 frozen = FrozenReceipt(self.retrieve().selection)
                 if mutation == "attempt":
@@ -303,13 +299,13 @@ class TestDraftReceipts(unittest.TestCase):
                 else:
                     self.provider.receipt["notes_sha256"] = "e" * 64
                     self.provider.retain()
-                with self.assertRaises(ValueError):
+                with pytest.raises(ValueError):
                     self.retrieve(selection=frozen)
-                self.assertEqual(len(self.provider.downloads), 1)
+                assert len(self.provider.downloads) == 1
 
-    def test_provider_changes_during_download_do_not_publish_a_selection(self):
+    def test_provider_changes_during_download_do_not_publish_a_selection(self, subtests):
         for mutation in ("attempt", "tag", "artifact", "history", "inventory"):
-            with self.subTest(mutation=mutation):
+            with subtests.test(mutation=mutation):
                 self.provider = Provider()
 
                 def change():
@@ -325,23 +321,23 @@ class TestDraftReceipts(unittest.TestCase):
                         self.provider.artifacts.append(dict(self.provider.artifact, id=202))
 
                 self.provider.after_download = change
-                with self.assertRaises(ValueError):
+                with pytest.raises(ValueError):
                     self.retrieve()
 
-    def test_invalid_inputs_and_provider_errors_do_not_fall_back(self):
+    def test_invalid_inputs_and_provider_errors_do_not_fall_back(self, subtests):
         for ref, commit in (("refs/heads/v1.2.3", COMMIT), ("refs/tags/v1.2.3-rc.1", COMMIT), (SOURCE.ref, "abc")):
-            with self.subTest(ref=ref), self.assertRaises(ValueError):
+            with subtests.test(ref=ref), pytest.raises(ValueError):
                 TagSource(ref, commit)
         for identifier in (True, 0, -1):
-            with self.subTest(identifier=identifier), self.assertRaises(ValueError):
+            with subtests.test(identifier=identifier), pytest.raises(ValueError):
                 OriginalRun(identifier)
-        with self.assertRaises(ValueError):
+        with pytest.raises(ValueError):
             FrozenReceipt(b"{}")
-        with self.assertRaises(ValueError):
+        with pytest.raises(ValueError):
             replace(POLICY, required_steps=())
-        with patch.object(self.provider, "read", side_effect=OSError("provider unavailable")), self.assertRaisesRegex(OSError, "provider unavailable"):
+        with patch.object(self.provider, "read", side_effect=OSError("provider unavailable")), pytest.raises(OSError, match="provider unavailable"):
             self.retrieve()
-        self.assertEqual(self.provider.downloads, [])
+        assert self.provider.downloads == []
 
     def test_cli_rejects_checkout_alias_before_receipt_retrieval(self):
         with tempfile.TemporaryDirectory(prefix="receipt alias café ") as temporary:
@@ -362,15 +358,15 @@ class TestDraftReceipts(unittest.TestCase):
                 patch("research_repo_tools.release_interfaces.api", side_effect=AssertionError("unexpected provider request")),
                 contextlib.redirect_stderr(errors),
             ):
-                self.assertEqual(
+                assert (
                     cli.main(
                         ["--root", str(root), "release", "assets", "retrieve", "receipt.toml", "--tag", SOURCE.tag, "--commit", COMMIT, "--output", str(output)]
-                    ),
-                    1,
+                    )
+                    == 1
                 )
-            self.assertIn("outside the consumer checkout", errors.getvalue())
-            self.assertFalse(output.exists())
-            self.assertEqual(policy.read_bytes(), original)
+            assert "outside the consumer checkout" in errors.getvalue()
+            assert not output.exists()
+            assert policy.read_bytes() == original
 
     def test_cli_automatically_freezes_and_restores_original_receipt(self):
         with tempfile.TemporaryDirectory(prefix="receipt café ") as temporary:
@@ -393,23 +389,19 @@ class TestDraftReceipts(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()),
                 contextlib.redirect_stderr(io.StringIO()),
             ):
-                self.assertEqual(cli.main([*arguments, "--output", relative_output]), 0)
+                assert cli.main([*arguments, "--output", relative_output]) == 0
                 before = {path.name: path.read_bytes() for path in output.iterdir()}
-                self.assertEqual(set(before), {"selection.json", "target.json", "draft-receipt.json"})
+                assert set(before) == {"selection.json", "target.json", "draft-receipt.json"}
                 self.provider.history = []
-                self.assertEqual(cli.main([*arguments, "--output", relative_output]), 0)
-                self.assertEqual(cli.main([*arguments, "--output", str(output)]), 0)
+                assert cli.main([*arguments, "--output", relative_output]) == 0
+                assert cli.main([*arguments, "--output", str(output)]) == 0
                 restored = directory / "restored"
-                self.assertEqual(cli.main([*arguments, "--output", str(restored), "--expected", str(output / "selection.json")]), 0)
-                self.assertEqual({path.name: path.read_bytes() for path in restored.iterdir()}, before)
-                self.assertEqual(cli.main([*arguments, "--output", str(output), "--run-id", "102"]), 1)
-                self.assertEqual(cli.main([*arguments, "--output", str(root / "unsafe")]), 1)
-                self.assertEqual(cli.main([*arguments, "--output", str(Path("..") / root.name / "unsafe")]), 1)
+                assert cli.main([*arguments, "--output", str(restored), "--expected", str(output / "selection.json")]) == 0
+                assert {path.name: path.read_bytes() for path in restored.iterdir()} == before
+                assert cli.main([*arguments, "--output", str(output), "--run-id", "102"]) == 1
+                assert cli.main([*arguments, "--output", str(root / "unsafe")]) == 1
+                assert cli.main([*arguments, "--output", str(Path("..") / root.name / "unsafe")]) == 1
                 self.provider.run["run_attempt"] = 2
-                self.assertEqual(cli.main([*arguments, "--output", str(output)]), 1)
-                self.assertEqual({path.name: path.read_bytes() for path in output.iterdir()}, before)
-                self.assertFalse((root / "unsafe").exists())
-
-
-if __name__ == "__main__":
-    unittest.main()
+                assert cli.main([*arguments, "--output", str(output)]) == 1
+                assert {path.name: path.read_bytes() for path in output.iterdir()} == before
+                assert not (root / "unsafe").exists()

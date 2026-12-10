@@ -1,7 +1,7 @@
 """Fixture setup rejects inherited destinations before any native mutation."""
 
+import json
 import os
-import runpy
 import shutil
 import subprocess
 import sys
@@ -10,7 +10,21 @@ from unittest.mock import patch
 
 import pytest
 
-from tests.fixture_environment import _windows_workflow_bash, git_environment
+from tests.fixture_environment import _windows_workflow_bash, cargo_environment, git_environment, pytest_environment, rust_channel
+
+
+def test_workflow_child_cannot_consume_script_or_read_caller_bash_startup(tmp_path, run_workflow_step):
+    startup = tmp_path / "caller startup.sh"
+    startup.write_bytes(b"exit 78\n")
+    result = run_workflow_step(
+        "cat >/dev/null\nprintf '%s' 'completed'\n",
+        cwd=tmp_path,
+        env={**os.environ, "BASH_ENV": startup.as_posix()},
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == b"completed"
+    assert result.stderr == b""
 
 
 @pytest.mark.parametrize("shell_dir", ("bin", "usr/bin"))
@@ -29,6 +43,25 @@ def test_windows_workflow_bash_finds_git_after_other_shells(tmp_path, monkeypatc
     bash = git / shell_dir / "bash.exe"
     bash.touch()
     assert _windows_workflow_bash() == str(bash)
+
+
+def run_fixture_cases(cwd, poisoned, *nodes):
+    script = """import json, os, sys
+import pytest
+expected = json.loads(sys.argv[1])
+status = pytest.main(["--disable-plugin-autoload", "-p", "no:cacheprovider", "-q", *sys.argv[2:]])
+assert {key: os.environ.get(key) for key in expected} == expected
+raise SystemExit(status)
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-X", "utf8", "-c", script, json.dumps(poisoned), *nodes],
+        cwd=cwd,
+        env={**pytest_environment(), **poisoned},
+        capture_output=True,
+        timeout=180,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"{len(nodes)} passed".encode() in result.stdout
 
 
 @pytest.mark.parametrize(
@@ -53,19 +86,15 @@ def test_native_cargo_fixtures_ignore_conflicting_ambient_settings(tmp_path: Pat
         "RUSTC_BOOTSTRAP": "1",
         "RUSTUP_TOOLCHAIN": "nonexistent-ambient-toolchain",
     }
-    case_type = runpy.run_path(str(Path(__file__).resolve().parents[1] / suite))[class_name]
     with patch.dict(os.environ, poisoned):
-        case = case_type(method)
-        try:
-            case.setUp()
-            getattr(case, method)()
-        finally:
-            case.doCleanups()
-        assert all(os.environ[name] == value for name, value in poisoned.items())
+        assert cargo_environment(tmp_path / "fixture-cargo")["RUSTUP_TOOLCHAIN"] == rust_channel()
+    path = Path(__file__).resolve().parents[1] / suite
+    run_fixture_cases(tmp_path, poisoned, f"{path}::{class_name}::{method}")
     assert (home / "config.toml").read_bytes() == config
 
 
-def test_read_only_git_fixtures_ignore_redirected_environment(tmp_path: Path):
+def test_read_only_git_fixtures_ignore_redirected_environment(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("PYTEST_ADDOPTS", "-k unrelated_outer_selection")
     tests = Path(__file__).resolve().parents[1]
     poisoned = {
         "GIT_DIR": str(tmp_path / "missing.git"),
@@ -74,17 +103,12 @@ def test_read_only_git_fixtures_ignore_redirected_environment(tmp_path: Path):
         "GIT_DEFAULT_HASH": "sha256",
         "GIT_CONFIG_PARAMETERS": "invalid ambient configuration",
     }
-    justfile_case = runpy.run_path(str(tests / "utilities/test_justfile_format.py"))["test_justfile_policy_keeps_crlf_out_of_formatter_input"]
-    case_type = runpy.run_path(str(tests / "utilities/public_api_consumer.py"))["TestProcess"]
-    with patch.dict(os.environ, poisoned):
-        justfile_case("justfile")
-        case = case_type("test_git_bytes_and_clean_filters")
-        try:
-            case.setUp()
-            case.test_git_bytes_and_clean_filters()
-        finally:
-            case.doCleanups()
-        assert all(os.environ[name] == value for name, value in poisoned.items())
+    run_fixture_cases(
+        tmp_path,
+        poisoned,
+        f"{tests / 'utilities/test_justfile_format.py'}::test_justfile_policy_keeps_crlf_out_of_formatter_input[justfile]",
+        f"{tests / 'utilities/public_api_consumer.py'}::TestProcess::test_git_bytes_and_clean_filters",
+    )
 
 
 def test_git_environment_removes_selectors_and_preserves_mutation_control():
@@ -122,14 +146,18 @@ def test_isolated_consumer_sanitizes_before_first_git_call(tmp_path: Path, copie
     if copied:
         copied_suite = tmp_path / "tests/validation" / suite.name
         copied_suite.parent.mkdir(parents=True)
+        (tmp_path / "tests/__init__.py").touch()
         shutil.copyfile(suite, copied_suite)
         shutil.copyfile(tests / "fixture_environment.py", tmp_path / "tests/fixture_environment.py")
         suite = copied_suite
     child = """import os, runpy, sys
 from pathlib import Path
 from unittest.mock import patch
-case = runpy.run_path(sys.argv[1])['TestGitDiscovery']()
-case.setUp()
+suite = Path(sys.argv[1]).resolve()
+sys.path.insert(0, str(suite.parents[2]))
+from tests import fixture_environment
+assert Path(fixture_environment.__file__).resolve() == suite.parents[1] / 'fixture_environment.py'
+case = runpy.run_path(str(suite))['TestGitDiscovery']()
 class Intercepted(Exception):
     pass
 def intercept(command, **kwargs):
@@ -144,16 +172,14 @@ def intercept(command, **kwargs):
     raise Intercepted
 with patch.dict(os.environ, dict.fromkeys(('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR'), 'external')):
     before = dict(os.environ)
-    try:
-        with patch('subprocess.run', side_effect=intercept):
+    from contextlib import ExitStack
+    with ExitStack() as resources, patch('subprocess.run', side_effect=intercept):
             try:
-                case.test_tracked_and_new_nonignored_python_files_are_selected()
+                case.test_tracked_and_new_nonignored_python_files_are_selected(resources)
             except Intercepted:
                 pass
             else:
                 raise AssertionError('fixture did not reach the intercepted Git boundary')
-    finally:
-        case.doCleanups()
     assert dict(os.environ) == before
 print('isolated fixture transport checked')
 """
