@@ -208,12 +208,17 @@ def update(
     planned = dict(promotion.writes) if promotion is not None else {}
     targets = tuple(dict.fromkeys((*targets, *workspace, *planned)))
     rust_pin = settings.root / "rust-toolchain.toml"
-    rust_files = (rust_pin, settings.root / "Cargo.toml") if settings.toolchain.inherit_rust_msrv else (rust_pin,)
+    cargo = settings.root / "Cargo.toml"
+    original_cargo = published_cargo = None
     inherit_rust = settings.toolchain.inherit_rust and promote is None
     if inherit_rust:
         if rust_pin.is_symlink() or rust_pin.is_junction() or not rust_pin.is_file():
             raise ValueError("inherit-rust requires a regular rust-toolchain.toml")
-        targets += rust_files
+        targets += (rust_pin,)
+        if settings.toolchain.inherit_rust_msrv:
+            if cargo.is_symlink() or cargo.is_junction() or not cargo.is_file():
+                raise ValueError("inherit-rust-msrv requires a regular Cargo.toml")
+            original_cargo = cargo.read_bytes()
     had_environment = {project: (project / ".venv").exists() for project in active_projects}
     attempted_sync: list[Path] = []
     originals: Mapping[Path, bytes | None] = dict[Path, bytes | None]()
@@ -318,7 +323,9 @@ def update(
                 channel = toolchain_config.shared_rust_channel(rust_package)
                 if runtime.plan.rust is None:
                     raise ValueError("inherit-rust requires a checked-in rust-toolchain.toml")
-                rust_inputs = {path.name: originals[path] for path in rust_files}
+                rust_inputs = {rust_pin.name: originals[rust_pin]}
+                if original_cargo is not None:
+                    rust_inputs[cargo.name] = original_cargo
                 updates = toolchain_config.rust_adoption_changes(rust_inputs, channel, inherit_msrv=settings.toolchain.inherit_rust_msrv)
                 if rust_pin.name in updates:
                     # Cargo tools are keyed by compiler version. Install the new selection
@@ -332,6 +339,7 @@ def update(
                         {settings.root / name: data for name, data in updates.items()},
                         expected={settings.root / name: data for name, data in rust_inputs.items() if data is not None},
                     )
+                    published_cargo = updates.get(cargo.name)
             for manifest in workspace:
                 if manifest.read_bytes() != planned.get(manifest, originals[manifest]):
                     raise ValueError(f"workspace manifest changed during supplier update: {manifest}")
@@ -339,6 +347,11 @@ def update(
         # Restore environments only after preserve_files has restored the exact
         # original manifests/locks. A failed file rollback retains its backups.
         recovery_errors: list[BaseException] = []
+        if published_cargo is not None and original_cargo is not None:
+            try:
+                files.replace_many({cargo: original_cargo}, expected={cargo: published_cargo})
+            except BaseException as recovery:
+                recovery_errors.append(recovery)
         for project in reversed(attempted_sync):
             try:
                 if any((path.read_bytes() if path.exists() else None) != originals[path] for path in targets):

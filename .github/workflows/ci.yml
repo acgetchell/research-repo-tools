@@ -77,14 +77,14 @@ jobs:
           enable-cache: true
       - name: Install locked development environment
         run: uv sync --locked
-      - name: Validate source policy
-        run: uv run --locked just check
       - name: Provision the pinned Rust toolchain
         run: rustup toolchain install --no-self-update
       - name: Verify native Semgrep startup with synthetic input
         run: uv run --locked pytest tests/semgrep/public_native_semgrep_consumer.py -k native_engine_reports --cov --cov-report=term
       - name: Verify native dependency provenance
         run: uv run --locked just release-dependency-builds
+      - name: Validate source policy
+        run: uv run --locked just check
       - name: Verify native Windows process byte transport
         if: runner.os == 'Windows'
         shell: pwsh

@@ -392,12 +392,16 @@ def gh(*args: str, cwd: Path | None = None) -> str:
     return invoke()
 
 
-def api(endpoint: str, *, repository: str = REPOSITORY) -> Any:
+def api(endpoint: str, *, repository: str = REPOSITORY, deadline: float | None = None) -> Any:
     """Fetch and decode a GitHub REST response relative to the selected repository."""
     path = f"repos/{_repository(repository)}"
     if endpoint:
         path = f"{path}/{endpoint}"
-    return _json(gh("api", path))
+    outer = _GH_READ_DEADLINE.get()
+    if outer is not None:
+        deadline = outer if deadline is None else min(outer, deadline)
+    with _GH_READ_DEADLINE.set(deadline):
+        return _json(gh("api", path))
 
 
 def read_pages(read: Callable[[str], Any], endpoint: str, field: str) -> list[dict[str, Any]]:

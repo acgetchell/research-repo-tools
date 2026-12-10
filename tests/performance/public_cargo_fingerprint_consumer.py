@@ -139,6 +139,62 @@ def test_driver_specific_linker_name_requires_an_absolute_path(checkout):
         cargo_fingerprint(checkout)
 
 
+@pytest.mark.parametrize("override", [None, "CARGO_INCREMENTAL", "CARGO_BUILD_INCREMENTAL", "build.incremental"])
+def test_ci_incremental_default_yields_to_explicit_build_overrides(checkout, monkeypatch, override):
+    (checkout / "Cargo.toml").write_bytes(b"[profile.bench]\nincremental=true\n")
+    if override == "build.incremental":
+        (checkout / ".cargo/config.toml").write_bytes(b"[build]\nincremental=true\n")
+    elif override is not None:
+        monkeypatch.setenv(override, "1" if override == "CARGO_INCREMENTAL" else "true")
+    monkeypatch.delenv("CI", raising=False)
+    local = cargo_fingerprint(checkout)
+    monkeypatch.setenv("CI", "")
+    ci = cargo_fingerprint(checkout)
+    assert (ci["environment_sha256"] != local["environment_sha256"]) == (override is None)
+    monkeypatch.setenv("CI", "1")
+    assert cargo_fingerprint(checkout) == ci
+
+
+@pytest.mark.parametrize("section,key", [("build", "rustflags"), ("target.board", "rustdocflags")])
+def test_linker_flag_split_between_layers(checkout, monkeypatch, section, key):
+    ancestor = checkout.parent / ".cargo"
+    ancestor.mkdir()
+    (ancestor / "config.toml").write_bytes(f'[{section}]\n{key}=["-C"]\n'.encode())
+    linker = checkout / "ld"
+    linker.write_bytes(b"one")
+    config = checkout / ".cargo/config.toml"
+    config.write_bytes(f'[{section}]\n{key}=["linker=./ld"]\n'.encode())
+    before = cargo_fingerprint(checkout)
+    linker.write_bytes(b"two")
+    assert cargo_fingerprint(checkout)["configuration_sha256"] != before["configuration_sha256"]
+    config.unlink()
+    variable = "CARGO_" + f"{section}.{key}".upper().replace(".", "_")
+    monkeypatch.setenv(variable, "linker=./ld")
+    before = cargo_fingerprint(checkout)
+    linker.write_bytes(b"three")
+    assert cargo_fingerprint(checkout)["environment_sha256"] != before["environment_sha256"]
+
+
+@pytest.mark.parametrize("force", [True, False])
+def test_configured_target_search_respects_location_and_process_override(checkout, monkeypatch, force):
+    ancestor = checkout.parent / ".cargo"
+    ancestor.mkdir()
+    (ancestor / "config.toml").write_bytes(f'[env]\nRUST_TARGET_PATH={{value="specs", relative=true, force={str(force).lower()}}}\n'.encode())
+    (checkout / ".cargo/config.toml").write_bytes(b'[build]\ntarget="board"\n')
+    configured = checkout.parent / "specs/board.json"
+    process = checkout / "specs/board.json"
+    for spec in (configured, process):
+        spec.parent.mkdir()
+        spec.write_bytes(b"original")
+    before = cargo_fingerprint(checkout)
+    configured.write_bytes(b"updated configured spec")
+    assert cargo_fingerprint(checkout)["configuration_sha256"] != before["configuration_sha256"]
+    monkeypatch.setenv("RUST_TARGET_PATH", str(process.parent))
+    before = cargo_fingerprint(checkout)
+    process.write_bytes(b"updated process spec")
+    assert (cargo_fingerprint(checkout)["configuration_sha256"] != before["configuration_sha256"]) == (not force)
+
+
 def test_measurement_probe_binds_runner_bytes_and_private_arguments(checkout, monkeypatch):
     root = checkout
     declaration = tomllib.loads('[suites.measurement.probes]\nbuild-policy=["research-repo-tools","performance","cargo-fingerprint"]')

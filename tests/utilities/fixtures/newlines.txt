@@ -179,3 +179,64 @@ def build():
             def write(self, path):
                 return output(path, "w")
     from io import open as output
+# reject: explicitly global writer can be bound by a later sibling definition
+def write():
+    writer("out", "w")
+def bind():
+    global writer
+    from io import open as writer
+bind()
+write()
+# accept: ordinary local import leaves sibling archive alias intact
+from tarfile import open as writer
+def bind():
+    from io import open as writer
+def archive():
+    writer("archive", "w")
+# reject: lambda body sees a later import
+write = lambda path: writer(path, "w")
+from io import open as writer
+write("out")
+# accept: lambda default uses earlier archive import
+from tarfile import open as writer
+write = lambda archive=writer("archive", "w"): archive
+from io import open as writer
+# reject: method annotation sees a late class import
+class Output:
+    def emit(self, stream: writer("out", "w")):
+        pass
+    from io import open as writer
+Output.emit.__annotations__
+# accept: defaults and decorators execute before later writer import
+from tarfile import open as writer
+@decorator(writer("archive", "w"))
+def f(archive=writer("archive", "w")):
+    pass
+from io import open as writer
+# reject: lambda default executes before the name is rebound
+from io import open as writer
+write = lambda stream=writer("out", "w"): stream
+from tarfile import open as writer
+# reject: return annotation uses a later module alias
+def f() -> writer("out", "w"):
+    pass
+from io import open as writer
+f.__annotations__
+# reject: global declaration bypasses the enclosing function's archive alias
+import io as backend
+def outer():
+    import tarfile as backend
+    def write():
+        global backend
+        backend.open("out", "w")
+    write()
+outer()
+# accept: sibling global rebinding replaces the original module writer
+import io as backend
+def archive():
+    backend.open("archive", "w")
+def configure():
+    global backend
+    import tarfile as backend
+configure()
+archive()

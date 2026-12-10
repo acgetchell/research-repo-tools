@@ -24,6 +24,22 @@ from tests.toolchain.adoption_support import consumer as consumer
 
 
 class TestPythonMinimumConsumer:
+    def test_kernel_probe_timeout_rebuilds_registration(self, consumer, monkeypatch):
+        root, calls = consumer
+        python_adoption.apply_python_adoption(python_adoption.plan_python_adoption(config.load(root=root)))
+        execute = python_adoption.run_safe_command
+
+        def timeout_probe(command, args, **kwargs):
+            if "-c" in args and args[-1] == "research-repo-tools":
+                raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+            return execute(command, args, **kwargs)
+
+        monkeypatch.setattr(python_adoption, "run_safe_command", timeout_probe)
+        repeat = python_adoption.plan_python_adoption(config.load(root=root))
+        assert not repeat.changed_paths
+        python_adoption.apply_python_adoption(repeat)
+        assert sum(args[:2] == ["-m", "ipykernel"] for _, args, _, _ in calls) == 2
+
     @pytest.mark.parametrize(
         "case",
         [

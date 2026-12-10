@@ -616,6 +616,30 @@ class TestPythonUpdates:
         assert result == 0, errors
         assert rust.read_bytes() == pin
 
+    @pytest.mark.parametrize("edit_cargo", [True, False], ids=["before-publication", "after-publication"])
+    def test_rejected_rust_adoption_restores_only_its_own_cargo_write(self, edit_cargo):
+        pin = self.rust_supplier_wheel()
+        declaration = self.manifest.read_bytes().replace(b'{include-group="tooling"}', b'"research-repo-tools==1.2.3"')
+        self.manifest.write_bytes(
+            declaration + b'[tool.uv.workspace]\nmembers=["member"]\n[tool.research-repo-tools.toolchain]\ninherit-rust=true\ninherit-rust-msrv=true\n'
+        )
+        member = self.project / "member/pyproject.toml"
+        member.parent.mkdir()
+        member.write_bytes(b'[project]\nname="member"\nversion="1"\nrequires-python=">=3.15"\n')
+        rust = self.project / "rust-toolchain.toml"
+        rust.write_bytes(pin.replace(b"1.98.1", b"1.98.0"))
+        cargo = self.project / "Cargo.toml"
+        cargo.write_bytes(b'[package]\nname="consumer"\nversion="1.0.0"\nrust-version="1.78"\n')
+        original = {path: path.read_bytes() for path in (self.manifest, member, rust, cargo)}
+        edited = cargo if edit_cargo else member
+        concurrent = original[edited] + b"# concurrent edit\n"
+        with patch.object(python_updates.toolchain.Runtime, "sync", side_effect=lambda: edited.write_bytes(concurrent)):
+            result, errors = self.all_projects()
+        assert result == 1
+        assert ("changed before publication" if edit_cargo else "workspace manifest changed") in errors
+        expected = original | ({cargo: concurrent} if edit_cargo else {})
+        assert {path: path.read_bytes() for path in expected} == expected
+
     def test_workspace_editable_supplier_uses_its_own_channel(self) -> None:
         supplier = self.project / "editable supplier"
         source = supplier / "src/research_repo_tools"

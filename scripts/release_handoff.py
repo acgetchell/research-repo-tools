@@ -179,17 +179,27 @@ def _wait_for_preparation(tag: str, commit: str) -> None:
     endpoint = f"actions/workflows/prepare-release.yml/runs?event=push&branch={tag}&head_sha={commit}&per_page=2"
     started = monotonic()
     visible_by = started + 120
+    deadline = started + _PREPARATION_WAIT_SECONDS
+    timeout_message = f"GitHub has not listed preparation for {tag} at {commit}; verify the tag push and retry just release-draft {tag}"
     run_id = None
     print(f"Checking GitHub draft preparation for {tag} at {commit[:7]}...", file=sys.stderr)
-    while True:
-        result = api(endpoint)
+    while monotonic() < deadline:
+        try:
+            result = api(endpoint, deadline=deadline)
+        except (ValueError, subprocess.TimeoutExpired) as error:
+            if monotonic() < deadline:
+                raise
+            raise ValueError(timeout_message) from error
+        observed = monotonic()
+        if observed > deadline:
+            break
         if not isinstance(result, dict) or type(result.get("total_count")) is not int or not isinstance(result.get("workflow_runs"), list):
             raise ValueError("malformed draft preparation run listing")
         runs = result["workflow_runs"]
         if run_id is None and result["total_count"] == 0 and runs == []:
-            if monotonic() >= visible_by:
-                raise ValueError(f"GitHub has not listed preparation for {tag} at {commit}; verify the tag push and retry just release-draft {tag}")
-            sleep(10)
+            if observed >= visible_by:
+                break
+            sleep(min(10, visible_by - observed, deadline - observed))
             continue
         if result["total_count"] != 1 or len(runs) != 1:
             raise ValueError(f"expected one tag-push preparation run for {tag} at {commit}; inspect the workflow history")
@@ -209,13 +219,12 @@ def _wait_for_preparation(tag: str, commit: str) -> None:
             return
         if run["status"] not in ("requested", "queued", "pending", "waiting", "in_progress"):
             raise ValueError(f"unexpected draft preparation status {run['status']}: {url}")
-        remaining = started + _PREPARATION_WAIT_SECONDS - monotonic()
-        if remaining <= 0:
-            raise ValueError(f"draft preparation is still {run['status']}: {url}; inspect the run and retry just release-draft {tag}")
+        timeout_message = f"draft preparation is still {run['status']}: {url}; inspect the run and retry just release-draft {tag}"
         if run_id is None:
             print(f"Waiting for draft preparation: {url}", file=sys.stderr)
         run_id = identifier
-        sleep(min(15, remaining))
+        sleep(min(15, deadline - observed))
+    raise ValueError(timeout_message)
 
 
 def capture_draft(root: Path, tag: str) -> Path:

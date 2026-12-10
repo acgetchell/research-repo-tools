@@ -13,7 +13,8 @@ import sys
 import textwrap
 import tokenize
 import warnings
-from collections.abc import Iterator
+from collections import ChainMap
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 
 from research_repo_tools.text_lines import _physical_lines, _source_column
@@ -26,7 +27,7 @@ def argument(call: ast.Call, name: str, position: int, default: ast.expr | None 
     return next((keyword.value for keyword in call.keywords if keyword.arg == name), call.args[position] if len(call.args) > position else default)
 
 
-def qualified_name(node: ast.expr, imports: dict[str, str]) -> str:
+def qualified_name(node: ast.expr, imports: Mapping[str, str]) -> str:
     """Resolve an imported callable name or attribute chain for the newline checker."""
     if isinstance(node, ast.Name):
         return imports.get(node.id, node.id)
@@ -35,7 +36,7 @@ def qualified_name(node: ast.expr, imports: dict[str, str]) -> str:
     return ""
 
 
-def newline_position(call: ast.Call, imports: dict[str, str]) -> int | None:
+def newline_position(call: ast.Call, imports: Mapping[str, str]) -> int | None:
     """Return the newline argument index only for a recognized text writer."""
     name = qualified_name(call.func, imports)
     if isinstance(call.func, ast.Attribute) and call.func.attr == "write_text":
@@ -67,36 +68,71 @@ def newline_position(call: ast.Call, imports: dict[str, str]) -> int | None:
     return newline
 
 
-def _scoped_nodes(body: list[ast.stmt], inherited: dict[str, str]) -> Iterator[tuple[ast.AST, dict[str, str]]]:
-    """Pair calls and literals with the imports visible in their lexical block."""
-    enclosing = inherited.copy()
-    pending: list[tuple[ast.AST, dict[str, str]]] = [(node, enclosing) for node in reversed(body)]
-    functions = []
-    while pending:
-        node, imports = pending.pop()
-        if isinstance(node, ast.Import):
-            imports.update(
-                {alias.asname or alias.name.split(".")[0]: alias.name if alias.asname is not None else alias.name.split(".")[0] for alias in node.names}
-            )
-        elif isinstance(node, ast.ImportFrom) and node.module is not None:
-            imports.update({alias.asname or alias.name: f"{node.module}.{alias.name}" for alias in node.names})
-        elif isinstance(node, (ast.Call, ast.Constant)):
-            yield node, imports
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+def _scoped_nodes(body: list[ast.stmt]) -> Iterator[tuple[ast.AST, Mapping[str, str]]]:
+    """Pair calls and literals with import bindings at their evaluation boundaries."""
+    module: dict[str, str] = {}
+    top = ChainMap[str, str | None]()
+    deferred: list[tuple[list[ast.AST], ChainMap[str, str | None]]] = []
+
+    def scan(nodes: Sequence[ast.AST], scope: ChainMap[str, str | None], enclosing: ChainMap[str, str | None]) -> Iterator[tuple[ast.AST, Mapping[str, str]]]:
+        pending = list(reversed(nodes))
+        while pending:
+            node = pending.pop()
+            if isinstance(node, ast.Global):
+                scope.maps[0].update(dict.fromkeys(node.names))
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                for alias in node.names:
+                    if isinstance(node, ast.Import):
+                        name = alias.asname or alias.name.split(".")[0]
+                        binding = alias.name if alias.asname is not None else name
+                    else:
+                        name = alias.asname or alias.name
+                        binding = "." * node.level + (node.module + "." if node.module is not None else "") + alias.name
+                    if scope is top or (name in scope.maps[0] and scope.maps[0][name] is None):
+                        module[name] = binding
+                    else:
+                        scope[name] = binding
+            elif isinstance(node, ast.Call):
+                # A declared global masks outer function locals and falls through to the module.
+                local = {name: binding for name, binding in scope.items() if binding is not None}
+                yield node, ChainMap(local, module)
+            elif isinstance(node, ast.Constant):
+                yield node, module
             if isinstance(node, ast.ClassDef):
-                # Class bodies execute now. A nested class skips outer class locals.
-                class_imports = enclosing.copy()
-                pending.extend((child, class_imports) for child in reversed(node.body))
+                yield from scan([*node.decorator_list, *node.bases, *node.keywords, *node.type_params], scope, enclosing)
+                yield from scan(node.body, enclosing.new_child(), enclosing)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                args = node.args
+                eager: list[ast.AST] = [*args.defaults, *(value for value in args.kw_defaults if value is not None)]
+                if isinstance(node, ast.Lambda):
+                    deferred.append(([node.body], enclosing.new_child()))
+                else:
+                    eager.extend(node.decorator_list)
+                    eager.extend(node.type_params)
+                    parameters = [*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg]
+                    annotations = [arg.annotation for arg in parameters if arg is not None and arg.annotation is not None]
+                    if node.returns is not None:
+                        annotations.append(node.returns)
+                    deferred.append((list(annotations), scope))
+                    deferred.append((list(node.body), enclosing.new_child()))
+                pending.extend(reversed(eager))
+            elif isinstance(node, ast.AnnAssign):
+                deferred.append(([node.annotation], scope))
+                pending.extend(reversed([node.target] if node.value is None else [node.target, node.value]))
             else:
-                functions.append(node)
-            # Defaults, decorators, bases and annotations belong to the defining block.
-            children = [child for child in ast.iter_child_nodes(node) if not isinstance(child, ast.stmt)]
-        else:
-            children = list(ast.iter_child_nodes(node))
-        pending.extend((child, imports) for child in reversed(children))
-    for function in functions:
-        # Deferred function bodies, including methods, close over the non-class scope.
-        yield from _scoped_nodes(function.body, enclosing)
+                pending.extend(reversed(list(ast.iter_child_nodes(node))))
+
+    yield from scan(body, top, top)
+    # A sibling can install an explicitly global alias regardless of definition order.
+    # Call sites retain their lexical bindings and share the final module bindings.
+    calls = []
+    for nodes, scope in deferred:
+        for node, imports in scan(nodes, scope, scope):
+            if isinstance(node, ast.Call):
+                calls.append((node, imports))
+            else:
+                yield node, imports
+    yield from calls
 
 
 def violations(source: str | bytes, filename: str, *, embedded: bool = False) -> list[str]:
@@ -117,7 +153,7 @@ def violations(source: str | bytes, filename: str, *, embedded: bool = False) ->
         return [f"{filename}:{getattr(error, 'lineno', 1)}: invalid Python: {error}"]
     result: list[str] = []
     lines = _physical_lines(source)
-    for node, imports in _scoped_nodes(tree.body, {}):
+    for node, imports in _scoped_nodes(tree.body):
         if isinstance(node, ast.Call):
             position = newline_position(node, imports)
             if position is not None:

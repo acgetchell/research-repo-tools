@@ -4,6 +4,7 @@ import json
 import os
 import secrets
 import shutil
+import subprocess
 import sys
 import tempfile
 import tomllib
@@ -313,7 +314,7 @@ def _kernel_is_current(root: Path) -> bool:
         if result.returncode:
             return False
         argv: object = json.loads(result.stdout)
-    except ExecutableNotFoundError, OSError, ValueError:
+    except ExecutableNotFoundError, OSError, ValueError, subprocess.TimeoutExpired:
         return False
     if not isinstance(argv, list) or not argv or not isinstance(argv[0], str) or os.path.normcase(argv[0]) != os.path.normcase(python):
         return False
