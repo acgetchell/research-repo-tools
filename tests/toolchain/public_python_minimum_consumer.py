@@ -16,13 +16,60 @@ from unittest.mock import patch
 import pytest
 from packaging.specifiers import SpecifierSet
 
-from research_repo_tools import cli, python_adoption, toolchain, toolchain_config
+from research_repo_tools import cli, config, python_adoption, toolchain, toolchain_config
 from research_repo_tools.changelog import template
 from research_repo_tools.python_baseline import baseline
 from tests.fixture_environment import git_environment
+from tests.toolchain.adoption_support import consumer as consumer
 
 
 class TestPythonMinimumConsumer:
+    @pytest.mark.parametrize(
+        "case",
+        [
+            "old-interpreter",
+            "trailing-separator",
+            "trailing-dot",
+            "missing-connection",
+            "mapping",
+            "utf-16",
+            "utf-8-sig",
+            "interrupt-mode",
+            "invalid-env",
+            "custom-metadata",
+        ],
+    )
+    def test_kernel_is_checked_even_without_declaration_changes(self, consumer, case):
+        root, calls = consumer
+        first = python_adoption.plan_python_adoption(config.load(root=root))
+        python_adoption.apply_python_adoption(first)
+        kernel = root / ".venv/share/jupyter/kernels/research-repo-tools/kernel.json"
+        expected = json.loads(kernel.read_bytes())
+        argv = expected["argv"]
+        overrides = {
+            "old-interpreter": {"argv": ["old-removed-python", *argv[1:]]},
+            "trailing-separator": {"argv": [argv[0] + os.sep, *argv[1:]]},
+            "trailing-dot": {"argv": [argv[0] + os.sep + ".", *argv[1:]]},
+            "missing-connection": {"argv": argv[:3]},
+            "mapping": {"argv": {"module": "ipykernel_launcher"}},
+            "interrupt-mode": {"interrupt_mode": "unknown"},
+            "invalid-env": {"env": 42},
+            "custom-metadata": {"metadata": {"consumer": {"purpose": "analysis"}}, "display_name": "Research café"},
+        }
+        encoding = case if case in {"utf-16", "utf-8-sig"} else "utf-8"
+        payload = json.dumps(expected | overrides.get(case, {}), ensure_ascii=False).encode(encoding)
+        kernel.write_bytes(payload)
+        repeat = python_adoption.plan_python_adoption(config.load(root=root))
+        assert not repeat.changed_paths
+        python_adoption.apply_python_adoption(repeat)
+        installations = sum(args[:2] == ["-m", "ipykernel"] for _command, args, _cwd, _env in calls)
+        if case == "custom-metadata":
+            assert kernel.read_bytes() == payload
+            assert installations == 1
+        else:
+            assert json.loads(kernel.read_text(encoding="utf-8")) == expected
+            assert installations == 2
+
     def test_rust_adoption_preserves_inline_table_fields_comments_and_crlf(self):
         from research_repo_tools.toolchain_config import adopted_rust_pin
 
@@ -30,7 +77,8 @@ class TestPythonMinimumConsumer:
         assert adopted_rust_pin(source, "1.80.0") == source
         assert adopted_rust_pin(source, "1.100.1") == source.replace(b"'1.80.0'", b"'1.100.1'")
 
-    def test_adopt_repins_runtime_extras_and_groups_in_one_resolution(self):
+    @pytest.mark.parametrize("track_msrv", [False, True])
+    def test_adopt_repins_runtime_extras_and_groups_in_one_resolution(self, track_msrv, capsys):
         authority = baseline()
         registry = os.environ["RRT_TEST_REGISTRY"]
         uv_version = subprocess.run(["uv", "--version"], capture_output=True, encoding="utf-8", timeout=30, check=True).stdout.split()[1]
@@ -50,11 +98,14 @@ class TestPythonMinimumConsumer:
                 f'[tool.uv]\nrequired-version="=={uv_version}"\nfind-links=[{json.dumps(registry)}]\n'
             ).encode()
             original += b"[tool.research-repo-tools.toolchain]\ninherit-rust=true\n"
+            if track_msrv:
+                original += b"inherit-rust-msrv=true\n"
             rust = root / "rust-toolchain.toml"
             old = b'[toolchain]\r\nchannel = "1.80.0" # compiler\r\ncomponents=["clippy"]\r\ntargets=["wasm32-wasip1"]\r\nprofile="minimal"\r\n'
             rust.write_bytes(old)
             cargo = root / "Cargo.toml"
             minimum = b'[package]\nname="pin_consumer"\nversion="1.0.0"\nrust-version="1.78"\n'
+            minimum += b"[package.metadata.analysis]\nmissing = nan # preserve metadata\n"
             cargo.write_bytes(minimum)
             manifest.write_bytes(original)
             (root / ".python-version").write_bytes(authority.selected.encode() + b"\n")
@@ -67,13 +118,17 @@ class TestPythonMinimumConsumer:
                 ),
             ):
                 assert cli.main([*command, "--dry-run"]) == 0
+                preview = capsys.readouterr().out
+                assert "Would update: rust-toolchain.toml" in preview
+                assert ("Would update: Cargo.toml" in preview) is track_msrv
                 assert rust.read_bytes() == old
+                assert cargo.read_bytes() == minimum
                 assert manifest.read_bytes() == original
                 assert not (root / "uv.lock").exists()
                 assert not (root / ".venv").exists()
                 assert cli.main([*command, "--apply"]) == 0
                 assert rust.read_bytes() == old.replace(b"1.80.0", toolchain_config.shared_rust_channel().encode("ascii"))
-                assert cargo.read_bytes() == minimum
+                assert cargo.read_bytes() == (minimum.replace(b"1.78", toolchain_config.shared_rust_channel().encode("ascii")) if track_msrv else minimum)
             document = tomllib.loads(manifest.read_bytes().decode())
             pin = f"research-repo-tools=={authority.package_version}"
             assert document["project"]["dependencies"] == [pin]

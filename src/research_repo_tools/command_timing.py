@@ -84,6 +84,13 @@ class _Plan:
     environment: tuple[tuple[str, str], ...]
     probes: tuple[tuple[str, tuple[str, ...]], ...]
 
+    def commands(self) -> dict[str, tuple[str, ...]]:
+        return {
+            **{f"preflight/{index}": argv for index, argv in enumerate(self.preflight)},
+            **{f"case/{name}": argv for name, argv in self.cases},
+            **{f"probe/{name}": argv for name, argv in self.probes},
+        }
+
     def policy(self) -> dict[str, object]:
         return dict(
             schema=1,
@@ -204,9 +211,8 @@ def _acquire(root: Path, configuration: str) -> tuple[bytes, Callable[[], None]]
     def verify() -> None:
         if _path(root, configuration).read_bytes() != declaration or _sources(root, plan, configuration) != sources:
             raise ValueError("command timing source/declaration changed during acquisition or publication")
-        for key, value in receipts.items():
-            receipt = _object(value, "command receipt")
-            if {**receipt, **_file(Path(str(receipt["executable"])))} != receipt:
+        for key, argv in plan.commands().items():
+            if _command(root, argv, env) != receipts[key]:
                 raise ValueError(f"command executable changed before publication: {key}")
 
     verify()
@@ -317,14 +323,14 @@ def _report(payload: bytes) -> dict[str, list[int]]:
         raise ValueError("invalid timing run ID")
     if datetime.fromisoformat(_string(raw["completed_at"], "completed_at")).utcoffset() != UTC.utcoffset(None):
         raise ValueError("completed_at must be UTC")
-    _absolute_path(raw["root"], "root")
     runner = _table(raw["runner"], "runner", {"package_version", "python", "executable", "implementation", "platform"})
     for key, value in runner.items():
         _string(value, f"runner {key}")
-    _absolute_path(runner["executable"], "runner executable")
     if runner["platform"] not in {"darwin", "linux", "win32"}:
         raise ValueError("command timing requires a supported native runner platform")
     source_path = PureWindowsPath if runner["platform"] == "win32" else PurePosixPath
+    _absolute_path(raw["root"], "root", source_path)
+    _absolute_path(runner["executable"], "runner executable", source_path)
     plan = _plan(_table(raw["policy"], "recorded timing policy", _POLICY))
     source = _object(raw["source"], "source")
     configuration = _string(raw["configuration"], "configuration")
@@ -345,15 +351,13 @@ def _report(payload: bytes) -> dict[str, list[int]]:
         item = _table(value, "source file", {"sha256", "size"})
         _digest(item["sha256"], "source digest")
         _integer(item["size"], "source size", 0, 10**30)
-    expected = {f"preflight/{index}": argv for index, argv in enumerate(plan.preflight)}
-    expected.update({f"case/{name}": argv for name, argv in plan.cases})
-    expected.update({f"probe/{name}": argv for name, argv in plan.probes})
+    expected = plan.commands()
     commands = _object(raw["commands"], "commands", set(expected))
     for key, value in commands.items():
         item = _table(value, "command receipt", {"argv", "executable", "sha256", "size"})
         if _argv(item["argv"]) != expected[key]:
             raise ValueError("recorded argv differs from declared command")
-        _absolute_path(item["executable"], "resolved executable")
+        _absolute_path(item["executable"], "resolved executable", source_path)
         _digest(item["sha256"], "executable digest")
         _integer(item["size"], "executable size", 0, 10**30)
     tools = _object(raw["tools"], "tools", {name for name, _ in plan.probes})
@@ -400,9 +404,9 @@ def _success(item: dict[str, object]) -> None:
         raise ValueError("command timing requires successful preflights, probes, warmups and samples")
 
 
-def _absolute_path(value: object, context: str) -> None:
+def _absolute_path(value: object, context: str, source_path: type[PurePosixPath | PureWindowsPath]) -> None:
     text = _string(value, context)
-    if not (PurePosixPath(text).is_absolute() or PureWindowsPath(text).is_absolute()):
+    if not source_path(text).is_absolute():
         raise ValueError(f"{context} must be a retained absolute native path")
 
 

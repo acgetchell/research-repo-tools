@@ -20,7 +20,7 @@ from research_repo_tools import config, files, python_baseline, python_tools, to
 from research_repo_tools._venv_config import environment_python
 from research_repo_tools.config import _table
 from research_repo_tools.dependency_workflows import _pin_python_requirements
-from research_repo_tools.process import get_safe_executable, run_safe_command
+from research_repo_tools.process import ExecutableNotFoundError, get_safe_executable, run_safe_command
 from research_repo_tools.python_resolution import group_names
 from research_repo_tools.release_policy import relative_path
 from research_repo_tools.selection import select_files
@@ -221,13 +221,9 @@ def plan_python_adoption(settings: config.Config) -> PythonAdoptionPlan:
     newline = b"\r\n" if selector.exists() and b"\r\n" in selector.read_bytes() else b"\n"
     replacements = {"pyproject.toml": text.encode("utf-8")}
     if settings.toolchain.inherit_rust:
-        pin = "rust-toolchain.toml"
-        source = dict(originals).get(pin)
-        if source is None:
-            raise ValueError("inherit-rust requires a tracked rust-toolchain.toml")
-        updated = toolchain_config.adopted_rust_pin(source, toolchain_config.shared_rust_channel())
-        if updated != source:
-            replacements[pin] = updated
+        replacements.update(
+            toolchain_config.rust_adoption_changes(dict(originals), toolchain_config.shared_rust_channel(), inherit_msrv=settings.toolchain.inherit_rust_msrv)
+        )
     selected = _development_selector(old_selector, document["project"]["requires-python"], authority, inherit_python=settings.toolchain.inherit_python)
     replacements[".python-version"] = selected.encode("ascii") + newline
     uv = get_safe_executable("uv")
@@ -296,6 +292,35 @@ def _check_tools(root: Path, inherited: bool) -> None:
         )
 
 
+def _kernel_is_current(root: Path) -> bool:
+    """Load the registered spec with the notebook environment's own Jupyter client."""
+    environment = root / ".venv"
+    python = environment_python(environment)
+    kernels = environment / "share/jupyter/kernels"
+    name = "research-repo-tools"
+    if not (kernels / name / "kernel.json").is_file():
+        return False
+    probe = (
+        "import json, sys\n"
+        "from jupyter_client.kernelspec import KernelSpecManager\n"
+        "manager = KernelSpecManager(kernel_dirs=[sys.argv[1]])\n"
+        "print(json.dumps(manager.get_kernel_spec(sys.argv[2]).argv))"
+    )
+    try:
+        result = run_safe_command(
+            str(python), ["-I", "-B", "-X", "utf8", "-c", probe, str(kernels), name], cwd=root, env=_environment(root), timeout=30, check=False
+        )
+        if result.returncode:
+            return False
+        argv: object = json.loads(result.stdout)
+    except ExecutableNotFoundError, OSError, ValueError:
+        return False
+    if not isinstance(argv, list) or not argv or not isinstance(argv[0], str) or os.path.normcase(argv[0]) != os.path.normcase(python):
+        return False
+    launcher = ["-m", "ipykernel_launcher", "-f", "{connection_file}"]
+    return argv[1:] in (launcher, ["-Xfrozen_modules=off", *launcher])
+
+
 def apply_python_adoption(plan: PythonAdoptionPlan) -> None:
     """Publish validated declarations and rebuild at the final environment path.
 
@@ -317,16 +342,7 @@ def apply_python_adoption(plan: PythonAdoptionPlan) -> None:
     if Path(sys.prefix).resolve().is_relative_to(environment.resolve()):
         raise ValueError("run adoption through standalone uvx outside the consumer environment, especially on Windows")
     uv = get_safe_executable("uv")
-    kernel = environment / "share/jupyter/kernels/research-repo-tools/kernel.json"
-    kernel_current = plan.notebook_group is None
-    if plan.notebook_group is not None and kernel.is_file():
-        try:
-            argv = json.loads(kernel.read_bytes()).get("argv", [])
-            python = environment_python(environment)
-            kernel_current = bool(argv) and Path(argv[0]) == python and "ipykernel_launcher" in argv
-        except OSError, ValueError, TypeError, AttributeError:
-            kernel_current = False
-    if not plan.changed_paths and environment.exists() and kernel_current:
+    if not plan.changed_paths and environment.exists() and (plan.notebook_group is None or _kernel_is_current(root)):
         if _sync(uv, root, plan.tools.python_request, plan.groups, check=True).returncode == 0:
             _check_tools(root, plan.inherit_tools)
             return

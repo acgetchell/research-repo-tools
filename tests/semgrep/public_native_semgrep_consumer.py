@@ -9,13 +9,16 @@ import sys
 import sysconfig
 import tempfile
 from dataclasses import replace
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Thread
 from unittest.mock import patch
 from urllib.parse import unquote
 
 import pytest
 
-from research_repo_tools import config, security, semgrep_scan, semgrep_tool
+from research_repo_tools import cli, config, security, semgrep_scan, semgrep_tool
 from research_repo_tools.process import run_command_bytes
 
 
@@ -112,6 +115,37 @@ class TestNativeSemgrepConsumer:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(text.encode("utf-8"))
         return path
+
+    def test_validate_reports_native_diagnostics_and_ignores_pythonpath(self, monkeypatch, capfd):
+        # The scanner requests its metacheck pack during validation. Supply it
+        # locally so the installed CLI regression also runs offline.
+        rule = {"id": "fixture", "languages": ["python"], "pattern": "print(...)", "severity": "WARNING", "message": "fixture"}
+        self.write("registry/c/p/semgrep-rule-lints", json.dumps({"rules": [rule]}))
+        handler = partial(SimpleHTTPRequestHandler, directory=str(self.root / "registry"))
+        self.write("rrt.toml", '[semgrep]\nconfig="policy/consumer.yaml"\n')
+        rules = self.write("policy/consumer.yaml", json.dumps({"rules": [rule]}))
+        marker = self.root / "shadow-imported"
+        self.write("shadow/semgrep/__init__.py", f"from pathlib import Path\nPath({str(marker)!r}).touch()\nraise RuntimeError('scanner import redirected')\n")
+        monkeypatch.setenv("PYTHONPATH", str(self.root / "shadow"))
+        args = ["--root", str(self.root), "--config", str(self.root / "rrt.toml"), "semgrep", "validate"]
+        with ThreadingHTTPServer(("127.0.0.1", 0), handler) as registry:
+            monkeypatch.setenv("SEMGREP_URL", f"http://127.0.0.1:{registry.server_port}")
+            server = Thread(target=registry.serve_forever)
+            server.start()
+            try:
+                assert cli.main(args) == 0
+                capfd.readouterr()
+                rules.write_bytes(b"rules: [\n")
+                status = cli.main(args)
+                output = capfd.readouterr()
+                assert status != 0
+                assert "consumer.yaml" in output.out + output.err
+                assert "yaml" in (output.out + output.err).lower().replace("consumer.yaml", "")
+            finally:
+                registry.shutdown()
+                server.join()
+        assert not marker.exists()
+        assert os.environ["PYTHONPATH"] == str(self.root / "shadow")
 
     def settings(self, rules):
         self.write("rules.json", json.dumps({"rules": rules}))

@@ -1,12 +1,16 @@
 """Fresh Python-adoption consumers shared by migration and gate tests."""
 
 import json
+import os
 import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
 from research_repo_tools import python_adoption as adoption
 from research_repo_tools import python_baseline, toolchain
+from research_repo_tools.process import run_safe_command
 from tests.fixtures import snapshot as snapshot
 
 
@@ -58,7 +62,11 @@ python-version = "3.14"
         elif args[:2] == ["-m", "ipykernel"]:
             path = cwd / ".venv/share/jupyter/kernels/research-repo-tools/kernel.json"
             path.parent.mkdir(parents=True)
-            path.write_bytes(json.dumps({"argv": [str(command), "-m", "ipykernel_launcher"]}).encode())
+            path.write_bytes(json.dumps({"argv": [str(command), "-m", "ipykernel_launcher", "-f", "{connection_file}"]}).encode())
+        elif "-c" in args and args[-1] == "research-repo-tools":
+            # The fixture models uv sync, so borrow the real notebook environment for Jupyter's lookup.
+            assert Path(command).parent.parent == cwd / ".venv"
+            return run_safe_command(os.environ.get("RRT_TEST_NOTEBOOK_PYTHON", sys.executable), args, cwd=cwd, env=env, **kwargs)
         return subprocess.CompletedProcess([command, *args], 0, "", "")
 
     monkeypatch.setattr(adoption, "run_safe_command", execute)

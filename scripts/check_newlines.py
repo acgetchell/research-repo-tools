@@ -13,6 +13,7 @@ import sys
 import textwrap
 import tokenize
 import warnings
+from collections.abc import Iterator
 from pathlib import Path
 
 from research_repo_tools.text_lines import _physical_lines, _source_column
@@ -66,6 +67,38 @@ def newline_position(call: ast.Call, imports: dict[str, str]) -> int | None:
     return newline
 
 
+def _scoped_nodes(body: list[ast.stmt], inherited: dict[str, str]) -> Iterator[tuple[ast.AST, dict[str, str]]]:
+    """Pair calls and literals with the imports visible in their lexical block."""
+    enclosing = inherited.copy()
+    pending: list[tuple[ast.AST, dict[str, str]]] = [(node, enclosing) for node in reversed(body)]
+    functions = []
+    while pending:
+        node, imports = pending.pop()
+        if isinstance(node, ast.Import):
+            imports.update(
+                {alias.asname or alias.name.split(".")[0]: alias.name if alias.asname is not None else alias.name.split(".")[0] for alias in node.names}
+            )
+        elif isinstance(node, ast.ImportFrom) and node.module is not None:
+            imports.update({alias.asname or alias.name: f"{node.module}.{alias.name}" for alias in node.names})
+        elif isinstance(node, (ast.Call, ast.Constant)):
+            yield node, imports
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if isinstance(node, ast.ClassDef):
+                # Class bodies execute now. A nested class skips outer class locals.
+                class_imports = enclosing.copy()
+                pending.extend((child, class_imports) for child in reversed(node.body))
+            else:
+                functions.append(node)
+            # Defaults, decorators, bases and annotations belong to the defining block.
+            children = [child for child in ast.iter_child_nodes(node) if not isinstance(child, ast.stmt)]
+        else:
+            children = list(ast.iter_child_nodes(node))
+        pending.extend((child, imports) for child in reversed(children))
+    for function in functions:
+        # Deferred function bodies, including methods, close over the non-class scope.
+        yield from _scoped_nodes(function.body, enclosing)
+
+
 def violations(source: str | bytes, filename: str, *, embedded: bool = False) -> list[str]:
     """Find Python text writers that omit explicit newline behavior, including embedded source where selected."""
     try:
@@ -82,17 +115,9 @@ def violations(source: str | bytes, filename: str, *, embedded: bool = False) ->
         if embedded:
             return []  # Ordinary data literals need not be Python source.
         return [f"{filename}:{getattr(error, 'lineno', 1)}: invalid Python: {error}"]
-    imports: dict[str, str] = {}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            imports.update(
-                {alias.asname or alias.name.split(".")[0]: alias.name if alias.asname is not None else alias.name.split(".")[0] for alias in node.names}
-            )
-        elif isinstance(node, ast.ImportFrom) and node.module is not None:
-            imports.update({alias.asname or alias.name: f"{node.module}.{alias.name}" for alias in node.names})
     result: list[str] = []
     lines = _physical_lines(source)
-    for node in ast.walk(tree):
+    for node, imports in _scoped_nodes(tree.body, {}):
         if isinstance(node, ast.Call):
             position = newline_position(node, imports)
             if position is not None:

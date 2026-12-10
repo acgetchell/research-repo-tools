@@ -1405,6 +1405,12 @@ sys.exit(status)
             policy = parse_candidate_policy((owner / "policy.json").read_bytes())
             assert policy.first_release
             assert policy.commit is None
+            (shared,) = policy.measurement.suites
+            later = replace(shared, name="later", since="v1.2.0")
+            extended = replace(policy.measurement, suites=(shared, later))
+            assert replace(policy, measurement=extended).observations == policy.observations
+            with pytest.raises(ValueError, match="every available suite in every trial"):
+                replace(policy, measurement=replace(extended, suites=(shared, replace(later, since=policy.tag))))
             assert acquisition_assertion_digest(policy) == (owner / "acquisition.sha256").read_text(encoding="ascii").strip()
             receipt = (owner / "publication.json").read_bytes()
             assert hashlib.sha256(receipt).hexdigest() == (owner / "publication.sha256").read_text(encoding="ascii").strip()
@@ -5037,10 +5043,17 @@ class TestCandidatePublication(AcquisitionCase):
                     path.unlink(missing_ok=True)
                 else:
                     path.write_bytes(original)
+        raw_policy = json.loads(serialize_candidate_policy(policy))
+        removed = raw_policy["observations"].pop()
+        assert removed["phase"] == "current"
+        assert any(row["phase"] == "current" for row in raw_policy["observations"])
+        with pytest.raises(ValueError, match="every available suite in every trial"):
+            parse_candidate_policy(deterministic_json(raw_policy))
+        assert policy.observations[0][2] == "baseline"
         for changed in (
             replace(policy, identity="0" * 64),
             replace(policy, commit="d" * 40),
-            replace(policy, observations=policy.observations[:-1]),
+            replace(policy, observations=policy.observations[1:]),
             replace(policy, measurement=replace(policy.measurement, outputs=())),
             replace(policy, acquisition_owner="github-actions"),
         ):

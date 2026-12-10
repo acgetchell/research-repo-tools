@@ -2,8 +2,10 @@
 
 import re
 import tomllib
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 
 from research_repo_tools.workflow_uses import SHA, identity
 
@@ -14,10 +16,16 @@ TAG = re.compile(r"v?(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){0,2}")
 class ActionPolicy:
     """Upstream Action targets, wrapper compatibility checks, and identities whose pins must agree."""
 
-    targets: dict[str, str]
-    compatibility: dict[str, tuple[str, str]]
+    targets: Mapping[str, str]
+    compatibility: Mapping[str, tuple[str, str]]
     consistency: tuple[str, ...]
-    reviewed_commits: dict[str, str] = field(default_factory=dict)
+    reviewed_commits: Mapping[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "targets", MappingProxyType(dict(self.targets)))
+        object.__setattr__(self, "compatibility", MappingProxyType({action: (path, tool) for action, (path, tool) in self.compatibility.items()}))
+        object.__setattr__(self, "consistency", tuple(self.consistency))
+        object.__setattr__(self, "reviewed_commits", MappingProxyType(dict(self.reviewed_commits)))
 
 
 def load_policy(path: Path) -> ActionPolicy:

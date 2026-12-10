@@ -338,6 +338,10 @@ semgrep-check:
 semgrep-setup:
     uv run --locked --group dev research-repo-tools semgrep setup
 
+# Validate the configured consumer rule file with the verified scanner.
+semgrep-validate:
+    uv run --locked --group dev research-repo-tools semgrep validate
+
 # Repeat the package setup after tool declarations change.
 setup:
     uv run --locked --managed-python --only-group tooling research-repo-tools setup

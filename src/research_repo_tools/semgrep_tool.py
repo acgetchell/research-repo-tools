@@ -1,6 +1,7 @@
 """Verify the selected Semgrep in the caller's shared Python environment."""
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -18,10 +19,11 @@ from packaging.version import Version
 from research_repo_tools import python_baseline, python_locks, release_credentials
 from research_repo_tools._semgrep_launcher import command as command
 from research_repo_tools._semgrep_launcher import command_for_python
-from research_repo_tools.process import ExecutableNotFoundError, resolve_executable, run_command_bytes
+from research_repo_tools.config import Config
+from research_repo_tools.process import ExecutableNotFoundError, resolve_executable, run_command_bytes, run_command_live
 from research_repo_tools.toml_source import set_value, uv_settings
 
-__all__ = ["VerifiedScanner", "command", "setup", "verify"]
+__all__ = ["VerifiedScanner", "adopt_manifest", "command", "constraints", "setup", "validate", "verify"]
 
 
 def _supported_versions() -> SpecifierSet:
@@ -66,6 +68,38 @@ def constraints() -> tuple[str, ...]:
     """Published Semgrep dependency overrides, shared with uv adoption."""
     text = files("research_repo_tools").joinpath("templates/semgrep-constraints.txt").read_text(encoding="utf-8")
     return tuple(line for line in text.splitlines() if line and not line.startswith("#"))
+
+
+def _scanner_environment(binary: Path, temporary: Path) -> dict[str, str]:
+    env = _environment()
+    # The native frontend can delegate to pysemgrep by name.
+    env.update(
+        PATH=os.pathsep.join((str(binary.parent), env.get("PATH", os.defpath))),
+        SEMGREP_SETTINGS_FILE=str(temporary / "settings.yml"),
+        SEMGREP_VERSION_CACHE_PATH=str(temporary / "version-cache"),
+        SEMGREP_LOG_FILE=str(temporary / "semgrep.log"),
+    )
+    return env
+
+
+def validate(settings: Config) -> int:
+    """Stream native rule validation diagnostics and return the scanner's status."""
+    if settings.semgrep.config is None:
+        raise ValueError("Semgrep validation requires semgrep.config")
+    rules = settings.path(settings.semgrep.config)
+    if not rules.is_file():
+        raise ValueError(f"Semgrep configuration must be a regular file: {rules}")
+    binary = setup(settings.root)
+    executable, *launcher = command(binary)
+    with tempfile.TemporaryDirectory(prefix="research-semgrep-validate-") as directory:
+        return run_command_live(
+            executable,
+            [*launcher, "scan", "--validate", "--metrics", "off", "--disable-version-check", "--config", str(rules)],
+            cwd=settings.root,
+            env=_scanner_environment(binary, Path(directory)),
+            timeout=settings.semgrep.timeout,
+            check=False,
+        ).returncode
 
 
 def adopt_manifest(text: str) -> str:
@@ -174,19 +208,13 @@ def verify(root: Path, *, python: Path | None = None, uv: str | Path = "uv") -> 
             raise ValueError("the shared environment did not return an existing absolute Semgrep executable")
         binary = resolve_executable(Path(path), cwd=root, env=env).resolve()
         with tempfile.TemporaryDirectory(prefix="research-semgrep-tool-") as directory:
-            temporary = Path(directory)
-            env.update(
-                SEMGREP_SETTINGS_FILE=str(temporary / "settings.yml"),
-                SEMGREP_VERSION_CACHE_PATH=str(temporary / "version-cache"),
-                SEMGREP_LOG_FILE=str(temporary / "semgrep.log"),
-            )
             executable, *arguments = command_for_python(binary, interpreter)
             observed = (
                 run_command_bytes(
                     executable,
                     [*arguments, "--disable-version-check", "--version"],
                     cwd=root,
-                    env=env,
+                    env=_scanner_environment(binary, Path(directory)),
                     timeout=30,
                 )
                 .stdout.decode("utf-8")

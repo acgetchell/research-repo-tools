@@ -208,6 +208,8 @@ and produce complete-run v4 and v5 respectively; see the
 [complete-run APIs](complete-run-api.md).
 The first-release path uses an unscheduled schema-5 plan and emits
 complete-run v6 evidence for the current phase only.
+A declared benchmark series with no eligible predecessor emits current-only
+complete-run v7 evidence, including the series selection and workload identity.
 
 `complete_runs.ratio_incompatibilities` returns retained diagnostic reasons
 without probing today's host. `validate_run_evidence` establishes acquisition

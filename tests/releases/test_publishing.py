@@ -70,7 +70,7 @@ def consumer(tmp_path, monkeypatch):
     }
     monkeypatch.setattr(publishing, "_api", lambda root, repo, endpoint, **kwargs: evidence[endpoint])
     monkeypatch.setattr(assets, "_gh", lambda root, args: json.dumps(evidence[args[-1].removeprefix("repos/example/project/")]).encode())
-    release = GitHubRelease("example/project", "v1.2.3", 9, False, False, False, (("sample-1.2.3.tgz", 3, 42, None),))
+    release = GitHubRelease("example/project", "v1.2.3", 9, False, False, False, (("sample-1.2.3.tgz", 3, 42, None),), asset_states=((3, "uploaded"),))
     monkeypatch.setattr(publishing, "lookup_release", lambda *args: release)
     return settings, evidence, release
 

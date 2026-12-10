@@ -226,11 +226,13 @@ class TestNotebookProject:
             assert result.source.read_bytes() == original
             assert list(project.artifacts.glob("research-notebook-*")) == []
 
-    def test_real_cell_failure_survives_kernel_cleanup_failure(self):
+    @pytest.mark.parametrize("cell_fails", [False, True], ids=["cleanup-only", "cell-and-cleanup"])
+    def test_kernel_cleanup_failure_preserves_cell_outcome(self, cell_fails):
         from nbclient import NotebookClient
 
+        last_statement = "raise ValueError('original cell failure')" if cell_fails else "print('cell completed')"
         original = self.write_notebook(
-            "import os\nfrom pathlib import Path\nPath('kernel.pid').write_bytes(str(os.getpid()).encode('ascii'))\nraise ValueError('original cell failure')\n"
+            f"import os\nfrom pathlib import Path\nPath('kernel.pid').write_bytes(str(os.getpid()).encode('ascii'))\n{last_statement}\n"
         )
         native_cleanup = NotebookClient._async_cleanup_kernel
         cleanups = []
@@ -244,11 +246,19 @@ class TestNotebookProject:
             with patch.object(NotebookClient, "_async_cleanup_kernel", cleanup):
                 result = project.execute(self.relative)
             assert result.returncode == 1
-            assert result.report["error"]["type"] == "ExceptionGroup"
-            assert "original cell failure" in result.report["error"]["message"]
+            assert result.report["status"] == "failed"
+            assert json.loads(result.report_path.read_bytes()) == result.report
             assert "failure after native kernel cleanup" in result.report["error"]["message"]
             assert cleanups == [True]
-            assert result.report["failed_cell"] == {"index": 1, "id": "integration-cell"}
+            if cell_fails:
+                assert result.report["failed_cell"] == {"index": 1, "id": "integration-cell"}
+                assert result.report["error"]["type"] == "ExceptionGroup"
+                assert "original cell failure" in result.report["error"]["message"]
+            else:
+                cell = json.loads(result.notebook_path.read_bytes())["cells"][0]
+                assert cell["outputs"][0]["text"] == "cell completed\n"
+                assert result.report["failed_cell"] is None
+                assert result.report["error"]["type"] == "OSError"
             assert not psutil.pid_exists(int((project.root / "kernel.pid").read_bytes()))
             assert result.source.read_bytes() == original
 

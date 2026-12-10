@@ -700,6 +700,20 @@ def test_draft_waits_for_the_same_preparation_run(monkeypatch, capsys, release_h
     assert "/actions/runs/42" in result.err and len(sleeps) == 2
 
 
+def test_visible_preparation_has_an_overall_deadline(monkeypatch, release_handoff):
+    budget = release_handoff._PREPARATION_WAIT_SECONDS
+    # A pending first observation and an in-progress second observation share one deadline.
+    clock = iter([0, budget - 2, budget])
+    runs = iter(["queued", "in_progress"])
+    sleeps = []
+    monkeypatch.setattr(release_handoff, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(release_handoff, "sleep", sleeps.append)
+    monkeypatch.setattr(release_handoff, "api", lambda _: {"total_count": 1, "workflow_runs": [preparation_run(status=next(runs), conclusion=None)]})
+    with pytest.raises(ValueError, match=f"still in_progress: https://github.com/.*/actions/runs/42; inspect the run and retry just release-draft {TAG}"):
+        release_handoff._wait_for_preparation(TAG, COMMIT)
+    assert sleeps == [2]
+
+
 @pytest.mark.parametrize("reply", [{}, {"total_count": True, "workflow_runs": [preparation_run()]}, {"total_count": 1, "workflow_runs": [{}]}])
 def test_malformed_preparation_listing_reports_a_cli_error(tmp_path, monkeypatch, capsys, release_handoff, reply):
     monkeypatch.setenv("RRT_RELEASE_CHECKOUT", str(tmp_path))
@@ -1647,7 +1661,7 @@ def test_workflows_preserve_native_gates_and_promote_without_rebuilding():
     assert int(next(step["with"]["retention-days"] for step in verify["steps"] if step.get("id") == "distributions")) > 30
 
 
-def test_preparation_wait_covers_the_producer_critical_path_and_leaves_promotion_time():
+def test_preparation_wait_covers_the_producer_critical_path_and_leaves_promotion_time(release_handoff):
     ci = yaml.load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
     prepare = yaml.load((ROOT / ".github/workflows/prepare-release.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
 
@@ -1662,6 +1676,7 @@ def test_preparation_wait_covers_the_producer_critical_path_and_leaves_promotion
     delay = (defaults["attempts"].default - 1) * defaults["interval"].default
     assert delay >= budget("release-evidence") * 60
     assert int(prepare["jobs"]["stage"]["timeout-minutes"]) * 60 >= delay + 30 * 60
+    assert release_handoff._PREPARATION_WAIT_SECONDS > sum(int(job["timeout-minutes"]) * 60 for job in prepare["jobs"].values())
 
 
 def test_promotion_accepts_matching_branch_suffixes_across_observations(remote, tmp_path):

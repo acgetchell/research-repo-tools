@@ -361,6 +361,26 @@ class TestPublishingConsumer:
                 with pytest.raises(ValueError):
                     verify_publication(settings, "v1.2.3", target=ReleaseTarget("example/project", "v1.2.3", 9, sha))
 
+    def test_configured_publication_requires_a_completed_asset_upload(self):
+        settings = self.settings("pypi", **{"required-assets": ["sample-{version}.tgz"]})
+        tag = "v1.2.3"
+        draft = GitHubRelease("example/project", tag, 9, True, False, False, (("sample-1.2.3.tgz", 2, 20, None),), asset_states=((2, "starter"),))
+        with (
+            patch("research_repo_tools.release_publishing.run_git_command", return_value=subprocess.CompletedProcess([], 0, "a" * 40)),
+            patch("research_repo_tools.release_publishing._check_release_source", return_value="a" * 40),
+            patch("research_repo_tools.release_publishing.lookup_release", return_value=draft) as lookup,
+            patch("research_repo_tools.release_publishing.revalidate_release_target", side_effect=AssertionError("incomplete upload passed the draft gate")),
+            patch("research_repo_tools.release_publishing._publish_release") as publish,
+            patch("research_repo_tools.release_publishing.wait_for_version") as registry_lookup,
+        ):
+            with pytest.raises(ValueError, match=r"sample-1\.2\.3\.tgz.*incomplete"):
+                publish_reviewed_release(settings, tag)
+            publish.assert_not_called()
+            lookup.return_value = replace(draft, draft=False)
+            with pytest.raises(ValueError, match=r"sample-1\.2\.3\.tgz.*incomplete"):
+                verify_publication(settings, tag)
+            registry_lookup.assert_not_called()
+
     def test_all_unmet_checks_have_actionable_exact_commit_diagnostics(self):
         sha = "a" * 40
         checks = tuple(RequiredCheck(name, 15368) for name in ("running", "queued", "failed", "cancelled", "missing", "ambiguous", "wrong-provider", "passed"))

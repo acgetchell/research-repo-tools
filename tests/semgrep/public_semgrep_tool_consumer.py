@@ -132,6 +132,32 @@ class TestSemgrepTool:
         assert len(self.calls) == 2
         assert self.calls[0][0] == self.python
 
+    def test_validate_forwards_scanner_status_and_selects_its_companion_tools(self):
+        rules = self.root / "rules.yaml"
+        rules.touch()
+        settings = self.root / "rrt.toml"
+        settings.write_bytes(b'[semgrep]\nconfig="rules.yaml"\ntimeout=23\n')
+        with (
+            patch.object(semgrep_tool, "setup", return_value=self.binary),
+            patch.object(semgrep_tool, "run_command_live", return_value=subprocess.CompletedProcess([], 37)) as live,
+        ):
+            assert cli.main(["--root", str(self.root), "--config", str(settings), "semgrep", "validate"]) == 37
+        executable, args = live.call_args.args
+        assert [executable, *args] == [
+            *semgrep_tool.command(self.binary),
+            "scan",
+            "--validate",
+            "--metrics",
+            "off",
+            "--disable-version-check",
+            "--config",
+            str(rules),
+        ]
+        options = live.call_args.kwargs
+        assert options["cwd"] == self.root and options["timeout"] == 23 and options["check"] is False
+        assert Path(options["env"]["PATH"].split(os.pathsep)[0]) == self.binary.parent
+        assert not Path(options["env"]["SEMGREP_SETTINGS_FILE"]).parent.exists()
+
     def test_missing_python_interpreter_fails_before_running_commands(self):
         with patch.object(semgrep_tool, "run_command_bytes") as run:
             with pytest.raises(RuntimeError, match="Semgrep .* setup failed"):

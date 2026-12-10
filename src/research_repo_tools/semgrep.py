@@ -237,7 +237,8 @@ def check(config: Config, *, rust_docs: bool = False) -> int:
     missing = selected_rules - positives
     if missing:
         raise ValueError(f"Semgrep rules without positive fixtures: {', '.join(sorted(missing))}")
-    invocation = semgrep_tool.command(semgrep_tool.setup(config.root))
+    binary = semgrep_tool.setup(config.root)
+    invocation = semgrep_tool.command(binary)
     with tempfile.TemporaryDirectory(prefix="research-repo-semgrep-") as directory:
         temporary = Path(directory)
         for index, case in enumerate(selected):
@@ -264,14 +265,7 @@ def check(config: Config, *, rust_docs: bool = False) -> int:
                 encoding="utf-8",
                 newline="\n",
             )
-            env = {
-                **semgrep_tool._environment(),
-                "SEMGREP_SEND_METRICS": "off",
-                "SEMGREP_SETTINGS_FILE": str(generated.parent / "settings.yml"),
-                "SEMGREP_VERSION_CACHE_PATH": str(generated.parent / "version-cache"),
-                "SEMGREP_LOG_FILE": str(generated.parent / "semgrep.log"),
-                "OTEL_SDK_DISABLED": "true",
-            }
+            env = semgrep_tool._scanner_environment(binary, generated.parent)
             target = str(path.relative_to(cwd)) if path.is_relative_to(cwd) else str(path)
             # Scan original fixture paths so filename/directory rules retain meaning.
             result = run_safe_command(

@@ -184,7 +184,9 @@ in `tooling`, opt in to [automatic supplier adoption](#automatically-adopting-a-
 
 A uv workspace resolves eligible root and member group pins together against its shared lock. Runtime compatibility ranges
 and optional consumer profiles retain their declared constraints. With `inherit-rust = true` and supplier discovery disabled,
-the installed shared package supplies the Rust channel. If the root environment
+the installed shared package supplies the Rust channel. Consumers that also enable
+[`inherit-rust-msrv`](../README.md#inherit-the-shared-rust-compiler) update the declared
+minimum Rust version in the root `Cargo.toml` together with `rust-toolchain.toml`. If the root environment
 does not include it, the updater synchronizes the root with a member that declares the supplier as a
 dependency, in a dependency group, or in an extra. Unrelated workspace members stay outside that sync.
 When groups conflict, uv checks which supplier scope can be installed alongside `dev`. For an editable

@@ -6,6 +6,7 @@ Neither a self-authored policy nor this integrity receipt authenticates a run.
 
 import json
 import tempfile
+from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -121,16 +122,23 @@ class CandidatePolicy:
         keys = [(trial, suite, phase) for trial, suite, phase, _ in observations]
         if not keys or len(set(keys)) != len(keys):
             raise ValueError("candidate assertions must be nonempty and unique")
+        trials = schedule.trials if schedule is not None else 1
+        suites = {suite.name: suite for suite in self.measurement.suites}
         for trial, suite, phase, source in observations:
             if (
                 type(trial) is not int
-                or not 1 <= trial <= (schedule.trials if schedule is not None else 1)
-                or suite not in {s.name for s in self.measurement.suites}
+                or not 1 <= trial <= trials
+                or suite not in suites
                 or phase not in {"baseline", "current"}
                 or (self.current_only and phase != "current")
                 or not isinstance(source, Provenance)
             ):
                 raise ValueError("invalid candidate observation assertion")
+        # With unique keys and trial numbers in range, each available suite must
+        # contribute exactly one current observation per trial.
+        current = Counter(suite for _, suite, phase in keys if phase == "current")
+        if not current or current != {name: trials for name, suite in suites.items() if suite.available(self.tag)}:
+            raise ValueError("current observation assertions must cover every available suite in every trial")
         object.__setattr__(self, "observations", tuple(sorted(observations)))
 
 

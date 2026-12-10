@@ -538,6 +538,11 @@ not affinity, container quotas or free memory. Missing facilities, denied access
 malformed data, missing tools and failed/timed-out version probes stay unknown.
 Configured commands run with UTF-8 decoding in the selected root, using a C locale.
 Probes replace the provided environment (or inherit the caller's if absent).
+The OS label records the macOS product release (Darwin kernel release if unavailable),
+Linux kernel release with architecture and available libc details, or Windows
+kernel version including the build number. Comparisons requiring an exact
+`context.os` match can distinguish these labels from older captures that used
+Python's full platform description.
 
 `measurement.capture_provenance(..., env=None)` builds on that host record;
 it requires successful configured version probes for measured evidence.

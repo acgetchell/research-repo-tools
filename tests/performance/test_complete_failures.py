@@ -89,9 +89,10 @@ def test_platform_count_models_without_changing_os_identity(tmp_path):
 def test_failed_probes_and_invalid_retained_types_stay_unknown(tmp_path):
     with (
         patch.object(host_metadata, "run_command", side_effect=subprocess.TimeoutExpired("tool", 1)),
-        patch.object(host_metadata, "cpu_description", return_value="unavailable"),
+        patch.object(host_metadata, "cpu_description", return_value="unavailable") as cpu,
     ):
-        host = capture_host(tmp_path, probes=(("slow", ("slow", "--version")),), timeout=1)
+        host = capture_host(tmp_path, probes=(("slow", ("slow", "--version")),), env={"PATH": "selected-tools"}, timeout=1)
+        cpu.assert_called_once_with(cwd=tmp_path.resolve(), env={"PATH": "selected-tools", "LC_ALL": "C", "LANG": "C"}, timeout=1)
     assert dict(host.tools)["slow"] is None
     assert host.cpu is None
     for key, value in (("physical_cores", True), ("memory_bytes", -1), ("logical_threads", "8"), ("cpu", 1), ("tools", {"rustc": False})):

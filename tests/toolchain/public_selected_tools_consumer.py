@@ -235,6 +235,21 @@ class TestSelectedTools:
                 failed = [(row["name"], row["required"], row["actual"]) for row in json.loads(out.getvalue()) if not row["ok"]]
                 assert failed == ([("rust-toolchain.toml", "1.98.1", "1.98.0")] if name == "cargo" else [])
 
+    def test_msrv_drift_with_an_aligned_compiler(self):
+        with (self.root / "pyproject.toml").open("ab") as manifest:
+            manifest.write(b"\n[tool.research-repo-tools.toolchain]\ninherit-rust=true\ninherit-rust-msrv=true\n")
+        cargo = self.root / "Cargo.toml"
+        assert self.invoke("sync", ["cargo"]) == 0
+        args = ["--root", str(self.root), "toolchain", "check", "--tool", "cargo", "--json"]
+        with patch.object(toolchain_config, "shared_rust_channel", return_value="1.98.0"):
+            cargo.write_bytes(b'[package]\nrust-version="1.78"\n')
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                assert cli.main(args) == 1
+            failed = [row for row in json.loads(out.getvalue()) if not row["ok"]]
+            assert [(row["name"], row["required"], row["actual"]) for row in failed] == [("Cargo.toml package.rust-version", "1.98.0", "1.78")]
+            cargo.write_bytes(b'[package]\nrust-version="1.98.0"\n')
+            assert cli.main(args) == 0
+
     def test_api_selection_and_run_preserve_native_environment_exit_and_credentials(self, subtests):
         runtime = toolchain.Runtime(self.tools.plan, tools=["cargo"])
         runtime.sync()

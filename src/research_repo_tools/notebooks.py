@@ -384,6 +384,7 @@ async def _execute_async(node: NotebookNode, *, cwd: Path, timeout: int, env: di
         # Keep shutdown outside nbclient's context so it cannot replace a cell
         # failure before we can retain both the execution and cleanup errors.
         await client.async_execute(cwd=str(cwd), env=env, cleanup_kc=False)
+        progress.clear()  # Any subsequent shutdown failure belongs to the kernel.
     except BaseException as error:
         execution_error = error
         raise

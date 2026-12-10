@@ -3,6 +3,8 @@
 import copy
 import hashlib
 import json
+import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -229,7 +231,7 @@ class TestCommandTiming:
             "z-last\t2\t0.000000100\t0.000000100\t0.000000101",
         ]
 
-    def test_native_globs_and_offline_windows_case_matching(self) -> None:
+    def test_native_globs_and_offline_windows_case_matching(self, subtests) -> None:
         self.declare(warmups=0, repeats=1)
         declaration = self.root / "timing.toml"
         pattern = "*.PY" if sys.platform == "win32" else "*.py"
@@ -239,13 +241,31 @@ class TestCommandTiming:
         assert raw["runner"]["platform"] == sys.platform
         # Deterministic retained-Windows model supplements the native glob run;
         # it never changes this process's OS identity or touches source paths.
-        raw["runner"]["platform"] = "win32"
-        raw["policy"]["sources"] = ["*.PY"]
-        with patch.object(Path, "stat", side_effect=AssertionError("offline glob validation touched filesystem")):
-            assert "a-first\t1\t" in summarize_commands(json.dumps(raw).encode())
-        raw["runner"]["platform"] = "darwin"
-        with pytest.raises(ValueError, match="omits a declared pattern"):
-            validate_command_timing(json.dumps(raw).encode())
+        for platform_name, root_path, executable, foreign_path in (
+            ("win32", r"C:\study", r"\\tools\bin\python.exe", "/usr/bin/python"),
+            ("darwin", "/study", "/usr/bin/python", r"C:\study"),
+            ("linux", "/study", "/usr/bin/python", r"C:\study"),
+        ):
+            raw["runner"]["platform"] = platform_name
+            raw["policy"]["sources"] = ["*.PY" if platform_name == "win32" else "*.py"]
+            raw["root"] = root_path
+            raw["runner"]["executable"] = executable
+            for receipt in raw["commands"].values():
+                receipt["executable"] = executable
+            with patch.object(Path, "stat", side_effect=AssertionError("offline path validation touched filesystem")):
+                assert "a-first\t1\t" in summarize_commands(json.dumps(raw).encode())
+                for record, key, label in (
+                    (raw, "root", "root"),
+                    (raw["runner"], "executable", "runner executable"),
+                    (raw["commands"]["case/a-first"], "executable", "resolved executable"),
+                ):
+                    with subtests.test(platform=platform_name, field=label), patch.dict(record, {key: foreign_path}):
+                        with pytest.raises(ValueError, match=f"{label} must be a retained absolute native path"):
+                            validate_command_timing(json.dumps(raw).encode())
+                if platform_name != "win32":
+                    raw["policy"]["sources"] = ["*.PY"]
+                    with pytest.raises(ValueError, match="omits a declared pattern"):
+                        validate_command_timing(json.dumps(raw).encode())
 
     def test_invalid_clock_observations_never_publish(self, subtests) -> None:
         import research_repo_tools.command_timing as timing
@@ -366,3 +386,25 @@ class TestCommandTiming:
                     (self.root / "result.json").unlink()
                 else:
                     assert not (self.root / "result.json").exists()
+
+    def test_publication_rechecks_which_executable_the_declared_path_selects(self, monkeypatch) -> None:
+        import research_repo_tools.files as publication_files
+
+        interpreter = Path(sys.executable)
+        earlier = self.root / "earlier"
+        earlier.mkdir()
+        monkeypatch.setenv("PATH", os.pathsep.join((str(earlier), str(interpreter.parent), os.environ["PATH"])))
+        self.declare(warmups=0, repeats=1, preflight_python=interpreter.name)
+        stage_bytes = publication_files._stage_bytes
+
+        def shadow_after_staging(path, payload, **options):
+            candidate = stage_bytes(path, payload, **options)
+            shutil.copy2(interpreter, earlier / interpreter.name)
+            return candidate
+
+        with (
+            patch.object(publication_files, "_stage_bytes", side_effect=shadow_after_staging),
+            pytest.raises(ValueError, match="executable changed.*preflight/0"),
+        ):
+            publish_command_timing(self.root, "timing.toml", "result.json")
+        assert not (self.root / "result.json").exists()

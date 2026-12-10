@@ -226,7 +226,7 @@ def main() -> None:
     pythons = [path.absolute() for path in (args.python or [Path(sys.executable)])]
     # Explicitly select ordinary import behavior and isolate caller redirections.
     env = {key: value for key, value in os.environ.items() if not key.startswith(("PYTHON", "UV_")) and key != "VIRTUAL_ENV"}
-    env.update(PYTHONDONTWRITEBYTECODE="1", PYTHON_COLORS="0", NO_COLOR="1")
+    env.update(PYTHON_COLORS="0", NO_COLOR="1")
     records = []
     script = Path(__file__).resolve()
     if args.output is not None:
@@ -234,7 +234,9 @@ def main() -> None:
     script_digest = hashlib.sha256(script.read_bytes()).hexdigest()
     source_digests = {source: source_digest(source) for source in sources}
     with tempfile.TemporaryDirectory(prefix="python-workflows-") as directory:
-        root = Path(directory).resolve()
+        workspace = Path(directory).resolve()
+        root = workspace / "fixture"
+        root.mkdir()
         names = [f"group {index % 12}/nested/café {index:04}.py" for index in range(args.files)]
         for name in names:
             path = root / name
@@ -242,8 +244,14 @@ def main() -> None:
             path.write_bytes(b"def value() -> int:\n    return 1\n")
         inventory = root / "inventory.json"
         inventory.write_text(json.dumps(names), encoding="utf-8", newline="\n")
-        for python in pythons:
-            tools_env = {**env, "PATH": str(python.parent) + os.pathsep + env.get("PATH", "")}
+        for index, python in enumerate(pythons):
+            tools_env = {**env, "PYTHONPYCACHEPREFIX": str(workspace / f"bytecode-{index}"), "PATH": str(python.parent) + os.pathsep + env.get("PATH", "")}
+            # Fresh per-case caches exclude stale adjacent bytecode and isolate sources
+            # with the same drive-relative paths on Windows. Discarded warmups populate them.
+            source_envs = {
+                source: {**tools_env, "PYTHONPYCACHEPREFIX": str(workspace / f"bytecode-{index}-{number}"), "PYTHONPATH": str(source)}
+                for number, source in enumerate(sources)
+            }
             variants = ("off", "on") if args.jit_pair else ("default",)
             metadata = {}
             for variant in variants:
@@ -288,7 +296,7 @@ def main() -> None:
             for source in sources:
                 probe = execute(
                     [str(python), "-c", "import research_repo_tools; print(research_repo_tools.__file__)"],
-                    env={**tools_env, "PYTHONPATH": str(source)},
+                    env=source_envs[source],
                     label=f"source probe {source} with {python}",
                 )
                 if Path(probe.stdout.strip()).resolve() != (source / "research_repo_tools/__init__.py").resolve():
@@ -300,7 +308,7 @@ def main() -> None:
                 for trial in range(args.trials + 1):
                     ordered = cases if trial % 2 == 0 else list(reversed(cases))
                     for source, variant in ordered:
-                        case_env = {**tools_env, "PYTHONPATH": str(source), **({"PYTHON_JIT": "1" if variant == "on" else "0"} if variant != "default" else {})}
+                        case_env = {**source_envs[source], **({"PYTHON_JIT": "1" if variant == "on" else "0"} if variant != "default" else {})}
                         command = (
                             [str(python), str(script), "--worker", mode, "--root", str(root), "--inventory", str(inventory), "--source", str(source)]
                             if mode in {"selection", "selection-warm", "validation"}

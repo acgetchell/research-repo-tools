@@ -185,10 +185,12 @@ class SuiteRun:
 
     @property
     def first_release(self) -> bool:
+        """Return whether this run captured the project's first stable release."""
         return self.mode is SuiteRunMode.FIRST_RELEASE
 
     @property
     def series_baseline(self) -> bool:
+        """Return whether this run established the initial baseline for a declared benchmark series."""
         return self.mode is SuiteRunMode.SERIES_BASELINE
 
     @property
@@ -208,7 +210,7 @@ class SuiteRun:
 
     @property
     def phases(self) -> tuple[tuple[str, PhaseView], ...]:
-        """Build report phase views for paired or first-release observations."""
+        """Build baseline and current views for paired runs, or just the current view for first releases and series baselines."""
         settings = self.plan.suites[0].measurement.baseline.policy
         result = []
         for phase in ("current",) if self.current_only else ("baseline", "current"):

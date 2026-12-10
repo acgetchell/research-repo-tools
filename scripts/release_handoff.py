@@ -21,6 +21,9 @@ from research_repo_tools.release_backup import _distribution_selection, accept_d
 from research_repo_tools.release_summary import render_distribution_summary
 from research_repo_tools.release_validation import REPOSITORY, api, redact_release_diagnostic
 
+# Allow both preparation jobs (15 and 150 minutes) plus runner queue time.
+_PREPARATION_WAIT_SECONDS = 4 * 60 * 60
+
 
 def _handoff_directory(root: Path, tag: str) -> Path:
     return handoff_directory(root, REPOSITORY, tag)
@@ -174,7 +177,8 @@ def _require_merged_release(root: Path, tag: str, commit: str) -> None:
 def _wait_for_preparation(tag: str, commit: str) -> None:
     """Wait for the unique tag-push preparation run before accepting its draft."""
     endpoint = f"actions/workflows/prepare-release.yml/runs?event=push&branch={tag}&head_sha={commit}&per_page=2"
-    visible_by = monotonic() + 120
+    started = monotonic()
+    visible_by = started + 120
     run_id = None
     print(f"Checking GitHub draft preparation for {tag} at {commit[:7]}...", file=sys.stderr)
     while True:
@@ -205,10 +209,13 @@ def _wait_for_preparation(tag: str, commit: str) -> None:
             return
         if run["status"] not in ("requested", "queued", "pending", "waiting", "in_progress"):
             raise ValueError(f"unexpected draft preparation status {run['status']}: {url}")
+        remaining = started + _PREPARATION_WAIT_SECONDS - monotonic()
+        if remaining <= 0:
+            raise ValueError(f"draft preparation is still {run['status']}: {url}; inspect the run and retry just release-draft {tag}")
         if run_id is None:
             print(f"Waiting for draft preparation: {url}", file=sys.stderr)
         run_id = identifier
-        sleep(15)
+        sleep(min(15, remaining))
 
 
 def capture_draft(root: Path, tag: str) -> Path:

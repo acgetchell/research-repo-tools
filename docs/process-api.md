@@ -153,7 +153,7 @@ Type annotations are shipped through `py.typed`.
 | Import | Contract |
 | --- | --- |
 | `ExecutableNotFoundError` | Executable discovery failed, before a child was launched |
-| `cpu_description() -> str` | Available host CPU description, or `unavailable` without invented provenance |
+| `cpu_description(*, cwd=None, env=None, timeout=300.0) -> str` | Available host CPU description or `unavailable`. The macOS model probe and the macOS/Linux `uname -p` fallback each use the supplied working directory, environment and timeout in seconds. Windows reads `PROCESSOR_IDENTIFIER` from the selected environment. |
 | `format_exception_diagnostics(error, *, single_line=False) -> str` | Render command, timeout, or grouped publication failures; byte diagnostics use UTF-8 with replacement; text is human-readable, not a parsing contract |
 | `resolve_executable(command, *, cwd=None, env=None) -> Path` | Resolve a name or explicit `str`/`Path` to an absolute executable path without executing it |
 | `run_command(command, args=(), *, cwd=None, env=None, input=None, encoding="utf-8", errors="strict", timeout=300.0, check=True) -> CompletedProcess[str]` | Encode text stdin and decode captured stdout/stderr with the specified codec; preserve newlines on every platform |

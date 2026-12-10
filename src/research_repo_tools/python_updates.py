@@ -208,11 +208,12 @@ def update(
     planned = dict(promotion.writes) if promotion is not None else {}
     targets = tuple(dict.fromkeys((*targets, *workspace, *planned)))
     rust_pin = settings.root / "rust-toolchain.toml"
+    rust_files = (rust_pin, settings.root / "Cargo.toml") if settings.toolchain.inherit_rust_msrv else (rust_pin,)
     inherit_rust = settings.toolchain.inherit_rust and promote is None
     if inherit_rust:
         if rust_pin.is_symlink() or rust_pin.is_junction() or not rust_pin.is_file():
             raise ValueError("inherit-rust requires a regular rust-toolchain.toml")
-        targets += (rust_pin,)
+        targets += rust_files
     had_environment = {project: (project / ".venv").exists() for project in active_projects}
     attempted_sync: list[Path] = []
     originals: Mapping[Path, bytes | None] = dict[Path, bytes | None]()
@@ -315,16 +316,22 @@ def update(
                     _check_tools(promotion_root, settings.toolchain.inherit_python_tools)
             if rust_package is not None:
                 channel = toolchain_config.shared_rust_channel(rust_package)
-                original = originals[rust_pin]
-                if original is None or runtime.plan.rust is None:
+                if runtime.plan.rust is None:
                     raise ValueError("inherit-rust requires a checked-in rust-toolchain.toml")
-                updated = toolchain_config.adopted_rust_pin(original, channel)
-                if updated != original:
+                rust_inputs = {path.name: originals[path] for path in rust_files}
+                updates = toolchain_config.rust_adoption_changes(rust_inputs, channel, inherit_msrv=settings.toolchain.inherit_rust_msrv)
+                if rust_pin.name in updates:
                     # Cargo tools are keyed by compiler version. Install the new selection
                     # while the original declarations and environment can still be restored.
                     next_plan = replace(runtime.plan, rust=replace(runtime.plan.rust, channel=channel))
                     toolchain.Runtime(next_plan).sync()
-                    files.replace_many({rust_pin: updated}, expected={rust_pin: original})
+                if updates:
+                    for name in updates:
+                        print(f"Updating {name} to Rust {channel}", flush=True)
+                    files.replace_many(
+                        {settings.root / name: data for name, data in updates.items()},
+                        expected={settings.root / name: data for name, data in rust_inputs.items() if data is not None},
+                    )
             for manifest in workspace:
                 if manifest.read_bytes() != planned.get(manifest, originals[manifest]):
                     raise ValueError(f"workspace manifest changed during supplier update: {manifest}")

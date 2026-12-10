@@ -479,15 +479,18 @@ def run_safe_command(
     return _run_text_command(command, args, cwd, f"run_safe_command for {command}", kwargs)
 
 
-def _darwin_cpu_model() -> str:
+def _host_system_machine() -> tuple[str, str]:
+    if sys.platform == "win32":
+        # platform.uname() may run cmd's ver command when WMI is unavailable.
+        # WOW64 exposes the native architecture separately from the process architecture.
+        return "Windows", os.environ.get("PROCESSOR_ARCHITEW6432") or os.environ.get("PROCESSOR_ARCHITECTURE", "")
+    return platform.system(), platform.machine()
+
+
+def _cpu_model_probe(command: str, args: list[str], cwd: Path | None, env: Mapping[str, str] | None, timeout: float) -> str:
     try:
-        return run_safe_command("sysctl", ["-n", "machdep.cpu.brand_string"]).stdout.strip()
-    except (
-        ExecutableNotFoundError,
-        OSError,
-        subprocess.CalledProcessError,
-        subprocess.TimeoutExpired,
-    ):
+        return run_command(command, args, cwd=cwd, env=env, timeout=timeout).stdout.strip()
+    except ExecutableNotFoundError, OSError, subprocess.SubprocessError, UnicodeError:
         return ""
 
 
@@ -497,29 +500,26 @@ def _linux_cpu_model() -> str:
             field, separator, value = line.partition(":")
             if separator and field.strip().casefold() in {"model name", "hardware"} and value.strip():
                 return value.strip()
-    except OSError:
+    except OSError, UnicodeError:
         pass
     return ""
 
 
-def cpu_description() -> str:
-    """Return a reproducible processor model plus architecture when available."""
-    machine = platform.machine().strip()
-    model_by_system = {
-        "Darwin": _darwin_cpu_model,
-        "Linux": _linux_cpu_model,
-        "Windows": lambda: os.environ.get("PROCESSOR_IDENTIFIER", "").strip(),
-    }
-    model_factory = model_by_system.get(platform.system())
-    model = "" if model_factory is None else model_factory()
-    unknown = _GENERIC_CPU_NAMES | {machine.casefold()}
-    if model.casefold() in unknown:
+def cpu_description(*, cwd: Path | None = None, env: Mapping[str, str] | None = None, timeout: float = DEFAULT_COMMAND_TIMEOUT_SECONDS) -> str:
+    """Return a processor model and architecture; each external probe uses the caller's process settings."""
+    system, machine = _host_system_machine()
+    if system == "Darwin":
+        model = _cpu_model_probe("sysctl", ["-n", "machdep.cpu.brand_string"], cwd, env, timeout)
+    elif system == "Linux":
+        model = _linux_cpu_model()
+    elif system == "Windows":
+        model = (os.environ if env is None else _windows_environment(env)).get("PROCESSOR_IDENTIFIER", "").strip()
+    else:
         model = ""
-
-    processor = platform.processor().strip()
-    if not model and processor.casefold() not in unknown:
-        model = processor
-    if not model:
+    unknown = _GENERIC_CPU_NAMES | {"", machine.casefold()}
+    if model.casefold() in unknown and system in {"Darwin", "Linux"}:
+        model = _cpu_model_probe("uname", ["-p"], cwd, env, timeout)
+    if model.casefold() in unknown:
         return "unavailable"
     if machine and machine.casefold() not in model.casefold():
         return f"{model} ({machine})"

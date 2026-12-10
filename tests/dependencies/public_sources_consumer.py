@@ -1716,8 +1716,11 @@ class TestSourceWorkflows:
         rust = self.root / "rust-toolchain.toml"
         original_rust = b"[toolchain]\r\nchannel = '1.98.0' # keep\r\nprofile = 'minimal'\r\n"
         rust.write_bytes(original_rust)
+        cargo = self.root / "Cargo.toml"
+        original_msrv = b"[package]\r\nname='consumer'\r\nversion='1.0.0'\r\nrust-version = '1.78' # published minimum\r\n"
+        cargo.write_bytes(original_msrv)
         if not workspace:
-            manifest.write_bytes(manifest.read_bytes() + b"[tool.research-repo-tools.toolchain]\ninherit-rust=true\n")
+            manifest.write_bytes(manifest.read_bytes() + b"[tool.research-repo-tools.toolchain]\ninherit-rust=true\ninherit-rust-msrv=true\n")
         wheel_payload = fixture_wheel(name, "1.3.0", "py3-none-any", resources={"rust-toolchain.toml": b'[toolchain]\nchannel="1.98.1"\n'})
         wheel_digest = hashlib.sha256(wheel_payload).hexdigest()
 
@@ -1860,6 +1863,7 @@ class TestSourceWorkflows:
                     assert "new compiler unavailable" in errors.getvalue()
                     assert snapshot(self.root) == before
                     assert rust.read_bytes() == original_rust
+                    assert cargo.read_bytes() == original_msrv
                     sync_tools.side_effect = None
                 retained = None if workspace else self.retained_run()
                 assert cli.main(arguments) == 0, errors.getvalue()
@@ -1869,12 +1873,15 @@ class TestSourceWorkflows:
                         assert hashlib.file_digest(stream, "sha256").hexdigest() == original_digest
                 expected = original_rust if workspace else original_rust.replace(b"1.98.0", b"1.98.1")
                 assert rust.read_bytes() == expected
+                assert cargo.read_bytes() == (original_msrv if workspace else original_msrv.replace(b"1.78", b"1.98.1"))
                 if not workspace:
                     # First opt-in against an already pinned supplier, both with and without discovery.
                     for options in (arguments, arguments[:-2]):
                         rust.write_bytes(original_rust)
+                        cargo.write_bytes(original_msrv)
                         assert cli.main(options) == 0, errors.getvalue()
                         assert rust.read_bytes() == expected
+                        assert cargo.read_bytes() == original_msrv.replace(b"1.78", b"1.98.1")
                 timestamp = rust.stat().st_mtime_ns
                 installs = sync_tools.call_count
                 assert cli.main(arguments) == 0, errors.getvalue()

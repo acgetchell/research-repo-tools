@@ -79,6 +79,9 @@ avoiding [upstream #11979](https://github.com/semgrep/semgrep/issues/11979).
 Finite inherited limits and the caller's limits remain unchanged. This adapter
 uses the same interpreter and installed scanner, with no dependency patching.
 `semgrep setup` / `just semgrep-setup` verify the same selection.
+`semgrep validate` passes the local `semgrep.config` file to the verified scanner's
+`scan --validate`, using the configured timeout and streaming both output streams. The scanner returns its native status
+and can contact its registry for the Semgrep rule-lint pack.
 Top-level setup synchronizes dev before verifying a declared scanner. Native
 Linux/macOS/Windows validation is required for pin and override changes.
 

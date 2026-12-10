@@ -120,6 +120,53 @@ def test_recovery_tag_retry_and_leased_push(candidate, monkeypatch):
     assert json.loads(path.read_bytes())["draft"]["id"] == 73
 
 
+def test_adopting_existing_local_tag_requires_its_saved_evidence(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    recovery = importlib.import_module("release_recovery")
+    settings = recovery.config.load(root=ROOT)
+    head, old, new = "a" * 40, "b" * 40, "c" * 40
+    handoff = tmp_path / "handoff"
+    recovery._save(handoff / old / "original.json", {"tag": TAG, "repository": recovery.REPOSITORY, "object": old, "commit": "d" * 40, "draft": None})
+    monkeypatch.setattr(recovery, "_handoff_directory", lambda *_: handoff)
+    monkeypatch.setattr(recovery, "_require_freeze", lambda *_: None)
+    monkeypatch.setattr(recovery, "_remote_tag", lambda _: old)
+    monkeypatch.setattr(recovery, "_reviewed_head", lambda *_: None)
+    monkeypatch.setattr(recovery, "_draft", lambda *_: None)
+    monkeypatch.setattr(recovery.config, "load", lambda **_: settings)
+    monkeypatch.setattr(recovery.release_assets, "require_release_checkout", lambda *_: None)
+    observations = {
+        ("rev-parse", "HEAD"): head,
+        ("rev-parse", REF): new,
+        ("cat-file", "-t", new): "tag",
+        ("rev-parse", f"{new}^{{commit}}"): head,
+        ("for-each-ref", "--format=%(contents)", REF): "Reviewed notes",
+        ("for-each-ref", "--format=%(contents:signature)", REF): "",
+    }
+    monkeypatch.setattr(recovery, "_git", lambda _, *args: observations[args])
+
+    def preview(configuration, tag, *, commit, force, dry_run):
+        assert (configuration, tag, commit, force, dry_run) == (settings, TAG, head, True, True)
+        return head, "Reviewed notes"
+
+    accepted = False
+
+    def require_evidence(configuration, tag, commit):
+        assert (configuration, tag, commit) == (settings, TAG, head)
+        if not accepted:
+            raise ValueError("saved evidence unavailable")
+        return commit
+
+    monkeypatch.setattr(recovery.changelog, "tag_with_preflight", preview)
+    monkeypatch.setattr(recovery, "require_tag_evidence", require_evidence)
+    plan = handoff / head / "replacement.json"
+    with pytest.raises(ValueError, match="saved evidence unavailable"):
+        recovery.recover(tmp_path, "tag", TAG)
+    assert not plan.exists()
+    accepted = True
+    assert new in recovery.recover(tmp_path, "tag", TAG)
+    assert json.loads(plan.read_bytes()) == {"tag": TAG, "repository": recovery.REPOSITORY, "old": old, "new": new, "commit": head}
+
+
 @pytest.mark.skipif(shutil.which("git-cliff") is None, reason="requires the native changelog generator")
 def test_recovery_notes_include_original_and_committed_corrections(candidate):
     recovery, root, bare, old, _ = candidate

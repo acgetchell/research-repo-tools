@@ -65,6 +65,8 @@ __all__ = [
     "validate_run_policy",
 ]
 
+_RUN_SCHEMA_BY_PLAN = {2: RUN_SCHEMA, 3: RUN_SCHEMA_V2, 4: RUN_SCHEMA_V3}
+
 
 @dataclass(frozen=True, slots=True)
 class DiscoveredSeries:
@@ -419,7 +421,7 @@ def validate_run_policy(
 
 
 def _validate_policy(evidence: Evidence, plan: CompleteMeasurementPlan, run: CompleteRun, *, release: bool = False) -> CompleteRun:
-    if run.harness_mode != plan.harness_mode or (run.schema == RUN_SCHEMA_V3) != (plan.schema == 4):
+    if run.harness_mode != plan.harness_mode or run.schema != _RUN_SCHEMA_BY_PLAN[plan.schema]:
         raise ValueError("retained acquisition mode/schema differs from measurement policy")
     if release:
         from research_repo_tools.complete_runs import ratio_incompatibilities
@@ -836,7 +838,7 @@ def measure_prepared_pair(
         tuple(samples),
         series,
         plan.measurement.compatible,
-        schema=RUN_SCHEMA_V3 if plan.schema == 4 else RUN_SCHEMA_V2 if plan.schema == 3 else RUN_SCHEMA,
+        schema=_RUN_SCHEMA_BY_PLAN[plan.schema],
         harness_mode=plan.harness_mode,
     )
     retained = Evidence(serialize_run(run), run.schema, tuple(sources))

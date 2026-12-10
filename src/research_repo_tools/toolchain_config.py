@@ -4,6 +4,7 @@ import os
 import platform
 import re
 import tomllib
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
@@ -122,6 +123,49 @@ def adopted_rust_pin(original: bytes, channel: str) -> bytes:
     if table["channel"] == channel:
         return original
     return replace_flat_table_string(text, "toolchain", "channel", channel).encode("utf-8")
+
+
+def cargo_msrv_declarations(original: bytes) -> dict[str, str]:
+    """Locate direct and shared MSRV owners in the consumer's root Cargo manifest."""
+    from research_repo_tools._parsed_values import table
+    from research_repo_tools.toml_source import inherits_workspace
+
+    document = tomllib.loads(original.decode("utf-8"))
+    package = table(document.get("package", {}), "package")
+    workspace = table(document.get("workspace", {}), "workspace")
+    shared = table(workspace.get("package", {}), "workspace.package")
+    versions: dict[str, str] = {}
+    for owner, declaration in (("package", package), ("workspace.package", shared)):
+        if "rust-version" in declaration:
+            version = declaration["rust-version"]
+            if owner == "package" and inherits_workspace(version):
+                continue
+            if not isinstance(version, str):
+                raise ValueError(f"Cargo.toml {owner}.rust-version must be a string")
+            versions[owner] = version
+    if not versions:
+        raise ValueError("inherit-rust-msrv requires a declared package.rust-version or workspace.package.rust-version in Cargo.toml")
+    return versions
+
+
+def rust_adoption_changes(originals: Mapping[str, bytes | None], channel: str, *, inherit_msrv: bool) -> dict[str, bytes]:
+    """Plan both declarations from the same supplier channel and captured bytes."""
+    from research_repo_tools.toml_source import replace_table_string
+
+    pin = originals.get("rust-toolchain.toml")
+    if pin is None:
+        raise ValueError("inherit-rust requires a tracked rust-toolchain.toml")
+    changes = {"rust-toolchain.toml": adopted_rust_pin(pin, channel)}
+    if inherit_msrv:
+        manifest = originals.get("Cargo.toml")
+        if manifest is None:
+            raise ValueError("inherit-rust-msrv requires a tracked Cargo.toml")
+        text = manifest.decode("utf-8")
+        for owner, version in cargo_msrv_declarations(manifest).items():
+            if version != channel:
+                text = replace_table_string(text, owner, "rust-version", channel)
+        changes["Cargo.toml"] = text.encode("utf-8")
+    return {name: payload for name, payload in changes.items() if originals[name] != payload}
 
 
 def load(settings: Config) -> Toolchain:

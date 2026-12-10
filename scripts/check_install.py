@@ -537,6 +537,7 @@ def check(dist: Path, *, changelog_only: bool = False) -> None:
                 "cargo_examples/public_cargo_examples_consumer.py",
                 "cargo_docs/public_cargo_docs_consumer.py",
                 "performance/public_calibration_consumer.py",
+                "performance/public_cargo_fingerprint_consumer.py",
                 "performance/public_command_timing_consumer.py",
                 "dependencies/public_actions_consumer.py",
                 "dependencies/public_python_updates_consumer.py",
@@ -675,8 +676,9 @@ def check(dist: Path, *, changelog_only: bool = False) -> None:
                 "UV_PYTHON_INSTALL_DIR": str(consumer / "profile python"),
             }
             run_consumer_suite(recipe_python, [str(tools_suite)], cwd=recipe_consumer, env=profile_env)
+            copy_suite("toolchain/adoption_support.py")
             minimum_suite = copy_suite("toolchain/public_python_minimum_consumer.py")
-            run_consumer_suite(python, [str(minimum_suite)], cwd=consumer, env=profile_env)
+            run_consumer_suite(python, [str(minimum_suite)], cwd=consumer, env=profile_env | {"RRT_TEST_NOTEBOOK_PYTHON": str(recipe_python)})
             notebook = recipe_consumer / "notebooks" / "smoke.ipynb"
             notebook.parent.mkdir()
             notebook.write_text(

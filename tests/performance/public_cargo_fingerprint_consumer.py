@@ -1,0 +1,166 @@
+"""Cargo compiler identity as observed through the installed measurement probe."""
+
+import json
+import os
+import shutil
+import sys
+import tomllib
+from pathlib import Path
+
+import pytest
+
+from research_repo_tools.cargo_fingerprint import cargo_fingerprint
+from research_repo_tools.host_metadata import capture_host
+
+
+@pytest.fixture
+def checkout(tmp_path, monkeypatch):
+    for key in tuple(os.environ):
+        if key.startswith(("CARGO_", "RUST")):
+            monkeypatch.delenv(key)
+    monkeypatch.setenv("CARGO_HOME", str(tmp_path / "cargo-home"))
+    root = tmp_path / "parent" / "checkout"
+    (root / ".cargo").mkdir(parents=True)
+    (root / "Cargo.toml").write_bytes(b'[profile.bench]\nlto="thin"\n')
+    return root
+
+
+def test_cargo_configuration_precedence_and_export_relocation(checkout, tmp_path, monkeypatch):
+    root = checkout
+    home = tmp_path / "cargo-home"
+    home.mkdir()
+    config = root.parent / ".cargo"
+    config.mkdir()
+    baseline = cargo_fingerprint(root)
+    (home / "config.toml").write_bytes(b"[profile.bench]\nopt-level=2\n")
+    home_only = cargo_fingerprint(root)
+    assert home_only["configuration_sha256"] != baseline["configuration_sha256"]
+
+    first = config / "first.toml"
+    first.write_bytes(b"[profile.bench]\ncodegen-units=3\n")
+    (config / "second.toml").write_bytes(b"[profile.bench]\ncodegen-units=4\n")
+    legacy = config / "config"
+    legacy.write_bytes(b'include=["first.toml",{path="absent.toml",optional=true},"second.toml"]\n')
+    forward = cargo_fingerprint(root)
+    assert forward != home_only
+    legacy.write_bytes(b'include=["second.toml","first.toml"]\n')
+    backward = cargo_fingerprint(root)
+    assert backward != forward
+    (config / "config.toml").write_bytes(b'include=["never-loaded.toml"]\n')
+    first.write_bytes(first.read_bytes() + b'[registries.private]\ntoken="synthetic-secret"\n')
+    monkeypatch.setenv("CARGO_REGISTRIES_PRIVATE_TOKEN", "unrelated")
+    assert cargo_fingerprint(root) == backward
+
+    wrapper = root / "bin" / "wrapper"
+    wrapper.parent.mkdir()
+    wrapper.write_bytes(b"version 1")
+    (root / ".cargo/config.toml").write_bytes(b'[build]\nrustc-wrapper="bin/wrapper"\n')
+    before = cargo_fingerprint(root)
+    assert before != backward
+    with monkeypatch.context() as local_home:
+        local_home.setenv("CARGO_HOME", str(tmp_path / "empty-home"))
+        hierarchy = cargo_fingerprint(root)
+        local_home.setenv("CARGO_HOME", str(root / ".cargo"))
+        assert cargo_fingerprint(root) == hierarchy
+    relocated = shutil.copytree(root, root.parent / "relocated")
+    assert cargo_fingerprint(relocated) == before
+    (relocated / "bin/wrapper").write_bytes(b"version 2")
+    assert cargo_fingerprint(relocated)["configuration_sha256"] != before["configuration_sha256"]
+    first.write_bytes(b'include=["second.toml"]\n')
+    (config / "second.toml").write_bytes(b'include=["first.toml"]\n')
+    with pytest.raises(ValueError, match="include cycle"):
+        cargo_fingerprint(root)
+
+
+def test_linkers_target_specs_and_environment_precedence(checkout, monkeypatch):
+    root = checkout
+    linker = root / "linker with spaces"
+    linker.write_bytes(b"first")
+    driver = root / "driver"
+    driver.write_bytes(b"driver 1")
+    config = root / ".cargo/config.toml"
+    config.write_bytes(b'[build]\nrustflags=["-C", "linker=./linker with spaces"]\ntarget=["custom.json"]\n')
+    spec = root / "custom.json"
+    spec.write_bytes(b'{"os":"first"}')
+    configured = cargo_fingerprint(root)
+    linker.write_bytes(b"second")
+    assert cargo_fingerprint(root)["configuration_sha256"] != configured["configuration_sha256"]
+
+    monkeypatch.setenv("RUSTFLAGS", "-Clink-arg=--ld-path=shadowed")
+    monkeypatch.setenv("CARGO_ENCODED_RUSTFLAGS", f"-Clinker={linker}\x1f-C\x1flink-arg=--ld-path={driver}")
+    encoded = cargo_fingerprint(root)
+    linker.write_bytes(b"third")
+    changed = cargo_fingerprint(root)
+    assert changed["configuration_sha256"] == encoded["configuration_sha256"]
+    assert changed["environment_sha256"] != encoded["environment_sha256"]
+    driver.write_bytes(b"driver 2")
+    assert cargo_fingerprint(root)["environment_sha256"] != changed["environment_sha256"]
+    spec.write_bytes(b'{"os":"second"}')
+    assert cargo_fingerprint(root)["configuration_sha256"] != changed["configuration_sha256"]
+
+    search = root / "custom specs"
+    search.mkdir()
+    named = search / "board.json"
+    named.write_bytes(b"first")
+    monkeypatch.setenv("RUST_TARGET_PATH", os.pathsep.join(["missing", search.name]))
+    monkeypatch.setenv("CARGO_BUILD_TARGET", "board")
+    before = cargo_fingerprint(root)
+    named.write_bytes(b"second")
+    assert cargo_fingerprint(root)["environment_sha256"] != before["environment_sha256"]
+    monkeypatch.delenv("CARGO_ENCODED_RUSTFLAGS")
+    with pytest.raises(ValueError, match="absolute --ld-path"):
+        cargo_fingerprint(root)
+
+
+@pytest.mark.parametrize(
+    ("variable", "flags"),
+    [
+        ("CARGO_ENCODED_RUSTFLAGS", ("--codegen", "linker={driver}", "--codegen", "link-arg=-fuse-ld={linker}")),
+        ("CARGO_ENCODED_RUSTDOCFLAGS", ("--codegen=linker={driver}", "--codegen=link-arg=-fuse-ld={linker}")),
+    ],
+)
+def test_long_codegen_options_bind_driver_and_linker_bytes(checkout, monkeypatch, variable, flags):
+    driver = checkout / "compiler driver"
+    linker = checkout / "linker backend"
+    driver.write_bytes(b"driver v1")
+    linker.write_bytes(b"linker v1")
+    monkeypatch.setenv(variable, "\x1f".join(flag.format(driver=driver, linker=linker) for flag in flags))
+    before = cargo_fingerprint(checkout)["environment_sha256"]
+    driver.write_bytes(b"driver v2")
+    changed_driver = cargo_fingerprint(checkout)["environment_sha256"]
+    assert changed_driver != before
+    linker.write_bytes(b"linker v2")
+    assert cargo_fingerprint(checkout)["environment_sha256"] != changed_driver
+
+
+def test_driver_specific_linker_name_requires_an_absolute_path(checkout):
+    (checkout / ".cargo/config.toml").write_bytes(b'[build]\nrustflags=["-C", "link-args=-s -fuse-ld=lld"]\n')
+    with pytest.raises(ValueError, match="absolute -fuse-ld"):
+        cargo_fingerprint(checkout)
+
+
+def test_measurement_probe_binds_runner_bytes_and_private_arguments(checkout, monkeypatch):
+    root = checkout
+    declaration = tomllib.loads('[suites.measurement.probes]\nbuild-policy=["research-repo-tools","performance","cargo-fingerprint"]')
+    probes = tuple((key, tuple(argv)) for key, argv in declaration["suites"]["measurement"]["probes"].items())
+    monkeypatch.setenv("PATH", os.pathsep.join((str(Path(sys.executable).parent), os.environ.get("PATH", ""))))
+    variable = "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER"
+    monkeypatch.setenv(variable, "./runner --token=private-one")
+    runner = root / "runner"
+    runner.write_bytes(b"first")
+    monkeypatch.setenv("PYTHONIOENCODING", "utf-16")
+    record = dict(capture_host(root, probes=probes).tools)["build-policy"]
+    assert record is not None
+    observed = json.loads(record)
+    assert observed == cargo_fingerprint(root)
+    assert observed.pop("schema") == "research-repo-tools/cargo-build-fingerprint/v1"
+    assert set(observed) == {"manifest_sha256", "configuration_sha256", "environment_sha256"}
+    assert all(len(bytes.fromhex(value)) == 32 for value in observed.values())
+    assert "private-one" not in record
+    runner.write_bytes(b"second")
+    changed = cargo_fingerprint(root)
+    assert changed["environment_sha256"] != observed["environment_sha256"]
+    monkeypatch.setenv(variable, "./runner --token=private-two")
+    assert cargo_fingerprint(root)["environment_sha256"] != changed["environment_sha256"]
+    (root / "Cargo.toml").write_bytes(b'[profile.bench]\nlto="fat"\n')
+    assert cargo_fingerprint(root)["manifest_sha256"] != changed["manifest_sha256"]

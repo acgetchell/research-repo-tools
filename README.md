@@ -116,7 +116,35 @@ The same command accepts a wheel for any platform or a Rust `.crate` with its `C
 
 Set `inherit-rust = true` under `[tool.research-repo-tools.toolchain]` to adopt the compiler shipped by the selected RRT release.
 Run `just update` to install the new managed compiler and its declared tools and update the channel in the checked-in `rust-toolchain.toml`. Use `toolchain adopt --dry-run` and
-`--apply` for explicit adoption. Components, targets, profile and the crate's independent `rust-version` stay consumer-owned.
+`--apply` for explicit adoption. If your published minimum supported Rust version follows this channel, also set
+`inherit-rust-msrv = true`. Adoption updates the declared `package.rust-version` or `workspace.package.rust-version` in the root
+`Cargo.toml`, and `toolchain check` reports drift. Members can keep `rust-version.workspace = true`.
+Omit a separate `msrv` setting from Clippy configuration to use Cargo's declaration. Leave the new option at its default
+of `false` when your development compiler is newer than your supported minimum.
+
+### Validate Semgrep rules
+
+Set `config` under `[tool.research-repo-tools.semgrep]` to your rule file. Run `just semgrep-validate` using the consumer
+Just template, or invoke `research-repo-tools semgrep validate` in the locked tooling environment. The command streams
+Semgrep's diagnostics and returns its validation exit status.
+
+### Fingerprint a Cargo benchmark build
+
+Add the installed CLI to the suite's measurement declaration. Run it from the Cargo workspace root
+with the same environment as the benchmark.
+
+```toml
+[suites.measurement.probes]
+build-policy = ["research-repo-tools", "performance", "cargo-fingerprint"]
+```
+
+The v1 record contains SHA-256 digests for manifest profiles and features, ordered Cargo compiler settings,
+and relevant environment overrides. It includes bytes of configured compilers, wrappers, linkers, runners
+and custom JSON targets. Runner arguments and compiler flags contribute only through their digests.
+When passing `-fuse-ld` or `--ld-path` through compiler flags, supply the linker's absolute path.
+Drivers can search different locations for a name such as `lld`, so the probe rejects named selections.
+When migrating a local probe, also remove its script from measured sources, start a new acquisition
+and retain historical evidence under its original probe identity.
 
 ### Pin Actions from the same release
 

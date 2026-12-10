@@ -18,6 +18,7 @@ from research_repo_tools._git_checkout import READ_ONLY_OPTIONS, git_context
 from research_repo_tools.files import _publish_new_file
 from research_repo_tools.process import run_command_bytes
 from research_repo_tools.registry import lookup_version
+from research_repo_tools.release_backup import require_tag_evidence
 from research_repo_tools.release_validation import REPOSITORY, api, redact_release_diagnostic
 
 
@@ -170,7 +171,12 @@ def recover(root: Path, action: str, tag: str) -> str:
         raise ValueError("local or remote tag differs from the recorded replacement; inspect the handoff")
     if current != old and (_git(root, "cat-file", "-t", current), _git(root, "rev-parse", f"{current}^{{commit}}")) != ("tag", head):
         raise ValueError("unexpected local tag; inspect it before retrying")
-    _, notes = changelog.tag_with_preflight(config.load(root=root), tag, commit=head, force=True, dry_run=current != old)
+    settings = config.load(root=root)
+    if current != old and settings.publishing is not None:
+        # A recovered local object can predate the plan. Apply the same saved-evidence
+        # gate as tag creation before accepting its annotation without rewriting it.
+        require_tag_evidence(settings, tag, head)
+    _, notes = changelog.tag_with_preflight(settings, tag, commit=head, force=True, dry_run=current != old)
     new = release_assets._sha(_git(root, "rev-parse", ref))
     if _git(root, "cat-file", "-t", new) != "tag" or _git(root, "rev-parse", f"{new}^{{commit}}") != head:
         raise ValueError("local replacement tag differs from the corrected commit")

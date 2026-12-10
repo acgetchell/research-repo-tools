@@ -77,6 +77,8 @@ jobs:
           enable-cache: true
       - name: Install locked development environment
         run: uv sync --locked
+      - name: Validate source policy
+        run: uv run --locked just check
       - name: Provision the pinned Rust toolchain
         run: rustup toolchain install --no-self-update
       - name: Verify native Semgrep startup with synthetic input
@@ -105,8 +107,6 @@ jobs:
           DISTRIBUTION_ARTIFACT: ${{ needs.build.outputs.artifact-id }}
         run: uv run --locked --no-sync python scripts/release_assets.py consume --artifact "$DISTRIBUTION_ARTIFACT"
         shell: bash
-      - name: Validate source policy
-        run: uv run --locked just check
       # The source test recipes forward trailing arguments to pytest.
       - name: Run source tests
         run: uv run --locked just ${{ matrix.test-recipe }}

@@ -22,7 +22,7 @@ FIELDS = {
     "papers": {"documents"},
     "text": {"line-limit", "include", "exclude"},
     "notebooks": {"advice", "group", "cwd", "id-pattern", "lab", "output-dir", "timeout", "outputs", "prohibit-installs", "reset"},
-    "toolchain": {"binaries", "cargo", "inherit-python", "inherit-python-tools", "inherit-rust"},
+    "toolchain": {"binaries", "cargo", "inherit-python", "inherit-python-tools", "inherit-rust", "inherit-rust-msrv"},
     "deps": {"pyproject", "python-projects", "justfile", "tools", "tool-owners", "uv"},
     "sarif": {"category-prefix", "drivers"},
     "semgrep": {
@@ -190,9 +190,13 @@ class ToolchainSettings:
     binaries: Mapping[str, str] = field(default_factory=dict)
     inherit_python_tools: bool = False
     inherit_rust: bool = False
+    inherit_rust_msrv: bool = False
 
     def __post_init__(self) -> None:
         _boolean(self.inherit_rust, "toolchain.inherit-rust")
+        _boolean(self.inherit_rust_msrv, "toolchain.inherit-rust-msrv")
+        if self.inherit_rust_msrv and not self.inherit_rust:
+            raise ValueError("inherit-rust-msrv requires inherit-rust")
         _boolean(self.inherit_python, "toolchain.inherit-python")
         _boolean(self.inherit_python_tools, "toolchain.inherit-python-tools")
         for name in ("cargo", "binaries"):
@@ -592,6 +596,7 @@ def parse(value: object, *, root: Path) -> Config:
         toolchain=ToolchainSettings(
             _strings(toolchain.get("cargo", {}), "toolchain.cargo"),
             inherit_rust=_boolean(toolchain.get("inherit-rust", False), "toolchain.inherit-rust"),
+            inherit_rust_msrv=_boolean(toolchain.get("inherit-rust-msrv", False), "toolchain.inherit-rust-msrv"),
             inherit_python=toolchain.get("inherit-python", False) is True,
             binaries=_strings(toolchain.get("binaries", {}), "toolchain.binaries"),
             inherit_python_tools=toolchain.get("inherit-python-tools", False) is True,

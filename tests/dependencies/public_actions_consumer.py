@@ -15,6 +15,7 @@ from unittest.mock import patch
 import pytest
 
 from research_repo_tools import action_updates, cli, files
+from research_repo_tools.action_policy import ActionPolicy, load_policy
 from research_repo_tools.changelog import template
 from research_repo_tools.process import get_safe_executable
 
@@ -47,6 +48,10 @@ class TestActionsConsumer:
         members = json.dumps(actions)
         declaration += f'\n[consistency]\nactions={members}\n[[consistency.releases]]\nactions={members}\ntag="v1.0.0"\ncommit="{OLD}"\n'
         self.update_policy.write_bytes(declaration.encode())
+        parsed = load_policy(self.update_policy)
+        assert parsed.reviewed_commits == dict.fromkeys(actions, OLD)
+        with pytest.raises(TypeError):
+            parsed.reviewed_commits[actions[0]] = NEW  # ty: ignore[invalid-assignment]  Exercise mutation by an untyped caller.
         original = self.workflow.read_bytes().replace(b"approved/action@", b"approved/action/init@")
         original = original.replace(b"  same_repository:", f"      - uses: approved/action/analyze@{OLD} # v1.0.0\r\n  same_repository:".encode())
         self.workflow.write_bytes(original)
@@ -62,6 +67,23 @@ class TestActionsConsumer:
         assert code == 1
         assert "upstream resolution differs" in error
         assert self.workflow.read_bytes() == original
+
+    def test_action_policy_snapshots_the_caller_mappings(self):
+        action = "approved/action"
+        targets = {action: "v1.0.0"}
+        checks = {action: ("action.yml", "scanner")}
+        commits = {action: OLD}
+        policy = ActionPolicy(targets, checks, (action,), commits)
+        targets.clear()
+        checks.clear()
+        commits.clear()
+        assert policy.targets == {action: "v1.0.0"}
+        assert policy.compatibility == {action: ("action.yml", "scanner")}
+        assert policy.reviewed_commits == {action: OLD}
+        with pytest.raises(TypeError):
+            policy.targets[action] = "v2.0.0"  # ty: ignore[invalid-assignment]  Exercise mutation by an untyped caller.
+        with pytest.raises(TypeError):
+            policy.compatibility[action] = ("other.yml", "scanner")  # ty: ignore[invalid-assignment]  Exercise mutation by an untyped caller.
 
     def invoke(self, *arguments):
         stdout, stderr = io.StringIO(), io.StringIO()

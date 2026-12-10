@@ -117,3 +117,65 @@ data = "# title\n[section]\ntext='arbitrary document'"
 expression = r"'\s'"
 # accept: checked child script
 script = 'from pathlib import Path\nPath("output").write_text("text", newline="\\n")'
+# reject: sibling archive import does not shadow builtin writer
+def archive(name):
+    from tarfile import open
+    return open(name, "w")
+
+def write(name):
+    return open(name, "w")
+# reject: method body skips class-local archive alias
+class Data:
+    from tarfile import open
+    archive = open("archive.tar", "w")
+    def write(self, name):
+        return open(name, "w")
+# reject: nested function inherits local writer alias
+def outer():
+    from io import open as local_writer
+    def inner(name):
+        return local_writer(name, "w")
+# accept: sibling writer alias does not change archive reader
+def archive(name):
+    from tarfile import open as reader
+    return reader(name, "w")
+
+def write(name):
+    from io import open as reader
+    return reader(name, "w", newline="\n")
+# reject: writer before an archive alias replaces it
+from io import open as output
+output("output", "w")
+from tarfile import open as output
+output("archive.tar", "w")
+# accept: archive before a writer alias replaces it
+from tarfile import open as output
+output("archive.tar", "w")
+from io import open as output
+output("output", "w", newline="\n")
+# reject: class body uses the current writer before its module alias changes
+from io import open as output
+class Data:
+    stream = output("output", "w")
+from tarfile import open as output
+# accept: class body uses the current archive opener before its module alias changes
+from tarfile import open as output
+class Data:
+    archive = output("archive.tar", "w")
+from io import open as output
+# reject: nested class skips the outer class alias and runs before function rebinding
+def build():
+    from io import open as output
+    class Outer:
+        from tarfile import open as output
+        class Inner:
+            stream = output("output", "w")
+    from tarfile import open as output
+# reject: nested class method sees the later import in the enclosing function
+def build():
+    from tarfile import open as output
+    class Outer:
+        class Inner:
+            def write(self, path):
+                return output(path, "w")
+    from io import open as output
