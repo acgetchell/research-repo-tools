@@ -631,12 +631,21 @@ class TestPythonUpdates:
         cargo = self.project / "Cargo.toml"
         cargo.write_bytes(b'[package]\nname="consumer"\nversion="1.0.0"\nrust-version="1.78"\n')
         original = {path: path.read_bytes() for path in (self.manifest, member, rust, cargo)}
-        edited = cargo if edit_cargo else member
-        concurrent = original[edited] + b"# concurrent edit\n"
-        with patch.object(python_updates.toolchain.Runtime, "sync", side_effect=lambda: edited.write_bytes(concurrent)):
+        concurrent = original[cargo] + b"# concurrent edit\n"
+        read = Path.read_bytes
+
+        def read_manifest(path):
+            if not edit_cargo and path == member and read(cargo) != original[cargo]:
+                raise OSError("workspace verification interrupted after Cargo publication")
+            return read(path)
+
+        with (
+            patch.object(python_updates.toolchain.Runtime, "sync", side_effect=lambda: cargo.write_bytes(concurrent) if edit_cargo else None),
+            patch.object(Path, "read_bytes", read_manifest),
+        ):
             result, errors = self.all_projects()
         assert result == 1
-        assert ("changed before publication" if edit_cargo else "workspace manifest changed") in errors
+        assert ("changed before publication" if edit_cargo else "workspace verification interrupted after Cargo publication") in errors
         expected = original | ({cargo: concurrent} if edit_cargo else {})
         assert {path: path.read_bytes() for path in expected} == expected
 

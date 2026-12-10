@@ -195,6 +195,49 @@ def test_configured_target_search_respects_location_and_process_override(checkou
     assert (cargo_fingerprint(checkout)["configuration_sha256"] != before["configuration_sha256"]) == (not force)
 
 
+@pytest.mark.parametrize("force", [False, True])
+def test_declared_environment_override_is_hashed_without_disclosing_it(checkout, monkeypatch, force):
+    config = checkout / ".cargo/config.toml"
+    config.write_bytes(f'[env]\nRRT_BUILD_FLAVOR={{value="fallback",force={str(force).lower()}}}\n'.encode())
+    monkeypatch.delenv("RRT_BUILD_FLAVOR", raising=False)
+    baseline = cargo_fingerprint(checkout)
+    monkeypatch.setenv("RRT_UNDECLARED_SETTING", "unrelated")
+    monkeypatch.setenv("RRT_BUILD_FLAVOR", "fallback")
+    assert cargo_fingerprint(checkout) == baseline
+    monkeypatch.setenv("RRT_BUILD_FLAVOR", "private-build-flavor")
+    changed = cargo_fingerprint(checkout)
+    assert (changed["environment_sha256"] != baseline["environment_sha256"]) == (not force)
+    assert "private-build-flavor" not in json.dumps(changed)
+
+
+@pytest.mark.parametrize("force", [False, True])
+@pytest.mark.parametrize("source", ["config", "environment"])
+def test_wrapper_digest_follows_cargos_effective_path(checkout, monkeypatch, force, source):
+    name = "rrt-wrapper.exe" if os.name == "nt" else "rrt-wrapper"
+    configured = checkout / "tools" / name
+    inherited = checkout / "inherited" / name
+    for tool in (configured, inherited):
+        tool.parent.mkdir()
+        tool.write_bytes(b"original")
+        tool.chmod(0o755)
+    monkeypatch.setenv("PATH", str(inherited.parent))
+    key = "Path" if os.name == "nt" else "PATH"
+    declaration = f'[env]\n{key}={{value="tools",relative=true,force={str(force).lower()}}}\n'
+    if source == "config":
+        declaration += f'[build]\nrustc-wrapper="{name}"\n'
+        field = "configuration_sha256"
+    else:
+        monkeypatch.setenv("RUSTC_WRAPPER", name)
+        field = "environment_sha256"
+    (checkout / ".cargo/config.toml").write_bytes(declaration.encode())
+    before = cargo_fingerprint(checkout)
+    selected, other = (configured, inherited) if force else (inherited, configured)
+    other.write_bytes(b"unused")
+    assert cargo_fingerprint(checkout) == before
+    selected.write_bytes(b"updated")
+    assert cargo_fingerprint(checkout)[field] != before[field]
+
+
 def test_measurement_probe_binds_runner_bytes_and_private_arguments(checkout, monkeypatch):
     root = checkout
     declaration = tomllib.loads('[suites.measurement.probes]\nbuild-policy=["research-repo-tools","performance","cargo-fingerprint"]')

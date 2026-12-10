@@ -3,6 +3,7 @@
 import os
 import tomllib
 from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
@@ -36,7 +37,14 @@ def _words(value: object, *, encoded: bool = False) -> list[str]:
     return _strings(value)
 
 
-def _executable(name: str, base: Path, root: Path) -> str | None:
+@dataclass(frozen=True)
+class _CargoPaths:
+    root: Path
+    target_search: str | None
+    environment: dict[str, str]
+
+
+def _executable(name: str, base: Path, paths: _CargoPaths) -> str | None:
     if not name:
         return None
     if os.path.dirname(name):
@@ -50,12 +58,12 @@ def _executable(name: str, base: Path, root: Path) -> str | None:
     else:
         command = name
     try:
-        return executable_digest(resolve_executable(command, cwd=root))
+        return executable_digest(resolve_executable(command, cwd=paths.root, env=paths.environment))
     except ExecutableNotFoundError:
         return None
 
 
-def _flag_linkers(flags: list[str], root: Path) -> dict[str, str | None]:
+def _flag_linkers(flags: list[str], paths: _CargoPaths) -> dict[str, str | None]:
     linkers = set()
     words = iter(flags)
     for word in words:
@@ -77,40 +85,40 @@ def _flag_linkers(flags: list[str], root: Path) -> dict[str, str | None]:
                     if not Path(path).is_absolute():
                         raise ValueError(f"Cargo linker provenance requires an absolute {driver_option} path. Supply the linker's full path to the driver.")
                     linkers.add(path)
-    return {name: _executable(name, root, root) for name in linkers}
+    return {name: _executable(name, paths.root, paths) for name in linkers}
 
 
 def _override(flag: str) -> str | None:
     return next((key for key in ("CARGO_ENCODED_" + flag, flag) if key in os.environ), None)
 
 
-def _target_specs(targets: object, base: Path, root: Path, search: str | None) -> dict[str, str | None]:
+def _target_specs(targets: object, base: Path, paths: _CargoPaths) -> dict[str, str | None]:
     specs = {}
     for name in [targets] if isinstance(targets, str) else _strings(targets):
         path = base / name
         if path.suffix == ".json":
             specs[name] = sha256(path.read_bytes()) if path.is_file() else None
-        elif name and Path(name).name == name and search is not None:
-            for directory in search.split(os.pathsep):
-                candidate = root / directory / f"{name}.json"
+        elif name and Path(name).name == name and paths.target_search is not None:
+            for directory in paths.target_search.split(os.pathsep):
+                candidate = paths.root / directory / f"{name}.json"
                 if candidate.is_file():
                     specs[name] = sha256(candidate.read_bytes())
                     break
     return specs
 
 
-def _tools(settings: dict[str, object], base: Path, root: Path, search: str | None) -> dict[str, object]:
+def _tools(settings: dict[str, object], base: Path, paths: _CargoPaths) -> dict[str, object]:
     tools: dict[str, object] = {}
     for key, value in settings.items():
         if key in _COMPILERS or key == "linker":
             if not isinstance(value, str):
                 raise ValueError(f"Cargo {key} must be an executable name or path")
-            tools[key] = _executable(value, base, root)
+            tools[key] = _executable(value, base, paths)
         elif key == "runner":
             words = _words(value)
-            tools[key] = _executable(words[0], base, root) if words else None
+            tools[key] = _executable(words[0], base, paths) if words else None
         elif key == "target":
-            tools[key] = _target_specs(value, base, root, search)
+            tools[key] = _target_specs(value, base, paths)
     return tools
 
 
@@ -144,29 +152,37 @@ def _layers(path: Path, parents: tuple[Path, ...] = ()) -> Iterator[_ConfigLayer
     yield path.parent.parent.resolve(), doc
 
 
-def _target_search(layers: list[_ConfigLayer]) -> str | None:
-    process_value = os.environ.get("RUST_TARGET_PATH")
-    settings: dict[str, object] = {}
-    value_base = None
+def _configured_environment(layers: list[_ConfigLayer]) -> tuple[dict[str, str], dict[str, str]]:
+    """Resolve Cargo's child environment and the ambient values overriding declarations."""
+    declarations: dict[str, dict[str, object]] = {}
+    bases: dict[str, Path] = {}
     for base, doc in layers:
-        env = table(doc.get("env", {}), "env")
-        if "RUST_TARGET_PATH" in env:
-            entry = env["RUST_TARGET_PATH"]
-            fields = {"value": entry} if isinstance(entry, str) else table(entry, "env.RUST_TARGET_PATH")
-            settings.update(fields)
+        for key, entry in table(doc.get("env", {}), "env").items():
+            name = key.upper() if os.name == "nt" else key
+            if _registry_token(name):
+                continue
+            fields = {"value": entry} if isinstance(entry, str) else table(entry, f"env.{name}")
+            declarations.setdefault(name, {}).update(fields)
             if "value" in fields:
-                value_base = base
-    if any(type(settings[key]) is not bool for key in ("relative", "force") if key in settings):
-        raise ValueError("env.RUST_TARGET_PATH relative and force must be booleans")
-    if not settings or (process_value is not None and not settings.get("force", False)):
-        return process_value
-    value = settings.get("value")
-    if not isinstance(value, str) or value_base is None:
-        raise ValueError("env.RUST_TARGET_PATH requires a string value")
-    return str(value_base / value) if settings.get("relative", False) else value
+                bases[name] = base
+
+    environment = dict(os.environ)
+    overrides = {}
+    for name, fields in declarations.items():
+        if any(type(fields[key]) is not bool for key in ("relative", "force") if key in fields):
+            raise ValueError(f"env.{name} relative and force must be booleans")
+        value = fields.get("value")
+        if not isinstance(value, str):
+            raise ValueError(f"env.{name} requires a string value")
+        fallback = str(bases[name] / value) if fields.get("relative", False) else value
+        if name not in environment or fields.get("force", False):
+            environment[name] = fallback
+        elif environment[name] != fallback:
+            overrides[name] = environment[name]
+    return environment, overrides
 
 
-def _record(base: Path, doc: dict[str, object], root: Path, search: str | None, flags: dict[tuple[str, str], list[str]]) -> dict[str, object] | None:
+def _record(base: Path, doc: dict[str, object], paths: _CargoPaths, flags: dict[tuple[str, str], list[str]]) -> dict[str, object] | None:
     build = {key: value for key, value in table(doc.get("build", {}), "build").items() if key in _BUILD}
 
     def collect_flags(section: str, settings: dict[str, object]) -> None:
@@ -185,14 +201,14 @@ def _record(base: Path, doc: dict[str, object], root: Path, search: str | None, 
         links = {key: value for key, value in values.items() if isinstance(value, dict) and key not in _TARGET}
         if settings or links:
             collect_flags(f"target.{target}", settings)
-            targets[target] = {"settings": settings, "tools": _tools(settings, base, root, search), "link_overrides": links}
+            targets[target] = {"settings": settings, "tools": _tools(settings, base, paths), "link_overrides": links}
     environment = {key: value for key, value in table(doc.get("env", {}), "env").items() if not _registry_token(key)}
     profile = doc.get("profile", {})
     if build or targets or environment or profile:
         return {
-            "base": (base.relative_to(root) if base.is_relative_to(root) else base).as_posix() if build or targets or environment else None,
+            "base": (base.relative_to(paths.root) if base.is_relative_to(paths.root) else base).as_posix() if build or targets or environment else None,
             "build": build,
-            "tools": _tools(build, base, root, search),
+            "tools": _tools(build, base, paths),
             "target": targets,
             "env": environment,
             "profile": profile,
@@ -201,6 +217,8 @@ def _record(base: Path, doc: dict[str, object], root: Path, search: str | None, 
 
 
 def _registry_token(key: str) -> bool:
+    if os.name == "nt":
+        key = key.upper()
     return key == "CARGO_REGISTRY_TOKEN" or (key.startswith("CARGO_REGISTRIES_") and key.endswith("_TOKEN"))
 
 
@@ -216,7 +234,7 @@ def _config_layers(root: Path) -> Iterator[_ConfigLayer]:
             yield from _layers(path)
 
 
-def _environment(root: Path, search: str | None, flag_prefixes: dict[str, list[str]], *, incremental_configured: bool) -> dict[str, object]:
+def _environment(paths: _CargoPaths, flag_prefixes: dict[str, list[str]], *, incremental_configured: bool) -> dict[str, object]:
     settings: dict[str, object] = {}
     tools = {}
     if "CI" in os.environ and not incremental_configured and "CARGO_INCREMENTAL" not in os.environ and "CARGO_BUILD_INCREMENTAL" not in os.environ:
@@ -227,38 +245,46 @@ def _environment(root: Path, search: str | None, flag_prefixes: dict[str, list[s
             continue
         settings[key] = value
         if key.removeprefix("CARGO_BUILD_") in _COMPILER_ENV or (target and key.endswith("_LINKER")):
-            tools[key] = _executable(value, root, root)
+            tools[key] = _executable(value, paths.root, paths)
         elif target and key.endswith("_RUNNER"):
             words = _words(value)
-            tools[key] = _executable(words[0], root, root) if words else None
+            tools[key] = _executable(words[0], paths.root, paths) if words else None
         elif key == "CARGO_BUILD_TARGET":
-            tools[key] = _target_specs(value, root, root, search)
+            tools[key] = _target_specs(value, paths.root, paths)
         elif (flag := key.rsplit("_", 1)[-1]).lower() in _FLAGS and _override(flag) in (None, key):
-            tools[key] = _flag_linkers([*flag_prefixes.get(key, []), *_words(value, encoded=key.startswith("CARGO_ENCODED_"))], root)
+            tools[key] = _flag_linkers([*flag_prefixes.get(key, []), *_words(value, encoded=key.startswith("CARGO_ENCODED_"))], paths)
     return {"settings": settings, "tools": tools}
 
 
 def cargo_fingerprint(root: Path) -> dict[str, str]:
-    """Hash the workspace manifest profiles/features, ordered Cargo layers and relevant overrides."""
+    """Hash manifest profiles/features, ordered Cargo layers and relevant overrides.
+
+    Ambient inputs cover Cargo compiler settings and overrides of declared
+    [env] names. Unrelated process variables and registry tokens are excluded.
+    """
     root = root.resolve(strict=True)
     manifest = tomllib.loads((root / "Cargo.toml").read_bytes().decode("utf-8"))
     layers = list(_config_layers(root))
-    search = _target_search(layers)
+    environment, overrides = _configured_environment(layers)
+    paths = _CargoPaths(root, environment.get("RUST_TARGET_PATH"), environment)
     flags: dict[tuple[str, str], list[str]] = {}
-    records = [record for base, doc in layers if (record := _record(base, doc, root, search, flags)) is not None]
+    records = [record for base, doc in layers if (record := _record(base, doc, paths, flags)) is not None]
     prefixes = {}
     linkers = {}
     for (section, key), words in flags.items():
         if _override(key.upper()) is None:
             variable = "CARGO_" + f"{section}.{key}".upper().replace(".", "_").replace("-", "_")
             prefixes[variable] = words
-            linkers[f"{section}.{key}"] = _flag_linkers(words, root)
+            linkers[f"{section}.{key}"] = _flag_linkers(words, paths)
     incremental_configured = any("incremental" in table(record["build"], "build") for record in records)
     if linkers:
         records.append({"flag_linkers": linkers})
+    ambient = _environment(paths, prefixes, incremental_configured=incremental_configured)
+    if overrides:
+        ambient["declared_overrides"] = overrides
     return {
         "schema": "research-repo-tools/cargo-build-fingerprint/v1",
         "manifest_sha256": sha256(deterministic_json({key: manifest.get(key, {}) for key in ("features", "profile")})),
         "configuration_sha256": sha256(deterministic_json(records)),
-        "environment_sha256": sha256(deterministic_json(_environment(root, search, prefixes, incremental_configured=incremental_configured))),
+        "environment_sha256": sha256(deterministic_json(ambient)),
     }

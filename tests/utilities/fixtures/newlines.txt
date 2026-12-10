@@ -240,3 +240,25 @@ def configure():
     import tarfile as backend
 configure()
 archive()
+# reject: uncalled rebinding leaves the module writer intact
+import io as backend
+def write():
+    backend.open("out", "w")
+def configure():
+    global backend
+    import tarfile as backend
+write()
+# reject: a writer called before rebinding retains its original namespace
+import io as backend
+def write():
+    backend.open("out", "w")
+def configure():
+    global backend
+    import tarfile as backend
+write()
+configure()
+write()
+# reject: annotation on a module variable resolves after the later import
+stream: writer("out", "w") = None
+from io import open as writer
+__annotations__
