@@ -87,7 +87,7 @@ rules:
 
   - id: rrt.github-actions.uv-sync-locked-in-workflows
     languages:
-      - regex
+      - yaml
     severity: WARNING
     message: "Use uv sync --locked in GitHub Actions workflows."
     metadata:
@@ -98,4 +98,11 @@ rules:
         - "/.github/workflows/**/*.yml"
         - "/.github/workflows/**/*.yaml"
     patterns:
-      - pattern-regex: '(?m)^[ \t]*(?:(?:-[ \t]+)?run:[ \t]*)?uv[ \t]+sync\b(?![^\n]*[ \t]--locked\b)[^\n]*$' # yamllint disable-line rule:line-length
+      - pattern: |
+          run: $COMMAND
+      - metavariable-pattern:
+          metavariable: $COMMAND
+          language: bash
+          patterns:
+            - pattern: uv sync ...
+            - pattern-not: uv sync ... --locked ...

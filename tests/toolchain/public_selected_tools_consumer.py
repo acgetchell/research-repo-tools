@@ -24,6 +24,13 @@ from research_repo_tools.release_assets import GitHubRelease
 from research_repo_tools.toolchain_config import RUSTUP_VERSION, BinaryTool, executable
 
 
+def test_flat_table_edits_treat_dots_as_part_of_the_table_name():
+    from research_repo_tools.toml_source import replace_flat_table_string
+
+    text = '["a.b"]\r\nversion = "old" # keep this\r\n'
+    assert replace_flat_table_string(text, "a.b", "version", "new") == text.replace('"old"', '"new"')
+
+
 def test_inherited_root_msrv_updates_only_the_workspace_owner():
     cargo = (
         b"[package]\nrust-version.workspace=true\n[package.metadata]\nrust-version='1.78'\nscore=nan\n"

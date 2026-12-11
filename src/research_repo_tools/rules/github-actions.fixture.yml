@@ -54,6 +54,18 @@ jobs:
       # ok: rrt.github-actions.uv-sync-locked-in-workflows
       - run: uv sync --group dev --locked
 
+      # ruleid: rrt.github-actions.uv-sync-locked-in-workflows
+      - run: |
+          uv sync --group dev # add --locked later
+      # ok: rrt.github-actions.uv-sync-locked-in-workflows
+      - run: >-
+          uv sync --group dev
+          --locked
+      # ruleid: rrt.github-actions.uv-sync-locked-in-workflows
+      - run: >-
+          uv sync
+          --group dev
+
   compact:
     runs-on: ubuntu-latest
     steps:

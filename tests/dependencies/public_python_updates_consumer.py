@@ -618,7 +618,7 @@ class TestPythonUpdates:
         assert result == 0, errors
         assert rust.read_bytes() == pin
 
-    @pytest.mark.parametrize("failure", ["cargo-edit", "read-error", "late-member-edit", "late-root-edit", "late-incompatible-edit", "uv-member-edit"])
+    @pytest.mark.parametrize("failure", ["cargo-edit", "read-error", "late-member-edit", "late-root-edit", "late-incompatible-edit", "uv-sync-write"])
     def test_rejected_rust_adoption_restores_only_its_own_writes(self, failure):
         pin = self.rust_supplier_wheel()
         wheel(self.wheels, "fixture-tool", "2.0")
@@ -665,8 +665,9 @@ class TestPythonUpdates:
 
         def uv_command(command, args, **kwargs):
             result = run_command_live(command, args, **kwargs)
-            if failure == "uv-member-edit" and args[0] == "sync":
-                member.write_bytes(member_edit)
+            if failure == "uv-sync-write" and args[0] == "sync":
+                # Simulate a manifest write by uv before it returns control to the updater.
+                member.write_bytes(original[member] + b"# written by the sync command\n")
             return result
 
         with (

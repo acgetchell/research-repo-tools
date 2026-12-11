@@ -150,6 +150,9 @@ build-policy = ["research-repo-tools", "performance", "cargo-fingerprint"]
 The v1 record contains SHA-256 digests for manifest profiles and features, ordered Cargo compiler settings,
 and relevant environment overrides. It includes bytes of configured compilers, wrappers, linkers, runners
 and custom JSON targets. Runner arguments and compiler flags contribute only through their digests.
+The probe reads configuration without launching Cargo or rustc. It records potential inputs across
+targets, including fallback build flags and the first matching JSON file on `RUST_TARGET_PATH`.
+An unused fallback or a JSON file shadowed by a built-in target can therefore affect the fingerprint.
 When passing `-fuse-ld` or `--ld-path` through compiler flags, supply the linker's absolute path.
 Drivers can search different locations for a name such as `lld`, so the probe rejects named selections.
 When migrating a local probe, also remove its script from measured sources, start a new acquisition

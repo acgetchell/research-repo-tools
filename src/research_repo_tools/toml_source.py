@@ -153,7 +153,7 @@ def replace_flat_table_string(text: str, table: str, key: str, value: str) -> st
     """Edit a string in a single flat TOML table, including inline and dotted declarations."""
     if tomllib.loads(text).keys() != {table}:
         raise ValueError(f"expected a string at [{table}].{key}")
-    return replace_table_string(text, table, key, value)
+    return replace_table_string(text, string_literal(table), key, value)
 
 
 def replace_table_string(text: str, table: str, key: str, value: str) -> str:

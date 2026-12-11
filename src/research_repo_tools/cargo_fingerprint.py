@@ -143,10 +143,12 @@ def _layers(path: Path, parents: tuple[Path, ...] = ()) -> Iterator[_ConfigLayer
             included = path.parent / entry
         elif isinstance(entry, dict) and isinstance(entry.get("path"), str) and type(entry.get("optional", False)) is bool:
             included = path.parent / entry["path"]
-            if entry.get("optional", False) and not included.exists():
-                continue
         else:
             raise ValueError("Cargo include entries require a path and optional boolean")
+        if not included.name.endswith(".toml"):
+            raise ValueError("Cargo include path must end in .toml")
+        if isinstance(entry, dict) and entry.get("optional", False) and not included.exists():
+            continue
         yield from _layers(included, (*parents, identity))
 
     yield path.parent.parent.resolve(), doc

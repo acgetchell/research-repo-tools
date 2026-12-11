@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from research_repo_tools import cargo_fingerprint as cargo_config
 from research_repo_tools.cargo_fingerprint import cargo_fingerprint
 from research_repo_tools.host_metadata import capture_host
 
@@ -165,6 +166,8 @@ def test_registry_credentials_in_cargo_env_do_not_change_fingerprint(checkout, m
     [
         (b'include={path="common.toml"}', "include must be an array"),
         (b'include=[{path="missing.toml",optional="true"}]', "path and optional boolean"),
+        (b'include=["base.conf"]', "include path must end in .toml"),
+        (b'include=[{path="optional.conf",optional=true}]', "include path must end in .toml"),
         (b"[env]\nTARGET_PATH={relative=true}", "requires a string value"),
         (b'[env]\nTARGET_PATH={value="tools",force="false"}', "relative and force must be booleans"),
         (b'[target.board]\nlinker=["ld"]', "linker must be an executable name or path"),
@@ -179,9 +182,13 @@ def test_invalid_cargo_configuration_cannot_produce_measurement_evidence(checkou
 
 @pytest.mark.parametrize("override", [None, "CARGO_INCREMENTAL", "CARGO_BUILD_INCREMENTAL", "build.incremental"])
 def test_ci_incremental_default_yields_to_explicit_build_overrides(checkout, monkeypatch, override):
+    # This case needs a genuinely unset build.incremental, even with --basetemp inside a Cargo workspace.
+    config = checkout / ".cargo/config.toml"
+    config.touch()
+    monkeypatch.setattr(cargo_config, "_config_layers", lambda root: cargo_config._layers(config))
     (checkout / "Cargo.toml").write_bytes(b"[profile.bench]\nincremental=true\n")
     if override == "build.incremental":
-        (checkout / ".cargo/config.toml").write_bytes(b"[build]\nincremental=true\n")
+        config.write_bytes(b"[build]\nincremental=true\n")
     elif override is not None:
         monkeypatch.setenv(override, "1" if override == "CARGO_INCREMENTAL" else "true")
     monkeypatch.delenv("CI", raising=False)

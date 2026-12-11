@@ -319,7 +319,7 @@ The installed RRT version supplies their definitions and annotated fixtures. The
 | `rrt.github-actions.checkout-persist-credentials-false` | A SHA-pinned checkout step that omits `persist-credentials: false` from its inputs |
 | `rrt.github-actions.github-script-no-expression-interpolation` | A GitHub expression inside the `script` input of an `actions/github-script` step |
 | `rrt.github-actions.no-pull-request-target` | A workflow whose `on` field declares `pull_request_target` as a single event, list item, or mapping key |
-| `rrt.github-actions.uv-sync-locked-in-workflows` | A workflow command line starting with `uv sync`, optionally after `run:`, that omits `--locked` |
+| `rrt.github-actions.uv-sync-locked-in-workflows` | A `uv sync` command in a workflow `run` step that omits the `--locked` argument |
 
 Keep `config` and `fixtures` for your local rules. A repository using only shared rules can omit both.
 Include workflow YAML under `.github/workflows/` in your existing scan inventory. The shared rules match
