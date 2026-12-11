@@ -7,8 +7,7 @@ import time
 import urllib.error
 from collections.abc import Mapping
 from dataclasses import dataclass
-from types import EllipsisType
-from typing import Literal, assert_never, overload
+from typing import Literal
 from urllib.parse import urlsplit
 
 from packaging.utils import canonicalize_name
@@ -148,10 +147,10 @@ def _status_registry(status: PublicationStatus) -> Registry:
         case "published-pypi":
             return "pypi"
         case _:
-            assert_never(status)
+            raise ValueError("unknown registry publication status")
 
 
-@dataclass(frozen=True, slots=True, init=False)
+@dataclass(frozen=True, slots=True, kw_only=True)
 class RegistryVersion:
     """The package and version together with their registry publication evidence."""
 
@@ -159,53 +158,8 @@ class RegistryVersion:
     version: str
     status: PublicationStatus
 
-    @overload
-    def __init__(self, *, package: str, version: str, status: PublicationStatus) -> None: ...
-    @overload
-    def __init__(self, registry: Registry, package: str, version: str, present: Literal[False], checksum: None = None) -> None: ...
-    @overload
-    def __init__(self, registry: Literal["pypi"], package: str, version: str, present: Literal[True], checksum: None = None) -> None: ...
-    @overload
-    def __init__(self, registry: Literal["crates-io"], package: str, version: str, present: Literal[True], checksum: str) -> None: ...
-
-    def __init__(
-        self,
-        registry: Registry | None = None,
-        package: str = "",
-        version: str = "",
-        present: bool | None = None,
-        checksum: str | None | EllipsisType = ...,
-        *,
-        status: PublicationStatus | None = None,
-    ) -> None:
-        # dataclasses.replace passes the original status with any legacy field updates.
-        if status is not None and (registry is not None or present is not None or checksum is not ...):
-            if registry is None:
-                registry = _status_registry(status)
-            if present is None:
-                present = not isinstance(status, AbsentVersion)
-            if checksum is ...:
-                checksum = status.checksum if isinstance(status, PublishedCrate) else None
-            status = None
-        if checksum is ...:
-            checksum = None
-        if status is None:
-            if registry is None or type(present) is not bool:
-                raise TypeError("registry observation requires a registry and publication status")
-            if registry not in ("pypi", "crates-io"):
-                raise ValueError("registry must be pypi or crates-io")
-            if present and registry == "crates-io":
-                if checksum is None:
-                    raise RegistryLookupError("crates.io version lacks a valid archive checksum")
-                status = PublishedCrate(checksum)
-            elif checksum is not None:
-                raise ValueError("only a published crate has an archive checksum")
-            else:
-                status = "published-pypi" if present else AbsentVersion(registry)
-        object.__setattr__(self, "status", status)
-        identity(self.registry, package, version)
-        object.__setattr__(self, "package", package)
-        object.__setattr__(self, "version", version)
+    def __post_init__(self) -> None:
+        identity(self.registry, self.package, self.version)
 
     @property
     def registry(self) -> Registry:

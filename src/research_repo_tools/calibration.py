@@ -8,6 +8,7 @@ import shutil
 import tempfile
 import time
 import tomllib
+from collections import ChainMap
 from collections.abc import Callable
 from contextlib import ExitStack
 from datetime import UTC, datetime
@@ -91,10 +92,10 @@ def _controls(root: Path, study: Study, schedule: list[Pair], env: dict[str, str
         for command in (case.baseline, case.slowdown):
             if isinstance(study.settings.control, NativeControl):
                 executable = resolve_executable(command[0], cwd=root, env=env)
-                output = capture(
-                    root, (str(executable), *command[1:], *study.settings.control.args, case.id), env | study.settings.control.env, study.settings.timeout
-                )
-                outputs.append(study.settings.control.result(output, case.id))
+                control = study.settings.control
+                argv = (str(executable), *command[1:], *control.args, case.id)
+                output = capture(root, argv, ChainMap(dict(control.env), env), study.settings.timeout)
+                outputs.append(control.result(output, case.id))
             else:
                 outputs.append(capture(root, (*study.settings.control, case.id, json.dumps(command)), env, study.settings.timeout))
         if not outputs[0].strip() or outputs[0] != outputs[1]:
@@ -113,7 +114,8 @@ def _collect(root: Path, study: Study, schedule: list[Pair], env: dict[str, str]
                 start = time.perf_counter_ns()
                 directory = Path(temporary).resolve(strict=True)
                 settings_file = directory / "effective-settings.json"
-                capture(root, argv, env | {"CRITERION_HOME": str(directory), "RRT_CALIBRATION_SETTINGS": str(settings_file)}, study.settings.timeout)
+                sample_env = ChainMap({"CRITERION_HOME": str(directory), "RRT_CALIBRATION_SETTINGS": str(settings_file)}, env)
+                capture(root, argv, sample_env, study.settings.timeout)
                 elapsed = time.perf_counter_ns() - start
                 if not settings_file.exists():
                     raise ValueError(f"calibration harness did not record effective Criterion settings for {pair.case.id}")

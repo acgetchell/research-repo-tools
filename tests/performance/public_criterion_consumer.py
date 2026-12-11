@@ -16,7 +16,7 @@ from unittest.mock import patch
 import pytest
 
 from research_repo_tools.cli import main
-from research_repo_tools.complete_runs import CompletePolicy
+from research_repo_tools.complete_runs import CompletePolicy, UniformCount
 from research_repo_tools.criterion_baselines import SavedSamplePlan, load_saved_sample, validate_saved_sample
 from research_repo_tools.criterion_inventory import (
     CriterionInventory,
@@ -29,6 +29,7 @@ from research_repo_tools.criterion_inventory import (
     serialize_inventory,
 )
 from research_repo_tools.evidence import deterministic_json
+from research_repo_tools.toml_source import string_literal
 
 IDS = ("flat café", "group / size 2")
 RAW_FILES = ("benchmark.json", "estimates.json", "sample.json", "tukey.json")
@@ -50,7 +51,7 @@ def samples(root: Path) -> CompletePolicy:
         for filename, value in data.items():
             (fresh / filename).write_bytes(json.dumps(value, ensure_ascii=False).encode("utf-8") + b"\r\n")
         shutil.copytree(fresh, fresh.parent / "v1.2.3")
-    return CompletePolicy(IDS, sample_count=3)
+    return CompletePolicy(IDS, sampling=UniformCount(3))
 
 
 class TestCriterionConsumer:
@@ -95,7 +96,7 @@ sample-count=3
                 load_saved_sample(root, "saved.toml", saved_sample="v1.2.3")
 
     def test_storage_paths_reject_name_aliases_and_component_overlaps_without_resolving(self, subtests):
-        policy = CompletePolicy(IDS, sample_count=3)
+        policy = CompletePolicy(IDS, sampling=UniformCount(3))
         for left, right in (
             ("same", "same"),
             ("same", "SAME"),
@@ -146,7 +147,7 @@ sample-count=3
             assert discover_inventory(root, DiscoveryPlan((replace(command, environment=(("path", selected),)),)), env=ambiguous).expected == ("case",)
 
     def test_raw_filenames_reject_case_and_unicode_aliases(self, subtests):
-        policy = CompletePolicy(("case",), sample_count=3)
+        policy = CompletePolicy(("case",), sampling=UniformCount(3))
         for names in (("tukey.json", "TUKEY.json"), ("caf\u00e9.json", "cafe\u0301.json")):
             with subtests.test(names=names), pytest.raises(ValueError, match="unique"):
                 SavedSamplePlan("criterion", "v1.2.3", policy, raw_files=(*RAW_FILES[:3], *names))
@@ -186,9 +187,9 @@ sample-count=3
             assert not target.is_file()
             code = (
                 "import sys\nfrom pathlib import Path\n"
-                "from research_repo_tools.complete_runs import CompletePolicy\n"
+                "from research_repo_tools.complete_runs import CompletePolicy, UniformCount\n"
                 "from research_repo_tools.criterion_baselines import validate_saved_sample\n"
-                "try:\n    validate_saved_sample(Path(sys.argv[1]), 'v1.2.3', CompletePolicy(('flat café','group / size 2'), sample_count=3))\n"
+                "try:\n    validate_saved_sample(Path(sys.argv[1]), 'v1.2.3', CompletePolicy(('flat café','group / size 2'), sampling=UniformCount(3)))\n"
                 "except ValueError as error:\n    assert 'regular' in str(error); sys.stdout.buffer.write(b'rejected nonregular core\\n')\n"
                 "else:\n    raise AssertionError('FIFO accepted')\n"
             )
@@ -238,10 +239,10 @@ sample-count=3
 required=["flat café"]
 [[suites]]
 name="suite"
-command=[{json.dumps(sys.executable)}, "-I", "-X", "utf8", "list.py"]
+command=[{string_literal(sys.executable)}, "-I", "-X", "utf8", "list.py"]
 cwd="working café"
 timeout=20
-environment={{SELECTED="suite", criterion_home={json.dumps(str(retained))}}}
+environment={{SELECTED="suite", criterion_home={string_literal(str(retained))}}}
 """
             (root / "discovery.toml").write_text(config, encoding="utf-8", newline="\n")
             plan = load_discovery(root, "discovery.toml")

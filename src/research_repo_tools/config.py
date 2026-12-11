@@ -1,6 +1,7 @@
 """Parse checkout-independent TOML into immutable, typed settings."""
 
 import re
+import stat
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -541,7 +542,7 @@ def _papers(section: dict[str, object]) -> dict[str, PaperDocument]:
 
 
 def parse(value: object, *, root: Path) -> Config:
-    """Reject invalid fields and ambiguous paths before publishing trusted settings."""
+    """Parse a schema-1 configuration table and resolve its consumer root."""
     data = _table(value, "research-repo-tools configuration")
     unknown = data.keys() - {"schema", *FIELDS}
     if unknown:
@@ -674,18 +675,18 @@ def parse(value: object, *, root: Path) -> Config:
 def load(path: Path | None = None, root: Path | None = None) -> Config:
     """Load settings from an explicit file or the consumer pyproject.toml.
 
-    An absent default file yields default settings. An explicitly requested file must exist.
+    Resolve an explicit relative filename from the working directory. Settings
+    use root when supplied and otherwise the configuration file's directory.
+    An absent default file yields defaults. An explicit file must exist.
     """
     filename = path or (root or Path.cwd()) / "pyproject.toml"
-    from stat import S_ISREG
-
     try:
         mode = filename.stat().st_mode
     except FileNotFoundError:
         if path is not None or filename.is_symlink():
             raise ValueError(f"configuration not found: {filename}") from None
         return parse({}, root=root or filename.parent)
-    if not S_ISREG(mode):
+    if not stat.S_ISREG(mode):
         raise ValueError(f"configuration must be a regular file: {filename}")
     try:
         document = tomllib.loads(filename.read_text(encoding="utf-8"))

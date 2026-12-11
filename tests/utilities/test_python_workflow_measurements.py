@@ -1,5 +1,6 @@
 """Measurement provenance and failure boundaries using small independent fixtures."""
 
+import hashlib
 import json
 import os
 import py_compile
@@ -142,6 +143,15 @@ def test_worker_rejects_another_import_origin(harness, tmp_path):
         harness.check_origin(tmp_path)
 
 
+@pytest.mark.parametrize("inventory", [[], "", ["a.py", "a.py"], ["a.py", None]])
+def test_invalid_inventory_is_rejected_before_measuring(harness, tmp_path, monkeypatch, inventory):
+    path = tmp_path / "inventory.json"
+    path.write_bytes(json.dumps(inventory).encode("utf-8"))
+    monkeypatch.setattr("research_repo_tools.selection.select_files", lambda *a, **kw: pytest.fail("invalid inventory reached selection"))
+    with pytest.raises(ValueError, match="benchmark file inventory"):
+        harness.worker("selection", tmp_path, path)
+
+
 def test_incomplete_selection_is_rejected_against_fixture_inventory(harness, tmp_path, monkeypatch):
     from research_repo_tools import selection
 
@@ -165,7 +175,7 @@ def experiment(harness, tmp_path, monkeypatch):
     tools = {}
     for name in ("ruff", "ty"):
         path = tmp_path / name
-        path.write_bytes(b"native tool fixture")
+        path.write_bytes(f"{name} fixture binary\n".encode("ascii"))
         tools[name] = str(path)
     output = tmp_path / "evidence.json"
     output.write_bytes(b"retained evidence")
@@ -218,6 +228,38 @@ def test_native_version_mismatch_rejects_publication(harness, experiment, monkey
     assert output.read_bytes() == b"retained evidence"
 
 
+@pytest.mark.parametrize("field", ["tools", "tool_paths"])
+def test_jit_pair_requires_identical_native_tools(harness, experiment, monkeypatch, field):
+    _, _, output, execute = experiment
+    monkeypatch.setattr(sys, "argv", [*sys.argv, "--jit-pair"])
+
+    def probe(command, **kwargs):
+        result = execute(command, **kwargs)
+        if "tool_paths=" in command[-1]:
+            enabled = kwargs["env"]["PYTHON_JIT"] == "1"
+            info = json.loads(result.stdout)
+            if enabled:
+                info[field]["ruff"] += "-different"
+            result.stdout = json.dumps({**info, "jit_available": True, "jit_enabled": enabled})
+        return result
+
+    monkeypatch.setattr(harness, "execute", probe)
+    with pytest.raises(ValueError, match="differ.*JIT"):
+        harness.main()
+    assert output.read_bytes() == b"retained evidence"
+
+
+def test_worker_protocol_preserves_unicode_line_separator_inside_a_record(harness):
+    path = "check\u2028tools"
+    response = json.dumps({"path": path}, ensure_ascii=False)
+    assert harness._probe_record(f"diagnostics\r\n{response}\r\n", "worker") == {"path": path}
+
+
+def test_worker_protocol_rejects_conflicting_measurements(harness):
+    with pytest.raises(ValueError, match="invalid JSON"):
+        harness._probe_record('{"seconds":150,"seconds":1}', "worker")
+
+
 def test_source_probe_cannot_silently_use_installed_package(harness, experiment, monkeypatch):
     _, _, output, execute = experiment
 
@@ -234,13 +276,22 @@ def test_source_probe_cannot_silently_use_installed_package(harness, experiment,
 
 
 def test_complete_experiment_records_bound_source_harness_and_tools(harness, experiment):
-    source, _, output, _ = experiment
+    source, origin, output, _ = experiment
     harness.main()
     evidence = json.loads(output.read_bytes())
-    assert len(evidence["records"]) == 4
-    assert all(record["source"] == str(source) and len(record["source_sha256"]) == 64 for record in evidence["records"])
-    assert all(record["native_tools"]["ruff"]["version_output"] == "ruff 1.0.0" for record in evidence["records"])
-    assert len(evidence["harness_sha256"]) == 64
+    module_hash = hashlib.sha256(origin.read_bytes()).hexdigest()
+    manifest = f'[["research_repo_tools/__init__.py","{module_hash}"]]'.encode("ascii")
+    source_hash = hashlib.sha256(manifest).hexdigest()
+    assert evidence["harness_sha256"] == hashlib.sha256(SCRIPT.read_bytes()).hexdigest()
+    records = evidence["records"]
+    assert sorted(row["mode"] for row in records) == ["help", "selection", "validation", "version"]
+    expected_tools = {
+        name: {"path": str(output.parent / name), "version_output": f"{name} 1.0.0", "sha256": hashlib.sha256((output.parent / name).read_bytes()).hexdigest()}
+        for name in ("ruff", "ty")
+    }
+    for row in records:
+        assert (row["source"], row["source_sha256"]) == (str(source), source_hash)
+        assert row["native_tools"] == expected_tools
 
 
 def test_experiment_imports_measured_source_with_a_stale_bytecode_cache(harness, experiment, monkeypatch):
@@ -295,8 +346,12 @@ def test_unusable_worker_measurements_preserve_prior_evidence(harness, experimen
     assert output.read_bytes() == b"retained evidence"
 
 
-@pytest.mark.parametrize("seconds", [-1, float("nan"), True], ids=["negative", "nan", "boolean"])
-def test_worker_duration_must_be_finite_and_nonnegative(harness, experiment, monkeypatch, seconds):
+@pytest.mark.parametrize(
+    "seconds,diagnostic",
+    [(-1, "worker requires finite nonnegative seconds"), (float("nan"), "worker returned invalid JSON"), (True, "worker requires finite nonnegative seconds")],
+    ids=["negative", "nan", "boolean"],
+)
+def test_worker_duration_must_be_finite_and_nonnegative(harness, experiment, monkeypatch, seconds, diagnostic):
     _, _, output, execute = experiment
 
     def invalid_duration(command, **kwargs):
@@ -308,7 +363,7 @@ def test_worker_duration_must_be_finite_and_nonnegative(harness, experiment, mon
         return result
 
     monkeypatch.setattr(harness, "execute", invalid_duration)
-    with pytest.raises(ValueError, match="worker requires finite nonnegative seconds"):
+    with pytest.raises(ValueError, match=diagnostic):
         harness.main()
     assert output.read_bytes() == b"retained evidence"
 
@@ -328,8 +383,6 @@ def test_measurement_output_cannot_replace_its_inputs(harness, experiment, monke
 
 def test_source_digest_preserves_posix_component_order_across_platforms(harness, tmp_path):
     """Order the logical source paths consistently even when native Path compares case-insensitively."""
-    import hashlib
-
     names = ["Z.py", "a/nested.py", "a.py"]
     for name in reversed(names):
         path = tmp_path / name

@@ -48,13 +48,15 @@ def _integer(value: object, context: str, low: int, high: int) -> int:
 
 
 def _deadline(value: object) -> float:
+    """Require a finite timeout in seconds greater than zero and at most one day."""
     if isinstance(value, bool) or not isinstance(value, int | float) or not 0 < value <= 86400 or not math.isfinite(value):
         raise ValueError("command timing timeout must be finite seconds in (0, 86400]")
     return float(value)
 
 
 def _argv(value: object) -> tuple[str, ...]:
-    if not isinstance(value, list) or not value:
+    """Parse a literal argument vector, allowing empty arguments after the executable."""
+    if not isinstance(value, (list, tuple)) or not value:
         raise ValueError("command requires a nonempty literal argv array of strings without NUL")
     command = []
     for item in value:
@@ -149,6 +151,7 @@ def _plan(value: object) -> _Plan:
 
 
 def _file(path: Path) -> dict[str, object]:
+    """Return the SHA-256 hex digest and size in bytes of a file on disk."""
     with path.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
     return {"sha256": digest, "size": path.stat().st_size}

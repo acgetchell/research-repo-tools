@@ -12,6 +12,7 @@ import shlex
 import shutil
 import stat
 import subprocess
+import sys
 import tarfile
 import zipfile
 from pathlib import Path
@@ -241,11 +242,6 @@ def checkout(tmp_path, monkeypatch, git_mutations_allowed):
     """Exercise checkout identity with real Git, isolated from user configuration."""
     root = tmp_path / "release café with spaces"
     root.mkdir()
-    for name in tuple(os.environ):
-        if name.upper().startswith("GIT_"):
-            monkeypatch.delenv(name)
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
-    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     run_command = subprocess.run
 
     def git(*args):
@@ -503,7 +499,7 @@ def test_release_pr_requires_a_merge_timestamp(tmp_path, monkeypatch, release_ha
 def test_tracker_handoff_posts_only_verified_evidence_and_reuses_comment(checkout, monkeypatch, release_handoff):
     root, git, remote = checkout
     commit = git("rev-parse", "HEAD")
-    url = "https://example.test/issues/8#issuecomment-1"
+    url = f"https://github.com/{release.REPOSITORY}/issues/8#issuecomment-1"
     comments = []
 
     def transport(tool, args, *, cwd, input=None):
@@ -540,6 +536,25 @@ def test_tracker_handoff_posts_only_verified_evidence_and_reuses_comment(checkou
     with pytest.raises(ValueError, match="remote release tag"):
         release_handoff.record_evidence(root, "8")
     assert comments == [comment]
+
+
+@pytest.mark.parametrize("existing", [False, True], ids=["post", "listing"])
+@pytest.mark.parametrize("receipt", ["", f"https://github.com/{release.REPOSITORY}/issues/9#issuecomment-1", "unexpected stdout"])
+def test_handoff_requires_a_comment_receipt_for_the_requested_issue(tmp_path, monkeypatch, release_handoff, existing, receipt):
+    calls = []
+
+    def transport(tool, args, *, cwd, input=None):
+        calls.append(args[0])
+        if args[0] == "api":
+            entries = [{"body": "evidence", "html_url": receipt}] if existing else []
+            return subprocess.CompletedProcess(args, 0, json.dumps([entries]).encode())
+        assert args[:3] == ["issue", "comment", "8"] and input == b"evidence"
+        return subprocess.CompletedProcess(args, 0, receipt.encode())
+
+    monkeypatch.setattr(release_handoff, "run_command_bytes", transport)
+    with pytest.raises(ValueError, match="comment"):
+        release_handoff._post_summary(tmp_path, "8", "evidence")
+    assert calls == (["api"] if existing else ["api", "issue"])
 
 
 @pytest.mark.parametrize("tracking", ["none", "ambiguous", "disabled"])
@@ -918,7 +933,7 @@ def test_maintainer_handoff_retries_listing_and_reports_uncertain_publication(re
 
 def test_split_signed_release_workflow_stages_reviews_and_publishes_original_files(checkout, release_handoff, tmp_path, monkeypatch, capsys):
     from research_repo_tools import cli, registry_dispatch, release_assets, release_publishing, release_staging
-    from research_repo_tools.registry import RegistryVersion
+    from research_repo_tools.registry import AbsentVersion, RegistryVersion
     from research_repo_tools.release_backup import accept_distribution_evidence
     from research_repo_tools.release_receipts import TagPushPolicy
     from tests.fixtures.receipts import Provider
@@ -1019,7 +1034,11 @@ def test_split_signed_release_workflow_stages_reviews_and_publishes_original_fil
     event.retain_published()
     remote["zip"][201] = event.zip
     monkeypatch.setattr(registry_dispatch, "api", lambda endpoint, *, repository: event.read(endpoint))
-    monkeypatch.setattr(registry_dispatch, "lookup_version", lambda registry, package, version: RegistryVersion(registry, package, version, present=False))
+    monkeypatch.setattr(
+        registry_dispatch,
+        "lookup_version",
+        lambda registry, package, version: RegistryVersion(package=package, version=version, status=AbsentVersion(registry)),
+    )
     dispatch = tmp_path / "dispatch.json"
     proof = {"run": 101, "attempt": 1, "artifact": 201, "digest": event.artifact["digest"], "transfer": digest, "native": selection}
     dispatch.write_bytes(json.dumps({"inputs": {"tag": TAG, "transfer": transfer.decode(), "proof": json.dumps(proof)}}).encode())
@@ -1840,6 +1859,25 @@ def test_seal_validates_environment_defaults_and_allows_explicit_overrides(monke
     monkeypatch.setattr(release.sys, "argv", ["release_assets.py", "seal", "--artifact", "31", "--run", "123", "--attempt", "2"])
     assert release.main() == 0
     assert calls == [(123, 2, 31, Path(release.MANIFEST))]
+
+
+def test_install_free_runner_requires_exact_options_and_redacts_bad_values(tmp_path):
+    secret = "ghp_inert_fixture"
+    for args, detail in (
+        (["consume", "--artifact", "31", "--dis", "new-dist"], "unrecognized arguments: --dis new-dist"),
+        (["consume", "--artifact", secret], "<redacted-token>"),
+    ):
+        result = subprocess.run(
+            [sys.executable, "-I", "-S", str(ROOT / "scripts/release_assets.py"), *args],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        assert result.returncode == 2 and result.stdout == ""
+        assert detail in result.stderr and secret not in result.stderr
+        assert list(tmp_path.iterdir()) == []
 
 
 def test_seal_records_original_producer_and_every_required_validator(remote, tmp_path, monkeypatch):

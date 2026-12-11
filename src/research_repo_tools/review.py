@@ -18,6 +18,7 @@ from research_repo_tools._console import write_json_stdout
 from research_repo_tools._review_identity import ReviewIdentity, capture
 from research_repo_tools._review_stream import stream_review
 from research_repo_tools.evidence import deterministic_json, sha256
+from research_repo_tools.files import _remove_created_directories
 from research_repo_tools.path_identity import fingerprint_paths, observe_paths
 from research_repo_tools.process import ExecutableNotFoundError, _positive_timeout, get_safe_executable, run_git_command, run_safe_command
 from research_repo_tools.review_protocol import (
@@ -195,7 +196,12 @@ def start(
             return FailedReview(1, "review inputs changed while CodeRabbit ran; request a new review")
         if isinstance(result, ReviewQuote):
             destination = _review_pending.destination(destination, before.worktree)
-            return _review_pending.save(destination, root=root, base=base, observed=before, quote=result)
+            try:
+                return _review_pending.save(destination, root=root, base=base, observed=before, quote=result)
+            except BaseException:
+                if pending_path is None:
+                    _remove_created_directories((destination.parent,))
+                raise
     return result
 
 

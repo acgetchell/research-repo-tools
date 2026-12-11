@@ -10,6 +10,7 @@ READ_ONLY_OPTIONS = ("--no-pager", "--no-optional-locks", "--no-replace-objects"
 
 
 def _in_checkout(path: Path, root: Path) -> bool:
+    """Check containment in a resolved checkout, including alternate spellings of the same directory."""
     resolved = path.resolve()
     if resolved.is_relative_to(root):
         return True

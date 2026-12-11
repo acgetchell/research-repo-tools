@@ -13,6 +13,7 @@ import pytest
 
 from research_repo_tools.archives import ArchiveLimits, extract_archive
 from research_repo_tools.cli import main
+from research_repo_tools.complete_runs import PerCaseCounts
 from research_repo_tools.criterion_baselines import load_saved_sample, validate_saved_sample
 from research_repo_tools.criterion_inventory import CriterionInventory, serialize_inventory
 from research_repo_tools.criterion_suites import SuiteRun, assemble_saved_suites, pack_saved_suite
@@ -149,7 +150,7 @@ class TestSuiteConsumer:
             root = Path(temporary)
             prepare(root)
             selected = load_saved_sample(root, "saved.toml", suite="right")
-            assert selected.policy.sample_counts == ((IDS[1], 4),)
+            assert selected.policy.sampling == PerCaseCounts(((IDS[1], 4),))
             assert selected.storage_paths == ((IDS[1], "group/b"),)
             for suite in ("missing", "inactive"):
                 with subtests.test(suite=suite), pytest.raises(ValueError):

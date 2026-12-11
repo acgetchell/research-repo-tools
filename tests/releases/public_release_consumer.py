@@ -32,6 +32,7 @@ from research_repo_tools.releases import (
     plan_release,
     published_releases,
 )
+from tests.fixture_environment import cargo_environment, uv_environment
 from tests.fixtures import snapshot
 
 DOI = "10.5281/zenodo.20033111"
@@ -63,6 +64,7 @@ class TestReleaseConsumer:
         temporary = tempfile.TemporaryDirectory(prefix="release-api-")
         resources.callback(temporary.cleanup)
         self.root = Path(temporary.name).resolve() / "consumer café"
+        resources.enter_context(patch.dict(os.environ, cargo_environment(self.root.parent / "cargo-home"), clear=True))
         self.root.mkdir()
         self.policy = policy()
         files = {
@@ -251,8 +253,8 @@ class TestReleaseConsumer:
         member = owner / "packages" / "app"
         member.mkdir(parents=True)
         (owner / "pyproject.toml").write_bytes(b'[tool.uv.workspace]\nmembers=["packages/*"]\n')
-        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("UV_")}
-        env.update(UV_CACHE_DIR=str(self.root / "cache"), UV_PYTHON_DOWNLOADS="never")
+        env = uv_environment(self.root.parent / "uv-cache")
+        env["UV_PYTHON_DOWNLOADS"] = "never"
         for directory, name, version in ((member, "Example.App", "1.2.3"), (owner / "packages" / "other", "other", "0.9.0")):
             directory.mkdir(exist_ok=True)
             (directory / "pyproject.toml").write_bytes(

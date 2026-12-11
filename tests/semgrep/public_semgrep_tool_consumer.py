@@ -218,6 +218,9 @@ class TestSemgrepTool:
         assert tomllib.loads(adopted)["tool"]["uv"]["override-dependencies"] == ["unrelated==1", *[str(Requirement(raw)) for raw in semgrep_tool.constraints()]]
         assert "# retained" in adopted
         assert semgrep_tool.adopt_manifest(adopted) == adopted
+        wheel = "other @ https://example.invalid/📈.whl"
+        unicode_manifest = semgrep_tool.adopt_manifest(original.replace("unrelated==1", wheel))
+        assert tomllib.loads(unicode_manifest)["tool"]["uv"]["override-dependencies"][0] == wheel
         assert semgrep_tool.adopt_manifest(original.replace("[semgrep]", "")) == original.replace("[semgrep]", "")
         with pytest.raises(ValueError, match="conflicts with the shared Semgrep override"):
             semgrep_tool.adopt_manifest(original.replace("unrelated==1", "mcp==1.29.0"))

@@ -1,6 +1,7 @@
 """Verify the native install harness cannot run against an ordinary user account."""
 
 import io
+import json
 import os
 import stat
 import subprocess
@@ -19,6 +20,48 @@ ROOT = Path(__file__).resolve().parents[2]
 @pytest.fixture
 def harness():
     return load_script(ROOT / "scripts/check_setup.py")
+
+
+@pytest.mark.parametrize("damage", ["empty", "duplicate", "failed", "wrong type", "missing path"])
+def test_installed_tool_inventory_requires_distinct_successful_checks(harness, tmp_path, damage):
+    tool = {"name": "rustc", "ok": True, "path": str(tmp_path / "rustc")}
+    assert harness._installed_paths([tool]) == {"rustc": tmp_path / "rustc"}
+    statuses = {
+        "empty": [],
+        "duplicate": [tool, tool],
+        "failed": [{**tool, "ok": False}],
+        "wrong type": [{**tool, "ok": "false"}],
+        "missing path": [{**tool, "path": ""}],
+    }
+    with pytest.raises(ValueError, match="toolchain check"):
+        harness._installed_paths(statuses[damage])
+
+
+@pytest.mark.parametrize("rule_ids", [[], ["other-rule"]])
+def test_native_check_requires_the_synthetic_sarif_result(harness, tmp_path, monkeypatch, rule_ids):
+    def run(command, *, cwd, env, expected):
+        assert command[4] == "gitleaks" and expected == 1
+        if command[command.index("--report-format") + 1] == "json":
+            report = [
+                {
+                    "RuleID": "fixture",
+                    "Secret": "REDACTED",
+                    "File": "synthetic secret.txt",
+                    "Commit": "",
+                    "StartLine": 1,
+                    "EndLine": 1,
+                    "StartColumn": 8,
+                    "EndColumn": 37,
+                }
+            ]
+        else:
+            report = {"version": "2.1.0", "runs": [{"tool": {}, "results": [{"ruleId": rule, "message": {}} for rule in rule_ids]}]}
+        Path(command[command.index("--report-path") + 1]).write_bytes(json.dumps(report).encode())
+        return ""
+
+    monkeypatch.setattr(harness, "run", run)
+    with pytest.raises(AssertionError, match="Gitleaks sarif did not report exactly the synthetic finding"):
+        harness.check_security_binaries(tmp_path, "cli", {})
 
 
 def generator_pin(harness, command, cwd, env):

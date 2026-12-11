@@ -4,6 +4,7 @@ import csv
 import html
 import io
 import math
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -377,16 +378,26 @@ def _markdown_text(value: str) -> str:
     return escaped
 
 
+def _number_labels(values: Iterable[float]) -> dict[float, str]:
+    """Use compact labels unless they would merge distinct observations."""
+    labels = {value: f"{value:.6g}" for value in values}
+    if len(set(labels.values())) != len(labels):
+        return {value: repr(value) for value in labels}
+    return labels
+
+
 def _format_estimate(
     estimate: Estimate | None, unit: Unit, *, interval_separator: str = " ", include_unit: bool = True, include_confidence: bool = True
 ) -> str:
     if estimate is None:
         return "—"
-    point = f"{estimate.point:g}" + (f" {unit}" if include_unit else "")
-    if estimate.interval is not None:
-        point += f"{interval_separator}[{estimate.interval.lower:g}, {estimate.interval.upper:g}]"
-        if include_confidence and estimate.interval.confidence_level is not None:
-            point += f" ({estimate.interval.confidence_level:g} confidence)"
+    interval = estimate.interval
+    labels = _number_labels((estimate.point,) if interval is None else (estimate.point, interval.lower, interval.upper))
+    point = labels[estimate.point] + (f" {unit}" if include_unit else "")
+    if interval is not None:
+        point += f"{interval_separator}[{labels[interval.lower]}, {labels[interval.upper]}]"
+        if include_confidence and interval.confidence_level is not None:
+            point += f" ({interval.confidence_level} confidence)"
     return point
 
 

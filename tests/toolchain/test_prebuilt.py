@@ -21,7 +21,7 @@ from research_repo_tools.toolchain_config import BinaryTool
 def test_failed_release_lookup_closes_response_before_wrapping():
     body = io.BytesIO(b"service unavailable")
     error = urllib.error.HTTPError("https://api.github.com/", 503, "unavailable", Message(), body)
-    with patch.object(prebuilt.urllib.request, "urlopen", side_effect=error):
+    with patch("urllib.request.OpenerDirector.open", side_effect=error):
         with pytest.raises(RuntimeError, match="binary release lookup failed"):
             prebuilt.release_metadata("osv-scanner", "v2.6.0")
     assert body.closed
@@ -33,7 +33,7 @@ def test_release_lookup_preserves_and_redacts_http_and_close_failures(monkeypatc
     with io.BytesIO(b"service unavailable") as body:
         error = urllib.error.HTTPError("https://api.github.com/", 503, "unavailable lookup-secret", Message(), body)
         with (
-            patch.object(prebuilt.urllib.request, "urlopen", side_effect=error),
+            patch("urllib.request.OpenerDirector.open", side_effect=error),
             patch.object(error, "close", side_effect=OSError("close failed cleanup-secret")) as close,
             pytest.raises(RuntimeError, match="binary release lookup failed") as caught,
         ):
@@ -69,9 +69,10 @@ def test_release_metadata_authentication_precedence(monkeypatch, github_token, g
         assert timeout == 30
         assert request.get_header("Accept") == "application/vnd.github+json"
         assert request.get_header("Authorization") == (f"Bearer {expected}" if expected else None)
+        assert "Authorization" not in request.headers  # urllib copies these headers when redirecting.
         return io.BytesIO(json.dumps({"draft": False, "prerelease": False, "tag_name": "v2.6.0"}).encode())
 
-    monkeypatch.setattr(prebuilt.urllib.request, "urlopen", open_request)
+    monkeypatch.setattr(prebuilt, "open_https", open_request)
     assert prebuilt.release_metadata("osv-scanner", "v2.6.0")["tag_name"] == "v2.6.0"
 
 
@@ -251,7 +252,7 @@ def test_dprint_release_uses_unprefixed_upstream_tag(monkeypatch):
         assert req.full_url.endswith("/dprint/dprint/releases/tags/0.60.1")
         return io.BytesIO(b'{"draft":false,"prerelease":false,"tag_name":"0.60.1"}')
 
-    monkeypatch.setattr(prebuilt.urllib.request, "urlopen", request)
+    monkeypatch.setattr(prebuilt, "open_https", request)
     assert prebuilt.release_metadata("dprint", "v0.60.1")["tag_name"] == "0.60.1"
 
 
@@ -282,8 +283,6 @@ def test_rumdl_windows_arm64_requires_cargo():
 
 @pytest.mark.parametrize("name,tag", [("dprint", "v0.60.1"), ("rumdl", "0.2.78"), ("gitleaks", "8.30.1"), ("osv-scanner", "2.6.0")])
 def test_latest_release_requires_repository_tag_convention(monkeypatch, name, tag):
-    monkeypatch.setattr(
-        prebuilt.urllib.request, "urlopen", lambda *_, **__: io.BytesIO(json.dumps({"draft": False, "prerelease": False, "tag_name": tag}).encode())
-    )
+    monkeypatch.setattr(prebuilt, "open_https", lambda *_, **__: io.BytesIO(json.dumps({"draft": False, "prerelease": False, "tag_name": tag}).encode()))
     with pytest.raises(ValueError, match="binary release tag mismatch"):
         prebuilt.release_metadata(name, "latest")

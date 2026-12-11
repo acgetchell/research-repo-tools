@@ -16,16 +16,7 @@ _SEMVER_RE = re.compile(rf"v{SEMVER_PATTERN}")
 
 
 def validate_semver(tag_version: str) -> None:
-    """
-    Validate that tag_version matches SemVer vX.Y.Z format (requires a leading 'v' and allows optional prerelease/metadata).
-
-    Parameters:
-        tag_version (str): Tag string to validate; must start with 'v' followed by
-            MAJOR.MINOR.PATCH (e.g., v1.2.3) and may include prerelease or build metadata.
-
-    Raises:
-        ValueError: If tag_version does not conform to the expected SemVer pattern.
-    """
+    """Raise ValueError unless the tag is a v-prefixed SemVer, including optional prerelease and build identifiers."""
     if not tag_version.isascii() or not _SEMVER_RE.fullmatch(tag_version):
         msg = f"Tag version should follow SemVer format 'vX.Y.Z' (e.g., v0.3.5, v1.2.3-rc.1). Got: {tag_version}"
         raise ValueError(msg)

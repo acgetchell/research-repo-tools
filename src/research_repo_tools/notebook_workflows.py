@@ -13,7 +13,7 @@ from urllib.parse import quote
 
 from research_repo_tools.config import Config
 from research_repo_tools.files import _paths_alias, _validate_distinct_paths
-from research_repo_tools.notebooks import KERNEL, project_environment, runtime
+from research_repo_tools.notebooks import KERNEL, _jupyter_directories, project_environment, runtime
 from research_repo_tools.process import format_exception_diagnostics, run_command_live, run_git_bytes
 from research_repo_tools.toolchain_config import home
 
@@ -118,10 +118,7 @@ def launch(settings: Config, *, notebook: str | Path | None = None, browser: boo
     open_browser = options.lab.browser if browser is None else browser
     scratch.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="lab-", dir=scratch) as temporary:
-        for key in ("IPYTHONDIR", "MPLCONFIGDIR", "JUPYTER_CONFIG_DIR", "JUPYTER_DATA_DIR", "JUPYTER_RUNTIME_DIR"):
-            directory = Path(temporary) / key.lower()
-            directory.mkdir()
-            env[key] = str(directory)
+        env.update(_jupyter_directories(Path(temporary)))
         env["JUPYTER_PREFER_ENV_PATH"] = "1"
         try:
             result = run_command_live(

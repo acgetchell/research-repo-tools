@@ -1,6 +1,7 @@
 """Shared staged publication and recoverable rollback for files."""
 
 import difflib
+import glob
 import io
 import logging
 import os
@@ -23,6 +24,17 @@ __all__ = ["RecoveryError", "publish_directory", "replace_many"]
 def portable_spelling(name: str) -> str:
     """Compare path spellings across case- and normalization-insensitive filesystems."""
     return unicodedata.normalize("NFC", name).casefold()
+
+
+def _workspace_matches(root: Path, relative: Path) -> list[Path]:
+    """Match Cargo and uv workspace wildcards case-sensitively and look up literal components natively."""
+    matches = [root]
+    for component in relative.parts:
+        if glob.has_magic(component):
+            matches = [path for parent in matches for path in parent.glob(component, case_sensitive=True)]
+        else:
+            matches = [parent / component for parent in matches]
+    return sorted(path for path in matches if path.exists(follow_symlinks=False))
 
 
 def _text_diff(before: bytes | None, after: bytes, *, fromfile: str, tofile: str) -> str:
@@ -349,10 +361,12 @@ class _PathIdentities:
 
 
 def _paths_alias(first: Path, second: Path) -> bool:
+    """Return whether the two paths identify the same entry under the portable publication rules."""
     return not _path_keys(first).isdisjoint(_path_keys(second))
 
 
 def _validate_distinct_paths(targets: Sequence[Path]) -> tuple[Path, ...]:
+    """Resolve transaction targets in input order and reject aliases or ancestor/descendant pairs."""
     if any(not isinstance(path, Path) for path in targets):  # ty: ignore[redundant-condition-strict]  Runtime boundary also protects untyped callers.
         raise TypeError("Transaction targets must be pathlib.Path instances")
     resolved = tuple(path.resolve() for path in targets)
@@ -484,6 +498,7 @@ def replace_many(updates: Mapping[Path, bytes], *, expected: Mapping[Path, bytes
 
 
 def _directory_target(destination: Path) -> Path:
+    """Resolve a publication directory after checking the lexical path for symlinks and junctions."""
     if not isinstance(destination, Path):
         raise TypeError("Directory destination must be a pathlib.Path")
     # Inspect the lexical path before resolving it: resolving hides links.

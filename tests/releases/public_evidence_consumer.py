@@ -20,6 +20,7 @@ import urllib.request
 import urllib.response
 import zipfile
 import zlib
+from collections import UserDict
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from email.message import Message
@@ -42,8 +43,9 @@ from research_repo_tools.registry import lookup_version, verify_published_distri
 from research_repo_tools.release_assets import parse_release_target, require_release_checkout, serialize_release_target
 from research_repo_tools.release_drafts import DraftPreparationUnknownError, prepare_release_draft
 from research_repo_tools.release_evidence import (
-    EvidencePolicy,
+    CargoArchivePolicy,
     PythonDistributionPolicy,
+    PythonEvidencePolicy,
     create_evidence_manifest,
     verify_cargo_archive,
     verify_release_evidence,
@@ -59,6 +61,7 @@ from research_repo_tools.release_validation import (
     verify_attestation,
     verify_distributions,
 )
+from tests.fixture_environment import uv_environment
 from tests.fixtures import directory_alias, release_evidence
 from tests.fixtures.release_evidence import (
     COMMIT,
@@ -74,13 +77,11 @@ from tests.fixtures.release_evidence import (
 )
 
 TOOLS = {"cargo": "cargo 1.99.0 (fixture)", "rustc": "rustc 1.99.0\nhost: fixture"}
-CARGO = EvidencePolicy(VALIDATION, "sample", "cargo-package", "cargo-archive")
-PYTHON = EvidencePolicy(
+CARGO = CargoArchivePolicy(VALIDATION, "sample", "cargo-package")
+PYTHON = PythonEvidencePolicy(
     VALIDATION,
     "Example.App",
     "python-evidence",
-    "python-distributions",
-    package_kind="python",
     distributions=PythonDistributionPolicy(
         ("example_app-{version}-cp315-cp315-win_amd64.whl", "example_app-{version}-py3-none-any.whl", "example_app-{version}.tar.gz"),
         index_url="https://test.pypi.org",
@@ -167,6 +168,7 @@ class TestEvidenceConsumer:
         provider = Provider(SOURCE)
         expected = {job["name"]: job["id"] for job in provider.jobs if job["name"] in dict(VALIDATION.required_steps)}
         assert expected
+        release_validation.validate_run(VALIDATION, MappingProxyType(provider.run), COMMIT, MappingProxyType(provider.workflow))
         jobs = tuple(MappingProxyType(job) for job in provider.jobs)
         assert release_validation.validate_jobs(VALIDATION, MappingProxyType(provider.run), jobs) == expected
 
@@ -180,7 +182,7 @@ class TestEvidenceConsumer:
     def test_cargo_ci_handoff_signs_only_the_exact_producer_bytes(self, run_workflow_step, subtests):
         from research_repo_tools import cargo_handoff, config
 
-        policy = replace(SOURCE, guarantee="cargo-archive")
+        policy = CargoArchivePolicy(SOURCE.validation, SOURCE.package, SOURCE.artifact_prefix, SOURCE.signing_job)
         provider = Provider(policy)
         with tempfile.TemporaryDirectory(prefix="cargo CI package ") as directory:
             work = Path(directory).resolve()
@@ -997,7 +999,7 @@ class TestEvidenceInterfaces:
             assert json.loads(enrolled["acceptance.json"])["archives"] == {"42.zip": provider.artifact["digest"]}
 
             provider.commands.clear()
-            files = {}
+            files: UserDict[str, bytes] = UserDict()
             assert accept_native_evidence(settings, collect_files=files) == (directory, enrolled["selection.json"])
             assert files == {archive.name: archive.read_bytes()}
             assert require_tag_evidence(settings, tag, COMMIT) == COMMIT
@@ -1176,8 +1178,8 @@ class TestEvidenceInterfaces:
         # An ordinary interpreter started from this checkout could import it.
         (root / "research_repo_tools.py").write_bytes(b'raise RuntimeError("checkout module was imported")\n')
         marker = self.root / "verifier-started"
-        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("UV_") or key.upper() == "UV_PYTHON_INSTALL_DIR"}
-        env.update(UV_OFFLINE="1", UV_PYTHON=sys.executable, UV_CACHE_DIR=str(root / ".uv-cache"), RRT_VERIFIER_MARKER=str(marker))
+        env = uv_environment(root / ".uv-cache")
+        env.update(UV_OFFLINE="1", UV_PYTHON=sys.executable, RRT_VERIFIER_MARKER=str(marker))
         just = resolve_executable("just", cwd=root)
         subprocess.run([uv, "lock", "--offline"], cwd=root, env=env, check=True, capture_output=True, timeout=60)
         probe = subprocess.run([just, "release-evidence"], cwd=root, env=env, check=True, capture_output=True, timeout=60)
@@ -2020,7 +2022,7 @@ class TestPythonDistributionEvidence:
             finally:
                 lock.write_bytes(original_lock)
             directory, original = accept_native_evidence(settings)
-            files = {}
+            files: UserDict[str, bytes] = UserDict()
             assert accept_native_evidence(settings, require_saved=True, collect_files=files) == (directory, original)
             assert files == self.files
             assert (directory / "42.zip").read_bytes() == provider.payload
@@ -2135,10 +2137,11 @@ class TestPythonDistributionEvidence:
 
     def test_policy_rejects_implicit_identity_unsafe_inventory_and_destination(self, subtests):
         assert PYTHON.distributions is not None
+        for changes in ({"package_kind": "auto"}, {"guarantee": "cargo-archive"}):
+            with subtests.test(changes=changes), pytest.raises(TypeError):
+                replace(PYTHON, **changes)
         for changes in (
-            {"package_kind": "auto"},
             {"distributions": None},
-            {"guarantee": "cargo-archive"},
             {"distributions": replace(PYTHON.distributions, files=("../escape-{version}.whl", "example_app-{version}.tar.gz"))},
             {"distributions": replace(PYTHON.distributions, files=("example_app-{version}.tar.gz",))},
             {"distributions": replace(PYTHON.distributions, files=(*PYTHON.distributions.files, PYTHON.distributions.files[0]))},

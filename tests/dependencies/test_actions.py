@@ -435,3 +435,101 @@ def test_concurrent_edit_during_resolution_is_preserved(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="workflow changed"):
         action_updates.update(config.parse({}, root=tmp_path), policy, [str(workflow)])
     assert workflow.read_bytes() == edited
+
+
+@pytest.mark.parametrize("change", ["moved tag", "changed workflow", "changed policy", "added workflow"])
+def test_candidate_apply_rechecks_the_reviewed_scope_and_exact_commit(tmp_path, monkeypatch, capsys, change):
+    policy = tmp_path / "updates.toml"
+    policy.write_bytes(b'[actions]\n"a/b"="latest"\n')
+    workflow = tmp_path / "ci.yml"
+    workflow.write_bytes(f"jobs:\n  call:\n    uses: a/b@{OLD} # v1\n".encode())
+    commit = NEW
+    monkeypatch.setattr(action_updates, "resolve", lambda action, tag, root: (commit, tag))
+    args = ["--root", str(tmp_path), "actions", "update", "--policy", str(policy), ".", "--candidate", "a/b@v2.0.0"]
+    assert cli.main(args) == 0
+    plan = capsys.readouterr().out.split("Plan ID: ")[1].splitlines()[0]
+    if change == "moved tag":
+        commit = OLD
+    elif change == "changed workflow":
+        workflow.write_bytes(workflow.read_bytes() + b"# other edit\n")
+    elif change == "changed policy":
+        policy.write_bytes(policy.read_bytes() + b"# amended review\n")
+    else:
+        (tmp_path / "new.yml").write_bytes(b"jobs: {}\n")
+    before = {path: path.read_bytes() for path in tmp_path.iterdir()}
+    assert cli.main([*args, "--apply-plan", plan]) == 1
+    assert "plan changed since preview" in capsys.readouterr().err
+    assert {path: path.read_bytes() for path in tmp_path.iterdir()} == before
+
+
+@pytest.mark.parametrize(
+    "proposal,diagnostic",
+    [
+        ("a/b@latest", "expected ACTION"),
+        ("a/b@v4", "expected ACTION"),
+        ("a/b@codeql-bundle-v2.25.0", "expected ACTION"),
+        (f"a/b@v4.39.5={OLD}", "differs from the proposed commit"),
+        ("a/b@v4.39.5=abc", "expected ACTION"),
+        ("a/b/other@v4.39.5", "requires a declared action"),
+    ],
+)
+def test_invalid_release_candidate_preserves_inputs(tmp_path, monkeypatch, capsys, proposal, diagnostic):
+    policy, workflow = tmp_path / "policy.toml", tmp_path / "ci.yml"
+    before = {policy: b'[actions]\n"a/b"="latest"\n', workflow: f"jobs:\n  call:\n    uses: a/b@{OLD} # v1\n".encode()}
+    for path, payload in before.items():
+        path.write_bytes(payload)
+    monkeypatch.setattr(action_updates, "resolve", lambda *_: (NEW, "v4.39.5"))
+    assert cli.main(["--root", str(tmp_path), "actions", "update", "--policy", str(policy), str(workflow), "--candidate", proposal]) == 1
+    assert diagnostic in capsys.readouterr().err
+    assert {path: path.read_bytes() for path in before} == before
+
+
+@pytest.mark.parametrize("anchor", ["scalar", "mapping", "sequence"])
+def test_an_aliased_pin_or_ancestor_cannot_change_another_value(tmp_path, monkeypatch, anchor):
+    policy = tmp_path / "policy.toml"
+    policy.write_bytes(b'[actions]\n"a/b"="v2"\n')
+    workflow = tmp_path / "ci.yml"
+    scalar = f"a/b@{OLD} # v1"
+    anchored = {
+        "scalar": f"steps:\n      - uses: &shared {scalar}",
+        "mapping": f"steps:\n      - &shared\n        uses: {scalar}",
+        "sequence": f"steps: &shared\n      - uses: {scalar}",
+    }
+    before = f"jobs:\n  check:\n    {anchored[anchor]}\nother: *shared\n".encode()
+    workflow.write_bytes(before)
+    monkeypatch.setattr(action_updates, "resolve", lambda *_: (NEW, "v2"))
+    with pytest.raises(ValueError, match="unaliased uses scalars"):
+        action_updates.update(config.parse({}, root=tmp_path), policy, ["ci.yml"])
+    assert workflow.read_bytes() == before
+
+
+def test_member_selects_only_its_declared_group_with_identical_old_release_records(tmp_path, monkeypatch, capsys):
+    policy, workflow = tmp_path / "updates.toml", tmp_path / "ci.yml"
+    groups = [["a/b/one"], ["a/b/two", "a/b/three"]]
+    members = groups[0] + groups[1]
+    declarations = (
+        "[actions]\n"
+        + "".join(f'"A/B/{name.split("/")[-1]}"="v1.0.0"\n' for name in members)
+        + f"[consistency]\nactions={json.dumps(members)}\n"
+        + "".join(f'[[consistency.releases]]\nactions={json.dumps(group)}\ntag="v1.0.0"\ncommit="{OLD}"\n' for group in groups)
+    )
+    policy.write_bytes(declarations.encode())
+    workflow.write_bytes(("jobs:\n  call:\n    steps:\n" + "".join(f"      - uses: {name}@{OLD} # v1.0.0\n" for name in members)).encode())
+    before = workflow.read_bytes(), policy.read_bytes()
+    args = ["--root", str(tmp_path), "actions", "update", "--policy", str(policy), str(workflow)]
+    monkeypatch.setattr(action_updates, "resolve", lambda action, tag, root: (NEW, tag))
+    for flags, error in [
+        (["--candidate", "a/b@v2.0.0"], "ambiguous release group"),
+        (["--candidate", "a/b/two@v2.0.0", "--candidate", "a/b/three@v3.0.0"], "overlapping release candidates"),
+        (["--candidate", "a/b/one@v1.0.0"], "different commit"),
+    ]:
+        assert cli.main([*args, *flags]) == 1
+        assert error in capsys.readouterr().err
+        assert (workflow.read_bytes(), policy.read_bytes()) == before
+    args.extend(["--candidate", "a/b/three@v2.0.0"])
+    assert cli.main(args) == 0
+    plan = capsys.readouterr().out.split("Plan ID: ")[1].splitlines()[0]
+    assert cli.main([*args, "--apply-plan", plan]) == 0
+    updated = action_policy.load_policy(policy)
+    assert dict(updated.reviewed_commits) == {members[0]: OLD, members[1]: NEW, members[2]: NEW}
+    assert dict(updated.targets) == {members[0]: "v1.0.0", members[1]: "v2.0.0", members[2]: "v2.0.0"}

@@ -5,20 +5,29 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from research_repo_tools._parsed_values import typed_entries
 from research_repo_tools.evidence import _string
 from research_repo_tools.files import _paths_alias, _validate_distinct_paths, portable_spelling
 from research_repo_tools.publication import _path, _publication_name
 from research_repo_tools.publication_config import _table
 
-__all__ = ["ReportCheck", "check_report"]
+__all__ = ["ReportCheck", "StaleReport", "check_report"]
 
 
 @dataclass(frozen=True, slots=True)
-class ReportCheck:
-    """The report's initialization or freshness status and the output paths that need updating."""
+class StaleReport:
+    """The output paths that differ from the retained report."""
 
-    status: Literal["uninitialized", "current", "stale"]
-    changed_paths: tuple[Path, ...] = ()
+    changed_paths: tuple[Path, ...]
+
+    def __post_init__(self) -> None:
+        paths = typed_entries(self.changed_paths, Path, "changed report paths")
+        if not paths:
+            raise ValueError("a stale report requires at least one changed path")
+        object.__setattr__(self, "changed_paths", paths)
+
+
+type ReportCheck = Literal["uninitialized", "current"] | StaleReport
 
 
 def _names(value: object, name: str) -> tuple[str, ...]:
@@ -118,8 +127,8 @@ def check_report(root: Path, configuration: str) -> ReportCheck:
             from research_repo_tools.measurement import load_measurement
 
             load_measurement(root, _string(raw["measurement"], "measurement"))
-        return ReportCheck("uninitialized")
+        return "uninitialized"
     from research_repo_tools.performance_reports import load_report_plan
 
     plan = load_report_plan(root, configuration)
-    return ReportCheck("stale" if plan.changed_paths else "current", plan.changed_paths)
+    return StaleReport(plan.changed_paths) if plan.changed_paths else "current"

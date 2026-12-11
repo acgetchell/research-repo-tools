@@ -4,12 +4,12 @@ import json
 import os
 import re
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
 from research_repo_tools.evidence import _load_json, _object, deterministic_json, sha256
-from research_repo_tools.files import _sibling_temporary_stem, replace_many
+from research_repo_tools.files import _remove_created_directories, _sibling_temporary_stem, replace_many
 
 __all__ = ["Checkpoint", "GatedCheckpoint", "open_checkpoint"]
 
@@ -82,6 +82,7 @@ class Checkpoint:
         self._require_owner()
         if not self.events_enabled:
             return []
+        self._event_count = None
         path = self.root / "events.jsonl"
         if path.is_symlink() or path.is_junction() or not path.is_file():
             raise ValueError("checkpoint event journal is missing or not a regular file")
@@ -103,7 +104,8 @@ class Checkpoint:
                 raise ValueError("corrupt checkpoint event chain")
             previous = record["sha256"]
             events.append(event)
-        self._event_count, self._event_tail = len(events), previous
+        self._event_tail = previous
+        self._event_count = len(events)
         return events
 
     def append_event(self, event: dict[str, object]) -> None:
@@ -117,13 +119,17 @@ class Checkpoint:
         content = {"sequence": self._event_count, "previous": self._event_tail, "event": event}
         record = {**content, "sha256": sha256(deterministic_json(content))}
         data = (json.dumps(record, sort_keys=True, ensure_ascii=True, separators=(",", ":")) + "\n").encode("ascii")
+        # A failed flush, fsync, or close may have already appended the record.
+        # Re-read its actual state before using this handle for a later append.
+        sequence = self._event_count
+        self._event_count = None
         with (self.root / "events.jsonl").open("ab") as output:
             if output.write(data) != len(data):
                 raise OSError("short checkpoint event write")
             output.flush()
             os.fsync(output.fileno())
-        self._event_count += 1
         self._event_tail = record["sha256"]
+        self._event_count = sequence + 1
 
     def accept(self, name: str, unit: dict[str, object]) -> None:
         """Commit one already validated complete unit, preserving earlier bytes."""
@@ -134,6 +140,30 @@ class Checkpoint:
         if path.exists():
             raise ValueError("checkpoint unit is immutable")
         replace_many({path: deterministic_json({"sha256": sha256(deterministic_json(unit)), "unit": unit})})
+
+
+@contextmanager
+def _writer(path: Path) -> Generator[None]:
+    """Hold the writer lock and preserve both acquisition and cleanup failures."""
+    lock = path / ".writer"
+    try:
+        lock.mkdir(mode=0o700)
+    except FileExistsError as error:
+        raise ValueError("checkpoint has an active or unresolved writer; verify exclusive ownership before manual lock recovery") from error
+    body_error = None
+    try:
+        yield
+    except BaseException as error:
+        body_error = error
+        raise
+    finally:
+        try:
+            lock.rmdir()
+        except BaseException as error:
+            error.add_note(f"checkpoint lock cleanup failed at {lock}; inspect before resuming")
+            if body_error is not None:
+                raise BaseExceptionGroup("checkpoint operation and lock cleanup failed", [body_error, error]) from None
+            raise
 
 
 @contextmanager
@@ -165,57 +195,44 @@ def open_checkpoint(
         raise ValueError("checkpoint path must not contain links or junctions")
     if not path.parent.is_dir():
         raise ValueError("checkpoint parent must already exist")
-    if resume:
-        if not path.is_dir():
-            raise ValueError("resume requires an existing checkpoint; use a new path for a fresh run")
-    else:
-        try:
-            path.mkdir(mode=0o700)
-        except FileExistsError as error:
-            raise ValueError("checkpoint already exists; use --resume or a new path for a fresh run") from error
-    lock = path / ".writer"
-    try:
-        lock.mkdir(mode=0o700)
-    except FileExistsError as error:
-        raise ValueError("checkpoint has an active or unresolved writer; verify exclusive ownership before manual lock recovery") from error
-    body_error = None
-    try:
-        header = path / "header.json"
-        if header.is_symlink() or header.is_junction():
-            raise ValueError("checkpoint header must be a regular file")
-        expected = {"schema": "research-repo-tools/acquisition-checkpoint/v1", "identity": identity, "units": units}
-        legacy = dict(expected)
-        if events:
-            expected["schema"] = "research-repo-tools/acquisition-checkpoint/v2"
+    with ExitStack() as allocation:
         if resume:
-            if not header.is_file():
-                raise ValueError("checkpoint header is missing; use a new path for a fresh run")
-            actual = _object(_load_json(header.read_bytes(), "checkpoint header"), "checkpoint header")
-            if events and deterministic_json(actual) == deterministic_json(legacy):
-                expected = legacy
-                events = False
-            if deterministic_json(actual) != deterministic_json(expected):
-                previous = _object(actual.get("identity", {}), "checkpoint identity")
-                changed = sorted(key for key in set(previous) | set(identity) if previous.get(key) != identity.get(key))
-                raise ValueError(f"checkpoint identity changed ({', '.join(changed) or 'schema/units'}); use a new path for a fresh run")
+            if not path.is_dir():
+                raise ValueError("resume requires an existing checkpoint; use a new path for a fresh run")
         else:
-            replace_many({header: deterministic_json(expected)})
+            try:
+                path.mkdir(mode=0o700)
+            except FileExistsError as error:
+                raise ValueError("checkpoint already exists; use --resume or a new path for a fresh run") from error
+            allocation.callback(_remove_created_directories, (path,))
+        with _writer(path):
+            header = path / "header.json"
+            if header.is_symlink() or header.is_junction():
+                raise ValueError("checkpoint header must be a regular file")
+            expected = {"schema": "research-repo-tools/acquisition-checkpoint/v1", "identity": identity, "units": units}
+            legacy = dict(expected)
             if events:
-                (path / "events.jsonl").write_bytes(b"")
-        journal = Checkpoint(path, units, events=events)
-        journal._active = True
-        try:
-            yield journal
-        finally:
-            journal._active = False
-    except BaseException as error:
-        body_error = error
-        raise
-    finally:
-        try:
-            lock.rmdir()
-        except BaseException as error:
-            error.add_note(f"checkpoint lock cleanup failed at {lock}; inspect before resuming")
-            if body_error is not None:
-                raise BaseExceptionGroup("checkpoint operation and lock cleanup failed", [body_error, error]) from None
-            raise
+                expected["schema"] = "research-repo-tools/acquisition-checkpoint/v2"
+            if resume:
+                if not header.is_file():
+                    raise ValueError("checkpoint header is missing; use a new path for a fresh run")
+                actual = _object(_load_json(header.read_bytes(), "checkpoint header"), "checkpoint header")
+                if events and deterministic_json(actual) == deterministic_json(legacy):
+                    expected = legacy
+                    events = False
+                if deterministic_json(actual) != deterministic_json(expected):
+                    previous = _object(actual.get("identity", {}), "checkpoint identity")
+                    changed = sorted(key for key in set(previous) | set(identity) if previous.get(key) != identity.get(key))
+                    raise ValueError(f"checkpoint identity changed ({', '.join(changed) or 'schema/units'}); use a new path for a fresh run")
+            else:
+                initial = {header: deterministic_json(expected)}
+                if events:
+                    initial[path / "events.jsonl"] = b""
+                replace_many(initial)
+            allocation.pop_all()
+            journal = Checkpoint(path, units, events=events)
+            journal._active = True
+            try:
+                yield journal
+            finally:
+                journal._active = False

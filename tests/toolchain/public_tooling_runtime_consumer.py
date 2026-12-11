@@ -162,6 +162,19 @@ class TestToolingRuntime:
         assert "7200 seconds" in errors.getvalue()
         assert "private-argument" not in errors.getvalue()
 
+    def test_bootstrap_returns_shell_status_for_a_signalled_child(self):
+        self.launch.return_value = subprocess.CompletedProcess([], -15)
+        assert runtime.main([VERSION, "--root", str(self.root), "--dry-run"]) == 143
+        self.launch.assert_called_once()
+
+    def test_bootstrap_rejects_empty_root_before_resolving_or_applying(self, capsys):
+        with pytest.raises(SystemExit) as raised:
+            runtime.main([VERSION, "--root", "", "--apply"])
+        assert raised.value.code == 2
+        assert "--root requires a nonempty path" in capsys.readouterr().err
+        assert self.urls == []
+        self.launch.assert_not_called()
+
     def test_optional_github_credentials_are_sent_only_to_the_api(self, subtests):
         for lookup, primary, fallback, expected in (
             ("lookup-fixture", "primary-fixture", "fallback-fixture", "Bearer lookup-fixture"),

@@ -72,6 +72,8 @@ def test_audit_handoff_requires_nonempty_locked_export_including_extras(requirem
         ({}, 0, 2),
         ([{"name": "sample", "version": "1", "vulns": []}], 1, 2),
         ([{"name": "sample", "version": "1", "vulns": []}], 0, 0),
+        (b'[{"name":"sample","version":"1","vulns":[{"id":"GHSA-example"}],"vulns":[]}]', 0, 2),
+        ([{"name": "sample", "version": "1", "skip_reason": "unavailable", "vulns": []}], 0, 2),
         ([{"name": "sample", "version": "1", "vulns": []}, {"name": "Sample", "version": "1.0", "vulns": []}], 0, 2),
         ([{"name": "sample", "version": "1", "vulns": [{"id": " "}]}], 1, 2),
         ([{"name": "sample", "version": "1", "vulns": [{"id": "GHSA-example"}]}], 1, 1),
@@ -88,8 +90,8 @@ def test_audit_separates_findings_from_service_failure(packages, status, expecte
             Path(args[args.index("--output-file") + 1]).write_bytes(b'sample==1\nother==1 ; python_version < "2"\n')
             return subprocess.CompletedProcess(args, 0)
         if packages is not None:
-            payload = {"dependencies": packages}
-            Path(args[args.index("--output") + 1]).write_bytes(json.dumps(payload).encode())
+            records = packages if isinstance(packages, bytes) else json.dumps(packages).encode()
+            Path(args[args.index("--output") + 1]).write_bytes(b'{"dependencies":' + records + b"}")
         return subprocess.CompletedProcess(args, status)
 
     monkeypatch.setattr(process, "run_safe_command", run)

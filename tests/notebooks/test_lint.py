@@ -123,10 +123,12 @@ def test_real_python_body_inside_cell_magic_is_not_silently_skipped(consumer, ca
     assert "cell 2 (timed):2:" in diagnostics and expected in diagnostics
 
 
-def test_real_checks_cannot_run_cell_side_effects(consumer):
+def test_real_checks_cannot_run_cell_side_effects(consumer, monkeypatch, capsys):
     sentinel = consumer.root / "must-not-exist"
-    path = write(consumer, [("side-effect", f"from pathlib import Path\n\nPath({json.dumps(str(sentinel))}).touch()\n")])
-    assert run(consumer, path) == 0
+    monkeypatch.setenv("NOTEBOOK_LINT_SENTINEL", str(sentinel))
+    source = 'import os\nfrom pathlib import Path\n\nPath(os.environ["NOTEBOOK_LINT_SENTINEL"]).touch()\n'
+    path = write(consumer, [("side-effect", source)])
+    assert run(consumer, path) == 0, capsys.readouterr().err
     assert not sentinel.exists()
 
 

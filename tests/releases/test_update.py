@@ -172,9 +172,12 @@ def test_symlinked_lock_rejected_before_github_or_writes(tmp_path: Path, monkeyp
         if getattr(error, "winerror", None) == 1314:
             pytest.skip("symlink creation is unavailable on this runner")
         raise
-    original = target.read_bytes()
+    original_link = lock.readlink()
+    assert lock.samefile(target)
+    original = snapshot(tmp_path)
     monkeypatch.setattr(updater, "infer_previous_release", lambda *_args: pytest.fail("discovery preceded symlink rejection"))
     with pytest.raises(ValueError, match="symbolic link"):
         updater.update_release_version(tmp_path, "v1.2.4")
     assert lock.is_symlink()
-    assert target.read_bytes() == original
+    assert lock.readlink() == original_link and lock.samefile(target)
+    assert snapshot(tmp_path) == original

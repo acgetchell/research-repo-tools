@@ -15,9 +15,40 @@ import pytest
 from research_repo_tools import config, security, semgrep, semgrep_scan, semgrep_tool
 from research_repo_tools.cli import main
 from research_repo_tools.selection import argument_batches
+from tests.fixtures import snapshot
 
 
 class TestScanConsumer:
+    @pytest.mark.parametrize("rule", ["reports/rules.yml", "reports.attempt.json"])
+    def test_scan_preserves_rules_overlapping_reports_or_attempt_marker(self, rule):
+        path = self.root / rule
+        path.parent.mkdir(exist_ok=True)
+        reports = self.root / "reports"
+        had_reports = reports.exists()
+        original = (self.root / "rules.yml").read_bytes()
+        path.write_bytes(original)
+        before = snapshot(self.root)
+        settings = replace(self.settings, semgrep=replace(self.settings.semgrep, config=rule))
+        with pytest.raises(ValueError, match="configuration input"):
+            semgrep_scan.scan(settings, include=("*.rs",), output="reports")
+        assert snapshot(self.root) == before
+        assert reports.exists() == had_reports
+        assert self.calls == []
+
+    def test_cli_preserves_explicit_project_configuration_inside_report_directory(self, capsys):
+        reports = self.root / "reports"
+        reports.mkdir()
+        policy = reports / "project.toml"
+        policy.write_bytes(b'[semgrep]\nconfig = "rules.yml"\n')
+        before = snapshot(self.root)
+        assert main(["--config", str(policy), "--root", str(self.root), "semgrep", "scan", "--include", "*.rs", "--output", "reports"]) == 1
+        streams = capsys.readouterr()
+        assert streams.out == "" and "must not contain the consumer root or a configuration input" in streams.err
+        assert str(policy) in streams.err
+        assert snapshot(self.root) == before
+        self.inventory.assert_not_called()
+        assert self.calls == []
+
     def test_count_expectations_are_validated_and_snapshotted_for_direct_callers(self, subtests):
         fixture = self.root / "fixture.py"
         original = {fixture: {"example.rule": 1}}

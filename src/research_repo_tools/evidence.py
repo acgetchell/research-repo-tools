@@ -8,7 +8,7 @@ import hashlib
 import json
 import math
 import re
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -43,6 +43,20 @@ def _string(value: object, context: str) -> str:
     except UnicodeError as error:
         raise ValueError(f"{context} must be valid UTF-8 text") from error
     return value
+
+
+def _pairs(values: object, context: str) -> Iterator[tuple[object, object]]:
+    """Require explicit two-item rows before decoding their keys and values."""
+    if not isinstance(values, Iterable) or isinstance(values, (str, bytes, Mapping)):
+        raise ValueError(f"{context} entries must be key/value pairs")
+    for item in values:
+        if not isinstance(item, (tuple, list)) or len(item) != 2:
+            raise ValueError(f"{context} entries must be key/value pairs")
+        yield item[0], item[1]
+
+
+def _string_pairs(values: object, key_name: str, value_name: str) -> tuple[tuple[str, str], ...]:
+    return tuple((_string(key, key_name), _string(value, value_name)) for key, value in _pairs(values, f"{key_name}/{value_name}"))
 
 
 def _digest(value: object, context: str) -> str:
@@ -148,12 +162,7 @@ class Provenance:
             value = getattr(self, name)
             if value is not None:
                 _digest(value, name)
-        context = []
-        for pair in self.context:
-            if not isinstance(pair, (tuple, list)) or len(pair) != 2:
-                raise ValueError("provenance context entries must be key/value pairs")
-            key, value = pair
-            context.append((_string(key, "context key"), _string(value, f"context {key}")))
+        context = _string_pairs(self.context, "context key", "context value")
         if len(dict(context)) != len(context):
             raise ValueError("provenance context keys must be unique")
         object.__setattr__(self, "context", tuple(sorted(context)))

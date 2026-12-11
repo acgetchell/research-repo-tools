@@ -118,6 +118,11 @@ class TestCargoDocumentation:
         assert evidence.cfg == ("explicit_doc",)
 
     def test_unsupported_settings_fail_clearly_on_stable(self):
+        with patch("research_repo_tools.cargo_docs.run_command", side_effect=AssertionError("invalid settings reached Cargo")):
+            with pytest.raises(ValueError, match="array"):
+                check_documentation(self.root, "docs-fixture", features="extra")  # ty: ignore[invalid-argument-type]  One feature is not a sequence of characters.
+            with pytest.raises(ValueError, match="booleans"):
+                check_documentation(self.root, "docs-fixture", all_features="false")  # ty: ignore[invalid-argument-type]  Exercise the runtime boundary.
         self.library.write_bytes(b"#![cfg_attr(docsrs, feature(doc_cfg))]\n" + LIBRARY)
         with pytest.raises(subprocess.CalledProcessError) as raised:
             check_documentation(self.root, "docs-fixture", cfg=("docsrs",))

@@ -1,27 +1,33 @@
 """Build declared native calibration targets and identify their actual Cargo executables."""
 
-import json
 import re
 from collections import ChainMap
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 
 from research_repo_tools._calibration_process import capture
+from research_repo_tools._cargo_metadata import compiler_artifacts, workspace_packages
 from research_repo_tools.command_timing import _deadline
-from research_repo_tools.evidence import _object, _string
+from research_repo_tools.evidence import _load_json, _object, _string
 from research_repo_tools.measurement import _strings
 from research_repo_tools.process import resolve_executable
 from research_repo_tools.publication_config import _table
 
 
 def environment(raw: object) -> dict[str, str]:
+    """Copy literal environment overrides, rejecting NUL values and case-insensitive name collisions."""
     values = _object(raw, "environment")
     result = {}
+    seen: set[str] = set()
     for name, value in values.items():
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) or not isinstance(value, str) or "\0" in value:
             raise ValueError("environment requires literal variable names and string values without NUL")
-        if name.upper() in {key.upper() for key in result}:
+        folded = name.upper()
+        if folded in seen:
             raise ValueError("environment names must be distinct on Windows")
+        seen.add(folded)
         result[name] = value
     return result
 
@@ -33,8 +39,8 @@ def _name(value: object, field: str) -> str:
     return name
 
 
-def _features(raw: dict[str, object]) -> tuple[str, ...]:
-    features = _strings(raw.get("features", []), "Cargo features", nonempty=False)
+def _features(value: object) -> tuple[str, ...]:
+    features = _strings(value, "Cargo features", nonempty=False)
     if any(name.startswith("-") or re.search(r"[\s,]", name) for name in features):
         raise ValueError("declare individual Cargo features")
     return features
@@ -42,28 +48,60 @@ def _features(raw: dict[str, object]) -> tuple[str, ...]:
 
 @dataclass(frozen=True, slots=True)
 class Target:
+    """A Cargo package and benchmark target with its shared feature selection."""
+
     package: str
     bench: str
     features: tuple[str, ...]
     default_features: bool
 
+    def __post_init__(self) -> None:
+        _name(self.package, "package")
+        _name(self.bench, "bench")
+        if type(self.default_features) is not bool:
+            raise ValueError("default-features must be a boolean")
+        object.__setattr__(self, "features", _features(self.features))
+
 
 @dataclass(frozen=True, slots=True)
 class Arm:
+    """Extra features and environment variables for one calibration build."""
+
     features: tuple[str, ...]
-    env: dict[str, str]
+    env: Mapping[str, str]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "env", MappingProxyType(environment(dict(self.env))))
+        object.__setattr__(self, "features", _features(self.features))
 
 
 @dataclass(frozen=True, slots=True)
 class Cargo:
-    targets: dict[str, Target]
-    arms: dict[str, Arm]
+    """Build policy for the baseline and slowdown versions of the declared benchmarks."""
+
+    targets: Mapping[str, Target]
+    arms: Mapping[str, Arm]
     profile: str
     triple: str | None
     timeout: float
 
+    def __post_init__(self) -> None:
+        if set(self.arms) != {"baseline", "slowdown"} or any(not isinstance(arm, Arm) for arm in self.arms.values()):  # ty: ignore[redundant-condition-strict]  Protect direct construction.
+            raise ValueError("Cargo requires baseline and slowdown build arms")
+        for alias, target in self.targets.items():
+            _name(alias, "target alias")
+            if not isinstance(target, Target):
+                raise ValueError("Cargo target aliases require benchmark targets")
+        _name(self.profile, "profile")
+        if self.triple is not None:
+            _name(self.triple, "target")
+        _deadline(self.timeout)
+        object.__setattr__(self, "targets", MappingProxyType(dict(self.targets)))
+        object.__setattr__(self, "arms", MappingProxyType(dict(self.arms)))
+
     @classmethod
     def parse(cls, raw: object) -> Cargo:
+        """Parse both build arms and their targets, defaulting to the bench profile and host target."""
         table = _table(raw, "cargo", {"targets", "baseline", "slowdown"}, {"profile", "target", "timeout"})
         targets = {}
         for alias, value in _object(table["targets"], "Cargo targets").items():
@@ -71,11 +109,11 @@ class Cargo:
             default = row.get("default-features", True)
             if not isinstance(default, bool):
                 raise ValueError("default-features must be a boolean")
-            targets[_name(alias, "target alias")] = Target(_name(row["package"], "package"), _name(row["bench"], "bench"), _features(row), default)
+            targets[alias] = Target(_name(row["package"], "package"), _name(row["bench"], "bench"), _features(row.get("features", [])), default)
         arms = {}
         for name in ("baseline", "slowdown"):
             settings = _table(table[name], f"Cargo {name}", set(), {"features", "env"})
-            arms[name] = Arm(_features(settings), environment(settings.get("env", {})))
+            arms[name] = Arm(_features(settings.get("features", [])), environment(settings.get("env", {})))
         return cls(
             targets,
             arms,
@@ -86,21 +124,24 @@ class Cargo:
 
     def build(self, root: Path, directory: Path, env: dict[str, str], targets: set[str]) -> dict[str, dict[str, str]]:
         """Build each arm in fresh isolated compiler storage and return root-relative paths."""
-        env = env | {"RUSTC": str(resolve_executable("rustc", cwd=root, env=env))}
-        metadata = json.loads(capture(root, ("cargo", "metadata", "--locked", "--no-deps", "--format-version=1"), env, self.timeout))
-        packages = {p["name"]: p["id"] for p in metadata["packages"] if p["id"] in metadata["workspace_members"]}
-        reserved = {key.upper() for key in env} | {"CARGO_HOME", "RUSTUP_HOME", "CARGO_BUILD_BUILD_DIR", "CARGO_TARGET_DIR", "RUSTUP_TOOLCHAIN"}
+        compiler_env = ChainMap({"RUSTC": str(resolve_executable("rustc", cwd=root, env=env))}, env)
+        reserved = {key.upper() for key in compiler_env} | {"CARGO_HOME", "RUSTUP_HOME", "CARGO_BUILD_BUILD_DIR", "CARGO_TARGET_DIR", "RUSTUP_TOOLCHAIN"}
+        if any(key.upper() in reserved for arm in self.arms.values() for key in arm.env):
+            raise ValueError("Cargo arm variables must preserve the selected toolchain, environment and isolated storage")
+        if unknown := targets - self.targets.keys():
+            raise ValueError(f"undeclared Cargo targets: {sorted(unknown)}")
+        metadata = capture(root, ("cargo", "metadata", "--locked", "--no-deps", "--format-version=1"), compiler_env, self.timeout)
+        packages = workspace_packages(_object(_load_json(metadata, "Cargo metadata"), "Cargo metadata"))
+        for alias in sorted(targets):
+            if self.targets[alias].package not in packages:
+                raise ValueError(f"unknown Cargo workspace package {self.targets[alias].package}")
         artifacts = {}
         for name, arm in self.arms.items():
             storage = directory / name
-            if reserved.intersection(key.upper() for key in arm.env):
-                raise ValueError("Cargo arm variables must preserve the selected toolchain, environment and isolated storage")
-            build_env = dict(ChainMap({"CARGO_BUILD_BUILD_DIR": str(storage)}, arm.env, env))
+            build_env = ChainMap({**arm.env, "CARGO_BUILD_BUILD_DIR": str(storage)}, compiler_env)
             selected = {}
             for alias in sorted(targets):
                 target = self.targets[alias]
-                if target.package not in packages:
-                    raise ValueError(f"unknown Cargo workspace package {target.package}")
                 argv = [
                     "cargo",
                     "build",
@@ -123,14 +164,9 @@ class Cargo:
                     argv.append("--no-default-features")
                 output = capture(root, tuple(argv), build_env, self.timeout)
                 paths = [
-                    Path(msg["executable"])
-                    for line in output.split(b"\n")
-                    if line
-                    if (msg := json.loads(line)).get("reason") == "compiler-artifact"
-                    and msg.get("package_id") == packages[target.package]
-                    and msg["target"]["name"] == target.bench
-                    and msg["target"]["kind"] == ["bench"]
-                    and msg.get("executable")
+                    Path(_string(path, "Cargo benchmark executable"))
+                    for artifact, path in compiler_artifacts(output, packages[target.package].package_id)
+                    if artifact.get("name") == target.bench and artifact.get("kind") == ["bench"] and path is not None
                 ]
                 executable = paths[0].resolve(strict=True) if len(paths) == 1 and paths[0].is_absolute() else None
                 if executable is None or not executable.is_relative_to(storage) or not executable.is_file():

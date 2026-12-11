@@ -19,7 +19,12 @@ import pytest
 
 from research_repo_tools.cli import entrypoint, main
 from research_repo_tools.config import load
+from research_repo_tools.toml_source import string_literal
 from tests.fixture_environment import git_environment
+
+ASSETS = ("performance", "assets", "--repository", "owner/repo", "--asset-template", "{tag}")
+MEASURE = ("performance", "measure", "policy.toml")
+OUTPUT_PAIR = ("--payload", "p", "--manifest", "m")
 
 
 def template(name: str) -> str:
@@ -30,6 +35,58 @@ def template(name: str) -> str:
 
 
 class TestCommandStreams:
+    @pytest.mark.parametrize(
+        ("invalid", "sanitized", "secrets"),
+        [
+            ("ghp_inert_fixture", "<redacted-token>", ("ghp_inert_fixture",)),
+            (
+                "https://fixture-user:fixture-pass@store.invalid/file?key=fixture-query#fixture-fragment",
+                "https://store.invalid/file?<redacted>",
+                ("fixture-user", "fixture-pass", "fixture-query", "fixture-fragment"),
+            ),
+        ],
+    )
+    def test_parser_redacts_credentials_in_invalid_choices(self, invalid, sanitized, secrets, capsys):
+        with pytest.raises(SystemExit) as raised:
+            main(["templates", invalid])
+        assert raised.value.code == 2
+        usage = capsys.readouterr()
+        assert usage.out == "" and "invalid choice" in usage.err
+        assert sanitized in usage.err
+        assert all(secret not in usage.err for secret in secrets)
+
+    def test_missing_executable_error_redacts_credentials(self, tmp_path, capsys):
+        token = "ghp_inert_fixture"
+        assert main(["--root", str(tmp_path), "validation", "require", "./missing-" + token]) == 1
+        missing = capsys.readouterr()
+        assert missing.out == "" and "missing-<redacted-token>" in missing.err
+        assert token not in missing.err
+
+    @pytest.mark.parametrize(
+        ("field", "arguments"),
+        [
+            ("--root", ["--root", "", "templates", "justfile"]),
+            ("--output", ["templates", "justfile", "--output", ""]),
+            ("--uv-executable", ["deps", "check-uv", "--uv-executable", ""]),
+            ("tag", ["release", "check", ""]),
+            ("--measurement", ["performance", "verify", "payload", "manifest", "--measurement", ""]),
+            ("--legacy-configuration", [*ASSETS, *OUTPUT_PAIR, "--legacy-configuration", ""]),
+            ("--report", [*MEASURE, *OUTPUT_PAIR, "--report", ""]),
+            ("current", [*ASSETS, "", "v1.0.0", *OUTPUT_PAIR]),
+            ("baseline", [*ASSETS, "v1.1.0", "", *OUTPUT_PAIR]),
+            ("current", [*MEASURE, "", "v1.0.0", *OUTPUT_PAIR]),
+            ("baseline", [*MEASURE, "v1.1.0", "", *OUTPUT_PAIR]),
+        ],
+    )
+    def test_explicit_empty_selectors_fail_before_dispatch(self, tmp_path, field, arguments, capsys):
+        with patch("research_repo_tools.cli.run") as dispatch, pytest.raises(SystemExit) as raised:
+            main(["--root", str(tmp_path), *arguments])
+        assert raised.value.code == 2
+        streams = capsys.readouterr()
+        assert streams.out == ""
+        assert f"argument {field}: expected a nonempty value" in streams.err
+        dispatch.assert_not_called()
+
     def test_closed_output_pipe_exits_without_an_interpreter_traceback(self):
         with tempfile.TemporaryDirectory() as directory:
             reader, writer = os.pipe()
@@ -432,7 +489,7 @@ class TestSelectionPreflight:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
             (root / "fixture").write_bytes(b"tested")
-            command = f'[{json.dumps(sys.executable, ensure_ascii=False)}, "--version"]'
+            command = f'[{string_literal(sys.executable)}, "--version"]'
             declaration = (
                 f'schema=1\n[release-tests]\nordinary=["unit"]\nslow=["stress"]\ninputs=["fixture"]\nprobes=[{command}]\n'
                 + "".join(f'[[checks]]\nname="{name}"\ncommand={command}\n' for name in ("unit", "stress"))
@@ -466,7 +523,7 @@ class TestSelectionPreflight:
                 b"if stage == 'version':\n    print(Path('version').read_text(encoding='utf-8'))\n"
                 b"elif stage == 'ordinary':\n    with Path('checks.toml').open('ab') as stream:\n        stream.write(b'# changed\\n')\n"
             )
-            python = json.dumps(sys.executable, ensure_ascii=False)
+            python = string_literal(sys.executable)
             settings.write_bytes(
                 (
                     f'schema=1\n[release-tests]\nordinary=["ordinary"]\nslow=["slow"]\ninputs=["check.py"]\nprobes=[[{python},"check.py","version"]]\n'
@@ -502,7 +559,7 @@ class TestSelectionPreflight:
                 b"sys.exit(os.name != 'nt' and not os.access(__file__, os.X_OK))\n"
             )
             runner.chmod(0o755)
-            executable = json.dumps(sys.executable, ensure_ascii=False)
+            executable = string_literal(sys.executable)
             (root / "checks.toml").write_bytes(
                 (
                     f'schema=1\n[release-tests]\nordinary=["a"]\nslow=["b"]\ninputs=["check.py"]\nprobes=[[{executable}, "--version"]]\n'

@@ -12,14 +12,14 @@ import subprocess
 import sys
 import tempfile
 import zipfile
-from dataclasses import replace
 from pathlib import Path
 from typing import Any, override
 from unittest.mock import patch
 
 from research_repo_tools import cli, config
 from research_repo_tools.release_evidence import (
-    EvidencePolicy,
+    CargoArchivePolicy,
+    SignedSourcePolicy,
     create_evidence_manifest,
 )
 from research_repo_tools.release_validation import (
@@ -38,7 +38,7 @@ VALIDATION = ValidationPolicy(
 )
 
 
-SOURCE = EvidencePolicy(VALIDATION, "sample", "release-evidence", "signed-source", ("sign", ("Capture", "Sign", "Upload")))
+SOURCE = SignedSourcePolicy(VALIDATION, "sample", "release-evidence", ("sign", ("Capture", "Sign", "Upload")))
 
 
 def encode(value):
@@ -351,7 +351,7 @@ class WorkflowProvider(DraftProvider):
 
     def retain_cargo(self, archive):
         """Retain the signed native candidate used by the installed recovery controller."""
-        self.policy = replace(SOURCE, guarantee="cargo-archive", package_kind="cargo")
+        self.policy = CargoArchivePolicy(SOURCE.validation, SOURCE.package, SOURCE.artifact_prefix, SOURCE.signing_job, package_kind="cargo")
         manifest = create_evidence_manifest(
             self.policy, self.version, COMMIT, 123, 2, self.read, archive=archive, tools={"cargo": "cargo fixture", "rustc": "rustc fixture"}
         )

@@ -22,9 +22,9 @@ class PublishedRelease:
     published_at: datetime
 
 
-def normalize_tag(tag: str) -> str:
+def normalize_tag(tag: object) -> str:
     """Validate the stable release tag and return its canonical v-prefixed spelling."""
-    match = TAG.fullmatch(tag)
+    match = TAG.fullmatch(tag) if isinstance(tag, str) else None
     if match is None:
         raise ValueError(f"release tag must use stable vX.Y.Z form: {tag!r}")
     return f"v{match['major']}.{match['minor']}.{match['patch']}"

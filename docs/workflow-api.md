@@ -12,13 +12,16 @@ profiling capture are described in the [complete-run contract](complete-run-api.
 ## Measurement and pair selection
 
 `release_pairs.ReleasePair(current, baseline)` normalizes stable tags and exposes
-`stem`. `resolve_pair(mode, *, package_tag, releases=(), order="published",
-current=None, baseline=None)` accepts four modes:
+`stem`. `resolve_pair(selection, *, package_tag=None, releases=(), order="published")`
+accepts an `ExplicitPair(current, baseline)` or one of the three discovery modes.
+Supply `package_tag` for `infer-release` and `current-vs-latest`.
+`parse_pair_selection(mode, current=..., baseline=...)` converts CLI or TOML
+fields into the same selection and rejects conflicting fields before discovery.
 
 | Mode | Selection |
 | --- | --- |
 | `current-vs-latest` | Current package working files versus the latest selected published release; identical labels are permitted only here |
-| `explicit` | Both supplied, distinct stable tags; no discovery |
+| `ExplicitPair(current, baseline)` | Both supplied, distinct stable tags; no discovery |
 | `infer-release` | Published package versus its predecessor in the selected order, or a newer prospective package versus the latest release |
 | `published-latest` | Two latest stable published releases in the selected order |
 

@@ -199,8 +199,9 @@ when the consumer declares that policy. Discovery resolves and checks the full
 count map before either gate or measurement runs. Consumers retain all workload
 selection and sample-count decisions, including explicit Criterion defaults.
 The schema is strict: unknown fields, malformed scalars and duplicate TOML keys
-fail before commands run. Every source/harness glob must match regular files in
-the current checkout. Include gate programs, native toolchain declarations,
+fail before commands run. Source and harness globs match case-sensitively on
+every platform. Each glob must match regular files in the current checkout.
+Include gate programs, native toolchain declarations,
 build manifests and complete dependency resolution files in the harness.
 
 Schemas 2 and 3 use `measure_pair`'s opt-in isolated worktree lifecycle.
@@ -255,7 +256,7 @@ The supported names in `complete_runs` are:
 | `RUN_SCHEMA_V6` | `research-repo-tools/complete-run/v6` for a first-release acquisition with current-only suite observations |
 | `RUN_SCHEMA_V7` | `research-repo-tools/complete-run/v7` for the initial acquisition of a declared benchmark series, with current-only observations and the published-history selection |
 | `CompleteCase(storage_path, benchmark, estimates, sample, *, raw_files=())` | Portable relative path plus original immutable bytes for Criterion's three core JSON files and optional `(filename, bytes)` pairs |
-| `CompletePolicy(expected, *, sampling=UniformCount(100))` | Exact unique semantic IDs with a uniform count or exhaustive `PerCaseCounts` assignments. Also accepts the existing count, statistics, confidence and unit arguments. |
+| `CompletePolicy(expected, *, sampling=UniformCount(100))` | Exact unique semantic IDs with a uniform count or exhaustive `PerCaseCounts` assignments. Set `statistics`, `confidence_level` and `unit` by keyword. |
 | `CompleteRun(phases, series, compatible=("harness_sha256",), *, schema=RUN_SCHEMA, harness_mode="common")` | Exactly baseline/current complete samples, named views and required provenance selection; defaults to v1, with v2 for independent phase counts and v3 for independent acquisition |
 | `CompleteSample(policy, cases)` | Immutable sorted cases validated against the complete policy |
 | `RunSeries(name, phase, rows)` | Unique display labels mapped to full IDs in one recorded phase |
@@ -449,8 +450,10 @@ units and unrecorded statistics fail. No conversion or scientific eligibility
 selection occurs. Unselected raw cases and original evidence bytes are untouched.
 
 Tables follow configured row order and columns follow series order. CSV follows
-series then row order. Plots sort rows by numeric coordinate and require a finite,
-unique coordinate for every row. Linear coordinates can be zero or negative;
+series then row order. CSV preserves integer workload coordinates exactly.
+Plots sort rows by numeric coordinate and require a finite,
+unique coordinate for every row. Adjacent integer counts above `2**53` remain
+distinct. Linear coordinates can be zero or negative;
 log coordinates must be strictly positive. The timing axis includes point values
 and both recorded bounds, even when a bootstrap interval does not contain its
 point. Constant domains are centered; geometry avoids overflow and preserves

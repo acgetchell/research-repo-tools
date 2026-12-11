@@ -162,7 +162,17 @@ and retain historical evidence under its original probe identity.
 
 Use `just actions-check` to catch different commits or version comments for
 Actions that must come from one release, such as an initializer and analyzer.
-[Configure the grouped pins][grouped-actions].
+To reconcile a Dependabot proposal, preview the exact Action tag across the
+configured workflows, composites, and reviewed policy records.
+
+```sh
+just update-actions --candidate github/codeql-action@v4.39.5 --dry-run
+just update-actions --candidate github/codeql-action@v4.39.5 --apply-plan "$PLAN_ID"
+just actions-check
+```
+
+Set `PLAN_ID` to the ID from the diff you reviewed. Supply the proposed commit
+as `ACTION@TAG=FULL_SHA` when available. [Configure the grouped pins][grouped-actions].
 
 ## Capability index
 

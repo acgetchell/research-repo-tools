@@ -10,6 +10,7 @@ import pytest
 
 from research_repo_tools import archives
 from research_repo_tools._archive_paths import _member_path
+from research_repo_tools._http import HTTPSRedirect
 from research_repo_tools.archives import ArchiveLimits, download_asset, extract_archive
 from research_repo_tools.evidence import sha256
 from tests.fixtures.archives import zip_asset
@@ -151,7 +152,7 @@ def fake_download(monkeypatch, payload: bytes) -> None:
         def open(self, url: str, *, timeout: float) -> Response:
             return Response(payload)
 
-    monkeypatch.setattr(archives.urllib.request, "build_opener", lambda *args: Opener())
+    monkeypatch.setattr("urllib.request.build_opener", lambda *args: Opener())
 
 
 def test_download_verifies_raw_bytes_and_preserves_existing_on_failure(tmp_path: Path, monkeypatch) -> None:
@@ -174,9 +175,10 @@ def test_download_rejects_invalid_urls_before_network(tmp_path: Path, url: str) 
 
 
 def test_redirect_cannot_downgrade_https() -> None:
-    redirect = archives._HTTPSRedirect()
+    response = io.BytesIO()
     with pytest.raises(ValueError, match="HTTPS"):
-        redirect.redirect_request(None, None, 302, "redirect", {}, "http://example.invalid/asset")
+        HTTPSRedirect().redirect_request(None, response, 302, "redirect", {}, "http://example.invalid/asset")
+    assert response.closed
 
 
 @pytest.mark.parametrize("invalid", [0, -1, True, 1.5])

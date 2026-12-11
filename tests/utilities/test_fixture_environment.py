@@ -5,12 +5,33 @@ import os
 import shutil
 import subprocess
 import sys
+from collections import ChainMap
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
 from tests.fixture_environment import _windows_workflow_bash, cargo_environment, git_environment, pytest_environment, rust_channel
+from tests.fixtures import directory_alias
+
+
+def test_directory_alias_cleans_up_after_failure_and_can_be_reused(tmp_path):
+    target, alias = tmp_path / "original", tmp_path / "simulated"
+    target.mkdir()
+    (target / "keep").write_bytes(b"original")
+    with pytest.raises(RuntimeError, match="interrupted"):
+        with directory_alias(target, alias):
+            assert target.samefile(alias) and alias.samefile(target)
+            (alias / "child").mkdir()
+            raise RuntimeError("interrupted")
+    assert not alias.exists()
+    with directory_alias(target, alias):
+        assert alias.samefile(target)
+        assert list(alias.iterdir()) == []
+    assert not alias.exists()
+    with directory_alias(target, target):
+        assert target.is_dir()
+    assert (target / "keep").read_bytes() == b"original"
 
 
 def test_workflow_child_cannot_consume_script_or_read_caller_bash_startup(tmp_path, run_workflow_step):
@@ -27,8 +48,8 @@ def test_workflow_child_cannot_consume_script_or_read_caller_bash_startup(tmp_pa
     assert result.stderr == b""
 
 
-@pytest.mark.parametrize("shell_dir", ("bin", "usr/bin"))
-def test_windows_workflow_bash_finds_git_after_other_shells(tmp_path, monkeypatch, shell_dir):
+@pytest.mark.parametrize(("path_dir", "shell_dir"), [("bin", "bin"), ("usr/bin", "usr/bin"), ("cmd", "bin"), ("cmd", "usr/bin")])
+def test_windows_workflow_bash_finds_git_after_other_shells(tmp_path, monkeypatch, path_dir, shell_dir):
     wsl = tmp_path / "Windows" / "System32"
     other = tmp_path / "other" / "bin"
     git = tmp_path / "Portable Git"
@@ -37,7 +58,7 @@ def test_windows_workflow_bash_finds_git_after_other_shells(tmp_path, monkeypatc
     (wsl / "bash.exe").touch()
     (other / "sh.exe").touch()
     (other / "bash.exe").touch()
-    monkeypatch.setenv("PATH", os.pathsep.join(map(str, (wsl, other, git / shell_dir))))
+    monkeypatch.setenv("PATH", os.pathsep.join(map(str, (wsl, other, git / path_dir))))
     assert _windows_workflow_bash() is None
     (git / "cmd" / "git.exe").touch()
     bash = git / shell_dir / "bash.exe"
@@ -46,6 +67,7 @@ def test_windows_workflow_bash_finds_git_after_other_shells(tmp_path, monkeypatc
 
 
 def run_fixture_cases(cwd, poisoned, *nodes):
+    """Run the selected tests in a fresh interpreter and verify that they restore the injected variables."""
     script = """import json, os, sys
 import pytest
 expected = json.loads(sys.argv[1])
@@ -56,7 +78,7 @@ raise SystemExit(status)
     result = subprocess.run(
         [sys.executable, "-I", "-B", "-X", "utf8", "-c", script, json.dumps(poisoned), *nodes],
         cwd=cwd,
-        env={**pytest_environment(), **poisoned},
+        env=ChainMap(poisoned, pytest_environment()),
         capture_output=True,
         timeout=180,
     )

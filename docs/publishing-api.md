@@ -130,7 +130,10 @@ checks run without checkout, generated notes, or dependency provenance.
 
 `research_repo_tools.registry` exposes `RegistryVersion`, `RegistryLookupError`, `TransientRegistryError`,
 `lookup_version(registry, package, version)` and `wait_for_version(...)`.
-`present=False` means only a proven exact-endpoint 404. Every unavailable,
+Construct a result with `RegistryVersion(package=name, version=version, status=status)`.
+The status is `AbsentVersion(registry)`, `PublishedCrate(checksum)`, or the literal `"published-pypi"`.
+The `registry`, `present` and `checksum` properties describe that observation.
+A lookup yielding `present=False` means a proven exact-endpoint 404. Every unavailable,
 malformed, yanked, mismatched or partial-upload response raises an error.
 Waits poll only absence, with 1 through 31 observations and an interval of 0
 through 10 seconds. For an exact Cargo artifact check, compare the returned

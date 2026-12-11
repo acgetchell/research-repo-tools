@@ -13,6 +13,7 @@ from pathlib import Path
 
 from research_repo_tools._review_identity import ReviewIdentity
 from research_repo_tools.evidence import _digest, _unique_object, deterministic_json, sha256
+from research_repo_tools.files import _staged_new_file
 from research_repo_tools.path_identity import RegularFile, observe_paths
 from research_repo_tools.review_protocol import ConsentRequired, ReviewApproval, ReviewQuote
 
@@ -61,12 +62,8 @@ def destination(path: Path | None, worktree: Path) -> Path:
 
 
 def _create(path: Path, payload: bytes) -> None:
-    # O_EXCL also rejects a symlink at the leaf. The selected parent is trusted.
-    descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o600)
-    with os.fdopen(descriptor, "wb") as stream:
-        stream.write(payload)
-        stream.flush()
-        os.fsync(stream.fileno())
+    with _staged_new_file(path, payload) as publish:
+        publish()
 
 
 def save(path: Path, *, root: Path, base: str | None, observed: ReviewIdentity, quote: ReviewQuote) -> ConsentRequired:

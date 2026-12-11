@@ -195,7 +195,7 @@ def _current(
     if (
         _integer(run.get("id"), "run ID") != identifier
         or _integer(run.get("workflow_id"), "run workflow ID") != _workflow_identity(policy.workflow, policy.workflow_name, workflow)
-        or run.get("path") not in {policy.workflow, f"{policy.workflow}@{source.ref}", f"{policy.workflow}@{source.tag}"}
+        or run.get("path") not in (policy.workflow, f"{policy.workflow}@{source.ref}", f"{policy.workflow}@{source.tag}")
         or run.get("event") != "push"
         or run.get("head_branch") != source.tag
         or run.get("head_sha") != source.commit

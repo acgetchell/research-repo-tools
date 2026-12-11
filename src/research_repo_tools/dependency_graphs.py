@@ -1,12 +1,14 @@
 """Inert uv/Cargo source inspection and native locked graph verification."""
 
 import os
-import re
+import subprocess
 import tempfile
 import tomllib
+from collections import ChainMap
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import assert_never
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from packaging.markers import Marker
@@ -33,7 +35,7 @@ from research_repo_tools.dependency_sources import (
     table,
     verify_source,
 )
-from research_repo_tools.evidence import _load_json
+from research_repo_tools.evidence import _digest, _load_json, _string
 from research_repo_tools.python_locks import equivalent_resolution_markers
 from research_repo_tools.toml_source import inherits_workspace, uv_settings
 
@@ -42,13 +44,67 @@ CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
 
 
 @dataclass(frozen=True, slots=True)
-class LockedDependency:
-    """A resolved package source and version with the artifact identities recorded in its lockfile."""
+class _RegistryDependency:
+    source: RegistryRelease
 
-    source: Source
+    @property
+    def version(self) -> str:
+        return self.source.version
+
+
+@dataclass(frozen=True, slots=True)
+class LockedPythonDependency(_RegistryDependency):
+    """A Python registry release and the artifact identities in its uv lock."""
+
+    artifacts: tuple[tuple[str, str, int | None], ...]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.source, RegistryRelease) or self.source.ecosystem != "python":
+            raise ValueError("a locked Python registry dependency requires a Python release")
+        if not isinstance(self.artifacts, (list, tuple)) or not self.artifacts:
+            raise ValueError("a locked Python registry dependency requires at least one artifact")
+        entries = []
+        urls = set()
+        for row in self.artifacts:
+            if not isinstance(row, (list, tuple)) or len(row) != 3:
+                raise ValueError("locked artifacts require URL, SHA-256 and size")
+            url, digest, size = row
+            if size is not None and (type(size) is not int or size <= 0):
+                raise ValueError("locked artifact size must be a positive integer when present")
+            _string(url, "locked artifact URL")
+            if url in urls:
+                raise ValueError("duplicate locked artifact URL")
+            urls.add(url)
+            entries.append((url, _digest(digest, "locked artifact"), size))
+        object.__setattr__(self, "artifacts", tuple(entries))
+
+
+@dataclass(frozen=True, slots=True)
+class LockedCargoDependency(_RegistryDependency):
+    """A crates.io release and the required archive checksum from Cargo.lock."""
+
+    checksum: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.source, RegistryRelease) or self.source.ecosystem != "cargo":
+            raise ValueError("a locked Cargo registry dependency requires a Cargo release")
+        _digest(self.checksum, "Cargo registry lock requires an archive SHA-256")
+
+
+@dataclass(frozen=True, slots=True)
+class LockedGitDependency:
+    """A development commit and the package version selected by the resolver."""
+
+    source: GitCommit
     version: str
-    artifacts: tuple[tuple[str, str, int | None], ...] = ()
-    checksum: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.source, GitCommit):
+            raise ValueError("a locked Git dependency requires a commit")
+        exact_version(self.source.ecosystem, self.version)
+
+
+type LockedDependency = LockedPythonDependency | LockedCargoDependency | LockedGitDependency
 
 
 @dataclass(frozen=True, slots=True)
@@ -325,16 +381,14 @@ def inspect_project(checkout: Path, project: DependencyProject, *, release: bool
                 continue
             if origin == {"registry": PYPI} or indexed is not None:
                 artifacts = tuple((a["url"], a["hash"][7:], a.get("size")) for a in locked_python_artifacts(item, index=indexed))
-                dependencies.append(LockedDependency(indexed or RegistryRelease("python", name, version), version, artifacts))
+                dependencies.append(LockedPythonDependency(indexed or RegistryRelease("python", name, version), artifacts))
             elif not release and set(origin) == {"git"}:
-                dependencies.append(LockedDependency(_git_source("python", name, string(origin["git"], "git source")), version))
+                dependencies.append(LockedGitDependency(_git_source("python", name, string(origin["git"], "git source")), version))
             else:
                 raise ValueError("every external Python dependency must resolve to PyPI for release")
         elif source == CRATES_IO:
             checksum = string(item.get("checksum"), "Cargo checksum")
-            if re.fullmatch(r"[0-9a-f]{64}", checksum) is None:
-                raise ValueError("Cargo registry lock requires an archive SHA-256")
-            dependencies.append(LockedDependency(RegistryRelease("cargo", name, version), version, checksum=checksum))
+            dependencies.append(LockedCargoDependency(RegistryRelease("cargo", name, version), checksum))
         elif source is None:
             if owner:
                 if (name, version) not in helper_packages:
@@ -345,7 +399,7 @@ def inspect_project(checkout: Path, project: DependencyProject, *, release: bool
                 if len(members) != 1:
                     raise ValueError("Cargo source-less lock package must be an unambiguous workspace member")
         elif not release and isinstance(source, str) and source.startswith("git+"):
-            dependencies.append(LockedDependency(_git_source("cargo", name, source), version))
+            dependencies.append(LockedGitDependency(_git_source("cargo", name, source), version))
         else:
             raise ValueError("every external Cargo dependency must resolve to crates.io for release")
     if project.ecosystem == "python":
@@ -388,7 +442,8 @@ def _resolve_cargo(*, cwd: Path, environment: dict[str, str], checkouts: tuple[P
     # Package managers can wrap Cargo and rustup in distinct launchers. Different
     # files or bytes do not prove that Cargo bypasses rustup's selected toolchain.
     rustup = outside(resolve_executable(rustup, cwd=cwd, env=environment))
-    selected = Path(run_command(rustup, ["which", "cargo"], cwd=cwd, env={**environment, "RUSTUP_AUTO_INSTALL": "0"}, timeout=30).stdout.strip())
+    probe_env = ChainMap({"RUSTUP_AUTO_INSTALL": "0"}, environment)
+    selected = Path(run_command(rustup, ["which", "cargo"], cwd=cwd, env=probe_env, timeout=30).stdout.strip())
     if not selected.is_absolute():
         raise ValueError("rustup must identify an absolute Cargo executable")
     outside(resolve_executable(selected, cwd=cwd, env=environment))
@@ -410,8 +465,6 @@ def check_native_graph(graph: DependencyGraph, *, sources: tuple[VerifiedSource,
 
         verify_python_environment(graph, sources=sources, target_tags=tags, layout=layout)
     else:
-        from subprocess import CalledProcessError
-
         from research_repo_tools.process import run_command
 
         environment = {key: value for key, value in os.environ.items() if not key.upper().startswith(("CARGO_", "RUST"))}
@@ -433,7 +486,7 @@ def check_native_graph(graph: DependencyGraph, *, sources: tuple[VerifiedSource,
                     env=environment,
                     timeout=120,
                 )
-            except CalledProcessError as error:
+            except subprocess.CalledProcessError as error:
                 from research_repo_tools.process import format_exception_diagnostics
 
                 remedy = "just release-cargo-fetch" if graph.root == graph.checkout else f'just release-cargo-fetch --manifest-path "{manifest}"'
@@ -501,6 +554,26 @@ def check_native_graph(graph: DependencyGraph, *, sources: tuple[VerifiedSource,
     graph.snapshot.verify()
 
 
+def verify_locked_artifacts(dependency: LockedDependency, verified: VerifiedSource) -> None:
+    """Compare the evidence required by the selected native lock format."""
+    match dependency:
+        case LockedGitDependency():
+            return
+        case LockedPythonDependency():
+            artifacts = {a.url: a for a in verified.artifacts}
+            for url, digest, size in dependency.artifacts:
+                artifact = artifacts.get(url)
+                if artifact is None or not artifact.matches_lock(url, digest, size):
+                    raise ValueError(f"{dependency.source.package}: locked Python artifact differs from published registry bytes")
+                if isinstance(dependency.source, IndexedRelease) and artifact.filename != unquote(urlsplit(url).path.rsplit("/", 1)[-1]):
+                    raise ValueError("locked wheel filename differs from the Simple index filename")
+        case LockedCargoDependency():
+            if len(verified.artifacts) != 1 or verified.artifacts[0].sha256 != dependency.checksum:
+                raise ValueError("locked Cargo checksum differs from crates.io")
+        case _:
+            assert_never(dependency)
+
+
 def verify_graph(graph: DependencyGraph, *, provider: SourceProvider | None = None, release: bool = True) -> tuple[VerifiedSource, ...]:
     """Bind every locked external source to eligible registry/commit evidence."""
     return _verify_graph(graph, provider=provider, release=release, sources={})
@@ -520,16 +593,7 @@ def _verify_graph(
             sources[dependency.source] = verified
         if verified.version != dependency.version:
             raise ValueError("verified source version differs from the lock")
-        artifacts = {a.url: a for a in verified.artifacts}
-        for url, digest, size in dependency.artifacts:
-            artifact = artifacts.get(url)
-            if artifact is None or not artifact.matches_lock(url, digest, size):
-                raise ValueError(f"{dependency.source.package}: locked Python artifact differs from published registry bytes")
-            # uv derives the locked registry wheel filename from its URL.
-            if isinstance(dependency.source, IndexedRelease) and artifact.filename != unquote(urlsplit(url).path.rsplit("/", 1)[-1]):
-                raise ValueError("locked wheel filename differs from the Simple index filename")
-        if dependency.checksum is not None and (len(verified.artifacts) != 1 or verified.artifacts[0].sha256 != dependency.checksum):
-            raise ValueError("locked Cargo checksum differs from crates.io")
+        verify_locked_artifacts(dependency, verified)
         results.append(verified)
         report("verified", "registry graph", graph=scope, checked=index + 1, total=len(graph.dependencies), detail=dependency.source.package)
     graph.snapshot.verify()

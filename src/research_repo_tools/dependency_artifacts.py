@@ -223,13 +223,20 @@ def _cargo_input(path: Path, verified: VerifiedSource, *, provider: SourceProvid
 
 @dataclass(frozen=True, slots=True)
 class PythonEnvironment:
+    """A project environment directory, its site-package locations and the captured pyvenv.cfg state."""
+
     directory: Path
     sites: tuple[Path, ...]
     configuration: InputSnapshot
 
 
 def python_environment_layout(graph: DependencyGraph) -> PythonEnvironment:
-    """Fail cheap local environment prerequisites before registry traversal."""
+    """Inspect the project environment before querying a registry.
+
+    Use UV_PROJECT_ENVIRONMENT or the project's .venv. Return an empty site
+    inventory if the environment is absent. An existing environment must be
+    inside the project and have an isolated pyvenv.cfg.
+    """
     environment = graph.root / os.environ.get("UV_PROJECT_ENVIRONMENT", ".venv")
     if environment.is_symlink() or environment.is_junction() or not environment.resolve().is_relative_to(graph.root):
         raise ValueError("dependency environment must be contained in the observed project")

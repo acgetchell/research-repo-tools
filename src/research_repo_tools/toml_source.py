@@ -5,9 +5,8 @@ import tomllib
 from collections.abc import Iterator
 from io import StringIO
 
-import tomli_w
-
 from research_repo_tools._parsed_values import table
+from research_repo_tools._toml_strings import string_literal as string_literal
 
 KEY_PATTERN = r"""(?:[A-Za-z0-9_-]+|"(?:[^"\\]|\\.)*"|'[^']*')(?:\s*\.\s*(?:[A-Za-z0-9_-]+|"(?:[^"\\]|\\.)*"|'[^']*'))*"""
 _KEY = re.compile(rf"(?P<key>{KEY_PATTERN})\s*=")
@@ -17,7 +16,6 @@ _STRING = re.compile(
     r'''|"(?:[^"\\]|\\[^\r\n])*"'''
     r"|'[^'\r\n]*'"
 )
-_INVALID_LITERAL = re.compile(r"['\x00-\x08\x0a-\x1f\x7f]")
 _FIELD_TOKEN = re.compile(rf"#[^\n]*|{_KEY.pattern}[ \t]*|{_STRING.pattern}")
 
 
@@ -29,13 +27,6 @@ def uv_settings(document: dict[str, object]) -> dict[str, object]:
 def inherits_workspace(value: object) -> bool:
     """Recognize the exact TOML table `{ workspace = true }` used by Cargo and uv."""
     return isinstance(value, dict) and value.keys() == {"workspace"} and value["workspace"] is True
-
-
-def string_literal(value: str, *, prefer_literal: bool = False) -> str:
-    """Encode one TOML string, keeping single quotes when they can represent it."""
-    if prefer_literal and _INVALID_LITERAL.search(value) is None:
-        return f"'{value}'"
-    return tomli_w.dumps({"value": value}).removeprefix("value = ").removesuffix("\n")
 
 
 def _statements(text: str) -> Iterator[tuple[int, str]]:
@@ -156,8 +147,8 @@ def replace_flat_table_string(text: str, table: str, key: str, value: str) -> st
     return replace_table_string(text, string_literal(table), key, value)
 
 
-def replace_table_string(text: str, table: str, key: str, value: str) -> str:
-    """Replace one parsed string, preserving inline tables, dotted keys and comments."""
+def replace_table_string(text: str, table: str, key: str, value: str, *, index: int | None = None) -> str:
+    """Replace one parsed string in a table or indexed array of tables, preserving surrounding bytes."""
 
     # Compare float tokens by spelling. Separately decoded TOML NaNs are unequal.
     def float_token(token: str) -> tuple[str]:
@@ -167,9 +158,15 @@ def replace_table_string(text: str, table: str, key: str, value: str) -> str:
     path = _key_path(tomllib.loads(f"[{table}]")) + (key,)
     owner = expected
     for part in path[:-1]:
-        owner = owner.get(part)
         if not isinstance(owner, dict):
             raise ValueError(f"expected a table at [{table}]")
+        owner = owner.get(part)
+    if index is not None:
+        if not isinstance(owner, list) or not 0 <= index < len(owner):
+            raise ValueError(f"expected entry {index} in [[{table}]]")
+        owner = owner[index]
+    if not isinstance(owner, dict):
+        raise ValueError(f"expected a table at [{table}]")
     if not isinstance(owner.get(key), str):
         raise ValueError(f"expected a string at [{table}].{key}")
     if owner[key] == value:

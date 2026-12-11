@@ -11,8 +11,20 @@ import tomllib
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 
+from research_repo_tools._parsed_values import typed_entries
 from research_repo_tools.dependency_build_policy import SourceBuildPolicy, parse_build_policy
-from research_repo_tools.dependency_sources import Ecosystem, IndexedRelease, Source, parse_source, relative_directory, string, table
+from research_repo_tools.dependency_sources import (
+    Ecosystem,
+    GitCommit,
+    IndexedRelease,
+    RegistryRelease,
+    Source,
+    parse_source,
+    relative_directory,
+    string,
+    table,
+)
+from research_repo_tools.files import _workspace_matches
 from research_repo_tools.toml_source import uv_settings
 
 POLICY_FILE = "dependency-sources.toml"
@@ -40,7 +52,7 @@ class DependencyProject:
         object.__setattr__(self, "owned", tuple(relative_directory(value) for value in self.owned))
         if not self.owned or len(set(self.owned)) != len(self.owned):
             raise ValueError("release-owned must contain distinct workspace directories")
-        sources = tuple(self.index_sources)
+        sources = typed_entries(self.index_sources, IndexedRelease, "index-sources")
         if sources and self.ecosystem != "python":
             raise ValueError("index-sources requires Python index release declarations")
         if len({(s.package, s.marker) for s in sources}) != len(sources):
@@ -72,6 +84,13 @@ class SourceSelection:
     project: DependencyProject
     source: Source
 
+    def __post_init__(self) -> None:
+        string(self.name, "source selection name")
+        if not isinstance(self.project, DependencyProject) or not isinstance(self.source, (RegistryRelease, GitCommit)):
+            raise ValueError("source selection requires a dependency project and a package source")
+        if self.source.ecosystem != self.project.ecosystem:
+            raise ValueError("source ecosystem must match its project")
+
 
 @dataclass(frozen=True, slots=True)
 class DependencyPolicy:
@@ -80,6 +99,30 @@ class DependencyPolicy:
     projects: tuple[DependencyProject, ...]
     selections: tuple[SourceSelection, ...]
     source_builds: SourceBuildPolicy | None = None
+
+    def __post_init__(self) -> None:
+        projects = typed_entries(self.projects, DependencyProject, "dependency projects")
+        selections = typed_entries(self.selections, SourceSelection, "dependency source selections")
+        if not projects or len(set(projects)) != len(projects):
+            raise ValueError("dependency policy requires distinct projects")
+        if len({(p.ecosystem, p.directory) for p in projects}) != len(projects):
+            raise ValueError("a project cannot have competing release-owned boundaries")
+        if any(p.cargo_owner is not None and p.cargo_owner not in projects for p in projects):
+            raise ValueError("cargo-owner must name a declared Cargo project")
+        if any(s.project not in projects for s in selections):
+            raise ValueError("source must name a configured project")
+        if len({s.name for s in selections}) != len(selections):
+            raise ValueError("source selection names must be unique")
+        if len({(s.project, s.source.package) for s in selections}) != len(selections):
+            raise ValueError("a package cannot have competing source selections")
+        if self.source_builds is not None:
+            if not isinstance(self.source_builds, SourceBuildPolicy):
+                raise TypeError("source builds require a SourceBuildPolicy")
+            python_projects = [p for p in projects if p.ecosystem == "python"]
+            if len(python_projects) != 1 and not any(p.directory == "." for p in python_projects):
+                raise ValueError("source builds in a multi-project policy require a declared root Python project")
+        object.__setattr__(self, "projects", projects)
+        object.__setattr__(self, "selections", selections)
 
 
 def _index_sources(value: object) -> tuple[IndexedRelease, ...]:
@@ -137,10 +180,6 @@ def parse_policy(value: object) -> DependencyPolicy:
         if owner not in projects or owner in owners:
             raise ValueError("cargo-owner must name a declared Cargo project without its own cargo-owner")
         projects[name] = replace(projects[name], cargo_owner=projects[owner])
-    if not projects or len(set(projects.values())) != len(projects):
-        raise ValueError("dependency policy requires distinct projects")
-    if len({(p.ecosystem, p.directory) for p in projects.values()}) != len(projects):
-        raise ValueError("a project cannot have competing release-owned boundaries")
     selections = []
     for name, raw in table(data.get("sources", {}), "sources").items():
         selection = dict(table(raw, "source selection"))
@@ -149,15 +188,8 @@ def parse_policy(value: object) -> DependencyPolicy:
             raise ValueError("source must name a configured project")
         project = projects[project_name]
         source = parse_source({"ecosystem": project.ecosystem, **selection})
-        if source.ecosystem != project.ecosystem:
-            raise ValueError("source ecosystem must match its project")
         selections.append(SourceSelection(name, project, source))
-    if len({(s.project, s.source.package) for s in selections}) != len(selections):
-        raise ValueError("a package cannot have competing source selections")
     builds = parse_build_policy(data.get("source-builds"))
-    python_projects = [project for project in projects.values() if project.ecosystem == "python"]
-    if builds is not None and len(python_projects) != 1 and not any(project.directory == "." for project in python_projects):
-        raise ValueError("source builds in a multi-project policy require a declared root Python project")
     return DependencyPolicy(tuple(projects.values()), tuple(selections), builds)
 
 
@@ -198,8 +230,8 @@ def project_manifests(root: Path, ecosystem: Ecosystem) -> tuple[Path, ...]:
     omitted: set[Path] = set()
     for patterns, destination in ((excludes, omitted), (members, paths)):
         for pattern in patterns:
-            relative_directory(pattern, patterns=True)
-            for match in root.glob(pattern):
+            relative = relative_directory(pattern, patterns=True)
+            for match in _workspace_matches(root, Path(relative)):
                 candidate = match / name
                 if not candidate.resolve().is_relative_to(root.resolve()):
                     raise ValueError("workspace members must stay inside the project")

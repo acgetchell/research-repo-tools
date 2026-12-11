@@ -1,6 +1,7 @@
 """Shared inputs and provider models for checkout and installed consumer tests."""
 
 import importlib.util
+import shutil
 from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
@@ -25,6 +26,7 @@ def snapshot(root: Path) -> dict[str, bytes]:
 @contextmanager
 def directory_alias(target: Path, alias: Path) -> Generator[None]:
     """Exercise native directory aliases where available, or model their samefile identity."""
+    assert target.is_dir(), f"missing target directory: {target}"
     if alias.exists():
         assert alias.samefile(target), f"{alias} exists but refers to a different directory than {target}"
         yield
@@ -37,5 +39,9 @@ def directory_alias(target: Path, alias: Path) -> Generator[None]:
         peer = Path(other)
         return (path == alias and peer == target) or (path == target and peer == alias) or samefile(path, other)
 
-    with patch.object(Path, "samefile", identity):
-        yield
+    try:
+        with patch.object(Path, "samefile", identity):
+            yield
+    finally:
+        if alias.exists():
+            shutil.rmtree(alias)

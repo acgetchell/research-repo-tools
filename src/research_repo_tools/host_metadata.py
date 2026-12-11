@@ -16,7 +16,7 @@ from dataclasses import asdict, dataclass
 from datetime import date, datetime, time
 from pathlib import Path
 
-from research_repo_tools.evidence import _load_json, _object, _string, deterministic_json
+from research_repo_tools.evidence import _load_json, _object, _pairs, _string, deterministic_json
 from research_repo_tools.process import ExecutableNotFoundError, _host_system_machine, cpu_description, run_command
 from research_repo_tools.publication import _path
 from research_repo_tools.publication_config import _table
@@ -54,13 +54,15 @@ class HostMetadata:
             value = getattr(self, name)
             if value is not None and (type(value) is not int or value <= 0):
                 raise ValueError(f"{name} must be a positive integer or null")
-        tools = tuple(sorted(((_string(name, "tool name"), value) for name, value in self.tools), key=lambda tool: tool[0]))
-        if len(dict(tools)) != len(tools):
-            raise ValueError("tool names must be unique")
-        for name, value in tools:
+        tools: dict[str, str | None] = {}
+        for key, value in _pairs(self.tools, "tool"):
+            name = _string(key, "tool name")
+            if name in tools:
+                raise ValueError("tool names must be unique")
             if value is not None and (not isinstance(value, str) or not value.strip() or "\0" in value):
                 raise ValueError(f"tool {name} requires nonempty text or null")
-        object.__setattr__(self, "tools", tools)
+            tools[name] = value
+        object.__setattr__(self, "tools", tuple(sorted(tools.items())))
 
 
 def serialize_host(host: HostMetadata) -> bytes:

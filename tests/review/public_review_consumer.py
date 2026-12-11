@@ -544,6 +544,15 @@ class TestReviewConsumer:
             review.resume(self.pending, self.approval(result), output=self.output.append)
         assert len(self.calls) == 1
 
+    def test_failed_pending_write_releases_default_directory_and_allows_retry(self) -> None:
+        with patch.object(tempfile, "gettempdir", return_value=str(self.area)), patch.object(os, "fsync", side_effect=OSError("pending sync failed")):
+            with pytest.raises(OSError, match="pending sync failed"):
+                review.start(self.root, base=None, output=self.output.append)
+        assert list(self.area.glob("rrt-pending-review-*")) == []
+        self.results = [QUOTE]
+        pending = self.start()
+        assert _review_pending.load(self.pending).identity == pending.pending_identity
+
     def test_default_pending_rejects_checkout_temp_without_creating_state(self) -> None:
         with patch.object(tempfile, "gettempdir", return_value=str(self.root)), patch.object(tempfile, "mkdtemp", wraps=tempfile.mkdtemp) as create:
             with pytest.raises(ValueError, match="outside the Git worktree"):

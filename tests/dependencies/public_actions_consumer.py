@@ -7,17 +7,19 @@ import os
 import shlex
 import subprocess
 import sys
+import sysconfig
 import tempfile
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
 from research_repo_tools import action_updates, cli, files
-from research_repo_tools.action_policy import ActionPolicy, load_policy
+from research_repo_tools.action_policy import ActionPolicy, ReviewedActionRelease, load_policy
 from research_repo_tools.changelog import template
-from research_repo_tools.process import get_safe_executable
+from research_repo_tools.process import get_safe_executable, resolve_executable
 
 OLD = "1" * 40
 NEW = "2" * 40
@@ -68,18 +70,125 @@ class TestActionsConsumer:
         assert "upstream resolution differs" in error
         assert self.workflow.read_bytes() == original
 
+    def test_installed_cli_reconciles_dependabot_candidates_in_workflows_composite_and_policy(self):
+        setup, codeql = "astral-sh/setup-uv", "github/codeql-action"
+        members = [f"{codeql}/{name}" for name in ("init", "analyze", "upload-sarif")]
+        actions = json.dumps([setup, *members])
+        old_setup, new_setup = f"{setup}@{OLD} # v10.4.0", f"{setup}@{NEW} # v10.4.1"
+        codeql_sha = "3" * 40
+        declaration = (
+            (
+                f'[actions]\n"{setup}" = "latest"\n"actions/upload-artifact" = "latest"\n'
+                + "".join(f"'{action}' = 'v4.39.3' # reviewed\n" for action in members)
+                + f"[consistency]\nactions = {actions}\n[[consistency.releases]]\nactions = {json.dumps(members)}\n"
+                + f'tag = "v4.39.3"\ncommit = "{OLD}" # review record\n'
+            )
+            .replace("\n", "\r\n")
+            .encode()
+        )
+        self.update_policy.write_bytes(declaration)
+        workflow = (
+            (
+                f"jobs:\n  verify:\n    steps:\n      - uses: {new_setup}\n"
+                f"      - uses: {members[0]}@{codeql_sha} # v4.39.5\n"
+                + "".join(f"      - uses: {action}@{OLD} # v4.39.3\n" for action in members[1:])
+                + f"      - uses: actions/upload-artifact@{OLD} # v7\n"
+                + "        with: &receipt\n          name: café\n          path: receipt.json\n"
+                + f"      - uses: actions/upload-artifact@{OLD} # v7\n        with: *receipt\n"
+            )
+            .replace("\n", "\r\n")
+            .encode()
+        )
+        self.workflow.write_bytes(workflow)
+        composite = self.root / "composites" / "setup" / "action.yml"
+        composite.parent.mkdir(parents=True)
+        original_composite = f"runs:\n  using: composite\n  steps:\n    - uses: {old_setup}\n".encode()
+        composite.write_bytes(original_composite)
+
+        # The real console entry point and gh argument transport run in both artifact installations.
+        # Serve fixture API responses by exact endpoint, including annotated tag peeling.
+        registry = self.root / "registry"
+
+        def response(endpoint, data):
+            path = registry / "repos" / endpoint
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(json.dumps(data).encode())
+
+        annotated = "4" * 40
+        for repo, tag, sha, kind in ((setup, "v10.4.1", NEW, "commit"), (codeql, "v4.39.5", annotated, "tag")):
+            response(f"{repo}/git/ref/tags/{tag}", {"ref": f"refs/tags/{tag}", "object": {"sha": sha, "type": kind}})
+        response(f"{codeql}/git/tags/{annotated}", {"object": {"type": "commit", "sha": codeql_sha}})
+        response(f"{setup}/releases/latest", {"draft": False, "prerelease": False, "tag_name": "v10.4.1"})
+        if os.name == "nt":
+            (self.root / "gh.cmd").write_bytes(b'@echo off\r\nif not "%1"=="api" exit /b 2\r\nset "endpoint=%~2"\r\ntype "registry\\%endpoint:/=\\%"\r\n')
+        else:
+            gh = self.root / "gh"
+            gh.write_bytes(b'#!/bin/sh\n[ "$1" = api ] || exit 2\nexec cat "registry/$2"\n')
+            gh.chmod(0o755)
+        executable = resolve_executable(Path(sysconfig.get_path("scripts")) / "research-repo-tools")
+        env = {**os.environ, "PATH": str(self.root) + os.pathsep + os.environ["PATH"], "PYTHONIOENCODING": "utf-8"}
+
+        def run(command, *flags, status=0):
+            result = subprocess.run(
+                [executable, "--root", self.root, "actions", command, "--policy", self.update_policy, "ci.yml", "composites", *flags],
+                cwd=self.root,
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=30,
+                check=False,
+            )
+            assert result.returncode == status, (result.stdout, result.stderr)
+            return result.stderr if status else result.stdout
+
+        def snapshot():
+            return tuple(path.read_bytes() for path in (self.workflow, composite, self.update_policy))
+
+        before = snapshot()
+        diagnostic = run("check", status=1)
+        assert "inconsistent astral-sh/setup-uv" in diagnostic and "differs from the reviewed release" in diagnostic
+        candidates = ("--candidate", f"{setup}@v10.4.1={NEW}", "--candidate", f"{codeql}@v4.39.5")
+        preview = run("update", *candidates, "--dry-run")
+        plan = next(line.removeprefix("Plan ID: ") for line in preview.splitlines() if line.startswith("Plan ID: "))
+        for path in ("ci.yml", "composites/setup/action.yml", "updates.toml"):
+            assert f"+++ b/{path}" in preview
+        assert snapshot() == before
+        apply = (*candidates, "--apply-plan", plan)
+        response(f"{setup}/releases/latest", {"draft": False, "prerelease": False, "tag_name": "v10.4.2"})
+        response(f"{codeql}/git/tags/{annotated}", {"object": {"type": "commit", "sha": OLD}})
+        assert "already names v4.39.5 with a different commit" in run("update", *apply, status=1)
+        assert snapshot() == before
+        response(f"{codeql}/git/tags/{annotated}", {"object": {"type": "commit", "sha": codeql_sha}})
+        run("update", *apply)
+        assert snapshot() == (
+            workflow.replace(f"@{OLD} # v4.39.3".encode(), f"@{codeql_sha} # v4.39.5".encode()),
+            original_composite.replace(old_setup.encode(), new_setup.encode()),
+            declaration.replace(b"v4.39.3", b"v4.39.5").replace(OLD.encode(), codeql_sha.encode()),
+        )
+        assert "Actions pin consistency passed" in run("check")
+        assert "0 files changed" in run("update", *apply)
+        assert "+++ " not in run("update", *candidates, "--check")
+
     def test_action_policy_snapshots_the_caller_mappings(self):
         action = "approved/action"
         targets = {action: "v1.0.0"}
         checks = {action: ("action.yml", "scanner")}
-        commits = {action: OLD}
-        policy = ActionPolicy(targets, checks, (action,), commits)
+        releases = [ReviewedActionRelease((action,), "v1.0.0", OLD)]
+        policy = ActionPolicy(targets, checks, (action,), releases)  # ty: ignore[invalid-argument-type]  Exercise an untyped caller's mutable sequence.
         targets.clear()
         checks.clear()
-        commits.clear()
+        releases.clear()
         assert policy.targets == {action: "v1.0.0"}
         assert policy.compatibility == {action: ("action.yml", "scanner")}
         assert policy.reviewed_commits == {action: OLD}
+        with pytest.raises(ValueError, match="reviewed tag"):
+            replace(policy, targets={action: "v2.0.0"})
+        with pytest.raises(ValueError, match="exactly once"):
+            replace(policy, releases=policy.releases * 2)
+        updated = replace(policy, targets={action: "v2.0.0"}, releases=(ReviewedActionRelease((action,), "v2.0.0", NEW),))
+        assert updated.reviewed_commits == {action: NEW}
+        assert policy.releases[0].tag == "v1.0.0"
         with pytest.raises(TypeError):
             policy.targets[action] = "v2.0.0"  # ty: ignore[invalid-assignment]  Exercise mutation by an untyped caller.
         with pytest.raises(TypeError):

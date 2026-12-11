@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
+from research_repo_tools._cargo_metadata import compiler_artifacts, workspace_packages
 from research_repo_tools._parsed_values import positive_integer
 from research_repo_tools.evidence import _load_json, _object, _string
 from research_repo_tools.measurement import _strings
@@ -81,25 +82,11 @@ def discover_examples(root: Path, *, package: str | None = None, timeout: int = 
         _string(package, "Cargo package selection")
     result = run_command("cargo", ["metadata", "--locked", "--no-deps", "--format-version=1"], cwd=root, timeout=timeout)
     metadata = _object(_load_json(result.stdout.encode("utf-8"), "Cargo metadata"), "Cargo metadata")
-    if type(metadata.get("version")) is not int or metadata["version"] != 1:
-        raise ValueError("Cargo metadata version must be integer 1")
-    members = _names(metadata.get("workspace_members"), "Cargo workspace_members", nonempty=True)
-    packages = metadata.get("packages")
-    if not isinstance(packages, list) or not packages:
-        raise ValueError("Cargo metadata packages must be a nonempty array")
-    entries = [_object(item, "Cargo package") for item in packages]
-    ids = [_string(item.get("id"), "Cargo package id") for item in entries]
-    if len(set(ids)) != len(ids) or set(members) - set(ids):
-        raise ValueError("Cargo workspace package identities are missing or duplicated")
-    entries = [item for item in entries if item["id"] in members]
-    for item in entries:
-        _string(item.get("name"), "Cargo package name")
-    if package is not None:
-        entries = [item for item in entries if item["name"] == package]
-    if len(entries) != 1:
+    packages = workspace_packages(metadata)
+    if (package is None and len(packages) != 1) or (package is not None and package not in packages):
         raise ValueError("select exactly one Cargo workspace package for example discovery")
-    selected = entries[0]
-    targets = selected.get("targets")
+    selected = next(iter(packages.values())) if package is None else packages[package]
+    targets = selected.fields.get("targets")
     if not isinstance(targets, list):
         raise ValueError("Cargo package targets must be an array")
     examples = []
@@ -112,7 +99,7 @@ def discover_examples(root: Path, *, package: str | None = None, timeout: int = 
         if not source.is_absolute():
             raise ValueError("Cargo example src_path must be absolute")
         required = _names(target.get("required-features", []), "Cargo example required-features")
-        examples.append(CargoExample(str(selected["name"]), str(selected["id"]), name, source, required))
+        examples.append(CargoExample(selected.name, selected.package_id, name, source, required))
     if not examples or len({item.name for item in examples}) != len(examples):
         raise ValueError("Cargo discovery must return nonempty, unique binary examples")
     return tuple(sorted(examples, key=lambda item: item.name))
@@ -155,20 +142,13 @@ def _build(root: Path, examples: tuple[CargoExample, ...], profile: str, timeout
     print(result.stderr, end="", file=sys.stderr)
     executables: dict[str, Path] = {}
     wanted = {example.name for example in examples}
-    # Cargo emits one JSON record per LF. Unicode line separators may occur
-    # inside valid JSON strings (including native paths), so splitlines is wrong.
-    for line in result.stdout.removesuffix("\n").split("\n"):
-        message = _object(_load_json(line.encode("utf-8"), "Cargo build message"), "Cargo build message")
-        reason = _string(message.get("reason"), "Cargo build message reason")
-        if reason != "compiler-artifact" or message.get("package_id") != first.package_id:
-            continue
-        target = _object(message.get("target"), "Cargo artifact target")
+    for target, path in compiler_artifacts(result.stdout.encode("utf-8"), first.package_id):
         if not _binary_example(target):
             continue
         name = _string(target.get("name"), "Cargo artifact name")
         if name not in wanted:
             continue
-        executable = Path(_string(message.get("executable"), "Cargo example executable"))
+        executable = Path(_string(path, "Cargo example executable"))
         if not executable.is_absolute() or name in executables:
             raise ValueError("Cargo example executable must be absolute and unique")
         executables[name] = executable

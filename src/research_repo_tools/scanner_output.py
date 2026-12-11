@@ -6,6 +6,22 @@ import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
+from research_repo_tools.files import _path_keys, _paths_alias
+
+
+def _check_report_paths(directory: Path, *, root: Path, inputs: tuple[Path, ...], sidecar: Path | None = None) -> None:
+    """Keep complete report generations and their sidecars away from checkout and policy inputs."""
+    keys = _path_keys(directory)
+    for path in (root, *inputs):
+        for spelling in (path.absolute(), path.resolve()):
+            if any(not keys.isdisjoint(_path_keys(parent)) for parent in (spelling, *spelling.parents)):
+                raise ValueError(f"report directory must not contain the consumer root or a configuration input: {path}")
+    for output in (directory,) if sidecar is None else (directory, sidecar):
+        if any(part.casefold() == ".git" for part in output.resolve().parts) or (output / ".git").exists():
+            raise ValueError(f"report output must not replace a checkout or Git metadata: {output}")
+    if sidecar is not None and any(_paths_alias(sidecar, path) or (sidecar.is_file() and path.is_file() and sidecar.samefile(path)) for path in inputs):
+        raise ValueError(f"report sidecar must not overwrite a configuration input: {sidecar}")
+
 
 def _text(value: object) -> str:
     text = str(value) if isinstance(value, str | int) and not isinstance(value, bool) else "unknown"

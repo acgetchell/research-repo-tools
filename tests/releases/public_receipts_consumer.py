@@ -86,31 +86,37 @@ class TestDraftReceipts:
         with pytest.raises(ValueError, match="original release event attempt"):
             replace(selection, attempt=2)
 
-    def test_published_event_rechecks_provider_identity_after_receipt_download(self, subtests):
-        for source in ("workflow", "rerun", "job", "receipt", "digest"):
-            provider, policy, selection, receipt = self.published()
-            if source == "workflow":
+    @pytest.mark.parametrize(
+        ("change", "diagnostic"),
+        [
+            ("workflow", "published event identity changed"),
+            ("rerun", "published event run differs"),
+            ("job", "published event identity changed"),
+            ("receipt", "published event receipt does not identify"),
+            ("digest", "receipt artifact differs from the selected ID or digest"),
+        ],
+    )
+    def test_published_event_rechecks_provider_identity_after_receipt_download(self, change, diagnostic):
+        provider, policy, selection, receipt = self.published()
+        if change == "workflow":
 
-                def change_ids():
-                    provider.workflow["id"] += 5
-                    provider.run["workflow_id"] = provider.workflow["id"]
+            def change_ids():
+                provider.workflow["id"] += 5
+                provider.run["workflow_id"] = provider.workflow["id"]
 
-                provider.after_download = change_ids
-            elif source == "rerun":
-                provider.after_download = lambda: provider.run.update(run_attempt=2)
-            elif source == "job":
-                provider.after_download = lambda: provider.jobs[0].update(id=99)
-            elif source == "digest":
-                provider.after_download = lambda: provider.artifact.update(digest="sha256:" + "a" * 64)
-            else:
-                provider.retain({"published-release.json": json.dumps(dict(receipt, release_id=True)).encode()})
-                selection = replace(selection, digest=provider.artifact["digest"])
-            with (
-                subtests.test(source=source),
-                patch("research_repo_tools.release_validation.subprocess.run", side_effect=provider.execute),
-                pytest.raises(ValueError),
-            ):
-                verify_published_event(policy, provider.target, selection, provider.read)
+            provider.after_download = change_ids
+        elif change == "rerun":
+            provider.after_download = lambda: provider.run.update(run_attempt=2)
+        elif change == "job":
+            provider.after_download = lambda: provider.jobs[0].update(id=99)
+        elif change == "digest":
+            provider.after_download = lambda: provider.artifact.update(digest="sha256:" + "a" * 64)
+        else:
+            provider.retain({"published-release.json": json.dumps(dict(receipt, release_id=True)).encode()})
+            selection = replace(selection, digest=provider.artifact["digest"])
+        with patch("research_repo_tools.release_validation.subprocess.run", side_effect=provider.execute), pytest.raises(ValueError, match=diagnostic):
+            verify_published_event(policy, provider.target, selection, provider.read)
+        assert len(provider.downloads) == 1
 
     def test_published_event_rejects_rerun_during_final_artifact_read(self):
         provider, policy, selection, _ = self.published()
@@ -263,25 +269,27 @@ class TestDraftReceipts:
                         name: b"inert",
                     }
                 )
-                with pytest.raises(ValueError):
+                with pytest.raises(ValueError, match="artifact must contain exactly"):
                     self.retrieve()
+                assert len(self.provider.downloads) == 1
 
     def test_authenticated_bytes_still_require_captured_target_consistency(self, subtests):
-        for field, value in (
-            ("state", "pending"),
-            ("release_id", True),
-            ("release_id", 92),
-            ("commit", "b" * 40),
-            ("tag", "v1.2.4"),
-            ("title", "changed"),
-            ("notes_sha256", "bad"),
+        for field, value, diagnostic in (
+            ("state", "pending", "receipt and target differ"),
+            ("release_id", True, "captured release ID must be a positive integer"),
+            ("release_id", 92, "receipt and target differ"),
+            ("commit", "b" * 40, "receipt and target differ"),
+            ("tag", "v1.2.4", "receipt and target differ"),
+            ("title", "changed", "receipt and target differ"),
+            ("notes_sha256", "bad", "draft notes SHA-256 must be a lowercase SHA-256 digest"),
         ):
             with subtests.test(field=field):
                 self.provider = Provider()
                 self.provider.receipt[field] = value
                 self.provider.retain()
-                with pytest.raises(ValueError):
+                with pytest.raises(ValueError, match=diagnostic):
                     self.retrieve()
+                assert len(self.provider.downloads) == 1
 
     def test_retry_rejects_changed_attempt_jobs_workflow_and_source(self, subtests):
         for mutation in ("attempt", "job", "workflow", "tag", "bytes"):
@@ -303,26 +311,33 @@ class TestDraftReceipts:
                     self.retrieve(selection=frozen)
                 assert len(self.provider.downloads) == 1
 
-    def test_provider_changes_during_download_do_not_publish_a_selection(self, subtests):
-        for mutation in ("attempt", "tag", "artifact", "history", "inventory"):
-            with subtests.test(mutation=mutation):
-                self.provider = Provider()
+    @pytest.mark.parametrize(
+        ("mutation", "diagnostic"),
+        [
+            ("attempt", "original tag-push run, attempt 1"),
+            ("tag", "remote tag differs from independent source commit"),
+            ("artifact", "missing, expired or mismatched draft-receipt"),
+            ("history", "missing or ambiguous original tag-push run"),
+            ("inventory", "receipt inventory changed during retrieval"),
+        ],
+    )
+    def test_provider_changes_during_download_do_not_publish_a_selection(self, mutation, diagnostic):
+        def change():
+            if mutation == "attempt":
+                self.provider.run["run_attempt"] = 2
+            elif mutation == "tag":
+                self.provider.tag_commit = "b" * 40
+            elif mutation == "artifact":
+                self.provider.artifact["expired"] = True
+            elif mutation == "history":
+                self.provider.history.append(dict(self.provider.run, id=102))
+            else:
+                self.provider.artifacts.append(dict(self.provider.artifact, id=202))
 
-                def change():
-                    if mutation == "attempt":
-                        self.provider.run["run_attempt"] = 2
-                    elif mutation == "tag":
-                        self.provider.tag_commit = "b" * 40
-                    elif mutation == "artifact":
-                        self.provider.artifact["expired"] = True
-                    elif mutation == "history":
-                        self.provider.history.append(dict(self.provider.run, id=102))
-                    else:
-                        self.provider.artifacts.append(dict(self.provider.artifact, id=202))
-
-                self.provider.after_download = change
-                with pytest.raises(ValueError):
-                    self.retrieve()
+        self.provider.after_download = change
+        with pytest.raises(ValueError, match=diagnostic):
+            self.retrieve()
+        assert len(self.provider.downloads) == 1
 
     def test_invalid_inputs_and_provider_errors_do_not_fall_back(self, subtests):
         for ref, commit in (("refs/heads/v1.2.3", COMMIT), ("refs/tags/v1.2.3-rc.1", COMMIT), (SOURCE.ref, "abc")):

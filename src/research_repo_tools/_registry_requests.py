@@ -368,12 +368,14 @@ class _WheelDownload:
         self.etag: str | None = None
 
     def resume(self) -> tuple[int, str] | None:
+        """Return the byte offset and strong ETag for a resumable prefix, or None to start over."""
         upper = self.limit if self.total is None else self.total
         if self.etag is not None and 0 < self.received < upper:
             return self.received, self.etag
         return None
 
     def receive(self, response: http.client.HTTPResponse, remaining: Callable[[], float]) -> None:
+        """Append a matching partial response or reset the spool and digest for a full response."""
         package = self.package
         mismatch = f"{package}: published dependency wheel bytes differ from the lock"
         length = _wheel_header(response, "Content-Length", package)

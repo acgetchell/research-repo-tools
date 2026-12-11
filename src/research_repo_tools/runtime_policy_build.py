@@ -15,12 +15,13 @@ from packaging.tags import sys_tags
 from research_repo_tools import release_credentials
 from research_repo_tools._dependency_probe import _metadata_headers, distribution_inventory, inspect_distribution
 from research_repo_tools._git_checkout import _in_checkout
+from research_repo_tools._toml_strings import string_array
 from research_repo_tools._venv_config import environment_python, environment_scripts, isolated_configuration, matches_running_python
 from research_repo_tools._wheel_tags import bounded_wheel_filename, wheel_tags
 from research_repo_tools.dependency_artifacts import _active_indexes
 from research_repo_tools.dependency_build_receipts import _entry, build_store, read_regular, verify_build_receipt
 from research_repo_tools.dependency_builds import locked_sdist
-from research_repo_tools.dependency_graphs import DependencyGraph, inspect_project, verify_graph
+from research_repo_tools.dependency_graphs import DependencyGraph, LockedPythonDependency, inspect_project, verify_graph
 from research_repo_tools.dependency_policy import DependencyProject, InputSnapshot, load_policy
 from research_repo_tools.dependency_provenance import PACKAGE, _check_lock, verify_wheel_payload
 from research_repo_tools.dependency_provenance import _requirements as declared_requirements
@@ -127,7 +128,7 @@ def resolve_runtime(directory: Path, requirements: tuple[str, ...], *, uv: Path 
         manifest = (
             '[project]\nname = "release-runtime"\nversion = "0.0.0"\n'
             f'requires-python = "=={_context()["python"]}"\n'
-            f"dependencies = {json.dumps([str(requirement) for requirement in parsed])}\n"
+            f"dependencies = {string_array(map(str, parsed))}\n"
             "[tool.uv]\npackage = false\n[tool.uv.workspace]\n"
         ).encode("utf-8")
         replace_many(
@@ -221,7 +222,7 @@ def record_runtime_policy(
         matches = [
             (dependency, source)
             for dependency, source in zip(graph.dependencies, sources, strict=True)
-            if dependency.source.package == name and dependency.version == version
+            if isinstance(dependency, LockedPythonDependency) and dependency.source.package == name and dependency.version == version
         ]
         if len(matches) != 1:
             raise ValueError(f"{name}: installed runtime version differs from its dedicated lock")

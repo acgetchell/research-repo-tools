@@ -7,10 +7,13 @@ Use the shared CLI's ``coverage report`` command from the consumer root.
 """
 
 import argparse
+import sys
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from xml.etree import ElementTree as ET
+
+from research_repo_tools._diagnostics import CommandParser, workflow_diagnostic
 
 DEFAULT_REPORT = Path("coverage/cobertura.xml")
 
@@ -47,7 +50,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         argparse.Namespace: Parsed arguments containing the report path,
             optional path-prefix filter, result limit, and sort order flag.
     """
-    parser = argparse.ArgumentParser(description="Summarize Cobertura XML coverage report.")
+    parser = CommandParser(description="Summarize Cobertura XML coverage report.")
     parser.add_argument(
         "--report",
         type=Path,
@@ -200,4 +203,8 @@ def main(argv: list[str] | None = None, *, root: Path | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except (OSError, ValueError) as error:
+        print(f"coverage report: {workflow_diagnostic(str(error))}", file=sys.stderr)
+        raise SystemExit(1) from None

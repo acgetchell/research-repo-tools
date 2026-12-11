@@ -737,9 +737,10 @@ full SHAs and ordinary version comments, such as `# v1.2.3`; the updater retains
 subpaths, quote style, trailing comment text, other source bytes, and line endings
 in both workflows and composites. Selected references must be ordinary single-line
 scalars; folded references remain supported for allowlist checks only.
-Unsupported scalar forms, aliases when rewriting files, missing targets, or lookup
+Unsupported scalar forms, selected pins in aliased scalars or collections, missing targets, or lookup
 failures abort before publication. References outside the selected identities
-remain unchanged and appear as skipped in the report.
+appear as skipped in the report. Unrelated YAML aliases, such as repeated
+receipt-upload inputs, retain their original bytes.
 
 Pin updates do not modify the selected-actions JSON. When an identity has an
 exact-SHA approval, review and update that approval deliberately alongside an
@@ -762,6 +763,49 @@ to `update: update-tools update-dependencies update-actions`. Actions compatibil
 then checks the final tool and Python dependency pins. Keep Dependabot's
 scheduled PR review policy in the consumer; this command neither enables nor
 disables it. Review overlapping proposals before merging.
+
+### Preparing a coupled Dependabot proposal
+
+Include both workflows and composite actions in `actions_inputs`. Take the tag
+and full commit from the Dependabot diff. Use one `--candidate` per action or
+reviewed release group to preview them together. This example takes the two
+proposed SHAs from `SETUP_UV_SHA` and `CODEQL_SHA`.
+
+```sh
+just update-actions --dry-run \
+  --candidate "astral-sh/setup-uv@v10.4.1=$SETUP_UV_SHA" \
+  --candidate "github/codeql-action@v4.39.5=$CODEQL_SHA"
+```
+
+The selector can name an exact `[actions]` key, a group member, or the
+repository of a single declared group. Selecting a member includes its whole
+group. The updater resolves the exact stable `X.Y.Z` or `vX.Y.Z` tag, peels
+annotated tags, and compares the commit with the optional proposed SHA. For
+CodeQL, use the Action tag (such as `v4.39.5`). The repository also publishes
+separately named `codeql-bundle-...` tags for the analysis bundle.
+
+Review the unified diff for all selected pins, explicit targets, and the
+reviewed tag and commit. A `latest` selector stays in the policy for future
+updates. Copy the printed plan ID into `PLAN_ID`, then apply in the same checkout.
+
+```sh
+just update-actions --apply-plan "$PLAN_ID" \
+  --candidate "astral-sh/setup-uv@v10.4.1=$SETUP_UV_SHA" \
+  --candidate "github/codeql-action@v4.39.5=$CODEQL_SHA"
+just actions-check
+```
+
+Apply rechecks the tag, scanned file inventory, and policy and workflow bytes.
+A newer release leaves the candidate intact. If a tag moves or an input
+changes, review a fresh preview. Replaying a plan on its exact completed state
+changes zero files.
+
+Keep Dependabot security alerts and security updates enabled. Maintainers can
+commit the reviewed files to a routine version PR using their usual permissions.
+Keep PR approval, publishing credentials, and write access with the consumer's
+existing review and release process.
+
+### Checking wrapper compatibility
 
 Prefer the shared direct zizmor scanner, with one scanner pin. A retained
 `zizmorcore/zizmor-action` fails maintenance unless its upstream support inventory
@@ -963,6 +1007,10 @@ existing local installation without rebuilding it. The release gate compares
 installed files with that authenticated wheel, including supported `purelib`,
 `platlib`, environment-relative `data`, and unchanged native `scripts` relocation. Other wheel relocation
 schemes or rewritten script shebangs remain unsupported.
+
+Checkouts using the same build store share wheels and build logs by content hash.
+Each checkout's signed receipt becomes visible after both files are complete.
+A failed receipt write can leave reusable objects in the store.
 
 The locked build-group export preserves the project's verified source mappings. Dependencies
 outside that group can use authorized explicit indexes, such as separate CPU and GPU runtime indexes.

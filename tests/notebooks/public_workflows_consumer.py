@@ -14,6 +14,7 @@ from research_repo_tools.cli import main
 from research_repo_tools.config import load, parse
 from research_repo_tools.notebook_workflows import launch, reset
 from research_repo_tools.process import run_command
+from tests.fixture_environment import uv_environment
 from tests.fixtures.notebooks import fixture_git
 
 
@@ -126,7 +127,7 @@ class TestLaunch(Consumer):
                 launch(parse({}, root=self.root), scratch_dir="managed-tools")
         assert sentinel.read_bytes() == b"managed tool"
 
-    def test_locked_launch_uses_selected_group_browser_private_caches_and_project_interpreter(self):
+    def test_locked_launch_uses_selected_group_browser_private_caches_and_project_interpreter(self, tmp_path):
         uv = run_command("uv", ["--version"]).stdout.split()[1]
         (self.root / "pyproject.toml").write_text(
             '[project]\nname="launch-fixture"\nversion="0.0.0"\nrequires-python=">=3.15"\n'
@@ -150,7 +151,7 @@ class TestLaunch(Consumer):
             encoding="utf-8",
             newline="\n",
         )
-        env = {key: value for key, value in os.environ.items() if not key.startswith("UV_") and key not in ("VIRTUAL_ENV", "PYTHONHOME", "PYTHONPATH")}
+        env = uv_environment(tmp_path / "uv-cache")
         env["UV_PROJECT_ENVIRONMENT"] = "environment with spaces"
         run_command("uv", ["lock", "--managed-python"], cwd=self.root, env=env)
         run_command("uv", ["sync", "--locked", "--managed-python", "--group", "analysis"], cwd=self.root, env=env)

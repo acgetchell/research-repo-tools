@@ -7,7 +7,6 @@ alone never establishes trust. Consumers supply their own validation policy;
 registry upload, Rust packaging and scientific gates remain their responsibility.
 """
 
-import argparse
 import gzip
 import hashlib
 import io
@@ -25,7 +24,7 @@ import time
 import tomllib
 import zipfile
 import zlib
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, MutableMapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from email.parser import BytesParser
@@ -36,7 +35,7 @@ from urllib.parse import quote
 if __package__ not in (None, ""):
     from research_repo_tools._archive_paths import ArchivePaths
     from research_repo_tools._console import console_text, write_stdout
-    from research_repo_tools._diagnostics import format_exception_diagnostics
+    from research_repo_tools._diagnostics import CommandParser, format_exception_diagnostics
     from research_repo_tools._diagnostics import redact_credentials as redact_release_diagnostic
     from research_repo_tools._git_checkout import READ_ONLY_OPTIONS, git_context, require_checkout
     from research_repo_tools.files import _publish_new_file, _staged_new_file, replace_many
@@ -49,6 +48,7 @@ else:
     _console_helpers = runpy.run_path(str(Path(__file__).with_name("_console.py")))
     console_text, write_stdout = _console_helpers["console_text"], _console_helpers["write_stdout"]
     _diagnostic_helpers = runpy.run_path(str(Path(__file__).with_name("_diagnostics.py")))
+    CommandParser = _diagnostic_helpers["CommandParser"]
     format_exception_diagnostics = _diagnostic_helpers["format_exception_diagnostics"]
     redact_release_diagnostic = _diagnostic_helpers["redact_credentials"]
     _checkout_helpers = runpy.run_path(str(Path(__file__).with_name("_git_checkout.py")))
@@ -435,25 +435,25 @@ def read_pages(read: Callable[[str], Any], endpoint: str, field: str) -> list[di
 _pages = read_pages
 
 
-def _workflow_id(policy: ValidationPolicy, workflow: dict[str, Any]) -> int:
+def _workflow_id(policy: ValidationPolicy, workflow: Mapping[str, Any]) -> int:
     return _workflow_identity(policy.workflow, policy.workflow_name, workflow)
 
 
-def _workflow_identity(path: str, name: str | None, workflow: dict[str, Any]) -> int:
+def _workflow_identity(path: str, name: str | None, workflow: Mapping[str, Any]) -> int:
     identifier = _integer(workflow.get("id"), "workflow ID")
     if workflow.get("path") != path or (name is not None and workflow.get("name") != name) or workflow.get("state") != "active":
         raise ValueError("expected active workflow identity matching the validation policy")
     return identifier
 
 
-def _canonical_main_run(policy: ValidationPolicy, run: dict[str, Any]) -> dict[str, Any]:
+def _canonical_main_run(policy: ValidationPolicy, run: Mapping[str, Any]) -> dict[str, Any]:
     """Normalize only the two ref-qualified spellings of this policy's branch."""
     if run.get("path") in (f"{policy.workflow}@{policy.branch}", f"{policy.workflow}@refs/heads/{policy.branch}"):
         return {**run, "path": policy.workflow}
-    return run
+    return dict(run)
 
 
-def validate_run(policy: ValidationPolicy, run: dict[str, Any], commit: str, workflow: dict[str, Any], *, completed: bool = True) -> None:
+def validate_run(policy: ValidationPolicy, run: Mapping[str, Any], commit: str, workflow: Mapping[str, Any], *, completed: bool = True) -> None:
     """Reject PRs, forks, dispatches and workflow/ref/commit/attempt mismatches."""
     _validate_branch_run(policy, run, commit, workflow, event="push", completed=completed)
 
@@ -464,7 +464,7 @@ def _run_recovery(policy: ValidationPolicy, event: object) -> str:
     return f"Rerun ALL jobs of the original {policy.workflow_name} run for this exact commit, then retry verification."
 
 
-def _validate_branch_run(policy: ValidationPolicy, run: dict[str, Any], commit: str, workflow: dict[str, Any], *, event: str, completed: bool) -> None:
+def _validate_branch_run(policy: ValidationPolicy, run: Mapping[str, Any], commit: str, workflow: Mapping[str, Any], *, event: str, completed: bool) -> None:
     _commit(commit)
     repository, head = _object(run.get("repository"), "run.repository"), _object(run.get("head_repository"), "run.head_repository")
     repo_id = _integer(repository.get("id"), "repository ID")
@@ -730,7 +730,7 @@ def verify_run_attempt(
     return result
 
 
-def artifact_identity(data: object, run: dict[str, Any], name: str, *, max_bytes: int = MAX_BYTES, workflow: str = "Package checks") -> dict[str, Any]:
+def artifact_identity(data: object, run: Mapping[str, Any], name: str, *, max_bytes: int = MAX_BYTES, workflow: str = "Package checks") -> dict[str, Any]:
     """Bind an immutable artifact ID/digest to its exact repository/run/ref/SHA.
 
     GitHub does not report an artifact's attempt. Callers must use an
@@ -740,7 +740,7 @@ def artifact_identity(data: object, run: dict[str, Any], name: str, *, max_bytes
     return _artifact_identity(data, run, name, max_bytes=max_bytes, recovery=_RECOVERY.format(workflow=workflow))
 
 
-def _artifact_identity(data: object, run: dict[str, Any], name: str, *, max_bytes: int, recovery: str) -> dict[str, Any]:
+def _artifact_identity(data: object, run: Mapping[str, Any], name: str, *, max_bytes: int, recovery: str) -> dict[str, Any]:
     _integer(max_bytes, "artifact byte limit")
     data = _object(data, "artifact")
     identity = _object(data.get("workflow_run"), "artifact.workflow_run")
@@ -829,7 +829,7 @@ def _download_zip(repository: str, identifier: int, expected_size: int) -> bytes
 
 def download_artifact(
     repository: str,
-    artifact: dict[str, Any],
+    artifact: Mapping[str, Any],
     destination: Path,
     names: tuple[str, ...],
     *,
@@ -1432,7 +1432,7 @@ def verify(event: dict[str, Any], commit: str, output: Path) -> None:
 
 
 def _verify_release_assets(
-    tag: str, commit: str, release_id: int, *, output: Path | None = None, collect_files: dict[str, bytes] | None = None
+    tag: str, commit: str, release_id: int, *, output: Path | None = None, collect_files: MutableMapping[str, bytes] | None = None
 ) -> tuple[dict[str, Any], frozenset[tuple[str, int, int, str]]]:
     """Authenticate the draft inventory or retain distributions from an immutable published release."""
     names = distribution_names(tag)
@@ -1524,7 +1524,7 @@ _diagnostic = redact_release_diagnostic
 
 def main() -> int:
     """Run the validation workflow helper and report expected failures as exit status one."""
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = CommandParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     command = commands.add_parser("consume")
     command.add_argument("--artifact", type=int, required=True)

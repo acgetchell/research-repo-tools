@@ -19,7 +19,7 @@ from research_repo_tools.publication_config import _load_publication, _table
 from research_repo_tools.release_assets import _repository
 from research_repo_tools.release_discovery import _tag_version
 from research_repo_tools.release_metadata import read_package_info
-from research_repo_tools.release_pairs import PairMode, ReleaseOrder, ReleasePair, resolve_pair
+from research_repo_tools.release_pairs import ExplicitPair, PairMode, PairSelection, ReleaseOrder, ReleasePair, parse_pair_selection, resolve_pair
 from research_repo_tools.releases import published_releases
 from research_repo_tools.suite_measurement import SuiteMeasurementPlan
 
@@ -51,10 +51,8 @@ class PerformanceRelease:
     preparation: str
     payload: str
     manifest: str
-    mode: Literal["infer-release", "explicit", "current-vs-latest"] = "infer-release"
+    selection: ExplicitPair | Literal["infer-release", "current-vs-latest"] = "infer-release"
     order: ReleaseOrder = "published"
-    current: str | None = None
-    baseline: str | None = None
     correctness: str | None = None
 
     def __post_init__(self) -> None:
@@ -63,12 +61,16 @@ class PerformanceRelease:
             _publication_name(getattr(self, name))
         if self.correctness is not None:
             _publication_name(self.correctness)
-        if self.mode not in ("infer-release", "explicit", "current-vs-latest") or self.order not in ("published", "version"):
+        if (not isinstance(self.selection, ExplicitPair) and self.selection not in ("infer-release", "current-vs-latest")) or self.order not in (
+            "published",
+            "version",
+        ):
             raise ValueError("invalid performance release mode/order")
-        if self.mode == "explicit":
-            resolve_pair("explicit", package_tag="v0.0.0", current=self.current, baseline=self.baseline)
-        elif self.current is not None or self.baseline is not None:
-            raise ValueError("current/baseline require explicit mode")
+
+    @property
+    def mode(self) -> PairMode:
+        """The selection tag recorded in preparation receipts."""
+        return "explicit" if isinstance(self.selection, ExplicitPair) else self.selection
 
     def verify_paths(self, root: Path, *, configuration: str | None = None, checkpoint: str | None = None) -> None:
         """Reject aliases even when settings were constructed through Python."""
@@ -110,6 +112,9 @@ def load_performance_release(root: Path, configuration: str) -> PerformanceRelea
         raise ValueError("performance release schema must be integer 1")
     # Check the value before constructing the typed caller-facing declaration.
     values = {name: _string(value, name) for name, value in raw.items()}
+    selection = parse_pair_selection(values.get("mode", "infer-release"), current=values.get("current"), baseline=values.get("baseline"))
+    if selection == "published-latest":
+        raise ValueError("invalid performance release mode/order")
     result = PerformanceRelease(
         repository=values["repository"],
         measurement=values["measurement"],
@@ -118,10 +123,8 @@ def load_performance_release(root: Path, configuration: str) -> PerformanceRelea
         preparation=values["preparation"],
         payload=values["payload"],
         manifest=values["manifest"],
-        mode=cast(Literal["infer-release", "explicit", "current-vs-latest"], values.get("mode", "infer-release")),
+        selection=selection,
         order=cast(ReleaseOrder, values.get("order", "published")),
-        current=values.get("current"),
-        baseline=values.get("baseline"),
         correctness=values.get("correctness"),
     )
     result.verify_paths(root, configuration=configuration)
@@ -133,30 +136,28 @@ def select_measurement_pair(
     configuration: str,
     *,
     repository: str | None = None,
-    mode: PairMode = "infer-release",
+    selection: PairSelection = "infer-release",
     order: ReleaseOrder = "published",
-    current: str | None = None,
-    baseline: str | None = None,
 ) -> tuple[ReleasePair | SeriesBaseline, bool]:
     """Select from package metadata and publication order, without measuring/fetching."""
     root = root.resolve(strict=True)
-    if (current is None) != (baseline is None):
-        raise ValueError("current and baseline tags must be provided together")
+    if not isinstance(selection, ExplicitPair) and selection not in ("infer-release", "current-vs-latest", "published-latest"):
+        raise ValueError(f"unknown release pair mode: {selection}")
     measurement = load_measurement(root, configuration)
     package_tag = "v" + read_package_info(root).version
     if isinstance(measurement, SuiteMeasurementPlan) and measurement.benchmark_series is not None:
-        if repository in (None, "") or mode != "infer-release" or order != "version" or current is not None:
+        if repository in (None, "") or selection != "infer-release" or order != "version":
             raise ValueError("series selection requires a repository, infer-release mode and numeric version order")
-        selection = select_series(root, configuration, measurement, package_tag, _series_reader(repository))
-        if isinstance(selection, SeriesBaseline) != (measurement.schedule is None):
+        series = select_series(root, configuration, measurement, package_tag, _series_reader(repository))
+        if isinstance(series, SeriesBaseline) != (measurement.schedule is None):
             raise ValueError("initial series baseline requires an unscheduled plan; an existing compatible predecessor requires a paired schedule")
-        return selection, True
-    releases = () if mode == "explicit" else published_releases(root, repository=repository)
-    pair = resolve_pair(mode, package_tag=package_tag, releases=releases, order=order, current=current, baseline=baseline)
+        return series, True
+    releases = () if isinstance(selection, ExplicitPair) else published_releases(root, repository=repository)
+    pair = resolve_pair(selection, package_tag=package_tag, releases=releases, order=order)
     policy = measurement if isinstance(measurement, (MeasurementConfig, SuiteMeasurementPlan)) else measurement.measurement
     policy.validate_release(pair.current)
     policy.validate_release(pair.baseline)
-    working_tree = mode == "current-vs-latest" or (mode == "infer-release" and not any(item.tag == pair.current for item in releases))
+    working_tree = selection == "current-vs-latest" or (selection == "infer-release" and not any(item.tag == pair.current for item in releases))
     return pair, working_tree
 
 
@@ -312,7 +313,7 @@ def load_preparation(root: Path, settings: PerformanceRelease) -> Preparation:
         raise ValueError("preparation belongs to a different repository or measurement declaration")
     if (record.mode, record.order) != (settings.mode, settings.order):
         raise ValueError("preparation selection policy changed; prepare again")
-    if settings.mode == "explicit" and record.pair != ReleasePair(settings.current or "", settings.baseline or ""):
+    if isinstance(settings.selection, ExplicitPair) and record.pair != ReleasePair(settings.selection.current, settings.selection.baseline):
         raise ValueError("preparation differs from the explicit release pair")
     record.verify(root)
     return record
@@ -321,7 +322,7 @@ def load_preparation(root: Path, settings: PerformanceRelease) -> Preparation:
 def _acquisition_owner(root: Path, settings: PerformanceRelease, owner: Path | None) -> Path:
     from research_repo_tools.release_backup import acquisition_directory
 
-    tag = settings.current or "v" + read_package_info(root).version
+    tag = settings.selection.current if isinstance(settings.selection, ExplicitPair) else "v" + read_package_info(root).version
     return acquisition_directory(root, settings.repository, tag, owner)
 
 
@@ -378,10 +379,8 @@ def prepare_performance(
         root,
         settings.measurement,
         repository=settings.repository,
-        mode=settings.mode,
+        selection=settings.selection,
         order=settings.order,
-        current=settings.current,
-        baseline=settings.baseline,
     )
     record = Preparation(
         settings.repository,

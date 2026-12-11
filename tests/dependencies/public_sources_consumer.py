@@ -58,9 +58,27 @@ from research_repo_tools.dependency_progress import DependencyProgress, reportin
 from research_repo_tools.dependency_provenance import check_release_dependencies
 from research_repo_tools.dependency_sources import GitCommit, RegistryRelease, VerifiedSource, parse_source, verify_source
 from research_repo_tools.dependency_workflows import apply_source, check_dependency_policy, plan_source
+from research_repo_tools.toml_source import string_literal
 from tests.fixture_environment import git_environment
 from tests.fixtures import directory_alias, snapshot
 from tests.fixtures.wheels import WheelResponse, fixture_wheel
+
+
+def test_workspace_inventory_matches_native_uv_wildcards(tmp_path):
+    from research_repo_tools.process import run_command
+
+    root = tmp_path.resolve()
+    metadata = '[project]\nname="{}"\nversion="1.0"\nrequires-python=">=3.15"\n'
+    (root / "pyproject.toml").write_bytes((metadata.format("workspace") + '[tool.uv.workspace]\nmembers=["lib*"]\n').encode())
+    for name in ("libselected", "Libother"):
+        directory = root / name
+        directory.mkdir()
+        (directory / "pyproject.toml").write_bytes(metadata.format(name.lower()).encode())
+    result = run_command("uv", ["workspace", "list", "--paths", "--offline", "--no-config", "--cache-dir", str(root / "cache")], cwd=root)
+    native = {Path(line) for line in result.stdout.splitlines()}
+    assert native == {root, root / "libselected"}
+    assert {manifest.parent for manifest in dependency_policy.project_manifests(root, "python")} == native
+
 
 COMMIT = "a" * 40
 DIGEST = "b" * 64
@@ -80,7 +98,7 @@ class Provider:
     def put(self, url: str, value: object) -> None:
         self.responses[url] = json.dumps(value).encode()
 
-    def read(self, url: str) -> bytes:
+    def read(self, url: str, /) -> bytes:
         self.calls.append(url)
         if url not in self.responses:
             raise ValueError("provider unavailable or source missing")
@@ -123,6 +141,17 @@ class Provider:
 
 
 class TestSources:
+    def test_lock_variants_require_the_evidence_for_their_source(self):
+        python = RegistryRelease("python", "sample", "1.2.3")
+        cargo = RegistryRelease("cargo", "sample", "1.2.3")
+        with pytest.raises(ValueError, match="at least one artifact"):
+            dependency_graphs.LockedPythonDependency(python, ())
+        with pytest.raises(ValueError, match="Cargo release"):
+            dependency_graphs.LockedCargoDependency(python, "a" * 64)
+        with pytest.raises(ValueError, match="SHA-256"):
+            dependency_graphs.LockedCargoDependency(cargo, "")
+        assert dependency_graphs.LockedCargoDependency(cargo, "a" * 64).version == cargo.version
+
     def test_registry_request_observer_errors_are_not_transport_failures(self, subtests) -> None:
         for url in (PYTHON_API, CARGO_API):
             for failure in (TimeoutError("observer timeout"), ConnectionError("observer disconnected"), OSError("observer unavailable")):
@@ -177,7 +206,8 @@ class TestSources:
                     _registry_requests.read_registry(PYTHON_API, limit=1024, clock=lambda: now[0], sleep=sleep)
                 assert request.call_count == 3
 
-    def test_progress_observer_failures_restore_context_and_preserve_verification_error(self) -> None:
+    @pytest.mark.parametrize("report_error", [RuntimeError, KeyboardInterrupt])
+    def test_progress_observer_failures_restore_context_and_preserve_verification_error(self, report_error) -> None:
         def fail(event: dict[str, object]) -> None:
             raise RuntimeError("observer unavailable")
 
@@ -192,7 +222,7 @@ class TestSources:
 
         def fail_on_error(event: dict[str, object]) -> None:
             if event["event"] == "failed":
-                raise RuntimeError("observer unavailable")
+                raise report_error("observer unavailable")
 
         with pytest.raises(ValueError, match="original verification failure"):
             with reporting(DependencyProgress(mode="none", observer=fail_on_error), "fixture"):
@@ -1906,7 +1936,7 @@ class TestSourceWorkflows:
 
     def test_promotion_uses_project_python_range_for_build_only_declaration(self) -> None:
         text = '[project]\nrequires-python = ">=3.15,<3.16"\n[build-system]\nrequires = ["sample-pkg==1.2.3"]\n'
-        (required,) = python_promotion._declared_python_support(tomllib.loads(text), text, "sample-pkg")
+        (required,) = python_promotion._declared_python_support(tomllib.loads(text), "sample-pkg")
         assert required.contains("3.15.0")
         assert not required.contains("3.16.0")
 
@@ -1952,7 +1982,7 @@ class TestSourceWorkflows:
                 self.root,
                 dependency_graphs.InputSnapshot.capture(manifests),
                 manifests,
-                (dependency_graphs.LockedDependency(pin, "1.2.3"),),
+                (dependency_graphs.LockedPythonDependency(pin, ((f"https://files.pythonhosted.org/{name}-1.2.3.tar.gz", "a" * 64, None),)),),
                 (),
                 self.root,
             )
@@ -2004,7 +2034,7 @@ class TestSourceWorkflows:
             with subtests.test(marker=marker), patch.object(python_promotion.platform, "python_version", return_value="3.16.2"):
                 entry = json.dumps(f"sample-pkg==1.2.3; {marker}")
                 manifest = f'[project]\nrequires-python = ">=3.15"\ndependencies = [{entry}]\n'
-                (support,) = python_promotion._declared_python_support(tomllib.loads(manifest), manifest, "sample-pkg")
+                (support,) = python_promotion._declared_python_support(tomllib.loads(manifest), "sample-pkg")
                 assert not support.contains("3.15.9")
                 assert support.contains("3.16.0rc1") == includes_prereleases
                 assert support.contains("3.16.0")
@@ -2520,6 +2550,29 @@ class TestSourceWorkflows:
                 parse_policy(data)
         assert load_policy(self.root) is None
 
+    def test_dependency_policy_replacements_preserve_project_and_source_ownership(self) -> None:
+        from dataclasses import replace
+
+        from research_repo_tools.dependency_build_policy import SourceBuildPolicy
+
+        project = DependencyProject("python")
+        registry = RegistryRelease("python", "sample-pkg", "1.0")
+        selection = dependency_policy.SourceSelection("main", project, registry)
+        entries = [selection]
+        policy = dependency_policy.DependencyPolicy((project,), entries)  # ty: ignore[invalid-argument-type]  Exercise a caller-owned list.
+        entries.clear()
+        assert policy.selections == (selection,)
+        with pytest.raises(ValueError, match="ecosystem must match"):
+            replace(selection, project=DependencyProject("cargo"))
+        with pytest.raises(ValueError, match="configured project"):
+            replace(policy, projects=(replace(project, directory="other"),))
+        with pytest.raises(ValueError, match="competing source"):
+            replace(policy, selections=(selection, replace(selection, name="second")))
+        with pytest.raises(ValueError, match="array"):
+            SourceBuildPolicy("abc", "build")  # ty: ignore[invalid-argument-type]  A string must never select three packages.
+        assert replace(policy, selections=()).projects == (project,)
+        assert policy.selections == (selection,)
+
     def test_native_standalone_cargo_helpers_bind_enclosing_owner(self, subtests) -> None:
         (self.root / "Cargo.toml").write_bytes(b'[package]\nname="main-crate"\nversion="1.2.3"\nedition="2024"\n')
         (self.root / "Cargo.lock").write_bytes(b'version=4\n[[package]]\nname="main-crate"\nversion="1.2.3"\n')
@@ -2913,7 +2966,7 @@ class TestSourceWorkflows:
         (cargo_home / "config.toml").write_bytes(
             (
                 '[net]\ngit-fetch-with-cli=true\n[source.crates-io]\nreplace-with="fixture"\n[source.fixture]\ndirectory='
-                + json.dumps(str(vendor.parent))
+                + string_literal(str(vendor.parent))
                 + "\n"
             ).encode()
         )

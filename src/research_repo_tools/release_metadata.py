@@ -17,9 +17,11 @@ from typing import Literal, cast
 
 from packaging.utils import canonicalize_name
 
+from research_repo_tools._diagnostics import CommandParser, workflow_diagnostic
 from research_repo_tools._parsed_values import is_string_mapping
 from research_repo_tools.archive_changelog import ParsedChangelog, parse_changelog
 from research_repo_tools.config import Config, ReleasePolicy, load
+from research_repo_tools.files import _workspace_matches
 from research_repo_tools.release_tags import SEMVER_PATTERN
 from research_repo_tools.toml_source import inherits_workspace, key_line
 
@@ -322,13 +324,7 @@ def _cargo_member_paths(root: Path, pattern: str) -> list[Path]:
     relative = Path(pattern)
     if relative.anchor:
         raise ReleaseCheckError(f"workspace member must use a relative path: {pattern}")
-    matches = [root]
-    for component in relative.parts:
-        if glob.has_magic(component):
-            matches = [path for parent in matches for path in parent.glob(component, case_sensitive=True)]
-        else:
-            matches = [parent / component for parent in matches]
-    return sorted(path for path in matches if path.exists(follow_symlinks=False))
+    return _workspace_matches(root, relative)
 
 
 def workspace_member_manifests(root: Path, *, checkout: Path | None = None) -> list[Path]:
@@ -849,7 +845,7 @@ def find_release_metadata_mismatches(root: Path, *, policy: ReleasePolicy | None
 
 def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
     """Parse command-line arguments."""
-    parser = argparse.ArgumentParser(
+    parser = CommandParser(
         prog="release-check",
         description="Check release metadata and active version references against the package manifest.",
         suggest_on_error=True,
@@ -866,12 +862,12 @@ def check(root: Path, *, policy: ReleasePolicy | None = None, previous_tag: str 
     try:
         result = check_release(root, policy=policy, previous_tag=previous_tag)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
-        print(f"Could not check release-version synchronization: {error}", file=sys.stderr)
+        print(f"Could not check release-version synchronization: {workflow_diagnostic(str(error))}", file=sys.stderr)
         return 1
     if result.problems:
         print("Release-version references are out of sync or release policy failed:", file=sys.stderr)
         for problem in result.problems:
-            print(f"  {problem}", file=sys.stderr)
+            print(f"  {workflow_diagnostic(str(problem))}", file=sys.stderr)
         return 1
     if not quiet:
         print(f"Release metadata is synchronized at {result.discovery.package.version}.")

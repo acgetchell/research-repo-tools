@@ -106,11 +106,13 @@ def check_output(output: Path, sources: list[Path], executables: list[Path], scr
 
 def _probe_record(output: str, context: str) -> dict[str, Any]:
     """Read the worker's trailing JSON record after any streamed validator output."""
-    lines = output.rstrip().splitlines()
-    if not lines:
+    from research_repo_tools.evidence import _load_json
+
+    output = output.rstrip(" \t\r\n")
+    if not output:
         raise ValueError(f"{context} returned no result")
     try:
-        record = json.loads(lines[-1])
+        record = _load_json(output.rsplit("\n", 1)[-1].encode("utf-8"), context)
     except ValueError as error:
         raise ValueError(f"{context} returned invalid JSON") from error
     if not isinstance(record, dict):
@@ -132,7 +134,12 @@ def worker(mode: str, root: Path, inventory: Path) -> None:
 
     from research_repo_tools import config, python_checks, selection
 
-    names = tuple(json.loads(inventory.read_text(encoding="utf-8")))
+    raw = json.loads(inventory.read_text(encoding="utf-8"))
+    if not isinstance(raw, list) or not raw or any(not isinstance(name, str) or not name or "\0" in name for name in raw):
+        raise ValueError("benchmark file inventory must be a nonempty array of paths")
+    names = tuple(raw)
+    if len(set(names)) != len(names):
+        raise ValueError("benchmark file inventory must contain distinct paths")
     payload = b"".join(os.fsencode(name) + b"\0" for name in names)
     resolutions = 0
     invocations = 0
@@ -283,11 +290,15 @@ def main() -> None:
                 if args.jit_pair and (info.get("jit_available") is not True or info.get("jit_enabled") is not (variant == "on")):
                     parser.error("JIT comparison requires the same capable build to honor PYTHON_JIT=0/1")
             first_probe = next(iter(metadata.values()))
+            if any(info["tools"] != first_probe["tools"] or info["tool_paths"] != first_probe["tool_paths"] for info in metadata.values()):
+                raise ValueError(f"{python}: tool versions or paths differ between JIT modes")
             native_tools = {}
             for name in ("ruff", "ty"):
                 path = first_probe["tool_paths"][name]
                 if path is None:
                     raise ValueError(f"{python}: native {name} is missing from the measurement PATH")
+                if not Path(path).is_absolute():
+                    raise ValueError(f"{python}: native {name} probe returned a relative executable path: {path!r}")
                 if args.output is not None and args.output.exists() and args.output.samefile(path):
                     raise ValueError(f"measurement output overlaps the native {name} executable")
                 result = execute([path, "--version"], env=tools_env, label=f"native {name} probe for {python}")

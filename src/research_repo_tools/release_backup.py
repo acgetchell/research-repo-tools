@@ -4,7 +4,7 @@ import hashlib
 import ntpath
 import os
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, MutableMapping
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -162,7 +162,7 @@ def accept_distribution_evidence(root: Path, *, require_saved: bool = False) -> 
 
 
 def accept_native_evidence(
-    settings: Config, configuration: Path | None = None, *, require_saved: bool = False, collect_files: dict[str, bytes] | None = None
+    settings: Config, configuration: Path | None = None, *, require_saved: bool = False, collect_files: MutableMapping[str, bytes] | None = None
 ) -> tuple[Path, bytes]:
     """Accept or revalidate a consumer's signed native selection on the exact clean checkout."""
     from research_repo_tools._dependency_observation import DependencyOperation

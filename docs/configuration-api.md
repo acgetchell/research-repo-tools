@@ -72,6 +72,13 @@ failures use the shared rollback/recovery contract. The YAML/update modules are
 implementation details; use the CLI or `cli.main`. Updating pins does not change
 the selected-actions policy; exact-SHA approvals require deliberate review.
 
+With repeated `--candidate ACTION@TAG[=SHA]` options, `actions update` previews
+the named exact releases and prints a unified diff and plan ID. A reviewed
+group advances together, including its explicit targets and release record.
+Apply with the same candidates and `--apply-plan ID`. The updater verifies
+the exact tags and input files again before local publication.
+See the [coupled proposal example](UPDATING_DEPENDENCIES.md#preparing-a-coupled-dependabot-proposal).
+
 `deps update-python` advances only exact direct main-project `dev` pins.
 Candidates preserve supported uv source/index, override, constraint and build
 policy, with each current managed version as a minimum. Unsupported source or
@@ -147,7 +154,10 @@ module is private; use the CLI or `cli.main`.
 
 Commands return zero on success. Validation failures and handled operational
 errors return nonzero; argument errors return `2`. Help and version output are
-successful exits. Diagnostics use stderr, while reports and generated content
+successful exits. Use `.` to select the current directory explicitly.
+Parser errors and handled exceptions at the shared CLI boundary redact recognized
+GitHub tokens and URL credentials, query strings, and fragments.
+Diagnostics use stderr, while reports and generated content
 use stdout. Human-readable diagnostics and progress messages are not a structured
 machine API. Template output and extracted release notes are intended for reuse.
 Notebook inspection additionally supports a [versioned JSON inventory](notebooks-api.md#notebook-inspection-schema).

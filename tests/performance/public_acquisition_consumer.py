@@ -31,6 +31,7 @@ from research_repo_tools.release_discovery import PublishedRelease
 from research_repo_tools.release_pairs import ReleasePair
 from research_repo_tools.run_reports import load_latest_run
 from research_repo_tools.source_exports import capture_source, export_source
+from research_repo_tools.toml_source import string_literal
 from tests.fixtures import snapshot
 from tests.fixtures.suite_acquisition import git_model
 
@@ -73,7 +74,7 @@ def fixture(root: Path, marker: str, *, disjoint: bool = False) -> None:
 
 
 def declaration(root: Path, *, disjoint: bool = False, harness_mode: str = "independent") -> CompleteMeasurementPlan:
-    python = json.dumps(sys.executable)
+    python = string_literal(sys.executable)
     lines = [
         "schema=4",
         f'harness-mode="{harness_mode}"',
@@ -187,7 +188,7 @@ class TestAcquisitionConsumer:
             with pytest.raises(ValueError):
                 validate_run_evidence(replace(evidence, payload=json.dumps(altered).encode()))
 
-    def test_export_installed_cli_to_offline_document_with_read_only_git_model(self, subtests) -> None:
+    def test_export_installed_cli_to_offline_document_with_read_only_git_model(self, subtests, capsys) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
             fixture(root, "baseline")
@@ -215,7 +216,9 @@ class TestAcquisitionConsumer:
                 assert (
                     main([*args, "measure", "measurement.toml", "v1.1.0", "v1.0.0", "--payload", "target/run.json", "--manifest", "target/evidence.json"]) == 0
                 )
-            retained = parse_evidence((root / "target/run.json").read_bytes(), (root / "target/evidence.json").read_bytes())
+            prior_pair = ((root / "target/run.json").read_bytes(), (root / "target/evidence.json").read_bytes())
+            retained = parse_evidence(*prior_pair)
+            capsys.readouterr()
             for name in ("measurement.toml", "marker", "bench.py", "cases.json", "bench-new"):
                 path = root / name
                 original = path.read_bytes() if path.exists() else None
@@ -231,9 +234,14 @@ class TestAcquisitionConsumer:
                     patch("research_repo_tools.performance_acquisition.measure_pair", return_value=retained),
                     patch("research_repo_tools.files._stage_writes", side_effect=stage_then_change),
                 ):
-                    assert main([*args, "measure", "measurement.toml", "v1.1.0", "v1.0.0", "--payload", "new/run.json", "--manifest", "new/evidence.json"]) != 0
+                    command = [*args, "measure", "measurement.toml", "v1.1.0", "v1.0.0", "--payload", "new/run.json", "--manifest", "new/evidence.json"]
+                    assert main([*command, "--progress", "none"]) == 1
+                    streams = capsys.readouterr()
+                    reason = "measurement declaration changed" if name == "measurement.toml" else "declared measurement inputs changed"
+                    assert streams.out == "" and reason in streams.err
+                    assert path.read_bytes() == b"changed input"
                     assert not (root / "new").exists()
-                    assert (root / "target/run.json").read_bytes() == retained.payload
+                    assert ((root / "target/run.json").read_bytes(), (root / "target/evidence.json").read_bytes()) == prior_pair
                 if original is None:
                     path.unlink()
                 else:

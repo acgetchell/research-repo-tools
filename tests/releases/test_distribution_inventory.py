@@ -26,6 +26,12 @@ def install_checker():
     return load_script(ROOT / "scripts/check_install.py")
 
 
+def test_install_manifest_preserves_native_path_characters(install_checker):
+    paths = [r"C:\Research 📈\wheel file.whl", 'quoted "name"\twith DEL\x7f']
+    manifest = f"artifact = {install_checker.string_literal(paths[0])}\ninputs = {install_checker.string_array(paths)}\n"
+    assert tomllib.loads(manifest) == {"artifact": paths[0], "inputs": paths}
+
+
 def collected_selections(pytester: pytest.Pytester, suite: str) -> set[str]:
     """Return the top-level selectors for tests pytest actually collected."""
     module = pytester.getmodulecol(ROOT / "tests" / suite, configargs=["--disable-plugin-autoload", "-p", "no:cacheprovider"])
@@ -55,6 +61,7 @@ def test_installed_acquisition_selections_cover_each_test_once(install_checker, 
     ("entry", "effect", "diagnostic"),
     [
         ("__init__", "pass", None),
+        ("omitted", None, "installed distribution is missing modules: ['omitted.py']"),
         ("__init__", "from pathlib import Path; Path('generated').touch()", "imports changed consumer files"),
         ("handler", "from pathlib import Path; Path('README.md').write_bytes(b'replaced')", "imports changed consumer files"),
         (
@@ -64,17 +71,31 @@ def test_installed_acquisition_selections_cover_each_test_once(install_checker, 
         ),
     ],
 )
-def test_install_import_probe_detects_side_effects_in_a_real_child(tmp_path: Path, install_checker, entry, effect, diagnostic) -> None:
-    """Exercise the smoke test itself with inert package imports and no external network."""
+def test_install_import_probe_checks_module_inventory_and_side_effects(tmp_path: Path, install_checker, entry, effect, diagnostic) -> None:
     site = tmp_path / "candidate site"
     package = site / "research_repo_tools"
     package.mkdir(parents=True)
     (package / "__init__.py").touch()
-    (package / f"{entry}.py").write_text(effect, encoding="utf-8", newline="\n")
+    source = tmp_path / "src/research_repo_tools"
+    source.mkdir(parents=True)
+    (source / "__init__.py").touch()
+    (source / f"{entry}.py").touch()
+    if effect is not None:
+        (package / f"{entry}.py").write_text(effect, encoding="utf-8", newline="\n")
     consumer = tmp_path / "consumer"
     consumer.mkdir()
     result = subprocess.run(
-        [sys.executable, "-I", "-B", "-X", "utf8", "-c", "import sys; sys.path.insert(0, sys.argv[1])\n" + install_checker.IMPORT_SMOKE, str(site)],
+        [
+            sys.executable,
+            "-I",
+            "-B",
+            "-X",
+            "utf8",
+            "-c",
+            "import sys; sys.path.insert(0, sys.argv[2])\n" + install_checker.IMPORT_SMOKE,
+            str(tmp_path),
+            str(site),
+        ],
         cwd=consumer,
         capture_output=True,
         encoding="utf-8",

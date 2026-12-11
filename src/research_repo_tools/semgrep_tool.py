@@ -18,6 +18,7 @@ from packaging.utils import canonicalize_name
 from packaging.version import Version
 
 from research_repo_tools import python_baseline, python_locks, release_credentials
+from research_repo_tools._toml_strings import string_array
 from research_repo_tools.config import Config
 from research_repo_tools.process import ExecutableNotFoundError, resolve_executable, run_command_bytes, run_command_live
 from research_repo_tools.toml_source import set_value, uv_settings
@@ -135,7 +136,7 @@ def adopt_manifest(text: str) -> str:
             if canonicalize_name(item.name) == canonicalize_name(required.name) and item != required:
                 raise ValueError(f"{raw} conflicts with the shared Semgrep override {required}; reconcile before adoption")
     missing = [str(item) for item in wanted if item not in [Requirement(raw) for raw in existing]]
-    return set_value(text, "tool.uv", "override-dependencies", json.dumps([*existing, *missing])) if missing else text
+    return set_value(text, "tool.uv", "override-dependencies", string_array([*existing, *missing])) if missing else text
 
 
 def _check_lock(root: Path, interpreter: Path, selected: Version, markers: dict[str, str], env: dict[str, str], uv: str | Path) -> None:

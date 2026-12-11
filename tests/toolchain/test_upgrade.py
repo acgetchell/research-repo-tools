@@ -170,7 +170,7 @@ def test_registry_rejects_yanked_and_prerelease_versions_and_uses_semver_order(m
         requests.append((request.full_url, timeout))
         return io.BytesIO(payload)
 
-    monkeypatch.setattr(upgrade.urllib.request, "urlopen", fetch)
+    monkeypatch.setattr(upgrade, "open_https", fetch)
     assert upgrade.latest_stable("git-cliff") == "2.10.0+build.1"
     assert requests == [("https://index.crates.io/gi/t-/git-cliff", 30)]
 
@@ -203,7 +203,7 @@ def test_additional_catalog_tools_resolve_verify_and_publish(consumer, monkeypat
     ],
 )
 def test_registry_malformed_entries_fail(entry, monkeypatch):
-    monkeypatch.setattr(upgrade.urllib.request, "urlopen", lambda *args, **kwargs: io.BytesIO(json.dumps(entry).encode()))
+    monkeypatch.setattr(upgrade, "open_https", lambda *args, **kwargs: io.BytesIO(json.dumps(entry).encode()))
     with pytest.raises(ValueError, match="malformed registry"):
         upgrade.latest_stable("git-cliff")
 
@@ -218,17 +218,22 @@ def test_dotted_keys_preserve_comments_and_other_values(consumer, monkeypatch):
     assert tomllib.loads(consumer.read_text())["tool"]["uv"]["required-version"] == "==0.12.16"
 
 
-def test_pyproject_symlink_keeps_schema_and_target(consumer, monkeypatch):
+@pytest.mark.parametrize("relative", [False, True], ids=["absolute", "relative"])
+def test_pyproject_symlink_keeps_schema_and_target(consumer, monkeypatch, relative):
     target = consumer.with_name("manifest.toml")
     consumer.rename(target)
     try:
-        consumer.symlink_to(target)
+        consumer.symlink_to(target.name if relative else target)
     except OSError as error:
         if getattr(error, "winerror", None) == 1314:
             pytest.skip(f"native symlink privilege unavailable: {error}")
         raise
+    original_link = consumer.readlink()
+    assert consumer.samefile(target)
+    original = target.read_bytes()
     monkeypatch.setattr(toolchain.Runtime, "sync", lambda _: None)
     upgrade.upgrade(config.load(root=consumer.parent))
     assert consumer.is_symlink()
     assert config.load(root=consumer.parent).toolchain.cargo["git-cliff"] == "2.15.0"
-    assert consumer.read_bytes() == target.read_bytes()
+    assert consumer.readlink() == original_link and consumer.samefile(target)
+    assert target.read_bytes() == original.replace(b"0.9.100", b"0.9.101").replace(b"2.14.1", b"2.15.0")

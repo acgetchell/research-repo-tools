@@ -69,16 +69,16 @@ def test_tooling_group_is_a_retained_constraint_not_an_upgrade_target(name, incl
 
 
 @pytest.mark.parametrize(
-    "groups",
+    ("groups", "error", "diagnostic"),
     [
-        'dev=[{include-group="absent"}]',
-        'dev=[{include-group="tools"}]\ntools=[{include-group="dev"}]',
-        'dev=[{include-group="tools", extra=true}]\ntools=[]',
+        ('dev=[{include-group="absent"}]', TypeError, "dependency-groups.absent must be an array"),
+        ('dev=[{include-group="tools"}]\ntools=[{include-group="dev"}]', ValueError, "dependency group cycle: dev -> tools -> dev"),
+        ('dev=[{include-group="tools", extra=true}]\ntools=[]', TypeError, "dependency-groups.dev entries must be requirements or include-group tables"),
     ],
 )
-def test_invalid_dependency_group_includes_rejected(groups):
+def test_invalid_dependency_group_includes_rejected(groups, error, diagnostic):
     text = '[project]\nrequires-python=">=3.15"\n[dependency-groups]\n' + groups
-    with pytest.raises((ValueError, TypeError)):
+    with pytest.raises(error, match=diagnostic):
         update_python_dev_pins.parse_project(text)
 
 
@@ -460,12 +460,15 @@ def test_symlinked_lock_is_rejected_before_resolution(tmp_path: Path, monkeypatc
             pytest.skip("symlink creation is unavailable on this runner")
         raise
     original = manifest.read_bytes()
+    original_link = lock.readlink()
+    assert lock.samefile(retained)
     monkeypatch.setattr(update_python_dev_pins, "run_safe_command", lambda *_args, **_kwargs: pytest.fail("uv ran before rejecting a symlink"))
     with pytest.raises(ValueError, match="symbolic link"):
         update_python_dev_pins.update_dev_pins(manifest)
     assert manifest.read_bytes() == original
     assert retained.read_bytes() == b"must not change\n"
     assert lock.is_symlink()
+    assert lock.readlink() == original_link and lock.samefile(retained)
 
 
 def test_update_dev_pins_resolves_then_applies_one_transaction(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

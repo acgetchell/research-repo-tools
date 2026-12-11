@@ -123,8 +123,8 @@ def test_pypi_requires_both_distributions_and_exact_identity(monkeypatch):
 
 
 def test_wait_retries_only_absence_and_stops_at_bound(monkeypatch):
-    visible = registry.RegistryVersion("crates-io", "sample", "1.2.3", True, "c" * 64)
-    absent = registry.RegistryVersion("crates-io", "sample", "1.2.3", False)
+    visible = registry.RegistryVersion(package="sample", version="1.2.3", status=registry.PublishedCrate("c" * 64))
+    absent = registry.RegistryVersion(package="sample", version="1.2.3", status=registry.AbsentVersion("crates-io"))
     values = iter([absent, absent, visible])
     monkeypatch.setattr(registry, "lookup_version", lambda *args: next(values))
     waits = []

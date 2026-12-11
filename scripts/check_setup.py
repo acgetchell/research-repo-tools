@@ -11,12 +11,16 @@ import stat
 import subprocess
 import sys
 import tomllib
-from collections.abc import Callable, Generator
+from collections import ChainMap
+from collections.abc import Callable, Generator, Mapping, MutableMapping
 from contextlib import contextmanager
 from pathlib import Path
 
 from research_repo_tools import release_credentials
 from research_repo_tools._console import console_text
+from research_repo_tools.evidence import _load_json
+from research_repo_tools.security import _gitleaks_records, _sarif
+from research_repo_tools.toml_source import string_literal
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -51,15 +55,15 @@ def native_workspace() -> Generator[Path]:
         shutil.rmtree(directory, onexc=_remove_readonly)
 
 
-def check_uv_tool_owner(consumer: Path, uv: str, cli: str, python: Path, version: str, env: dict[str, str]) -> None:
+def check_uv_tool_owner(consumer: Path, uv: str, cli: str, python: Path, version: str, env: MutableMapping[str, str]) -> None:
     """Exercise real uv-tool receipt binding, stale-pin launch, and repeat updates."""
     root = consumer / "uv owner probe"
     root.mkdir()
-    selected = {**env, "UV_TOOL_DIR": str(root / "tools"), "UV_TOOL_BIN_DIR": str(root / "bin")}
+    selected = ChainMap({"UV_TOOL_DIR": str(root / "tools"), "UV_TOOL_BIN_DIR": str(root / "bin")}, env)
     run([uv, "tool", "install", f"uv=={version}", "--python", str(python), "--no-config"], cwd=root, env=selected)
     executable = binary(root / "bin", "uv")
     manifest = root / "pyproject.toml"
-    original = (f'[tool.uv]\nrequired-version="==0.12.10" # stale\n[tool.research-repo-tools.deps]\nuv={json.dumps(str(executable))}\n').encode()
+    original = (f'[tool.uv]\nrequired-version="==0.12.10" # stale\n[tool.research-repo-tools.deps]\nuv={string_literal(str(executable))}\n').encode()
     manifest.write_bytes(original)
     receipt = root / "tools" / "uv" / "uv-receipt.toml"
     constraints = tomllib.loads(receipt.read_text(encoding="utf-8"))["tool"]
@@ -104,12 +108,13 @@ def isolated_environment(directory: Path) -> dict[str, str]:
     return env
 
 
-def release_environment(env: dict[str, str]) -> dict[str, str]:
+def release_environment(env: MutableMapping[str, str]) -> Mapping[str, str]:
     """Give only installed-package release operations the parent lookup tokens."""
-    return {**env, **{name: value for name in release_credentials.VARIABLES if (value := os.environ.get(name, ""))}}
+    tokens = {name: value for name in release_credentials.VARIABLES if (value := os.environ.get(name, ""))}
+    return ChainMap(tokens, env)
 
 
-def run(command: list[str], *, cwd: Path, env: dict[str, str], expected: int = 0, input: str | None = None) -> str:
+def run(command: list[str], *, cwd: Path, env: Mapping[str, str], expected: int = 0, input: str | None = None) -> str:
     """Print the probe's captured stdout and stderr, check its exit status, and return stdout."""
     label = release_credentials.redact(str(command), env)
     print(console_text(f"Running: {label}", sys.stdout), flush=True)
@@ -142,7 +147,7 @@ def shell_state() -> dict[str, bytes | str | None]:
     return {path.name: path.read_bytes() if path.exists() else None for path in paths}
 
 
-def verify_shell(consumer: Path, env: dict[str, str], expected_just: str) -> dict[str, str]:
+def verify_shell(consumer: Path, env: MutableMapping[str, str], expected_just: str) -> ChainMap[str, str]:
     """Verify Just in a fresh shell and return an environment that selects the same executable."""
     user_bin = Path(env["UV_TOOL_BIN_DIR"])
     if os.name == "nt":
@@ -162,10 +167,10 @@ def verify_shell(consumer: Path, env: dict[str, str], expected_just: str) -> dic
     output = run(command, cwd=consumer, env=env).strip().splitlines()
     assert len(output) >= 2 and Path(output[-2]) == binary(user_bin, "just") and output[-1] == f"just {expected_just}", output
     # Use the now-verified user command for subsequent checks and repeat setup.
-    return {**env, "PATH": str(user_bin) + os.pathsep + env["PATH"]}
+    return ChainMap({"PATH": str(user_bin) + os.pathsep + env["PATH"]}, env)
 
 
-def check_cargo_update(consumer: Path, cli: str, just: str, env: dict[str, str]) -> None:
+def check_cargo_update(consumer: Path, cli: str, just: str, env: Mapping[str, str]) -> None:
     """Exercise Cargo update recipes against a temporary native consumer."""
     manifest = consumer / "Cargo.toml"
     manifest.write_text(
@@ -194,7 +199,7 @@ def check_cargo_update(consumer: Path, cli: str, just: str, env: dict[str, str])
     run([*cargo, "check", "--locked"], cwd=consumer, env=env)
 
 
-def check_clippy_sarif(consumer: Path, cli: str, env: dict[str, str]) -> None:
+def check_clippy_sarif(consumer: Path, cli: str, env: Mapping[str, str]) -> None:
     """Exercise the real converters, including failed input, through managed run."""
     source = consumer / "diagnostic.rs"
     source.write_text("fn main() { let unused = 1; }\n", encoding="utf-8", newline="\n")
@@ -251,7 +256,7 @@ def check_clippy_sarif(consumer: Path, cli: str, env: dict[str, str]) -> None:
     run([*prefix, "sarif-fmt"], cwd=consumer, env=env, input="not SARIF", expected=1)
 
 
-def check_security_binaries(consumer: Path, cli: str, env: dict[str, str]) -> None:
+def check_security_binaries(consumer: Path, cli: str, env: Mapping[str, str]) -> None:
     """Run real scanners against portable synthetic inputs, with no Git mutation."""
     prefix = [cli, "toolchain", "run", "--"]
     rules = consumer / "synthetic-gitleaks.toml"
@@ -282,7 +287,12 @@ def check_security_binaries(consumer: Path, cli: str, env: dict[str, str]) -> No
         )
         payload = report.read_bytes()
         assert b"synthetic-fixture-value-123456" not in payload, "native scanner failed to redact synthetic secret"
-        assert json.loads(payload), "native scanner did not report the synthetic finding"
+        findings = _load_json(payload, f"Gitleaks {fmt}")
+        if fmt == "json":
+            rules_found = [finding.rule for _, finding in _gitleaks_records(findings, "working")]
+        else:
+            rules_found = [result.get("ruleId") for result in _sarif(findings)]
+        assert rules_found == ["fixture"], f"Gitleaks {fmt} did not report exactly the synthetic finding"
     assert "2.6.0" in run([*prefix, "osv-scanner", "--version"], cwd=consumer, env=env)
     # Parse an empty supported lockfile locally; OSV's documented no-packages
     # status verifies argument parsing without making advisories a setup gate.
@@ -295,6 +305,20 @@ def check_security_binaries(consumer: Path, cli: str, env: dict[str, str]) -> No
         env=env,
         expected=128,
     )
+
+
+def _installed_paths(statuses: object) -> dict[str, Path]:
+    """Require one successful status and executable path per reported tool."""
+    if not isinstance(statuses, list) or not statuses:
+        raise ValueError("toolchain check must report installed tools")
+    paths = {}
+    for entry in statuses:
+        match entry:
+            case {"name": str(name), "ok": True, "path": str(path)} if name and path and name not in paths:
+                paths[name] = Path(path)
+            case _:
+                raise ValueError("toolchain check returned a failed, duplicate, or malformed status")
+    return paths
 
 
 def check(dist: Path) -> None:
@@ -326,7 +350,7 @@ def check(dist: Path) -> None:
             '[project]\nname="native-setup-consumer"\nversion="0.1.0"\nrequires-python=">=3.15,<3.16"\n'
             f'[dependency-groups]\ntooling=["research-repo-tools=={version}"]\ndev=[{{include-group="tooling"}}, "{dev_pin}"]\n'
             f'[tool.uv]\npackage=false\ndefault-groups=[]\nrequired-version="{uv_version}"\n'
-            f"[tool.uv.sources]\nresearch-repo-tools={{path={json.dumps(str(wheel.resolve()))}}}\n"
+            f"[tool.uv.sources]\nresearch-repo-tools={{path={string_literal(str(wheel.resolve()))}}}\n"
             '[tool.research-repo-tools.toolchain.cargo]\ncargo-deny="0.20.2"\ncargo-edit="0.13.13"\nclippy-sarif="0.8.0"\n'
             f'git-cliff="{generator_version}"\nsarif-fmt="0.8.0"\n'
             '[tool.research-repo-tools.toolchain.binaries]\ndprint="0.60.1"\ngitleaks="8.30.1"\nosv-scanner="2.6.0"\nrumdl="0.2.78"\n',
@@ -357,9 +381,13 @@ def check(dist: Path) -> None:
         configured = shell_state()
         active = verify_shell(consumer, env, just_version)
         cli = str(binary(scripts, "research-repo-tools"))
-        statuses = json.loads(run([cli, "toolchain", "check", "--json"], cwd=consumer, env=active))
-        assert statuses and all(status["ok"] for status in statuses), statuses
-        selected = {status["name"]: Path(status["path"]) for status in statuses}
+
+        def tool_statuses() -> object:
+            output = run([cli, "toolchain", "check", "--json"], cwd=consumer, env=active)
+            return _load_json(output.encode("utf-8"), "toolchain check")
+
+        statuses = tool_statuses()
+        selected = _installed_paths(statuses)
         assert selected["just"] == binary(Path(env["UV_TOOL_BIN_DIR"]), "just")
         assert selected["Python"] == binary(scripts, "python")
         # A system installation must never satisfy the managed Rust/Cargo pins.
@@ -411,7 +439,7 @@ def check(dist: Path) -> None:
         assert installed == {path: (path.stat().st_ino, path.stat().st_size, path.stat().st_mtime_ns) for path in installed}, "repeat setup replaced tools"
         assert declarations == {name: (consumer / name).read_bytes() for name in declarations}, "setup changed declarations or lockfile"
         assert shell_state() == configured, "repeat setup changed shell configuration"
-        assert json.loads(run([cli, "toolchain", "check", "--json"], cwd=consumer, env=active)) == statuses
+        assert tool_statuses() == statuses
         verify_shell(consumer, env, just_version)
         check_uv_tool_owner(consumer, uv, cli, selected["Python"], uv_version.removeprefix("=="), active)
         assert shell_state() == configured, "uv owner updates changed shell configuration"
@@ -434,7 +462,7 @@ def check(dist: Path) -> None:
         )
         assert cargo_pins["git-cliff"] in run([cli, "toolchain", "run", "--", "git-cliff", "--version"], cwd=consumer, env=active)
         check_clippy_sarif(consumer, cli, active)
-        assert all(status["ok"] for status in json.loads(run([cli, "toolchain", "check", "--json"], cwd=consumer, env=active)))
+        assert _installed_paths(tool_statuses()).keys() == selected.keys(), "upgrade changed the checked tool inventory"
         for name in (".python-version", "rust-toolchain.toml", "uv.lock"):
             assert (consumer / name).read_bytes() == declarations[name]
         assert all(path.exists() for path in selected.values()), "upgrade removed old versioned tools"
@@ -447,7 +475,7 @@ def check(dist: Path) -> None:
         assert obsolete.is_dir(), "preview removed an installation"
         run([just, "clean", "--apply"], cwd=consumer, env=active)
         assert not obsolete.exists(), "cleanup retained an obsolete installation"
-        assert all(status["ok"] for status in json.loads(run([cli, "toolchain", "check", "--json"], cwd=consumer, env=active)))
+        assert _installed_paths(tool_statuses()).keys() == selected.keys(), "cleanup changed the checked tool inventory"
         print("PASS: native setup, managed execution, upgrade and cleanup, Cargo update, Rust compilation, user Just, and repeat setup", flush=True)
 
 

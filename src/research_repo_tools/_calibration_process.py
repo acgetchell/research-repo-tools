@@ -8,10 +8,16 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Mapping
 from pathlib import Path
 
 
-def capture(root: Path, command: tuple[str, ...], env: dict[str, str], timeout: float) -> bytes:
+def capture(root: Path, command: tuple[str, ...], env: Mapping[str, str], timeout: float) -> bytes:
+    """Run the workload in its own process group or Windows job and return stdout bytes.
+
+    Resolve the executable relative to root using env. A nonzero exit carries
+    captured stdout and stderr in CalledProcessError. The timeout is in seconds.
+    """
     from research_repo_tools.process import resolve_executable
 
     argv = [str(resolve_executable(command[0], cwd=root, env=env)), *command[1:]]

@@ -92,7 +92,7 @@ class TestRawLines:
         (self.root / ".gitignore").write_bytes(b"ignored.md\n")
         (self.root / "ignored.md").write_bytes(b"long long long")
         before = subprocess.check_output(["git", "ls-files", "--stage", "-z"], cwd=self.root, timeout=30)
-        result = check_lines(self.root, limit=4, include=("*.md",), exclude=("history.md",))
+        result = check_lines(self.root, limit=4, include=iter(["*.md"]), exclude=iter(["history.md"]))
         assert result.files == 2
         assert [item.path for item in result.violations] == ["new café.md", self.source.name]
         assert subprocess.check_output(["git", "ls-files", "--stage", "-z"], cwd=self.root, timeout=30) == before

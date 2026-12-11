@@ -1,6 +1,7 @@
 """Run the installed calibration contracts in the source suite."""
 
 import json
+from dataclasses import replace
 from unittest.mock import call, patch
 
 import pytest
@@ -68,7 +69,7 @@ def test_cargo_rejects_ambiguous_or_external_artifacts(tmp_path, invalid):
     outside = tmp_path / "foreign-bench"
     outside.touch()
     reported = [executable, executable] if invalid == "duplicate" else [outside]
-    metadata = {"workspace_members": ["fixture-id"], "packages": [{"name": "fixture", "id": "fixture-id"}]}
+    metadata = {"version": 1, "workspace_members": ["fixture-id"], "packages": [{"name": "fixture", "id": "fixture-id"}]}
     message = {"reason": "compiler-artifact", "package_id": "fixture-id", "target": {"kind": ["bench"], "name": "control"}}
     artifacts = b"\n".join(json.dumps({**message, "executable": str(path)}).encode() for path in reported)
     cargo = Cargo.parse(
@@ -88,3 +89,24 @@ def test_cargo_rejects_ambiguous_or_external_artifacts(tmp_path, invalid):
     command = capture.call_args.args[1]
     assert command[command.index("--target") + 1] == cargo.triple
     assert "--no-default-features" in command
+
+
+def test_cargo_validates_the_complete_workspace_and_both_arms_before_building(tmp_path):
+    cargo = Cargo.parse({"targets": {"case": {"package": "fixture", "bench": "control"}}, "baseline": {}, "slowdown": {}})
+    metadata = {"version": 1, "workspace_members": ["one", "two"], "packages": [{"name": "fixture", "id": "one"}, {"name": "fixture", "id": "two"}]}
+    with (
+        patch("research_repo_tools.calibration_cargo.resolve_executable", return_value=tmp_path / "rustc"),
+        patch("research_repo_tools.calibration_cargo.capture", return_value=json.dumps(metadata).encode()) as capture,
+    ):
+        with pytest.raises(ValueError, match="duplicate Cargo workspace package name"):
+            cargo.build(tmp_path, tmp_path / "build", {}, {"case"})
+        assert [c.args[1][1] for c in capture.call_args_list] == ["metadata"]
+        capture.reset_mock()
+        arms = dict(cargo.arms)
+        arms["slowdown"] = replace(arms["slowdown"], env={"CARGO_TARGET_DIR": "other"})
+        invalid = replace(cargo, arms=arms)
+        arms.clear()
+        with pytest.raises(ValueError, match="isolated storage"):
+            invalid.build(tmp_path, tmp_path / "build", {}, {"case"})
+        capture.assert_not_called()
+        assert not (tmp_path / "build").exists()

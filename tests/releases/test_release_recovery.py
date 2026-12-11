@@ -135,6 +135,7 @@ def test_adopting_existing_local_tag_requires_its_saved_evidence(tmp_path, monke
     monkeypatch.setattr(recovery.config, "load", lambda **_: settings)
     monkeypatch.setattr(recovery.release_assets, "require_release_checkout", lambda *_: None)
     observations = {
+        ("rev-parse", f"{old}^{{commit}}"): "d" * 40,
         ("rev-parse", "HEAD"): head,
         ("rev-parse", REF): new,
         ("cat-file", "-t", new): "tag",
@@ -165,6 +166,45 @@ def test_adopting_existing_local_tag_requires_its_saved_evidence(tmp_path, monke
     accepted = True
     assert new in recovery.recover(tmp_path, "tag", TAG)
     assert json.loads(plan.read_bytes()) == {"tag": TAG, "repository": recovery.REPOSITORY, "old": old, "new": new, "commit": head}
+
+
+@pytest.mark.parametrize("damage", ["duplicate", "wrong commit", "missing draft id"])
+def test_invalid_original_record_leaves_tag_and_plan_untouched(candidate, damage):
+    recovery, root, bare, old, state = candidate
+    recovery.recover(root, "record", TAG)
+    directory = recovery._handoff_directory(root, TAG)
+    record_path = directory / old / "original.json"
+    record = json.loads(record_path.read_bytes())
+    if damage == "duplicate":
+        data = b'{"commit":"ignored",' + record_path.read_bytes()[1:]
+    else:
+        if damage == "wrong commit":
+            record["commit"] = "e" * 40
+        else:
+            del record["draft"]["id"]
+        data = json.dumps(record).encode()
+    record_path.write_bytes(data)
+    state["draft"] = False
+    git(root, "commit", "--allow-empty", "-m", "fix: corrective release")
+    with pytest.raises(ValueError, match="duplicate|original recovery record"):
+        recovery.recover(root, "tag", TAG)
+    assert git(root, "rev-parse", REF) == git(bare, "rev-parse", REF) == old
+    assert not (directory / git(root, "rev-parse", "HEAD") / "replacement.json").exists()
+
+
+def test_unknown_recovery_step_stops_before_accessing_release(candidate, monkeypatch):
+    recovery, root, *_ = candidate
+    monkeypatch.setattr(recovery, "api", lambda *_: pytest.fail("contacted GitHub for unknown step"))
+    with pytest.raises(ValueError, match="unknown recovery"):
+        recovery.recover(root, "unexpected", TAG)
+
+
+def test_invalid_workflow_response_cannot_confirm_freeze(candidate, monkeypatch):
+    recovery, root, bare, old, _ = candidate
+    monkeypatch.setattr(recovery, "api", lambda *_: [])
+    with pytest.raises(ValueError, match="freeze publication"):
+        recovery.recover(root, "record", TAG)
+    assert git(root, "rev-parse", REF) == git(bare, "rev-parse", REF) == old
 
 
 @pytest.mark.skipif(shutil.which("git-cliff") is None, reason="requires the native changelog generator")

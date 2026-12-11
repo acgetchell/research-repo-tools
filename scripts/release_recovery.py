@@ -16,10 +16,12 @@ from research_repo_tools._console import console_text, write_stdout
 from research_repo_tools._diagnostics import format_exception_diagnostics
 from research_repo_tools._git_checkout import READ_ONLY_OPTIONS, git_context
 from research_repo_tools.files import _publish_new_file
-from research_repo_tools.process import run_command_bytes
+from research_repo_tools.process import ExecutableNotFoundError, run_command_bytes
 from research_repo_tools.registry import lookup_version
 from research_repo_tools.release_backup import require_tag_evidence
 from research_repo_tools.release_validation import REPOSITORY, api, redact_release_diagnostic
+
+_ACTIONS = ("record", "notes", "tag", "push")
 
 
 def _git(root: Path, *args: str) -> str:
@@ -36,7 +38,8 @@ def _remote_tag(ref: str) -> str:
 
 
 def _require_freeze(tag: str) -> None:
-    if api("actions/workflows/publish.yml").get("state") != "disabled_manually":
+    workflow = api("actions/workflows/publish.yml")
+    if not isinstance(workflow, dict) or workflow.get("state") != "disabled_manually":
         raise ValueError("freeze publication before replacing the candidate: publish.yml must be disabled")
     if lookup_version("pypi", "research-repo-tools", tag.removeprefix("v")).present:
         raise ValueError(f"{tag} is published on PyPI; choose a new version")
@@ -73,7 +76,7 @@ def _save(path: Path, value: dict[str, Any]) -> None:
 
 def _load(path: Path, required_step: str) -> dict[str, Any]:
     try:
-        value = json.loads(path.read_bytes())
+        value = release_validation.parse_release_json(path.read_bytes())
     except FileNotFoundError:
         raise ValueError(f"missing recovery record {path}; complete the {required_step} step first") from None
     if not isinstance(value, dict):
@@ -127,6 +130,13 @@ def _push(root: Path, tag: str, ref: str, head: str, plan: Path) -> str:
 
 
 def recover(root: Path, action: str, tag: str) -> str:
+    """Perform one recovery step for an annotated release tag and return its operator message.
+
+    ``record`` saves the remote tag identity. ``notes`` regenerates the changelog.
+    ``tag`` prepares the local replacement and ``push`` publishes it with a lease.
+    """
+    if action not in _ACTIONS:
+        raise ValueError(f"unknown recovery step: {action!r}")
     directory = _handoff_directory(root, tag)
     ref = f"refs/tags/{tag}"
     if action == "notes":
@@ -155,11 +165,19 @@ def recover(root: Path, action: str, tag: str) -> str:
     if action == "record":
         return _record(root, tag, ref, old, path)
     original = _load(path, "record")
-    if (original["tag"], original["object"], original["repository"]) != (tag, old, REPOSITORY):
+    commit = _git(root, "rev-parse", f"{old}^{{commit}}")
+    if (original.get("tag"), original.get("object"), original.get("repository"), original.get("commit")) != (tag, old, REPOSITORY, commit):
         raise ValueError("original recovery record differs from the remote tag")
+    match original:
+        case {"draft": None}:
+            draft_id = "none"
+        case {"draft": {"id": identifier}} if type(identifier) is int and identifier > 0:
+            draft_id = str(identifier)
+        case _:
+            raise ValueError("invalid draft identity in original recovery record")
     head = release_assets._sha(_git(root, "rev-parse", "HEAD"))
     release_assets.require_release_checkout(root, head)
-    if head == original["commit"]:
+    if head == commit:
         raise ValueError("checkout still points to the superseded commit; wait for the corrective PR to merge")
     _reviewed_head(root, tag, head)
     draft = _draft(root, tag)
@@ -185,18 +203,19 @@ def recover(root: Path, action: str, tag: str) -> str:
     if annotation.removesuffix(signature).rstrip("\n") != notes.rstrip("\n"):
         raise ValueError("local tag annotation differs from the reviewed release notes")
     _save(plan, {"repository": REPOSITORY, "tag": tag, "old": old, "new": new, "commit": head})
-    return f"{notes}\nLocal {tag} at {head}, object {new}. Old draft ID: {original['draft']['id'] if original['draft'] else 'none'}."
+    return f"{notes}\nLocal {tag} at {head}, object {new}. Old draft ID: {draft_id}."
 
 
 def main() -> int:
+    """Run the requested tag recovery step and return status 1 for an operational failure."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("record", "notes", "tag", "push"))
+    parser.add_argument("action", choices=_ACTIONS)
     parser.add_argument("tag")
     args = parser.parse_args()
     try:
         output = recover(Path.cwd().resolve(), args.action, args.tag)
         write_stdout(f"{output}\n".encode("utf-8"))
-    except (KeyError, OSError, ValueError, subprocess.SubprocessError) as error:
+    except (ExecutableNotFoundError, KeyError, OSError, ValueError, subprocess.SubprocessError) as error:
         print(console_text(redact_release_diagnostic(format_exception_diagnostics(error)), sys.stderr), file=sys.stderr)
         return 1
     return 0

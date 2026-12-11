@@ -457,7 +457,10 @@ class TestRuntimePolicy:
             install_runtime(policy, directory, artifacts=self.bundle)
 
     def test_resolution_uses_structured_arguments_and_clean_environment(self) -> None:
+        import tomllib
+
         directory = self.base / "resolve space"
+        requirements = ("application==1.0", 'probe; platform_release == "📈"')
 
         def resolve(command, arguments, *, cwd, env):
             assert "--no-build" in arguments
@@ -471,9 +474,10 @@ class TestRuntimePolicy:
 
         with patch.dict(os.environ, {"GH_TOKEN": "sensitive", "UV_INDEX": "untrusted", "PYTHONPATH": "untrusted"}):
             with patch.object(runtime_policy_build, "run_command", side_effect=resolve), patch.object(runtime_policy_build, "inspect_project"):
-                result = resolve_runtime(directory, ("application==1.0",))
+                result = resolve_runtime(directory, requirements)
         assert result == directory.resolve() / "uv.lock"
-        assert b'"application==1.0"' in (directory / "pyproject.toml").read_bytes()
+        manifest = tomllib.loads((directory / "pyproject.toml").read_text(encoding="utf-8"))
+        assert manifest["project"]["dependencies"] == list(requirements)
 
     def test_resolution_preserves_an_enclosing_workspaces_lock(self) -> None:
         parent = self.base / "enclosing workspace"

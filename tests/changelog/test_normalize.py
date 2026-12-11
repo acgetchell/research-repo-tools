@@ -596,29 +596,20 @@ class TestListMarkerNormalization:
 
 
 class TestBlankLineBeforeList:
-    def test_inserts_blank_before_list_after_prose(self, tmp_path: Path) -> None:
-        f = tmp_path / "CHANGELOG.md"
-        f.write_text("Some prose.\n- list item\n", encoding="utf-8", newline="\n")
-        postprocess(f)
-        assert f.read_text(encoding="utf-8") == "Some prose.\n\n- list item\n"
-
-    def test_no_double_blank(self, tmp_path: Path) -> None:
-        f = tmp_path / "CHANGELOG.md"
-        f.write_text("Some prose.\n\n- list item\n", encoding="utf-8", newline="\n")
-        postprocess(f)
-        assert f.read_text(encoding="utf-8") == "Some prose.\n\n- list item\n"
-
-    def test_no_blank_between_consecutive_items(self, tmp_path: Path) -> None:
-        f = tmp_path / "CHANGELOG.md"
-        f.write_text("- one\n- two\n", encoding="utf-8", newline="\n")
-        postprocess(f)
-        assert f.read_text(encoding="utf-8") == "- one\n- two\n"
-
-    def test_heading_is_separated_from_its_list(self, tmp_path: Path) -> None:
-        f = tmp_path / "CHANGELOG.md"
-        f.write_text("### Added\n- item\n", encoding="utf-8", newline="\n")
-        postprocess(f)
-        assert f.read_text(encoding="utf-8") == "### Added\n\n- item\n"
+    @pytest.mark.parametrize(
+        ("original", "expected"),
+        [
+            pytest.param("Some prose.\n- list item\n", "Some prose.\n\n- list item\n", id="after-prose"),
+            pytest.param("Some prose.\n\n- list item\n", "Some prose.\n\n- list item\n", id="existing-blank"),
+            pytest.param("- one\n- two\n", "- one\n- two\n", id="consecutive-items"),
+            pytest.param("### Added\n- item\n", "### Added\n\n- item\n", id="after-heading"),
+        ],
+    )
+    def test_list_spacing(self, tmp_path: Path, original: str, expected: str) -> None:
+        changelog = tmp_path / "CHANGELOG.md"
+        changelog.write_text(original, encoding="utf-8", newline="\n")
+        postprocess(changelog)
+        assert changelog.read_text(encoding="utf-8") == expected
 
 
 class TestIndentedHeadingNormalization:

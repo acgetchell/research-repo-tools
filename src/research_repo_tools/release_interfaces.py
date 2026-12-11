@@ -40,7 +40,15 @@ lazy from research_repo_tools.release_assets import (
     revalidate_release_target,
     serialize_release_target,
 )
-lazy from research_repo_tools.release_evidence import EvidencePolicy, PythonDistributionPolicy, create_evidence_manifest, verify_release_evidence
+lazy from research_repo_tools.release_evidence import (
+    CargoArchivePolicy,
+    EvidencePolicy,
+    PythonDistributionPolicy,
+    PythonEvidencePolicy,
+    SignedSourcePolicy,
+    create_evidence_manifest,
+    verify_release_evidence,
+)
 lazy from research_repo_tools.release_metadata import _resolve_package_kind, read_package_info
 lazy from research_repo_tools.release_receipts import TagPushPolicy
 lazy from research_repo_tools.release_validation import ValidationPolicy, api, parse_release_json, redact_release_diagnostic, select_main_run
@@ -153,23 +161,43 @@ def _parse_evidence_policy(payload: bytes) -> EvidencePolicy:
             cast(int, options.get("max-age-seconds", 30 * 24 * 60 * 60)),
             cast(int, options.get("max-distribution-bytes", 256 * 1024 * 1024)),
         )
-    return EvidencePolicy(
-        ValidationPolicy(
-            _string(raw["repository"], "repository"),
-            _string(raw["workflow"], "workflow"),
-            _string(raw["workflow-name"], "workflow-name"),
-            tuple(steps),
-            _string(raw.get("branch", "main"), "branch"),
-            tuple(labels),
-        ),
-        _string(raw["package"], "package"),
-        _string(raw["artifact-prefix"], "artifact-prefix"),
-        cast(Literal["signed-source", "cargo-archive", "python-distributions"], _string(raw["guarantee"], "guarantee")),
-        signing,
-        cast(str, raw.get("path-in-vcs", "")),
-        cast(Literal["auto", "cargo", "python"], raw.get("package-kind", "auto")),
-        distributions,
+    validation = ValidationPolicy(
+        _string(raw["repository"], "repository"),
+        _string(raw["workflow"], "workflow"),
+        _string(raw["workflow-name"], "workflow-name"),
+        tuple(steps),
+        _string(raw.get("branch", "main"), "branch"),
+        tuple(labels),
     )
+    package = _string(raw["package"], "package")
+    prefix = _string(raw["artifact-prefix"], "artifact-prefix")
+    path = raw.get("path-in-vcs", "")
+    if not isinstance(path, str):
+        raise ValueError("path_in_vcs must be a string")
+    kind: Literal["auto", "cargo", "python"]
+    match raw.get("package-kind", "auto"):
+        case "auto":
+            kind = "auto"
+        case "cargo":
+            kind = "cargo"
+        case "python":
+            kind = "python"
+        case _:
+            raise ValueError("package kind must be auto, cargo or python")
+    guarantee = raw["guarantee"]
+    if guarantee == "python-distributions":
+        if kind != "python" or distributions is None:
+            raise ValueError("Python distribution evidence requires explicit python package kind and distribution policy")
+        return PythonEvidencePolicy(validation, package, prefix, distributions, signing, path_in_vcs=path)
+    if distributions is not None:
+        raise ValueError("distribution policy differs from evidence guarantee")
+    if guarantee == "cargo-archive" and kind != "python":
+        return CargoArchivePolicy(validation, package, prefix, signing, package_kind=kind, path_in_vcs=path)
+    if guarantee == "signed-source":
+        if signing is None:
+            raise ValueError("signed source validation requires a signing job")
+        return SignedSourcePolicy(validation, package, prefix, signing, package_kind=kind, path_in_vcs=path)
+    raise ValueError("unknown release evidence guarantee or incompatible package kind")
 
 
 def _registry_evidence_policy(settings: Config, policy: EvidencePolicy) -> EvidencePolicy:

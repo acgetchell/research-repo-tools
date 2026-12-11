@@ -4,6 +4,27 @@ Use this guide when upgrading a pinned release or replacing local helpers.
 For first-time setup, follow the [consumer quick start](../README.md#quick-start).
 For a helper-by-helper comparison, use the [capability migration map](#shared-capability-migration).
 
+## Upgrading from v0.3.6 to v0.3.7
+
+Update direct Python callers together with the dependency pin.
+
+| v0.3.6 caller | v0.3.7 caller |
+| --- | --- |
+| Pass `mode="explicit"`, `current`, and `baseline` separately | Use `ExplicitPair(current, baseline)` as the `selection` for `resolve_pair`, `select_measurement_pair`, and `PerformanceRelease`. Discovery modes remain strings. Use `parse_pair_selection` for raw mode and tag options. |
+| Construct `EvidencePolicy` with a guarantee string | Choose `SignedSourcePolicy`, `CargoArchivePolicy`, or `PythonEvidencePolicy`. These are the variants of `EvidencePolicy`. The native-policy TOML and receipt formats are unchanged. |
+| Read `check_report(...).status` | Match `"uninitialized"`, `"current"`, or `StaleReport(changed_paths)`. |
+| Inspect `toolchain_clean.Removal.command` | Read `kind` and `path` for a preview. `apply_clean` derives the Rust uninstall command from the revalidated managed runtime. |
+| Construct `ActionPolicy` with a `reviewed_commits` mapping | Pass `releases=(ReviewedActionRelease(actions, tag, commit), ...)` from `research_repo_tools.action_policy`. Updating a reviewed tag requires updating its release and action targets together. The TOML format and `load_policy(path)` remain available. |
+| `CompletePolicy(ids, sample_count=n)` or `DiscoveryPolicy(discovery, sample_count=n)` | Pass `sampling=UniformCount(n)`. Omit it for the default of 100. Pass statistics, confidence level and unit by keyword. |
+| `CompletePolicy(ids, None, sample_counts=pairs)` | Pass `sampling=PerCaseCounts(pairs)`. Both sampling types come from `research_repo_tools.complete_runs`. |
+| Read or replace a policy's count fields | Read `policy.sampling` and match `UniformCount(count)` or `PerCaseCounts(assignments)`. Use `policy.count_for(full_id)` for a single resolved count and `replace(policy, sampling=...)` to change the policy. |
+| Construct or match a `suite_runs.SuiteRun` with two release flags | Select `mode=SuiteRunMode.FIRST_RELEASE` or `mode=SuiteRunMode.SERIES_BASELINE` from `research_repo_tools.suite_runs`. The default is `PAIRED`. Use keyword patterns for the mode. |
+| Construct a registry observation with registry, presence and optional checksum | Use `RegistryVersion(package=name, version=version, status=...)` from `research_repo_tools.registry`. Choose `AbsentVersion(registry)`, `PublishedCrate(checksum)`, or `"published-pypi"`. Use keyword patterns for status. |
+
+The TOML sampling declarations and versioned evidence formats retain their existing representations.
+Consumers checking Action pins across subpaths can declare a [reviewed release group](UPDATING_DEPENDENCIES.md#pin-actions-from-the-same-release)
+and run the shared `actions check` command offline.
+
 ## Upgrading from v0.3.2 to v0.3.3
 
 Follow [shared Python adoption](UPDATING_DEPENDENCIES.md#shared-python-adoption)

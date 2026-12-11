@@ -247,7 +247,7 @@ class TestRunGitCommand:
 
     def test_runs_git_with_full_path_and_defaults(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         calls: dict[str, Any] = {}
-        monkeypatch.setattr(subprocess_utils, "get_safe_executable", lambda command: f"/usr/bin/{command}")
+        monkeypatch.setattr(subprocess_utils, "resolve_executable", lambda command, **kwargs: f"/usr/bin/{command}")
 
         def fake_run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
             calls["args"] = args
@@ -266,7 +266,7 @@ class TestRunGitCommand:
 
     def test_passes_safe_overrides_to_subprocess(self, monkeypatch: pytest.MonkeyPatch) -> None:
         calls: dict[str, Any] = {}
-        monkeypatch.setattr(subprocess_utils, "get_safe_executable", lambda _command: "/usr/bin/git")
+        monkeypatch.setattr(subprocess_utils, "resolve_executable", lambda _command, **kwargs: "/usr/bin/git")
 
         def fake_run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
             calls["args"] = args
@@ -281,7 +281,7 @@ class TestRunGitCommand:
 
     def test_rejects_insecure_kwargs_before_running(self, monkeypatch: pytest.MonkeyPatch) -> None:
         called = False
-        monkeypatch.setattr(subprocess_utils, "get_safe_executable", lambda _command: "/usr/bin/git")
+        monkeypatch.setattr(subprocess_utils, "resolve_executable", lambda _command, **kwargs: "/usr/bin/git")
 
         def fake_run(*_args: Any, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
             nonlocal called
@@ -356,7 +356,7 @@ class TestRunSafeCommand:
 
     def test_resolves_arbitrary_command_and_preserves_hardening(self, monkeypatch: pytest.MonkeyPatch) -> None:
         calls: dict[str, Any] = {}
-        monkeypatch.setattr(subprocess_utils, "get_safe_executable", lambda command: f"/tools/{command}")
+        monkeypatch.setattr(subprocess_utils, "resolve_executable", lambda command, **kwargs: f"/tools/{command}")
 
         def fake_run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
             calls["args"] = args
@@ -382,12 +382,12 @@ class TestErrorHandling:
     def test_git_functions_handle_missing_git(self, monkeypatch) -> None:
         """Test git functions handle missing git executable gracefully."""
 
-        def mock_get_safe_executable(command) -> str:
+        def mock_resolve_executable(command, **kwargs) -> str:
             if command == "git":
                 raise ExecutableNotFoundError(f"Required executable '{command}' not found in PATH")
             return "/bin/echo"
 
-        monkeypatch.setattr("research_repo_tools.process.get_safe_executable", mock_get_safe_executable)
+        monkeypatch.setattr("research_repo_tools.process.resolve_executable", mock_resolve_executable)
         assert check_git_repo() is False
         assert check_git_history() is False
         with pytest.raises(ExecutableNotFoundError):
@@ -475,18 +475,11 @@ class TestSecurityFeatures:
             assert "encoding" not in kwargs
             return subprocess.CompletedProcess(args, 0, "café".encode(expected_encoding, expected_errors), b"")
 
-        monkeypatch.setattr("research_repo_tools.process.get_safe_executable", lambda _command: "git")
+        monkeypatch.setattr("research_repo_tools.process.resolve_executable", lambda _command, **kwargs: "git")
         monkeypatch.setattr("subprocess.run", fake_run)
         result = run_git_command_with_input(["hash-object", "--stdin"], "café", **run_options)
         assert result.stdout == "café".encode(expected_encoding, expected_errors).decode(expected_encoding, expected_errors)
         assert observed == {"payload": "café".encode(expected_encoding, expected_errors)}
-
-    def test_run_git_command_with_input_accepts_bytes(self) -> None:
-        """Test that git stdin helpers accept bytes payloads."""
-        result = run_git_command_with_input(["hash-object", "--stdin"], b"test content")
-        digest = result.stdout.strip()
-        assert len(digest) == 40
-        assert all((character in "0123456789abcdef" for character in digest))
 
 
 class TestBuildRunKwargs:
@@ -565,11 +558,19 @@ class TestFormatExceptionDiagnostics:
 
 
 class TestRunGitCommandWithInput:
-    def test_passes_stdin_data(self) -> None:
-        """Use git hash-object --stdin to verify input piping works."""
-        result = run_git_command_with_input(["hash-object", "--stdin"], input_data="hello\n")
+    @pytest.mark.parametrize(
+        ("payload", "expected"),
+        [("hello\n", "ce013625030ba8dba906f756967f9e9ca394464a"), (b"test content", "08cf6101416f0ce0dda3c80e627f333854c4085c")],
+        ids=["text", "bytes"],
+    )
+    def test_passes_stdin_data(self, tmp_path, monkeypatch, payload, expected) -> None:
+        """Match Git's SHA-1 blob identity for the exact input bytes outside a repository."""
+        monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))
+        monkeypatch.setenv("GIT_DEFAULT_HASH", "sha1")
+        result = run_git_command_with_input(["hash-object", "--stdin"], input_data=payload, cwd=tmp_path)
         assert result.returncode == 0
-        assert result.stdout.strip() == "ce013625030ba8dba906f756967f9e9ca394464a"
+        assert result.stdout == expected + "\n"
+        assert result.stderr == ""
 
     @pytest.mark.parametrize(
         ("args", "contents", "expected"),
@@ -580,11 +581,11 @@ class TestRunGitCommandWithInput:
     )
     def test_input_forwarded_without_newline_or_encoding_changes(self, args: list[str], contents: str | bytes, expected: bytes) -> None:
         with (
-            patch("research_repo_tools.process.get_safe_executable", return_value="/usr/bin/git") as mock_executable,
+            patch("research_repo_tools.process.resolve_executable", return_value="/usr/bin/git") as mock_executable,
             patch("research_repo_tools.process.subprocess.run", return_value=subprocess.CompletedProcess(["git"], 0, b"", b"")) as mock_run,
         ):
             run_git_command_with_input(args, input_data=contents)
-        mock_executable.assert_called_once_with("git")
+        mock_executable.assert_called_once_with("git", cwd=None, env=None)
         mock_run.assert_called_once()
         _args, kwargs = mock_run.call_args
         assert kwargs["input"] == expected
@@ -597,7 +598,7 @@ class TestRunGitCommandWithInput:
         ids=["empty", "lf", "crlf", "cr", "mixed-unicode", "bytes-crlf", "raw-bytes"],
     )
     def test_preserves_stdin_bytes_with_windows_text_pipes(self, monkeypatch: pytest.MonkeyPatch, contents: str | bytes) -> None:
-        monkeypatch.setattr(subprocess_utils, "get_safe_executable", lambda _command: "/tools/git")
+        monkeypatch.setattr(subprocess_utils, "resolve_executable", lambda _command, **kwargs: "/tools/git")
 
         def windows_run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
             payload = kwargs["input"]
@@ -634,7 +635,7 @@ class TestRunGitCommandWithInput:
 
     def test_passes_stdin_to_git(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         calls: dict[str, Any] = {}
-        monkeypatch.setattr(subprocess_utils, "get_safe_executable", lambda _command: "/usr/bin/git")
+        monkeypatch.setattr(subprocess_utils, "resolve_executable", lambda _command, **kwargs: "/usr/bin/git")
 
         def fake_run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
             calls["args"] = args
@@ -653,7 +654,7 @@ class TestRunGitCommandWithInput:
 
     @pytest.mark.parametrize("check", [True, False])
     def test_failed_command_preserves_text_diagnostics(self, monkeypatch: pytest.MonkeyPatch, check: bool) -> None:
-        monkeypatch.setattr(subprocess_utils, "get_safe_executable", lambda _command: "/tools/git")
+        monkeypatch.setattr(subprocess_utils, "resolve_executable", lambda _command, **kwargs: "/tools/git")
         monkeypatch.setattr(subprocess_utils.subprocess, "run", lambda args, **_kwargs: subprocess.CompletedProcess(args, 7, b"partial\r\n", b"failed\r\n"))
         if check:
             with pytest.raises(subprocess.CalledProcessError) as raised:
@@ -670,7 +671,7 @@ class TestRunGitCommandWithInput:
     def test_honors_encoding_and_error_policy_without_newline_translation(
         self, monkeypatch: pytest.MonkeyPatch, encoding: str, errors: str, encoded: bytes
     ) -> None:
-        monkeypatch.setattr(subprocess_utils, "get_safe_executable", lambda _command: "/tools/git")
+        monkeypatch.setattr(subprocess_utils, "resolve_executable", lambda _command, **kwargs: "/tools/git")
 
         def echo(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
             assert kwargs["input"] == encoded
@@ -685,7 +686,7 @@ class TestRunGitCommandWithInput:
         assert result.stdout == encoded.decode(encoding).replace("\r\n", "\n")
 
     def test_allows_uncaptured_output(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(subprocess_utils, "get_safe_executable", lambda _command: "/tools/git")
+        monkeypatch.setattr(subprocess_utils, "resolve_executable", lambda _command, **kwargs: "/tools/git")
 
         def run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
             assert kwargs["capture_output"] is False
@@ -699,7 +700,7 @@ class TestRunGitCommandWithInput:
         assert result.stderr is None
 
     def test_preserves_timeout_and_partial_output(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(subprocess_utils, "get_safe_executable", lambda _command: "/tools/git")
+        monkeypatch.setattr(subprocess_utils, "resolve_executable", lambda _command, **kwargs: "/tools/git")
         timeout = subprocess.TimeoutExpired(["/tools/git"], 3, output=b"partial\r\n", stderr=b"diagnostic\r\n")
 
         def run(_args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
@@ -728,22 +729,22 @@ class TestAdditionalHelpers:
 
     def test_run_cargo_command_uses_safe_executable(self) -> None:
         with (
-            patch("research_repo_tools.process.get_safe_executable", return_value="/usr/bin/cargo") as mock_executable,
+            patch("research_repo_tools.process.resolve_executable", return_value="/usr/bin/cargo") as mock_executable,
             patch("research_repo_tools.process.subprocess.run") as mock_run,
         ):
             run_cargo_command(["--version"])
-        mock_executable.assert_called_once_with("cargo")
+        mock_executable.assert_called_once_with("cargo", cwd=None, env=None)
         mock_run.assert_called_once()
         args, _kwargs = mock_run.call_args
         assert args[0] == ["/usr/bin/cargo", "--version"]
 
     def test_run_safe_command_uses_safe_executable(self) -> None:
         with (
-            patch("research_repo_tools.process.get_safe_executable", return_value="/usr/bin/gnuplot") as mock_executable,
+            patch("research_repo_tools.process.resolve_executable", return_value="/usr/bin/gnuplot") as mock_executable,
             patch("research_repo_tools.process.subprocess.run") as mock_run,
         ):
             run_safe_command("gnuplot", ["--version"])
-        mock_executable.assert_called_once_with("gnuplot")
+        mock_executable.assert_called_once_with("gnuplot", cwd=None, env=None)
         mock_run.assert_called_once()
         args, _kwargs = mock_run.call_args
         assert args[0] == ["/usr/bin/gnuplot", "--version"]

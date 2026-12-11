@@ -28,6 +28,7 @@ from research_repo_tools.publication import preview_publication, publish_publica
 from research_repo_tools.release_assets import GitHubRelease, download_release_asset, package_baseline, read_baseline
 from research_repo_tools.release_pairs import ReleasePair
 from research_repo_tools.selection import argument_batches
+from research_repo_tools.toml_source import string_literal
 from research_repo_tools.validation import run_checks
 from research_repo_tools.worktrees import apply_snapshot, capture_snapshot, temporary_worktree
 from tests.fixture_environment import git_environment
@@ -330,7 +331,7 @@ class TestWorkflowConsumer:
                 b"p.write_bytes(json.dumps({'median':{'point_estimate':int(Path('point.txt').read_bytes())}}).encode())\n"
             )
             (root / "benchmark.toml").write_text(
-                "schema=1\ncommand=[" + json.dumps(sys.executable) + ',"benchmark.py"]\nsources=["benchmark.py","point.txt"]\nharness=["benchmark.py"]\n',
+                "schema=1\ncommand=[" + string_literal(sys.executable) + ',"benchmark.py"]\nsources=["benchmark.py","point.txt"]\nharness=["benchmark.py"]\n',
                 encoding="utf-8",
                 newline="\n",
             )
@@ -696,7 +697,7 @@ record="$"
             assert read_baseline(root / "baseline.tar.gz") == (sample, provenance)
             export_environment(root / "environment", ["PATH"], environment={"PATH": "C:\\Program Files\\bin;D:\\bin"})
             assert (root / "environment").read_bytes() == b"PATH=C:\\Program Files\\bin;D:\\bin\n"
-            config = f'schema=1\n[[checks]]\nname="example"\ncommand=[{json.dumps(sys.executable)}, "-c", "print(12345)"]\nexpect=["12345"]\n'
+            config = f'schema=1\n[[checks]]\nname="example"\ncommand=[{string_literal(sys.executable)}, "-c", "print(12345)"]\nexpect=["12345"]\n'
             (root / "checks.toml").write_text(config, encoding="utf-8", newline="\n")
             run_checks(root, "checks.toml")
             (root / "checks.toml").write_text(config.replace('expect=["12345"]', 'expect=["missing"]'), encoding="utf-8", newline="\n")

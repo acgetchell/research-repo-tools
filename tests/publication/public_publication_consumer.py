@@ -52,6 +52,18 @@ def fixture_git(root: Path, *args: str, input: bytes | None = None) -> bytes:
 
 
 class TestPublicationConsumer:
+    def test_publication_globs_use_portable_case_sensitive_spelling(self, tmp_path):
+        root = tmp_path.resolve()
+        (root / "README.md").write_bytes(DOCUMENT)
+        (root / "rates.csv").write_bytes(b"rates")
+        (root / "historic.CSV").write_bytes(b"historic")
+        inputs = {"rates.csv": b"rates"}
+        check = GlobCheck(("*.csv",), ("rates.csv",))
+        plan = plan_publication(root, "README.md", MARKERS, "Timings", inputs=inputs, glob_checks=(check,))
+        assert publish_publication(plan) == (root / "README.md",)
+        with pytest.raises(ValueError, match="source pattern has no matches"):
+            plan_publication(root, "README.md", MARKERS, "Timings", inputs=inputs, glob_checks=(GlobCheck(("RATES.csv",), ("rates.csv",)),))
+
     def test_publication_checks_require_distinct_path_entries(self, subtests):
         with pytest.raises(ValueError, match="sequence"):
             GitCheck("v1.0.0", cast(Any, "ab"))

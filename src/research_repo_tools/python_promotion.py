@@ -277,14 +277,15 @@ def _plan_release(
 ) -> SourcePlan:
     scope = f"sources.{json.dumps(selection.name)}"
     text = original.decode()
+    previous = tomllib.loads(text)["sources"][selection.name]
     for key in ("github", "commit", "directory"):
-        if key in tomllib.loads(text)["sources"][selection.name]:
+        if key in previous:
             text = toml_source.remove_value(text, scope, key)
     text = toml_source.set_value(text, scope, "version", json.dumps(released.version))
     return _plan_verified_source(checkout, replace(selection, source=released), verified, observed=graph.snapshot, transition_policy=text.encode())
 
 
-def _declared_python_support(document: dict[str, object], text: str, package: str, *, workspace: SpecifierSet | None = None) -> tuple[VersionRange, ...]:
+def _declared_python_support(document: dict[str, object], package: str, *, workspace: SpecifierSet | None = None) -> tuple[VersionRange, ...]:
     """Find the interpreter ranges where this manifest declares the supplier."""
     from research_repo_tools.dependencies import _python_constraints
 
@@ -310,37 +311,32 @@ def _declared_python_support(document: dict[str, object], text: str, package: st
     if project_support in project_ranges:
         return (project_support,)
     groups = table(document.get("dependency-groups", {}), "dependency-groups")
-    constraints = python_resolution.group_constraints(text)
+    constraints = python_resolution.group_constraints(document)
     return (
         *project_ranges,
         *(required for group, entries in groups.items() for required in declared(entries, base & SpecifierSet(constraints.get(canonicalize_name(group), "")))),
     )
 
 
-def _captured_manifest(graph: DependencyGraph) -> str:
-    path = graph.root / "pyproject.toml"
-    payload = dict(graph.snapshot.files).get(path)
+def _captured_manifest(files: dict[Path, bytes | None], path: Path) -> dict[str, object]:
+    payload = files.get(path)
     if payload is None:
         raise ValueError(f"supplier selection requires a captured Python manifest: {path}")
-    return payload.decode("utf-8")
+    return table(tomllib.loads(payload.decode("utf-8")), "captured Python manifest")
 
 
-def _workspace_python_support(graph: DependencyGraph, document: dict[str, object], text: str, package: str) -> tuple[VersionRange, ...]:
+def _workspace_python_support(graph: DependencyGraph, document: dict[str, object], package: str) -> tuple[VersionRange, ...]:
     """Limit every supplier declaration to the shared Python range of the captured workspace."""
     from research_repo_tools.dependencies import _python_constraints
 
-    manifests = [(document, text)]
+    manifests = [document]
     captured = dict(graph.snapshot.files)
     for path in graph.manifests:
         if path == graph.root / "pyproject.toml":
             continue
-        payload = captured.get(path)
-        if payload is None:
-            raise ValueError(f"supplier selection requires a captured Python manifest: {path}")
-        member = payload.decode("utf-8")
-        manifests.append((tomllib.loads(member), member))
+        manifests.append(_captured_manifest(captured, path))
     workspace = None
-    for parsed, _ in manifests:
+    for parsed in manifests:
         project = table(parsed.get("project", {}), "project")
         if "requires-python" in project:
             requirement = _python_constraints(project)
@@ -349,7 +345,7 @@ def _workspace_python_support(graph: DependencyGraph, document: dict[str, object
         workspace = _python_constraints({})
     if workspace.is_unsatisfiable():
         raise ValueError("workspace members have no common supported Python version")
-    return tuple(required for manifest, source in manifests for required in _declared_python_support(manifest, source, package, workspace=workspace))
+    return tuple(required for manifest in manifests for required in _declared_python_support(manifest, package, workspace=workspace))
 
 
 def plan_supplier(checkout: Path, name: str, *, project: Path, provider: SourceProvider | None = None) -> SourcePlan:
@@ -362,8 +358,7 @@ def plan_supplier(checkout: Path, name: str, *, project: Path, provider: SourceP
     pin = selection.source
     if pin.package != PACKAGE or graph.root != project:
         raise ValueError("automatic supplier adoption must select research-repo-tools in the main Python project")
-    manifest = _captured_manifest(graph)
-    document = tomllib.loads(manifest)
+    document = _captured_manifest(dict(graph.snapshot.files), graph.root / "pyproject.toml")
     requirement = _requirements(document, PACKAGE)[0]
     declared = Version(next(iter(requirement.specifier)).version)
     if [(item.source, Version(item.version)) for item in graph.dependencies if item.source.package == PACKAGE] != [(pin, declared)]:
@@ -375,7 +370,7 @@ def plan_supplier(checkout: Path, name: str, *, project: Path, provider: SourceP
 
     if _source(document, PACKAGE) is not None:
         raise ValueError("a supplier registry pin cannot have a source override")
-    python_support = _workspace_python_support(graph, document, manifest, PACKAGE)
+    python_support = _workspace_python_support(graph, document, PACKAGE)
     if provider is None:
         provider = HttpSourceProvider()
     candidates = _candidates(provider, PACKAGE, Version(pin.version), SpecifierSet(), False, newer=True, python_support=python_support)
@@ -416,15 +411,14 @@ def _plan_promotion(
     locked = [dependency for dependency in graph.dependencies if dependency.source.package == pin.package]
     if len(locked) != 1 or locked[0].source != pin:
         raise ValueError("promotion source must match the exact locked development pin")
-    manifest = _captured_manifest(graph)
-    document = tomllib.loads(manifest)
+    document = _captured_manifest(dict(graph.snapshot.files), graph.root / "pyproject.toml")
     override = table(_source(document, pin.package), "development source")
     expected = {"git": pin.url, "rev": pin.commit}
     if pin.directory != ".":
         expected["subdirectory"] = pin.directory
     if override != expected and override != (expected | {"git": pin.url.removesuffix(".git")}):
         raise ValueError("promotion requires the exact development source in the project manifest, lock and policy")
-    python_support = _workspace_python_support(graph, document, manifest, pin.package)
+    python_support = _workspace_python_support(graph, document, pin.package)
     if provider is None:
         provider = HttpSourceProvider()
     repository = _lookup(provider, f"https://api.github.com/repos/{pin.repository}")

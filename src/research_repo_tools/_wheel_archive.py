@@ -22,6 +22,7 @@ _HEADER = struct.Struct("<4s24x4H10x")
 
 
 def check_deadline(package: str, deadline: float) -> None:
+    """Raise ValueError when the monotonic clock reaches the verification deadline."""
     if time.monotonic() >= deadline:
         raise ValueError(f"{package}: wheel verification exceeded {ARCHIVE_SECONDS} seconds")
 
@@ -45,6 +46,11 @@ def read_zip_end(package: str, stream: BinaryIO, size: int) -> tuple[int, bytes]
 
 
 def preflight(package: str, stream: BinaryIO, limits: WheelLimits, deadline: float, *, allow_prefix: bool = False) -> None:
+    """Bound the ZIP central directory before constructing its in-memory index.
+
+    allow_prefix permits an embedded archive such as a launcher payload. The
+    caller supplies a seekable binary stream and an absolute monotonic deadline.
+    """
     check_deadline(package, deadline)
     size = stream.seek(0, os.SEEK_END)
     check_limit(package, "wheel.download_bytes", size, limits.download_bytes)
@@ -130,6 +136,7 @@ def open_zip_index(package: str, stream: BinaryIO, limits: WheelLimits, deadline
 
 @contextmanager
 def open_wheel(package: str, stream: BinaryIO, limits: WheelLimits, *, deadline: float | None = None) -> Generator[zipfile.ZipFile]:
+    """Yield a checked wheel index and close the archive on exit. The stream belongs to the caller."""
     if deadline is None:
         deadline = time.monotonic() + ARCHIVE_SECONDS
     with open_zip_index(package, stream, limits, deadline) as archive:
@@ -160,6 +167,7 @@ def open_wheel(package: str, stream: BinaryIO, limits: WheelLimits, *, deadline:
 
 
 def member_digest(package: str, archive: zipfile.ZipFile, member: zipfile.ZipInfo, limits: WheelLimits, expanded_before: int, deadline: float) -> str:
+    """Hash the full decompressed member, checking its declared size, CRC, byte budget and deadline."""
     digest = hashlib.sha256()
     count = 0
     # ZipExtFile stops at the claimed size. Probe one byte further so a short

@@ -2,7 +2,8 @@
 
 import os
 import tomllib
-from collections.abc import Iterator
+from collections import ChainMap
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
@@ -41,7 +42,7 @@ def _words(value: object, *, encoded: bool = False) -> list[str]:
 class _CargoPaths:
     root: Path
     target_search: str | None
-    environment: dict[str, str]
+    environment: Mapping[str, str]
 
 
 def _executable(name: str, base: Path, paths: _CargoPaths) -> str | None:
@@ -154,8 +155,12 @@ def _layers(path: Path, parents: tuple[Path, ...] = ()) -> Iterator[_ConfigLayer
     yield path.parent.parent.resolve(), doc
 
 
-def _configured_environment(layers: list[_ConfigLayer]) -> tuple[dict[str, str], dict[str, str]]:
-    """Resolve Cargo's child environment and the ambient values overriding declarations."""
+def _configured_environment(layers: list[_ConfigLayer]) -> tuple[Mapping[str, str], dict[str, str]]:
+    """Resolve forced Cargo values, inherited variables and config defaults in that order.
+
+    Return the effective environment and the inherited values that differ from
+    a declared default. Only the latter need separate fingerprint evidence.
+    """
     declarations: dict[str, dict[str, object]] = {}
     bases: dict[str, Path] = {}
     for base, doc in layers:
@@ -168,7 +173,9 @@ def _configured_environment(layers: list[_ConfigLayer]) -> tuple[dict[str, str],
             if "value" in fields:
                 bases[name] = base
 
-    environment = dict(os.environ)
+    inherited = dict(os.environ)
+    forced = {}
+    defaults = {}
     overrides = {}
     for name, fields in declarations.items():
         if any(type(fields[key]) is not bool for key in ("relative", "force") if key in fields):
@@ -176,12 +183,14 @@ def _configured_environment(layers: list[_ConfigLayer]) -> tuple[dict[str, str],
         value = fields.get("value")
         if not isinstance(value, str):
             raise ValueError(f"env.{name} requires a string value")
-        fallback = str(bases[name] / value) if fields.get("relative", False) else value
-        if name not in environment or fields.get("force", False):
-            environment[name] = fallback
-        elif environment[name] != fallback:
-            overrides[name] = environment[name]
-    return environment, overrides
+        configured = str(bases[name] / value) if fields.get("relative", False) else value
+        if fields.get("force", False):
+            forced[name] = configured
+        else:
+            defaults[name] = configured
+            if name in inherited and inherited[name] != configured:
+                overrides[name] = inherited[name]
+    return ChainMap(forced, inherited, defaults), overrides
 
 
 def _record(base: Path, doc: dict[str, object], paths: _CargoPaths, flags: dict[tuple[str, str], list[str]]) -> dict[str, object] | None:

@@ -31,10 +31,11 @@ def invoke(root: Path, *args: str) -> int:
 
 
 def scanner_stub(monkeypatch: pytest.MonkeyPatch, *, token: bytes = b"discovered-secret\r\n", auth_status: int = 0, status: int = 0):
+    """Record the arguments and environment each child sees at launch."""
     calls = []
 
     def run(command, args=(), **kwargs):
-        calls.append((command, args, kwargs))
+        calls.append((command, args, {**kwargs, "env": dict(kwargs["env"])}))
         if command == "gh":
             return subprocess.CompletedProcess([], auth_status, token, b"private auth details")
         if args == ["--version"]:
@@ -49,6 +50,8 @@ def scanner_stub(monkeypatch: pytest.MonkeyPatch, *, token: bytes = b"discovered
 @pytest.mark.parametrize("source", ["ZIZMOR_GITHUB_TOKEN", "GH_TOKEN", "gh auth token"])
 def test_token_precedence_and_explicit_online_policy(consumer: Path, monkeypatch: pytest.MonkeyPatch, capsys, source: str) -> None:
     monkeypatch.setenv("GITHUB_TOKEN", "ignored-secret")
+    monkeypatch.setenv("GITHUB_ENTERPRISE_TOKEN", "ignored-enterprise-secret")
+    monkeypatch.setenv("GH_ENTERPRISE_TOKEN", "unused-enterprise-secret")
     monkeypatch.setenv("ZIZMOR_OFFLINE", "true")
     monkeypatch.setenv("ZIZMOR_NO_ONLINE_AUDITS", "true")
     if source == "ZIZMOR_GITHUB_TOKEN":
@@ -65,8 +68,17 @@ def test_token_precedence_and_explicit_online_policy(consumer: Path, monkeypatch
     assert options["timeout"] == 12
     env = options["env"]
     assert env["ZIZMOR_GITHUB_TOKEN"] == {"ZIZMOR_GITHUB_TOKEN": "preferred-secret", "GH_TOKEN": "second-secret", "gh auth token": "discovered-secret"}[source]
-    assert not any(key in env for key in ("GH_TOKEN", "GITHUB_TOKEN", *zizmor._MODE_VARIABLES))
-    assert (calls[0][0] == "gh") == (source == "gh auth token")
+    aliases = {"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"}
+    assert aliases.union({"ZIZMOR_OFFLINE", "ZIZMOR_NO_ONLINE_AUDITS"}).isdisjoint(env)
+    probe = calls[-2]
+    assert probe[:2] == (scanner, ["--version"])
+    assert aliases.union({"ZIZMOR_GITHUB_TOKEN"}).isdisjoint(probe[2]["env"])
+    if source == "gh auth token":
+        (discovery,) = calls[:-2]
+        assert discovery[:2] == ("gh", ["auth", "token", "--hostname", "github.com"])
+        assert aliases.union({"ZIZMOR_GITHUB_TOKEN"}).isdisjoint(discovery[2]["env"])
+    else:
+        assert len(calls) == 2
     assert dict(os.environ) == before
     output = capsys.readouterr()
     assert f"online audits enabled using {source}" in output.err
@@ -258,13 +270,24 @@ def test_cargo_pin_uses_the_existing_managed_location(consumer: Path, monkeypatc
     runtime = Runtime(load(settings))
     expected = executable(runtime.cargo_root(runtime.plan.cargo[0]) / "bin", "zizmor")
     assert invoke(consumer, "--offline") == 0
-    assert all(call[0] == expected for call in calls)
+    assert [call[0] for call in calls] == [expected, expected]
+    assert calls[0][1] == ["--version"]
+    assert "--offline" in calls[1][1]
     assert not expected.exists()  # Checking never installs tools.
 
 
-@pytest.mark.parametrize("settings", [{"persona": "unknown"}, {"persona": True}, {"timeout": 0}, {"timeout": True}, {"token": "never-configure-secrets"}])
-def test_invalid_configuration_is_rejected(settings, tmp_path: Path) -> None:
-    with pytest.raises(ValueError):
+@pytest.mark.parametrize(
+    ("settings", "diagnostic"),
+    [
+        ({"persona": "unknown"}, "zizmor.persona"),
+        ({"persona": True}, "zizmor.persona"),
+        ({"timeout": 0}, "zizmor.timeout"),
+        ({"timeout": True}, "zizmor.timeout"),
+        ({"token": "never-configure-secrets"}, "unknown fields in zizmor configuration"),
+    ],
+)
+def test_invalid_configuration_is_rejected(settings, diagnostic, tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match=diagnostic):
         config.parse({"zizmor": settings}, root=tmp_path)
 
 

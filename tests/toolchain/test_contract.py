@@ -188,7 +188,7 @@ def test_setup_subprocesses_withhold_release_credentials_and_run_preserves_them(
     # Exercise the real rustup installer path as well as Rust and Cargo installs.
     installer_payload = b"synthetic rustup installer"
     checksum = hashlib.sha256(installer_payload).hexdigest().encode()
-    monkeypatch.setattr(toolchain.urllib.request, "urlopen", lambda url, **_: io.BytesIO(checksum if url.endswith(".sha256") else installer_payload))
+    monkeypatch.setattr(toolchain, "open_https", lambda url, **_: io.BytesIO(checksum if url.endswith(".sha256") else installer_payload))
     monkeypatch.setattr(instance, "_install_rustup", lambda: toolchain.Runtime._install_rustup(instance))
     setup_module.setup(instance)
     instance.sync()  # Warm managed setup still probes without credentials.
@@ -639,7 +639,7 @@ def test_python_pin_requires_nonempty_project_constraint_intersection(consumer, 
 
 def test_checksum_mismatch_prevents_installer_execution(runtime, monkeypatch):
     instance, fake = runtime
-    monkeypatch.setattr(toolchain.urllib.request, "urlopen", lambda url, **kwargs: io.BytesIO(b"0" * 64 if url.endswith(".sha256") else b"bad installer"))
+    monkeypatch.setattr(toolchain, "open_https", lambda url, **kwargs: io.BytesIO(b"0" * 64 if url.endswith(".sha256") else b"bad installer"))
     with pytest.raises(ValueError, match="checksum mismatch"):
         toolchain.Runtime._install_rustup(instance)
     assert not fake.calls

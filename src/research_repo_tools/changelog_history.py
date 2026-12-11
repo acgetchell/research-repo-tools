@@ -21,6 +21,8 @@ def _lf(text: str) -> str:
 
 @dataclass(frozen=True, slots=True)
 class Section:
+    """One release section with character offsets in its source and link definitions from the same file."""
+
     path: Path
     start: int
     end: int

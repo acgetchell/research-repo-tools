@@ -1435,6 +1435,7 @@ class TestDependencyProvenance:
             assert kwargs["cwd"] == self.root
             assert not any(name.upper().startswith("UV_") for name in kwargs["env"])
             assert command[-2:] == ["--python", sys.executable]
+            assert "--no-cache" in command
             raise Intercepted
 
         with (
@@ -1462,6 +1463,7 @@ class TestDependencyProvenance:
                 "--project",
                 str(self.root),
                 "lock",
+                "--no-cache",
                 "--offline",
                 "--no-python-downloads",
                 "--python",

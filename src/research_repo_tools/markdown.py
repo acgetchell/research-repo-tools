@@ -7,7 +7,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 from research_repo_tools.postprocess_changelog import (
     MAX_LINE_WIDTH,
@@ -108,6 +108,8 @@ def _generated_report_layout(source: list[str]) -> str:
 
 @dataclass(frozen=True, slots=True)
 class ReferenceDefinition:
+    """A parsed link definition with its source range and a spelling suitable for use outside its original block."""
+
     label: str
     href: str
     title: str
@@ -236,11 +238,11 @@ def heading_documents(preamble: str, filename: str) -> dict[str, str]:
 def relocate_destination(value: str, prefix: str, *, fragment_documents: Mapping[str, str] | None = None) -> str:
     """Rebase a document-relative Markdown destination while preserving query and fragment."""
     if value.startswith("#") and fragment_documents is not None and (source := fragment_documents.get(unquote(value[1:]))) is not None:
-        return posixpath.join(prefix, source) + value
+        return quote(posixpath.join(prefix, source), safe="/") + value
     if not value or value.startswith(("/", "#", "?")) or re.match(r"[A-Za-z][A-Za-z0-9+.-]*:", value):
         return value
     path, *suffix = re.split(r"(?=[?#])", value, maxsplit=1)
-    return posixpath.normpath(posixpath.join(prefix, path)) + "".join(suffix)
+    return posixpath.normpath(posixpath.join(quote(prefix, safe="/"), path)) + "".join(suffix)
 
 
 def relocate_links(text: str, prefix: str, *, fragment_documents: Mapping[str, str] | None = None) -> str:

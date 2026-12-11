@@ -22,6 +22,10 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+# The checker also runs before this package or its runtime dependencies are installed.
+_toml = runpy.run_path(str(ROOT / "src/research_repo_tools/_toml_strings.py"))
+string_literal = _toml["string_literal"]
+string_array = _toml["string_array"]
 TIMEOUT = 300
 CONSUMER_TIMEOUT = 900
 # Each class runs once per artifact, in the smallest dependency environment
@@ -115,6 +119,12 @@ sentinel = pathlib.Path("README.md")
 original = b"# Consumer\r\n\xff\n"
 sentinel.write_bytes(original)
 import research_repo_tools
+source = pathlib.Path(sys.argv[1]) / "src" / "research_repo_tools"
+installed = pathlib.Path(research_repo_tools.__file__).parent
+assert (source / "__init__.py").is_file(), f"source package is missing: {source}"
+expected = {path.relative_to(source).as_posix() for path in source.rglob("*.py") if path.is_file()}
+present = {path.relative_to(installed).as_posix() for path in installed.rglob("*.py") if path.is_file()}
+assert not (missing := sorted(expected - present)), f"installed distribution is missing modules: {missing}"
 for module in pkgutil.walk_packages(research_repo_tools.__path__, research_repo_tools.__name__ + "."):
     importlib.import_module(module.name)
 assert not requests, f"imports attempted network access: {requests}"
@@ -180,7 +190,7 @@ def check_python_update(consumer: Path, artifact: Path, registry_wheel: Path, ve
         f'[dependency-groups]\ntooling=["research-repo-tools=={version}"]\n'
         'dev=[{include-group="tooling"}, "update-fixture>=1,<3", "pin-fixture==1.0.0", "marker-fixture==1.0.0; python_version >= \'3.15\'"]\n'
         f'[tool.uv]\npackage=false\ndefault-groups=[]\nrequired-version="=={uv_version}"\nfind-links=["wheels"]\n'
-        f"[tool.uv.sources]\nresearch-repo-tools={{path={json.dumps(str(artifact.resolve()))}}}\n"
+        f"[tool.uv.sources]\nresearch-repo-tools={{path={string_literal(str(artifact.resolve()))}}}\n"
         '[tool.research-repo-tools.deps]\npython-projects=["tooling/scanner project"]\n',
         encoding="utf-8",
         newline="\n",
@@ -297,13 +307,13 @@ def check_semgrep_update(
         f'[dependency-groups]\ntooling=["research-repo-tools=={version}"]\n'
         f'dev=[{{include-group="tooling"}}, "{legacy_scanner}"]\n'
         f'[tool.uv]\npackage=false\nrequired-version="=={uv_version}"\n'
-        f"override-dependencies={json.dumps(constraints)}\n"
+        f"override-dependencies={string_array(constraints)}\n"
         f'constraint-dependencies=["semgrep<={expected}"]\n'
         'no-build-package=["semgrep"]\n'
-        f"[tool.uv.sources]\nresearch-repo-tools={{path={json.dumps(str(artifact.resolve()))}}}\n"
+        f"[tool.uv.sources]\nresearch-repo-tools={{path={string_literal(str(artifact.resolve()))}}}\n"
     )
     old_constraints = [*constraints, "pywin32==312; sys_platform == 'win32'"]
-    previous_policy = policy.replace(json.dumps(constraints), json.dumps(old_constraints))
+    previous_policy = policy.replace(string_array(constraints), string_array(old_constraints))
     manifest.write_text(previous_policy, encoding="utf-8", newline="\n")
     (consumer / ".python-version").write_bytes(b"3.15\n")
     # A direct scanner requirement can represent a lock older than the new extra allows.
@@ -329,7 +339,7 @@ def check_semgrep_update(
     run([uv, "pip", "install", "--python", str(python), pytest_requirement], cwd=consumer, env=env)
     # Semgrep can delegate to pysemgrep by name. Keep that child in this
     # consumer's environment even when the checkout has a newer scanner.
-    local_env = {**env, "PATH": str(scripts) + os.pathsep + env.get("PATH", "")}
+    local_env = ChainMap({"PATH": str(scripts) + os.pathsep + env.get("PATH", "")}, env)
     run_consumer_suite(python, [str(suite)], cwd=consumer, env=local_env)
     assert lock.read_bytes() == original_lock
 
@@ -419,7 +429,7 @@ def check_git_calibration(consumer: Path, sdist: Path, suite: Path, uv: str, pyt
         installed,
         [str(suite), "TestCalibration::test_trials_resume_and_offline_report"],
         cwd=project,
-        env=env | {"RRT_TEST_CALIBRATION_PROJECT": str(project), "RRT_TEST_CALIBRATION_COMMIT": commit},
+        env=ChainMap({"RRT_TEST_CALIBRATION_PROJECT": str(project), "RRT_TEST_CALIBRATION_COMMIT": commit}, env),
     )
 
 
@@ -503,7 +513,7 @@ def check(dist: Path, *, changelog_only: bool = False) -> None:
             scripts = environment / ("Scripts" if os.name == "nt" else "bin")
             python = scripts / ("python.exe" if os.name == "nt" else "python")
             run([uv, "pip", "install", "--python", str(python), str(artifact)], cwd=consumer, env=env)
-            local_env = {**env, "PATH": str(scripts) + os.pathsep + env.get("PATH", "")}
+            local_env = ChainMap({"PATH": str(scripts) + os.pathsep + env.get("PATH", "")}, env)
 
             def copy_suite(relative: str) -> Path:
                 source = ROOT / "tests" / relative
@@ -638,7 +648,7 @@ def check(dist: Path, *, changelog_only: bool = False) -> None:
                 f'[dependency-groups]\ntooling=["research-repo-tools[python-tools]=={version}"]\ndev=[{{include-group="tooling"}}, {", ".join(map(json.dumps, validation_checkers))}]\n'
                 f'{notebook_group}=["research-repo-tools[notebooks]=={version}"]\n'
                 f'[tool.uv]\npackage=false\ndefault-groups=[]\nrequired-version="=={uv_version}"\n'
-                f"[tool.uv.sources]\nresearch-repo-tools={{path={json.dumps(str(artifact.resolve()))}}}\n"
+                f"[tool.uv.sources]\nresearch-repo-tools={{path={string_literal(str(artifact.resolve()))}}}\n"
                 f'[tool.research-repo-tools.notebooks]\ngroup="{notebook_group}"\n',
                 encoding="utf-8",
                 newline="\n",
@@ -749,7 +759,7 @@ def check(dist: Path, *, changelog_only: bool = False) -> None:
                 '[build-system]\nrequires=[]\nbuild-backend="intentionally_missing_native_backend"\n'
                 f'[dependency-groups]\ntooling=["research-repo-tools=={version}"]\ndev=[{{include-group="tooling"}}]\n'
                 f'[tool.uv]\nrequired-version="=={uv_version}"\ndefault-groups=[]\ncache-keys=[{{file="pyproject.toml"}}, {{file="Cargo.toml"}}]\n'
-                f"[tool.uv.sources]\nresearch-repo-tools={{path={json.dumps(str(artifact.resolve()))}}}\n",
+                f"[tool.uv.sources]\nresearch-repo-tools={{path={string_literal(str(artifact.resolve()))}}}\n",
                 encoding="utf-8",
                 newline="\n",
             )
@@ -761,7 +771,7 @@ def check(dist: Path, *, changelog_only: bool = False) -> None:
             # Exercise the installed command's prerequisite failure without
             # installing user tools or modifying shell startup files.
             setup_scripts = setup_consumer / ".venv" / scripts.name
-            prerequisite_env = {**setup_env, "PATH": str(setup_scripts)}
+            prerequisite_env = ChainMap({"PATH": str(setup_scripts)}, setup_env)
             result = subprocess.run(setup, cwd=setup_consumer, env=prerequisite_env, capture_output=True, encoding="utf-8", timeout=TIMEOUT)
             assert result.returncode == 1, result.stderr
             assert "must be installed and available on PATH" in result.stderr, result.stderr
@@ -776,7 +786,7 @@ def check(dist: Path, *, changelog_only: bool = False) -> None:
                     "TestSourceBuilds::test_two_python_projects_use_independent_locks_environments_and_receipts",
                 ],
                 cwd=consumer,
-                env=local_env | {"RRT_TEST_NESTED_PYTHON_STORE": str(update_consumer / "managed Python")},
+                env=local_env.new_child({"RRT_TEST_NESTED_PYTHON_STORE": str(update_consumer / "managed Python")}),
             )
             print(f"PASS: installed {name} outside checkout; bundled just")
 

@@ -13,6 +13,7 @@ from unittest.mock import patch
 import pytest
 
 from research_repo_tools import cli, config, tool_pins, toolchain, toolchain_clean, toolchain_config, uv_update
+from research_repo_tools.toml_source import string_literal
 from tests.fixtures import directory_alias
 
 
@@ -113,7 +114,7 @@ class TestOwnersConsumer:
 
                 with (
                     patch.dict(os.environ, {"AXOUPDATER_CONFIG_PATH": str(root)}),
-                    patch.object(uv_update.shutil, "which", return_value=str(binary)),
+                    patch.object(uv_update, "resolve_executable", return_value=binary),
                     patch.object(uv_update, "run_safe_command", side_effect=run),
                 ):
                     status, preview, error = self.invoke(root, "deps", "update-uv", "--dry-run")
@@ -144,7 +145,7 @@ class TestOwnersConsumer:
             receipt.write_bytes(
                 (
                     '[tool]\npython="3.15"\nrequirements=[{name="uv"}]\nconstraints=[{name="uv",specifier=">=0.12"}]\n'
-                    f'entrypoints=[{{name="uv",install-path={json.dumps(str(binary))},from="uv"}}]\n'
+                    f'entrypoints=[{{name="uv",install-path={string_literal(str(binary))},from="uv"}}]\n'
                 ).encode()
             )
             original_receipt = receipt.read_bytes()
@@ -166,7 +167,7 @@ class TestOwnersConsumer:
                 return subprocess.CompletedProcess([command, *args], 0, output, "")
 
             with (
-                patch.object(uv_update.shutil, "which", return_value=str(binary)),
+                patch.object(uv_update, "resolve_executable", return_value=binary),
                 patch.object(uv_update, "run_safe_command", side_effect=run),
                 patch.object(tool_pins, "run_safe_command", side_effect=run),
                 patch.dict(os.environ, {"UV_PYTHON": "unrelated interpreter", "AXOUPDATER_CONFIG_PATH": str(root / "standalone")}),
