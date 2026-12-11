@@ -5,6 +5,81 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.7] - 2026-12-11
+
+### Merged Pull Requests
+
+- Prepare exact GitHub Actions updates and clarify Python API contracts [#358](https://github.com/acgetchell/research-repo-tools/pull/358)
+- Fingerprint Cargo builds, validate Semgrep rules, and synchronize opted-in MSRVs [#357](https://github.com/acgetchell/research-repo-tools/pull/357)
+- Verify staged benchmarks and recover release evidence [#356](https://github.com/acgetchell/research-repo-tools/pull/356)
+- Model measurement, release, and review states explicitly [#355](https://github.com/acgetchell/research-repo-tools/pull/355)
+- Number recoverable steps in the guide and template [#350](https://github.com/acgetchell/research-repo-tools/pull/350)
+
+### Changed
+
+- Model measurement, release, and review states explicitly [#355](https://github.com/acgetchell/research-repo-tools/pull/355)
+  [`fb16e34`](https://github.com/acgetchell/research-repo-tools/commit/fb16e343b57228056a7e2223e5f131f3859725c3)
+
+  Distinguish unbound calibration targets from runnable studies and make sampling policies and baseline modes explicit. Reject conflicting sample names and
+  incomplete release evidence before acquisition or provider calls.
+
+  Separate review quotes from saved consent requests, model registry publication states, and simplify workflow action references and trial recovery. Cover the
+  supported constructors and failure paths in installed consumer tests.
+
+- Verify staged benchmarks and recover release evidence [#356](https://github.com/acgetchell/research-repo-tools/pull/356)
+  [`180223d`](https://github.com/acgetchell/research-repo-tools/commit/180223d23d98d8566c53b9e2108389b0eb57bd91)
+
+#### feat(release): verify staged benchmarks and recover release evidence
+
+  Bind verification to provider-backed run attempts, confirm the live draft inventory, and recover interrupted benchmark and published-event receipts. Run
+  installed consumer contracts directly through pytest.
+
+#### fix(release): enforce attempt deadlines and preserve benchmark recovery evidence
+
+#### test(release): cover recovery races and verify timed-out workloads stop
+
+#### fix(benchmarks): retain transient recovery read failures across reruns
+
+- test(benchmarks): verify workload termination and exact draft rejection reasons
+
+---
+
+- Fingerprint Cargo builds, validate Semgrep rules, and synchronize opted-in MSRVs [#357](https://github.com/acgetchell/research-repo-tools/pull/357)
+  [`f8ecc98`](https://github.com/acgetchell/research-repo-tools/commit/f8ecc987aad9db6a5851af1a4250c8aed8e11a25)
+
+#### feat: fingerprint Cargo builds and validate consumer tooling
+
+  Add Cargo build provenance, verified Semgrep rule validation, and opt-in MSRV synchronization. Repair release, calibration, notebook, and portability defects
+  found in the whole-repository review.
+
+#### fix: track Cargo build inputs and preserve concurrent manifest edits
+
+  Resolve deferred Python writers in their lexical scopes, bound release polling and retries by one deadline, and rebuild notebook kernels after a probe
+  timeout. Restore the native source job order and cover the review regressions in source and installed-package tests.
+
+#### fix: respect global rebinding order and Cargo environment precedence
+
+  Follow direct Python calls when global bindings affect writer detection. Resolve compiler wrappers through the configured Cargo PATH and fingerprint ambient
+  overrides of declared build inputs. Verify manifest rollback with a failure after publication.
+
+---
+
+- Prepare exact GitHub Actions updates and clarify Python API contracts [#358](https://github.com/acgetchell/research-repo-tools/pull/358)
+  [`e04abf8`](https://github.com/acgetchell/research-repo-tools/commit/e04abf8bf19020cf7b78cfcf30bec602f04e9fa8)
+
+  - Prepare exact GitHub Actions updates and model Python tooling contracts explicitly
+  - Recheck wrapper versions, preserve native measurement globs, and verify consumer guidance
+
+  Protect scanner destinations from separate Git metadata and isolate the uv workspace probe. Exercise the reviewed Actions plan during concurrent input changes
+  and document tested changelog and dataset workflows.
+
+  - Replay measured glob rules and resolve wrapper pins from their configuration source
+
+### Documentation
+
+- Number recoverable steps in the guide and template [#350](https://github.com/acgetchell/research-repo-tools/pull/350)
+  [`cbf7109`](https://github.com/acgetchell/research-repo-tools/commit/cbf71094391658d5a554074e94e065b0b0fe236c)
+
 ## [0.3.6] - 2026-12-07
 
 ### Merged Pull Requests
@@ -730,6 +805,7 @@ Older releases are archived by minor series:
 - [0.2.x](docs/archives/changelog/0.2.md)
 - [0.1.x](docs/archives/changelog/0.1.md)
 
+[0.3.7]: https://github.com/acgetchell/research-repo-tools/compare/v0.3.6...v0.3.7
 [0.3.6]: https://github.com/acgetchell/research-repo-tools/compare/v0.3.5...v0.3.6
 [0.3.5]: https://github.com/acgetchell/research-repo-tools/compare/v0.3.4...v0.3.5
 [0.3.4]: https://github.com/acgetchell/research-repo-tools/compare/v0.3.3...v0.3.4
