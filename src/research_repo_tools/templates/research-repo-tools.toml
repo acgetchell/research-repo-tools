@@ -103,7 +103,7 @@ date-policy = "declared"
 # [sarif.drivers]
 # "Scanner" = ["project."]
 
-# Semgrep scan policy; repository-owned rules and exclusions remain local.
+# Select shared Semgrep rule IDs alongside the repository's own rules.
 # [semgrep]
 # batch-size = 100
 # config = "semgrep.yaml"
@@ -115,6 +115,7 @@ date-policy = "declared"
 # report-layout = "aggregate"
 # rustdoc-exclude = []
 # rustdoc-include = ["**"]
+# shared-rules = ["rrt.github-actions.uv-sync-locked-in-workflows"]
 # target-timeout = 120
 # timeout = 300
 

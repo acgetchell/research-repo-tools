@@ -262,3 +262,107 @@ write()
 stream: writer("out", "w") = None
 from io import open as writer
 __annotations__
+# reject: a function binding does not hide a constructed path writer
+from pathlib import Path
+def unrelated():
+    global marker
+Path("out").open("w")
+# accept: a relative module's opener is still a module API
+from . import archive
+def unrelated():
+    global marker
+archive.open("w")
+# reject: a default calls the writer before the definition shadows it
+from io import open as writer
+def writer(stream=writer("out", "w")):
+    global marker
+# reject: a decorator calls the writer before the definition shadows it
+from io import open as writer
+@decorate(writer("out", "w"))
+def writer():
+    global marker
+# reject: indirect invocation after a direct archive call sees the writer
+import tarfile as backend
+def write():
+    backend.open("out", "w")
+def unrelated():
+    global marker
+write()
+import io as backend
+callbacks = [write]
+callbacks[0]()
+# accept: a direct archive call is complete before the module changes
+import tarfile as backend
+def archive():
+    global backend
+    backend.open("out", "w")
+archive()
+import io as backend
+# reject: an indexed callback uses the writer between archive imports
+import tarfile as backend
+def emit():
+    backend.open("out", "w")
+def unused():
+    global marker
+emit()
+callbacks = [emit]
+import io as backend
+callbacks[0]()
+import tarfile as backend
+# accept: an indexed callback opens an archive before the writer import
+import tarfile as backend
+def emit():
+    backend.open("out", "w")
+def unused():
+    global marker
+callbacks = [emit]
+callbacks[0]()
+import io as backend
+# reject: callback order matters without a global declaration
+import tarfile as backend
+def emit():
+    backend.open("out", "w")
+callbacks = (emit,)
+import io as backend
+callbacks[-1]()
+import tarfile as backend
+# accept: only the chosen slot runs with the writer import
+import tarfile as backend
+def emit():
+    backend.open("out", "w")
+def noop():
+    pass
+callbacks = [emit, noop]
+emit()
+import io as backend
+callbacks[1]()
+import tarfile as backend
+# reject: an annotated table keeps the function captured before its name changes
+import tarfile as backend
+def emit():
+    backend.open("out", "w")
+callbacks: tuple = (emit,)
+def emit():
+    pass
+import io as backend
+callbacks[0]()
+import tarfile as backend
+# reject: a callback selected at runtime sees the later module binding
+import tarfile as backend
+def emit():
+    backend.open("out", "w")
+def choose(slot):
+    global backend
+    callbacks = [emit]
+    callbacks[slot]()
+import io as backend
+choose(0)
+# reject: recursive calls terminate analysis and preserve the writer binding
+import io as backend
+def write(depth):
+    global backend
+    if depth:
+        write(depth - 1)
+    else:
+        backend.open("out", "w")
+write(1)

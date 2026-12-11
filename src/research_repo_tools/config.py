@@ -37,6 +37,7 @@ FIELDS = {
         "report-layout",
         "rustdoc-exclude",
         "rustdoc-include",
+        "shared-rules",
         "target-timeout",
         "timeout",
         "cwd",
@@ -248,6 +249,7 @@ class SemgrepSettings:
     failure_reports: Literal["clear", "retain"] = "clear"
     rustdoc_include: tuple[str, ...] = ("**",)
     rustdoc_exclude: tuple[str, ...] = ()
+    shared_rules: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         for name in ("batch_size", "jobs", "target_timeout", "timeout"):
@@ -268,6 +270,12 @@ class SemgrepSettings:
         if not isinstance(self.report_category, str) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", self.report_category) is None:
             raise ValueError("semgrep.report-category must be a filename-safe identifier")
         object.__setattr__(self, "counts", _fixture_counts(self.counts))
+        if not isinstance(self.shared_rules, (list, tuple)):
+            raise ValueError("semgrep.shared-rules must be an array of rule IDs")
+        shared = tuple(_string(name, "semgrep.shared-rules") for name in self.shared_rules)
+        if len(shared) != len(set(shared)):
+            raise ValueError("duplicate rule ID in semgrep.shared-rules")
+        object.__setattr__(self, "shared_rules", shared)
 
 
 @dataclass(frozen=True, slots=True)
@@ -625,6 +633,7 @@ def parse(value: object, *, root: Path) -> Config:
             failure_reports=cast(Literal["clear", "retain"], semgrep.get("failure-reports", "clear")),
             rustdoc_include=cast(tuple[str, ...], semgrep.get("rustdoc-include", ("**",))),
             rustdoc_exclude=cast(tuple[str, ...], semgrep.get("rustdoc-exclude", ())),
+            shared_rules=cast(tuple[str, ...], semgrep.get("shared-rules", ())),
         ),
         sarif=_sarif_policy(sarif) if "sarif" in data else None,
         release=ReleasePolicy(

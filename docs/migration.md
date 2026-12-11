@@ -48,7 +48,7 @@ keeps the minimum in force. See [selector and range handling](UPDATING_DEPENDENC
 
 ## Python 3.15 validation contract
 
-Migrate legacy Python 3.14 selectors using the bootstrap from the pinned release.
+Migrate older consumer Python selectors using the bootstrap from the pinned release.
 It can start on an older interpreter and select a compatible one for the target.
 After updating the metadata, selector and lock, build the consumer's wheel and
 sdist. Check their `Requires-Python` and test installation on supported and
@@ -162,7 +162,7 @@ configuration at the configured root. Run live reviews only when authorized.
 | `tooling/security_tools.py`, `tooling/security-tools.toml` | Exact `toolchain.binaries`, verified release installation | Selected versions and consumer setup/cache wrappers |
 | `tooling/security_scan.py` | `security osv`, `security secrets`, shared portable inventory | Lockfile selection, allowlists, schedules, workflow permissions and report upload |
 | Generic inventory/report and Rust-doc parts of `tooling/semgrep.py` | `semgrep scan --rust-docs`, `semgrep check-fixtures --rust-docs` | Rules, scientific/model-loading restrictions, annotated fixtures and selected paths |
-| Isolated scanner-project launchers | Shared compatibility range and overrides, with the exact scanner selected by the consumer lock and verified by `semgrep setup` | Rule configuration, representation/extraction scope, fixtures, suppression policy and current-report upload gate |
+| Isolated scanner-project launchers | Shared compatibility range and overrides, with the exact scanner selected by the consumer lock and verified at scan time | Rule configuration, representation/extraction scope, fixtures, suppression policy and current-report upload gate |
 | Old package-managed tool installation cleanup | `toolchain clean`, included in the packaged `just clean` recipe | Retention roots for other consumers sharing the store |
 | Python coverage shard/run cleanup | `coverage clean` through `just clean-coverage`, also included in `just clean` | Custom artifact layouts and the decision to discard failed-run evidence |
 

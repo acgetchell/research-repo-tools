@@ -1376,7 +1376,7 @@ class TestPublishingConsumer:
             assert archive_path.read_bytes() == migrated
 
     def test_managed_cargo_home_preserves_oidc_token_and_failed_publish_status(self):
-        plan = toolchain_config.Toolchain(self.root, "0.12.23", "3.14", toolchain_config.RustToolchain("1.98.0", (), (), "minimal"), ())
+        plan = toolchain_config.Toolchain(self.root, "0.12.23", "3.15", toolchain_config.RustToolchain("1.98.0", (), (), "minimal"), ())
         runtime = toolchain.Runtime(plan)
         user_home = self.root / "user cargo"
         status = toolchain.Status("uv", "0.12.23", "0.12.23", sys.executable, True)

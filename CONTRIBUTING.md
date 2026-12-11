@@ -42,8 +42,7 @@ uv internally. Run `just setup` again after changing tool declarations.
 The installed `python_baseline.DEVELOPMENT_PYTHON` authority selects Python 3.15;
 `.python-version` mirrors it and CI reads that file. `project.requires-python`
 declares the separate runtime contract, now `>=3.15`: selected CLI/handler modules
-use explicit `lazy` import syntax. There is one implementation, with no 3.14
-fallback. The standard-library adoption bootstrap can still start on older Python.
+use explicit `lazy` import syntax. The standard-library adoption bootstrap can still start on older Python.
 The Ruff target and packaged policy select `py315`. Advance these mirrors together
 and regenerate the universal lock with uv; keep distribution versions fixed unless
 the interpreter requires a dependency change.
@@ -106,7 +105,6 @@ including changelog and release recipes.
 | `just security-check-exceptions CANDIDATE [ARGS...]` | Compare proposed Gitleaks exceptions with the baseline policy |
 | `just security-findings [ARGS...]` | Summarize the redacted reports from a completed Gitleaks scan |
 | `just security-secrets [ARGS...]` | Run the pinned managed Gitleaks scanner |
-| `just semgrep-setup` | Verify Semgrep in the shared locked Python environment |
 | `just setup` | Install user Just and synchronize the declared development environment |
 | `just sync` | Synchronize the locked development environment |
 | `just tag TAG [--commit SHA] [--force]` | Verify the reviewed commit and print the new local tag and annotation (maintainer only). Use `--force` for [guarded unpublished-candidate recovery](docs/RECOVERING_RELEASES.md#9-replace-the-local-tag). |
@@ -267,8 +265,7 @@ incomplete or nonfinite worker measurements stop JSON publication. The output
 path must be separate from the measured sources, harness, and executables.
 Selection/validation timing excludes installation and imports; help/version timing
 includes process startup. Write JSON to a review-evidence location, not to a current
-guidance document. Historical 3.14 measurements use the pre-migration source only.
-Compare before/after within 3.15; cross-version timings are descriptive, not proof
+guidance document. Compare before/after within 3.15; cross-version timings are descriptive, not proof
 of an interpreter gain. Run timing separately from tests and installation work.
 Use `--jit-pair` with an already prepared JIT-capable interpreter to alternate
 `PYTHON_JIT=0/1` within the same build. The harness verifies both settings were

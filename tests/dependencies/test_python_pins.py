@@ -22,7 +22,7 @@ def lock_text(**packages: str) -> str:
 def project_text(*requirements: str) -> str:
     """Return a minimal project with a mixed development requirement group."""
     rendered = "\n".join((f'    "{requirement}",' for requirement in requirements))
-    return f'[build-system]\nrequires = ["setuptools>=83"]\n\n[project]\nname = "fixture"\nversion = "0.1.0"\nrequires-python = ">=3.14"\ndependencies = ["packaging>=26"]\n\n[dependency-groups]\ndev = [\n{rendered}\n]\n'
+    return f'[build-system]\nrequires = ["setuptools>=83"]\n\n[project]\nname = "fixture"\nversion = "0.1.0"\nrequires-python = ">=3.15"\ndependencies = ["packaging>=26"]\n\n[dependency-groups]\ndev = [\n{rendered}\n]\n'
 
 
 def resolution_metadata(args: list[str]) -> dict[str, object]:
@@ -35,21 +35,21 @@ def resolution_metadata(args: list[str]) -> dict[str, object]:
 
 def test_parse_project_selects_only_exact_simple_dev_pins() -> None:
     python_version, pins = update_python_dev_pins.parse_project(project_text("pytest>=9.1", "ruff==0.16.2", "semgrep==1.172.0", "ty~=0.0.66"))
-    assert python_version == SpecifierSet(">=3.14")
+    assert python_version == SpecifierSet(">=3.15")
     assert pins == [update_python_dev_pins.DevPin("ruff", "0.16.2"), update_python_dev_pins.DevPin("semgrep", "1.172.0")]
 
 
 def test_parse_project_leaves_compound_and_wildcard_requirements_unmanaged() -> None:
     python_version, pins = update_python_dev_pins.parse_project(
-        project_text("ruff==0.16.2,!=0.16.3", "semgrep==1.172.*", "ty==0.0.66; python_version >= '3.14'")
+        project_text("ruff==0.16.2,!=0.16.3", "semgrep==1.172.*", "ty==0.0.66; python_version >= '3.15'")
     )
-    assert python_version == SpecifierSet(">=3.14")
+    assert python_version == SpecifierSet(">=3.15")
     assert pins == []
 
 
 def test_parse_project_accepts_group_without_exact_pins() -> None:
     python_version, pins = update_python_dev_pins.parse_project(project_text("pytest>=9.1", "ruff~=0.16"))
-    assert python_version == SpecifierSet(">=3.14")
+    assert python_version == SpecifierSet(">=3.15")
     assert pins == []
 
 
@@ -77,7 +77,7 @@ def test_tooling_group_is_a_retained_constraint_not_an_upgrade_target(name, incl
     ],
 )
 def test_invalid_dependency_group_includes_rejected(groups):
-    text = '[project]\nrequires-python=">=3.14"\n[dependency-groups]\n' + groups
+    text = '[project]\nrequires-python=">=3.15"\n[dependency-groups]\n' + groups
     with pytest.raises((ValueError, TypeError)):
         update_python_dev_pins.parse_project(text)
 
@@ -109,7 +109,7 @@ def test_update_dev_pins_resolves_then_applies_one_exact_transaction(tmp_path: P
         calls.append((command, args, kwargs))
         if args[:2] == ["export", "--script"]:
             assert resolution_metadata(args) == {
-                "requires-python": ">=3.14",
+                "requires-python": ">=3.15",
                 "dependencies": ["packaging>=26", "pytest>=9.1", "ruff>=0.16.2", "semgrep>=1.172.0", "ty~=0.0.66"],
             }
             output = "ruff==0.16.4\nsemgrep==1.174.0\nmcp==1.29.0\n"
@@ -428,7 +428,7 @@ def test_resolve_latest_pins_keeps_ranged_constraints(tmp_path: Path, monkeypatc
         return subprocess.CompletedProcess([command, *args], 0, stdout="ruff==0.16.4\n", stderr="")
 
     monkeypatch.setattr(update_python_dev_pins, "run_safe_command", fake_run)
-    resolved = update_python_dev_pins.resolve_latest_pins([update_python_dev_pins.DevPin("ruff", "0.16.2")], SpecifierSet(">=3.14"), tmp_path)
+    resolved = update_python_dev_pins.resolve_latest_pins([update_python_dev_pins.DevPin("ruff", "0.16.2")], SpecifierSet(">=3.15"), tmp_path)
     assert resolved == [update_python_dev_pins.DevPin("ruff", "0.16.4")]
     assert len(calls) == 1
     assert calls[0][2] == {"cwd": tmp_path, "env": None, "timeout": update_python_dev_pins.UV_RESOLVE_TIMEOUT_SECONDS}
@@ -436,13 +436,13 @@ def test_resolve_latest_pins_keeps_ranged_constraints(tmp_path: Path, monkeypatc
 
 
 def test_resolution_retains_project_and_compound_constraints_on_managed_distributions() -> None:
-    manifest = project_text("packaging==26.2", "packaging<27", "packaging!=26.4; python_version >= '3.14'", "ruff==0.16.2,!=0.16.3")
+    manifest = project_text("packaging==26.2", "packaging<27", "packaging!=26.4; python_version >= '3.15'", "ruff==0.16.2,!=0.16.3")
     _python, pins = update_python_dev_pins.parse_project(manifest)
     assert update_python_dev_pins._resolution_requirements(manifest, pins) == [
         "packaging>=26",
         "packaging>=26.2",
         "packaging<27",
-        "packaging!=26.4; python_version >= '3.14'",
+        "packaging!=26.4; python_version >= '3.15'",
         "ruff==0.16.2,!=0.16.3",
     ]
 
@@ -549,12 +549,12 @@ def test_update_dev_pins_removes_new_lock_after_failed_transaction(tmp_path: Pat
 def minimal_project_text(*requirements: str) -> str:
     """Return a minimal project with exact development-tool pins."""
     rendered = "\n".join((f'    "{requirement}",' for requirement in requirements))
-    return f'[project]\nname = "fixture"\nversion = "0.1.0"\nrequires-python = ">=3.14"\n\n[dependency-groups]\ndev = [\n{rendered}\n]\n'
+    return f'[project]\nname = "fixture"\nversion = "0.1.0"\nrequires-python = ">=3.15"\n\n[dependency-groups]\ndev = [\n{rendered}\n]\n'
 
 
 def test_parse_project_accepts_exact_simple_dev_pins() -> None:
     python_version, pins = update_python_dev_pins.parse_project(minimal_project_text("ruff==0.16.2", "semgrep==1.172.0"))
-    assert python_version == SpecifierSet(">=3.14")
+    assert python_version == SpecifierSet(">=3.15")
     assert pins == [update_python_dev_pins.DevPin("ruff", "0.16.2"), update_python_dev_pins.DevPin("semgrep", "1.172.0")]
 
 
@@ -572,7 +572,7 @@ def test_exact_pin_transaction_without_build_metadata_or_lock(tmp_path: Path, mo
         calls.append((command, args, kwargs))
         output = "ruff==0.16.4\nsemgrep==1.174.0\nmcp==1.29.0\n" if args[:2] == ["export", "--script"] else ""
         if args[0] == "export":
-            assert resolution_metadata(args) == {"requires-python": ">=3.14", "dependencies": ["ruff>=0.16.2", "semgrep>=1.172.0"]}
+            assert resolution_metadata(args) == {"requires-python": ">=3.15", "dependencies": ["ruff>=0.16.2", "semgrep>=1.172.0"]}
         if args[0] == "add":
             pyproject.write_text(minimal_project_text("ruff==0.16.4", "semgrep==1.174.0"), encoding="utf-8", newline="\n")
             pyproject.with_name("uv.lock").write_text(lock_text(ruff="0.16.4", semgrep="1.174.0"), encoding="utf-8", newline="\n")
@@ -589,10 +589,10 @@ def test_exact_pin_transaction_without_build_metadata_or_lock(tmp_path: Path, mo
     )
 
 
-@pytest.mark.parametrize("requires", [">=3.14.1", ">=3.14,<3.15", ">=3.14,!=3.14.1", "~=3.14.1", "==3.14.*"])
+@pytest.mark.parametrize("requires", [">=3.15.1", ">=3.15,<3.16", ">=3.15,!=3.15.1", "~=3.15.1", "==3.15.*"])
 def test_resolver_receives_complete_python_constraints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, requires: str) -> None:
     manifest = tmp_path / "pyproject.toml"
-    manifest.write_text(project_text("ruff==0.16.2").replace(">=3.14", requires), encoding="utf-8", newline="\n")
+    manifest.write_text(project_text("ruff==0.16.2").replace(">=3.15", requires), encoding="utf-8", newline="\n")
     constraints, pins = update_python_dev_pins.parse_project(manifest.read_text())
     sources: list[Path] = []
 
@@ -606,10 +606,10 @@ def test_resolver_receives_complete_python_constraints(tmp_path: Path, monkeypat
     assert sources and all(not path.exists() for path in sources)
 
 
-@pytest.mark.parametrize("requires", ["42", '"invalid"', '">=3.15,<3.14"'])
+@pytest.mark.parametrize("requires", ["42", '"invalid"', '">=3.16,<3.15"'])
 def test_invalid_python_constraints_fail_before_resolution(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, requires: str) -> None:
     manifest = tmp_path / "pyproject.toml"
-    manifest.write_text(project_text("ruff==0.16.2").replace('">=3.14"', requires), encoding="utf-8", newline="\n")
+    manifest.write_text(project_text("ruff==0.16.2").replace('">=3.15"', requires), encoding="utf-8", newline="\n")
     original = manifest.read_bytes()
     monkeypatch.setattr(update_python_dev_pins, "run_safe_command", lambda *_args, **_kwargs: pytest.fail("uv ran with invalid Python constraints"))
 

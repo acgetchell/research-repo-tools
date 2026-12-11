@@ -74,9 +74,8 @@ arguments in lexicographic order.
 | `just security-findings [ARGS...]` | Read the redacted Gitleaks history and working-tree JSON reports |
 | `just security-osv LOCKFILE...` | Audit explicitly selected uv.lock/Cargo.lock files |
 | `just security-secrets [ARGS...]` | Scan full reachable history and current tracked/nonignored files |
-| `just semgrep-check` | Validate the consumer's Semgrep rules and fixtures |
-| `just semgrep-setup` | Verify the locked Semgrep scanner in the shared Python environment |
-| `just semgrep-validate` | Run native validation on the configured Semgrep rule file |
+| `just semgrep-check` | Check fixtures for local and selected shared Semgrep rules |
+| `just semgrep-validate` | Run native validation on local and selected shared Semgrep rules |
 | `just setup` | Install and verify declared tools, then synchronize the Python environment |
 | `just shared-python-plan VERSION` | Preview mandatory Python-minimum and optional tool-profile adoption outside the old environment |
 | `just shared-python-update VERSION` | Apply the migration and recreate the locked environment and notebook kernel |
@@ -132,7 +131,7 @@ root/configuration options before the group. See
 | Review | `review branch`, `review deny`, `review resume`, `review uncommitted` | Opt-in review, typed quote-and-stop and one-use explicit paid resume |
 | SARIF | `sarif split` | Consumer-selected drivers/namespaces, corrected rule indices and complete output generations |
 | Security | `security check-exceptions`, `findings`, `osv`, `secrets` | Scan dependencies and secrets, inspect redacted findings, and compare a proposed Gitleaks policy with the baseline. [Exception review](RUNNING_CHECKS.md#reviewing-gitleaks-exceptions) |
-| Semgrep | `semgrep check-fixtures`, `check-reports`, `scan`, `setup`, `validate` | Validate consumer rules, explicit inventory, reports and fixture expectations |
+| Semgrep | `semgrep check-fixtures`, `check-reports`, `scan`, `validate` | Validate consumer rules, explicit inventory, reports and fixture expectations |
 | Setup | `setup` | Require uv; install user Just and declared tools; sync the locked environment |
 | Tectonic dependencies | `tectonic discover`, `export` | Read-only pkg-config/vcpkg discovery; consumer-owned provisioning |
 | Templates | `templates NAME` | Shared changelog, release guide/OIDC workflow, just, TOML, and rumdl resources |

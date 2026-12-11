@@ -211,6 +211,12 @@ class Provider:
 
 
 class TestReuseConsumer:
+    @pytest.mark.parametrize(("assets", "error"), [(["sample", 1], "filename string"), (["sample", "sample"], "duplicate required assets")])
+    def test_invalid_required_assets_fail_before_any_remote_read(self, tmp_path, assets, error):
+        with patch("research_repo_tools.release_publishing._verify_publication", side_effect=AssertionError("unexpected remote read")):
+            with pytest.raises(ValueError, match=error):
+                verify_publication_visibility(tmp_path, "example/project", "v1.0.0", registry="pypi", package="sample", required_assets=assets)
+
     def test_required_assets_preserve_filenames_and_reject_scalar_text(self, tmp_path):
         checks = (RequiredCheck("native", 15368),)
         names: Any = ["bin"]

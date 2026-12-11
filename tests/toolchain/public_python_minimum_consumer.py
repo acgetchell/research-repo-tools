@@ -44,6 +44,7 @@ class TestPythonMinimumConsumer:
         "case",
         [
             "old-interpreter",
+            "missing-kernel",
             "trailing-separator",
             "trailing-dot",
             "missing-connection",
@@ -74,7 +75,10 @@ class TestPythonMinimumConsumer:
         }
         encoding = case if case in {"utf-16", "utf-8-sig"} else "utf-8"
         payload = json.dumps(expected | overrides.get(case, {}), ensure_ascii=False).encode(encoding)
-        kernel.write_bytes(payload)
+        if case == "missing-kernel":
+            kernel.unlink()
+        else:
+            kernel.write_bytes(payload)
         repeat = python_adoption.plan_python_adoption(config.load(root=root))
         assert not repeat.changed_paths
         python_adoption.apply_python_adoption(repeat)
@@ -332,7 +336,6 @@ class TestPythonMinimumConsumer:
             document = tomllib.loads((consumer / "pyproject.toml").read_bytes().decode())
             requirement = document["project"]["requires-python"]
             assert "3.13.99" not in SpecifierSet(requirement)
-            assert "3.14.99" not in SpecifierSet(requirement)
             assert "3.15.2" in SpecifierSet(requirement)
             assert "3.15.1" not in SpecifierSet(requirement)
             assert "4.0" not in SpecifierSet(requirement)

@@ -24,6 +24,31 @@ from research_repo_tools.release_assets import GitHubRelease
 from research_repo_tools.toolchain_config import RUSTUP_VERSION, BinaryTool, executable
 
 
+def test_inherited_root_msrv_updates_only_the_workspace_owner():
+    cargo = (
+        b"[package]\nrust-version.workspace=true\n[package.metadata]\nrust-version='1.78'\nscore=nan\n"
+        b"[workspace.package]\nrust-version='1.78' # shared minimum\n"
+    )
+    originals = {"rust-toolchain.toml": b"[toolchain]\nchannel='1.98.0'\n", "Cargo.toml": cargo}
+    changes = toolchain_config.rust_adoption_changes(originals, "1.98.0", inherit_msrv=True)
+    assert changes == {"Cargo.toml": cargo.replace(b"'1.78' # shared", b"'1.98.0' # shared")}
+    assert toolchain_config.rust_adoption_changes(originals | changes, "1.98.0", inherit_msrv=True) == {}
+
+
+@pytest.mark.parametrize(
+    ("pin", "cargo", "error"),
+    [
+        (None, b"", "requires a tracked rust-toolchain.toml"),
+        (b"[toolchain]\nchannel='1.80.0'", None, "requires a tracked Cargo.toml"),
+        (b"[toolchain]\nchannel='1.80.0'", b"[package]\nrust-version.workspace=true", "requires a declared"),
+        (b"[toolchain]\nchannel='1.80.0'", b"[workspace.package]\nrust-version=78", "rust-version must be a string"),
+    ],
+)
+def test_msrv_adoption_rejects_missing_or_invalid_owners(pin, cargo, error):
+    with pytest.raises(ValueError, match=error):
+        toolchain_config.rust_adoption_changes({"rust-toolchain.toml": pin, "Cargo.toml": cargo}, "1.98.0", inherit_msrv=True)
+
+
 class SelectedTools:
     """Inert installer/process boundary; all selection and verification stays real."""
 

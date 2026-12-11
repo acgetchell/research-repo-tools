@@ -317,8 +317,7 @@ def parser() -> argparse.ArgumentParser:
     scan.add_argument("--rustdoc-exclude", action="append", default=None)
     scan.add_argument("--rustdoc-include", action="append", default=None)
     scan.add_argument("--target-timeout", type=int)
-    semgrep.add_parser("setup", help="verify Semgrep in the shared locked Python environment")
-    semgrep.add_parser("validate", help="validate the configured rule file with the verified scanner")
+    semgrep.add_parser("validate", help="validate local and selected shared rules with the verified scanner")
     groups.add_parser("setup", help="install Just and declared tools, configure PATH, and sync the locked environment")
     from research_repo_tools.changelog import TEMPLATES
 
@@ -665,7 +664,7 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
     if args.group == "setup":
         from research_repo_tools import toolchain, toolchain_config, toolchain_setup
 
-        toolchain_setup.setup(toolchain.Runtime(toolchain_config.load(settings)), semgrep=settings.semgrep.config is not None)
+        toolchain_setup.setup(toolchain.Runtime(toolchain_config.load(settings)))
         return 0
     if args.group == "toolchain":
         from research_repo_tools import toolchain, toolchain_config
@@ -858,13 +857,6 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
             from research_repo_tools.semgrep_scan import require_current_reports
 
             require_current_reports(settings.path(args.output))
-            return 0
-        if args.action == "setup":
-            from research_repo_tools import semgrep_tool
-            from research_repo_tools.scanner_output import _print
-
-            scanner = semgrep_tool.verify(settings.root)
-            _print(f"Semgrep {scanner.version}: {scanner.path}")
             return 0
         from research_repo_tools.semgrep_scan import check_documentation_fixtures, scan
 

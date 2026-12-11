@@ -62,10 +62,11 @@ class ScanInput:
         return result
 
 
-def _scan_groups(root: Path, names: tuple[str, ...], temporary: Path, configuration: Path, rust_docs: bool, policy: config.SemgrepSettings):
+def _scan_groups(settings: config.Config, names: tuple[str, ...], temporary: Path, rust_docs: bool, policy: config.SemgrepSettings):
     """Give each block its source-relative name, without rewriting path filters."""
+    root = settings.root
     originals = [ScanInput(root / name, root / name, name) for name in names]
-    rules = [representation_rules(rule) for rule in semgrep.rules(configuration).values()]
+    rules = [representation_rules(rule) for rule in semgrep.configured_rules(settings).values()]
     source_rules = [rule["source"] for rule in rules if "source" in rule]
     if not source_rules:
         raise ValueError("original sources require source rules; keep original/prose checks additive")
@@ -506,8 +507,8 @@ def scan(
         and value is not None
     }
     policy = replace(settings.semgrep, **overrides)
-    if not include or policy.config is None:
-        raise ValueError("Semgrep scan requires explicit include patterns and semgrep.config")
+    if not include or (policy.config is None and not policy.shared_rules):
+        raise ValueError("Semgrep scan requires explicit include patterns and semgrep.config or semgrep.shared-rules")
     names = security_inventory(settings.root, include=include, exclude=exclude)
     if not names:
         raise ValueError("no Semgrep inputs selected")
@@ -546,7 +547,6 @@ def scan(
 
 def _scan(settings: config.Config, names: tuple[str, ...], destination: Path, policy: config.SemgrepSettings, rust_docs: bool, attempt: dict[str, Any]) -> int:
     """Scan selected files and extracted Rust blocks, validating each JSON and SARIF pair before publishing the report directory."""
-    assert policy.config is not None
     documentation = [name for name in names if Path(name).suffix in {".rs", ".md"}]
     extraction_scope = {
         "enabled": rust_docs,
@@ -557,15 +557,11 @@ def _scan(settings: config.Config, names: tuple[str, ...], destination: Path, po
     }
     with _report_generation(destination, policy, attempt) as candidate, tempfile.TemporaryDirectory(prefix="research-semgrep-scan-") as directory:
         temporary = Path(directory)
-        groups = _scan_groups(settings.root, names, temporary, settings.path(policy.config), rust_docs, policy)
-        binary = semgrep_tool.setup(settings.root)
+        groups = _scan_groups(settings, names, temporary, rust_docs, policy)
+        binary = semgrep_tool.verify(settings.root).path
         env = semgrep_tool._scanner_environment(binary, temporary)
         json_path, sarif_path = temporary / "report.json", temporary / "report.sarif"
-        command = [
-            *semgrep_tool.command(binary),
-            "scan",
-            "--config",
-            str(settings.path(policy.config)),
+        options = [
             "--metrics",
             "off",
             "--disable-version-check",
@@ -583,18 +579,24 @@ def _scan(settings: config.Config, names: tuple[str, ...], destination: Path, po
             "--json",
             "--output",
             str(json_path),
-            "--sarif-output",
-            str(sarif_path),
         ]
         plans = []
         for scan_root, configuration, inputs, is_rust in groups:
-            invocation = command.copy()
-            invocation[invocation.index("--config") + 1] = str(configuration)
             # Native rule path filters see the same source-relative names in
             # every block layer. Force only extracted content through Rust's
             # analyzer even when its logical filename ends in .md.
-            position = invocation.index("--sarif-output")
-            invocation[position:position] = ["--project-root", str(scan_root), *(["--scan-unknown-extensions"] if is_rust else [])]
+            invocation = [
+                *semgrep_tool.command(binary),
+                "scan",
+                "--config",
+                str(configuration),
+                *options,
+                "--project-root",
+                str(scan_root),
+                *(["--scan-unknown-extensions"] if is_rust else []),
+                "--sarif-output",
+                str(sarif_path),
+            ]
             inventory = {item.physical.resolve(): item for item in inputs}
             for batch in argument_batches(invocation, [str(item.physical) for item in inputs], batch_size=policy.batch_size):
                 selected = {Path(path).resolve(): inventory[Path(path).resolve()] for path in batch[len(invocation) :]}

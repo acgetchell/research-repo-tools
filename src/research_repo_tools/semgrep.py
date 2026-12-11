@@ -5,6 +5,7 @@ import tempfile
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
+from importlib.resources import as_file, files
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, assert_never, cast, override
@@ -38,7 +39,7 @@ class _RuleLoader(yaml.SafeLoader):
         return mapping
 
 
-def annotations(text: str, namespace: str = "") -> tuple[tuple[str, str], ...]:
+def annotations(text: str, namespace: str | tuple[str, ...] = "") -> tuple[tuple[str, str], ...]:
     """Extract fixture expectation kinds and rule IDs matching the selected namespace prefix."""
     return tuple(
         (cast(str, match["kind"]), cast(str, name).strip())
@@ -77,7 +78,23 @@ def rules(path: Path) -> dict[str, dict[str, Any]]:
     return result
 
 
-def fixture_rule_ids(path: Path, source: dict[str, dict[str, Any]], namespace: str = "") -> list[str]:
+def configured_rules(config: Config) -> dict[str, dict[str, Any]]:
+    """Combine local rules with the explicit selection from the installed distribution."""
+    section = config.semgrep
+    source = rules(config.path(section.config)) if section.config is not None else {}
+    if section.shared_rules:
+        with as_file(files("research_repo_tools").joinpath("rules", "github-actions.yaml")) as catalog:
+            shared = rules(catalog)
+        for name in section.shared_rules:
+            if name not in shared:
+                raise ValueError(f"unknown Semgrep shared rule: {name}")
+            if name in source:
+                raise ValueError(f"local and shared Semgrep rules have the same ID: {name}")
+            source[name] = shared[name]
+    return source
+
+
+def fixture_rule_ids(path: Path, source: dict[str, dict[str, Any]], namespace: str | tuple[str, ...] = "") -> list[str]:
     """Return referenced rule IDs in first-occurrence order and reject unknown IDs."""
     annotated = annotations(path.read_text(encoding="utf-8"), namespace)
     names = list(dict.fromkeys(name for _, name in annotated))
@@ -144,7 +161,7 @@ class _AnnotationGroup:
     expected: Counter[tuple[str, int]] = field(default_factory=Counter)
 
 
-def _documentation_cases(path: Path, source: dict[str, dict[str, Any]], namespace: str, *, extract: bool = True) -> list[_SpanCase]:
+def _documentation_cases(path: Path, source: dict[str, dict[str, Any]], namespace: str | tuple[str, ...], *, extract: bool = True) -> list[_SpanCase]:
     blocks = documentation_blocks(path) if extract and path.suffix in {".rs", ".md"} else ()
     policies = {name: representation_rules(rule) for name, rule in source.items()}
     lines = _documentation(path, preserve_source=True)
@@ -182,19 +199,18 @@ def check(config: Config, *, rust_docs: bool = False) -> int:
     section = config.semgrep
     if rust_docs and section.counts:
         raise ValueError("documentation fixtures use source annotations; keep count-based fixtures in a separate fixture gate")
-    if section.config is None or section.fixtures is None:
+    if (section.config is None and not section.shared_rules) or (section.config is not None and section.fixtures is None):
         raise ValueError("semgrep.config and semgrep.fixtures must be explicit")
-    source = rules(config.path(section.config))
-    paths = fixtures(config.path(section.fixtures))
-    cwd = config.path(section.cwd)
+    source = configured_rules(config)
+    paths = fixtures(config.path(section.fixtures)) if section.fixtures is not None else []
     counts = section.counts
     missing_paths = counts.keys() - {path.resolve() for path in paths}
     if missing_paths:
         raise ValueError(f"Semgrep count expectations reference missing fixtures: {', '.join(map(str, sorted(missing_paths)))}")
-    namespace = section.namespace
-    selected_rules = {name for name in source if name.startswith(namespace)}
-    if not selected_rules:
-        raise ValueError(f"Semgrep configuration has no rules in namespace {namespace!r}")
+    namespace = (section.namespace, "rrt.github-actions.") if section.shared_rules else section.namespace
+    selected_rules = {name for name in source.keys() - section.shared_rules if name.startswith(section.namespace)}
+    if section.config is not None and not selected_rules:
+        raise ValueError(f"Semgrep configuration has no rules in namespace {section.namespace!r}")
     positives: set[str] = set()
     selected: list[_FixtureCase] = []
     for path in paths:
@@ -237,12 +253,21 @@ def check(config: Config, *, rust_docs: bool = False) -> int:
     missing = selected_rules - positives
     if missing:
         raise ValueError(f"Semgrep rules without positive fixtures: {', '.join(sorted(missing))}")
-    binary = semgrep_tool.setup(config.root)
+    binary = semgrep_tool.verify(config.root).path
     invocation = semgrep_tool.command(binary)
     with tempfile.TemporaryDirectory(prefix="research-repo-semgrep-") as directory:
         temporary = Path(directory)
+        shared_fixture = temporary / "github-actions.fixture.yml"
+        if section.shared_rules:
+            shared_fixture.write_bytes(files("research_repo_tools").joinpath("rules", shared_fixture.name).read_bytes())
+            expected = {key: count for key, count in _expected_findings(shared_fixture).items() if key[0] in section.shared_rules}
+            missing = set(section.shared_rules) - {name for name, _ in expected}
+            if missing:
+                raise ValueError(f"Semgrep shared rules without positive fixtures: {', '.join(sorted(missing))}")
+            selected.append(_SpanCase(shared_fixture, section.shared_rules, expected))
         for index, case in enumerate(selected):
             path, names = case.source, case.names
+            cwd = temporary if path == shared_fixture else config.path(section.cwd)
             count_mode = isinstance(case, _CountCase)
             if case.block is not None:
                 path = temporary / "blocks" / str(index) / path.name

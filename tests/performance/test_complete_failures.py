@@ -62,7 +62,7 @@ def test_unavailable_required_tool_stops_before_gates(tmp_path):
     plan = fixture(current)
     fixture(baseline)
     plan = replace(plan, measurement=replace(plan.measurement, compatible=(*plan.measurement.compatible, "context.cpu")))
-    host = HostMetadata("host", "arch", None, None, None, None, (("python", "Python 3.14"),))
+    host = HostMetadata("host", "arch", None, None, None, None, (("python", "Python 3.15"),))
     with (
         patch("research_repo_tools.measurement.resolve_revision", return_value="a" * 40),
         patch("research_repo_tools.measurement.capture_host", return_value=host),

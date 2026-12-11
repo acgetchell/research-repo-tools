@@ -3,6 +3,7 @@
 import json
 import os
 import time
+from collections import ChainMap
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
 from fnmatch import fnmatchcase
@@ -277,11 +278,12 @@ def parse_plan(document: dict[str, Any]) -> CompleteMeasurementPlan:
         )
         if ("expected" in phase) == ("discovery" in phase):
             raise ValueError("phase requires exactly one of expected or discovery")
-        if "sample-counts" in phase and ("sample-count" in raw or "sample-count" in phase):
+        phase_settings = ChainMap(phase, raw)
+        if "sample-counts" in phase and "sample-count" in phase_settings:
             raise ValueError("choose exactly one of shared sample-count or phase sample-counts")
         counts = tuple((key, _integer(value, "sample count")) for key, value in _object(phase.get("sample-counts", {}), "sample counts").items())
         settings = (
-            None if "sample-counts" in phase else _integer(phase.get("sample-count", raw.get("sample-count", 100)), "sample count"),
+            None if "sample-counts" in phase else _integer(phase_settings.get("sample-count", 100), "sample count"),
             tuple(_statistic(item) for item in _array(raw.get("statistics", ["mean", "median"]), "statistics")),
             _positive(raw.get("confidence-level", 0.95), "confidence level"),
             _unit(raw.get("unit", "ns")),

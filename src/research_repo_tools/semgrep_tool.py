@@ -11,19 +11,18 @@ from importlib.metadata import metadata
 from importlib.resources import files
 from pathlib import Path
 
+import yaml
 from packaging.requirements import Requirement
 from packaging.specifiers import SpecifierSet
 from packaging.utils import canonicalize_name
 from packaging.version import Version
 
 from research_repo_tools import python_baseline, python_locks, release_credentials
-from research_repo_tools._semgrep_launcher import command as command
-from research_repo_tools._semgrep_launcher import command_for_python
 from research_repo_tools.config import Config
 from research_repo_tools.process import ExecutableNotFoundError, resolve_executable, run_command_bytes, run_command_live
 from research_repo_tools.toml_source import set_value, uv_settings
 
-__all__ = ["VerifiedScanner", "adopt_manifest", "command", "constraints", "setup", "validate", "verify"]
+__all__ = ["VerifiedScanner", "adopt_manifest", "command", "constraints", "validate", "verify"]
 
 
 def _supported_versions() -> SpecifierSet:
@@ -70,6 +69,11 @@ def constraints() -> tuple[str, ...]:
     return tuple(line for line in text.splitlines() if line and not line.startswith("#"))
 
 
+def command(binary: Path) -> tuple[str, ...]:
+    """Return the native scanner's argument vector."""
+    return (str(binary),)
+
+
 def _scanner_environment(binary: Path, temporary: Path) -> dict[str, str]:
     env = _environment()
     # The native frontend can delegate to pysemgrep by name.
@@ -84,17 +88,25 @@ def _scanner_environment(binary: Path, temporary: Path) -> dict[str, str]:
 
 def validate(settings: Config) -> int:
     """Stream native rule validation diagnostics and return the scanner's status."""
-    if settings.semgrep.config is None:
-        raise ValueError("Semgrep validation requires semgrep.config")
-    rules = settings.path(settings.semgrep.config)
-    if not rules.is_file():
+    section = settings.semgrep
+    rules = settings.path(section.config) if section.config is not None else None
+    if rules is None and not section.shared_rules:
+        raise ValueError("Semgrep validation requires semgrep.config or semgrep.shared-rules")
+    if rules is not None and not rules.is_file():
         raise ValueError(f"Semgrep configuration must be a regular file: {rules}")
-    binary = setup(settings.root)
-    executable, *launcher = command(binary)
+    binary = verify(settings.root).path
     with tempfile.TemporaryDirectory(prefix="research-semgrep-validate-") as directory:
+        configs = ["--config", str(rules)] if rules is not None else []
+        if section.shared_rules:
+            from research_repo_tools.semgrep import configured_rules
+
+            selected = configured_rules(settings)
+            shared = Path(directory) / "github-actions.yaml"
+            shared.write_text(yaml.safe_dump({"rules": [selected[name] for name in section.shared_rules]}, sort_keys=False), encoding="utf-8", newline="\n")
+            configs.extend(["--config", str(shared)])
         return run_command_live(
-            executable,
-            [*launcher, "scan", "--validate", "--metrics", "off", "--disable-version-check", "--config", str(rules)],
+            binary,
+            ["scan", "--validate", "--metrics", "off", "--disable-version-check", *configs],
             cwd=settings.root,
             env=_scanner_environment(binary, Path(directory)),
             timeout=settings.semgrep.timeout,
@@ -173,13 +185,8 @@ _UV_REDIRECTS = frozenset(
 )
 
 
-def setup(root: Path, *, python: Path | None = None) -> Path:
-    """Return the absolute executable after verifying the scanner."""
-    return verify(root, python=python).path
-
-
 def verify(root: Path, *, python: Path | None = None, uv: str | Path = "uv") -> VerifiedScanner:
-    """Verify Semgrep in this interpreter (or setup's freshly synced project).
+    """Verify Semgrep in the selected interpreter.
 
     Never resolve/install dependencies or select a scanner-specific interpreter.
     Consumers request research-repo-tools[semgrep] in their locked dev graph.
@@ -208,11 +215,10 @@ def verify(root: Path, *, python: Path | None = None, uv: str | Path = "uv") -> 
             raise ValueError("the shared environment did not return an existing absolute Semgrep executable")
         binary = resolve_executable(Path(path), cwd=root, env=env).resolve()
         with tempfile.TemporaryDirectory(prefix="research-semgrep-tool-") as directory:
-            executable, *arguments = command_for_python(binary, interpreter)
             observed = (
                 run_command_bytes(
-                    executable,
-                    [*arguments, "--disable-version-check", "--version"],
+                    binary,
+                    ["--disable-version-check", "--version"],
                     cwd=root,
                     env=_scanner_environment(binary, Path(directory)),
                     timeout=30,
@@ -225,6 +231,6 @@ def verify(root: Path, *, python: Path | None = None, uv: str | Path = "uv") -> 
         return VerifiedScanner(binary, installed)
     except (ExecutableNotFoundError, OSError, ValueError, subprocess.SubprocessError) as error:
         raise RuntimeError(
-            f"Semgrep scanner setup failed: {release_credentials.diagnostics(error)}; "
+            f"Semgrep scanner verification failed: {release_credentials.diagnostics(error)}; "
             "request research-repo-tools[semgrep], adopt its shared override, and sync the locked dev environment"
         ) from error

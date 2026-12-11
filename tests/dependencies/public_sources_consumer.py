@@ -1931,18 +1931,18 @@ class TestSourceWorkflows:
                     "1.2.3.post1": [{"yanked": False, "requires_python": ">=3.15"}],
                     "1.2.4": [{"yanked": False, "requires_python": ">=3.15.1"}],
                     "1.2.5": [{"yanked": False, "requires_python": ">=3.16"}],
-                    "1.2.6": [{"yanked": False, "requires_python": ">=3.14,<3.15"}],
+                    "1.2.6": [{"yanked": False, "requires_python": ">=3.13,<3.15"}],
                 },
             },
         )
         root_dependency = b'[project]\nrequires-python = ">=3.15"\ndependencies = ["research-repo-tools==1.2.3"]\n'
         supplier = b'dependencies = ["research-repo-tools==1.2.3"]\n'
-        older_python = b'requires-python = ">=3.14,<3.15"\n'
+        older_python = b'requires-python = ">=3.13,<3.15"\n'
         for root_bytes, member_bytes, interpreter, expected in (
             (grouped, b'[project]\nrequires-python = ">=3.15.1"\n' + supplier, "3.16.1", "1.2.4"),
             (root_dependency, b'[project]\nrequires-python = ">=3.16"\n', "3.16.1", "1.2.5"),
-            (b"[project]\n" + supplier, b"[project]\n" + older_python, "3.14.7", "1.2.6"),
-            (b"[project]\n" + older_python + supplier, b"[project]\n", "3.14.7", "1.2.6"),
+            (b"[project]\n" + supplier, b"[project]\n" + older_python, "3.13.7", "1.2.6"),
+            (b"[project]\n" + older_python + supplier, b"[project]\n", "3.13.7", "1.2.6"),
             (b"[project]\n" + supplier, b"[project]\n", "3.16.1", "1.2.3.post1"),
         ):
             root_manifest.write_bytes(root_bytes)

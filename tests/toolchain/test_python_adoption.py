@@ -59,7 +59,7 @@ def test_workspace_msrv_preview_apply_and_rollback(consumer, monkeypatch, capsys
     assert not adoption.plan_python_adoption(config.load(root=root)).changed_paths
 
 
-def test_adoption_sets_up_semgrep_with_each_projects_interpreter(consumer):
+def test_adoption_verifies_semgrep_with_each_projects_interpreter(consumer):
     root, calls = consumer
     manifest = root / "pyproject.toml"
     manifest.write_bytes(manifest.read_bytes().replace(b"research-repo-tools==", b"research-repo-tools[semgrep]=="))
@@ -84,7 +84,7 @@ def test_314_to_315_preview_preserves_sources_and_applies_complete_migration(con
     adoption.apply_python_adoption(plan)
     text = (root / "pyproject.toml").read_bytes()
     document = tomllib.loads(text.decode())
-    assert SpecifierSet(document["project"]["requires-python"]) == SpecifierSet(">=3.14,>=3.15")
+    assert SpecifierSet(document["project"]["requires-python"]) == SpecifierSet(">=3.13,>=3.15")
     assert document["dependency-groups"]["tooling"] == ["research-repo-tools==0.1.7"]
     assert document["dependency-groups"]["notebook"] == ["research-repo-tools[notebooks]==0.1.7"]
     assert document["dependency-groups"]["dev"] == [{"include-group": "tooling"}, "ruff==0.16.9"]
@@ -109,7 +109,7 @@ def test_314_to_315_preview_preserves_sources_and_applies_complete_migration(con
 def test_installable_package_inherits_minimum_with_tooling_constraints(consumer, final_table):
     root, _ = consumer
     manifest = root / "pyproject.toml"
-    manifest.write_bytes(manifest.read_bytes().replace(b"package = false", b"package = true").replace(b">=3.14", b">=3.12") + final_table)
+    manifest.write_bytes(manifest.read_bytes().replace(b"package = false", b"package = true").replace(b">=3.13", b">=3.12") + final_table)
     plan = adoption.plan_python_adoption(config.load(root=root))
     document = tomllib.loads(dict(plan.replacements)["pyproject.toml"].decode())
     assert SpecifierSet(document["project"]["requires-python"]) == SpecifierSet(">=3.12,>=3.15")
@@ -141,11 +141,11 @@ def test_adoption_retains_uv_constraints_under_their_existing_group_name(consume
     assert python_baseline.drift(root) == ()
 
 
-@pytest.mark.parametrize("requirement,accepts_zero", [(">=3.14,!=3.15.1,<4", True), (">=3.15.2,<3.16", False)])
+@pytest.mark.parametrize("requirement,accepts_zero", [(">=3.13,!=3.15.1,<4", True), (">=3.15.2,<3.16", False)])
 def test_resolution_and_sync_honor_project_patch_constraints(consumer, requirement, accepts_zero):
     root, calls = consumer
     manifest = root / "pyproject.toml"
-    manifest.write_bytes(manifest.read_bytes().replace(b">=3.14", requirement.encode()))
+    manifest.write_bytes(manifest.read_bytes().replace(b">=3.13", requirement.encode()))
     plan = adoption.plan_python_adoption(config.load(root=root))
     adoption.apply_python_adoption(plan)
     repeat = adoption.plan_python_adoption(config.load(root=root))
@@ -162,7 +162,7 @@ def test_resolution_and_sync_honor_project_patch_constraints(consumer, requireme
         assert ("3.15.0" in constraint) is accepts_zero
         assert "3.15.2" in constraint
         assert "3.15.1" not in constraint
-        assert "3.14.9" not in constraint
+        assert "3.13.9" not in constraint
         assert "3.16.0" not in constraint
     assert (root / ".python-version").read_bytes() == b"3.15\r\n"
 
@@ -290,7 +290,7 @@ def test_ordinary_drift_check_does_not_resolve_or_install(consumer, monkeypatch)
 def test_incompatible_targets_fail_before_resolution(consumer, monkeypatch, target):
     root, _calls = consumer
     manifest = root / "pyproject.toml"
-    manifest.write_bytes(manifest.read_bytes().replace(b"py314", target.encode()))
+    manifest.write_bytes(manifest.read_bytes().replace(b"py313", target.encode()))
     before = snapshot(root)
     with pytest.raises(ValueError, match="incompatible"):
         adoption.plan_python_adoption(config.load(root=root))

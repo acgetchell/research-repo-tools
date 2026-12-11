@@ -124,9 +124,18 @@ of `false` when your development compiler is newer than your supported minimum.
 
 ### Validate Semgrep rules
 
-Set `config` under `[tool.research-repo-tools.semgrep]` to your rule file. Run `just semgrep-validate` using the consumer
-Just template, or invoke `research-repo-tools semgrep validate` in the locked tooling environment. The command streams
-Semgrep's diagnostics and returns its validation exit status.
+Select shared rules by ID alongside your repository's rule file in `pyproject.toml`:
+
+```toml
+[tool.research-repo-tools.semgrep]
+config = "semgrep.yaml"
+fixtures = "tests/semgrep"
+shared-rules = ["rrt.github-actions.uv-sync-locked-in-workflows"]
+```
+
+Run `just semgrep-validate` to validate the combined rules and `just semgrep-check` to run their fixtures.
+Every shared rule is opt-in. RRT ships its fixtures with the rule.
+See the [four GitHub Actions rules and migration guidance](docs/RUNNING_CHECKS.md#shared-github-actions-rules).
 
 ### Fingerprint a Cargo benchmark build
 

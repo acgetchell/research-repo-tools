@@ -1,0 +1,81 @@
+name: Shared workflow rule fixtures
+on:
+  # ok: rrt.github-actions.no-pull-request-target
+  pull_request:
+  # ruleid: rrt.github-actions.no-pull-request-target
+  pull_request_target:
+
+jobs:
+  example:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout with default credentials
+        # ruleid: rrt.github-actions.checkout-persist-credentials-false
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+
+      - name: Checkout without persisted credentials
+        # ok: rrt.github-actions.checkout-persist-credentials-false
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+
+      - name: Read the run ID from the environment
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3
+        with:
+          # ok: rrt.github-actions.github-script-no-expression-interpolation
+          script: |
+            console.log(process.env.RUN_ID)
+        env:
+          RUN_ID: ${{ github.run_id }}
+
+      - name: Interpolate the run ID
+        with:
+          # ruleid: rrt.github-actions.github-script-no-expression-interpolation
+          script: |
+            console.log("${{ github.run_id }}")
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3
+
+      - uses: example/other-action@v1
+        with:
+          # ok: rrt.github-actions.github-script-no-expression-interpolation
+          script: |
+            echo "${{ github.run_id }}"
+
+      - name: Sync dependencies
+        # ruleid: rrt.github-actions.uv-sync-locked-in-workflows
+        run: uv sync --group dev
+
+      - name: Sync locked dependencies
+        # ok: rrt.github-actions.uv-sync-locked-in-workflows
+        run: uv sync --group dev --locked
+
+      # ruleid: rrt.github-actions.uv-sync-locked-in-workflows
+      - run: uv sync --group dev
+      # ok: rrt.github-actions.uv-sync-locked-in-workflows
+      - run: uv sync --group dev --locked
+
+  compact:
+    runs-on: ubuntu-latest
+    steps:
+    # ruleid: rrt.github-actions.checkout-persist-credentials-false
+    - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+    # ok: rrt.github-actions.checkout-persist-credentials-false
+    - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      with:
+        persist-credentials: false
+---
+# ruleid: rrt.github-actions.no-pull-request-target
+on: pull_request_target
+---
+# ruleid: rrt.github-actions.no-pull-request-target
+on: [push, pull_request_target]
+---
+on:
+  - push
+  # ruleid: rrt.github-actions.no-pull-request-target
+  - pull_request_target
+---
+on: push
+env:
+  # ok: rrt.github-actions.no-pull-request-target
+  pull_request_target: fixture-value

@@ -745,6 +745,16 @@ def test_preparation_transport_expiry_keeps_run_identity(monkeypatch, release_ha
         release_handoff._wait_for_preparation(TAG, COMMIT)
 
 
+def test_preparation_preserves_transport_error_before_deadline(monkeypatch, release_handoff):
+    def unavailable(endpoint, *, deadline):
+        raise ValueError("GitHub denied access to the preparation run")
+
+    monkeypatch.setattr(release_handoff, "monotonic", lambda: 0)
+    monkeypatch.setattr(release_handoff, "api", unavailable)
+    with pytest.raises(ValueError, match="denied access to the preparation run"):
+        release_handoff._wait_for_preparation(TAG, COMMIT)
+
+
 @pytest.mark.parametrize("delay", [0, 1])
 def test_preparation_response_must_arrive_within_budget(monkeypatch, release_handoff, delay):
     now = 0

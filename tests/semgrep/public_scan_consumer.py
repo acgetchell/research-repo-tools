@@ -12,7 +12,7 @@ from urllib.parse import quote, unquote
 
 import pytest
 
-from research_repo_tools import config, security, semgrep, semgrep_scan
+from research_repo_tools import config, security, semgrep, semgrep_scan, semgrep_tool
 from research_repo_tools.cli import main
 from research_repo_tools.selection import argument_batches
 
@@ -114,7 +114,8 @@ class TestScanConsumer:
         self.behavior = "findings"
         self.invocation_index = 0
         self.inventory = resources.enter_context(patch.object(semgrep_scan, "security_inventory", return_value=self.names))
-        resources.enter_context(patch.object(semgrep_scan.semgrep_tool, "setup", return_value=self.root / "semgrep"))
+        scanner = semgrep_tool.VerifiedScanner(self.root / "semgrep", "1.189.0")
+        resources.enter_context(patch.object(semgrep_tool, "verify", return_value=scanner))
         resources.enter_context(patch.object(security, "run_command_bytes", side_effect=self.native))
 
     def native(self, binary, args, **kwargs):
@@ -341,8 +342,8 @@ class TestScanConsumer:
         self.behavior = "clean"
         semgrep_scan.scan(self.settings, include=("*.rs",))
         previous = {path: path.read_bytes() for path in semgrep_scan.require_current_reports(output)}
-        with patch.object(semgrep_scan.semgrep_tool, "setup", side_effect=RuntimeError("setup failed")):
-            with pytest.raises(RuntimeError, match="setup failed"):
+        with patch.object(semgrep_tool, "verify", side_effect=RuntimeError("verification failed")):
+            with pytest.raises(RuntimeError, match="verification failed"):
                 semgrep_scan.scan(self.settings, include=("*.rs",), failure_reports="retain")
         assert {path: path.read_bytes() for path in output.iterdir()} == previous
         with pytest.raises(ValueError, match="not current"):

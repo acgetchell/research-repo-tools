@@ -14,7 +14,7 @@ from research_repo_tools import cli, config, notebook_lint, notebooks
 @pytest.fixture
 def consumer(tmp_path):
     (tmp_path / "pyproject.toml").write_text(
-        '[project]\nrequires-python=">=3.14"\n[tool.ruff]\nline-length=160\n[tool.ruff.lint]\nselect=["E4", "E7", "E9", "F"]\n', newline="\n"
+        '[project]\nrequires-python=">=3.15"\n[tool.ruff]\nline-length=160\n[tool.ruff.lint]\nselect=["E4", "E7", "E9", "F"]\n', newline="\n"
     )
     return config.load(root=tmp_path)
 
@@ -46,8 +46,6 @@ def test_real_checkers_keep_cross_cell_references_and_files_unchanged(consumer, 
 
 
 def test_native_315_target_lints_cleanly_without_preview_rules(consumer, capsys):
-    manifest = consumer.root / "pyproject.toml"
-    manifest.write_bytes(manifest.read_bytes().replace(b">=3.14", b">=3.15"))
     path = write(consumer, [("define", "value = 1\n")])
     original = path.read_bytes()
     assert run(consumer, path) == 0
@@ -58,8 +56,6 @@ def test_native_315_target_lints_cleanly_without_preview_rules(consumer, capsys)
 
 
 def test_lint_reports_the_ruff_315_target_notice_as_informational(consumer, monkeypatch, capsys):
-    manifest = consumer.root / "pyproject.toml"
-    manifest.write_bytes(manifest.read_bytes().replace(b">=3.14", b">=3.15"))
     path = write(consumer, [("define", "value = 1\n")])
 
     def checker(program, args, **kwargs):

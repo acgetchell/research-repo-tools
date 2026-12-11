@@ -139,6 +139,44 @@ def test_driver_specific_linker_name_requires_an_absolute_path(checkout):
         cargo_fingerprint(checkout)
 
 
+def test_configured_runner_tracks_executable_bytes_with_literal_arguments(checkout):
+    runner = checkout / "board runner"
+    (checkout / ".cargo/config.toml").write_bytes(b'[target.board]\nrunner=["./board runner", "--device", "test board"]\n')
+    missing = cargo_fingerprint(checkout)
+    runner.write_bytes(b"runner v1")
+    installed = cargo_fingerprint(checkout)
+    assert installed["configuration_sha256"] != missing["configuration_sha256"]
+    runner.write_bytes(b"runner v2")
+    updated = cargo_fingerprint(checkout)
+    assert updated["configuration_sha256"] != installed["configuration_sha256"]
+    assert updated["environment_sha256"] == missing["environment_sha256"]
+
+
+def test_registry_credentials_in_cargo_env_do_not_change_fingerprint(checkout, monkeypatch):
+    path = checkout / ".cargo/config.toml"
+    baseline = cargo_fingerprint(checkout)
+    path.write_bytes(b'[env]\nCARGO_REGISTRY_TOKEN="first"\nCARGO_REGISTRIES_PRIVATE_TOKEN={value="second",force=true}\n')
+    monkeypatch.setenv("CARGO_REGISTRY_TOKEN", "ambient")
+    assert cargo_fingerprint(checkout) == baseline
+
+
+@pytest.mark.parametrize(
+    ("declaration", "error"),
+    [
+        (b'include={path="common.toml"}', "include must be an array"),
+        (b'include=[{path="missing.toml",optional="true"}]', "path and optional boolean"),
+        (b"[env]\nTARGET_PATH={relative=true}", "requires a string value"),
+        (b'[env]\nTARGET_PATH={value="tools",force="false"}', "relative and force must be booleans"),
+        (b'[target.board]\nlinker=["ld"]', "linker must be an executable name or path"),
+        (b'[build]\nrustflags=["-C",1]', "expected an array of Cargo strings"),
+    ],
+)
+def test_invalid_cargo_configuration_cannot_produce_measurement_evidence(checkout, declaration, error):
+    (checkout / ".cargo/config.toml").write_bytes(declaration)
+    with pytest.raises(ValueError, match=error):
+        cargo_fingerprint(checkout)
+
+
 @pytest.mark.parametrize("override", [None, "CARGO_INCREMENTAL", "CARGO_BUILD_INCREMENTAL", "build.incremental"])
 def test_ci_incremental_default_yields_to_explicit_build_overrides(checkout, monkeypatch, override):
     (checkout / "Cargo.toml").write_bytes(b"[profile.bench]\nincremental=true\n")

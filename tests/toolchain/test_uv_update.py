@@ -235,7 +235,7 @@ def test_uv_verification_and_pin_publication_failure_report_recovery(project, mo
     installed.write_bytes(b"binary")
     original = (project / "pyproject.toml").read_bytes()
     receipt = project / "uv-receipt.toml"
-    tool = {"python": "3.14", "requirements": [{"name": "uv"}]}
+    tool = {"python": "3.15", "requirements": [{"name": "uv"}]}
     version = "0.12.11" if failure == "below-project-pin" else "0.12.19"
     ownership = tool
 
@@ -245,7 +245,7 @@ def test_uv_verification_and_pin_publication_failure_report_recovery(project, mo
             return subprocess.CompletedProcess([], 0, f"uv {version}", "")
         version = {"downgrade": "0.12.18", "below-project-pin": "0.12.14"}.get(failure, "0.12.21")
         if failure == "receipt-change":
-            ownership = {"python": "3.15", "requirements": [{"name": "uv"}]}
+            ownership = {"python": "3.16", "requirements": [{"name": "uv"}]}
         if failure == "local-edit":
             (project / "pyproject.toml").write_bytes(original + b"# user edit\n")
         return subprocess.CompletedProcess([], 0, "", "")
@@ -273,9 +273,9 @@ def test_uv_tool_actual_interpreter_change_preserves_pin_and_reports_recovery(pr
     installed = scripts / ("uv.exe" if os.name == "nt" else "uv")
     installed.write_bytes(b"native uv")
     configuration = environment / "pyvenv.cfg"
-    configuration.write_bytes(b"home = original interpreter\nversion_info = 3.14.7\n")
+    configuration.write_bytes(b"home = original interpreter\nversion_info = 3.15.7\n")
     (environment / "uv-receipt.toml").write_bytes(
-        f'[tool]\npython="3.14"\nrequirements=[{{name="uv"}}]\nentrypoints=[{{name="uv",install-path={json.dumps(str(installed))}}}]\n'.encode()
+        f'[tool]\npython="3.15"\nrequirements=[{{name="uv"}}]\nentrypoints=[{{name="uv",install-path={json.dumps(str(installed))}}}]\n'.encode()
     )
     version = "0.12.19"
     mutations = []
@@ -289,7 +289,7 @@ def test_uv_tool_actual_interpreter_change_preserves_pin_and_reports_recovery(pr
         else:
             assert args[:3] == ["tool", "upgrade", "uv"]
             mutations.append(args)
-            configuration.write_bytes(b"home = another interpreter\nversion_info = 3.14.8\n")
+            configuration.write_bytes(b"home = another interpreter\nversion_info = 3.15.8\n")
             version = "0.12.21"
             output = ""
         return subprocess.CompletedProcess([], 0, output, "")

@@ -22,7 +22,7 @@ def consumer(tmp_path, monkeypatch):
 [project]
 name = "consumer"
 version = "1.0.0"
-requires-python = ">=3.14"
+requires-python = ">=3.13"
 [dependency-groups]
 tooling = ["research-repo-tools==0.1.6"] # retained comment
 notebook = ["research-repo-tools[notebooks]==0.1.6"]
@@ -33,15 +33,15 @@ package = false
 [tool.research-repo-tools.toolchain]
 inherit-python = true
 [tool.ruff]
-target-version = "py314"
+target-version = "py313"
 line-length = 100
 [tool.ruff.lint.per-file-ignores]
 "negative.py" = ["F821"]
 [tool.ty.environment]
-python-version = "3.14"
+python-version = "3.13"
 """
     (root / "pyproject.toml").write_bytes(text.replace("\n", "\r\n").encode())
-    (root / ".python-version").write_bytes(b"3.14\r\n")
+    (root / ".python-version").write_bytes(b"3.13\r\n")
     (root / "uv.lock").write_bytes(b"old locked resolution\r\n")
     (root / "README.md").write_bytes(b"consumer documentation\r\n")
     monkeypatch.setattr(python_baseline, "baseline", lambda: python_baseline.PythonBaseline(">=3.15", "3.15", "0.1.7"))

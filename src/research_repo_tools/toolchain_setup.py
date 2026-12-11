@@ -4,14 +4,13 @@ import tomllib
 from importlib.metadata import version
 from pathlib import Path
 
-from research_repo_tools._venv_config import environment_python
 from research_repo_tools.dependencies import _group_requirements
 from research_repo_tools.process import run_safe_command
 from research_repo_tools.toolchain import INSTALL_TIMEOUT, Runtime, _probe, report
 from research_repo_tools.toolchain_config import executable
 
 
-def setup(runtime: Runtime, *, semgrep: bool = False) -> None:
+def setup(runtime: Runtime) -> None:
     """Install user Just and declared tools before building project dependencies.
 
     uv owns the persistent Just environment and shell PATH configuration. Python,
@@ -63,13 +62,4 @@ def setup(runtime: Runtime, *, semgrep: bool = False) -> None:
         sync += ["--group", "dev"]
     project_env = runtime.project_environment()
     run_safe_command(uv.path, sync, cwd=root, env=project_env, timeout=INSTALL_TIMEOUT, capture_output=False)
-    if semgrep:
-        from research_repo_tools import semgrep_tool
-        from research_repo_tools.scanner_output import _print
-
-        environment = Path(project_env.get("UV_PROJECT_ENVIRONMENT", ".venv"))
-        if not environment.is_absolute():
-            environment = root / environment
-        scanner = semgrep_tool.verify(root, python=environment_python(environment), uv=uv.path)
-        _print(f"Semgrep {scanner.version}: {scanner.path}")
     print("Setup complete. Open a new terminal if PATH changed, then run just help.")

@@ -19,7 +19,7 @@ def test_marker_projection_preserves_nested_boolean_groups_and_minor_prereleases
     )
     support = python_resolution.marker_python_support(marker)
     assert all(Version(version) in support for version in ("3.15.0a1", "3.15.0", "3.15.2", "3.16.2"))
-    assert all(Version(version) not in support for version in ("3.14.9", "3.16.0a1", "3.16.1", "3.17.0"))
+    assert all(Version(version) not in support for version in ("3.13.9", "3.16.0a1", "3.16.1", "3.17.0"))
 
 
 def test_script_metadata_preserves_unicode_inside_index_urls(tmp_path):
@@ -250,19 +250,19 @@ def test_overrides_cannot_force_managed_pin_below_its_floor():
 
 def test_included_group_python_constraints_preserve_their_own_scope():
     text = (
-        '[project]\nname="example"\nrequires-python=">=3.14"\ndependencies=["runtime>=1"]\n'
+        '[project]\nname="example"\nrequires-python=">=3.13"\ndependencies=["runtime>=1"]\n'
         '[dependency-groups]\ndev=["tool==1",{include-group="tooling"}]\ntooling=["library==2; sys_platform == \'win32\'"]\n'
         '[tool.uv.dependency-groups]\ndev={requires-python=">=3.15"}\ntooling={requires-python="!=3.15.1"}\n'
     )
     requires, pins = dependencies.parse_project(text)
-    assert str(requires) == ">=3.14"
+    assert str(requires) == ">=3.13"
     selected = dependencies._resolution_requirements(text, pins)
     from packaging.requirements import Requirement
 
     runtime, tool, library = map(Requirement, selected)
     assert str(runtime) == "runtime>=1"
     assert tool.marker is not None and library.marker is not None
-    assert not tool.marker.evaluate({"python_full_version": "3.14.9"})
+    assert not tool.marker.evaluate({"python_full_version": "3.13.9"})
     assert tool.marker.evaluate({"python_full_version": "3.15.1"})
     assert not library.marker.evaluate({"python_full_version": "3.15.1", "sys_platform": "win32"})
     assert not library.marker.evaluate({"python_full_version": "3.15.2", "sys_platform": "linux"})

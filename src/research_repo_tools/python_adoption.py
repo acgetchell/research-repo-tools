@@ -286,7 +286,7 @@ def _check_tools(root: Path, inherited: bool) -> None:
         python = environment_python(root / ".venv")
         run_safe_command(
             str(python),
-            ["-I", "-c", "from pathlib import Path; from research_repo_tools.semgrep_tool import setup; setup(Path.cwd())"],
+            ["-I", "-c", "from pathlib import Path; from research_repo_tools.semgrep_tool import verify; verify(Path.cwd())"],
             cwd=root,
             env=_environment(root),
             timeout=60,

@@ -31,6 +31,24 @@ def test_capture_observes_the_os_without_an_implicit_process(tmp_path):
     assert host.os is not None and host.os.startswith(("macOS-", "Darwin-", "Linux-", "Windows-"))
 
 
+@pytest.mark.parametrize(
+    ("libc", "expected"), [(("glibc", "2.40"), "Linux-6.12-arm64-with-glibc2.40"), (("", ""), "Linux-6.12-arm64"), (OSError(), "Linux-6.12")]
+)
+def test_linux_host_description_survives_unavailable_libc_metadata(tmp_path, libc, expected):
+    provider = Mock()
+    provider.release.return_value = "6.12"
+    provider.libc_ver.side_effect = [libc]
+    with (
+        patch.object(host_metadata, "platform", provider),
+        patch.object(host_metadata, "sys", SimpleNamespace(platform="linux")),
+        patch.object(host_metadata, "_host_system_machine", return_value=("Linux", "arm64")),
+        patch.object(host_metadata, "_hardware_counts", return_value=(2, 4, 8192)),
+        patch.object(host_metadata, "cpu_description", return_value="Fixture CPU"),
+    ):
+        host = capture_host(tmp_path)
+    assert (host.os, host.cpu, host.architecture) == (expected, "Fixture CPU", "arm64")
+
+
 @pytest.mark.parametrize("fallback", ["Fixture CPU", "unknown", subprocess.TimeoutExpired("uname", 1)])
 def test_cpu_fallback_uses_the_selected_directory_environment_and_timeout(tmp_path, fallback):
     initial = subprocess.CompletedProcess(["sysctl"], 0, stdout="unknown\n")

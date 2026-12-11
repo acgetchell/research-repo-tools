@@ -1,8 +1,10 @@
 """Update the main Python project and explicitly declared independent uv projects."""
 
 import shutil
+import stat
 import sys
 import tomllib
+from collections import ChainMap
 from collections.abc import Iterator, Mapping
 from contextlib import ExitStack
 from dataclasses import replace
@@ -148,6 +150,20 @@ def _installed_rust_supplier(project: Path, workspace: tuple[Path, ...]) -> Path
     return package if package.is_dir() else None
 
 
+def _matches_snapshot(path: Path, expected: bytes | None) -> bool:
+    """Compare regular-file bytes or absence without reading a replacement link or device."""
+    try:
+        return stat.S_ISREG(path.lstat().st_mode) and path.read_bytes() == expected
+    except FileNotFoundError:
+        return expected is None
+
+
+def _verify_workspace(expected: Mapping[Path, bytes | None]) -> None:
+    for manifest, content in expected.items():
+        if content is None or not _matches_snapshot(manifest, content):
+            raise ValueError(f"workspace manifest changed during supplier update: {manifest}")
+
+
 def update(
     settings: config.Config,
     *,
@@ -222,6 +238,13 @@ def update(
     had_environment = {project: (project / ".venv").exists() for project in active_projects}
     attempted_sync: list[Path] = []
     originals: Mapping[Path, bytes | None] = dict[Path, bytes | None]()
+    verified_workspace: dict[Path, bytes | None] = {}
+
+    def restore_target(path: Path) -> bool:
+        if path not in verified_workspace:
+            return True
+        expected = verified_workspace[path]
+        return expected != originals[path] and _matches_snapshot(path, expected)
 
     def sync(project: Path, *, restoring: bool = False) -> Path | None:
         project_env = env | {"UV_PROJECT_ENVIRONMENT": str(project / ".venv")}
@@ -251,7 +274,7 @@ def update(
     if promotion is not None:
         promotion.verify_inventory()
     try:
-        with files.preserve_files(targets) as originals, ExitStack() as environments:
+        with files.preserve_files(targets, restore_if=restore_target) as originals, ExitStack() as environments:
             if promotion is not None:
                 files.replace_many(dict(promotion.writes), verify=promotion.verify_inputs)
             changes = {}
@@ -263,9 +286,10 @@ def update(
                 project_owners = dependency_inventory.verified_owners(policy, directory)
                 members = workspace if project == projects[0] else ()
                 manifests = tuple(dict.fromkeys((manifest, *members)))
-                owners = {manifest: project_owners}
+                owners: dict[Path, Mapping[str, str]] = {manifest: project_owners}
                 for path in manifests[1:]:
-                    owners[path] = project_owners | dependency_inventory.verified_owners(policy, path.parent.relative_to(settings.root).as_posix())
+                    member_owners = dependency_inventory.verified_owners(policy, path.parent.relative_to(settings.root).as_posix())
+                    owners[path] = ChainMap(member_owners, project_owners)
                 project_toolchain = settings.toolchain if project == projects[0] else config.load(root=project).toolchain
                 # A verified workspace supplier promotion owns only its selected declarations.
                 if promote is None and not (members and adopt_supplier is not None):
@@ -319,7 +343,12 @@ def update(
                     from research_repo_tools.python_adoption import _check_tools
 
                     _check_tools(promotion_root, settings.toolchain.inherit_python_tools)
+            expected_workspace = {path: planned.get(path, originals[path]) for path in workspace}
             if rust_package is not None:
+                # uv can change manifests during lock or sync. Once verified, only
+                # our own still-current edits need rollback during Rust adoption.
+                _verify_workspace(expected_workspace)
+                verified_workspace = expected_workspace
                 channel = toolchain_config.shared_rust_channel(rust_package)
                 if runtime.plan.rust is None:
                     raise ValueError("inherit-rust requires a checked-in rust-toolchain.toml")
@@ -340,12 +369,10 @@ def update(
                         expected={settings.root / name: data for name, data in rust_inputs.items() if data is not None},
                     )
                     published_cargo = updates.get(cargo.name)
-            for manifest in workspace:
-                if manifest.read_bytes() != planned.get(manifest, originals[manifest]):
-                    raise ValueError(f"workspace manifest changed during supplier update: {manifest}")
+            _verify_workspace(expected_workspace)
     except BaseException as error:
-        # Restore environments only after preserve_files has restored the exact
-        # original manifests/locks. A failed file rollback retains its backups.
+        # Re-sync existing environments only against their original declarations.
+        # A new environment can be removed even when a later user edit is retained.
         recovery_errors: list[BaseException] = []
         if published_cargo is not None and original_cargo is not None:
             try:
@@ -354,9 +381,9 @@ def update(
                 recovery_errors.append(recovery)
         for project in reversed(attempted_sync):
             try:
-                if any((path.read_bytes() if path.exists() else None) != originals[path] for path in targets):
-                    raise RuntimeError("original declarations could not be restored; recover retained backups before synchronizing environments")
                 if had_environment[project]:
+                    if any(not _matches_snapshot(path, originals[path]) for path in targets):
+                        raise RuntimeError("declarations differ from their original state; inspect the preserved files before synchronizing environments")
                     sync(project, restoring=True)
                 elif (project / ".venv").exists():
                     shutil.rmtree(project / ".venv")

@@ -2,6 +2,7 @@
 
 import json
 import re
+from collections import ChainMap
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -94,7 +95,7 @@ class Cargo:
             storage = directory / name
             if reserved.intersection(key.upper() for key in arm.env):
                 raise ValueError("Cargo arm variables must preserve the selected toolchain, environment and isolated storage")
-            build_env = env | arm.env | {"CARGO_BUILD_BUILD_DIR": str(storage)}
+            build_env = dict(ChainMap({"CARGO_BUILD_BUILD_DIR": str(storage)}, arm.env, env))
             selected = {}
             for alias in sorted(targets):
                 target = self.targets[alias]

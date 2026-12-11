@@ -205,7 +205,7 @@ class TestPythonTools:
         manifest = manifest.replace('"ruff"', '"ruff==0.1.0"')
         manifest = manifest.replace("[tool.research-repo-tools.toolchain]\ninherit-python-tools=true\n", "")
         (self.root / "pyproject.toml").write_bytes(manifest.encode())
-        (self.root / ".python-version").write_bytes(b"3.14\n")
+        (self.root / ".python-version").write_bytes(b"3.13\n")
         settings = self.root / "settings.toml"
         settings.write_bytes(b"[toolchain]\ninherit-python-tools=true\n")
         command = ["--root", str(self.root), "--config", str(settings), "toolchain", "adopt"]

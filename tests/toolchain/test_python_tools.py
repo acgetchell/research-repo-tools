@@ -52,20 +52,20 @@ def test_tools_only_preserve_supported_selector_targets_and_enforce_runtime_mini
     root, _ = tools_consumer
     path = root / "pyproject.toml"
     path.write_bytes(path.read_bytes().replace(b"inherit-python = true", b"inherit-python = false").replace(b"package = false", b"package = true"))
-    path.write_bytes(path.read_bytes().replace(b">=3.14", b">=3.12"))
+    path.write_bytes(path.read_bytes().replace(b">=3.13", b">=3.12"))
     # Model an older shared release independently of the test's new
     # interpreter baseline used in the common adoption fixture.
     from research_repo_tools import python_baseline
 
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(python_baseline, "baseline", lambda: python_baseline.PythonBaseline(">=3.14", "3.14", "0.1.7"))
+        patch.setattr(python_baseline, "baseline", lambda: python_baseline.PythonBaseline(">=3.13", "3.13", "0.1.7"))
         plan = adoption.plan_python_adoption(config.load(root=root))
     data = tomllib.loads(dict(plan.replacements)["pyproject.toml"].decode())
-    assert data["project"]["requires-python"] == ">=3.12,>=3.14"
-    assert data["tool"]["ruff"]["target-version"] == "py314"
-    assert data["tool"]["ty"]["environment"]["python-version"] == "3.14"
-    assert dict(plan.replacements)[".python-version"] == b"3.14\r\n"
-    assert plan.tools.python == "3.14"
+    assert data["project"]["requires-python"] == ">=3.12,>=3.13"
+    assert data["tool"]["ruff"]["target-version"] == "py313"
+    assert data["tool"]["ty"]["environment"]["python-version"] == "3.13"
+    assert dict(plan.replacements)[".python-version"] == b"3.13\r\n"
+    assert plan.tools.python == "3.13"
 
 
 @pytest.mark.parametrize("requirement", ["ruff<0.1", "ruff==0.1; sys_platform == 'win32'", "ruff[something]==0.1", "ruff @ https://example.invalid/ruff.whl"])
@@ -143,7 +143,7 @@ def test_stale_direct_tool_pin_blocks_ordinary_update(tools_consumer):
 def test_maintainer_resolves_local_extra_pins_instead_of_published_self_dependency():
     text = """[project]
 name="research-repo-tools"
-requires-python=">=3.14"
+requires-python=">=3.13"
 [project.optional-dependencies]
 python-tools=["pytest==9.1.1", "ruff==0.16.9", "ty==0.0.84"]
 [dependency-groups]
@@ -193,4 +193,4 @@ def test_update_uses_explicit_configuration_for_the_development_python_range(tmp
     monkeypatch.setattr(dependencies, "resolve_latest_pins", resolve)
     assert main(["--root", str(tmp_path), "--config", str(settings_file), "deps", "update-python"]) == 0
     assert len(observed) == 1
-    assert "3.14" not in observed[0] and "3.15" in observed[0]
+    assert "3.13" not in observed[0] and "3.15" in observed[0]

@@ -50,22 +50,24 @@ class TestPythonUpdates:
         cls.interpreter_environment = {
             key: value for key, value in os.environ.items() if (not key.startswith("UV_") or key == "UV_PYTHON_INSTALL_DIR") and key != "VIRTUAL_ENV"
         }
-        find = ["uv", "python", "find", "--no-config", "--no-project", "--system", "--managed-python", "--offline", "3.15"]
-        found = subprocess.run(find, env=cls.interpreter_environment, capture_output=True, text=True, check=False, timeout=30)
-        if found.returncode:
+        # Distinct patch releases allow the nested-launch probe to identify both interpreters.
+        versions = ("3.15.1", "3.15.0")
+        find = ["uv", "python", "find", "--no-config", "--no-project", "--system", "--managed-python", "--offline"]
+        found = [subprocess.run([*find, v], env=cls.interpreter_environment, capture_output=True, text=True, timeout=30) for v in versions]
+        if any(result.returncode for result in found):
             temporary = tempfile.TemporaryDirectory(prefix="update managed Python ")
             request.addfinalizer(temporary.cleanup)
             cls.interpreter_environment["UV_PYTHON_INSTALL_DIR"] = str(Path(temporary.name).resolve() / "python")
             subprocess.run(
-                ["uv", "python", "install", "--no-config", "--no-bin", "--no-registry", "3.15"],
+                ["uv", "python", "install", "--no-config", "--no-bin", "--no-registry", *versions],
                 env=cls.interpreter_environment,
                 capture_output=True,
                 text=True,
                 check=True,
                 timeout=300,
             )
-            found = subprocess.run(find, env=cls.interpreter_environment, capture_output=True, text=True, check=True, timeout=30)
-        cls.wrapper_python = found.stdout.strip()
+            found = [subprocess.run([*find, v], env=cls.interpreter_environment, capture_output=True, text=True, check=True, timeout=30) for v in versions]
+        cls.wrapper_python, cls.scanner_python = (result.stdout.strip() for result in found)
 
     @pytest.fixture(autouse=True)
     def prepare_python_updates(self, resources):
@@ -616,9 +618,10 @@ class TestPythonUpdates:
         assert result == 0, errors
         assert rust.read_bytes() == pin
 
-    @pytest.mark.parametrize("edit_cargo", [True, False], ids=["before-publication", "after-publication"])
-    def test_rejected_rust_adoption_restores_only_its_own_cargo_write(self, edit_cargo):
+    @pytest.mark.parametrize("failure", ["cargo-edit", "read-error", "late-member-edit", "late-root-edit", "late-incompatible-edit", "uv-member-edit"])
+    def test_rejected_rust_adoption_restores_only_its_own_writes(self, failure):
         pin = self.rust_supplier_wheel()
+        wheel(self.wheels, "fixture-tool", "2.0")
         declaration = self.manifest.read_bytes().replace(b'{include-group="tooling"}', b'"research-repo-tools==1.2.3"')
         self.manifest.write_bytes(
             declaration + b'[tool.uv.workspace]\nmembers=["member"]\n[tool.research-repo-tools.toolchain]\ninherit-rust=true\ninherit-rust-msrv=true\n'
@@ -630,24 +633,65 @@ class TestPythonUpdates:
         rust.write_bytes(pin.replace(b"1.98.1", b"1.98.0"))
         cargo = self.project / "Cargo.toml"
         cargo.write_bytes(b'[package]\nname="consumer"\nversion="1.0.0"\nrust-version="1.78"\n')
+        lock = self.project / "uv.lock"
+        existing_environment = failure == "late-incompatible-edit"
+        if existing_environment:
+            self.uv("sync", "--group", "dev")
+        original_lock = lock.read_bytes() if existing_environment else None
         original = {path: path.read_bytes() for path in (self.manifest, member, rust, cargo)}
-        concurrent = original[cargo] + b"# concurrent edit\n"
+        cargo_edit = original[cargo] + b"# concurrent edit\n"
+        member_edit = original[member] + b"# independent member edit\r\n"
+        incompatible_edit = original[member] + b'dependencies=["new-requirement==1"]\n'
+        updated_root = original[self.manifest].replace(b"fixture-tool==1.0", b"fixture-tool==2.0")
+        root_edit = updated_root + b"# independent root edit\r\n"
         read = Path.read_bytes
+        publish = python_updates.files.replace_many
 
         def read_manifest(path):
-            if not edit_cargo and path == member and read(cargo) != original[cargo]:
+            if failure == "read-error" and path == member and read(cargo) != original[cargo]:
                 raise OSError("workspace verification interrupted after Cargo publication")
             return read(path)
 
+        def publish_then_edit(updates, **kwargs):
+            publish(updates, **kwargs)
+            if cargo in updates and rust in updates:
+                assert read(self.manifest) == updated_root != original[self.manifest]
+                if failure == "late-member-edit":
+                    member.write_bytes(member_edit)
+                elif failure == "late-root-edit":
+                    self.manifest.write_bytes(root_edit)
+                elif existing_environment:
+                    member.write_bytes(incompatible_edit)
+
+        def uv_command(command, args, **kwargs):
+            result = run_command_live(command, args, **kwargs)
+            if failure == "uv-member-edit" and args[0] == "sync":
+                member.write_bytes(member_edit)
+            return result
+
         with (
-            patch.object(python_updates.toolchain.Runtime, "sync", side_effect=lambda: cargo.write_bytes(concurrent) if edit_cargo else None),
+            patch.object(python_updates.toolchain.Runtime, "sync", side_effect=lambda: cargo.write_bytes(cargo_edit) if failure == "cargo-edit" else None),
+            patch.object(python_updates.files, "replace_many", publish_then_edit),
+            patch.object(python_updates, "run_command_live", uv_command),
             patch.object(Path, "read_bytes", read_manifest),
         ):
             result, errors = self.all_projects()
         assert result == 1
-        assert ("changed before publication" if edit_cargo else "workspace verification interrupted after Cargo publication") in errors
-        expected = original | ({cargo: concurrent} if edit_cargo else {})
+        diagnostic = {"cargo-edit": "changed before publication", "read-error": "workspace verification interrupted after Cargo publication"}
+        assert diagnostic.get(failure, "workspace manifest changed during supplier update") in errors
+        retained = {
+            "cargo-edit": {cargo: cargo_edit},
+            "late-incompatible-edit": {member: incompatible_edit},
+            "late-member-edit": {member: member_edit},
+            "late-root-edit": {self.manifest: root_edit},
+        }
+        expected = original | retained.get(failure, {})
         assert {path: path.read_bytes() for path in expected} == expected
+        assert (lock.read_bytes() if lock.exists() else None) == original_lock
+        assert (self.project / ".venv").exists() == existing_environment
+        if existing_environment:
+            assert "failed to restore Python environment" in errors
+            assert str(self.project / ".venv") in errors
 
     def test_workspace_editable_supplier_uses_its_own_channel(self) -> None:
         supplier = self.project / "editable supplier"
@@ -1092,46 +1136,29 @@ class TestPythonUpdates:
         scanner = self.project / "tooling/scanner"
         scanner.mkdir(parents=True)
         environment = {key: value for key, value in self.env.items() if key not in {"UV_PYTHON", "UV_PYTHON_DOWNLOADS", "UV_OFFLINE"}}
-        find = ["uv", "python", "find", "--no-config", "--no-project", "--system", "--managed-python", "--offline", "3.14"]
-        found = subprocess.run(find, env=environment, capture_output=True, text=True, check=False, timeout=30)
-        if found.returncode:
-            # Switching to a disposable managed store must retain both interpreters
-            # required by the nested scanner and outer native-validation launches.
-            environment["UV_PYTHON_INSTALL_DIR"] = str(self.root / "python")
-            installed = subprocess.run(
-                ["uv", "python", "install", "--no-config", "--no-bin", "--no-registry", "3.14", "3.15"],
-                env=environment,
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=300,
-            )
-            assert installed.returncode == 0, installed.stderr
-            found = subprocess.run(find, env=environment, capture_output=True, text=True, check=False, timeout=30)
-        assert found.returncode == 0, found.stderr
-        scanner_python = found.stdout.strip()
-        package = wheel(self.wheels, "fixture-scanner", "1.0", requires_python=">=3.14,<3.15")
+        package = wheel(self.wheels, "fixture-scanner", "1.0")
         with zipfile.ZipFile(package, "a") as archive:
             archive.writestr("fixture_scanner-1.0.dist-info/entry_points.txt", "[console_scripts]\nfixture-scanner = fixture_scanner:main\n")
             archive.writestr(
-                "fixture_scanner.py", "import json,sys\ndef main(): print(json.dumps({'prefix':sys.prefix,'version':list(sys.version_info[:2])}))\n"
+                "fixture_scanner.py", "import json,sys\ndef main(): print(json.dumps({'prefix':sys.prefix,'version':list(sys.version_info[:3])}))\n"
             )
         (scanner / "pyproject.toml").write_text(
-            '[project]\nname="scanner"\nversion="0.1"\nrequires-python=">=3.14,<3.15"\ndependencies=["fixture-scanner==1.0"]\n'
+            '[project]\nname="scanner"\nversion="0.1"\nrequires-python="==3.15.0"\ndependencies=["fixture-scanner==1.0"]\n'
             '[tool.uv]\nno-index=true\nfind-links=["../../../wheels"]\n',
             encoding="utf-8",
             newline="\n",
         )
         environment.update(UV_OFFLINE="1", UV_PYTHON_DOWNLOADS="never")
         self.uv("sync", "--group", "dev")
+        (scanner / ".python-version").write_bytes(b"3.15.0\n")
         synced = subprocess.run(
-            ["uv", "sync", "--project", str(scanner), "--python", scanner_python], env=environment, capture_output=True, text=True, check=False, timeout=60
+            ["uv", "sync", "--project", str(scanner), "--python", self.scanner_python], env=environment, capture_output=True, text=True, check=False, timeout=60
         )
         assert synced.returncode == 0, synced.stderr
         probe = self.root / "probe.py"
         probe.write_text(
             "import json,shutil,subprocess,sys\n"
-            "print(json.dumps({'prefix':sys.prefix,'version':list(sys.version_info[:2]),'scanner':shutil.which('fixture-scanner')}))\n"
+            "print(json.dumps({'prefix':sys.prefix,'version':list(sys.version_info[:3]),'scanner':shutil.which('fixture-scanner')}))\n"
             "subprocess.run(['fixture-scanner'],check=True)\n",
             encoding="utf-8",
             newline="\n",
@@ -1169,8 +1196,8 @@ class TestPythonUpdates:
                 records = [json.loads(line) for line in result.stdout.splitlines()]
                 wrapper = next(record for record in records if "scanner" in record)
                 native = next(record for record in records if "scanner" not in record)
-                assert wrapper["version"] == [3, 15]
+                assert wrapper["version"] == [3, 15, 1]
                 assert Path(wrapper["prefix"]).samefile(self.project / ".venv")
-                assert native["version"] == [3, 14]
+                assert native["version"] == [3, 15, 0]
                 assert Path(native["prefix"]).samefile(scanner / ".venv")
                 assert Path(wrapper["scanner"]).parent.samefile(scanner / ".venv" / ("Scripts" if os.name == "nt" else "bin"))

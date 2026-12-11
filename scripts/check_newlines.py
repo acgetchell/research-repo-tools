@@ -53,8 +53,8 @@ def newline_position(call: ast.Call, imports: Mapping[str, str]) -> int | None:
         # Exclude module APIs such as tarfile.open and os.open. For unknown
         # receivers, recognize Path.open's literal mode rather than treating
         # archive member names or network requests as filesystem modes.
-        receiver = qualified_name(call.func.value, imports).split(".")[0]
-        if receiver in {module.split(".")[0] for module in imports.values()}:
+        receiver = qualified_name(call.func.value, imports)
+        if receiver and receiver.partition(".")[0] in {module.partition(".")[0] for module in imports.values() if module}:
             return None
         mode_position, newline, default_mode = 0, 4, "r"
         mode = argument(call, "mode", mode_position)
@@ -69,8 +69,9 @@ def newline_position(call: ast.Call, imports: Mapping[str, str]) -> int | None:
     return newline
 
 
-type _Bindings = dict[str, str | _Function | None]
-type _Scope = ChainMap[str, str | _Function | None]
+type _Binding = str | _Function | tuple[_Function, ...] | None
+type _Bindings = dict[str, _Binding]
+type _Scope = ChainMap[str, _Binding]
 
 
 @dataclass(eq=False)
@@ -78,6 +79,50 @@ class _Function:
     node: ast.FunctionDef | ast.AsyncFunctionDef
     enclosing: _Scope
     visited: bool = False
+    used_as_value: bool = False
+
+
+def _call_sites(body: list[ast.stmt]) -> tuple[bool, dict[ast.AST, tuple[str, tuple[str, ...]]], dict[ast.Call, tuple[str, int]]]:
+    """Find literal callback tables used only for calls at known indices."""
+    has_global = False
+    definitions: dict[ast.AST, tuple[str, tuple[str, ...]]] = {}
+    indices = {}
+    names: set[ast.Name] = set()
+    table_uses: set[ast.Name] = set()
+    parameters: set[str] = set()
+    for statement in body:
+        for node in ast.walk(statement):
+            match node:
+                case ast.Global():
+                    has_global = True
+                case ast.Name():
+                    names.add(node)
+                case ast.arg(arg=name):
+                    parameters.add(name)
+                case ast.Assign(targets=[ast.Name() as table], value=value) | ast.AnnAssign(target=ast.Name() as table, value=value):
+                    if isinstance(value, (ast.List, ast.Tuple)):
+                        members = tuple(item.id for item in value.elts if isinstance(item, ast.Name))
+                        if len(members) == len(value.elts):
+                            definitions[node] = (table.id, members)
+                            table_uses.add(table)
+                case ast.Call(func=ast.Subscript(value=ast.Name() as table, slice=index)):
+                    match index:
+                        case ast.Constant(value=int(slot)):
+                            pass
+                        case ast.UnaryOp(op=ast.USub(), operand=ast.Constant(value=int(magnitude))):
+                            slot = -magnitude
+                        case _:
+                            continue
+                    indices[node] = (table.id, slot)
+                    table_uses.add(table)
+    # A sequence passed elsewhere or mutated could contain different callees.
+    # Leave such references to the existing conservative deferred-body check.
+    assigned = {name for name, _ in definitions.values()}
+    called = {name for name, _ in indices.values()}
+    eligible = (assigned & called) - parameters - {node.id for node in names - table_uses}
+    definitions = {node: entry for node, entry in definitions.items() if entry[0] in eligible}
+    indices = {node: entry for node, entry in indices.items() if entry[0] in eligible}
+    return has_global or bool(indices), definitions, indices
 
 
 def _scoped_nodes(body: list[ast.stmt]) -> Iterator[tuple[ast.AST, Mapping[str, str]]]:
@@ -87,18 +132,26 @@ def _scoped_nodes(body: list[ast.stmt]) -> Iterator[tuple[ast.AST, Mapping[str, 
     deferred: list[tuple[Sequence[ast.AST], _Scope, _Bindings, _Function | None]] = []
     active: set[_Function] = set()
     effects = {}
-    # Only modules with explicit global declarations need direct function calls
-    # to distinguish a rebinding that occurs from one in an uncalled body.
-    follow_calls = any(isinstance(child, ast.Global) for stmt in body for child in ast.walk(stmt))
+    follow_calls, callback_tables, indexed_calls = _call_sites(body)
     possible: dict[str, str] = {}
 
     def scan(nodes: Sequence[ast.AST], scope: _Scope, enclosing: _Scope, namespace: _Bindings) -> Iterator[tuple[ast.AST, Mapping[str, str]]]:
-        def owner(name: str) -> MutableMapping[str, str | _Function | None]:
+        def owner(name: str) -> MutableMapping[str, _Binding]:
             return namespace if scope is top or (name in scope.maps[0] and scope.maps[0][name] is None) else scope.maps[0]
 
         pending = list(reversed(nodes))
         while pending:
             node = pending.pop()
+            if node in callback_tables:
+                name, members = callback_tables[node]
+                bindings = (scope.get(member) or namespace.get(member) for member in members)
+                callbacks = tuple(binding for binding in bindings if isinstance(binding, _Function))
+                if len(callbacks) == len(members):
+                    owner(name)[name] = callbacks
+                    if isinstance(node, ast.AnnAssign):
+                        deferred.append(([node.annotation], scope, namespace, None))
+                    continue
+                owner(name)[name] = ""
             if isinstance(node, ast.Global):
                 scope.maps[0].update(dict.fromkeys(node.names))
             elif isinstance(node, (ast.Import, ast.ImportFrom)):
@@ -117,9 +170,16 @@ def _scoped_nodes(body: list[ast.stmt]) -> Iterator[tuple[ast.AST, Mapping[str, 
                 visible = namespace | {name: value for name, value in scope.items() if value is not None}
                 yield node, {name: value if isinstance(value, str) else "" for name, value in visible.items()}
                 target = visible.get(node.func.id) if follow_calls and isinstance(node.func, ast.Name) else None
-                if isinstance(target, _Function) and isinstance(target.node, ast.FunctionDef) and target not in active:
+                if node in indexed_calls:
+                    name, index = indexed_calls[node]
+                    table = visible.get(name)
+                    if isinstance(table, tuple) and -len(table) <= index < len(table):
+                        target = table[index]
+                if isinstance(target, _Function):
                     # Evaluate arguments before allowing the callee to update globals.
-                    yield from scan(list(ast.iter_child_nodes(node)), scope, enclosing, namespace)
+                    yield from scan([*node.args, *node.keywords], scope, enclosing, namespace)
+                    if not isinstance(target.node, ast.FunctionDef) or target in active:
+                        continue
                     signature = (target, frozenset(namespace.items()), frozenset(target.enclosing.items()))
                     if signature in effects:
                         namespace.update(effects[signature])
@@ -131,6 +191,12 @@ def _scoped_nodes(body: list[ast.stmt]) -> Iterator[tuple[ast.AST, Mapping[str, 
                     active.remove(target)
                     effects[signature] = namespace.copy()
                     continue
+            elif follow_calls and isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                target = scope.get(node.id) or namespace.get(node.id)
+                if isinstance(target, _Function) and not target.used_as_value:
+                    # References passed or stored as callbacks may run after globals change.
+                    target.used_as_value = True
+                    deferred.append((target.node.body, target.enclosing.new_child(), namespace, None))
             elif isinstance(node, ast.Constant):
                 yield node, dict[str, str]()
             if isinstance(node, ast.ClassDef):
@@ -138,12 +204,12 @@ def _scoped_nodes(body: list[ast.stmt]) -> Iterator[tuple[ast.AST, Mapping[str, 
                 yield from scan(node.body, enclosing.new_child(), enclosing, namespace)
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
                 args = node.args
-                eager: list[ast.AST] = [*args.defaults, *(value for value in args.kw_defaults if value is not None)]
+                defaults = [*args.defaults, *(value for value in args.kw_defaults if value is not None)]
                 if isinstance(node, ast.Lambda):
                     deferred.append(([node.body], enclosing.new_child(), namespace, None))
+                    pending.extend(reversed(defaults))
                 else:
-                    eager.extend(node.decorator_list)
-                    eager.extend(node.type_params)
+                    yield from scan([*node.decorator_list, *node.type_params, *defaults], scope, enclosing, namespace)
                     parameters = [*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg]
                     annotations = [arg.annotation for arg in parameters if arg is not None and arg.annotation is not None]
                     if node.returns is not None:
@@ -153,7 +219,6 @@ def _scoped_nodes(body: list[ast.stmt]) -> Iterator[tuple[ast.AST, Mapping[str, 
                     if follow_calls:
                         owner(node.name)[node.name] = function
                     deferred.append((node.body, enclosing.new_child(), namespace, function))
-                pending.extend(reversed(eager))
             elif isinstance(node, ast.AnnAssign):
                 deferred.append(([node.annotation], scope, namespace, None))
                 pending.extend(reversed([node.target] if node.value is None else [node.target, node.value]))
@@ -163,7 +228,7 @@ def _scoped_nodes(body: list[ast.stmt]) -> Iterator[tuple[ast.AST, Mapping[str, 
     yield from scan(body, top, top, module)
     calls = []
     for nodes, scope, namespace, function in deferred:
-        if function is not None and function.visited:
+        if function is not None and (function.visited or function.used_as_value):
             continue
         # Inspect uncalled bodies independently. Their imports can suggest a
         # previously unknown global, but cannot replace an established binding.

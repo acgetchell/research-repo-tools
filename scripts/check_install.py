@@ -16,7 +16,8 @@ import tempfile
 import time
 import tomllib
 import zipfile
-from collections.abc import Callable, Iterator
+from collections import ChainMap
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -33,19 +34,19 @@ PAPER_EXTRA_TESTS = ("TestPdf",)
 ACQUISITION_TEST_CLASSES = ("TestSuiteAcquisition", "TestCandidatePublication", "TestProgress")
 
 
-def run(command: list[str], *, cwd: Path, env: dict[str, str], timeout: int = TIMEOUT, capture_output: bool = True) -> str:
+def run(command: list[str], *, cwd: Path, env: Mapping[str, str], timeout: int = TIMEOUT, capture_output: bool = True) -> str:
     """Run a checked command with a timeout and decode captured output as UTF-8."""
     result = subprocess.run(command, cwd=cwd, env=env, check=True, capture_output=capture_output, encoding="utf-8", timeout=timeout)
     return result.stdout or ""
 
 
-def run_isolated(python: Path, arguments: list[str], *, cwd: Path, env: dict[str, str], timeout: int = TIMEOUT, capture_output: bool = True) -> str:
+def run_isolated(python: Path, arguments: list[str], *, cwd: Path, env: Mapping[str, str], timeout: int = TIMEOUT, capture_output: bool = True) -> str:
     """Run the installed Python with isolated imports, UTF-8 streams, and bytecode writes disabled."""
     # -I ignores Python environment settings, so select these policies at startup.
     return run([str(python), "-I", "-B", "-X", "utf8", *arguments], cwd=cwd, env=env, timeout=timeout, capture_output=capture_output)
 
 
-def run_consumer_suite(python: Path, arguments: list[str], *, cwd: Path, env: dict[str, str]) -> None:
+def run_consumer_suite(python: Path, arguments: list[str], *, cwd: Path, env: Mapping[str, str]) -> None:
     """Run the selected installed contracts with live pytest output and a per-suite timeout."""
     label = " ".join((Path(arguments[0]).name, *arguments[1:]))
     print(f"RUN: {cwd.name} {label} (timeout {CONSUMER_TIMEOUT}s)", flush=True)
@@ -154,7 +155,7 @@ def check_python_update(consumer: Path, artifact: Path, registry_wheel: Path, ve
     """Prove exact pins, retained constraints, full lock upgrades, and dev sync."""
     consumer.mkdir()
     # Use the same disposable interpreter store for provisioning and offline updates.
-    env = {**env, "UV_PYTHON_INSTALL_DIR": str(consumer / "managed Python")}
+    managed_env = ChainMap({"UV_PYTHON_INSTALL_DIR": str(consumer / "managed Python")}, env)
     wheels = consumer / "wheels"
     wheels.mkdir()
     # Retain the tested artifact source mapping; the local registry also supplies
@@ -172,7 +173,7 @@ def check_python_update(consumer: Path, artifact: Path, registry_wheel: Path, ve
 
     for name in ("update-fixture", "pin-fixture", "marker-fixture"):
         fixture(name, "1.0.0")
-    uv_version = run([uv, "--version"], cwd=consumer, env=env).split()[1]
+    uv_version = run([uv, "--version"], cwd=consumer, env=managed_env).split()[1]
     manifest = consumer / "pyproject.toml"
     manifest.write_text(
         '[project]\nname="update-consumer"\nversion="0.1.0"\nrequires-python=">=3.15"\n'
@@ -184,22 +185,22 @@ def check_python_update(consumer: Path, artifact: Path, registry_wheel: Path, ve
         encoding="utf-8",
         newline="\n",
     )
-    (consumer / ".python-version").write_text("3.15\n", encoding="utf-8", newline="\n")
-    # The independent scanner deliberately runs an older Python than the CLI.
-    run([uv, "python", "install", "--no-bin", "--no-registry", "3.14", "3.15"], cwd=consumer, env=env)
+    # Distinct patch releases expose interpreter substitution inside the supported minor.
+    (consumer / ".python-version").write_text("3.15.1\n", encoding="utf-8", newline="\n")
+    run([uv, "python", "install", "--no-bin", "--no-registry", "3.15.1", "3.15.0"], cwd=consumer, env=managed_env)
     # Dependencies of this exact artifact are already cached by the other checks.
-    offline = {**env, "UV_OFFLINE": "1"}
+    offline = managed_env.new_child({"UV_OFFLINE": "1"})
     scanner = consumer / "tooling/scanner project"
     scanner.mkdir(parents=True)
     scanner_manifest = (
-        '[project]\nname="scanner-consumer"\nversion="0.0.0"\nrequires-python=">=3.14,<3.15"\n'
+        '[project]\nname="scanner-consumer"\nversion="0.0.0"\nrequires-python="==3.15.0"\n'
         'dependencies=["scanner-fixture==1.0.0"]\n'
         '[tool.uv]\npackage=false\nfind-links=["../../wheels"]\noverride-dependencies=["scanner-transitive>=1,<3"]\n'
     ).encode()
     (scanner / "pyproject.toml").write_bytes(scanner_manifest)
-    (scanner / ".python-version").write_text("3.14\n", encoding="utf-8", newline="\n")
-    fixture("scanner-fixture", "1.0.0", ">=3.14,<3.15", dependencies=("scanner-transitive==1.0.0",))
-    fixture("scanner-transitive", "1.0.0", ">=3.14")
+    (scanner / ".python-version").write_text("3.15.0\n", encoding="utf-8", newline="\n")
+    fixture("scanner-fixture", "1.0.0", "==3.15.0", dependencies=("scanner-transitive==1.0.0",))
+    fixture("scanner-transitive", "1.0.0")
     run([uv, "sync", "--managed-python"], cwd=scanner, env=offline)
     run([uv, "sync", "--managed-python", "--group", "dev"], cwd=consumer, env=offline)
     cli = [uv, "run", "--locked", "--no-sync", "research-repo-tools"]
@@ -217,8 +218,8 @@ def check_python_update(consumer: Path, artifact: Path, registry_wheel: Path, ve
     original = tomllib.loads(manifest.read_text(encoding="utf-8"))
     fixture("pin-fixture", "2.0.0")
     fixture("marker-fixture", "2.0.0")
-    fixture("scanner-fixture", "2.0.0", ">=3.14,<3.15", dependencies=("scanner-transitive>=3",))
-    fixture("scanner-transitive", "2.0.0", ">=3.14")
+    fixture("scanner-fixture", "2.0.0", "==3.15.0", dependencies=("scanner-transitive>=3",))
+    fixture("scanner-transitive", "2.0.0")
     # A missing declared project must fail before advancing the available root pin.
     source = manifest.read_bytes()
     manifest.write_bytes(source.replace(b"tooling/scanner project", b"tooling/missing project"))
@@ -232,12 +233,14 @@ def check_python_update(consumer: Path, artifact: Path, registry_wheel: Path, ve
     manifest.write_bytes(source)
     scripts = consumer / ".venv" / ("Scripts" if os.name == "nt" else "bin")
     python = scripts / ("python.exe" if os.name == "nt" else "python")
-    redirected = offline | {
-        "UV_CONFIG_FILE": str(consumer / "missing-config.toml"),
-        "UV_PROJECT_ENVIRONMENT": str(consumer / ".venv"),
-        "UV_PYTHON": str(python),
-        "VIRTUAL_ENV": str(consumer / ".venv"),
-    }
+    redirected = offline.new_child(
+        {
+            "UV_CONFIG_FILE": str(consumer / "missing-config.toml"),
+            "UV_PROJECT_ENVIRONMENT": str(consumer / ".venv"),
+            "UV_PYTHON": str(python),
+            "VIRTUAL_ENV": str(consumer / ".venv"),
+        }
+    )
     run_isolated(python, ["-m", "research_repo_tools", "deps", "update-python", "--all-projects"], cwd=consumer, env=redirected)
     expected = {"update-fixture": "1.0.0", "pin-fixture": "2.0.0", "marker-fixture": "1.0.0"}
     assert json.loads(run(probe, cwd=consumer, env=offline)) == expected
@@ -261,13 +264,13 @@ def check_python_update(consumer: Path, artifact: Path, registry_wheel: Path, ve
             "--no-sync",
             "python",
             "-c",
-            'import sys; from importlib.metadata import version; print(sys.version_info[:2], version("scanner-fixture"), version("scanner-transitive"))',
+            'import sys; from importlib.metadata import version; print(sys.version_info[:3], version("scanner-fixture"), version("scanner-transitive"))',
         ],
         cwd=scanner,
         env=offline,
     )
-    assert scanner_versions.strip() == "(3, 14) 1.0.0 2.0.0", scanner_versions
-    assert run_isolated(python, ["-c", "import sys; print(sys.version_info[:2])"], cwd=consumer, env=offline).strip() == "(3, 15)"
+    assert scanner_versions.strip() == "(3, 15, 0) 1.0.0 2.0.0", scanner_versions
+    assert run_isolated(python, ["-c", "import sys; print(sys.version_info[:3])"], cwd=consumer, env=offline).strip() == "(3, 15, 1)"
     scanner_lock = tomllib.loads((scanner / "uv.lock").read_text(encoding="utf-8"))
     assert next(package["version"] for package in scanner_lock["package"] if package["name"] == "scanner-transitive") == "2.0.0"
     snapshot = manifest.read_bytes(), (consumer / "uv.lock").read_bytes()
@@ -287,7 +290,7 @@ def check_semgrep_update(
     consumer.mkdir()
     uv_version = run([uv, "--version"], cwd=consumer, env=env).split()[1]
     manifest = consumer / "pyproject.toml"
-    previous, expected = "1.187.0", "1.188.0"
+    previous, expected = "1.188.0", "1.189.0"
     legacy_scanner = f"semgrep>={previous},<2"
     policy = (
         '[project]\nname="scanner-consumer"\nversion="0.1.0"\nrequires-python=">=3.15"\n'
@@ -299,7 +302,9 @@ def check_semgrep_update(
         'no-build-package=["semgrep"]\n'
         f"[tool.uv.sources]\nresearch-repo-tools={{path={json.dumps(str(artifact.resolve()))}}}\n"
     )
-    manifest.write_text(policy, encoding="utf-8", newline="\n")
+    old_constraints = [*constraints, "pywin32==312; sys_platform == 'win32'"]
+    previous_policy = policy.replace(json.dumps(constraints), json.dumps(old_constraints))
+    manifest.write_text(previous_policy, encoding="utf-8", newline="\n")
     (consumer / ".python-version").write_bytes(b"3.15\n")
     # A direct scanner requirement can represent a lock older than the new extra allows.
     run([uv, "lock", "--upgrade-package", f"semgrep=={previous}", "--managed-python"], cwd=consumer, env=env)
@@ -307,18 +312,19 @@ def check_semgrep_update(
     cli = [uv, "run", "--locked", "--no-sync", "research-repo-tools"]
     scripts = consumer / ".venv" / ("Scripts" if os.name == "nt" else "bin")
     python = scripts / ("python.exe" if os.name == "nt" else "python")
-    assert run_isolated(python, ["-c", "from importlib.metadata import version; print(version('semgrep'))"], cwd=consumer, env=env).strip() == previous
+    scanner_version = ["-c", "from importlib.metadata import version; print(version('semgrep'))"]
+    assert run_isolated(python, scanner_version, cwd=consumer, env=env).strip() == previous
     run([*cli, "templates", "justfile", "--output", "justfile"], cwd=consumer, env=env)
     run([uv, "run", "--locked", "--no-sync", "just", "update-python-dependencies"], cwd=consumer, env=env, capture_output=False)
-    assert manifest.read_bytes() == policy.encode()
+    assert manifest.read_bytes() == previous_policy.encode()
     lock = consumer / "uv.lock"
     locked = {package["version"] for package in tomllib.loads(lock.read_text(encoding="utf-8"))["package"] if package["name"] == "semgrep"}
     assert locked == {expected}, locked
-    assert f"Semgrep {expected}" in run([*cli, "semgrep", "setup"], cwd=consumer, env=env)
+    assert run_isolated(python, scanner_version, cwd=consumer, env=env).strip() == expected
     manifest.write_text(policy.replace(legacy_scanner, f"research-repo-tools[semgrep]=={version}"), encoding="utf-8", newline="\n")
     run([uv, "lock", "--managed-python"], cwd=consumer, env=env)
     run([uv, "sync", "--locked", "--managed-python", "--group", "dev"], cwd=consumer, env=env)
-    assert f"Semgrep {expected}" in run([*cli, "semgrep", "setup"], cwd=consumer, env=env)
+    assert run_isolated(python, scanner_version, cwd=consumer, env=env).strip() == expected
     original_lock = lock.read_bytes()
     run([uv, "pip", "install", "--python", str(python), pytest_requirement], cwd=consumer, env=env)
     # Semgrep can delegate to pysemgrep by name. Keep that child in this
@@ -657,7 +663,7 @@ def check(dist: Path, *, changelog_only: bool = False) -> None:
             testing_suite = copy_suite("notebooks/public_testing_consumer.py")
             run_consumer_suite(recipe_python, [str(testing_suite)], cwd=recipe_consumer, env=env)
             validation_suite = copy_suite("validation/public_validation_consumer.py")
-            validation_env = {**env, "PATH": str(recipe_python.parent) + os.pathsep + env.get("PATH", "")}
+            validation_env = ChainMap({"PATH": str(recipe_python.parent) + os.pathsep + env.get("PATH", "")}, env)
             run_consumer_suite(recipe_python, [str(validation_suite)], cwd=recipe_consumer, env=validation_env)
             tools_suite = copy_suite("validation/public_python_tools_consumer.py")
             registry = consumer / "registry"
@@ -669,16 +675,17 @@ def check(dist: Path, *, changelog_only: bool = False) -> None:
                 # in find-links. Rebuild this tested sdist into a registry wheel
                 # so adoption must exercise the candidate rather than PyPI code.
                 run([uv, "build", "--wheel", "--out-dir", str(registry), str(artifact)], cwd=consumer, env=env)
-            profile_env = {
-                **validation_env,
-                "RESEARCH_REPO_TOOLS_HOME": str(consumer / "profile tools"),
-                "RRT_TEST_REGISTRY": str(registry),
-                "UV_PYTHON_INSTALL_DIR": str(consumer / "profile python"),
-            }
+            profile_env = validation_env.new_child(
+                {
+                    "RESEARCH_REPO_TOOLS_HOME": str(consumer / "profile tools"),
+                    "RRT_TEST_REGISTRY": str(registry),
+                    "UV_PYTHON_INSTALL_DIR": str(consumer / "profile python"),
+                }
+            )
             run_consumer_suite(recipe_python, [str(tools_suite)], cwd=recipe_consumer, env=profile_env)
             copy_suite("toolchain/adoption_support.py")
             minimum_suite = copy_suite("toolchain/public_python_minimum_consumer.py")
-            run_consumer_suite(python, [str(minimum_suite)], cwd=consumer, env=profile_env | {"RRT_TEST_NOTEBOOK_PYTHON": str(recipe_python)})
+            run_consumer_suite(python, [str(minimum_suite)], cwd=consumer, env=profile_env.new_child({"RRT_TEST_NOTEBOOK_PYTHON": str(recipe_python)}))
             notebook = recipe_consumer / "notebooks" / "smoke.ipynb"
             notebook.parent.mkdir()
             notebook.write_text(
