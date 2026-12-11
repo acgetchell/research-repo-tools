@@ -261,7 +261,8 @@ class TestPublicationConsumer:
             plan = plan_publication(root, "README.md", MARKERS, "Timings", inputs=complete, glob_checks=(check,))
             assert publish_publication(plan) == (root / "README.md",)
 
-    def test_preparation_rechecks_source_and_harness_inventories_before_writing(self, subtests) -> None:
+    @pytest.mark.parametrize("record_windows_rule", [False, True])
+    def test_preparation_rechecks_source_and_harness_inventories_before_writing(self, subtests, record_windows_rule) -> None:
         for directory in ("source", "harness"):
             for mutation in ("add", "remove", "rename", "edit"):
                 with subtests.test(directory=directory, mutation=mutation), tempfile.TemporaryDirectory() as temporary:
@@ -273,18 +274,22 @@ class TestPublicationConsumer:
                     retained = load_evidence(root / "evidence.json", root / "manifest.json")
                     sources = dict(retained.sources)
                     harness_digest = fingerprint_files(root, (Path("harness/measured.rs"),))
+                    context = {"release": "v1.1.0", "mode": "working-tree", "fingerprint-schema": "research-repo-tools/files/v1"}
+                    if record_windows_rule:
+                        context["phase-source-case-sensitive"] = "false"
                     sources["current"] = replace(
                         sources["current"],
                         source_sha256=fingerprint_files(root, (Path("source/measured.rs"),)),
                         harness_sha256=harness_digest,
-                        context=(("release", "v1.1.0"), ("mode", "working-tree"), ("fingerprint-schema", "research-repo-tools/files/v1")),
+                        context=tuple(context.items()),
                     )
                     publish_evidence(
                         Evidence(retained.payload, retained.payload_schema, tuple(sources.items())), root / "evidence.json", root / "manifest.json"
                     )
                     baseline, current = config.split("[provenance.current]", 1)
+                    extension = "RS" if record_windows_rule or os.name == "nt" else "rs"
                     config = (
-                        'repository="example/project"\ntag-policy="prepare"\ncurrent-sources=["source/*.rs"]\ncurrent-harness=["harness/*.rs"]\n'
+                        f'repository="example/project"\ntag-policy="prepare"\ncurrent-sources=["source/*.{extension}"]\ncurrent-harness=["harness/*.{extension}"]\n'
                         + baseline
                         + "[provenance.current]"
                         + current.replace("c" * 64, harness_digest, 1)

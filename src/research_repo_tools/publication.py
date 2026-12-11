@@ -208,6 +208,19 @@ def _path(root: Path, name: str, *, directory: bool = False) -> Path:
     return path
 
 
+def _inventory_case_sensitive(context: Mapping[str, str]) -> bool:
+    """Recover the measured glob rule, falling back to the native rule for older evidence."""
+    match context.get("phase-source-case-sensitive"):
+        case "true":
+            return True
+        case "false":
+            return False
+        case None:
+            return os.name != "nt"
+        case _:
+            raise ValueError("invalid phase-source-case-sensitive value in measured provenance")
+
+
 def _inventory(root: Path, patterns: tuple[str, ...], *, case_sensitive: bool = os.name != "nt") -> tuple[str, ...]:
     paths: set[str] = set()
     for pattern in patterns:

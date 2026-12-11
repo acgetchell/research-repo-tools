@@ -288,7 +288,7 @@ def test_invalid_later_workflow_preserves_every_file(tmp_path, monkeypatch):
     before = {path: path.read_bytes() for path in (first, second)}
     monkeypatch.setattr(action_updates, "resolve", lambda *_: (NEW, "v2"))
     with pytest.raises(ValueError, match="full commit SHAs"):
-        action_updates.update(config.parse({}, root=tmp_path), policy, [str(first), str(second)])
+        action_updates.update(tmp_path, policy, [str(first), str(second)])
     assert {path: path.read_bytes() for path in before} == before
 
 
@@ -309,7 +309,7 @@ def test_scope_selection_subpaths_and_unrelated_comment_bytes(tmp_path, monkeypa
     )
     workflow.write_bytes(before)
     monkeypatch.setattr(action_updates, "resolve", lambda *_: (NEW, "v2.1.0"))
-    assert action_updates.update(config.parse({}, root=tmp_path), policy, [str(workflow)]) == 0
+    assert action_updates.update(tmp_path, policy, [str(workflow)]) == 0
     expected = before.replace(f"a/b/path@{OLD} # v1.0.0".encode(), f"a/b/path@{NEW} # v2.1.0".encode())
     assert workflow.read_bytes() == expected
 
@@ -328,7 +328,7 @@ def test_pin_replacement_does_not_replace_identical_sha_in_subpath(tmp_path, mon
     workflow = tmp_path / "workflow.yml"
     workflow.write_bytes(f"jobs:\n  call:\n    uses: {action}@{OLD} # v1\n".encode())
     monkeypatch.setattr(action_updates, "resolve", lambda *_: (NEW, "v2"))
-    action_updates.update(config.parse({}, root=tmp_path), policy, [str(workflow)])
+    action_updates.update(tmp_path, policy, [str(workflow)])
     assert workflow.read_bytes() == f"jobs:\n  call:\n    uses: {action}@{NEW} # v2\n".encode()
 
 
@@ -350,7 +350,7 @@ def test_unsupported_update_scalar_or_missing_comment_preserves_source(tmp_path,
     workflow.write_bytes(original)
     monkeypatch.setattr(action_updates, "resolve", lambda *_: (NEW, "v2"))
     with pytest.raises(ValueError):
-        action_updates.update(config.parse({}, root=tmp_path), policy, [str(workflow)])
+        action_updates.update(tmp_path, policy, [str(workflow)])
     assert workflow.read_bytes() == original
 
 
@@ -434,7 +434,7 @@ def test_concurrent_edit_during_resolution_is_preserved(tmp_path, monkeypatch):
 
     monkeypatch.setattr(action_updates, "resolve", resolve)
     with pytest.raises(ValueError, match="workflow changed"):
-        action_updates.update(config.parse({}, root=tmp_path), policy, [str(workflow)])
+        action_updates.update(tmp_path, policy, [str(workflow)])
     assert workflow.read_bytes() == edited
 
 
@@ -557,7 +557,7 @@ def test_an_aliased_pin_or_ancestor_cannot_change_another_value(tmp_path, monkey
     workflow.write_bytes(before)
     monkeypatch.setattr(action_updates, "resolve", lambda *_: (NEW, "v2"))
     with pytest.raises(ValueError, match="unaliased uses scalars"):
-        action_updates.update(config.parse({}, root=tmp_path), policy, ["ci.yml"])
+        action_updates.update(tmp_path, policy, ["ci.yml"])
     assert workflow.read_bytes() == before
 
 

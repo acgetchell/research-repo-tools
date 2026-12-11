@@ -57,17 +57,19 @@ class TestToolchainConsumer:
         for name in ("uv", "sh"):
             binary = directory / (name + (".exe" if os.name == "nt" else ""))
             binary.touch(mode=0o755)
-            executables[name] = str(binary)
+            executables[name] = binary
 
         def run(command, args, *, cwd, env, timeout):
-            assert cwd == tmp_path and command in executables.values()
+            expected = executables["uv"] if args == ["--version"] else executables["sh"]
+            assert args in (["--version"], ["-cu", ":"])
+            assert cwd == tmp_path and Path(command).is_absolute() and Path(command).samefile(expected)
             output = "uv 0.13.13\n" if args == ["--version"] else ""
             return subprocess.CompletedProcess([command, *args], 0, output, "")
 
         with patch.dict(os.environ, {"PATH": directory.name}), patch.object(toolchain, "run_safe_command", side_effect=run):
             uv, shell = runtime.uv_status(), runtime.shell_status()
-        assert uv.ok and uv.path == executables["uv"]
-        assert shell.ok and shell.path == executables["sh"]
+        assert uv.ok and Path(uv.path).samefile(executables["uv"])
+        assert shell.ok and Path(shell.path).samefile(executables["sh"])
 
     @pytest.mark.parametrize("json_output", [False, True])
     def test_report_preserves_failure_from_one_shot_statuses(self, json_output):

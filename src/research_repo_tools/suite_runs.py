@@ -1,7 +1,6 @@
 """Complete suite evidence with explicit absence and observation-level ratios."""
 
 import json
-import os
 import re
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -24,7 +23,7 @@ from research_repo_tools.criterion import Comparison, Statistic, Unit, _format_e
 from research_repo_tools.evidence import Evidence, Provenance, _load_json, _object, _string, compare_provenance, deterministic_json, fingerprint_files
 from research_repo_tools.host_metadata import parse_host
 from research_repo_tools.measurement import _strings
-from research_repo_tools.publication import GlobCheck, _inventory, _path
+from research_repo_tools.publication import GlobCheck, _inventory, _inventory_case_sensitive, _path
 from research_repo_tools.release_pairs import FirstRelease, ReleasePair
 from research_repo_tools.source_exports import parse_source_record
 from research_repo_tools.suite_measurement import AcquisitionSuite, SuiteMeasurementPlan, _comparison_fields, parse_suite_plan
@@ -461,7 +460,7 @@ def publication_inputs(root: Path, evidence: Evidence) -> tuple[dict[str, bytes]
     for name, phase, _sample, source in run.observations:
         suite = suites[name]
         context = dict(source.context)
-        case_sensitive = context.get("phase-source-case-sensitive", "false" if os.name == "nt" else "true") == "true"
+        case_sensitive = _inventory_case_sensitive(context)
         selections = []
         if phase == "current":
             selections.extend(

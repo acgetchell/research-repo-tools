@@ -90,9 +90,10 @@ File snapshots are checked again after staging and before the first replacement,
 so intervening edits remain intact and reject publication.
 It also repeats configured Git checks and expands each `GlobCheck` again to
 reject added, removed, renamed, unsafe, or aliased matching paths. The TOML adapter
-retains these checks for both `current-sources` and `current-harness`; files outside
-those patterns do not change the selected inventory. Caught failures roll back earlier writes;
-incomplete rollback exposes `RecoveryError` backups through the existing
+uses the measured case rule for `current-sources` and `current-harness` when the
+evidence records it. Otherwise it uses native glob matching on the publication host.
+Files outside those patterns do not change the selected inventory. Caught failures
+roll back earlier writes. Incomplete rollback exposes `RecoveryError` backups through the
 [file-publication contract](files-api.md#python-file-publication-api).
 No-op outputs are not rewritten. Concurrent writers must be excluded by the
 caller: snapshot comparisons provide neither locking nor crash atomicity.

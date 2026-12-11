@@ -190,7 +190,7 @@ def _workflow_edits(
 
 
 def update(
-    settings: config.Config,
+    root: Path,
     policy: Path,
     inputs: list[str],
     *,
@@ -212,7 +212,7 @@ def update(
     selected = action_candidates.select_candidates(declaration, candidates)
     targets = {action: candidate.tag for action, candidate in selected.items()} if selected else declaration.targets
     checks = declaration.compatibility
-    paths = workflow_paths(settings.root, inputs)
+    paths = workflow_paths(root, inputs)
     originals = {path: path.read_bytes() for path in paths}
     texts = {path: payload.decode("utf-8") for path, payload in originals.items()}
     inventories = {path: references(path, text) for path, text in texts.items()}
@@ -221,9 +221,16 @@ def update(
         raise ValueError(f"selected Actions are absent from workflow scope: {', '.join(sorted(missing))}")
     if "zizmorcore/zizmor-action" in present and "zizmorcore/zizmor-action" not in checks:
         raise ValueError("retained zizmor-action requires a compatibility inventory; prefer the shared direct scanner (see #43)")
-    tool_versions = {action: _tool_version(settings, tool) for action, (_, tool) in sorted(checks.items())}
-    resolved = _resolve_targets(settings.root, targets, declaration, selected)
-    replacements, report = _workflow_edits(settings.root, texts, inventories, resolved, checks, tool_versions, exact_candidates=bool(selected))
+
+    def read_tool_versions() -> dict[str, str]:
+        if not checks:
+            return {}
+        settings = config.load(config_path, root=root)
+        return {action: _tool_version(settings, tool) for action, (_, tool) in sorted(checks.items())}
+
+    tool_versions = read_tool_versions()
+    resolved = _resolve_targets(root, targets, declaration, selected)
+    replacements, report = _workflow_edits(root, texts, inventories, resolved, checks, tool_versions, exact_candidates=bool(selected))
     preview = dry_run or check or bool(selected) and apply_plan is None
     plan = None
     if selected:
@@ -247,12 +254,10 @@ def update(
                 raise ValueError("Actions plan changed since preview; review the new diff before applying")
 
     def verify_scope() -> None:
-        if workflow_paths(settings.root, inputs) != paths:
+        if workflow_paths(root, inputs) != paths:
             raise ValueError("workflow scope changed during Actions resolution; reload and retry")
-        if checks:
-            current = config.load(config_path, root=settings.root) if config_path is not None else settings
-            if any(_tool_version(current, tool) != tool_versions[action] for action, (_, tool) in checks.items()):
-                raise ValueError("wrapper tool version changed during Actions resolution; reload and retry")
+        if read_tool_versions() != tool_versions:
+            raise ValueError("wrapper tool version changed during Actions resolution; reload and retry")
 
     if selected or replacements and not preview:
         verify_scope()
@@ -262,7 +267,7 @@ def update(
         replace_many(replacements, expected=originals, verify=verify_scope)
     if selected and preview:
         for path, payload in replacements.items():
-            name = path.relative_to(settings.root).as_posix() if path.is_relative_to(settings.root) else str(path)
+            name = path.relative_to(root).as_posix() if path.is_relative_to(root) else str(path)
             print(_text_diff(originals[path], payload, fromfile=f"a/{name}", tofile=f"b/{name}"), end="")
     for line in report:
         print(line)
