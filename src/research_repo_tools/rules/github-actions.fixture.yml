@@ -19,6 +19,19 @@ jobs:
         with:
           persist-credentials: false
 
+      # ok: rrt.github-actions.checkout-persist-credentials-false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: 'false'
+      # ok: rrt.github-actions.checkout-persist-credentials-false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: "false"
+      # ruleid: rrt.github-actions.checkout-persist-credentials-false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: 'true'
+
       - name: Read the run ID from the environment
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3
         with:
@@ -53,6 +66,19 @@ jobs:
       - run: uv sync --group dev
       # ok: rrt.github-actions.uv-sync-locked-in-workflows
       - run: uv sync --group dev --locked
+
+      # ruleid: rrt.github-actions.uv-sync-locked-in-workflows
+      - run: uv --no-progress sync
+      # ok: rrt.github-actions.uv-sync-locked-in-workflows
+      - run: uv --no-progress sync --locked
+      # ruleid: rrt.github-actions.uv-sync-locked-in-workflows
+      - run: uv --project "my project" --offline sync
+      # ok: rrt.github-actions.uv-sync-locked-in-workflows
+      - run: uv --no-progress run echo sync
+      # ok: rrt.github-actions.uv-sync-locked-in-workflows
+      - run: uv --project sync run echo ready
+      # ok: rrt.github-actions.uv-sync-locked-in-workflows
+      - run: uv pip sync requirements.txt
 
       # ruleid: rrt.github-actions.uv-sync-locked-in-workflows
       - run: |

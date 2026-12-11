@@ -220,6 +220,22 @@ def test_linker_flag_split_between_layers(checkout, monkeypatch, section, key):
     assert cargo_fingerprint(checkout)["environment_sha256"] != before["environment_sha256"]
 
 
+def test_string_rustflags_fingerprint_only_the_higher_priority_linker(checkout):
+    ancestor = checkout.parent / ".cargo"
+    ancestor.mkdir()
+    (ancestor / "config.toml").write_bytes(b'[build]\nrustflags="-C linker=./outer-ld"\n')
+    (checkout / ".cargo/config.toml").write_bytes(b'[build]\nrustflags="-C linker=./inner-ld"\n')
+    outer = checkout / "outer-ld"
+    inner = checkout / "inner-ld"
+    outer.write_bytes(b"first")
+    inner.write_bytes(b"first")
+    original = cargo_fingerprint(checkout)
+    outer.write_bytes(b"second")
+    assert cargo_fingerprint(checkout) == original
+    inner.write_bytes(b"second")
+    assert cargo_fingerprint(checkout)["configuration_sha256"] != original["configuration_sha256"]
+
+
 @pytest.mark.parametrize("force", [True, False])
 def test_configured_target_search_respects_location_and_process_override(checkout, monkeypatch, force):
     ancestor = checkout.parent / ".cargo"

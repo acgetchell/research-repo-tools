@@ -366,3 +366,12 @@ def write(depth):
     else:
         backend.open("out", "w")
 write(1)
+# reject: calling the same initializer again restores its global writer
+import tarfile as backend
+def configure():
+    global backend
+    import io as backend
+configure()
+import tarfile as backend
+configure()
+backend.open("out", "w")

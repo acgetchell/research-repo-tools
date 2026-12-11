@@ -618,7 +618,9 @@ class TestPythonUpdates:
         assert result == 0, errors
         assert rust.read_bytes() == pin
 
-    @pytest.mark.parametrize("failure", ["cargo-edit", "read-error", "late-member-edit", "late-root-edit", "late-incompatible-edit", "uv-sync-write"])
+    @pytest.mark.parametrize(
+        "failure", ["cargo-edit", "read-error", "late-cargo-edit", "late-member-edit", "late-root-edit", "late-incompatible-edit", "uv-sync-write"]
+    )
     def test_rejected_rust_adoption_restores_only_its_own_writes(self, failure):
         pin = self.rust_supplier_wheel()
         wheel(self.wheels, "fixture-tool", "2.0")
@@ -648,7 +650,7 @@ class TestPythonUpdates:
         publish = python_updates.files.replace_many
 
         def read_manifest(path):
-            if failure == "read-error" and path == member and read(cargo) != original[cargo]:
+            if failure in {"read-error", "late-cargo-edit"} and path == member and read(cargo) != original[cargo]:
                 raise OSError("workspace verification interrupted after Cargo publication")
             return read(path)
 
@@ -656,7 +658,10 @@ class TestPythonUpdates:
             publish(updates, **kwargs)
             if cargo in updates and rust in updates:
                 assert read(self.manifest) == updated_root != original[self.manifest]
-                if failure == "late-member-edit":
+                if failure == "late-cargo-edit":
+                    assert read(cargo) != original[cargo]
+                    cargo.write_bytes(cargo_edit)
+                elif failure == "late-member-edit":
                     member.write_bytes(member_edit)
                 elif failure == "late-root-edit":
                     self.manifest.write_bytes(root_edit)
@@ -678,10 +683,18 @@ class TestPythonUpdates:
         ):
             result, errors = self.all_projects()
         assert result == 1
-        diagnostic = {"cargo-edit": "changed before publication", "read-error": "workspace verification interrupted after Cargo publication"}
+        diagnostic = {
+            "cargo-edit": "changed before publication",
+            "read-error": "workspace verification interrupted after Cargo publication",
+            "late-cargo-edit": "workspace verification interrupted after Cargo publication",
+        }
         assert diagnostic.get(failure, "workspace manifest changed during supplier update") in errors
+        if failure == "late-cargo-edit":
+            assert "file changed before publication" in errors
+            assert str(cargo) in errors
         retained = {
             "cargo-edit": {cargo: cargo_edit},
+            "late-cargo-edit": {cargo: cargo_edit},
             "late-incompatible-edit": {member: incompatible_edit},
             "late-member-edit": {member: member_edit},
             "late-root-edit": {self.manifest: root_edit},
