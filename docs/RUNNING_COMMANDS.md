@@ -27,7 +27,7 @@ arguments in lexicographic order.
 | `just changelog-rebuild [--apply]` | Show the complete rebuilt changelog and archive diff or apply it |
 | `just changelog-release TAG [DATE]` | Generate a prospective release from prepared citation metadata or an explicit date |
 | `just check` | Run Python, Semgrep fixture, and zizmor validation; extend with consumer domain gates |
-| `just ci` | Run the same canonical consumer gate as local validation |
+| `just ci` | Run `just check` and the ordinary correctness suite when `tooling/release-tests.toml` is present |
 | `just clean [ARGS...]` | Preview obsolete tool installs and retained coverage; `--apply` removes them; repeat `--keep-root PATH` to retain other consumers' pins |
 | `just clean-coverage [--dry-run \| --apply]` | Preview/remove retained coverage shards and runs while preserving current reports |
 | `just command-time CONFIG OUTPUT` | Acquire exploratory external-command timings into a new JSON report and print a summary |
@@ -38,7 +38,7 @@ arguments in lexicographic order.
 | `just notebook-check FILE...` | Validate notebook structure, cell IDs, and output policy |
 | `just notebook-clear FILE...` | Deliberately clear generated notebook state |
 | `just notebook-execute FILE...` | Execute selected notebooks and write results and reports |
-| `just notebook-inspect FILE... [--json] [--no-preview]` | Inventory cells and repair problems without generating IDs or loading Jupyter |
+| `just notebook-inspect FILE... [--json] [--no-preview]` | Inventory cells and report problems that need repair. Leaves the notebook untouched. |
 | `just notebook-launch [NOTEBOOK] [--browser \| --no-browser] [--scratch-dir PATH]` | Launch locked JupyterLab, optionally opening one notebook, with private session caches |
 | `just notebook-lint FILE...` | Check structure, output policy, Python syntax, Ruff rules/formatting, and ty types |
 | `just notebook-reset [PATH...] [--revision REF] [--apply]` | Preview source restoration and declared cleanup; explicitly apply with `--apply` |
@@ -46,23 +46,33 @@ arguments in lexicographic order.
 | `just papers COMMAND...` | Read explicit source dates, check PDFs or normalize their metadata |
 | `just performance COMMAND...` | Compare Criterion samples, handle assets, and verify, render, or publish retained evidence |
 | `just performance-prepare CONFIG [ARGS...]` | Save independent release assertions in ignored scratch storage |
-| `just performance-readme CONFIG [ARGS...]` | Publish README using retained evidence and prepared or explicit assertions |
-| `just performance-release CONFIG [ARGS...]` | Measure the prepared pair and retain/promote its report |
+| `just performance-readme [CONFIG] [ARGS...]` | Preview or publish the README from retained evidence. Defaults to `tooling/performance-release.toml`. |
+| `just performance-release [CONFIG] [ARGS...]` | With no arguments, prepare and measure the default release plan. Use `--resume` to resume its checkpoint. |
+| `just publish-check` | Validate the configured Cargo package with its default and all features using locked publish dry runs |
 | `just python-check` | Check lint, formatting, and types for all tracked and nonignored Python, including fixtures |
 | `just python-fix` | Apply configured Ruff fixes and formatting to the same complete inventory |
 | `just python-typecheck` | Run native ty without modifying source |
 | `just release-assets COMMAND...` | Prepare drafts, retrieve original tag-push receipts, capture/revalidate targets or explicitly upload attachments |
+| `just release-benchmarks TAG [ARGS...]` | Dispatch verification of the staged benchmark attachment |
 | `just release-cargo-fetch [--manifest-path PATH]` | Prepare locked dependencies in the managed Cargo cache used for offline release checks. Set `release_cargo := "true"` if Cargo is declared only in a subdirectory. |
 | `just release-check TAG` | Check final release metadata and generated notes |
 | `just release-dependencies` | Verify selected upstream published pins, lock and executing runtime bytes |
 | `just release-dependency-builds` | Rebuild configured Python sources and authenticate their local wheel outputs |
-| `just release-evidence COMMAND...` | Create/verify exact-commit evidence, check published Python bytes, and save handoffs |
+| `just release-evidence [COMMAND...]` | With no arguments, accept the original CI artifacts. Subcommands create, verify or inspect evidence. |
 | `just release-first TAG DATE` | Prepare a first release after checking published stable history |
+| `just release-inspect TAG` | Compare the captured draft and changelog with the staged transfer |
 | `just release-notes TAG` | Print release notes from the root changelog or an archive |
-| `just release-publish TAG [ARGS...]` | Approve a validated draft GitHub Release and trigger its registry workflow |
+| `just release-preflight` | Verify retained candidate evidence against the clean release commit |
+| `just release-publish TAG [ARGS...]` | Publish the reviewed GitHub draft using its frozen asset inventory |
+| `just release-recover-event TAG ARGS...` | Recover the original published-event receipt for the reviewed Cargo release |
 | `just release-registry TAG --expect absent\|present` | Check exact version visibility using the configured package and registry |
 | `just release-reuse COMMIT ARGS...` | Save explicitly selected, verified PR source-check evidence for a squash release |
+| `just release-review TAG [ARGS...]` | Compare the draft inventory with the accepted files and freeze its digest |
+| `just release-run RECIPE [ARGS...]` | Run a consumer recipe with the exact uv version declared in the manifest |
 | `just release-runtime COMMAND...` | Resolve, record, install or verify a dedicated isolated runtime |
+| `just release-stage [ARGS...]` | Stage the authenticated transfer or resume it on the original draft |
+| `just release-status [ARGS...]` | Inspect retained records for the release commit |
+| `just release-upload TAG [ARGS...]` | Request the protected registry deployment or resume its existing run |
 | `just release-verify TAG [ARGS...]` | Verify the exact stable registry version and GitHub Release/assets |
 | `just release-version-check` | Check synchronized metadata and complete dated release notes |
 | `just review [base]` | Review branch and local changes; default to verified `origin/main` |
@@ -83,6 +93,8 @@ arguments in lexicographic order.
 | `just tag-preview TAG [--commit SHA] [--force]` | Check the reviewed commit and preview the annotation, including for an unpublished replacement |
 | `just tectonic COMMAND...` | Discover or export existing native dependency environments |
 | `just templates ARGS...` | Export a packaged configuration or workflow template |
+| `just test-all [--reuse]` | Run the ordinary correctness suite or reuse a matching passing receipt |
+| `just test-slow` | Verify ordinary prerequisites and run the release-only correctness suite |
 | `just tooling-run ARGS...` | Verify a released version or GitHub commit and run isolated tooling |
 | `just tools-check [--tool NAME]... [--json]` | Check installed tools and versions without installing them |
 | `just tools-export [--tool NAME]... [--file PATH]` | Verify tools and append their environment to `GITHUB_ENV` or an explicit file |
@@ -91,11 +103,11 @@ arguments in lexicographic order.
 | `just tools-sync [--tool NAME]... [--dry-run]` | Install and verify the catalog or selected tools without synchronizing Python groups |
 | `just tools-sync-binaries` | Install and verify pinned release binaries without package synchronization or dependency builds |
 | `just update` | Upgrade tools, then dependencies and environments, and audit the final locks |
-| `just update-actions [ARGS...]` | Opt-in Actions pin update; use `--dry-run` or `--check` to preview the selected scope |
+| `just update-actions [ARGS...]` | Update configured pins. Preview exact proposals with `--candidate` and apply the reviewed `--apply-plan` ID. |
 | `just update-cargo-dependencies` | Upgrade root Cargo requirements (including incompatible releases) and lock resolution; skip projects without a root Cargo.toml |
 | `just update-cargo-tools` | Upgrade declared Cargo tools and release binaries; publish verified TOML pins |
 | `just update-dependencies` | Run Cargo and Python dependency updates, then audit the final selected locks |
-| `just update-python-dependencies` | Update main-project dependency-group pins, locks and environments. Set `supplier_update` to a named source to enable [supplier adoption](UPDATING_DEPENDENCIES.md#automatically-adopting-a-published-supplier). |
+| `just update-python-dependencies` | Update declared Python projects, including eligible pins, locks and environments. Set `supplier_update` to a named source to enable [supplier adoption](UPDATING_DEPENDENCIES.md#automatically-adopting-a-published-supplier). |
 | `just update-tools` | Upgrade uv and managed tools without repeating shell configuration |
 | `just update-uv` | Reconcile a package-manager uv upgrade or upgrade uv through its verified owner |
 | `just update-version TAG [ARGS...]` | Prepare release metadata; optionally override predecessor or date |
@@ -127,7 +139,7 @@ root/configuration options before the group. See
 | Papers | `papers check`, `normalize`, `source-date` | Explicit UTC dates, optional PDF text/geometry checks and validated metadata normalization |
 | Performance | `performance assemble-suites`, `assets`, `baseline`, `calibrate`, `capture`, `cargo-fingerprint`, `command-time`, `compare`, `convert`, `discover`, `export`, `extract`, `fetch`, `first-release`, `host`, `measure`, `pack-suite`, `prepare`, `profile`, `promote`, `publish`, `readme`, `release`, `release-draft`, `release-upload`, `render`, `verify`, `verify-saved` | Complete configured measurement, retained evidence, release assets and publication |
 | Python | `python check`, `fix`, `typecheck` | Complete tracked/nonignored inventory; native Ruff/ty policy; explicit fixes only |
-| Releases | `release assets`, `check`, `dependencies`, `dependency-builds`, `evidence`, `gate`, `publish`, `registry`, `reuse`, `runtime`, `update`, `verify`, `visibility` | Metadata preparation, published-only dependency gates, isolated runtime policies and exact registry/GitHub verification. |
+| Releases | `release assets`, `cargo-fetch`, `cargo-handoff`, `cargo-target`, `check`, `compare-crate`, `dependencies`, `dependency-builds`, `evidence`, `gate`, `publish`, `registry`, `reuse`, `runtime`, `update`, `verify`, `visibility`, `workflow` | Metadata preparation, published-only dependency gates, isolated runtime policies and exact registry/GitHub verification. |
 | Review | `review branch`, `review deny`, `review resume`, `review uncommitted` | Opt-in review, typed quote-and-stop and one-use explicit paid resume |
 | SARIF | `sarif split` | Consumer-selected drivers/namespaces, corrected rule indices and complete output generations |
 | Security | `security check-exceptions`, `findings`, `osv`, `secrets` | Scan dependencies and secrets, inspect redacted findings, and compare a proposed Gitleaks policy with the baseline. [Exception review](RUNNING_CHECKS.md#reviewing-gitleaks-exceptions) |
@@ -136,7 +148,7 @@ root/configuration options before the group. See
 | Tectonic dependencies | `tectonic discover`, `export` | Read-only pkg-config/vcpkg discovery; consumer-owned provisioning |
 | Templates | `templates NAME` | Shared changelog, release guide/OIDC workflow, just, TOML, and rumdl resources |
 | Toolchain | `toolchain adopt`, `check`, `clean`, `export`, `python-check`, `python-tools-check`, `run`, `sync`, `sync-binaries`, `upgrade` | Exact declarations; managed installations and cleanup; verified execution and checked CI export |
-| Validation | `validation cargo-docs`, `cargo-examples`, `cargo-metadata`, `cargo-package`, `require`, `run` | Cargo documentation, example discovery, metadata checks, clean dry runs and configured assertions |
+| Validation | `validation cargo-docs`, `cargo-examples`, `cargo-metadata`, `cargo-package`, `release-tests`, `require`, `run` | Cargo documentation, example discovery, metadata checks, clean dry runs and configured assertions |
 | Workflow security | `zizmor check` | One declared scanner/persona, token discovery, explicit offline or required-online audits |
 
 `validation cargo-package --package NAME --output DIRECTORY` runs locked crates.io publish dry runs with default and all features.

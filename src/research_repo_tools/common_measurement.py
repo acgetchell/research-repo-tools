@@ -549,7 +549,7 @@ def _prepare_phases(
     for root in roots.values() if plan.harness_mode == "common" else ():
         # Remove obsolete harness files matched by the same declared patterns.
         for pattern in plan.harness:
-            for path in root.glob(pattern, case_sensitive=True):
+            for path in root.glob(pattern, case_sensitive=os.name != "nt"):
                 name = path.relative_to(root).as_posix()
                 _path(root, name)
                 if name not in captured:

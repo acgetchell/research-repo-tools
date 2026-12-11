@@ -189,17 +189,22 @@ admitted. For manual scheduling, select the next session explicitly, for example
 
 Cooldowns apply before each new session except the first reference. To require
 a quiet host, declare readiness probes appropriate to the measurement machine.
-For example, add these settings to the `[series]` table on a macOS laptop to
-require AC power and two consecutive final CPU samples at or above 80% idle:
+On a macOS laptop, merge these settings into the existing series declaration
+to require AC power and two consecutive final CPU samples at or above 80% idle.
 
 ```toml
+[series]
 consecutive = 2
 interval = 15
 timeout = 600
-readiness = [
-  { command = ["pmset", "-g", "batt"], matches = "AC Power" },
-  { command = ["top", "-l", "2", "-s", "1", "-n", "0"], matches = '(?m)^CPU usage:[^\n]* (?:[89][0-9](?:\.[0-9]+)?|100(?:\.0+)?)% idle[^\n]*$(?![\s\S]*^CPU usage:)' },
-]
+
+[[series.readiness]]
+command = ["pmset", "-g", "batt"]
+matches = "AC Power"
+
+[[series.readiness]]
+command = ["top", "-l", "2", "-s", "1", "-n", "0"]
+matches = '(?m)^CPU usage:[^\n]* (?:[89][0-9](?:\.[0-9]+)?|100(?:\.0+)?)% idle[^\n]*$(?![\s\S]*^CPU usage:)'
 ```
 
 RRT runs each command directly and searches its UTF-8 stdout with the declared

@@ -198,6 +198,7 @@ def update(
     check: bool = False,
     candidates: tuple[str, ...] = (),
     apply_plan: str | None = None,
+    config_path: Path | None = None,
 ) -> int:
     """Update declared pins, or preview and apply a byte-bound plan for exact release candidates."""
     if apply_plan is not None and (not candidates or dry_run or check):
@@ -248,8 +249,10 @@ def update(
     def verify_scope() -> None:
         if workflow_paths(settings.root, inputs) != paths:
             raise ValueError("workflow scope changed during Actions resolution; reload and retry")
-        if selected and any(_tool_version(settings, tool) != tool_versions[action] for action, (_, tool) in checks.items()):
-            raise ValueError("wrapper tool version changed during Actions resolution; reload and retry")
+        if checks:
+            current = config.load(config_path, root=settings.root) if config_path is not None else settings
+            if any(_tool_version(current, tool) != tool_versions[action] for action, (_, tool) in checks.items()):
+                raise ValueError("wrapper tool version changed during Actions resolution; reload and retry")
 
     if selected or replacements and not preview:
         verify_scope()

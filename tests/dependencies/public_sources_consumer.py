@@ -59,7 +59,7 @@ from research_repo_tools.dependency_provenance import check_release_dependencies
 from research_repo_tools.dependency_sources import GitCommit, RegistryRelease, VerifiedSource, parse_source, verify_source
 from research_repo_tools.dependency_workflows import apply_source, check_dependency_policy, plan_source
 from research_repo_tools.toml_source import string_literal
-from tests.fixture_environment import git_environment
+from tests.fixture_environment import git_environment, uv_environment
 from tests.fixtures import directory_alias, snapshot
 from tests.fixtures.wheels import WheelResponse, fixture_wheel
 
@@ -74,7 +74,7 @@ def test_workspace_inventory_matches_native_uv_wildcards(tmp_path):
         directory = root / name
         directory.mkdir()
         (directory / "pyproject.toml").write_bytes(metadata.format(name.lower()).encode())
-    result = run_command("uv", ["workspace", "list", "--paths", "--offline", "--no-config", "--cache-dir", str(root / "cache")], cwd=root)
+    result = run_command("uv", ["workspace", "list", "--paths", "--offline", "--no-config"], cwd=root, env=uv_environment(root / "cache"))
     native = {Path(line) for line in result.stdout.splitlines()}
     assert native == {root, root / "libselected"}
     assert {manifest.parent for manifest in dependency_policy.project_manifests(root, "python")} == native

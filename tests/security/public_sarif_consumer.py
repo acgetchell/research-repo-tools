@@ -68,6 +68,29 @@ class TestSarifConsumer:
         assert streams.out == "" and error in streams.err
         assert snapshot(tmp_path) == before
 
+    def test_split_protects_separate_worktree_and_common_git_directories(self, tmp_path, subtests, capsys):
+        root = tmp_path / "consumer"
+        root.mkdir()
+        metadata = tmp_path / "storage" / "worktree"
+        metadata.mkdir(parents=True)
+        common = tmp_path / "shared"
+        common.mkdir()
+        (root / ".git").write_bytes(b"gitdir: ../storage/worktree\n")
+        (metadata / "commondir").write_bytes(b"../../shared\n")
+        policy = root / "settings.toml"
+        policy.write_bytes(b'[sarif.drivers]\nScanner=["project."]\n')
+        (root / "input.sarif").write_bytes(b'{"version":"2.1.0","runs":[]}')
+        args = ["--config", str(policy), "sarif", "split", "input.sarif"]
+        before = snapshot(tmp_path)
+        for destination in (metadata, metadata.parent, metadata / "logs", common / "refs"):
+            with subtests.test(output=destination):
+                assert main([*args, "--output", str(destination)]) == 1
+                assert "Git metadata" in capsys.readouterr().err
+                assert snapshot(tmp_path) == before
+        assert main([*args, "--output", "reports", "--github-output", str(common / "output")]) == 1
+        assert "Git metadata" in capsys.readouterr().err
+        assert snapshot(tmp_path) == before
+
     @pytest.mark.parametrize("hardlink", [False, True], ids=["direct", "hardlink"])
     def test_split_preserves_configuration_used_as_command_file(self, tmp_path, capsys, hardlink):
         policy = tmp_path / "settings.toml"

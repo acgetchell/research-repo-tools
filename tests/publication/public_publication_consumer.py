@@ -71,6 +71,18 @@ class TestPublicationConsumer:
             with subtests.test(patterns=patterns, paths=paths), pytest.raises(ValueError, match="nonempty"):
                 GlobCheck(cast(Any, patterns), cast(Any, paths))
 
+    def test_rechecking_a_case_insensitive_inventory_detects_new_matches(self, tmp_path):
+        root = tmp_path.resolve()
+        (root / "README.md").write_bytes(DOCUMENT)
+        (root / "rates.csv").write_bytes(b"rates")
+        plan = plan_publication(
+            root, "README.md", MARKERS, "Timings", inputs={"rates.csv": b"rates"}, glob_checks=(GlobCheck(("*.CSV",), ("rates.csv",), case_sensitive=False),)
+        )
+        (root / "new.CsV").write_bytes(b"new")
+        with pytest.raises(ValueError, match="inventory changed"):
+            publish_publication(plan)
+        assert (root / "README.md").read_bytes() == DOCUMENT
+
     def test_preview_distinguishes_creating_an_empty_output_from_a_noop(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()

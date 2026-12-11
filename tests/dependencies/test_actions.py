@@ -1,5 +1,6 @@
 """Generic YAML selection, policy rejection, tag peeling and publication failures."""
 
+import base64
 import json
 import subprocess
 from pathlib import Path
@@ -460,6 +461,63 @@ def test_candidate_apply_rechecks_the_reviewed_scope_and_exact_commit(tmp_path, 
     assert cli.main([*args, "--apply-plan", plan]) == 1
     assert "plan changed since preview" in capsys.readouterr().err
     assert {path: path.read_bytes() for path in tmp_path.iterdir()} == before
+
+
+def test_candidate_apply_rejects_a_new_workflow_discovered_during_resolution(tmp_path, monkeypatch, capsys):
+    policy = tmp_path / "updates.toml"
+    original_policy = b'[actions]\n"a/b" = "v1.0.0"\n'
+    policy.write_bytes(original_policy)
+    workflow = tmp_path / "ci.yml"
+    original_workflow = f"jobs:\n  call:\n    uses: a/b@{OLD} # v1.0.0\n".encode()
+    workflow.write_bytes(original_workflow)
+    args = ["--root", str(tmp_path), "actions", "update", "--policy", str(policy), ".", "--candidate", "a/b@v2.0.0"]
+    monkeypatch.setattr(action_updates, "resolve", lambda action, tag, root: (NEW, tag))
+    assert cli.main(args) == 0
+    plan = capsys.readouterr().out.split("Plan ID: ")[1].splitlines()[0]
+    added = tmp_path / "publish.yml"
+
+    def add_workflow(action, tag, root):
+        added.write_bytes(original_workflow)
+        return NEW, tag
+
+    monkeypatch.setattr(action_updates, "resolve", add_workflow)
+    assert cli.main([*args, "--apply-plan", plan]) == 1
+    assert "workflow scope changed" in capsys.readouterr().err
+    assert (workflow.read_bytes(), added.read_bytes(), policy.read_bytes()) == (original_workflow, original_workflow, original_policy)
+
+
+@pytest.mark.parametrize("config_name", ["pyproject.toml", "tools.toml"])
+def test_candidate_apply_preserves_files_when_configured_wrapper_pin_changes_during_lookup(tmp_path, monkeypatch, capsys, config_name):
+    manifest = tmp_path / "pyproject.toml"
+    manifest.write_bytes(b"")
+    settings = tmp_path / config_name
+    config_args = [] if settings == manifest else ["--config", str(settings)]
+    section = "tool.research-repo-tools.toolchain.cargo" if settings == manifest else "toolchain.cargo"
+    original_settings = f'[{section}]\nscanner = "1.2.3"\n'.encode()
+    settings.write_bytes(original_settings)
+    policy = tmp_path / "updates.toml"
+    original_policy = b'[actions]\n"a/b" = "v1.0.0"\n[compatibility."a/b"]\npath = "support"\ntool = "scanner"\n'
+    policy.write_bytes(original_policy)
+    workflow = tmp_path / "ci.yml"
+    original_workflow = f"jobs:\n  call:\n    uses: a/b@{OLD} # v1.0.0\n".encode()
+    workflow.write_bytes(original_workflow)
+    args = ["--root", str(tmp_path), *config_args, "actions", "update", "--policy", str(policy), "ci.yml", "--candidate", "a/b@v2.0.0"]
+    monkeypatch.setattr(action_updates, "resolve", lambda action, tag, root: (NEW, tag))
+    inventory = {"encoding": "base64", "content": base64.b64encode(b"1.2.3 supported\n").decode()}
+    monkeypatch.setattr(action_updates, "_api", lambda *_: inventory)
+    assert cli.main(args) == 0
+    plan = capsys.readouterr().out.split("Plan ID: ")[1].splitlines()[0]
+    updated_settings = original_settings.replace(b"1.2.3", b"1.2.4")
+
+    def change_pin(endpoint, root):
+        assert endpoint == f"repos/a/b/contents/support?ref={NEW}"
+        settings.write_bytes(updated_settings)
+        return inventory
+
+    monkeypatch.setattr(action_updates, "_api", change_pin)
+    assert cli.main([*args, "--apply-plan", plan]) == 1
+    assert "wrapper tool version changed" in capsys.readouterr().err
+    assert (workflow.read_bytes(), policy.read_bytes(), settings.read_bytes()) == (original_workflow, original_policy, updated_settings)
 
 
 @pytest.mark.parametrize(

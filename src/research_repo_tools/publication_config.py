@@ -376,7 +376,7 @@ def _load_publication(
     for field, attribute in (("current-sources", "source_sha256"), ("current-harness", "harness_sha256")):
         if field in raw:
             patterns = tuple(_string(item, field) for item in _array(raw[field], field))
-            inventory = _inventory(root, patterns)
+            inventory = _inventory(root, patterns, case_sensitive=True)
             recorded_key = "source-inventory" if field == "current-sources" else "harness-inventory"
             if schema == 2 and sorted(json.loads(dict(sources["current"].context)[recorded_key])) != list(inventory):
                 raise ValueError(f"{field} membership differs from the measured source")

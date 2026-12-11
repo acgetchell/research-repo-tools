@@ -1,6 +1,7 @@
 """Complete suite evidence with explicit absence and observation-level ratios."""
 
 import json
+import os
 import re
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -460,6 +461,7 @@ def publication_inputs(root: Path, evidence: Evidence) -> tuple[dict[str, bytes]
     for name, phase, _sample, source in run.observations:
         suite = suites[name]
         context = dict(source.context)
+        case_sensitive = context.get("phase-source-case-sensitive", "false" if os.name == "nt" else "true") == "true"
         selections = []
         if phase == "current":
             selections.extend(
@@ -471,10 +473,10 @@ def publication_inputs(root: Path, evidence: Evidence) -> tuple[dict[str, bytes]
         if phase == "current" or suite.measurement.harness_mode == "common":
             selections.append((suite.measurement.harness, "harness-inventory", source.harness_sha256))
         for patterns, key, expected in selections:
-            inventory = _inventory(root, patterns)
+            inventory = _inventory(root, patterns, case_sensitive=case_sensitive)
             if list(inventory) != json.loads(context[key]) or fingerprint_files(root, tuple(map(Path, inventory))) != expected:
                 raise ValueError(f"current {name} {key} differs from measured inputs")
-            checks.append(GlobCheck(patterns, inventory))
+            checks.append(GlobCheck(patterns, inventory, case_sensitive=case_sensitive))
             inputs.update({path: _path(root, path).read_bytes() for path in inventory})
             if fingerprint_files(root, tuple(map(Path, inventory))) != expected:
                 raise ValueError("suite publication inputs changed during planning")

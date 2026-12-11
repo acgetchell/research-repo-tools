@@ -74,8 +74,8 @@ predecessor. The [first-release procedure](candidate-reuse-api.md#first-stable-r
 uses `performance first-release`, requires at least one declared current-phase
 series, and emits `RUN_SCHEMA_V6` (`research-repo-tools/complete-run/v6`).
 `parse_suite_run` and `validate_run_evidence` return `SuiteRun` with
-`first_release=True`; its observations, phase views and series contain only
-current measurements. The measured source is a working-tree snapshot: its
+`mode=SuiteRunMode.FIRST_RELEASE`. Its observations, phase views and series
+contain only current measurements. The measured source is a working-tree snapshot. Its
 revision names the base commit, and its source SHA-256 identifies the snapshot.
 
 The schema-2 complete-run report publisher retains the absolute timing report
@@ -199,8 +199,8 @@ when the consumer declares that policy. Discovery resolves and checks the full
 count map before either gate or measurement runs. Consumers retain all workload
 selection and sample-count decisions, including explicit Criterion defaults.
 The schema is strict: unknown fields, malformed scalars and duplicate TOML keys
-fail before commands run. Source and harness globs match case-sensitively on
-every platform. Each glob must match regular files in the current checkout.
+fail before commands run. Source and harness globs follow native path matching
+on the acquisition host. Each glob must match regular files in the current checkout.
 Include gate programs, native toolchain declarations,
 build manifests and complete dependency resolution files in the harness.
 

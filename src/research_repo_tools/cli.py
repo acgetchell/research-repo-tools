@@ -480,7 +480,16 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
             return check(settings.root, policy, args.paths)
         from research_repo_tools.action_updates import update
 
-        return update(settings, policy, args.paths, dry_run=args.dry_run, check=args.check, candidates=tuple(args.candidate), apply_plan=args.apply_plan)
+        return update(
+            settings,
+            policy,
+            args.paths,
+            dry_run=args.dry_run,
+            check=args.check,
+            candidates=tuple(args.candidate),
+            apply_plan=args.apply_plan,
+            config_path=args.config or settings.root / "pyproject.toml",
+        )
     if args.group == "python":
         from research_repo_tools.python_checks import run
 

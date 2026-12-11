@@ -67,8 +67,9 @@ in memory and leaves source files untouched.
 
 ## Commands and artifacts
 
-Use `just notebook-inspect FILE --no-preview` to inventory cells and repair
-problems without exposing source text. Add `--json` for the [inspection schema](notebooks-api.md#notebook-inspection-schema).
+Use `just notebook-inspect FILE --no-preview` to list cells and report structural
+problems without printing source text. Inspection leaves the file untouched.
+Add `--json` for the [inspection schema](notebooks-api.md#notebook-inspection-schema).
 Use `just notebook-check FILE` for structural and output-policy validation, and
 `just notebook-execute FILE` for an execution report. The [recipe reference](RUNNING_COMMANDS.md#just-recipes)
 lists the full notebook command set.
