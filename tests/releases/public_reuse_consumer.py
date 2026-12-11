@@ -22,7 +22,14 @@ from research_repo_tools import cli, config, release_workflow
 from research_repo_tools.process import run_git_bytes
 from research_repo_tools.release_assets import GitHubRelease, ReleaseTarget, serialize_release_target
 from research_repo_tools.release_backup import evidence_directory
-from research_repo_tools.release_publishing import PublishingSettings, RequiredCheck, check_reviewed_release, publish_reviewed_release
+from research_repo_tools.release_publishing import (
+    PublishingSettings,
+    RequiredCheck,
+    check_reviewed_release,
+    parse_publishing,
+    publish_reviewed_release,
+    verify_publication_visibility,
+)
 from research_repo_tools.release_reuse import ReusePolicy, create_reuse_manifest, parse_reuse_policy, verify_ci_reuse
 from research_repo_tools.release_validation import ValidationPolicy
 
@@ -204,6 +211,31 @@ class Provider:
 
 
 class TestReuseConsumer:
+    @pytest.mark.parametrize(("assets", "error"), [(["sample", 1], "filename string"), (["sample", "sample"], "duplicate required assets")])
+    def test_invalid_required_assets_fail_before_any_remote_read(self, tmp_path, assets, error):
+        with patch("research_repo_tools.release_publishing._verify_publication", side_effect=AssertionError("unexpected remote read")):
+            with pytest.raises(ValueError, match=error):
+                verify_publication_visibility(tmp_path, "example/project", "v1.0.0", registry="pypi", package="sample", required_assets=assets)
+
+    def test_required_assets_preserve_filenames_and_reject_scalar_text(self, tmp_path):
+        checks = (RequiredCheck("native", 15368),)
+        names: Any = ["bin"]
+        scalar: Any = "bin"
+        settings = PublishingSettings("pypi", "sample", "example/project", checks, names)
+        names.clear()
+        assert settings.required_assets == ("bin",)
+        with pytest.raises(ValueError, match="array of filenames"):
+            PublishingSettings("pypi", "sample", "example/project", checks, scalar)
+        with pytest.raises(ValueError, match="array of filenames"):
+            replace(settings, required_assets=scalar)
+        with pytest.raises(ValueError, match="array of filenames"):
+            parse_publishing(
+                {"package": "sample", "repository": "example/project", "required-checks": [{"name": "native", "app-id": 15368}], "required-assets": "bin"}
+            )
+        with patch("research_repo_tools.release_publishing._verify_publication", side_effect=AssertionError("invalid names must fail before remote reads")):
+            with pytest.raises(ValueError, match="array of filenames"):
+                verify_publication_visibility(tmp_path, "example/project", "v1.0.0", registry="pypi", package="sample", required_assets=scalar)
+
     def settings(self, root):
         (root / "pyproject.toml").write_bytes(b'[project]\nname="sample"\nversion="1.2.3"\n')
         (root / "CHANGELOG.md").write_bytes(b"# Changelog\n\n## [1.2.3] - 2026-10-25\n\n- Authored notes.\n")
@@ -487,7 +519,7 @@ class TestReuseConsumer:
         provider = self.provider()
         saved = self.verify(provider)
         exact = [{"id": 800, "name": "release-package", "head_sha": RELEASE, "status": "completed", "conclusion": "success", "app": {"id": 15368}}]
-        release = GitHubRelease("example/project", "v1.2.3", 1, False, False, False, (("sample-1.2.3.tgz", 2, 20, None),))
+        release = GitHubRelease("example/project", "v1.2.3", 1, False, False, False, (("sample-1.2.3.tgz", 2, 20, None),), asset_states=((2, "uploaded"),))
 
         def read(root, repository, endpoint, **kwargs):
             if endpoint == f"commits/{RELEASE}/check-runs?filter=latest&per_page=100":
@@ -574,7 +606,7 @@ class TestReuseConsumer:
     def test_publication_rechecks_the_same_selection_before_any_mutation(self):
         provider = self.provider()
         saved = self.verify(provider)
-        draft = GitHubRelease("example/project", "v1.2.3", 1, True, False, False, (("sample-1.2.3.tgz", 2, 20, None),))
+        draft = GitHubRelease("example/project", "v1.2.3", 1, True, False, False, (("sample-1.2.3.tgz", 2, 20, None),), asset_states=((2, "uploaded"),))
         with tempfile.TemporaryDirectory() as temporary:
             settings = self.settings(Path(temporary))
             with (

@@ -79,6 +79,8 @@ than the selected interpreter fail.
 `python_adoption.plan_python_adoption(settings)` prepares an immutable
 `PythonAdoptionPlan` with `changed_paths`, source byte snapshots, candidate
 manifest/selector/lock bytes, selected groups and notebook-kernel intent.
+With Rust inheritance enabled, the plan also snapshots the Rust toolchain file.
+Opting in to `inherit-rust-msrv` includes the root Cargo manifest in the same preview, publication and rollback.
 Planning resolves and installs a private candidate before returning.
 Construction snapshots collection inputs and requires every replacement to have
 an original byte or absence snapshot. Replacements and source inventories use

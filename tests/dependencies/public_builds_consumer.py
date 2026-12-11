@@ -31,6 +31,7 @@ from research_repo_tools import (
     dependency_build_receipts,
     dependency_builds,
     dependency_graphs,
+    dependency_interpreter,
     dependency_provenance,
     dependency_sources,
 )
@@ -272,7 +273,7 @@ class TestSourceBuilds:
         interpreter, support = sys.executable, ">=3.15"
         if store := os.environ.get("RRT_TEST_NESTED_PYTHON_STORE", ""):
             resources.enter_context(patch.dict(os.environ, {"UV_PYTHON_INSTALL_DIR": store}))
-            interpreter, support = "3.14", ">=3.14,<3.15"
+            interpreter, support = "3.15", ">=3.15,<3.16"
         manifest = ui / "pyproject.toml"
         manifest.write_bytes(f'[project]\nname="ui"\nversion="1"\nrequires-python="{support}"\n[tool.uv]\npackage=false\n'.encode())
         run_safe_command("uv", ["sync", "--offline", "--no-config", "--no-python-downloads", "--python", interpreter], cwd=ui)
@@ -286,7 +287,7 @@ class TestSourceBuilds:
         fields = [line for line in original.splitlines() if line.partition(b"=")[0].strip() != b"version_info"]
         for claim, diagnostic in (
             (b"3", "expected the Python major and minor"),
-            (b"3.14.0.final.1", "invalid final Python version"),
+            (b"3.15.0.final.1", "invalid final Python version"),
             (b"unknown", "invalid Python version"),
         ):
             with subtests.test(claim=claim), redirect_stdout(io.StringIO()), redirect_stderr(errors := io.StringIO()):
@@ -294,12 +295,17 @@ class TestSourceBuilds:
                 assert main(command) != 0
                 assert diagnostic in errors.getvalue()
         if store not in (None, ""):
-            # The nested lock selects 3.14. A copied environment can still
-            # claim the verifier's 3.15 installation as its base.
-            verifier_home = Path(getattr(sys, "_base_executable", sys.executable)).resolve().parent
+            # Exercise independent managed-base selection even when both projects
+            # use the same Python. A copied venv cannot claim another home.
+            other_home = self.root / "other interpreter"
+            other_home.mkdir()
             other_fields = [line for line in original.splitlines() if line.partition(b"=")[0].strip() != b"home"]
-            config.write_bytes(b"\n".join([*other_fields, f"home = {verifier_home}".encode(), b""]))
-            with redirect_stdout(io.StringIO()), redirect_stderr(errors := io.StringIO()):
+            config.write_bytes(b"\n".join([*other_fields, f"home = {other_home}".encode(), b""]))
+            with (
+                patch.object(dependency_interpreter, "platform", SimpleNamespace(python_version=lambda: "3.16.0")),
+                redirect_stdout(io.StringIO()),
+                redirect_stderr(errors := io.StringIO()),
+            ):
                 assert main(command) != 0
                 assert "nested environment and managed base Python differ" in errors.getvalue()
         config.write_bytes(original)

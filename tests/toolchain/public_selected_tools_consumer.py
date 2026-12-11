@@ -24,6 +24,38 @@ from research_repo_tools.release_assets import GitHubRelease
 from research_repo_tools.toolchain_config import RUSTUP_VERSION, BinaryTool, executable
 
 
+def test_flat_table_edits_treat_dots_as_part_of_the_table_name():
+    from research_repo_tools.toml_source import replace_flat_table_string
+
+    text = '["a.b"]\r\nversion = "old" # keep this\r\n'
+    assert replace_flat_table_string(text, "a.b", "version", "new") == text.replace('"old"', '"new"')
+
+
+def test_inherited_root_msrv_updates_only_the_workspace_owner():
+    cargo = (
+        b"[package]\nrust-version.workspace=true\n[package.metadata]\nrust-version='1.78'\nscore=nan\n"
+        b"[workspace.package]\nrust-version='1.78' # shared minimum\n"
+    )
+    originals = {"rust-toolchain.toml": b"[toolchain]\nchannel='1.98.0'\n", "Cargo.toml": cargo}
+    changes = toolchain_config.rust_adoption_changes(originals, "1.98.0", inherit_msrv=True)
+    assert changes == {"Cargo.toml": cargo.replace(b"'1.78' # shared", b"'1.98.0' # shared")}
+    assert toolchain_config.rust_adoption_changes(originals | changes, "1.98.0", inherit_msrv=True) == {}
+
+
+@pytest.mark.parametrize(
+    ("pin", "cargo", "error"),
+    [
+        (None, b"", "requires a tracked rust-toolchain.toml"),
+        (b"[toolchain]\nchannel='1.80.0'", None, "requires a tracked Cargo.toml"),
+        (b"[toolchain]\nchannel='1.80.0'", b"[package]\nrust-version.workspace=true", "requires a declared"),
+        (b"[toolchain]\nchannel='1.80.0'", b"[workspace.package]\nrust-version=78", "rust-version must be a string"),
+    ],
+)
+def test_msrv_adoption_rejects_missing_or_invalid_owners(pin, cargo, error):
+    with pytest.raises(ValueError, match=error):
+        toolchain_config.rust_adoption_changes({"rust-toolchain.toml": pin, "Cargo.toml": cargo}, "1.98.0", inherit_msrv=True)
+
+
 class SelectedTools:
     """Inert installer/process boundary; all selection and verification stays real."""
 
@@ -234,6 +266,21 @@ class TestSelectedTools:
                     assert cli.main(["--root", str(self.root), "toolchain", "check", "--tool", name, "--json"]) == status
                 failed = [(row["name"], row["required"], row["actual"]) for row in json.loads(out.getvalue()) if not row["ok"]]
                 assert failed == ([("rust-toolchain.toml", "1.98.1", "1.98.0")] if name == "cargo" else [])
+
+    def test_msrv_drift_with_an_aligned_compiler(self):
+        with (self.root / "pyproject.toml").open("ab") as manifest:
+            manifest.write(b"\n[tool.research-repo-tools.toolchain]\ninherit-rust=true\ninherit-rust-msrv=true\n")
+        cargo = self.root / "Cargo.toml"
+        assert self.invoke("sync", ["cargo"]) == 0
+        args = ["--root", str(self.root), "toolchain", "check", "--tool", "cargo", "--json"]
+        with patch.object(toolchain_config, "shared_rust_channel", return_value="1.98.0"):
+            cargo.write_bytes(b'[package]\nrust-version="1.78"\n')
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                assert cli.main(args) == 1
+            failed = [row for row in json.loads(out.getvalue()) if not row["ok"]]
+            assert [(row["name"], row["required"], row["actual"]) for row in failed] == [("Cargo.toml package.rust-version", "1.98.0", "1.78")]
+            cargo.write_bytes(b'[package]\nrust-version="1.98.0"\n')
+            assert cli.main(args) == 0
 
     def test_api_selection_and_run_preserve_native_environment_exit_and_credentials(self, subtests):
         runtime = toolchain.Runtime(self.tools.plan, tools=["cargo"])

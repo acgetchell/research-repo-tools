@@ -229,7 +229,8 @@ class TestValidationConsumer:
             with subtests.test(field=field), patch.dict(current), pytest.raises(ValueError, match=diagnostic):
                 verify_run_attempt(policy, COMMIT, advance_during_check, expected=selected)
 
-    def test_github_transport_shares_the_verification_deadline_across_retries(self, monkeypatch):
+    @pytest.mark.parametrize("direct", [False, True], ids=["verification", "api"])
+    def test_github_transport_shares_the_verification_deadline_across_retries(self, monkeypatch, direct):
         clock = 10.0
         timeouts = []
         sleeps = []
@@ -250,7 +251,10 @@ class TestValidationConsumer:
         reader = partial(api, repository=POLICY.repository)
         policy = RunAttemptPolicy(POLICY, 7, 13, 15368)
         with patch("subprocess.run", side_effect=unavailable), pytest.raises(ValueError, match="deadline expired"):
-            verify_run_attempt(policy, COMMIT, reader, deadline=12.5)
+            if direct:
+                reader("actions/workflows/package.yml", deadline=12.5)
+            else:
+                verify_run_attempt(policy, COMMIT, reader, deadline=12.5)
         assert timeouts == [2.5, 1.0]
         assert sleeps == [1, 0.5]
         with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, stdout="{}")) as transport:

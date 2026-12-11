@@ -1,0 +1,129 @@
+rules:
+  - id: rrt.github-actions.checkout-persist-credentials-false
+    languages:
+      - yaml
+    severity: WARNING
+    message: "Set persist-credentials: false on actions/checkout steps."
+    metadata:
+      category: security
+      rationale: "Checkout credentials should not remain available to later workflow steps unless a job explicitly needs them."
+    paths:
+      include:
+        - "/.github/workflows/**/*.yml"
+        - "/.github/workflows/**/*.yaml"
+    patterns:
+      - pattern: |
+          uses: $ACTION
+      - metavariable-regex:
+          metavariable: $ACTION
+          regex: '^actions/checkout@[a-fA-F0-9]{40}$'
+      - pattern-not-inside: |
+          ...
+          uses: $ACTION
+          ...
+          with:
+            ...
+            persist-credentials: false
+            ...
+          ...
+      - pattern-not-inside: |
+          ...
+          uses: $ACTION
+          ...
+          with:
+            ...
+            persist-credentials: "false"
+            ...
+          ...
+
+  - id: rrt.github-actions.github-script-no-expression-interpolation
+    languages:
+      - yaml
+    severity: WARNING
+    message: "Pass GitHub expression values to actions/github-script through env instead of interpolating inside script blocks."
+    metadata:
+      category: security
+      rationale: "Interpolating ${{ ... }} directly into JavaScript can turn workflow context strings into executable code."
+    paths:
+      include:
+        - "/.github/workflows/**/*.yml"
+        - "/.github/workflows/**/*.yaml"
+    patterns:
+      - pattern: |
+          ...
+          uses: $ACTION
+          ...
+          with:
+            ...
+            script: $SCRIPT
+            ...
+          ...
+      - metavariable-regex:
+          metavariable: $ACTION
+          regex: '^actions/github-script@.+$'
+      - metavariable-regex:
+          metavariable: $SCRIPT
+          regex: '(?s).*\$\{\{'
+      - focus-metavariable: $SCRIPT
+
+  - id: rrt.github-actions.no-pull-request-target
+    languages:
+      - yaml
+    severity: WARNING
+    message: "Avoid pull_request_target; use pull_request unless a workflow has a documented security review."
+    metadata:
+      category: security
+      rationale: "pull_request_target runs with base-repository privileges and is risky for workflows that touch untrusted PR content."
+    paths:
+      include:
+        - "/.github/workflows/**/*.yml"
+        - "/.github/workflows/**/*.yaml"
+    patterns:
+      - pattern-either:
+          - pattern: |
+              on: $EVENT
+          - pattern: |
+              on: [..., $EVENT, ...]
+          - pattern: |
+              on:
+                ...
+                $EVENT: $SETTINGS
+                ...
+      - metavariable-regex:
+          metavariable: $EVENT
+          regex: '^pull_request_target$'
+      - focus-metavariable: $EVENT
+
+  - id: rrt.github-actions.uv-sync-locked-in-workflows
+    languages:
+      - yaml
+    severity: WARNING
+    message: "Use uv sync --locked in GitHub Actions workflows."
+    metadata:
+      category: reproducibility
+      rationale: "Workflow dependency installs should fail on lockfile drift instead of silently resolving new versions."
+    paths:
+      include:
+        - "/.github/workflows/**/*.yml"
+        - "/.github/workflows/**/*.yaml"
+    patterns:
+      - pattern: |
+          run: $COMMAND
+      - metavariable-pattern:
+          metavariable: $COMMAND
+          language: bash
+          patterns:
+            - pattern-either:
+                - pattern: uv sync ...
+                - patterns:
+                    - pattern: uv $...OPTIONS sync ...
+                    - metavariable-regex:
+                        metavariable: $...OPTIONS
+                        # Allow option arguments without consuming a different uv subcommand.
+                        regex: >-
+                          (?x)\A(?:
+                            (?:--(?:allow-insecure-host|cache-dir|color|config-file|directory|project)(?:=|\s+)(?:"[^"]*"|'[^']*'|[^\s]+)
+                            | --(?:no-cache|managed-python|no-managed-python|no-python-downloads|quiet|verbose|system-certs|native-tls|offline|no-progress|no-config)
+                            | -[nqv]+)(?:\s+|\z)
+                          )+\z
+            - pattern-not: uv ... sync ... --locked ...

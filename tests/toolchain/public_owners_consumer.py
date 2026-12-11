@@ -72,7 +72,7 @@ class TestOwnersConsumer:
     def test_cleanup_preserves_interpreter_and_unknown_alias_identities(self, resources):
         payload = b"retained interpreter\r\n"
         settings, configuration, (protected, linked, obsolete, current) = self.managed_interpreters(
-            resources, ("3.13.7", "3.13.8", "3.14.7", "3.15.1"), payload
+            resources, ("3.13.7", "3.13.8", "3.13.9", "3.15.1"), payload
         )
         home_alias = protected.with_name(protected.name.upper())
         linked_alias = linked.with_name(linked.name.upper())

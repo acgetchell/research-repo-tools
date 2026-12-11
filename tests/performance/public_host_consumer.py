@@ -3,17 +3,85 @@
 import ctypes
 import json
 import os
+import platform
 import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
+
+import pytest
 
 from research_repo_tools import _windows_hardware as windows
-from research_repo_tools.host_metadata import _hardware_counts, _probe, capture_host
+from research_repo_tools import host_metadata, process
+from research_repo_tools.host_metadata import HostMetadata, _hardware_counts, _probe, capture_host
+
+
+def test_capture_observes_the_os_without_an_implicit_process(tmp_path):
+    # platform.platform() can use both uname and file even after a successful CPU probe.
+    provider = Mock(wraps=platform)
+    provider.platform.side_effect = AssertionError("unexpected implicit OS probe")
+    with patch.object(host_metadata, "platform", provider), patch.object(host_metadata, "cpu_description", return_value="Fixture CPU"):
+        host = capture_host(tmp_path)
+    assert host.cpu == "Fixture CPU"
+    assert host.os is not None and host.os.startswith(("macOS-", "Darwin-", "Linux-", "Windows-"))
+
+
+@pytest.mark.parametrize(
+    ("libc", "expected"), [(("glibc", "2.40"), "Linux-6.12-arm64-with-glibc2.40"), (("", ""), "Linux-6.12-arm64"), (OSError(), "Linux-6.12")]
+)
+def test_linux_host_description_survives_unavailable_libc_metadata(tmp_path, libc, expected):
+    provider = Mock()
+    provider.release.return_value = "6.12"
+    provider.libc_ver.side_effect = [libc]
+    with (
+        patch.object(host_metadata, "platform", provider),
+        patch.object(host_metadata, "sys", SimpleNamespace(platform="linux")),
+        patch.object(host_metadata, "_host_system_machine", return_value=("Linux", "arm64")),
+        patch.object(host_metadata, "_hardware_counts", return_value=(2, 4, 8192)),
+        patch.object(host_metadata, "cpu_description", return_value="Fixture CPU"),
+    ):
+        host = capture_host(tmp_path)
+    assert (host.os, host.cpu, host.architecture) == (expected, "Fixture CPU", "arm64")
+
+
+@pytest.mark.parametrize("fallback", ["Fixture CPU", "unknown", subprocess.TimeoutExpired("uname", 1)])
+def test_cpu_fallback_uses_the_selected_directory_environment_and_timeout(tmp_path, fallback):
+    initial = subprocess.CompletedProcess(["sysctl"], 0, stdout="unknown\n")
+    result = fallback if isinstance(fallback, subprocess.TimeoutExpired) else subprocess.CompletedProcess(["uname"], 0, stdout=fallback)
+    env = {"PATH": "probe-tools"}
+    with (
+        patch.object(process, "_host_system_machine", return_value=("Darwin", "arm64")),
+        patch.object(process, "run_command", side_effect=[initial, result]) as probe,
+    ):
+        cpu = process.cpu_description(cwd=tmp_path, env=env, timeout=1)
+    assert cpu == ("Fixture CPU (arm64)" if fallback == "Fixture CPU" else "unavailable")
+    assert probe.call_args_list == [
+        call("sysctl", ["-n", "machdep.cpu.brand_string"], cwd=tmp_path, env=env, timeout=1),
+        call("uname", ["-p"], cwd=tmp_path, env=env, timeout=1),
+    ]
+
+
+def test_duplicate_tool_names_reject_mixed_unknown_and_known_versions():
+    with pytest.raises(ValueError, match="tool names must be unique"):
+        HostMetadata(None, None, None, None, None, None, (("cargo", None), ("cargo", "1.98")))
+
+
+def test_windows_host_uses_native_os_version_and_host_architecture(tmp_path):
+    windows_sys = SimpleNamespace(platform="win32", getwindowsversion=lambda: SimpleNamespace(platform_version=(10, 0, 26100)))
+    with (
+        patch.object(process, "sys", windows_sys),
+        patch.object(host_metadata, "sys", windows_sys),
+        patch.dict(os.environ, {"PROCESSOR_ARCHITEW6432": "ARM64", "PROCESSOR_ARCHITECTURE": "AMD64", "PROCESSOR_IDENTIFIER": "ambient"}),
+        patch.object(host_metadata, "_hardware_counts", return_value=(None, None, None)),
+    ):
+        host = capture_host(tmp_path, env={"processor_identifier": "Selected CPU"})
+        assert (host.os, host.architecture, host.cpu) == ("Windows-10.0.26100", "ARM64", "Selected CPU (ARM64)")
+        assert capture_host(tmp_path, env={}).cpu is None
 
 
 def record(size: int = 48) -> bytes:

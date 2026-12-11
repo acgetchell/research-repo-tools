@@ -22,7 +22,7 @@ FIELDS = {
     "papers": {"documents"},
     "text": {"line-limit", "include", "exclude"},
     "notebooks": {"advice", "group", "cwd", "id-pattern", "lab", "output-dir", "timeout", "outputs", "prohibit-installs", "reset"},
-    "toolchain": {"binaries", "cargo", "inherit-python", "inherit-python-tools", "inherit-rust"},
+    "toolchain": {"binaries", "cargo", "inherit-python", "inherit-python-tools", "inherit-rust", "inherit-rust-msrv"},
     "deps": {"pyproject", "python-projects", "justfile", "tools", "tool-owners", "uv"},
     "sarif": {"category-prefix", "drivers"},
     "semgrep": {
@@ -37,6 +37,7 @@ FIELDS = {
         "report-layout",
         "rustdoc-exclude",
         "rustdoc-include",
+        "shared-rules",
         "target-timeout",
         "timeout",
         "cwd",
@@ -190,9 +191,13 @@ class ToolchainSettings:
     binaries: Mapping[str, str] = field(default_factory=dict)
     inherit_python_tools: bool = False
     inherit_rust: bool = False
+    inherit_rust_msrv: bool = False
 
     def __post_init__(self) -> None:
         _boolean(self.inherit_rust, "toolchain.inherit-rust")
+        _boolean(self.inherit_rust_msrv, "toolchain.inherit-rust-msrv")
+        if self.inherit_rust_msrv and not self.inherit_rust:
+            raise ValueError("inherit-rust-msrv requires inherit-rust")
         _boolean(self.inherit_python, "toolchain.inherit-python")
         _boolean(self.inherit_python_tools, "toolchain.inherit-python-tools")
         for name in ("cargo", "binaries"):
@@ -244,6 +249,7 @@ class SemgrepSettings:
     failure_reports: Literal["clear", "retain"] = "clear"
     rustdoc_include: tuple[str, ...] = ("**",)
     rustdoc_exclude: tuple[str, ...] = ()
+    shared_rules: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         for name in ("batch_size", "jobs", "target_timeout", "timeout"):
@@ -264,6 +270,12 @@ class SemgrepSettings:
         if not isinstance(self.report_category, str) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", self.report_category) is None:
             raise ValueError("semgrep.report-category must be a filename-safe identifier")
         object.__setattr__(self, "counts", _fixture_counts(self.counts))
+        if not isinstance(self.shared_rules, (list, tuple)):
+            raise ValueError("semgrep.shared-rules must be an array of rule IDs")
+        shared = tuple(_string(name, "semgrep.shared-rules") for name in self.shared_rules)
+        if len(shared) != len(set(shared)):
+            raise ValueError("duplicate rule ID in semgrep.shared-rules")
+        object.__setattr__(self, "shared_rules", shared)
 
 
 @dataclass(frozen=True, slots=True)
@@ -592,6 +604,7 @@ def parse(value: object, *, root: Path) -> Config:
         toolchain=ToolchainSettings(
             _strings(toolchain.get("cargo", {}), "toolchain.cargo"),
             inherit_rust=_boolean(toolchain.get("inherit-rust", False), "toolchain.inherit-rust"),
+            inherit_rust_msrv=_boolean(toolchain.get("inherit-rust-msrv", False), "toolchain.inherit-rust-msrv"),
             inherit_python=toolchain.get("inherit-python", False) is True,
             binaries=_strings(toolchain.get("binaries", {}), "toolchain.binaries"),
             inherit_python_tools=toolchain.get("inherit-python-tools", False) is True,
@@ -620,6 +633,7 @@ def parse(value: object, *, root: Path) -> Config:
             failure_reports=cast(Literal["clear", "retain"], semgrep.get("failure-reports", "clear")),
             rustdoc_include=cast(tuple[str, ...], semgrep.get("rustdoc-include", ("**",))),
             rustdoc_exclude=cast(tuple[str, ...], semgrep.get("rustdoc-exclude", ())),
+            shared_rules=cast(tuple[str, ...], semgrep.get("shared-rules", ())),
         ),
         sarif=_sarif_policy(sarif) if "sarif" in data else None,
         release=ReleasePolicy(

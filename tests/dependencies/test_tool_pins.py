@@ -106,7 +106,7 @@ def test_duplicate_or_malformed_headers_rejected(output):
 @pytest.mark.parametrize(
     "output",
     [
-        "uv 1.2.3 using runtime 3.14.0",
+        "uv 1.2.3 using runtime 3.15.0",
         "uv unknown",
         "cargo 1.2.3",
         "error: installer requires uv 1.2.3",

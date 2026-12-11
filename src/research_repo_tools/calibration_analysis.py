@@ -5,12 +5,13 @@ import json
 import math
 from collections import defaultdict
 from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
 from statistics import NormalDist, mean
 
 from research_repo_tools.calibration_plan import Pair, PairKind, Study
 from research_repo_tools.complete_runs import _parse_complete_sample
 from research_repo_tools.criterion import _positive
-from research_repo_tools.evidence import _object
+from research_repo_tools.evidence import _object, _string
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,6 +67,12 @@ def results(study: Study, session: str, record: dict[str, object], identity: str
             ):
                 raise ValueError("observed calibration command or order differs from plan")
             study.verify_settings(pair, item.get("effective_settings"))
+            try:
+                started = datetime.fromisoformat(_string(item.get("started"), "calibration start timestamp"))
+            except ValueError as error:
+                raise ValueError("invalid calibration start timestamp") from error
+            if started.utcoffset() != UTC.utcoffset(None):
+                raise ValueError("invalid calibration start timestamp: UTC required")
             elapsed = item.get("elapsed_ns")
             if type(elapsed) is not int or elapsed <= 0:
                 raise ValueError("invalid calibration wall time")

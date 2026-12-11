@@ -74,8 +74,8 @@ arguments in lexicographic order.
 | `just security-findings [ARGS...]` | Read the redacted Gitleaks history and working-tree JSON reports |
 | `just security-osv LOCKFILE...` | Audit explicitly selected uv.lock/Cargo.lock files |
 | `just security-secrets [ARGS...]` | Scan full reachable history and current tracked/nonignored files |
-| `just semgrep-check` | Validate the consumer's Semgrep rules and fixtures |
-| `just semgrep-setup` | Verify the locked Semgrep scanner in the shared Python environment |
+| `just semgrep-check` | Check fixtures for local and selected shared Semgrep rules |
+| `just semgrep-validate` | Run native validation on local and selected shared Semgrep rules |
 | `just setup` | Install and verify declared tools, then synchronize the Python environment |
 | `just shared-python-plan VERSION` | Preview mandatory Python-minimum and optional tool-profile adoption outside the old environment |
 | `just shared-python-update VERSION` | Apply the migration and recreate the locked environment and notebook kernel |
@@ -120,18 +120,18 @@ root/configuration options before the group. See
 | CI environment | `ci export` | Validate all single-line values before appending a GitHub environment command file |
 | Cleanup | `clean` | Compose tool-installation and coverage cleanup; preview by default; `--keep-root` retains other consumers' tool pins |
 | Coverage | `coverage clean`, `report` | Preview/remove retained Python coverage artifacts; summarize Cobertura with deduplicated source lines |
-| Dependencies | `deps check-uv`, `source`, `update-python`, `update-tools`, `update-uv` | Verified source changes and exact tool pins. Use `update-python --adopt-supplier SOURCE` for automatic supplier updates. |
+| Dependencies | `deps check-uv`, `source`, `update-python`, `update-tools`, `update-uv`, `verify-artifact` | Verify dependency archives, source changes and exact tool pins. Use `update-python --adopt-supplier SOURCE` for automatic supplier updates. |
 | Documentation | `docs check-lines` | Existing explicit-path Markdown policy: 160 characters with table exemptions |
 | File selection | `files check-lines`, `list`, `run` | Configurable raw line gate, tracked/nonignored inputs, exclusions and portable argument batching |
 | Notebooks | `notebooks advise`, `check`, `clear`, `execute`, `group`, `inspect`, `launch`, `lint`, `reset`, `sync` | Read-only review, locked JupyterLab, native Ruff/ty checks, execution reports, and explicit restoration |
 | Papers | `papers check`, `normalize`, `source-date` | Explicit UTC dates, optional PDF text/geometry checks and validated metadata normalization |
-| Performance | `performance assemble-suites`, `assets`, `baseline`, `calibrate`, `capture`, `command-time`, `compare`, `convert`, `discover`, `export`, `extract`, `fetch`, `first-release`, `host`, `measure`, `pack-suite`, `prepare`, `profile`, `promote`, `publish`, `readme`, `release`, `release-draft`, `release-upload`, `render`, `verify`, `verify-saved` | Complete configured measurement, retained evidence, release assets and publication |
+| Performance | `performance assemble-suites`, `assets`, `baseline`, `calibrate`, `capture`, `cargo-fingerprint`, `command-time`, `compare`, `convert`, `discover`, `export`, `extract`, `fetch`, `first-release`, `host`, `measure`, `pack-suite`, `prepare`, `profile`, `promote`, `publish`, `readme`, `release`, `release-draft`, `release-upload`, `render`, `verify`, `verify-saved` | Complete configured measurement, retained evidence, release assets and publication |
 | Python | `python check`, `fix`, `typecheck` | Complete tracked/nonignored inventory; native Ruff/ty policy; explicit fixes only |
 | Releases | `release assets`, `check`, `dependencies`, `dependency-builds`, `evidence`, `gate`, `publish`, `registry`, `reuse`, `runtime`, `update`, `verify`, `visibility` | Metadata preparation, published-only dependency gates, isolated runtime policies and exact registry/GitHub verification. |
 | Review | `review branch`, `review deny`, `review resume`, `review uncommitted` | Opt-in review, typed quote-and-stop and one-use explicit paid resume |
 | SARIF | `sarif split` | Consumer-selected drivers/namespaces, corrected rule indices and complete output generations |
 | Security | `security check-exceptions`, `findings`, `osv`, `secrets` | Scan dependencies and secrets, inspect redacted findings, and compare a proposed Gitleaks policy with the baseline. [Exception review](RUNNING_CHECKS.md#reviewing-gitleaks-exceptions) |
-| Semgrep | `semgrep check-fixtures`, `check-reports`, `scan`, `setup` | Validate consumer rules, explicit inventory, reports and fixture expectations |
+| Semgrep | `semgrep check-fixtures`, `check-reports`, `scan`, `validate` | Validate consumer rules, explicit inventory, reports and fixture expectations |
 | Setup | `setup` | Require uv; install user Just and declared tools; sync the locked environment |
 | Tectonic dependencies | `tectonic discover`, `export` | Read-only pkg-config/vcpkg discovery; consumer-owned provisioning |
 | Templates | `templates NAME` | Shared changelog, release guide/OIDC workflow, just, TOML, and rumdl resources |

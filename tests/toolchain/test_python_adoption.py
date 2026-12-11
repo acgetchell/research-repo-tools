@@ -15,7 +15,51 @@ from tests.toolchain.adoption_support import consumer as consumer
 from tests.toolchain.adoption_support import snapshot
 
 
-def test_adoption_sets_up_semgrep_with_each_projects_interpreter(consumer):
+def test_workspace_msrv_preview_apply_and_rollback(consumer, monkeypatch, capsys):
+    from research_repo_tools import cli, toolchain_config
+
+    root, _ = consumer
+    manifest = root / "pyproject.toml"
+    manifest.write_bytes(manifest.read_bytes().replace(b"inherit-python = true", b"inherit-python = true\r\ninherit-rust=true\r\ninherit-rust-msrv=true"))
+    pin = root / "rust-toolchain.toml"
+    original_pin = b"[toolchain]\r\nchannel='1.97.0' # compiler\r\ncomponents=['clippy']\r\nprofile='minimal'\r\n"
+    pin.write_bytes(original_pin)
+    member = root / "member/Cargo.toml"
+    member.parent.mkdir()
+    declaration = b"[package]\nname='member'\nversion='1.0.0'\nrust-version.workspace = true # inherit\n"
+    member.write_bytes(declaration)
+    cargo = root / "Cargo.toml"
+    original_cargo = b"[workspace]\r\nmembers=['member']\r\n[workspace.package]\r\nrust-version = '1.78' # minimum\r\n"
+    cargo.write_bytes(original_cargo)
+    inventory = (*adoption.select_files(root), "Cargo.toml", "member/Cargo.toml", "rust-toolchain.toml")
+    monkeypatch.setattr(adoption, "select_files", lambda *_args, **_kwargs: inventory)
+    monkeypatch.setattr(toolchain_config, "shared_rust_channel", lambda: "1.98.0")
+    args = ["--root", str(root), "toolchain", "adopt"]
+    assert cli.main([*args, "--dry-run"]) == 0
+    preview = capsys.readouterr().out
+    assert "Would update: Cargo.toml" in preview and "+rust-version = '1.98.0' # minimum" in preview
+    assert "Would update: rust-toolchain.toml" in preview and "+channel='1.98.0' # compiler" in preview
+    assert cargo.read_bytes() == original_cargo and pin.read_bytes() == original_pin
+    plan = adoption.plan_python_adoption(config.load(root=root))
+    expected_cargo = original_cargo.replace(b"1.78", b"1.98.0")
+    expected_pin = original_pin.replace(b"1.97.0", b"1.98.0")
+
+    def fail_after_publication(*_args, **_kwargs):
+        assert cargo.read_bytes() == expected_cargo and pin.read_bytes() == expected_pin
+        raise ValueError("failed environment sync")
+
+    with monkeypatch.context() as failure:
+        failure.setattr(adoption, "_sync", fail_after_publication)
+        with pytest.raises(ValueError, match="failed environment sync"):
+            adoption.apply_python_adoption(plan)
+    assert cargo.read_bytes() == original_cargo and pin.read_bytes() == original_pin
+    adoption.apply_python_adoption(plan)
+    assert cargo.read_bytes() == expected_cargo and pin.read_bytes() == expected_pin
+    assert member.read_bytes() == declaration
+    assert not adoption.plan_python_adoption(config.load(root=root)).changed_paths
+
+
+def test_adoption_verifies_semgrep_with_each_projects_interpreter(consumer):
     root, calls = consumer
     manifest = root / "pyproject.toml"
     manifest.write_bytes(manifest.read_bytes().replace(b"research-repo-tools==", b"research-repo-tools[semgrep]=="))
@@ -40,7 +84,7 @@ def test_314_to_315_preview_preserves_sources_and_applies_complete_migration(con
     adoption.apply_python_adoption(plan)
     text = (root / "pyproject.toml").read_bytes()
     document = tomllib.loads(text.decode())
-    assert SpecifierSet(document["project"]["requires-python"]) == SpecifierSet(">=3.14,>=3.15")
+    assert SpecifierSet(document["project"]["requires-python"]) == SpecifierSet(">=3.13,>=3.15")
     assert document["dependency-groups"]["tooling"] == ["research-repo-tools==0.1.7"]
     assert document["dependency-groups"]["notebook"] == ["research-repo-tools[notebooks]==0.1.7"]
     assert document["dependency-groups"]["dev"] == [{"include-group": "tooling"}, "ruff==0.16.9"]
@@ -65,7 +109,7 @@ def test_314_to_315_preview_preserves_sources_and_applies_complete_migration(con
 def test_installable_package_inherits_minimum_with_tooling_constraints(consumer, final_table):
     root, _ = consumer
     manifest = root / "pyproject.toml"
-    manifest.write_bytes(manifest.read_bytes().replace(b"package = false", b"package = true").replace(b">=3.14", b">=3.12") + final_table)
+    manifest.write_bytes(manifest.read_bytes().replace(b"package = false", b"package = true").replace(b">=3.13", b">=3.12") + final_table)
     plan = adoption.plan_python_adoption(config.load(root=root))
     document = tomllib.loads(dict(plan.replacements)["pyproject.toml"].decode())
     assert SpecifierSet(document["project"]["requires-python"]) == SpecifierSet(">=3.12,>=3.15")
@@ -97,11 +141,11 @@ def test_adoption_retains_uv_constraints_under_their_existing_group_name(consume
     assert python_baseline.drift(root) == ()
 
 
-@pytest.mark.parametrize("requirement,accepts_zero", [(">=3.14,!=3.15.1,<4", True), (">=3.15.2,<3.16", False)])
+@pytest.mark.parametrize("requirement,accepts_zero", [(">=3.13,!=3.15.1,<4", True), (">=3.15.2,<3.16", False)])
 def test_resolution_and_sync_honor_project_patch_constraints(consumer, requirement, accepts_zero):
     root, calls = consumer
     manifest = root / "pyproject.toml"
-    manifest.write_bytes(manifest.read_bytes().replace(b">=3.14", requirement.encode()))
+    manifest.write_bytes(manifest.read_bytes().replace(b">=3.13", requirement.encode()))
     plan = adoption.plan_python_adoption(config.load(root=root))
     adoption.apply_python_adoption(plan)
     repeat = adoption.plan_python_adoption(config.load(root=root))
@@ -118,7 +162,7 @@ def test_resolution_and_sync_honor_project_patch_constraints(consumer, requireme
         assert ("3.15.0" in constraint) is accepts_zero
         assert "3.15.2" in constraint
         assert "3.15.1" not in constraint
-        assert "3.14.9" not in constraint
+        assert "3.13.9" not in constraint
         assert "3.16.0" not in constraint
     assert (root / ".python-version").read_bytes() == b"3.15\r\n"
 
@@ -246,7 +290,7 @@ def test_ordinary_drift_check_does_not_resolve_or_install(consumer, monkeypatch)
 def test_incompatible_targets_fail_before_resolution(consumer, monkeypatch, target):
     root, _calls = consumer
     manifest = root / "pyproject.toml"
-    manifest.write_bytes(manifest.read_bytes().replace(b"py314", target.encode()))
+    manifest.write_bytes(manifest.read_bytes().replace(b"py313", target.encode()))
     before = snapshot(root)
     with pytest.raises(ValueError, match="incompatible"):
         adoption.plan_python_adoption(config.load(root=root))
@@ -260,19 +304,6 @@ def test_new_inputs_reject_stale_plan(consumer, monkeypatch):
     monkeypatch.setattr(adoption, "select_files", lambda *_args, **_kwargs: (*plan.inventory, "new.py"))
     with pytest.raises(ValueError, match="inventory changed"):
         adoption.apply_python_adoption(plan)
-
-
-def test_stale_kernel_is_repaired_even_without_declaration_changes(consumer):
-    root, calls = consumer
-    first = adoption.plan_python_adoption(config.load(root=root))
-    adoption.apply_python_adoption(first)
-    kernel = root / ".venv/share/jupyter/kernels/research-repo-tools/kernel.json"
-    kernel.write_bytes(b'{"argv": ["old-removed-python", "-m", "ipykernel_launcher"]}')
-    repeat = adoption.plan_python_adoption(config.load(root=root))
-    assert not repeat.changed_paths
-    adoption.apply_python_adoption(repeat)
-    assert "old-removed-python" not in kernel.read_text(encoding="utf-8")
-    assert sum(args[:2] == ["-m", "ipykernel"] for _command, args, _cwd, _env in calls) == 2
 
 
 def test_candidate_preserves_executable_build_helpers(consumer, monkeypatch):

@@ -84,8 +84,12 @@ RRT builds each target selected by a case with `cargo build --locked`, selects i
 compiler artifact by workspace package, bench name and target kind, and records
 the executable path and SHA-256 digest. Each fresh checkpoint gets a sibling
 `<checkpoint>.cargo-*` directory with separate compiler storage for each arm.
-Keep that directory for acquisition and resume. Reports need only the checkpoint,
-original plan and compatible RRT supplier. The root manifest, lockfile and
+Keep that directory for acquisition and resume. To replay a report, retain the
+checkpoint and original plan, and use the exact recorded RRT supplier. For a
+Git-pinned rehearsal, also retain the consumer's `pyproject.toml` and matching
+`uv.lock` and install RRT from the recorded Git revision.
+
+The root manifest, lockfile and
 `rust-toolchain.toml` (when present) are hashed automatically. Include member
 manifests, scientific code, build scripts, Cargo configuration, the calibration
 adapter and fixtures that identify the workload in `inputs`.
@@ -162,7 +166,10 @@ in the study's declared inputs.
 
 ## Acquire and score
 
-Start a series with an unused checkpoint path in an existing directory:
+Start a series with an unused checkpoint path in an existing directory.
+If both example families qualify, their configured warm-up, measurement and
+cooldown windows total about 2 hours 54 minutes. Allow additional time for
+compilation, readiness checks and process overhead.
 
 ```sh
 just performance calibrate study.toml --checkpoint study-checkpoint --series
@@ -229,8 +236,10 @@ inconclusive decision and zero sessions in each rate denominator. A pair
 detects a slowdown when the comparison-to-baseline median ratio reaches
 `1 + decision-threshold`. A family records a false alarm if **any** same-binary
 case triggers, and a detection if **every** slowed case triggers in that session.
-The denominator counts independent sessions. The two-sided Wilson interval for
-each rate uses the declared confidence. Stability is the absolute relative change
+Each session contributes one outcome per family. The two-sided Wilson interval
+for each rate uses the declared confidence and assumes independent session
+outcomes. Shared machine conditions can correlate successive sessions even
+after cooldown. Stability is the absolute relative change
 between the medians of the first and last halves of post-warm-up per-iteration
 times. The report gives the worst arm drift and total measured command time per
 pair, and identifies the raw session file.
@@ -243,4 +252,5 @@ the consumer with its existing protocol and release inventory.
 A pre-publication rehearsal may use an exact Git supplier pin. The command
 checks its declaration, uv lock and installed provenance and records its commit.
 Before canonical acquisition, adopt the published version containing that commit
-and run `just release-dependencies`. Use `--release-intent` for the release run.
+and run `just release-dependencies`. The calibration CLI uses the same
+`--checkpoint` and `--series` options for the published supplier.

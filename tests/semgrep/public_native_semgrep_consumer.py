@@ -9,13 +9,16 @@ import sys
 import sysconfig
 import tempfile
 from dataclasses import replace
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Thread
 from unittest.mock import patch
 from urllib.parse import unquote
 
 import pytest
 
-from research_repo_tools import config, security, semgrep_scan, semgrep_tool
+from research_repo_tools import cli, config, security, semgrep_scan, semgrep_tool
 from research_repo_tools.process import run_command_bytes
 
 
@@ -23,7 +26,7 @@ class TestNativeSemgrepConsumer:
     @pytest.fixture(scope="class", autouse=True)
     @classmethod
     def prepare_class(cls):
-        semgrep_tool.setup(Path.cwd())
+        semgrep_tool.verify(Path.cwd())
 
     @pytest.fixture(autouse=True)
     def prepare_native_semgrep_consumer(self, resources):
@@ -64,7 +67,7 @@ class TestNativeSemgrepConsumer:
 
     def test_shared_scanner_runs_offline_and_ignores_ambient_scanner_and_project_redirects(self):
         assert sys.version_info[:2] == (3, 15)
-        assert semgrep_tool.setup(self.root).parent == Path(sysconfig.get_path("scripts")).resolve()
+        assert semgrep_tool.verify(self.root).path.parent == Path(sysconfig.get_path("scripts")).resolve()
         ambient = self.root / "ambient tools"
         ambient.mkdir()
         fake = ambient / ("semgrep.cmd" if os.name == "nt" else "semgrep")
@@ -113,13 +116,85 @@ class TestNativeSemgrepConsumer:
         path.write_bytes(text.encode("utf-8"))
         return path
 
+    def test_validate_reports_native_diagnostics_and_ignores_pythonpath(self, monkeypatch, capfd):
+        # The scanner requests its metacheck pack during validation. Supply it
+        # locally so the installed CLI regression also runs offline.
+        rule = {"id": "fixture", "languages": ["python"], "pattern": "print(...)", "severity": "WARNING", "message": "fixture"}
+        self.write("registry/c/p/semgrep-rule-lints", json.dumps({"rules": [rule]}))
+        handler = partial(SimpleHTTPRequestHandler, directory=str(self.root / "registry"))
+        self.write("rrt.toml", '[semgrep]\nconfig="policy/consumer.yaml"\n')
+        rules = self.write("policy/consumer.yaml", json.dumps({"rules": [rule]}))
+        marker = self.root / "shadow-imported"
+        self.write("shadow/semgrep/__init__.py", f"from pathlib import Path\nPath({str(marker)!r}).touch()\nraise RuntimeError('scanner import redirected')\n")
+        monkeypatch.setenv("PYTHONPATH", str(self.root / "shadow"))
+        args = ["--root", str(self.root), "--config", str(self.root / "rrt.toml"), "semgrep", "validate"]
+        with ThreadingHTTPServer(("127.0.0.1", 0), handler) as registry:
+            monkeypatch.setenv("SEMGREP_URL", f"http://127.0.0.1:{registry.server_port}")
+            server = Thread(target=registry.serve_forever)
+            server.start()
+            try:
+                assert cli.main(args) == 0
+                capfd.readouterr()
+                rules.write_bytes(b"rules: [\n")
+                status = cli.main(args)
+                output = capfd.readouterr()
+                assert status != 0
+                assert "consumer.yaml" in output.out + output.err
+                assert "yaml" in (output.out + output.err).lower().replace("consumer.yaml", "")
+                rules.write_bytes(json.dumps({"rules": [rule]}).encode())
+                self.write("rrt.toml", '[semgrep]\nconfig="policy/consumer.yaml"\nshared-rules=["rrt.github-actions.no-pull-request-target"]\n')
+                assert cli.main(args) == 0
+                capfd.readouterr()
+                rules.write_bytes(json.dumps({"rules": [rule | {"severity": "INVALID"}]}).encode())
+                assert cli.main(args) != 0
+                output = capfd.readouterr()
+                assert "consumer.yaml" in output.out + output.err
+            finally:
+                registry.shutdown()
+                server.join()
+        assert not marker.exists()
+        assert os.environ["PYTHONPATH"] == str(self.root / "shadow")
+
     def settings(self, rules):
         self.write("rules.json", json.dumps({"rules": rules}))
         return config.parse({"semgrep": {"config": "rules.json", "batch-size": 2, "jobs": 1, "inline-suppressions": True}}, root=self.root)
 
+    def test_all_packaged_workflow_fixtures_run_without_consumer_files(self):
+        names = [
+            "rrt.github-actions.checkout-persist-credentials-false",
+            "rrt.github-actions.github-script-no-expression-interpolation",
+            "rrt.github-actions.no-pull-request-target",
+            "rrt.github-actions.uv-sync-locked-in-workflows",
+        ]
+        policy = self.write("rrt.toml", f"[semgrep]\nshared-rules={json.dumps(names)}\n")
+        assert cli.main(["--root", str(self.root), "--config", str(policy), "semgrep", "check-fixtures"]) == 0
+
+    def test_selected_workflow_rule_runs_alongside_local_rules(self):
+        shared = "rrt.github-actions.no-pull-request-target"
+        rule = {"id": "local.marker", "languages": ["regex"], "pattern-regex": "LOCAL_MARKER", "severity": "WARNING", "message": "local marker"}
+        self.settings([rule])
+        policy = self.write("rrt.toml", f'[semgrep]\nconfig="rules.json"\nnamespace="local."\nfixtures="fixtures"\nshared-rules=["{shared}"]\n')
+        workflow = f"on:\n  # ruleid: {shared}\n  pull_request_target:\n# ruleid: local.marker\nname: LOCAL_MARKER\n"
+        self.write("fixtures/workflow.yml", workflow)
+        # The opted-out uv rule would flag the last line. The trigger outside
+        # .github/workflows must be ignored even when explicitly inventoried.
+        paths = (".github/workflows/dependabot-auto-merge.yml", "examples/workflow.yaml")
+        for path in paths:
+            self.write(path, workflow + "jobs:\n  example:\n    steps:\n      - name: Sync\n        run: uv sync\n")
+        args = ["--root", str(self.root), "--config", str(policy), "semgrep"]
+        assert cli.main([*args, "check-fixtures", "--rust-docs"]) == 0
+        with patch.object(semgrep_scan, "security_inventory", return_value=paths):
+            assert cli.main([*args, "scan", "--include", "**"]) == 1
+        report = json.loads((self.root / "target/security/semgrep/semgrep.json").read_bytes())
+        assert sorted((Path(item["path"]).relative_to(self.root).as_posix(), item["check_id"]) for item in report["results"]) == [
+            (paths[0], "local.marker"),
+            (paths[0], shared),
+            (paths[1], "local.marker"),
+        ]
+
     def test_native_engine_reports_a_finding_with_the_shared_dependencies(self):
         """Expose engine startup failures without logging real consumer inputs."""
-        binary = semgrep_tool.setup(self.root)
+        binary = semgrep_tool.verify(self.root).path
         invocation = semgrep_tool.command(binary)
         self.settings([{"id": "native.probe", "languages": ["rust"], "pattern": "println!(...)", "message": "native probe", "severity": "WARNING"}])
         source = self.write("probe.rs", 'fn main() { println!("native probe"); }\n')

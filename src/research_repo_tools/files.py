@@ -244,12 +244,14 @@ def _stage_writes(writes: Sequence[tuple[Path, bytes]]) -> tuple[list[_StagedWri
     return staged_writes, created_directories
 
 
-def _restore_backups(backups: Sequence[tuple[Path, Path | None]]) -> tuple[list[RecoveryError], set[Path]]:
+def _restore_backups(backups: Sequence[tuple[Path, Path | None]], *, restore_if: Callable[[Path], bool] | None = None) -> tuple[list[RecoveryError], set[Path]]:
     """Restore committed targets, returning rollback failures and saved backups."""
     rollback_errors: list[RecoveryError] = []
     preserved_backups: set[Path] = set()
     for target, backup in reversed(backups):
         try:
+            if restore_if is not None and not restore_if(target):
+                continue
             if backup is None:
                 target.unlink(missing_ok=True)
             else:
@@ -379,12 +381,13 @@ def _validate_targets(targets: Sequence[Path]) -> tuple[Path, ...]:
 
 
 @contextmanager
-def preserve_files(paths: Iterable[Path]) -> Generator[Mapping[Path, bytes | None]]:
+def preserve_files(paths: Iterable[Path], *, restore_if: Callable[[Path], bool] | None = None) -> Generator[Mapping[Path, bytes | None]]:
     """Back up files before external mutation and restore them on caught failures.
 
     Yield the original bytes (None for absent files). Backups are fully written
     before the caller can mutate files. Incomplete rollback retains and reports
     the original recovery files; successful updates or rollback remove backups.
+    An optional restore_if predicate releases targets the caller no longer owns.
     """
     paths = tuple(paths)
     _validate_targets(paths)
@@ -401,7 +404,7 @@ def preserve_files(paths: Iterable[Path]) -> Generator[Mapping[Path, bytes | Non
     try:
         yield originals
     except BaseException as error:
-        rollback_errors, preserved = _restore_backups(backups)
+        rollback_errors, preserved = _restore_backups(backups, restore_if=restore_if)
         _cleanup_temporary_paths(backup_paths, preserved)
         if rollback_errors:
             _raise_incomplete_rollback(error, rollback_errors, backups, preserved)

@@ -151,20 +151,41 @@ def replace_string(text: str, table: str, key: str, value: str) -> str:
 
 def replace_flat_table_string(text: str, table: str, key: str, value: str) -> str:
     """Edit a string in a single flat TOML table, including inline and dotted declarations."""
-    expected = tomllib.loads(text)
-    if expected.keys() != {table} or not isinstance(expected[table], dict) or not isinstance(expected[table].get(key), str):
+    if tomllib.loads(text).keys() != {table}:
         raise ValueError(f"expected a string at [{table}].{key}")
-    expected[table][key] = value
+    return replace_table_string(text, string_literal(table), key, value)
+
+
+def replace_table_string(text: str, table: str, key: str, value: str) -> str:
+    """Replace one parsed string, preserving inline tables, dotted keys and comments."""
+
+    # Compare float tokens by spelling. Separately decoded TOML NaNs are unequal.
+    def float_token(token: str) -> tuple[str]:
+        return (token,)
+
+    expected = tomllib.loads(text, parse_float=float_token)
+    path = _key_path(tomllib.loads(f"[{table}]")) + (key,)
+    owner = expected
+    for part in path[:-1]:
+        owner = owner.get(part)
+        if not isinstance(owner, dict):
+            raise ValueError(f"expected a table at [{table}]")
+    if not isinstance(owner.get(key), str):
+        raise ValueError(f"expected a string at [{table}].{key}")
+    if owner[key] == value:
+        return text
+    owner[key] = value
+    spellings = {path[index:] for index in range(len(path))}
     for field in _FIELD_TOKEN.finditer(text):
         # Consume comments and whole string literals so their contents cannot look like keys.
         raw = field.group("key")
-        if raw is None or _key_path(tomllib.loads(raw + " = 0")) not in ((key,), (table, key)):
+        if raw is None or _key_path(tomllib.loads(raw + " = 0")) not in spellings:
             continue
         literal = _STRING.match(text, field.end())
         if literal is not None:
             quoted = string_literal(value, prefer_literal=literal.group().startswith("'"))
             result = text[: literal.start()] + quoted + text[literal.end() :]
-            if tomllib.loads(result) == expected:
+            if tomllib.loads(result, parse_float=float_token) == expected:
                 return result
     raise ValueError(f"could not locate string assignment [{table}].{key}")
 

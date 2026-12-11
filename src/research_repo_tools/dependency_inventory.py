@@ -1,7 +1,7 @@
 """Explain package resolution using the declarations and owners of the final lock."""
 
 import tomllib
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 
 from packaging.requirements import Requirement
@@ -132,7 +132,7 @@ def check_uv_configuration(project: Path, root: Path, document: dict[str, object
         return
 
 
-def declarations(manifest: Path, locked: python_locks.LockVersions, owners: dict[str, str]) -> Iterator[str]:
+def declarations(manifest: Path, locked: python_locks.LockVersions, owners: Mapping[str, str]) -> Iterator[str]:
     data = tomllib.loads(manifest.read_bytes().decode("utf-8"))
     uv = uv_settings(data)
     sources = {canonicalize_name(key): key for key in config._table(uv.get("sources", {}), "tool.uv.sources")}

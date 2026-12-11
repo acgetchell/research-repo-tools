@@ -718,12 +718,13 @@ class TestAdditionalHelpers:
     def test_cpu_description_uses_macos_brand_and_architecture(self) -> None:
         result = subprocess_utils.subprocess.CompletedProcess(args=["sysctl"], returncode=0, stdout="Apple M4 Pro\n", stderr="")
         with (
-            patch("research_repo_tools.process.platform.system", return_value="Darwin"),
-            patch("research_repo_tools.process.platform.machine", return_value="arm64"),
-            patch("research_repo_tools.process.platform.processor", return_value="arm"),
-            patch("research_repo_tools.process.run_safe_command", return_value=result),
+            patch.object(subprocess_utils, "_host_system_machine", return_value=("Darwin", "arm64")),
+            patch("research_repo_tools.process.run_command", return_value=result) as probe,
         ):
-            assert cpu_description() == "Apple M4 Pro (arm64)"
+            cwd = Path("working-directory")
+            env = {"PATH": "selected-tools"}
+            assert cpu_description(cwd=cwd, env=env, timeout=7) == "Apple M4 Pro (arm64)"
+            probe.assert_called_once_with("sysctl", ["-n", "machdep.cpu.brand_string"], cwd=cwd, env=env, timeout=7)
 
     def test_run_cargo_command_uses_safe_executable(self) -> None:
         with (

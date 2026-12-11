@@ -243,8 +243,7 @@ Rust/Cargo and supported declared Cargo tools, including git-cliff and rumdl.
 See [toolchain setup](INSTALLING.md) for declarations, host support, installation
 ownership, and remaining native validation gates. Git is a system prerequisite;
 Semgrep is supplied by the optional `semgrep` extra in the same locked shared
-Python environment. `just semgrep-setup` verifies its resolved lock version and baseline without
-provisioning another interpreter. Root uv projects must adopt the packaged
+Python environment. Scan commands verify its executable against the active lock. Root uv projects must adopt the packaged
 compatibility overrides; see [Semgrep configuration](RUNNING_CHECKS.md#rust-documentation-scans).
 GitHub CLI is needed for
 automatic discovery of a previous release; an explicit previous release permits
@@ -271,6 +270,7 @@ uv_version = "uv"
 [tool.research-repo-tools.semgrep]
 config = "semgrep.yaml"
 fixtures = "tests/semgrep"
+shared-rules = ["rrt.github-actions.uv-sync-locked-in-workflows"]
 ```
 
 `--config PATH` reads unprefixed tables from a separate TOML file when needed.

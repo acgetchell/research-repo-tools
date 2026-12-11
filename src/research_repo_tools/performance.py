@@ -4,6 +4,7 @@ import argparse
 from os.path import commonpath
 from pathlib import Path
 
+from research_repo_tools._console import write_json_stdout
 from research_repo_tools._console import write_stdout as _write_stdout
 lazy from research_repo_tools import archives, criterion, evidence
 lazy from research_repo_tools.config import Config
@@ -61,6 +62,7 @@ def add_commands(groups) -> None:
     mode.add_argument("--session", help="predeclared reference-N or trial-N session")
     calibration.add_argument("--resume", action="store_true", help="continue an existing calibration checkpoint")
     add_command(commands, "capture")
+    commands.add_parser("cargo-fingerprint", help="print versioned Cargo build provenance for this measurement checkout")
     command_timing = commands.add_parser("command-time", help="acquire exploratory external-command wall timings, separate from Criterion")
     command_timing.add_argument("configuration")
     command_timing.add_argument("--output", required=True, help="absent root-relative JSON report path; existing reports are preserved")
@@ -141,6 +143,11 @@ def run(args: argparse.Namespace, settings: Config) -> int:
     """Dispatch a performance command using the consumer configuration and return its exit status."""
     from research_repo_tools import performance_workflows
 
+    if args.action == "cargo-fingerprint":
+        from research_repo_tools.cargo_fingerprint import cargo_fingerprint
+
+        write_json_stdout(cargo_fingerprint(settings.root), sort_keys=True)
+        return 0
     if args.action == "calibrate":
         from research_repo_tools.calibration import calibrate
 

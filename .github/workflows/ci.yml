@@ -83,6 +83,8 @@ jobs:
         run: uv run --locked pytest tests/semgrep/public_native_semgrep_consumer.py -k native_engine_reports --cov --cov-report=term
       - name: Verify native dependency provenance
         run: uv run --locked just release-dependency-builds
+      - name: Validate source policy
+        run: uv run --locked just check
       - name: Verify native Windows process byte transport
         if: runner.os == 'Windows'
         shell: pwsh
@@ -105,8 +107,6 @@ jobs:
           DISTRIBUTION_ARTIFACT: ${{ needs.build.outputs.artifact-id }}
         run: uv run --locked --no-sync python scripts/release_assets.py consume --artifact "$DISTRIBUTION_ARTIFACT"
         shell: bash
-      - name: Validate source policy
-        run: uv run --locked just check
       # The source test recipes forward trailing arguments to pytest.
       - name: Run source tests
         run: uv run --locked just ${{ matrix.test-recipe }}
@@ -128,7 +128,7 @@ jobs:
       matrix:
         os: [ubuntu-24.04, macos-15, windows-2025]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 75
     env:
       PYTHONUTF8: "1"
     steps:

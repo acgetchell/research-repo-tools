@@ -3,6 +3,7 @@
 import json
 import posixpath
 import tomllib
+from collections import ChainMap
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
@@ -49,7 +50,7 @@ def _array(value: object, context: str) -> list[object]:
     return cast(list[object], value)
 
 
-def _run_layout(raw: dict[str, object], retained: Evidence):
+def _run_layout(raw: Mapping[str, object], retained: Evidence):
     """Resolve the report's series, version labels, rows, and comparison pairs against retained run evidence."""
     from research_repo_tools.complete_runs import CompleteRun, validate_run_evidence
     from research_repo_tools.criterion import _statistic
@@ -256,8 +257,7 @@ def _load_publication(
                 from research_repo_tools.suite_measurement import SuiteMeasurementPlan
 
                 if not isinstance(measurement, SuiteMeasurementPlan):
-                    raw.setdefault("current-sources", list(measurement.sources))
-                    raw.setdefault("current-harness", list(measurement.harness))
+                    raw = ChainMap(raw, {"current-sources": list(measurement.sources), "current-harness": list(measurement.harness)})
         if retained.payload_schema == RUN_SCHEMA_V7 and (raw.get("comparisons") or "svg" in raw):
             raise ValueError("initial series baseline publication requires absolute timings")
         if (

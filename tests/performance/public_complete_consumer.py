@@ -2020,6 +2020,30 @@ if '--list' in sys.argv:
                 index = json.loads((root / "history/index.json").read_bytes())
                 assert {item["report_renderer"] for item in index["runs"]} == {renderer, 4}
 
+    @pytest.mark.parametrize("explicit", [False, True])
+    def test_rerender_rechecks_the_indexed_bytes_selected_from_history(self, tmp_path, explicit):
+        import research_repo_tools.run_reports as reports
+
+        evidence = retained_fixture()
+        publish_evidence(evidence, tmp_path / "run.json", tmp_path / "manifest.json")
+        (tmp_path / "report.toml").write_bytes(b'schema=2\ncurrent="current.md"\narchive="history"\ntitle="Timings"\n')
+        publish_publication(load_run_report_plan(tmp_path, "report.toml", payload="run.json", manifest="manifest.json"))
+        original_history = reports._history
+        retained = f"history/runs/{run_identity(evidence)}"
+        payload = f"{retained}/run.json"
+        manifest = f"{retained}/evidence.json"
+        replacement = retained_fixture(baseline_point=12)
+        assert run_identity(replacement) != run_identity(evidence)
+
+        def replace_after_history_check(root, archive):
+            validated = original_history(root, archive)
+            publish_evidence(replacement, root / payload, root / manifest)
+            return validated
+
+        selection = {"payload": payload, "manifest": manifest} if explicit else {}
+        with patch.object(reports, "_history", side_effect=replace_after_history_check), pytest.raises(ValueError, match="validated input changed"):
+            load_run_report_plan(tmp_path, "report.toml", **selection)
+
     def test_cli_measure_promote_repeat_runs_offline_and_corrupt_pointer(self):
         with tempfile.TemporaryDirectory(prefix="retention café ") as directory:
             root = Path(directory).resolve()
@@ -2489,6 +2513,9 @@ class TestHeterogeneousConsumer:
             assert evidence.payload_schema == RUN_SCHEMA
             assert validate_run_evidence(evidence).schema == RUN_SCHEMA
             assert all("sampling-policy" not in dict(source.context) for _, source in evidence.sources)
+            assert validate_run_policy(evidence, plan).schema == RUN_SCHEMA
+            with pytest.raises(ValueError, match="schema differs"):
+                validate_run_policy(evidence, replace(plan, schema=3), release=True)
 
     def test_packaged_measurement_template_declares_exact_counts(self):
         output = io.StringIO()

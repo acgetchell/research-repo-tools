@@ -52,17 +52,15 @@ redacted in addition to native detected-secret redaction. Report directories are
 caller-owned outputs. These commands are not an assurance that unknown secrets,
 ignored inputs or unsupported binary formats are detected.
 
-`semgrep_tool.setup(root, *, python=None)` returns the verified scanner's
-absolute executable `Path`. `semgrep_tool.verify(root, *, python=None, uv="uv")`
-returns the executable and exact version as a `VerifiedScanner`. Both check the
-shared `python_baseline.DEVELOPMENT_PYTHON` (currently 3.15), stable compatibility
-range from installed metadata, and equality between distribution and executable
+`semgrep_tool.verify(root, *, python=None, uv="uv")` returns a `VerifiedScanner`
+with the absolute executable path in `.path` and the exact version in `.version`.
+It checks the shared `python_baseline.DEVELOPMENT_PYTHON` (currently 3.15), the stable
+compatibility range from installed metadata, and equality between distribution and executable
 versions. Managed roots require both `pyproject.toml` and `uv.lock`. An offline
 `uv lock --check` verifies manifest freshness, and the lock branch for the probed
 interpreter selects the exact scanner. A present `.python-version` must match
 that interpreter. Source-only roots without either project file use the same
-interpreter, range and executable checks. Top-level setup passes the freshly
-synchronized project interpreter and the verified uv executable. Missing extras
+interpreter, range and executable checks. Missing extras
 or version drift raise `RuntimeError` with setup guidance.
 
 Consumers request `research-repo-tools[semgrep]` in their locked dev graph.
@@ -73,13 +71,10 @@ requesting that extra, preserving unrelated constraints and rejecting conflicts.
 rollback. uv overrides are root-project policy and do not propagate from package
 metadata. Both `semgrep.check` and `semgrep_scan.scan` select the interpreter's
 scanner; `semgrep_tool.command(binary)` supplies its launch argument vector.
-On POSIX systems with an unlimited stack hard limit, a child-only launcher
-restores the finite stack budget selected by Semgrep's pre-3.15 calculation,
-avoiding [upstream #11979](https://github.com/semgrep/semgrep/issues/11979).
-Finite inherited limits and the caller's limits remain unchanged. This adapter
-uses the same interpreter and installed scanner, with no dependency patching.
-`semgrep setup` / `just semgrep-setup` verify the same selection.
-Top-level setup synchronizes dev before verifying a declared scanner. Native
+`semgrep validate` passes the configured local and selected shared rules to the verified scanner's
+`scan --validate`, using the configured timeout and streaming both output streams. The scanner returns its native status
+and can contact its registry for the Semgrep rule-lint pack.
+Top-level setup installs the scanner with the locked dev group. Native
 Linux/macOS/Windows validation is required for pin and override changes.
 
 `semgrep_docs.rust_blocks(path)` returns line-padded Rust fence source strings

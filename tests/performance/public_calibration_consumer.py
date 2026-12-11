@@ -268,6 +268,14 @@ class TestCalibration:
         record = json.loads(original)
         record["unit"]["observations"][0]["elapsed_ns"] = 0
         reject_record(record, "invalid calibration wall time")
+        for timestamp in (None, "not-a-time", "2026-01-01T00:00:00-05:00"):
+            record = json.loads(original)
+            observation = record["unit"]["observations"][0]
+            if timestamp is None:
+                del observation["started"]
+            else:
+                observation["started"] = timestamp
+            reject_record(record, "invalid calibration start timestamp")
         record = json.loads(original)
         for proof, diagnostic in ((b"", "missing calibration result control"), (b"43", "result controls differ between sessions")):
             record["unit"]["control_outputs"]["solver/a"] = base64.b64encode(proof).decode("ascii")
@@ -367,8 +375,11 @@ class TestCalibration:
         env = {k: v for k, v in self.runtime_env.items() if k not in {"RRT_CALIBRATION_SETTINGS", "CARGO_CRITERION_PORT"}}
         env["CRITERION_HOME"] = str(output)
 
+        def invoke(*args, extra_env=None, timeout=30):
+            return subprocess.run(args, cwd=self.root, env=env | (extra_env or {}), capture_output=True, timeout=timeout)
+
         def run(*args, timeout=30):
-            p = subprocess.run(args, cwd=self.root, env=env, capture_output=True, timeout=timeout)
+            p = invoke(*args, timeout=timeout)
             assert p.returncode == 0, p.stderr.decode(errors="replace")
             return p.stdout
 
@@ -392,17 +403,45 @@ class TestCalibration:
         )
         assert set(run(binary, "--list").strip().splitlines()) == {b"solver/a: benchmark", b"solver/another: benchmark"}
         assert b"Testing solver/another" in run(binary, "--test")
-        malformed = subprocess.run(
-            [binary, "--bench", "--noplot", "--exact", "--", "solver/a"],
-            env={**env, "RRT_CALIBRATION_SETTINGS": str(self.root / "invalid.json")},
-            capture_output=True,
-            timeout=30,
-        )
+        receipt = self.root / "settings.json"
+        recording = {"RRT_CALIBRATION_SETTINGS": str(receipt)}
+        malformed = invoke(binary, "--bench", "--noplot", "--exact", "--", "solver/a", extra_env=recording)
         assert malformed.returncode != 0
         assert b"missing calibration option --warm-up-time" in malformed.stderr
-        assert not (self.root / "invalid.json").exists()
+        assert not receipt.exists()
         run(binary, "--bench", "--noplot", "--exact", "--", "solver/a")
         ordinary = output / "solver" / "a" / "new"
+        assert len(json.loads((ordinary / "sample.json").read_bytes())["iters"]) == 12
+        assert json.loads((ordinary / "estimates.json").read_bytes())["median"]["confidence_interval"]["confidence_level"] == 0.9
+
+        settings_args = ("--warm-up-time", "0.007", "--measurement-time", "0.02", "--sample-size", "10", "--nresamples", "1500", "--confidence-level", "0.93")
+        selected = ("--exact", "--", "solver/a")
+        if os.name == "posix":
+            invalid_text = invoke(binary, "--apply-only", b"\xff", *settings_args, *selected, extra_env=recording)
+            assert invalid_text.returncode != 0 and b'Settings("calibration arguments must be valid Unicode")' in invalid_text.stderr
+            assert b"Calibration cause:" not in invalid_text.stderr
+            assert not receipt.exists()
+            # Force a partial JSON write in the child without limiting the test runner.
+            limit_file = (
+                "import os, resource, signal, sys; "
+                "resource.setrlimit(resource.RLIMIT_FSIZE, (16, 16)); "
+                "signal.signal(signal.SIGXFSZ, signal.SIG_IGN); os.execv(sys.argv[1], sys.argv[1:])"
+            )
+            failed = invoke(sys.executable, "-I", "-c", limit_file, binary, "--apply-only", *settings_args, *selected, extra_env=recording)
+            assert failed.returncode != 0 and b"Record(" in failed.stderr, failed.stderr
+            assert b"Calibration cause:" in failed.stderr
+            assert not receipt.exists()
+        calibrated = invoke(binary, "--bench", "--noplot", *settings_args, *selected, extra_env=recording)
+        assert calibrated.returncode == 0, calibrated.stderr
+        assert re.search(rb"Benchmarking solver/a: Warming up for 7(?:\.0+)? ms\b", calibrated.stderr)
+        retained = receipt.read_bytes()
+        assert json.loads(retained)["warmup_ns"] == 7_000_000
+        collision = invoke(binary, "--bench", "--noplot", *settings_args, *selected, extra_env=recording)
+        assert collision.returncode != 0 and b"Create(" in collision.stderr
+        recovered = invoke(binary, "--bench", "--noplot", *settings_args, *selected, extra_env=recording | {"FIXTURE_RECOVER_COLLISION": "1"})
+        assert recovered.returncode == 0 and b"Recovered existing settings for solver/a" in recovered.stderr, recovered.stderr
+        assert re.search(rb"Benchmarking solver/a: Warming up for 5(?:\.0+)? ms\b", recovered.stderr)
+        assert receipt.read_bytes() == retained
         assert len(json.loads((ordinary / "sample.json").read_bytes())["iters"]) == 12
         assert json.loads((ordinary / "estimates.json").read_bytes())["median"]["confidence_interval"]["confidence_level"] == 0.9
 
@@ -517,6 +556,12 @@ class TestCalibration:
         self.study("--resume", "--series", error="checkpoint identity changed (executables)")
         original.replace(binary)
         mismatch.touch()
+        for arm, answer in (("baseline", b"49"), ("slowdown", b"50")):
+            square = self.root / identity["cargo_artifacts"][arm]["square"]
+            result = subprocess.run(
+                [square, "--answer", "square/seven"], cwd=self.root, env=self.runtime_env | {"FIXTURE_ORACLE": "1"}, capture_output=True, check=True, timeout=30
+            )
+            assert result.stdout.splitlines() == [b"RESULT square/seven " + answer]
         self.study("--resume", "--series", error="control did not preserve the result for square/seven")
         mismatch.unlink()
         final = self.study("--resume", "--series")

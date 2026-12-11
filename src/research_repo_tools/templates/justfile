@@ -330,13 +330,13 @@ security-osv +lockfiles:
 security-secrets *args:
     uv run --locked --group dev research-repo-tools security secrets "$@"
 
-# Validate the consumer's Semgrep rules and fixtures.
+# Check fixtures for local and selected shared Semgrep rules.
 semgrep-check:
     uv run --locked --group dev research-repo-tools semgrep check-fixtures
 
-# Verify the selected Semgrep scanner in the shared locked Python environment.
-semgrep-setup:
-    uv run --locked --group dev research-repo-tools semgrep setup
+# Validate local and selected shared rules with the verified scanner.
+semgrep-validate:
+    uv run --locked --group dev research-repo-tools semgrep validate
 
 # Repeat the package setup after tool declarations change.
 setup:

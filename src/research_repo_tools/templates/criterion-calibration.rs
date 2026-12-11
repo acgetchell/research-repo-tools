@@ -2,7 +2,7 @@
 
 use criterion::{BenchmarkGroup, measurement::Measurement};
 use serde::Serialize;
-use std::{env, fmt, fs::File, io, path::PathBuf, str::FromStr, time::Duration};
+use std::{env, error::Error, fmt, fs, io, path::PathBuf, str::FromStr, time::Duration};
 
 #[derive(Serialize)]
 struct EffectiveSettings<'a> {
@@ -18,7 +18,7 @@ struct EffectiveSettings<'a> {
 pub(crate) enum CalibrationError {
     Settings(String),
     Create(PathBuf, io::Error),
-    Record(PathBuf, serde_json::Error),
+    Record(PathBuf, serde_json::Error, Option<io::Error>),
 }
 
 impl fmt::Display for CalibrationError {
@@ -26,26 +26,39 @@ impl fmt::Display for CalibrationError {
         match self {
             Self::Settings(message) => f.write_str(message),
             Self::Create(path, error) => write!(f, "creating {}: {error}", path.display()),
-            Self::Record(path, error) => {
-                write!(f, "recording settings in {}: {error}", path.display())
+            Self::Record(path, error, cleanup) => {
+                write!(f, "recording settings in {}: {error}", path.display())?;
+                if let Some(cleanup) = cleanup {
+                    write!(f, " (removing incomplete file: {cleanup})")?;
+                }
+                Ok(())
             }
         }
     }
 }
 
-impl std::error::Error for CalibrationError {}
+impl Error for CalibrationError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Settings(_) => None,
+            Self::Create(_, error) => Some(error),
+            Self::Record(_, error, _) => Some(error),
+        }
+    }
+}
 
 fn option<T: FromStr>(options: &[String], name: &str) -> Result<T, CalibrationError>
 where
     T::Err: fmt::Display,
 {
-    let value = options
+    let pair = options
         .windows(2)
         .find(|pair| pair[0] == name)
         .ok_or_else(|| CalibrationError::Settings(format!("missing calibration option {name}")))?;
-    value[1]
+    let value = &pair[1];
+    value
         .parse()
-        .map_err(|error| CalibrationError::Settings(format!("{name}={}: {error}", value[1])))
+        .map_err(|error| CalibrationError::Settings(format!("{name}={value}: {error}")))
 }
 
 fn duration(options: &[String], name: &str) -> Result<Duration, CalibrationError> {
@@ -59,12 +72,16 @@ fn duration(options: &[String], name: &str) -> Result<Duration, CalibrationError
     Ok(value)
 }
 
-/// Override and record settings for the exact selected case.
-/// Without `RRT_CALIBRATION_SETTINGS`, calls leave the group untouched.
+/// Call once immediately before registering each case, passing its full Criterion ID.
+/// When `RRT_CALIBRATION_SETTINGS` is unset or another case is selected, the group
+/// keeps its current settings. The selected case records its settings at the given
+/// path, which must be new, then applies them to the group.
 ///
 /// # Errors
 ///
-/// Returns an error for invalid calibration arguments or a settings file that cannot be created or written.
+/// Returns an error for invalid calibration arguments or a settings file that cannot be
+/// created or written. On error, the group keeps its current settings. An existing file
+/// is preserved. A write failure removes the incomplete file or reports a cleanup error.
 pub(crate) fn apply<M: Measurement>(
     group: &mut BenchmarkGroup<'_, M>,
     full_id: &str,
@@ -72,39 +89,42 @@ pub(crate) fn apply<M: Measurement>(
     let Some(path) = env::var_os("RRT_CALIBRATION_SETTINGS") else {
         return Ok(());
     };
-    let mut args = env::args().skip(1);
-    let options: Vec<_> = args.by_ref().take_while(|arg| arg != "--").collect();
-    let selected = args
-        .next()
-        .ok_or_else(|| CalibrationError::Settings("missing exact calibration case".into()))?;
-    if args.next().is_some() || !options.iter().any(|arg| arg == "--exact") {
-        return Err(CalibrationError::Settings(
-            "calibration requires --exact -- <case>".into(),
-        ));
-    }
+    let args = env::args_os()
+        .skip(1)
+        .map(|arg| {
+            arg.into_string().map_err(|_| {
+                CalibrationError::Settings("calibration arguments must be valid Unicode".into())
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut parts = args.splitn(2, |arg| arg == "--");
+    let (options, selected) = match (parts.next(), parts.next()) {
+        (Some(options), Some([selected])) if options.iter().any(|arg| arg == "--exact") => {
+            (options, selected)
+        }
+        _ => {
+            return Err(CalibrationError::Settings(
+                "calibration requires --exact -- <case>".into(),
+            ));
+        }
+    };
     if selected != full_id {
         return Ok(());
     }
 
-    let warmup = duration(&options, "--warm-up-time")?;
-    let measurement = duration(&options, "--measurement-time")?;
-    let sample_size = option(&options, "--sample-size")?;
-    let resamples = option(&options, "--nresamples")?;
-    let confidence = option(&options, "--confidence-level")?;
+    let warmup = duration(options, "--warm-up-time")?;
+    let measurement = duration(options, "--measurement-time")?;
+    let sample_size = option(options, "--sample-size")?;
+    let resamples = option(options, "--nresamples")?;
+    let confidence = option(options, "--confidence-level")?;
     if sample_size < 10 || resamples == 0 || !(confidence > 0.0 && confidence < 1.0) {
         return Err(CalibrationError::Settings(format!(
             "expected --sample-size >= 10, --nresamples > 0 and 0 < --confidence-level < 1, got {sample_size}, {resamples}, {confidence}"
         )));
     }
-    group
-        .warm_up_time(warmup)
-        .measurement_time(measurement)
-        .sample_size(sample_size)
-        .nresamples(resamples)
-        .confidence_level(confidence);
     let path = PathBuf::from(path);
-    let file =
-        File::create_new(&path).map_err(|error| CalibrationError::Create(path.clone(), error))?;
+    let file = fs::File::create_new(&path)
+        .map_err(|error| CalibrationError::Create(path.clone(), error))?;
     serde_json::to_writer(
         file,
         &EffectiveSettings {
@@ -116,5 +136,15 @@ pub(crate) fn apply<M: Measurement>(
             confidence,
         },
     )
-    .map_err(|error| CalibrationError::Record(path, error))
+    .map_err(|error| {
+        let cleanup = fs::remove_file(&path).err();
+        CalibrationError::Record(path, error, cleanup)
+    })?;
+    group
+        .warm_up_time(warmup)
+        .measurement_time(measurement)
+        .sample_size(sample_size)
+        .nresamples(resamples)
+        .confidence_level(confidence);
+    Ok(())
 }

@@ -117,3 +117,261 @@ data = "# title\n[section]\ntext='arbitrary document'"
 expression = r"'\s'"
 # accept: checked child script
 script = 'from pathlib import Path\nPath("output").write_text("text", newline="\\n")'
+# reject: sibling archive import does not shadow builtin writer
+def archive(name):
+    from tarfile import open
+    return open(name, "w")
+
+def write(name):
+    return open(name, "w")
+# reject: method body skips class-local archive alias
+class Data:
+    from tarfile import open
+    archive = open("archive.tar", "w")
+    def write(self, name):
+        return open(name, "w")
+# reject: nested function inherits local writer alias
+def outer():
+    from io import open as local_writer
+    def inner(name):
+        return local_writer(name, "w")
+# accept: sibling writer alias does not change archive reader
+def archive(name):
+    from tarfile import open as reader
+    return reader(name, "w")
+
+def write(name):
+    from io import open as reader
+    return reader(name, "w", newline="\n")
+# reject: writer before an archive alias replaces it
+from io import open as output
+output("output", "w")
+from tarfile import open as output
+output("archive.tar", "w")
+# accept: archive before a writer alias replaces it
+from tarfile import open as output
+output("archive.tar", "w")
+from io import open as output
+output("output", "w", newline="\n")
+# reject: class body uses the current writer before its module alias changes
+from io import open as output
+class Data:
+    stream = output("output", "w")
+from tarfile import open as output
+# accept: class body uses the current archive opener before its module alias changes
+from tarfile import open as output
+class Data:
+    archive = output("archive.tar", "w")
+from io import open as output
+# reject: nested class skips the outer class alias and runs before function rebinding
+def build():
+    from io import open as output
+    class Outer:
+        from tarfile import open as output
+        class Inner:
+            stream = output("output", "w")
+    from tarfile import open as output
+# reject: nested class method sees the later import in the enclosing function
+def build():
+    from tarfile import open as output
+    class Outer:
+        class Inner:
+            def write(self, path):
+                return output(path, "w")
+    from io import open as output
+# reject: explicitly global writer can be bound by a later sibling definition
+def write():
+    writer("out", "w")
+def bind():
+    global writer
+    from io import open as writer
+bind()
+write()
+# accept: ordinary local import leaves sibling archive alias intact
+from tarfile import open as writer
+def bind():
+    from io import open as writer
+def archive():
+    writer("archive", "w")
+# reject: lambda body sees a later import
+write = lambda path: writer(path, "w")
+from io import open as writer
+write("out")
+# accept: lambda default uses earlier archive import
+from tarfile import open as writer
+write = lambda archive=writer("archive", "w"): archive
+from io import open as writer
+# reject: method annotation sees a late class import
+class Output:
+    def emit(self, stream: writer("out", "w")):
+        pass
+    from io import open as writer
+Output.emit.__annotations__
+# accept: defaults and decorators execute before later writer import
+from tarfile import open as writer
+@decorator(writer("archive", "w"))
+def f(archive=writer("archive", "w")):
+    pass
+from io import open as writer
+# reject: lambda default executes before the name is rebound
+from io import open as writer
+write = lambda stream=writer("out", "w"): stream
+from tarfile import open as writer
+# reject: return annotation uses a later module alias
+def f() -> writer("out", "w"):
+    pass
+from io import open as writer
+f.__annotations__
+# reject: global declaration bypasses the enclosing function's archive alias
+import io as backend
+def outer():
+    import tarfile as backend
+    def write():
+        global backend
+        backend.open("out", "w")
+    write()
+outer()
+# accept: sibling global rebinding replaces the original module writer
+import io as backend
+def archive():
+    backend.open("archive", "w")
+def configure():
+    global backend
+    import tarfile as backend
+configure()
+archive()
+# reject: uncalled rebinding leaves the module writer intact
+import io as backend
+def write():
+    backend.open("out", "w")
+def configure():
+    global backend
+    import tarfile as backend
+write()
+# reject: a writer called before rebinding retains its original namespace
+import io as backend
+def write():
+    backend.open("out", "w")
+def configure():
+    global backend
+    import tarfile as backend
+write()
+configure()
+write()
+# reject: annotation on a module variable resolves after the later import
+stream: writer("out", "w") = None
+from io import open as writer
+__annotations__
+# reject: a function binding does not hide a constructed path writer
+from pathlib import Path
+def unrelated():
+    global marker
+Path("out").open("w")
+# accept: a relative module's opener is still a module API
+from . import archive
+def unrelated():
+    global marker
+archive.open("w")
+# reject: a default calls the writer before the definition shadows it
+from io import open as writer
+def writer(stream=writer("out", "w")):
+    global marker
+# reject: a decorator calls the writer before the definition shadows it
+from io import open as writer
+@decorate(writer("out", "w"))
+def writer():
+    global marker
+# reject: indirect invocation after a direct archive call sees the writer
+import tarfile as backend
+def write():
+    backend.open("out", "w")
+def unrelated():
+    global marker
+write()
+import io as backend
+callbacks = [write]
+callbacks[0]()
+# accept: a direct archive call is complete before the module changes
+import tarfile as backend
+def archive():
+    global backend
+    backend.open("out", "w")
+archive()
+import io as backend
+# reject: an indexed callback uses the writer between archive imports
+import tarfile as backend
+def emit():
+    backend.open("out", "w")
+def unused():
+    global marker
+emit()
+callbacks = [emit]
+import io as backend
+callbacks[0]()
+import tarfile as backend
+# accept: an indexed callback opens an archive before the writer import
+import tarfile as backend
+def emit():
+    backend.open("out", "w")
+def unused():
+    global marker
+callbacks = [emit]
+callbacks[0]()
+import io as backend
+# reject: callback order matters without a global declaration
+import tarfile as backend
+def emit():
+    backend.open("out", "w")
+callbacks = (emit,)
+import io as backend
+callbacks[-1]()
+import tarfile as backend
+# accept: only the chosen slot runs with the writer import
+import tarfile as backend
+def emit():
+    backend.open("out", "w")
+def noop():
+    pass
+callbacks = [emit, noop]
+emit()
+import io as backend
+callbacks[1]()
+import tarfile as backend
+# reject: an annotated table keeps the function captured before its name changes
+import tarfile as backend
+def emit():
+    backend.open("out", "w")
+callbacks: tuple = (emit,)
+def emit():
+    pass
+import io as backend
+callbacks[0]()
+import tarfile as backend
+# reject: a callback selected at runtime sees the later module binding
+import tarfile as backend
+def emit():
+    backend.open("out", "w")
+def choose(slot):
+    global backend
+    callbacks = [emit]
+    callbacks[slot]()
+import io as backend
+choose(0)
+# reject: recursive calls terminate analysis and preserve the writer binding
+import io as backend
+def write(depth):
+    global backend
+    if depth:
+        write(depth - 1)
+    else:
+        backend.open("out", "w")
+write(1)
+# reject: calling the same initializer again restores its global writer
+import tarfile as backend
+def configure():
+    global backend
+    import io as backend
+configure()
+import tarfile as backend
+configure()
+backend.open("out", "w")

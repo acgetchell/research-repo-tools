@@ -184,7 +184,9 @@ in `tooling`, opt in to [automatic supplier adoption](#automatically-adopting-a-
 
 A uv workspace resolves eligible root and member group pins together against its shared lock. Runtime compatibility ranges
 and optional consumer profiles retain their declared constraints. With `inherit-rust = true` and supplier discovery disabled,
-the installed shared package supplies the Rust channel. If the root environment
+the installed shared package supplies the Rust channel. Consumers that also enable
+[`inherit-rust-msrv`](../README.md#inherit-the-shared-rust-compiler) update the declared
+minimum Rust version in the root `Cargo.toml` together with `rust-toolchain.toml`. If the root environment
 does not include it, the updater synchronizes the root with a member that declares the supplier as a
 dependency, in a dependency group, or in an extra. Unrelated workspace members stay outside that sync.
 When groups conflict, uv checks which supplier scope can be installed alongside `dev`. For an editable
@@ -348,8 +350,13 @@ marker partitions reject when an upgrade cannot be proved; intentional downgrade
 need separate maintainer review through uv. The guard accepts subdivisions of categorical platform and implementation markers
 when the new branches cover every former platform at the same or a higher version. All selected
 Python manifests and locks roll back on candidate, apply, lock or sync failure.
+After Python synchronization verifies the workspace manifests, Rust adoption
+preserves any later edits to those files if it fails. Rollback restores a manifest
+that RRT updated only while it still contains the bytes RRT wrote.
 If synchronization had started, the updater restores existing environments from
-their original locks and removes newly created environments. Recovery failures
+their original locks and removes newly created environments. If a preserved edit
+prevents recovery against the original declarations, the updater reports the
+existing environment that needs resynchronization. Recovery failures
 remain failures with actionable diagnostics and retained file backups where
 needed. This is caught-failure recovery, not crash atomicity or concurrent-writer
 coordination; avoid simultaneous edits or environment use during updates.
@@ -382,6 +389,10 @@ in the 1.x series. In the consumer's adoption PR, remove the former shared
 overrides for the OpenTelemetry API, SDK, OTLP HTTP exporter, and requests and
 threading instrumentation from `tool.uv.override-dependencies`. Review any
 independent constraints needed by the consumer's own telemetry code.
+When upgrading to the shared extra that requires Semgrep 1.189.0 or later,
+remove the former shared pywin32 override. Semgrep now declares the Windows pin
+itself. Remove calls to `just semgrep-setup` from consumer workflows and delete
+the copied recipe. Normal setup installs the scanner, and scans verify its version.
 Keep the manifest and refreshed lock together in the adoption PR.
 
 Run `just update-python-dependencies` followed by the

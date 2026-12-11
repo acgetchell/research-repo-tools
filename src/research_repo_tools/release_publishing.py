@@ -2,7 +2,7 @@
 
 import hashlib
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -66,6 +66,20 @@ class RequiredCheck:
             raise ValueError("required check app-id must be a positive integer")
 
 
+def _required_asset_names(values: object, *, version_templates: bool = False) -> tuple[str, ...]:
+    if not isinstance(values, Sequence) or isinstance(values, (str, bytes, bytearray)):
+        raise ValueError("required-assets must be an array of filenames")
+    assets: list[str] = []
+    for name in values:
+        if not isinstance(name, str):
+            raise ValueError("required asset must be a filename string")
+        _asset_name(name.replace("{version}", "0.0.0") if version_templates else name)
+        assets.append(name)
+    if len(set(assets)) != len(assets):
+        raise ValueError("duplicate required assets")
+    return tuple(assets)
+
+
 @dataclass(frozen=True, slots=True)
 class PublishingSettings:
     """Consumer requirements for the release repository, registry destination, checks, and assets."""
@@ -95,18 +109,11 @@ class PublishingSettings:
         if type(self.generated_notes) is not bool or type(self.require_immutable) is not bool:
             raise ValueError("publishing generated-notes and require-immutable must be booleans")
         object.__setattr__(self, "required_checks", tuple(self.required_checks))
-        object.__setattr__(self, "required_assets", tuple(self.required_assets))
+        object.__setattr__(self, "required_assets", _required_asset_names(self.required_assets, version_templates=True))
         if not self.required_checks or any(not isinstance(check, RequiredCheck) for check in self.required_checks):  # ty: ignore[redundant-condition-strict]  Runtime boundary also protects untyped callers.
             raise ValueError("publishing requires explicit required-checks")
         if len(set(self.required_checks)) != len(self.required_checks):
             raise ValueError("duplicate required checks")
-        for asset in self.required_assets:
-            # Version placeholders expand only after stable tag parsing.
-            if not isinstance(asset, str):
-                raise ValueError("required asset must be a filename string")
-            _asset_name(asset.replace("{version}", "0.0.0"))
-        if len(set(self.required_assets)) != len(self.required_assets):
-            raise ValueError("duplicate required assets")
         if self.reuse is not None:
             reused = {RequiredCheck(name, self.reuse.app_id) for name, _ in self.reuse.validation.required_steps}
             if self.reuse.validation.repository != self.repository or not reused < set(self.required_checks):
@@ -321,12 +328,12 @@ def _check_observation(run: dict[str, object]) -> str:
     return detail
 
 
-def _assets(release: GitHubRelease, settings: PublishingSettings, version: str) -> None:
-    inventory = {name: size for name, _, size, _ in release.assets}
-    for pattern in settings.required_assets:
-        name = pattern.replace("{version}", version)
-        if inventory.get(name, 0) <= 0:
-            raise ValueError(f"required release asset {name!r} is missing or empty")
+def _require_uploaded_assets(release: GitHubRelease, required: Iterable[str]) -> None:
+    states = dict(release.asset_states)
+    completed = {name for name, identifier, size, _ in release.assets if size > 0 and states.get(identifier) == "uploaded"}
+    for name in required:
+        if name not in completed:
+            raise ValueError(f"required release asset {name!r} is missing, empty or incomplete")
 
 
 def _retained_crate_sha256(release: GitHubRelease, registry: str, package: str, version: str) -> str:
@@ -389,7 +396,8 @@ def _release_assertions(config: Config, release: GitHubRelease, tag: str, *, dra
         expected = notes(config, tag)[0].replace("\r\n", "\n").removesuffix("\n")
         if not isinstance(release.body, str) or release.body.replace("\r\n", "\n").removesuffix("\n") != expected:
             raise ValueError("release body differs from generated changelog notes")
-    _assets(release, settings, _tag(tag))
+    version = _tag(tag)
+    _require_uploaded_assets(release, (pattern.replace("{version}", version) for pattern in settings.required_assets))
 
 
 def _protected_source(root: Path, repository: str, tag: str, head: str) -> None:
@@ -635,18 +643,12 @@ def verify_publication_visibility(
     target: ReleaseTarget | None = None,
 ) -> RegistryVersion:
     """Read remote publication state using explicit identities and no checkout."""
-    required_assets = tuple(_asset_name(name) for name in required_assets)
-    if len(set(required_assets)) != len(required_assets):
-        raise ValueError("duplicate required release asset names")
+    required_assets = _required_asset_names(required_assets)
 
     def check(release: GitHubRelease) -> None:
         if release.draft is not False or release.prerelease is not False or release.immutable is not True:
             raise ValueError("visibility requires a published, stable, immutable GitHub release")
-        states = dict(release.asset_states)
-        completed = {name for name, identifier, size, _ in release.assets if size > 0 and states.get(identifier) == "uploaded"}
-        for name in required_assets:
-            if name not in completed:
-                raise ValueError(f"required release asset {name!r} is missing, empty or incomplete")
+        _require_uploaded_assets(release, required_assets)
 
     return _verify_publication(root, repository, tag, check, registry=registry, package=package, attempts=attempts, interval=interval, target=target)
 

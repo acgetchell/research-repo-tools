@@ -14,7 +14,8 @@ from research_repo_tools import cli, config, semgrep, semgrep_tool
 
 @pytest.fixture(autouse=True)
 def managed_scanner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(semgrep.semgrep_tool, "setup", lambda root: tmp_path / "managed-semgrep")
+    scanner = semgrep_tool.VerifiedScanner(tmp_path / "managed-semgrep", "1.189.0")
+    monkeypatch.setattr(semgrep_tool, "verify", lambda root: scanner)
     monkeypatch.setattr(semgrep.semgrep_tool, "command", lambda binary: (str(binary),))
 
 
@@ -44,6 +45,18 @@ def test_generated_configuration_retains_rule_semantics_and_rejects_unknown_anno
     fixture.write_text("# ruleid: unknown\nbad()\n", newline="\n")
     with pytest.raises(ValueError, match="unknown annotated rules"):
         semgrep.build_fixture_config(fixture, cfg.root / "semgrep.yaml")
+
+
+def test_shared_rule_selection_rejects_unknown_duplicate_and_local_ids(tmp_path: Path) -> None:
+    name = "rrt.github-actions.no-pull-request-target"
+    with pytest.raises(ValueError, match="duplicate rule ID"):
+        config.parse({"semgrep": {"shared-rules": [name, name]}}, root=tmp_path)
+    with pytest.raises(ValueError, match="unknown Semgrep shared rule: missing"):
+        semgrep.configured_rules(config.parse({"semgrep": {"shared-rules": ["missing"]}}, root=tmp_path))
+    (tmp_path / "rules.yml").write_bytes(json.dumps({"rules": [{"id": name, "languages": ["regex"]}]}).encode())
+    settings = config.parse({"semgrep": {"config": "rules.yml", "shared-rules": [name]}}, root=tmp_path)
+    with pytest.raises(ValueError, match="same ID"):
+        semgrep.configured_rules(settings)
 
 
 @pytest.mark.parametrize("payload", ["rules: [", "rules: []\nrules: []\n", "rules:\n- id: duplicate\n  id: replacement\n"])

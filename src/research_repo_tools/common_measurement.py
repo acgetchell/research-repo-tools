@@ -3,6 +3,7 @@
 import json
 import os
 import time
+from collections import ChainMap
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
 from fnmatch import fnmatchcase
@@ -64,6 +65,8 @@ __all__ = [
     "measure_prepared_pair",
     "validate_run_policy",
 ]
+
+_RUN_SCHEMA_BY_PLAN = {2: RUN_SCHEMA, 3: RUN_SCHEMA_V2, 4: RUN_SCHEMA_V3}
 
 
 @dataclass(frozen=True, slots=True)
@@ -275,11 +278,12 @@ def parse_plan(document: dict[str, Any]) -> CompleteMeasurementPlan:
         )
         if ("expected" in phase) == ("discovery" in phase):
             raise ValueError("phase requires exactly one of expected or discovery")
-        if "sample-counts" in phase and ("sample-count" in raw or "sample-count" in phase):
+        phase_settings = ChainMap(phase, raw)
+        if "sample-counts" in phase and "sample-count" in phase_settings:
             raise ValueError("choose exactly one of shared sample-count or phase sample-counts")
         counts = tuple((key, _integer(value, "sample count")) for key, value in _object(phase.get("sample-counts", {}), "sample counts").items())
         settings = (
-            None if "sample-counts" in phase else _integer(phase.get("sample-count", raw.get("sample-count", 100)), "sample count"),
+            None if "sample-counts" in phase else _integer(phase_settings.get("sample-count", 100), "sample count"),
             tuple(_statistic(item) for item in _array(raw.get("statistics", ["mean", "median"]), "statistics")),
             _positive(raw.get("confidence-level", 0.95), "confidence level"),
             _unit(raw.get("unit", "ns")),
@@ -419,7 +423,7 @@ def validate_run_policy(
 
 
 def _validate_policy(evidence: Evidence, plan: CompleteMeasurementPlan, run: CompleteRun, *, release: bool = False) -> CompleteRun:
-    if run.harness_mode != plan.harness_mode or (run.schema == RUN_SCHEMA_V3) != (plan.schema == 4):
+    if run.harness_mode != plan.harness_mode or run.schema != _RUN_SCHEMA_BY_PLAN[plan.schema]:
         raise ValueError("retained acquisition mode/schema differs from measurement policy")
     if release:
         from research_repo_tools.complete_runs import ratio_incompatibilities
@@ -836,7 +840,7 @@ def measure_prepared_pair(
         tuple(samples),
         series,
         plan.measurement.compatible,
-        schema=RUN_SCHEMA_V3 if plan.schema == 4 else RUN_SCHEMA_V2 if plan.schema == 3 else RUN_SCHEMA,
+        schema=_RUN_SCHEMA_BY_PLAN[plan.schema],
         harness_mode=plan.harness_mode,
     )
     retained = Evidence(serialize_run(run), run.schema, tuple(sources))

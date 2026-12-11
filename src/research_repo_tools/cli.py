@@ -317,7 +317,7 @@ def parser() -> argparse.ArgumentParser:
     scan.add_argument("--rustdoc-exclude", action="append", default=None)
     scan.add_argument("--rustdoc-include", action="append", default=None)
     scan.add_argument("--target-timeout", type=int)
-    semgrep.add_parser("setup", help="verify Semgrep in the shared locked Python environment")
+    semgrep.add_parser("validate", help="validate local and selected shared rules with the verified scanner")
     groups.add_parser("setup", help="install Just and declared tools, configure PATH, and sync the locked environment")
     from research_repo_tools.changelog import TEMPLATES
 
@@ -664,7 +664,7 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
     if args.group == "setup":
         from research_repo_tools import toolchain, toolchain_config, toolchain_setup
 
-        toolchain_setup.setup(toolchain.Runtime(toolchain_config.load(settings)), semgrep=settings.semgrep.config is not None)
+        toolchain_setup.setup(toolchain.Runtime(toolchain_config.load(settings)))
         return 0
     if args.group == "toolchain":
         from research_repo_tools import toolchain, toolchain_config
@@ -745,6 +745,11 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
             actual = plan.rust.channel if plan.rust is not None else "missing"
             if actual != expected:
                 statuses.append(toolchain.Status("rust-toolchain.toml", expected, actual, str(settings.root / "rust-toolchain.toml"), False))
+            if settings.toolchain.inherit_rust_msrv:
+                manifest = settings.root / "Cargo.toml"
+                for owner, version in toolchain_config.cargo_msrv_declarations(manifest.read_bytes()).items():
+                    if version != expected:
+                        statuses.append(toolchain.Status(f"Cargo.toml {owner}.rust-version", expected, version, str(manifest), False))
         ok = toolchain.report(statuses, json_output=getattr(args, "json", False))
         if args.action == "sync" and args.dry_run and not ok:
             print("Dry run: FAIL entries need installation or prerequisite repair; no changes made.")
@@ -844,17 +849,14 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
             return security.scan_osv(settings, tuple(args.lockfiles), output=args.output, configuration=args.scanner_config)
         return security.scan_secrets(settings, output=args.output, configuration=args.scanner_config, exclude=tuple(args.exclude))
     if args.group == "semgrep":
+        if args.action == "validate":
+            from research_repo_tools.semgrep_tool import validate
+
+            return validate(settings)
         if args.action == "check-reports":
             from research_repo_tools.semgrep_scan import require_current_reports
 
             require_current_reports(settings.path(args.output))
-            return 0
-        if args.action == "setup":
-            from research_repo_tools import semgrep_tool
-            from research_repo_tools.scanner_output import _print
-
-            scanner = semgrep_tool.verify(settings.root)
-            _print(f"Semgrep {scanner.version}: {scanner.path}")
             return 0
         from research_repo_tools.semgrep_scan import check_documentation_fixtures, scan
 

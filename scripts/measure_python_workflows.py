@@ -2,7 +2,6 @@
 
 Use `just bench-python-workflows --help`. Snapshots supply importable src trees;
 interpreters must already contain the same locked dependencies and metadata.
-Historical sources can be measured on 3.14; this release requires 3.15.
 """
 
 import argparse
@@ -15,7 +14,8 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Iterator
+from collections import ChainMap
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -59,12 +59,10 @@ def verify_inputs(sources: dict[Path, str], script: Path, script_digest: str) ->
         raise ValueError(f"measurement harness changed during the experiment: {script}")
 
 
-def execute(command: list[str], *, env: dict[str, str], label: str, cwd: Path | None = None, timeout: int = 30) -> subprocess.CompletedProcess[str]:
+def execute(command: list[str], *, env: Mapping[str, str], label: str, cwd: Path | None = None, timeout: int = 30) -> subprocess.CompletedProcess[str]:
     """Run a labeled timed subprocess and surface failures with the operation's label."""
     try:
-        # Match Python producers to the UTF-8 capture, including historical
-        # 3.14 children under legacy Windows code pages. Native tools ignore
-        # these Python-only stream settings.
+        # Match Python streams to UTF-8 capture under every Windows code page.
         child_env = {**env, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
         result = subprocess.run(command, env=child_env, cwd=cwd, check=False, capture_output=True, encoding="utf-8", timeout=timeout)
     except subprocess.TimeoutExpired as error:
@@ -226,7 +224,7 @@ def main() -> None:
     pythons = [path.absolute() for path in (args.python or [Path(sys.executable)])]
     # Explicitly select ordinary import behavior and isolate caller redirections.
     env = {key: value for key, value in os.environ.items() if not key.startswith(("PYTHON", "UV_")) and key != "VIRTUAL_ENV"}
-    env.update(PYTHONDONTWRITEBYTECODE="1", PYTHON_COLORS="0", NO_COLOR="1")
+    env.update(PYTHON_COLORS="0", NO_COLOR="1")
     records = []
     script = Path(__file__).resolve()
     if args.output is not None:
@@ -234,7 +232,9 @@ def main() -> None:
     script_digest = hashlib.sha256(script.read_bytes()).hexdigest()
     source_digests = {source: source_digest(source) for source in sources}
     with tempfile.TemporaryDirectory(prefix="python-workflows-") as directory:
-        root = Path(directory).resolve()
+        workspace = Path(directory).resolve()
+        root = workspace / "fixture"
+        root.mkdir()
         names = [f"group {index % 12}/nested/café {index:04}.py" for index in range(args.files)]
         for name in names:
             path = root / name
@@ -242,12 +242,20 @@ def main() -> None:
             path.write_bytes(b"def value() -> int:\n    return 1\n")
         inventory = root / "inventory.json"
         inventory.write_text(json.dumps(names), encoding="utf-8", newline="\n")
-        for python in pythons:
-            tools_env = {**env, "PATH": str(python.parent) + os.pathsep + env.get("PATH", "")}
-            variants = ("off", "on") if args.jit_pair else ("default",)
+        for index, python in enumerate(pythons):
+            tools_env = ChainMap(
+                {"PYTHONPYCACHEPREFIX": str(workspace / f"bytecode-{index}"), "PATH": str(python.parent) + os.pathsep + env.get("PATH", "")}, env
+            )
+            # Fresh per-case caches exclude stale adjacent bytecode and isolate sources
+            # with the same drive-relative paths on Windows. Discarded warmups populate them.
+            source_envs = {
+                source: tools_env.new_child({"PYTHONPYCACHEPREFIX": str(workspace / f"bytecode-{index}-{number}"), "PYTHONPATH": str(source)})
+                for number, source in enumerate(sources)
+            }
+            variants: dict[str, dict[str, str]] = {"off": {"PYTHON_JIT": "0"}, "on": {"PYTHON_JIT": "1"}} if args.jit_pair else {"default": {}}
             metadata = {}
-            for variant in variants:
-                probe_env = {**tools_env, **({"PYTHON_JIT": "1" if variant == "on" else "0"} if variant != "default" else {})}
+            for variant, overrides in variants.items():
+                probe_env = tools_env.new_child(overrides)
                 probe = execute(
                     [
                         str(python),
@@ -274,33 +282,35 @@ def main() -> None:
                 metadata[variant] = info
                 if args.jit_pair and (info.get("jit_available") is not True or info.get("jit_enabled") is not (variant == "on")):
                     parser.error("JIT comparison requires the same capable build to honor PYTHON_JIT=0/1")
+            first_probe = next(iter(metadata.values()))
             native_tools = {}
             for name in ("ruff", "ty"):
-                path = metadata[variants[0]]["tool_paths"][name]
+                path = first_probe["tool_paths"][name]
                 if path is None:
                     raise ValueError(f"{python}: native {name} is missing from the measurement PATH")
                 if args.output is not None and args.output.exists() and args.output.samefile(path):
                     raise ValueError(f"measurement output overlaps the native {name} executable")
                 result = execute([path, "--version"], env=tools_env, label=f"native {name} probe for {python}")
-                if result.stdout.split()[:2] != [name, metadata[variants[0]]["tools"][name]]:
+                if result.stdout.split()[:2] != [name, first_probe["tools"][name]]:
                     raise ValueError(f"{python}: native {name} version differs from installed metadata: {result.stdout.strip()}")
                 native_tools[name] = {"path": path, "version_output": result.stdout.strip(), "sha256": hashlib.sha256(Path(path).read_bytes()).hexdigest()}
             for source in sources:
                 probe = execute(
                     [str(python), "-c", "import research_repo_tools; print(research_repo_tools.__file__)"],
-                    env={**tools_env, "PYTHONPATH": str(source)},
+                    env=source_envs[source],
                     label=f"source probe {source} with {python}",
                 )
                 if Path(probe.stdout.strip()).resolve() != (source / "research_repo_tools/__init__.py").resolve():
                     raise ValueError(f"{python}: imported source differs from {source}: {probe.stdout.strip()}")
-            cases = [(source, variant) for source in sources for variant in variants]
+            # Materialize each environment before timing so the measured call always receives a flat snapshot.
+            case_envs = {(source, variant): dict(source_envs[source].new_child(overrides)) for source in sources for variant, overrides in variants.items()}
+            cases = list(case_envs)
             for mode in ("selection", *(("selection-warm",) if args.jit_pair else ()), "validation", "help", "version"):
                 rows = {case: [] for case in cases}
                 diagnostics = {}
                 for trial in range(args.trials + 1):
                     ordered = cases if trial % 2 == 0 else list(reversed(cases))
                     for source, variant in ordered:
-                        case_env = {**tools_env, "PYTHONPATH": str(source), **({"PYTHON_JIT": "1" if variant == "on" else "0"} if variant != "default" else {})}
                         command = (
                             [str(python), str(script), "--worker", mode, "--root", str(root), "--inventory", str(inventory), "--source", str(source)]
                             if mode in {"selection", "selection-warm", "validation"}
@@ -308,7 +318,9 @@ def main() -> None:
                         )
                         verify_inputs(source_digests, script, script_digest)
                         start = time.perf_counter()
-                        result = execute(command, env=case_env, cwd=root, timeout=300, label=f"{mode} source={source} interpreter={python} JIT={variant}")
+                        result = execute(
+                            command, env=case_envs[source, variant], cwd=root, timeout=300, label=f"{mode} source={source} interpreter={python} JIT={variant}"
+                        )
                         elapsed = time.perf_counter() - start
                         verify_inputs(source_digests, script, script_digest)
                         if mode in {"selection", "selection-warm", "validation"}:

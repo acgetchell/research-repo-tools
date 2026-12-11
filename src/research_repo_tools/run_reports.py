@@ -178,7 +178,9 @@ def load_run_report_plan(root: Path, configuration: str, *, payload: str | None 
             raise ValueError("no retained latest run to rerender")
         payload, manifest, _ = _targets(archive, latest["id"])
     assert manifest is not None
-    inputs[payload], inputs[manifest] = _path(root, payload).read_bytes(), _path(root, manifest).read_bytes()
+    for name in (payload, manifest):
+        if name not in inputs:
+            inputs[name] = _path(root, name).read_bytes()
     evidence = parse_evidence(inputs[payload], inputs[manifest])
     validate_run_evidence(evidence)
     release = raw.get("release", False)

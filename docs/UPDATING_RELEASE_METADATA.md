@@ -108,7 +108,7 @@ exclude = ["docs/evidence/**"]
 
 [[tool.research-repo-tools.release.rules]]
 path = "CITATION.cff"
-pattern = '^doi: (?P<value>[^\s]+)[ \t]*\r?$'
+pattern = '''^doi:[ \t]*['"]?(?P<value>[^'"\s]+)['"]?[ \t]*(?:#.*)?\r?$'''
 value = "10.5281/zenodo.20033111"
 ```
 

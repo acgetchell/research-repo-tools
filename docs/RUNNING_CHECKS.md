@@ -309,30 +309,49 @@ Gitleaks Action license. Consumers own exceptions, schedules, Actions permission
 and whether SARIF uploads are available for their repositories. See the
 [migration map](migration.md#shared-capability-migration) before deleting local tools.
 
+## Shared GitHub Actions rules
+
+Set `shared-rules` in `[tool.research-repo-tools.semgrep]` to the IDs you want your repository to enforce.
+The installed RRT version supplies their definitions and annotated fixtures. The default selection is empty.
+
+| Rule ID | What it flags in workflow YAML |
+| --- | --- |
+| `rrt.github-actions.checkout-persist-credentials-false` | A SHA-pinned checkout step that omits `persist-credentials: false` from its inputs |
+| `rrt.github-actions.github-script-no-expression-interpolation` | A GitHub expression inside the `script` input of an `actions/github-script` step |
+| `rrt.github-actions.no-pull-request-target` | A workflow whose `on` field declares `pull_request_target` as a single event, list item, or mapping key |
+| `rrt.github-actions.uv-sync-locked-in-workflows` | A `uv sync` command in a workflow `run` step that omits the `--locked` argument |
+
+Keep `config` and `fixtures` for your local rules. A repository using only shared rules can omit both.
+Include workflow YAML under `.github/workflows/` in your existing scan inventory. The shared rules match
+`.yml` and `.yaml` there. Run `just semgrep-validate` and `just semgrep-check` after selecting rules.
+
+When replacing a local copy, remove its definition to avoid duplicate findings. Update any retained fixture
+annotations and rule-specific suppressions to use the shared ID. The shared rules have no workflow exceptions.
+If your copy has a reviewed path exception, keep that rule local until your consumer policy accounts for it.
+
 ## Rust documentation scans
 
 Declare `cargo-deny = "0.20.2"` in the managed Cargo table to run the exact
 `cargo deny` through the shared toolchain. Keep `deny.toml` policy local.
 
 Consumers can wrap `semgrep scan --include '*.rs' --include '*.py' --include '*.md'
---rust-docs` in their own `just semgrep-scan` recipe. Keep rules and scope local.
+--rust-docs` in their own `just semgrep-scan` recipe. Each repository selects its scan scope.
 Request the shared package's optional `semgrep` extra in the consumer's locked
 dev graph. The extra declares the supported stable range and `uv.lock` selects
 the exact scanner. Use `just update-python-dependencies` to refresh the lock and
 sync the same shared Python 3.15 environment used by fixture and production
-scans. `just semgrep-setup` checks manifest/lock freshness offline and matches
-the active lock version to the selected interpreter's distribution and
-executable. `just setup` synchronizes dev before verifying declared Semgrep use.
+scans. `just setup` installs the scanner with the locked dev group. Scan commands
+check manifest/lock freshness offline and match the active lock version to the
+selected interpreter's distribution and executable.
 The maintained [lockfile](../uv.lock) identifies this checkout's exact scanner
 and wheel inventory. Consumer locks must cover each intended host; an Apple
 Silicon macOS run does not establish Intel macOS support. For example,
-Semgrep 1.188.0 publishes an arm64 macOS wheel.
-See the [Semgrep release files](https://pypi.org/project/semgrep/1.188.0/#files).
+Semgrep 1.189.0 publishes an arm64 macOS wheel.
+See the [Semgrep release files](https://pypi.org/project/semgrep/1.189.0/#files).
 
 Semgrep's published transitive pins need shared temporary overrides. The packaged
 `semgrep-constraints.txt` pins current tomli and jsonschema, patched MCP and
-wcmatch, and pywin32 312 for Windows Python 3.15. Semgrep 1.188.0 and later
-select their OpenTelemetry dependencies through the scanner's own requirements.
+wcmatch. Semgrep 1.189.0 supplies the Windows pywin32 pin.
 Root uv overrides cannot propagate through an extra. The normal
 `toolchain adopt` workflow adds this policy for shared-package pins requesting
 `[semgrep]`, rejects competing overrides, resolves a private candidate and

@@ -2,6 +2,7 @@
 
 import json
 import os
+import py_compile
 import subprocess
 import sys
 from pathlib import Path
@@ -240,6 +241,35 @@ def test_complete_experiment_records_bound_source_harness_and_tools(harness, exp
     assert all(record["source"] == str(source) and len(record["source_sha256"]) == 64 for record in evidence["records"])
     assert all(record["native_tools"]["ruff"]["version_output"] == "ruff 1.0.0" for record in evidence["records"])
     assert len(evidence["harness_sha256"]) == 64
+
+
+def test_experiment_imports_measured_source_with_a_stale_bytecode_cache(harness, experiment, monkeypatch):
+    source, origin, _, execute = experiment
+    origin.write_bytes(b"revision = 'old'\n")
+    cache = origin.parent / "__pycache__" / f"__init__.{sys.implementation.cache_tag}.pyc"
+    py_compile.compile(str(origin), cfile=str(cache), invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH, doraise=True)
+    origin.write_bytes(b"revision = 'new'\n")
+    command = [sys.executable, "-c", "from research_repo_tools import revision; print(revision)"]
+
+    def revision(env):
+        return subprocess.run(command, cwd=source.parent, env=env, check=True, capture_output=True, encoding="utf-8", timeout=30).stdout.strip()
+
+    baseline = {k: v for k, v in os.environ.items() if not k.upper().startswith("PYTHON")}
+    assert revision({**baseline, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": str(source)}) == "old"
+    observed = set()
+
+    def observe(command, **kwargs):
+        env = kwargs["env"]
+        if env.get("PYTHONPATH") == str(source):
+            kind = "worker" if "--worker" in command else "cli" if "-m" in command else "probe"
+            if kind not in observed:
+                assert revision(env) == "new"
+                observed.add(kind)
+        return execute(command, **kwargs)
+
+    monkeypatch.setattr(harness, "execute", observe)
+    harness.main()
+    assert observed == {"probe", "worker", "cli"}
 
 
 def test_harness_change_rejects_input_verification(harness, tmp_path):

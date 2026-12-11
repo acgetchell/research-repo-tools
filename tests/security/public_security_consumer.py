@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 import pytest
 
-from research_repo_tools import config, python_baseline, security, semgrep_scan
+from research_repo_tools import config, python_baseline, security, semgrep_scan, semgrep_tool
 from research_repo_tools.cli import main
 from research_repo_tools.semgrep_docs import rust_blocks
 from research_repo_tools.toolchain_config import load
@@ -491,7 +491,7 @@ class TestSharedCapabilities:
                         patch.object(security, "security_inventory", return_value=("uv.lock", "source café.py")),
                         patch.object(semgrep_scan, "security_inventory", return_value=("source café.py",)),
                         patch.object(security, "_binary", return_value=(root / "scanner", {})),
-                        patch.object(semgrep_scan.semgrep_tool, "setup", return_value=root / "scanner"),
+                        patch.object(semgrep_tool, "verify", return_value=semgrep_tool.VerifiedScanner(root / "scanner", "1.189.0")),
                         patch.object(security, "run_git_bytes", side_effect=self._fixture_history),
                         patch.object(security, "run_command_bytes", side_effect=native),
                         redirect_stdout(stdout),
@@ -571,7 +571,7 @@ class TestSharedCapabilities:
                             patch.object(security, "security_inventory", return_value=("uv.lock",)),
                             patch.object(security, "_binary", return_value=(root / "osv-scanner", {})),
                             patch.object(semgrep_scan, "security_inventory", return_value=("source.py",)),
-                            patch.object(semgrep_scan.semgrep_tool, "setup", return_value=root / "semgrep"),
+                            patch.object(semgrep_tool, "verify", return_value=semgrep_tool.VerifiedScanner(root / "semgrep", "1.189.0")),
                             patch.object(security, "run_command_bytes", return_value=subprocess.CompletedProcess([], 0, b"", b"")) as run,
                         ):
                             with pytest.raises(ValueError, match="report directory.*(?:symlink|junction)"):
@@ -638,7 +638,7 @@ class TestSharedCapabilities:
                         patch.object(security, "security_inventory", return_value=("uv.lock",)),
                         patch.object(security, "_binary", return_value=(root / "osv-scanner", {})),
                         patch.object(semgrep_scan, "security_inventory", return_value=("source.py",)),
-                        patch.object(semgrep_scan.semgrep_tool, "setup", return_value=root / "semgrep"),
+                        patch.object(semgrep_tool, "verify", return_value=semgrep_tool.VerifiedScanner(root / "semgrep", "1.189.0")),
                         patch.object(security, "run_command_bytes", side_effect=native) as run,
                     ):
                         status = (

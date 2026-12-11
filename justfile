@@ -254,10 +254,6 @@ security-findings *args:
 security-secrets *args:
     uv run --locked research-repo-tools security secrets "$@"
 
-# Verify the pinned Semgrep extra in the shared locked Python environment.
-semgrep-setup:
-    uv run --locked research-repo-tools semgrep setup
-
 # Install user Just and synchronize the declared development environment.
 setup:
     uv run --locked research-repo-tools setup

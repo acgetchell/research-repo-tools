@@ -9,6 +9,7 @@ import math
 import os
 import platform
 import subprocess
+import sys
 import tomllib
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
@@ -16,7 +17,7 @@ from datetime import date, datetime, time
 from pathlib import Path
 
 from research_repo_tools.evidence import _load_json, _object, _string, deterministic_json
-from research_repo_tools.process import ExecutableNotFoundError, cpu_description, run_command
+from research_repo_tools.process import ExecutableNotFoundError, _host_system_machine, cpu_description, run_command
 from research_repo_tools.publication import _path
 from research_repo_tools.publication_config import _table
 
@@ -53,7 +54,7 @@ class HostMetadata:
             value = getattr(self, name)
             if value is not None and (type(value) is not int or value <= 0):
                 raise ValueError(f"{name} must be a positive integer or null")
-        tools = tuple(sorted((_string(name, "tool name"), value) for name, value in self.tools))
+        tools = tuple(sorted(((_string(name, "tool name"), value) for name, value in self.tools), key=lambda tool: tool[0]))
         if len(dict(tools)) != len(tools):
             raise ValueError("tool names must be unique")
         for name, value in tools:
@@ -126,6 +127,23 @@ def _linux_counts(cpuinfo: str, meminfo: str) -> tuple[int | None, int | None]:
     return (len(cores) if cores and complete else None), memory
 
 
+def _os_description(system: str, machine: str) -> str | None:
+    # platform.platform() can silently launch uname, file, or cmd's ver command.
+    if sys.platform == "win32":
+        version = ".".join(map(str, sys.getwindowsversion().platform_version))
+        return f"Windows-{version}"
+    release = platform.release()
+    try:
+        if system == "Darwin" and (product := platform.mac_ver()[0]):
+            return f"macOS-{product}"
+        if system == "Linux":
+            libc = "".join(platform.libc_ver())
+            return "-".join(part for part in (system, release, machine, f"with-{libc}" if libc else "") if part)
+    except OSError:
+        pass
+    return "-".join(part for part in (system, release) if part) or None
+
+
 def capture_host(root: Path, *, probes: tuple[tuple[str, tuple[str, ...]], ...] = (), env: Mapping[str, str] | None = None, timeout: int = 30) -> HostMetadata:
     """Observe system-wide counts and versions, bounding subprocess probes.
 
@@ -142,14 +160,15 @@ def capture_host(root: Path, *, probes: tuple[tuple[str, tuple[str, ...]], ...] 
             raise ValueError("probe commands require a nonempty argument vector")
     environment = {**(os.environ if env is None else env), "LC_ALL": "C", "LANG": "C"}
     root = root.resolve(strict=True)
-    cores, threads, memory = _hardware_counts(platform.system(), root, environment, timeout)
+    system, machine = _host_system_machine()
+    cores, threads, memory = _hardware_counts(system, root, environment, timeout)
     try:
-        cpu = cpu_description()
+        cpu = cpu_description(cwd=root, env=environment, timeout=timeout)
     except _PROBE_ERRORS:
         cpu = "unavailable"
     return HostMetadata(
-        platform.platform().strip() or None,
-        platform.machine().strip() or None,
+        _os_description(system, machine),
+        machine.strip() or None,
         None if cpu == "unavailable" else " ".join(cpu.split()),
         cores,
         threads,

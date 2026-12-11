@@ -687,7 +687,7 @@ def test_draft_waits_for_the_same_preparation_run(monkeypatch, capsys, release_h
     pages = iter([[], [preparation_run(status="queued", conclusion=None)], [preparation_run()]])
     sleeps = []
 
-    def list_runs(endpoint):
+    def list_runs(endpoint, *, deadline):
         assert endpoint == f"actions/workflows/prepare-release.yml/runs?event=push&branch={TAG}&head_sha={COMMIT}&per_page=2"
         runs = next(pages)
         return {"total_count": len(runs), "workflow_runs": runs}
@@ -700,13 +700,86 @@ def test_draft_waits_for_the_same_preparation_run(monkeypatch, capsys, release_h
     assert "/actions/runs/42" in result.err and len(sleeps) == 2
 
 
+def test_visible_preparation_has_an_overall_deadline(monkeypatch, release_handoff):
+    budget = release_handoff._PREPARATION_WAIT_SECONDS
+    now = 0
+    reads = []
+
+    def list_runs(endpoint, *, deadline):
+        nonlocal now
+        reads.append(deadline)
+        now = budget - 2
+        return {"total_count": 1, "workflow_runs": [preparation_run(status="in_progress", conclusion=None)]}
+
+    def sleep(seconds):
+        nonlocal now
+        assert seconds == 2
+        now += seconds
+
+    monkeypatch.setattr(release_handoff, "monotonic", lambda: now)
+    monkeypatch.setattr(release_handoff, "sleep", sleep)
+    monkeypatch.setattr(release_handoff, "api", list_runs)
+    with pytest.raises(ValueError, match=f"still in_progress: https://github.com/.*/actions/runs/42; inspect the run and retry just release-draft {TAG}"):
+        release_handoff._wait_for_preparation(TAG, COMMIT)
+    assert reads == [budget]
+
+
+def test_preparation_transport_expiry_keeps_run_identity(monkeypatch, release_handoff):
+    now = 0
+
+    def list_runs(endpoint, *, deadline):
+        nonlocal now
+        if now:
+            now = deadline
+            raise ValueError("deadline expired while verifying the workflow attempt")
+        return {"total_count": 1, "workflow_runs": [preparation_run(status="queued", conclusion=None)]}
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    monkeypatch.setattr(release_handoff, "api", list_runs)
+    monkeypatch.setattr(release_handoff, "monotonic", lambda: now)
+    monkeypatch.setattr(release_handoff, "sleep", sleep)
+    with pytest.raises(ValueError, match=f"still queued: https://github.com/.*/actions/runs/42; inspect the run and retry just release-draft {TAG}"):
+        release_handoff._wait_for_preparation(TAG, COMMIT)
+
+
+def test_preparation_preserves_transport_error_before_deadline(monkeypatch, release_handoff):
+    def unavailable(endpoint, *, deadline):
+        raise ValueError("GitHub denied access to the preparation run")
+
+    monkeypatch.setattr(release_handoff, "monotonic", lambda: 0)
+    monkeypatch.setattr(release_handoff, "api", unavailable)
+    with pytest.raises(ValueError, match="denied access to the preparation run"):
+        release_handoff._wait_for_preparation(TAG, COMMIT)
+
+
+@pytest.mark.parametrize("delay", [0, 1])
+def test_preparation_response_must_arrive_within_budget(monkeypatch, release_handoff, delay):
+    now = 0
+
+    def list_runs(endpoint, *, deadline):
+        nonlocal now
+        now = deadline + delay
+        return {"total_count": 1, "workflow_runs": [preparation_run()]}
+
+    monkeypatch.setattr(release_handoff, "monotonic", lambda: now)
+    monkeypatch.setattr(release_handoff, "api", list_runs)
+    if delay:
+        with pytest.raises(ValueError, match="retry just release-draft"):
+            release_handoff._wait_for_preparation(TAG, COMMIT)
+    else:
+        release_handoff._wait_for_preparation(TAG, COMMIT)
+
+
 @pytest.mark.parametrize("reply", [{}, {"total_count": True, "workflow_runs": [preparation_run()]}, {"total_count": 1, "workflow_runs": [{}]}])
 def test_malformed_preparation_listing_reports_a_cli_error(tmp_path, monkeypatch, capsys, release_handoff, reply):
     monkeypatch.setenv("RRT_RELEASE_CHECKOUT", str(tmp_path))
     monkeypatch.setattr(release_handoff.sys, "argv", ["release_handoff.py", "draft", TAG])
     monkeypatch.setattr(release_handoff.release_assets, "_remote_commit", lambda *args: COMMIT)
     monkeypatch.setattr(release_handoff, "_require_merged_release", lambda *args: None)
-    monkeypatch.setattr(release_handoff, "api", lambda _: reply)
+    monkeypatch.setattr(release_handoff, "api", lambda _, **kwargs: reply)
     monkeypatch.setattr(release_handoff.release_assets, "preflight_release_target", lambda *a, **kw: pytest.fail("unexpected draft capture"))
     assert release_handoff.main() == 1
     assert "malformed draft preparation run" in capsys.readouterr().err
@@ -725,17 +798,19 @@ def test_malformed_preparation_listing_reports_a_cli_error(tmp_path, monkeypatch
 def test_incomplete_preparation_cannot_capture_a_target(tmp_path, monkeypatch, release_handoff, pages, error):
     root = tmp_path / "checkout"
     root.mkdir()
-    clock = iter([0, 121])
+    now = 0
     replies = iter(pages)
 
-    def list_runs(endpoint):
+    def list_runs(endpoint, *, deadline):
+        nonlocal now
+        now = 121
         runs = next(replies)
         return {"total_count": len(runs), "workflow_runs": runs}
 
     monkeypatch.setattr(release_handoff, "api", list_runs)
     monkeypatch.setattr(release_handoff.release_assets, "_remote_commit", lambda *args: COMMIT)
     monkeypatch.setattr(release_handoff, "_require_merged_release", lambda *args: None)
-    monkeypatch.setattr(release_handoff, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(release_handoff, "monotonic", lambda: now)
     monkeypatch.setattr(release_handoff, "sleep", lambda _: None)
     monkeypatch.setattr(release_handoff.release_assets, "preflight_release_target", lambda *a, **kw: pytest.fail("draft inspected before preparation passed"))
     with pytest.raises(ValueError, match=error):
@@ -764,7 +839,7 @@ def test_maintainer_draft_revalidates_without_replacing_original(tmp_path, monke
 
     monkeypatch.setattr(release_handoff, "run_command_bytes", transport)
     monkeypatch.setattr(release_handoff.release_assets, "_remote_commit", lambda root, repo, tag: COMMIT)
-    monkeypatch.setattr(release_handoff, "api", lambda endpoint: {"total_count": 1, "workflow_runs": [preparation_run()]})
+    monkeypatch.setattr(release_handoff, "api", lambda endpoint, **kwargs: {"total_count": 1, "workflow_runs": [preparation_run()]})
     monkeypatch.setattr(release_handoff, "sleep", lambda _: pytest.fail("completed preparation should return immediately"))
     monkeypatch.setattr(release_handoff.release_assets, "preflight_release_target", preflight)
     monkeypatch.setenv("RRT_RELEASE_CHECKOUT", str(root))
@@ -919,7 +994,7 @@ def test_split_signed_release_workflow_stages_reviews_and_publishes_original_fil
     monkeypatch.setattr(release_staging, "_download", download)
     monkeypatch.setattr(release_publishing, "_api", checks)
     monkeypatch.setattr(release_handoff, "_listing", lambda directory, endpoint, label: [release_pr(commit)])
-    monkeypatch.setattr(release_handoff, "api", lambda endpoint: {"total_count": 1, "workflow_runs": [preparation_run(head_sha=commit)]})
+    monkeypatch.setattr(release_handoff, "api", lambda endpoint, **kwargs: {"total_count": 1, "workflow_runs": [preparation_run(head_sha=commit)]})
     monkeypatch.setenv("RRT_RELEASE_CHECKOUT", str(root))
     for action in ("stage", "review", "publish"):
         if action == "publish":
@@ -1647,7 +1722,7 @@ def test_workflows_preserve_native_gates_and_promote_without_rebuilding():
     assert int(next(step["with"]["retention-days"] for step in verify["steps"] if step.get("id") == "distributions")) > 30
 
 
-def test_preparation_wait_covers_the_producer_critical_path_and_leaves_promotion_time():
+def test_preparation_wait_covers_the_producer_critical_path_and_leaves_promotion_time(release_handoff):
     ci = yaml.load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
     prepare = yaml.load((ROOT / ".github/workflows/prepare-release.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
 
@@ -1662,6 +1737,7 @@ def test_preparation_wait_covers_the_producer_critical_path_and_leaves_promotion
     delay = (defaults["attempts"].default - 1) * defaults["interval"].default
     assert delay >= budget("release-evidence") * 60
     assert int(prepare["jobs"]["stage"]["timeout-minutes"]) * 60 >= delay + 30 * 60
+    assert release_handoff._PREPARATION_WAIT_SECONDS > sum(int(job["timeout-minutes"]) * 60 for job in prepare["jobs"].values())
 
 
 def test_promotion_accepts_matching_branch_suffixes_across_observations(remote, tmp_path):
