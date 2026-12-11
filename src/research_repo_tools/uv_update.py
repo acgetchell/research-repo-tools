@@ -1,9 +1,7 @@
 """Update the active uv through its owner and reconcile the project declaration."""
 
-import json
 import os
 import re
-import shutil
 import subprocess
 import tomllib
 from dataclasses import dataclass
@@ -13,8 +11,9 @@ from typing import Any
 from packaging.version import Version
 
 from research_repo_tools._venv_config import configuration_fields, environment_scripts
+from research_repo_tools.evidence import _load_json
 from research_repo_tools.files import replace_if_unchanged
-from research_repo_tools.process import run_safe_command
+from research_repo_tools.process import ExecutableNotFoundError, resolve_executable, run_safe_command
 from research_repo_tools.tool_pins import STABLE, check_uv, parse_tool_version
 
 
@@ -41,7 +40,7 @@ def _standalone_installation(executable: Path) -> bool:
     for prefix in prefixes:
         receipt = prefix / "uv-receipt.json"
         try:
-            data = json.loads(receipt.read_text(encoding="utf-8-sig"))
+            data = _load_json(receipt.read_bytes().removeprefix(b"\xef\xbb\xbf"), "uv installation receipt")
         except FileNotFoundError:
             continue
         except OSError, ValueError:
@@ -116,7 +115,9 @@ def _uv_tool_installation(executable: Path) -> _ToolInstallation | None:
     tool = data.get("tool")
     if not isinstance(tool, dict) or not isinstance(entries := tool.get("entrypoints"), list):
         raise ValueError(f"invalid uv tool ownership receipt: {receipt}")
-    matches = [entry for entry in entries if isinstance(entry, dict) and entry.get("name") in {"uv", "uv.exe"}]
+    if any(not isinstance(entry, dict) or not isinstance(entry.get("name"), str) or not entry["name"] for entry in entries):
+        raise ValueError(f"invalid uv tool entrypoint in ownership receipt: {receipt}")
+    matches = [entry for entry in entries if entry["name"] in ("uv", "uv.exe")]
     if len(matches) != 1 or not isinstance(installed := matches[0].get("install-path"), str) or not Path(installed).is_absolute():
         raise ValueError(f"uv tool receipt requires one absolute uv entrypoint: {receipt}")
     owned = Path(installed)
@@ -213,9 +214,10 @@ def update(root: Path, *, uv: str = "uv", dry_run: bool = False) -> str:
     text = original.decode("utf-8")
     updated_manifest(text, "0.12.10")  # Validate the pin before changing the installation.
     pinned = tomllib.loads(text)["tool"]["uv"]["required-version"][2:]
-    executable = shutil.which(uv)
-    if executable is None:
-        raise ValueError("uv must be installed before updating it")
+    try:
+        executable = str(resolve_executable(uv, cwd=root))
+    except ExecutableNotFoundError as error:
+        raise ValueError("uv must be installed before updating it") from error
     new = _update_installation(executable, pinned, dry_run=dry_run)
     if dry_run:
         return new

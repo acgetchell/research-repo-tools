@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 
 import pytest
 
-from research_repo_tools.release_pairs import ReleasePair, resolve_pair
+from research_repo_tools.release_pairs import ExplicitPair, ReleasePair, parse_pair_selection, resolve_pair
 from research_repo_tools.releases import PublishedRelease
 
 RELEASES = (
@@ -31,12 +31,14 @@ def test_release_preparation_distinguishes_published_and_prospective() -> None:
 def test_same_label_allowed_only_for_local_comparison() -> None:
     assert resolve_pair("current-vs-latest", package_tag="v1.1.0", releases=RELEASES) == ReleasePair("v1.1.0", "v1.1.0")
     with pytest.raises(ValueError, match="differ"):
-        resolve_pair("explicit", package_tag="v1.1.0", current="v1.1.0", baseline="v1.1.0")
+        ExplicitPair("v1.1.0", "v1.1.0")
 
 
 def test_explicit_pair_needs_both_tags_and_no_discovery() -> None:
-    assert resolve_pair("explicit", package_tag="v3.0.0", current="v2.0.0", baseline="v1.0.0") == ReleasePair("v2.0.0", "v1.0.0")
+    assert resolve_pair(ExplicitPair("v2.0.0", "v1.0.0")) == ReleasePair("v2.0.0", "v1.0.0")
     with pytest.raises(ValueError, match="both"):
-        resolve_pair("explicit", package_tag="v3.0.0", current="v2.0.0")
+        parse_pair_selection("explicit", current="v2.0.0")
+    with pytest.raises(ValueError, match="explicit tags"):
+        parse_pair_selection("infer-release", current="v2.0.0", baseline="v1.0.0")
     with pytest.raises(ValueError, match="two"):
         resolve_pair("published-latest", package_tag="v3.0.0", releases=RELEASES[:1])

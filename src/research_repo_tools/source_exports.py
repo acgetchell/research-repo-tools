@@ -13,9 +13,9 @@ import shutil
 import stat
 from collections.abc import Generator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Self
+from typing import Literal, Self
 
 from research_repo_tools.files import _validate_distinct_paths, portable_spelling
 from research_repo_tools.process import run_git_bytes
@@ -134,10 +134,6 @@ def _committed(root: Path, revision: str) -> tuple[tuple[str, bytes, int], ...]:
     return tuple(sorted((name, blobs[oid], 0o755 if mode == b"100755" else 0o644) for name, mode, oid in entries))
 
 
-def _manifest(files: tuple[tuple[str, bytes, int], ...]) -> str:
-    return json.dumps([(name, hashlib.sha256(data).hexdigest(), mode) for name, data, mode in files], ensure_ascii=True, separators=(",", ":"))
-
-
 @dataclass(frozen=True, slots=True, init=False)
 class CapturedSource:
     """Capture-owned receipt; obtain through capture_source, never from a label.
@@ -156,24 +152,18 @@ class CapturedSource:
     def __new__(cls) -> Self:
         raise TypeError("use capture_source to obtain a verified source receipt")
 
+    def _record(self) -> _SourceRecord:
+        files = tuple((name, hashlib.sha256(data).hexdigest(), mode) for name, data, mode in self.files)
+        return _SourceRecord(self.revision, "working-tree" if self.working_tree else "revision", self.dirty, files)
+
     @property
     def identity(self) -> str:
         """Hash the canonical manifest of the captured source files."""
-        return hashlib.sha256(_manifest(self.files).encode("ascii")).hexdigest()
+        return self._record().sha256
 
     def provenance(self) -> str:
         """Describe the measured revision and captured files in deterministic JSON."""
-        return json.dumps(
-            {
-                "schema": "research-repo-tools/source-export/v1",
-                "revision": self.revision,
-                "mode": "working-tree" if self.working_tree else "revision",
-                "dirty": self.dirty,
-                "sha256": self.identity,
-                "files": json.loads(_manifest(self.files)),
-            },
-            sort_keys=True,
-        )
+        return json.dumps(self._record().document(), sort_keys=True)
 
     def verify(self) -> None:
         """Reject changes to the revision or files represented by the original source capture."""
@@ -260,34 +250,69 @@ def export_source(source: CapturedSource, destination: Path) -> Generator[Path]:
             raise recovery from error
 
 
-def validate_source_record(payload: str, revision: str) -> None:
-    """Check retained source receipt structure and its content-addressed manifest."""
-    from research_repo_tools.evidence import _digest, _load_json, _object, _string
+@dataclass(frozen=True, slots=True)
+class _SourceRecord:
+    revision: str
+    mode: Literal["working-tree", "revision"]
+    dirty: bool
+    files: tuple[tuple[str, str, int], ...]
+    sha256: str = field(init=False)
 
-    record = _object(_load_json(payload.encode("utf-8"), "source export"), "source export", {"schema", "revision", "mode", "dirty", "sha256", "files"})
+    def __post_init__(self) -> None:
+        manifest = json.dumps(self.files, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+        object.__setattr__(self, "sha256", hashlib.sha256(manifest).hexdigest())
+
+    def document(self) -> dict[str, object]:
+        return dict(
+            schema="research-repo-tools/source-export/v1",
+            revision=self.revision,
+            mode=self.mode,
+            dirty=self.dirty,
+            sha256=self.sha256,
+            files=[list(entry) for entry in self.files],
+        )
+
+    def git_files(self) -> dict[str, tuple[str, bool]]:
+        """Index contents by path with the executable bit used in Git comparisons."""
+        return {name: (digest, bool(mode & 0o111)) for name, digest, mode in self.files}
+
+
+def parse_source_record(payload: str, revision: str) -> _SourceRecord:
+    """Parse a retained source receipt and verify its revision and content-addressed manifest."""
+    from research_repo_tools.evidence import _load_json
+
+    return _parse_source_document(_load_json(payload.encode("utf-8"), "source export"), revision)
+
+
+def _parse_source_document(document: object, revision: str) -> _SourceRecord:
+    from research_repo_tools.evidence import _digest, _object, _string
+
+    record = _object(document, "source export", {"schema", "revision", "mode", "dirty", "sha256", "files"})
     if record["schema"] != "research-repo-tools/source-export/v1" or record["revision"] != revision:
         raise ValueError("source export revision/schema differs from provenance")
-    if record["mode"] not in ("revision", "working-tree") or type(record["dirty"]) is not bool:
+    mode, dirty = record["mode"], record["dirty"]
+    if mode not in ("revision", "working-tree") or type(dirty) is not bool:
         raise ValueError("invalid source export mode/dirty state")
-    if record["mode"] == "revision" and record["dirty"]:
+    if mode == "revision" and dirty:
         raise ValueError("committed export cannot be dirty")
     if not isinstance(record["files"], list):
         raise ValueError("source manifest must be an array")
-    names = []
+    files = []
     for item in record["files"]:
         if not isinstance(item, list) or len(item) != 3:
             raise ValueError("source manifest requires name/digest/mode triples")
-        name, digest, mode = item
-        names.append(_string(name, "source name"))
-        _digest(digest, "source file digest")
-        if type(mode) is not int or not 0 <= mode <= 0o777:
+        name, digest, permissions = item
+        if type(permissions) is not int or not 0 <= permissions <= 0o777:
             raise ValueError("source file mode must contain ordinary permission bits")
+        files.append((_string(name, "source name"), _digest(digest, "source file digest"), permissions))
+    names = [name for name, _, _ in files]
     _names(None, tuple(names))
     if names != sorted(names):
         raise ValueError("source manifest must be sorted")
-    digest = hashlib.sha256(json.dumps(record["files"], ensure_ascii=True, separators=(",", ":")).encode("ascii")).hexdigest()
-    if record["sha256"] != digest:
+    parsed = _SourceRecord(revision, "revision" if mode == "revision" else "working-tree", dirty, tuple(files))
+    if record["sha256"] != parsed.sha256:
         raise ValueError("source manifest identity differs")
+    return parsed
 
 
 def verify_export(source: CapturedSource, root: Path) -> None:

@@ -10,7 +10,7 @@ import sys
 import tempfile
 import tomllib
 from collections import Counter
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -22,7 +22,7 @@ from research_repo_tools import config, files, toolchain, toolchain_config
 from research_repo_tools.evidence import _load_json
 from research_repo_tools.process import run_command_bytes, run_git_bytes
 from research_repo_tools.scanner_output import FindingOutput, _print, _text
-from research_repo_tools.selection import select_files
+from research_repo_tools.selection import _patterns, select_files
 
 __all__ = ["check_secret_exceptions", "scan_osv", "scan_secrets", "security_inventory", "show_secret_findings"]
 
@@ -53,13 +53,13 @@ _GIT_REPOSITORY_ENV = frozenset(
 GITLEAKS_EXTEND_DEPTH = 2
 
 
-def security_inventory(root: Path, *, include: tuple[str, ...] = (), exclude: tuple[str, ...] = (), env: Mapping[str, str] | None = None) -> tuple[str, ...]:
+def security_inventory(root: Path, *, include: Iterable[str] = (), exclude: Iterable[str] = (), env: Mapping[str, str] | None = None) -> tuple[str, ...]:
     """Tracked and nonignored files; reject selected links and submodules.
 
     Standard environment/build directories are excluded even if tracked.
     Consumers supply additional exclusions; ignored untracked files stay out.
     """
-    return select_files(root, include=include, exclude=(*GENERATED, *exclude), env=env)
+    return select_files(root, include=include, exclude=(*GENERATED, *_patterns(exclude)), env=env)
 
 
 def _binary(settings: config.Config, name: str) -> tuple[Path, dict[str, str]]:

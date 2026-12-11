@@ -8,6 +8,7 @@ import sys
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal, assert_never
 
 from packaging.specifiers import SpecifierSet
 from packaging.version import Version
@@ -30,14 +31,20 @@ def print_plan(plan: CleanPlan) -> None:
         print(f"Would remove {removal.kind}: {removal.path}")
 
 
+type _RemovalKind = Literal["binary", "cargo", "python", "python-alias", "rust"]
+
+
 @dataclass(frozen=True)
 class Removal:
     """An owned installation and the directory identity observed during preview."""
 
-    kind: str
+    kind: _RemovalKind
     path: Path
     identity: tuple[int, int, int]
-    command: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.kind not in ("binary", "cargo", "python", "python-alias", "rust"):
+            raise ValueError("unsupported tool removal kind")
 
 
 @dataclass(frozen=True)
@@ -52,9 +59,9 @@ class CleanPlan:
     declarations: tuple[tuple[Path, bytes | None], ...]
 
 
-def _removal(kind: str, path: Path, command: tuple[str, ...] = ()) -> Removal:
+def _removal(kind: _RemovalKind, path: Path) -> Removal:
     stat = path.lstat()
-    return Removal(kind, path, (stat.st_dev, stat.st_ino, stat.st_mtime_ns), command)
+    return Removal(kind, path, (stat.st_dev, stat.st_ino, stat.st_mtime_ns))
 
 
 def _plain(path: Path) -> None:
@@ -238,7 +245,7 @@ def plan_clean(settings: config.Config, *, keep_roots: tuple[Path, ...] = ()) ->
                 _plain(runtime.rustup)
                 if not runtime.rustup.is_file():
                     raise ValueError("managed rustup is missing; repair setup before cleaning Rust toolchains")
-                removals.append(_removal("rust", installed, (str(runtime.rustup), "toolchain", "uninstall", installed.name)))
+                removals.append(_removal("rust", installed))
     removals.extend(_python_removals(runtime, plans))
     declarations = tuple(
         (path, path.read_bytes() if path.exists() else None)
@@ -265,16 +272,21 @@ def apply_clean(plan: CleanPlan, settings: config.Config) -> None:
     for removal in plan.removals:
         _plain(removal.path.parent if removal.kind == "python-alias" else removal.path)
         try:
-            if removal.kind == "python-alias":
-                if removal.path.is_symlink():
-                    removal.path.unlink()
-                elif removal.path.is_junction():
-                    removal.path.rmdir()
-                else:
-                    raise ValueError(f"Python alias changed; prepare a fresh preview: {removal.path}")
-            elif removal.command:
-                run_safe_command(removal.command[0], list(removal.command[1:]), cwd=plan.root, env=env, timeout=600, capture_output=False)
-            else:
-                shutil.rmtree(removal.path)
+            match removal.kind:
+                case "python-alias":
+                    if removal.path.is_symlink():
+                        removal.path.unlink()
+                    elif removal.path.is_junction():
+                        removal.path.rmdir()
+                    else:
+                        raise ValueError(f"Python alias changed; prepare a fresh preview: {removal.path}")
+                case "rust":
+                    run_safe_command(
+                        str(runtime.rustup), ["toolchain", "uninstall", removal.path.name], cwd=plan.root, env=env, timeout=600, capture_output=False
+                    )
+                case "binary" | "cargo" | "python":
+                    shutil.rmtree(removal.path)
+                case _:
+                    assert_never(removal.kind)
         except (ExecutableNotFoundError, OSError, subprocess.SubprocessError) as error:
             raise RuntimeError(f"could not remove {removal.path}; earlier removals remain applied; close processes using it and retry: {error}") from error

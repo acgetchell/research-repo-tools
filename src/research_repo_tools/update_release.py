@@ -1,6 +1,5 @@
 """Prepare release metadata transactionally from one stable GitHub tag."""
 
-import argparse
 import re
 import subprocess
 import sys
@@ -10,6 +9,7 @@ from datetime import UTC, datetime
 from io import StringIO
 from pathlib import Path
 
+from research_repo_tools._diagnostics import CommandParser, workflow_diagnostic
 from research_repo_tools.archive_changelog import replace_release_date
 from research_repo_tools.config import ReleasePolicy
 from research_repo_tools.process import ExecutableNotFoundError, get_safe_executable
@@ -181,7 +181,7 @@ def update_release_version(
 
 def main(argv: list[str] | None = None) -> int:
     """Prepare a release without dependency upgrades, changelog generation, or measurements."""
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = CommandParser(description=__doc__)
     parser.add_argument("tag", help="Target stable release tag in vX.Y.Z form")
     parser.add_argument("--sync-changelog-date", action="store_true", help="Only align a generated changelog heading with CITATION.cff, without GitHub access")
     parser.add_argument("--repo-root", type=Path, default=Path.cwd())
@@ -192,10 +192,10 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         summary = update_release_version(args.repo_root, args.tag)
     except subprocess.CalledProcessError as error:
-        print(f"Release preparation failed: {error.stderr or error.stdout or error}", file=sys.stderr)
+        print(f"Release preparation failed: {workflow_diagnostic(str(error.stderr or error.stdout or error))}", file=sys.stderr)
         return 1
     except (ExecutableNotFoundError, OSError, RuntimeError, subprocess.TimeoutExpired, TypeError, ValueError, tomllib.TOMLDecodeError) as error:
-        print(f"Release preparation failed: {error}", file=sys.stderr)
+        print(f"Release preparation failed: {workflow_diagnostic(str(error))}", file=sys.stderr)
         return 1
     print(f"Prepared {summary.tag} against {summary.previous_tag}; UTC release date {summary.release_date}.")
     for path in summary.changed_paths:

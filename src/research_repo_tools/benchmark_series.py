@@ -141,6 +141,7 @@ class SeriesBaseline:
 
     @property
     def baseline(self) -> None:
+        """Return None because the first release in this series has no predecessor."""
         return None
 
 

@@ -1,8 +1,35 @@
-"""Standard-library exception rendering shared with the install-free runner."""
+"""Standard-library command diagnostics shared with the install-free runner."""
 
+import argparse
 import re
 import subprocess
+from pathlib import Path
+from typing import Never, override
 from urllib.parse import urlsplit
+
+
+def nonempty_argument(value: str) -> str:
+    """Require an explicitly supplied command argument to contain a value."""
+    if value == "":
+        raise argparse.ArgumentTypeError("expected a nonempty value")
+    return value
+
+
+def _path_argument(value: str) -> Path:
+    """Preserve an explicit dot while rejecting an empty path before normalization."""
+    return Path(nonempty_argument(value))
+
+
+class CommandParser(argparse.ArgumentParser):
+    """Use exact options and credential-safe parse errors at every command depth."""
+
+    def __init__(self, *args, allow_abbrev: bool = False, **kwargs) -> None:
+        super().__init__(*args, allow_abbrev=allow_abbrev, **kwargs)
+        self.register("type", Path, _path_argument)
+
+    @override
+    def error(self, message: str) -> Never:
+        super().error(redact_credentials(message))
 
 
 def _diagnostic_stream(value: str | bytes | None) -> str:

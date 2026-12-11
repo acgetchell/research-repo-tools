@@ -7,6 +7,8 @@ import zipfile
 
 
 class WheelResponse(io.BytesIO):
+    """Expose a wheel payload as a successful HTTP response at the supplied URL."""
+
     status = 200
 
     def __init__(self, url: str, data: bytes) -> None:
@@ -24,6 +26,7 @@ def fixture_wheel(
     requires: tuple[str, ...] = (),
     entry_points: str | None = None,
 ) -> bytes:
+    """Build a wheel with matching RECORD hashes and a default module that raises if imported."""
     package = name.replace("-", "_")
     dist = f"{package}-{version}.dist-info"
     members = {

@@ -4,22 +4,22 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
-import urllib.request
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Iterable, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
 from importlib.metadata import version
 from pathlib import Path
+from typing import TextIO
 
 from packaging.specifiers import SpecifierSet
 
 from research_repo_tools import release_credentials
 from research_repo_tools._console import console_text, write_json_stdout
+from research_repo_tools._http import open_https
 from research_repo_tools._venv_config import environment_python
 from research_repo_tools.process import ExecutableNotFoundError, resolve_executable, run_safe_command
 from research_repo_tools.tool_pins import SEMVER
@@ -62,8 +62,9 @@ def _probe(
     cwd: Path,
     version_label: str | None = None,
 ) -> Status:
-    selected = shutil.which(str(path), path=env.get("PATH", ""))
-    if selected is None:
+    try:
+        selected = str(resolve_executable(path, cwd=cwd, env=env))
+    except ExecutableNotFoundError:
         return Status(name, required, "missing", str(path), False)
     try:
         output = run_safe_command(selected, list(args), env=env, cwd=cwd, timeout=30).stdout.strip()
@@ -245,12 +246,12 @@ class Runtime:
     def uv_status(self) -> Status:
         """Inspect the uv executable selected by PATH and compare its version with the plan."""
         # uv is an external prerequisite, never installed or replaced by setup.
-        selected = shutil.which("uv", path=os.environ.get("PATH", ""))
-        return self._cached_probe(
-            "uv",
-            [Path(selected)] if selected is not None else [],
-            lambda: _probe("uv", "uv", self.plan.uv, env=release_credentials.environment(), cwd=self.plan.root),
-        )
+        env = release_credentials.environment()
+        try:
+            selected = resolve_executable("uv", cwd=self.plan.root, env=env)
+        except ExecutableNotFoundError:
+            return Status("uv", self.plan.uv, "missing", "uv", False)
+        return self._cached_probe("uv", [selected], lambda: _probe(selected, "uv", self.plan.uv, env=env, cwd=self.plan.root))
 
     def python_status(self, uv: Status) -> Status:
         """Check the project interpreter's version, falling back to uv's managed interpreter."""
@@ -343,11 +344,13 @@ class Runtime:
 
     def shell_status(self) -> Status:
         """Check the shell used by the packaged Just recipes on the user's PATH."""
-        selected = shutil.which("sh")
-        if selected is None:
+        env = release_credentials.environment()
+        try:
+            selected = str(resolve_executable("sh", cwd=self.plan.root, env=env))
+        except ExecutableNotFoundError:
             return Status("sh", "POSIX shell", "missing", "", False)
         try:
-            run_safe_command(selected, ["-cu", ":"], cwd=self.plan.root, env=release_credentials.environment(), timeout=30)
+            run_safe_command(selected, ["-cu", ":"], cwd=self.plan.root, env=env, timeout=30)
         except FAILURES as error:
             return Status("sh", "POSIX shell", release_credentials.diagnostics(error, single_line=True), selected, False)
         return Status("sh", "POSIX shell", "available", selected, True)
@@ -493,12 +496,12 @@ class Runtime:
         url = f"https://static.rust-lang.org/rustup/archive/{RUSTUP_VERSION}/{self.host}/rustup-init{suffix}"
         with tempfile.TemporaryDirectory(prefix="research-repo-tools-rustup-") as temporary:
             installer = Path(temporary) / f"rustup-init{suffix}"
-            with urllib.request.urlopen(url + ".sha256", timeout=30) as response:
+            with open_https(url + ".sha256", timeout=30) as response:
                 fields = response.read(1024).decode("ascii").split()
                 checksum = fields[0] if fields else ""
             if re.fullmatch(r"[a-fA-F0-9]{64}", checksum) is None:
                 raise ValueError("rustup checksum response must contain a SHA-256 digest")
-            with urllib.request.urlopen(url, timeout=60) as response:
+            with open_https(url, timeout=60) as response:
                 payload = response.read(64 * 1024 * 1024 + 1)
             if len(payload) > 64 * 1024 * 1024 or hashlib.sha256(payload).hexdigest() != checksum.lower():
                 raise ValueError("rustup installer checksum mismatch; installer was not executed")
@@ -508,24 +511,24 @@ class Runtime:
             self._install(str(installer), ["-y", "--no-modify-path", "--default-toolchain", "none", "--profile", "minimal"])
 
 
-def report(statuses: list[Status], *, json_output: bool = False, stream=None) -> bool:
+def report(statuses: Iterable[Status], *, json_output: bool = False, stream: TextIO | None = None) -> bool:
     """Write toolchain status and return whether all checked tools meet the plan."""
-    if stream is None:
-        stream = sys.stdout
+    statuses = tuple(statuses)
+    output = sys.stdout if stream is None else stream
     if json_output:
         rows = [asdict(status) for status in statuses]
-        if stream is sys.stdout:
+        if output is sys.stdout:
             write_json_stdout(rows, indent=2)
         else:
-            print(json.dumps(rows, indent=2), file=stream)
+            print(json.dumps(rows, indent=2), file=output)
     else:
         for status in statuses:
             print(
                 console_text(
                     f"{'OK' if status.ok else 'FAIL'} {status.name}: expected {status.required or 'available'}; found {status.actual}; path {status.path or '(none)'}",
-                    stream,
+                    output,
                 ),
-                file=stream,
+                file=output,
             )
     return all(status.ok for status in statuses)
 

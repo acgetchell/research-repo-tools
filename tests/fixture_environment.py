@@ -14,17 +14,21 @@ def pytest_environment() -> dict[str, str]:
 
 
 def _windows_workflow_bash() -> str | None:
-    """Search the Git for Windows bin and usr/bin layouts on PATH."""
+    """Find Bash in a Git for Windows installation exposed through cmd, bin or usr/bin."""
     for entry in os.get_exec_path():
         directory = Path(entry)
-        if not directory.is_absolute() or directory.name.casefold() != "bin":
+        name = directory.name.casefold()
+        if not directory.is_absolute() or name not in {"cmd", "bin"}:
             continue
         root = directory.parent
-        if root.name.casefold() == "usr":
+        if name == "bin" and root.name.casefold() == "usr":
             root = root.parent
-        bash = directory / "bash.exe"
-        if bash.is_file() and (root / "cmd" / "git.exe").is_file():
-            return str(bash)
+        if (root / "cmd" / "git.exe").is_file():
+            locations = (root / "bin", root / "usr/bin") if name == "cmd" else (directory,)
+            for location in locations:
+                bash = location / "bash.exe"
+                if bash.is_file():
+                    return str(bash)
     return None
 
 
@@ -79,4 +83,16 @@ def cargo_environment(home: Path) -> dict[str, str]:
     overrides = {"RUSTC", "RUSTDOC", "RUSTFLAGS", "RUSTDOCFLAGS", "RUSTC_BOOTSTRAP", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTUP_TOOLCHAIN"}
     environment = {name: value for name, value in os.environ.items() if not name.upper().startswith("CARGO_") and name.upper() not in overrides}
     environment.update(CARGO_HOME=str(home), RUSTUP_TOOLCHAIN=rust_channel())
+    return environment
+
+
+def uv_environment(cache: Path, source: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Use the installed interpreters with fixture-owned uv project and cache settings."""
+    environment = {
+        name: value
+        for name, value in (os.environ if source is None else source).items()
+        if (not name.upper().startswith("UV_") or name.upper() == "UV_PYTHON_INSTALL_DIR")
+        and name.upper() not in {"VIRTUAL_ENV", "CONDA_PREFIX", "PYTHONHOME", "PYTHONPATH"}
+    }
+    environment["UV_CACHE_DIR"] = str(cache)
     return environment

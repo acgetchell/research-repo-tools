@@ -130,7 +130,10 @@ checks run without checkout, generated notes, or dependency provenance.
 
 `research_repo_tools.registry` exposes `RegistryVersion`, `RegistryLookupError`, `TransientRegistryError`,
 `lookup_version(registry, package, version)` and `wait_for_version(...)`.
-`present=False` means only a proven exact-endpoint 404. Every unavailable,
+Construct a result with `RegistryVersion(package=name, version=version, status=status)`.
+The status is `AbsentVersion(registry)`, `PublishedCrate(checksum)`, or the literal `"published-pypi"`.
+The `registry`, `present` and `checksum` properties describe that observation.
+A lookup yielding `present=False` means a proven exact-endpoint 404. Every unavailable,
 malformed, yanked, mismatched or partial-upload response raises an error.
 Waits poll only absence, with 1 through 31 observations and an interval of 0
 through 10 seconds. For an exact Cargo artifact check, compare the returned
@@ -220,7 +223,8 @@ Standalone verification also supports signed source checks and separately approv
 [Verifying release evidence](VERIFYING_RELEASE_EVIDENCE.md)
 
 RRT's own release workflow verifies the separate distribution and signed main evidence artifacts and the tag-promotion attestation.
-After approval, it downloads the verified distributions by ID and rechecks the original event, the live release and PyPI version absence before invoking the pinned publisher.
+After approval, it downloads the verified distributions by ID. Before invoking the pinned publisher,
+it rechecks the original event, the live release and PyPI version absence.
 
 Cargo consumers with a signed benchmark acquisition can configure it in `tooling/release-workflow.toml`.
 The event receipt binds the retained crate digest, and registry verification reproduces that crate alongside the signed benchmark evidence.
@@ -250,7 +254,8 @@ Review requires both `verify` and `confirm-draft` to succeed on the same attempt
 A later attempt must have a recovery authorization for each preceding terminal fetch failure.
 It saves the run, job and receipt artifact identities in `reviewed-benchmark.json` in the handoff directory.
 Staging, dispatch, review and publication read the benchmark policy from the released commit. Publication rechecks the live evidence against the saved selection
-immediately before publishing the draft. Finish a release already in flight with its original locked controller and workflow. After a proven transient fetch failure, [resume the same run](REUSING_BENCHMARKS.md#resume-a-terminal-benchmark-fetch-failure).
+immediately before publishing the draft. Finish a release already in flight with its original locked controller and workflow.
+After a proven transient fetch failure, [resume the same run](REUSING_BENCHMARKS.md#resume-a-terminal-benchmark-fetch-failure).
 Other failed or uncertain histories require maintainer reconciliation.
 
 Run `just release-status` to see the commit-specific handoff directory. It holds the native selection, staging journal,
@@ -284,7 +289,8 @@ For a publisher that also records a GitHub `release.published` event,
 `release evidence published-event EVENT_POLICY --target TARGET --run-id RUN
 --attempt 1 --artifact-id ID --artifact-digest sha256:HEX` authenticates the
 original run, its required hosted jobs and steps, and the exact downloaded receipt.
-If setup failed before verification or only receipt retention failed after a successful Cargo benchmark release check, `release workflow recover-event TAG --run-id RUN --target-dir DIR`
+If setup failed before verification or only receipt retention failed after a successful Cargo benchmark release check,
+`release workflow recover-event TAG --run-id RUN --target-dir DIR`
 uses the retained immutable release and original failed attempt. The dispatch verifier and protected publisher both authenticate its proof.
 [Recovery inputs and hold points](../src/research_repo_tools/templates/RECOVERING_RELEASES.md#recover-registry-approval-and-upload).
 Configure the producer using the same job/step declarations as native evidence.
@@ -564,7 +570,6 @@ Declare required files, fixed metadata, and selected active references in
 needs consumer-owned evidence rules. See the
 [worked MCMC-style migration](release-policy-migration.md)
 and [typed API contract](api.md). Historical evidence stays excluded from updates.
-
 
 ## Reviewed GitHub-only transfers
 

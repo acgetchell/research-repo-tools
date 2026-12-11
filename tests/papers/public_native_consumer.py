@@ -105,8 +105,9 @@ class TestNativeDiscovery:
         for triplet in ("../escape", "C:/escape", "", "x64\nwindows"):
             with subtests.test(triplet=triplet), pytest.raises(ValueError, match="triplet"):
                 discover_environment(environment={**env, "VCPKGRS_TRIPLET": triplet}, system="Windows")
-        with pytest.raises(ValueError, match="unsupported"):
-            discover_environment(environment={}, system="Unknown")
+        for system in ("Unknown", ""):
+            with subtests.test(system=system), pytest.raises(ValueError, match="unsupported"):
+                discover_environment(environment={}, system=system)
         with pytest.raises(ValueError, match="pkg-config"):
             discover_environment(environment={"TECTONIC_DEP_BACKEND": "vcpkg"}, system="Linux")
         with pytest.raises(ExecutableNotFoundError):
@@ -119,12 +120,21 @@ class TestNativeDiscovery:
         calls = []
 
         def probe(command, args, **kwargs):
+            command = Path(command).stem
             calls.append((command, args))
             output = str(prefix) + "\n" if command == "brew" else "26.0\n" if command == "xcrun" else ""
             return subprocess.CompletedProcess([command, *args], 0, output, "")
 
-        with patch.object(tectonic, "run_command", side_effect=probe), patch.object(shutil, "which", return_value="available"):
-            environment = discover_environment(environment={"PATH": "test"}, system="Darwin", prefixes=(prefix,))
+        for tool in ("brew", "xcrun"):
+            shim = prefix / (tool + (".exe" if os.name == "nt" else ""))
+            shim.write_bytes(b"fixture")
+            shim.chmod(0o755)
+        with patch.object(tectonic, "run_command", side_effect=probe), patch.dict(os.environ, PATH=str(prefix)):
+            with patch.object(os, "defpath", str(self.root / "empty search path")):
+                discover_environment(environment={}, system="Darwin", prefixes=(prefix,))
+            assert [name for name, _ in calls] == ["pkg-config"] * 5
+            calls.clear()
+            environment = discover_environment(environment={"PATH": str(prefix)}, system="Darwin", prefixes=(prefix,))
         assert str(prefix / "lib/pkgconfig") in environment["PKG_CONFIG_PATH"].split(os.pathsep)
         assert str(prefix / "Library/Homebrew/os/mac/pkgconfig/26") in environment["PKG_CONFIG_PATH"].split(os.pathsep)
         assert [command for command, _ in calls] == ["brew", "xcrun"] + ["pkg-config"] * 5

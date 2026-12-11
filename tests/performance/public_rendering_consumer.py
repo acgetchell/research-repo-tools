@@ -23,6 +23,7 @@ from research_repo_tools.complete_runs import (
     CompleteRun,
     CompleteSample,
     RunSeries,
+    UniformCount,
     _render_run_v2,
     _render_wrapped_report,
     render_run,
@@ -64,7 +65,7 @@ def fixture(size=3, *, schema=RUN_SCHEMA, disjoint=False):
                 )
             )
             rows.append((f"row|<{index:03}>", identity))
-        policy = CompletePolicy(tuple(case.full_id for case in cases), sample_count=3)
+        policy = CompletePolicy(tuple(case.full_id for case in cases), sampling=UniformCount(3))
         phases.append((phase, CompleteSample(policy, tuple(cases))))
         series.append(RunSeries(phase, phase, tuple(rows)))
         if phase == "baseline":

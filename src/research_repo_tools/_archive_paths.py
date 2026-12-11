@@ -9,6 +9,7 @@ _MAX_MEMBER_COMPONENTS = 128
 
 
 def _member_path(name: str, *, directory: bool) -> PurePosixPath:
+    """Parse a relative archive member using directory and filename rules portable across hosts."""
     # Common tar producers prefix relative entries with './'. It is harmless,
     # unlike an internal traversal component. Root entries belong to the caller.
     while name.startswith("./"):

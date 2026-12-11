@@ -13,12 +13,16 @@ from research_repo_tools.publication_config import _table
 
 @dataclass(frozen=True, slots=True)
 class Probe:
+    """A native command and the regular expression its UTF-8 output must match."""
+
     command: tuple[str, ...]
     pattern: re.Pattern[str]
 
 
 @dataclass(frozen=True, slots=True)
 class Series:
+    """Cooldowns in seconds and the consecutive probe readings required before each session."""
+
     reference_cooldown: float
     trial_cooldown: float
     probes: tuple[Probe, ...]
@@ -28,6 +32,7 @@ class Series:
 
     @classmethod
     def parse(cls, raw: object) -> Series:
+        """Compile readiness expressions and validate the declared polling and cooldown intervals."""
         table = _table(raw, "series", set(), {"reference-cooldown", "trial-cooldown", "readiness", "consecutive", "interval", "timeout"})
 
         def cooldown(key: str) -> float:
@@ -55,6 +60,11 @@ class Series:
         )
 
     def prepare(self, root: Path, name: str, env: dict[str, str]) -> list[list[str]]:
+        """Wait for the session cooldown and return consecutive matching probe readings in declaration order.
+
+        The first reference session skips the cooldown. An empty probe list yields
+        no readings. The readiness timeout starts after the cooldown.
+        """
         if name != "reference-1":
             time.sleep(self.reference_cooldown if name.startswith("reference-") else self.trial_cooldown)
         readings: list[list[str]] = []
@@ -80,6 +90,7 @@ class Series:
         )
 
     def verify(self, readings: object) -> None:
+        """Require exactly the declared number of consecutive matching readings, or an empty list when no probes are configured."""
         if (
             not isinstance(readings, list)
             or len(readings) != (self.consecutive if self.probes else 0)

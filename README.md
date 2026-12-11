@@ -9,13 +9,14 @@
 [![Codecov][codecov-badge]][codecov-dashboard]
 [![Audit dependencies][audit-badge]][audit-workflow]
 
-Shared setup, checks, performance evidence, and release tooling for research software repositories.
+Generate changelogs from Git history, validate research datasets and notebooks,
+record benchmark evidence, and verify release artifacts with a pinned set of Just recipes.
 
 ## Contents
 
 - [Why use research-repo-tools?](#why-use-research-repo-tools)
 - [Quick start](#quick-start)
-- [Common workflows](#common-workflows)
+- [Common workflows](#common-workflows), including [generating a changelog](#generate-a-changelog) and [checking a research dataset](#check-a-research-dataset)
 - [Capability index](#capability-index)
 - [Consumer examples](#consumer-examples)
 - [Release availability](#release-availability) and [CHANGELOG.md][changelog-history]
@@ -93,38 +94,102 @@ You can [configure the selection and limit][line-checks] in your project.
 
 ## Common workflows
 
-After setup, run these commands from the consumer root. Each recipe uses the
-locked environment. Run `just help` to see the recipes in your project's Justfile.
+After setup, run these commands from the consumer root. The packaged Justfile
+supplies the recipes. Your project supplies the files and policies they check.
 
 | Command | Use |
 | --- | --- |
 | `just actions-check` | Check that configured GitHub Actions use consistent pins. [Wire the offline check][actions-wiring]. |
-| `just changelog-preview --tag v1.2.3 --date YYYY-MM-DD` | Print the proposed root changelog for a tag and date. |
-| `just check` | Run the checks configured by your project. |
+| `just changelog-preview` | Preview release notes from Git history. [Generate and check the changelog](#generate-a-changelog). |
+| `just check` | Run Python, Semgrep fixture and GitHub Actions checks after configuring their tools and inputs. |
+| `just files list --include '*.ipynb'` | List tracked and nonignored notebooks matching the pattern. |
 | `just notebook-inspect notebooks/analysis.ipynb --no-preview` | Inspect notebook structure without executing cells or printing source. |
 | `just review-uncommitted` | Request an opt-in CodeRabbit review of local changes. [Setup, results and paid consent][review-guide]. |
 | `just tools-check` | Verify the installed tools against their declared versions. |
 | `just update` | Upgrade declared tools and dependencies, then audit the updated locks. |
 
-To check a downloaded dependency archive, run
-`research-repo-tools deps verify-artifact PACKAGE VERSION FILE` from the directory containing its lockfile.
-For example, `research-repo-tools deps verify-artifact PyYAML 6.0.3 dist/pyyaml-6.0.3.tar.gz`
-checks the file's SHA-256 against `uv.lock` and PyPI without running a build.
-The same command accepts a wheel for any platform or a Rust `.crate` with its `Cargo.lock`.
+### Generate a changelog
+
+Keep the Git history and tags available locally. Install git-cliff on PATH, or
+declare its exact Cargo version alongside a pinned Rust toolchain and run
+`just setup`. Set the GitHub owner and repository in `pyproject.toml` so the
+generated entries link to the right commits and pull requests.
+
+```toml
+[tool.research-repo-tools.changelog]
+owner = "your-org"
+repository = "your-project"
+```
+
+```sh
+just changelog-preview
+just changelog
+just changelog-check
+```
+
+The preview prints the proposed root changelog. Generation writes `CHANGELOG.md`
+and moves completed minor series to `docs/archives/changelog/`. The check validates
+the root file and its archives. For a planned release, use its actual tag and date
+in both commands, then extract the entry for your release page.
+
+```sh
+just changelog-preview --tag v1.2.3 --date 2026-04-18
+just changelog-release v1.2.3 2026-04-18
+just release-notes v1.2.3
+```
+
+These commands leave Git tags and releases under maintainer control.
+See [changelog generation, date policies and preserving published notes][changelog].
+
+### Check a research dataset
+
+If your repository has a script that validates a dataset, give it a named
+check in `tooling/validation.toml`. For example, this plan runs the project's
+validator on its observations and requires its success message in stdout.
+
+```toml
+schema = 1
+
+[[checks]]
+name = "observations"
+command = ["python", "scripts/check_dataset.py", "data/observations.csv"]
+expect = ["observations verified"]
+timeout = 60
+```
+
+```sh
+just validate tooling/validation.toml observations
+```
+
+A failed command, timeout or missing marker fails the check. The script defines
+the scientific assertions. For repeated wall-clock measurements of the same command,
+use a timing plan and a new JSON output path. [Timing external commands][timing-guide]
+
+### Verify a downloaded dependency
+
+From the consumer root containing `uv.lock`, verify a downloaded archive against
+the lock and PyPI before using it in a build.
+
+```sh
+just tools-run -- research-repo-tools deps verify-artifact PyYAML 6.0.3 dist/pyyaml-6.0.3.tar.gz
+```
+
+The same command accepts a wheel for any platform or a Rust `.crate` with its
+`Cargo.lock`. Use the exact name, version and archive from your project.
 
 ### Inherit the shared Rust compiler
 
-Set `inherit-rust = true` under `[tool.research-repo-tools.toolchain]` to adopt the compiler shipped by the selected RRT release.
-Run `just update` to install the new managed compiler and its declared tools and update the channel in the checked-in `rust-toolchain.toml`. Use `toolchain adopt --dry-run` and
-`--apply` for explicit adoption. If your published minimum supported Rust version follows this channel, also set
-`inherit-rust-msrv = true`. Adoption updates the declared `package.rust-version` or `workspace.package.rust-version` in the root
-`Cargo.toml`, and `toolchain check` reports drift. Members can keep `rust-version.workspace = true`.
-Omit a separate `msrv` setting from Clippy configuration to use Cargo's declaration. Leave the new option at its default
-of `false` when your development compiler is newer than your supported minimum.
+Set `inherit-rust = true` under `[tool.research-repo-tools.toolchain]` to use
+the Rust version declared by your RRT pin. Run `just update` to reconcile
+`rust-toolchain.toml` and install the compiler and tools. From v0.3.7, projects
+whose minimum supported Rust version follows that compiler can also set
+`inherit-rust-msrv = true` to update Cargo's `rust-version` declaration.
+Projects supporting an older compiler can keep their existing MSRV. [Rust toolchain adoption][updates-guide]
 
 ### Validate Semgrep rules
 
-Select shared rules by ID alongside your repository's rule file in `pyproject.toml`:
+With v0.3.7 and the [Semgrep extra and rule fixtures][shared-rules] configured,
+select shared rules by ID alongside your repository's rule file in `pyproject.toml`.
 
 ```toml
 [tool.research-repo-tools.semgrep]
@@ -135,11 +200,11 @@ shared-rules = ["rrt.github-actions.uv-sync-locked-in-workflows"]
 
 Run `just semgrep-validate` to validate the combined rules and `just semgrep-check` to run their fixtures.
 Every shared rule is opt-in. RRT ships its fixtures with the rule.
-See the [four GitHub Actions rules and migration guidance](docs/RUNNING_CHECKS.md#shared-github-actions-rules).
+See the [shared GitHub Actions rules and migration guidance][shared-rules].
 
 ### Fingerprint a Cargo benchmark build
 
-Add the installed CLI to the suite's measurement declaration. Run it from the Cargo workspace root
+With v0.3.7, add the installed CLI to the suite's measurement declaration. Run it from the Cargo workspace root
 with the same environment as the benchmark.
 
 ```toml
@@ -147,22 +212,33 @@ with the same environment as the benchmark.
 build-policy = ["research-repo-tools", "performance", "cargo-fingerprint"]
 ```
 
-The v1 record contains SHA-256 digests for manifest profiles and features, ordered Cargo compiler settings,
-and relevant environment overrides. It includes bytes of configured compilers, wrappers, linkers, runners
-and custom JSON targets. Runner arguments and compiler flags contribute only through their digests.
-The probe reads configuration without launching Cargo or rustc. It records potential inputs across
-targets, including fallback build flags and the first matching JSON file on `RUST_TARGET_PATH`.
-An unused fallback or a JSON file shadowed by a built-in target can therefore affect the fingerprint.
-When passing `-fuse-ld` or `--ld-path` through compiler flags, supply the linker's absolute path.
-Drivers can search different locations for a name such as `lld`, so the probe rejects named selections.
-When migrating a local probe, also remove its script from measured sources, start a new acquisition
-and retain historical evidence under its original probe identity.
+The record fingerprints build inputs such as Cargo profiles, features, compiler
+settings and linker bytes. Flags and runner arguments contribute through their
+digests. Potential inputs such as fallback flags can change the fingerprint even
+when a particular build never uses them. See the [Cargo fingerprint contract][cargo-fingerprint]
+for linker paths, configuration discovery and migration from an existing probe.
 
 ### Pin Actions from the same release
 
 Use `just actions-check` to catch different commits or version comments for
 Actions that must come from one release, such as an initializer and analyzer.
-[Configure the grouped pins][grouped-actions].
+With the v0.3.7 updater, preview a Dependabot proposal across the configured
+workflows, composites and reviewed policy records. The template scans
+`.github/workflows`. Include your composite action paths in `actions_inputs`
+and declare the release group in `.github/action-updates.toml`. [Configure the grouped pins][grouped-actions].
+
+```sh
+just update-actions --candidate github/codeql-action@v4.39.5 --dry-run
+```
+
+Set `PLAN_ID` to the ID printed with the diff you reviewed, then apply it.
+
+```sh
+just update-actions --candidate github/codeql-action@v4.39.5 --apply-plan "$PLAN_ID"
+just actions-check
+```
+
+Supply the proposed commit as `ACTION@TAG=FULL_SHA` in both commands when available.
 
 ## Capability index
 
@@ -182,8 +258,9 @@ See the [command reference][commands] for the full recipe catalog and
 
 ### Notebooks
 
-Declare the `notebooks` extra at the same version as the tooling pin, add your
-analysis dependencies and the Ruff/ty checkers, then refresh the lock.
+Declare the `notebooks` extra at the same version as the tooling pin in your
+notebook group, add your analysis dependencies there and declare Ruff and ty
+in the development group. Refresh the lock.
 Sync the kernel, check the source and execute the notebook.
 
 ```sh
@@ -254,7 +331,7 @@ just templates publish-crates.yml --owner OWNER --repository REPO --output .gith
 ```
 
 When updating the RRT pin in a repository that stages benchmarks, regenerate its checked-in workflow and verify the final `confirm-draft` job.
-[Staged benchmark adoption](docs/REUSING_BENCHMARKS.md#adopt-the-v037-staged-benchmark-workflow)
+[Staged benchmark adoption][staged-adoption]
 
 After the release PR merges, `just release-evidence` saves the verified original CI artifacts
 before tagging. After the explicit tag push, `just release-stage` records the draft and its
@@ -265,6 +342,7 @@ The [consumer release guide][consumer-release-guide] includes the full sequence 
 
 ## Release availability
 
+The examples marked v0.3.7 require the changes tracked in [the v0.3.7 release issue][release-tracker].
 Check [PyPI][pypi] for published versions. Take the Justfile and bootstrap helper
 from the same release as your pin. For an existing repository, follow the
 [migration guide][migration] and run your consumer checks. The [changelog][changelog-history]
@@ -297,6 +375,7 @@ BSD-3-Clause. See [LICENSE][license].
 [audit-badge]: https://github.com/acgetchell/research-repo-tools/actions/workflows/audit.yml/badge.svg?branch=main
 [audit-workflow]: https://github.com/acgetchell/research-repo-tools/actions/workflows/audit.yml
 [candidate-guide]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/REUSING_BENCHMARKS.md
+[cargo-fingerprint]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/RECORDING_PERFORMANCE.md#fingerprint-a-cargo-benchmark-build
 [cargo-release-adoption]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/PREPARING_DRAFTS.md#signed-cargo-and-staged-benchmarks
 [changelog]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/GENERATING_CHANGELOGS.md
 [changelog-history]: https://github.com/acgetchell/research-repo-tools/blob/main/CHANGELOG.md
@@ -331,11 +410,14 @@ BSD-3-Clause. See [LICENSE][license].
 [pypi-badge]: https://badgen.net/pypi/v/research-repo-tools
 [recovery-guide]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/RECOVERING_RELEASES.md
 [release]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/UPDATING_RELEASE_METADATA.md
+[release-tracker]: https://github.com/acgetchell/research-repo-tools/issues/348
 [reports-guide]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/PUBLISHING_REPORTS.md
 [reuse-guide]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/REUSING_CI.md
 [review-guide]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/RUNNING_CHECKS.md#coderabbit-review
 [security-policy]: https://github.com/acgetchell/research-repo-tools/blob/main/SECURITY.md
 [series-guide]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/REUSING_BENCHMARKS.md#starting-a-benchmark-series-after-earlier-releases
+[shared-rules]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/RUNNING_CHECKS.md#shared-github-actions-rules
+[staged-adoption]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/REUSING_BENCHMARKS.md#adopt-the-v037-staged-benchmark-workflow
 [raw-review]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/REUSING_BENCHMARKS.md#reviewing-a-large-archived-payload
 [timing-guide]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/TIMING_COMMANDS.md
 [toolchain]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/INSTALLING.md

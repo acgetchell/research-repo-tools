@@ -247,7 +247,7 @@ def update(
         return expected != originals[path] and _matches_snapshot(path, expected)
 
     def sync(project: Path, *, restoring: bool = False) -> Path | None:
-        project_env = env | {"UV_PROJECT_ENVIRONMENT": str(project / ".venv")}
+        project_env = ChainMap({"UV_PROJECT_ENVIRONMENT": str(project / ".venv")}, env)
         target = ["--directory", str(project), "--project", str(project)]
         rust_project = inherit_rust and project == projects[0]
         default_scope = ["--group", "dev"] if project == projects[0] else []
@@ -309,7 +309,7 @@ def update(
                         planned.update({path: path.read_bytes() for path in members})
                 if promote is None:
                     print(f"Updating Python project: {project}", flush=True)
-                    project_env = env | {"UV_PROJECT_ENVIRONMENT": str(project / ".venv")}
+                    project_env = ChainMap({"UV_PROJECT_ENVIRONMENT": str(project / ".venv")}, env)
                     target = ["--directory", str(project), "--project", str(project)]
                     run_command_live(uv, ["lock", "--upgrade", *target], cwd=project, env=project_env, timeout=300)
                 python_locks.require_no_downgrades(originals[project / "uv.lock"], project / "uv.lock")

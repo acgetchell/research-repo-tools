@@ -210,6 +210,16 @@ def clear(paths: Iterable[Path]) -> None:
         print(f"OK {'cleared' if notebook.path in updates else 'already clean'} {notebook.path}")
 
 
+def _jupyter_directories(scratch: Path) -> dict[str, str]:
+    """Create private Jupyter and plotting directories for one launch."""
+    paths = {}
+    for key in ("IPYTHONDIR", "MPLCONFIGDIR", "JUPYTER_CONFIG_DIR", "JUPYTER_DATA_DIR", "JUPYTER_RUNTIME_DIR"):
+        directory = scratch / key.lower()
+        directory.mkdir()
+        paths[key] = str(directory)
+    return paths
+
+
 def project_environment(root: Path) -> Path:
     """Resolve the configured uv environment path relative to the consumer root."""
     path = Path(os.environ.get("UV_PROJECT_ENVIRONMENT") or ".venv")
@@ -481,10 +491,7 @@ def _execute_reports(
                 env["PYTHONDONTWRITEBYTECODE"] = "1"
                 env["UV_PROJECT_ENVIRONMENT"] = str(selected_environment)
                 env["VIRTUAL_ENV"] = str(selected_environment)
-            for key in ("IPYTHONDIR", "MPLCONFIGDIR", "JUPYTER_CONFIG_DIR", "JUPYTER_DATA_DIR", "JUPYTER_RUNTIME_DIR"):
-                directory = Path(temporary) / key.lower()
-                directory.mkdir()
-                env[key] = str(directory)
+            env.update(_jupyter_directories(Path(temporary)))
             env["MPLBACKEND"] = "Agg"
             try:
                 _execute(notebook.node, cwd=working, timeout=limit, env=env, progress=progress)

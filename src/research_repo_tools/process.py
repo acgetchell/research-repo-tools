@@ -93,7 +93,7 @@ def resolve_executable(command: str | Path, *, cwd: Path | None = None, env: Map
         candidate = Path(name)
         candidates = (candidate if candidate.is_absolute() else directory / candidate,)
     else:
-        candidates = tuple(directory / entry / name for entry in environment.get("PATH", os.defpath).split(os.pathsep))
+        candidates = tuple(directory / entry / name for entry in os.get_exec_path(environment))
     # Search explicit paths so Windows cannot implicitly prepend the parent
     # process's working directory ahead of the selected environment's PATH.
     selected = next(
@@ -367,7 +367,7 @@ def _text_command_args(executable: str, args: Sequence[str]) -> list[str]:
 
 
 def _run_text_command(command: str, args: Sequence[str], cwd: Path | None, caller: str, kwargs: dict[str, Any]) -> subprocess.CompletedProcess[str | None]:
-    executable = get_safe_executable(command)
+    executable = str(resolve_executable(command, cwd=cwd, env=kwargs.get("env")))
     run_kwargs = _build_run_kwargs(caller, **kwargs)
     return cast("subprocess.CompletedProcess[str | None]", subprocess.run(_text_command_args(executable, args), cwd=cwd, **run_kwargs))  # noqa: S603,PLW1510
 
@@ -601,7 +601,7 @@ def run_git_command_with_input(
     for key in ("input", "stdin"):
         if key in kwargs:
             raise ValueError(f"Overriding '{key}' is not allowed in run_git_command_with_input")
-    git_path = get_safe_executable("git")
+    git_path = str(resolve_executable("git", cwd=cwd, env=kwargs.get("env")))
     run_kwargs = _build_run_kwargs("run_git_command_with_input", **kwargs)
     encoding = run_kwargs.pop("encoding") or "utf-8"
     errors = run_kwargs.pop("errors", None) or "strict"

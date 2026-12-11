@@ -4,11 +4,10 @@ Policies are independent assertions supplied by the trusted acquisition owner.
 Neither a self-authored policy nor this integrity receipt authenticates a run.
 """
 
-import json
 import tempfile
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -36,7 +35,7 @@ from research_repo_tools.release_assets import ReleaseTarget, _repository, _sha,
 from research_repo_tools.release_discovery import require_first_release_history
 from research_repo_tools.release_evidence import EvidencePolicy, verify_release_evidence
 from research_repo_tools.scheduled_runs import ScheduledRun, validate_scheduled_policy
-from research_repo_tools.source_exports import capture_source, validate_source_record
+from research_repo_tools.source_exports import _parse_source_document, _SourceRecord, capture_source, parse_source_record
 from research_repo_tools.suite_measurement import SuiteMeasurementPlan, parse_suite_plan
 from research_repo_tools.suite_runs import SuiteRun, _source, parse_suite_run, validate_suite_policy
 
@@ -79,6 +78,7 @@ class CandidatePolicy:
     report: str | None = None
     first_release: bool = False
     series_history: SeriesHistory | None = None
+    _source_record: _SourceRecord = field(init=False, repr=False, compare=False)
 
     @property
     def current_only(self) -> bool:
@@ -109,12 +109,17 @@ class CandidatePolicy:
         if not self.current_only and schedule is None:
             raise ValueError("paired candidate reuse requires schema-6 measurement")
         receipt = dict(self.candidate.context).get("source-export", "")
-        validate_source_record(receipt, self.candidate.revision)
+        record = parse_source_record(receipt, self.candidate.revision)
+        if record.sha256 != self.candidate.source_sha256 or dict(self.candidate.context).get("mode") != (
+            "working-tree" if record.mode == "working-tree" else "tag"
+        ):
+            raise ValueError("candidate source identity or mode differs from its export receipt")
+        object.__setattr__(self, "_source_record", record)
         if self.report is not None:
             from research_repo_tools.source_exports import _names
 
             _names(None, (self.report,))
-            if self.report not in {name for name, _, _ in json.loads(receipt)["files"]}:
+            if self.report not in {name for name, _, _ in record.files}:
                 raise ValueError("candidate report configuration must be captured before acquisition")
         if dict(self.candidate.context).get("release") != self.tag:
             raise ValueError("candidate label differs from final version")
@@ -263,15 +268,12 @@ def _eligible(evidence: Evidence, policy: CandidatePolicy) -> ScheduledRun | Sui
     return run
 
 
-def _binding(policy: CandidatePolicy, final: str, publication: _PublicationReceipt | None = None) -> dict[str, Any]:
+def _binding(policy: CandidatePolicy, finished: _SourceRecord, publication: _PublicationReceipt | None = None) -> dict[str, Any]:
     """Compare the acquisition and final trees, allowing only the report changes authorized by the policy and receipt."""
-    validate_source_record(final, _final_commit(policy))
-    original = json.loads(dict(policy.candidate.context)["source-export"])
-    finished = json.loads(final)
-    if finished["mode"] != "revision" or finished["dirty"]:
+    if finished.revision != _final_commit(policy) or finished.mode != "revision":
         raise ValueError("final binding requires an independently captured commit tree")
-    before = {name: (digest, bool(mode & 0o111)) for name, digest, mode in original["files"]}
-    after = {name: (digest, bool(mode & 0o111)) for name, digest, mode in finished["files"]}
+    before = policy._source_record.git_files()
+    after = finished.git_files()
     outputs = set(policy.measurement.outputs)
     if policy.report is not None:
         if publication is None:
@@ -308,8 +310,8 @@ def _binding(policy: CandidatePolicy, final: str, publication: _PublicationRecei
     if set(changed) - outputs:
         raise ValueError(f"performance-relevant or undeclared final-tree differences: {sorted(set(changed) - outputs)}")
     return {
-        "candidate": original,
-        "final": finished,
+        "candidate": policy._source_record.document(),
+        "final": finished.document(),
         "outputs": sorted(outputs),
         "changed": changed,
         "mode_policy": "git-executable-bit",
@@ -320,7 +322,8 @@ def _binding(policy: CandidatePolicy, final: str, publication: _PublicationRecei
 def _contents(evidence: Evidence, policy: CandidatePolicy, binding: dict[str, Any]) -> dict[str, bytes]:
     run = _eligible(evidence, policy)
     publication = _parse_publication(deterministic_json(binding["publication"]), policy) if "publication" in binding else None
-    if binding != _binding(policy, json.dumps(binding.get("final")), publication):
+    expected = _binding(policy, _parse_source_document(binding.get("final"), _final_commit(policy)), publication)
+    if deterministic_json(binding) != deterministic_json(expected):
         raise ValueError("candidate binding differs")
     payload, manifest = serialize_evidence(evidence)
     files = {"evidence/run.json": payload, "evidence/evidence.json": manifest}
@@ -581,7 +584,7 @@ def _candidate_source_binding(
     working = capture_source(root, "HEAD", working_tree=True)
     if working.revision != commit or working.dirty:
         raise ValueError("candidate binding requires the selected clean HEAD")
-    binding = _binding(policy, final.provenance(), publication)
+    binding = _binding(policy, final._record(), publication)
 
     def recheck() -> None:
         final.verify()

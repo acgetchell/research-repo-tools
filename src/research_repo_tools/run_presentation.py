@@ -6,11 +6,24 @@ import io
 import math
 from dataclasses import dataclass
 from decimal import Decimal
+from fractions import Fraction
 from typing import Literal
 
 from research_repo_tools.complete_runs import CompleteRun, ratio_incompatibilities, run_identity, validate_run_evidence
-from research_repo_tools.criterion import Comparison, ComparisonSet, Estimate, Sample, Statistic, Unit, _format_estimate, _markdown_text, _statistic, _unit
-from research_repo_tools.evidence import Evidence, _string
+from research_repo_tools.criterion import (
+    Comparison,
+    ComparisonSet,
+    Estimate,
+    Sample,
+    Statistic,
+    Unit,
+    _format_estimate,
+    _markdown_text,
+    _number_labels,
+    _statistic,
+    _unit,
+)
+from research_repo_tools.evidence import Evidence, _string, _string_pairs
 from research_repo_tools.publication import TableLayout, _render_ratio_svg
 from research_repo_tools.suite_runs import SuiteRun, comparison_for_run
 
@@ -32,16 +45,16 @@ def _unique(values: tuple[str, ...], context: str) -> None:
         raise ValueError(f"{context} must be nonempty and unique")
 
 
-def _coordinate(value: object) -> float:
+def _coordinate(value: object) -> int | float:
     if isinstance(value, bool) or not isinstance(value, int | float):
         raise ValueError("coordinate must be a finite number")
     try:
-        result = float(value)
+        finite = math.isfinite(value)
     except OverflowError as error:
         raise ValueError("coordinate must be a finite number") from error
-    if not math.isfinite(result):
+    if not finite:
         raise ValueError("coordinate must be a finite number")
-    return result
+    return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,13 +63,13 @@ class RunRow:
 
     key: str
     label: str
-    coordinate: float | None = None
+    coordinate: int | float | None = None
 
     def __post_init__(self) -> None:
         _string(self.key, "row key")
         _string(self.label, "row label")
         if self.coordinate is not None:
-            object.__setattr__(self, "coordinate", _coordinate(self.coordinate))
+            _coordinate(self.coordinate)
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,7 +87,7 @@ class SeriesSelection:
     def __post_init__(self) -> None:
         _string(self.name, "series name")
         _string(self.label, "series label")
-        rows = tuple((_string(key, "row key"), _string(full_id, "benchmark")) for key, full_id in self.rows)
+        rows = _string_pairs(self.rows, "row key", "benchmark")
         _unique(tuple(key for key, _ in rows), "series row keys")
         _unique(tuple(full_id for _, full_id in rows), "series benchmark mappings")
         object.__setattr__(self, "rows", rows)
@@ -112,7 +125,7 @@ class RunLayout:
             mapped = set(dict(item.rows))
             if mapped - keys or (self.missing == "error" and mapped != keys):
                 raise ValueError("series mappings must select declared rows; missing rows require unavailable policy")
-        pairs = tuple((_string(a, "numerator"), _string(b, "denominator")) for a, b in self.comparisons)
+        pairs = _string_pairs(self.comparisons, "numerator", "denominator")
         names = {item.name for item in series}
         if len(set(pairs)) != len(pairs) or any(a == b or {a, b} - names for a, b in pairs):
             raise ValueError("comparisons require unique pairs of distinct selected series")
@@ -375,34 +388,29 @@ def _axis(values: list[float], scale: str):
     if scale == "log" and any(value <= 0 for value in values):
         raise ValueError("log axes require positive coordinates and timing bounds")
     low, high = min(values), max(values)
-    span = high - low
+    # Subtract before converting to binary64. Adjacent integer counts can
+    # exceed its precision, and opposite-sign float endpoints can overflow.
+    origin = Fraction(low)
+    span = Fraction(high) - origin
     # A relative logarithm retains nearby values whose rounded logarithms
     # would be identical. Wide domains use log differences to avoid overflow.
     narrow_log = scale == "log" and span <= low
     log_low = log_span = 0.0
     if scale == "log":
         log_low = math.log(low)
-        log_span = math.log1p(span / low) if narrow_log else math.log(high) - log_low
+        log_span = math.log1p(float(span / origin)) if narrow_log else math.log(high) - log_low
 
     def position(value: float) -> float:
         if low == high:
             return 0.5
-        if scale == "log":
-            return (math.log1p((value - low) / low) if narrow_log else math.log(value) - log_low) / log_span
-        if math.isfinite(span):
-            return (value - low) / span
-        # Only opposite-sign extreme endpoints can overflow their span.
-        # Scale before subtracting to bound this wide-domain interpolation.
-        return (value / 2 - low / 2) / (high / 2 - low / 2)
+        if scale == "log" and not narrow_log:
+            return (math.log(value) - log_low) / log_span
+        offset = Fraction(value) - origin
+        if narrow_log:
+            return math.log1p(float(offset / origin)) / log_span
+        return float(offset / span)
 
     return position
-
-
-def _axis_labels(values: list[float]) -> dict[float, str]:
-    labels = {value: f"{value:.6g}" for value in values}
-    if len(set(labels.values())) != len(labels):
-        return {value: repr(value) for value in labels}
-    return labels
 
 
 def render_coordinate_svg(evidence: Evidence, layout: RunLayout, plot: CoordinatePlot) -> bytes:
@@ -437,10 +445,10 @@ def render_coordinate_svg(evidence: Evidence, layout: RunLayout, plot: Coordinat
         f'<text x="490" y="475" text-anchor="middle">{_xml(plot.x_label)} ({plot.x_scale})</text>',
         f'<text transform="translate(18 240) rotate(-90)" text-anchor="middle">{_xml(plot.y_label)} ({layout.unit}, {plot.y_scale})</text>',
     ]
-    for value, label in sorted(_axis_labels(xs).items()):
+    for value, label in sorted(_number_labels(xs).items()):
         px = 80 + 820 * x(value)
         lines.append(f'<text x="{px:.6f}" y="444" text-anchor="middle">{label}</text>')
-    for value, label in sorted(_axis_labels([min(ys), max(ys)]).items()):
+    for value, label in sorted(_number_labels([min(ys), max(ys)]).items()):
         py = 420 - 360 * y(value)
         lines.extend([f'<path d="M 80 {py:.6f} H 900" stroke="#dddddd"/>', f'<text x="72" y="{py:.6f}" text-anchor="end">{label}</text>'])
     colors = ("#267394", "#9c4420", "#527a28", "#7955a1", "#a52d62")

@@ -9,7 +9,8 @@ import os
 import subprocess
 import sys
 import tomllib
-from collections.abc import Sequence
+from collections import ChainMap
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import assert_never
@@ -151,10 +152,11 @@ def check(settings: Config, paths: Sequence[str], *, output_format: str = "plain
     if actual != required:
         raise ValueError(f"zizmor version does not match declared {required}; run just setup")
     args = ["--strict-collection", "--persona", persona, "--format", output_format, "--no-progress", "--color", "never"]
+    scan_env: Mapping[str, str] = environment
     match authentication:
         case _Authenticated(token, source):
             secrets.append(token)
-            environment["ZIZMOR_GITHUB_TOKEN"] = token
+            scan_env = ChainMap({"ZIZMOR_GITHUB_TOKEN": token}, environment)
             args.extend(["--gh-hostname", environment.get("GH_HOST", "github.com")])
             print(f"zizmor: online audits enabled using {source}; version {required}; persona {persona}", file=sys.stderr)
         case _Unauthenticated(reason):
@@ -163,7 +165,7 @@ def check(settings: Config, paths: Sequence[str], *, output_format: str = "plain
         case _:
             assert_never(authentication)
     try:
-        result = run_command_bytes(scanner, [*args, "--", *inputs], cwd=settings.root, env=environment, input=b"", timeout=settings.zizmor.timeout, check=False)
+        result = run_command_bytes(scanner, [*args, "--", *inputs], cwd=settings.root, env=scan_env, input=b"", timeout=settings.zizmor.timeout, check=False)
     except subprocess.TimeoutExpired:
         raise RuntimeError(f"zizmor timed out after {settings.zizmor.timeout} seconds; captured output suppressed") from None
     except _FAILURES:

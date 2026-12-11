@@ -1,8 +1,9 @@
 """Check declared Actions pins for consistency without network access or writes."""
 
+from collections.abc import Iterable
 from pathlib import Path
 
-from research_repo_tools.action_policy import TAG, load_policy
+from research_repo_tools.action_policy import TAG, ActionPolicy, load_policy
 from research_repo_tools.workflow_uses import SHA, Use, references, version_comment, workflow_paths
 
 
@@ -13,16 +14,22 @@ def check(root: Path, policy: Path, inputs: list[str]) -> int:
         raise ValueError(f"{policy}: actions check requires a nonempty consistency.actions list")
     scope = ", ".join(str(root / value) for value in inputs)
     selected = set(declaration.consistency)
-    present: set[str] = set()
-    pins: dict[str, tuple[str, str, Use]] = {}
-    diagnostics: list[str] = []
     # An empty directory still needs an identity-and-scope diagnostic.
     try:
         paths = workflow_paths(root, inputs)
     except ValueError as error:
         raise ValueError(f"{error}; checking {', '.join(sorted(selected))} in configured scope: {scope}") from error
-    for path in paths:
-        text = path.read_bytes().decode("utf-8-sig")
+    validate_pins(policy, declaration, selected, scope, ((path, path.read_bytes().decode("utf-8-sig")) for path in paths))
+    print(f"Actions pin consistency passed: {len(selected)} identities in {len(paths)} files; offline, no files changed.")
+    return 0
+
+
+def validate_pins(policy: Path, declaration: ActionPolicy, selected: set[str], scope: str, documents: Iterable[tuple[Path, str]]) -> None:
+    """Check selected pins against a policy and the supplied on-disk or prospective YAML."""
+    present: set[str] = set()
+    pins: dict[str, tuple[str, str, Use]] = {}
+    diagnostics: list[str] = []
+    for path, text in documents:
         try:
             uses = references(path, text)
         except ValueError as error:
@@ -59,5 +66,3 @@ def check(root: Path, policy: Path, inputs: list[str]) -> int:
         diagnostics.append(f"{policy}: declared identity {action!r} is absent from configured scope: {scope}")
     if diagnostics:
         raise ValueError("\n".join(diagnostics))
-    print(f"Actions pin consistency passed: {len(selected)} identities in {len(paths)} files; offline, no files changed.")
-    return 0

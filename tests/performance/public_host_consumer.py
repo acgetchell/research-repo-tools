@@ -71,6 +71,11 @@ def test_duplicate_tool_names_reject_mixed_unknown_and_known_versions():
         HostMetadata(None, None, None, None, None, None, (("cargo", None), ("cargo", "1.98")))
 
 
+def test_tool_inventory_rejects_a_string_in_place_of_a_name_version_pair():
+    with pytest.raises(ValueError, match="key/value pairs"):
+        HostMetadata(None, None, None, None, None, None, ("ab",))  # ty: ignore[invalid-argument-type]
+
+
 def test_windows_host_uses_native_os_version_and_host_architecture(tmp_path):
     windows_sys = SimpleNamespace(platform="win32", getwindowsversion=lambda: SimpleNamespace(platform_version=(10, 0, 26100)))
     with (

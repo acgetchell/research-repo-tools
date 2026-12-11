@@ -4,6 +4,15 @@ The public commands always operate on root-level `CHANGELOG.md`. Completed
 minor series go to `docs/archives/changelog/MAJOR.MINOR.md`. There is no
 repository-specific implementation or filename setting.
 
+## First use in a consumer
+
+Start with the [README example](../README.md#generate-a-changelog). The packaged
+generator uses git-cliff and a local Git history. Its default template requires
+`owner` and `repository` under `[tool.research-repo-tools.changelog]` in
+`pyproject.toml`. For a separate configuration file passed with `--config`,
+use `[changelog]`. A project supplying its own `cliff-config` controls its links
+in that file. Use `just changelog-preview` to inspect the result before writing.
+
 ## Commands
 
 The maintainer justfile and packaged consumer template expose the same changelog

@@ -65,7 +65,8 @@ else:
     out.mkdir(parents=True)
     sample = {"iters": [2] * count, "times": [190] * (count // 2) + [210] * (count - count // 2) if unstable else [2 * cost] * count}
     if Path("samples.json").is_file():
-        sample = json.loads(Path("samples.json").read_bytes())[case]
+        sample = json.loads(Path("samples.json").read_bytes())[case][mode]
+        cost = sample.pop("median")
     for name, data in {
         "benchmark": {"full_id": case},
         "sample": sample,
@@ -268,6 +269,12 @@ class TestCalibration:
         record = json.loads(original)
         record["unit"]["observations"][0]["elapsed_ns"] = 0
         reject_record(record, "invalid calibration wall time")
+        record = json.loads(original)
+        case = record["unit"]["observations"][0]["sample"]["cases"][0]
+        sample = json.loads(base64.b64decode(case["sample"]))
+        sample["times"] = [2 * t for t in sample["times"]]
+        case["sample"] = base64.b64encode(deterministic_json(sample)).decode("ascii")
+        reject_record(record, "median differs from raw sample")
         for timestamp in (None, "not-a-time", "2026-01-01T00:00:00-05:00"):
             record = json.loads(original)
             observation = record["unit"]["observations"][0]
@@ -698,6 +705,14 @@ worker.wait()
         self.plan.update({"max-false-alarm": 0.7, "min-detection": 0.3})
         study = parse(tomli_w.dumps(self.plan).encode())
         assert isinstance(study, Study)
+        windows = dict(study.settings.protocols)
+        immutable = replace(study.settings, protocols=windows)
+        windows.clear()
+        assert immutable.protocols == study.settings.protocols
+        with pytest.raises(ValueError, match="longer measurement"):
+            replace(immutable, reference=immutable.protocols["short"])
+        with pytest.raises(ValueError, match="reference tolerance"):
+            replace(immutable, tolerance=immutable.target)
         rows = [
             Result(session, pair.protocol, pair.case.family, pair.case.id, pair.kind, 1.05 if pair.kind == "slowdown" else 1.0, 0.0, 3)
             for session in study.settings.sessions
@@ -730,6 +745,47 @@ worker.wait()
         for estimate in tiny_threshold:
             assert estimate["rates"]["control"]["count"] == 0
 
+        # For zero alarms, Wilson's upper endpoint solves n * u / (1 - u) = z².
+        # Recover the requested normal tail independently via the Gaussian integral.
+        for confidence in (2**-52 * 1.25, 0.95, 1 - 3 * 2**-53):
+            with subtests.test(confidence=confidence):
+                estimates = report(replace(study, settings=replace(study.settings, confidence=confidence)), rows, list(study.settings.sessions))["estimates"]
+                assert isinstance(estimates, list)
+                for estimate in estimates:
+                    upper = estimate["rates"]["control"]["upper"]
+                    z = math.sqrt(study.settings.trials * upper / (1 - upper))
+                    if confidence < 0.5:
+                        assert math.erf(z / math.sqrt(2)) == pytest.approx(confidence, rel=1e-12, abs=0)
+                    else:
+                        assert math.erfc(z / math.sqrt(2)) == pytest.approx(1 - confidence, rel=1e-12, abs=0)
+
+    def test_stale_median_cannot_qualify_identical_raw_arms(self):
+        self.plan["cases"] = self.plan["cases"][:1]
+        self.plan["inputs"].append("samples.json")
+        self.plan["sample-size"] = 11
+        # The odd sample has exactly one central observation at 100 ns/iteration.
+        iters = list(range(1, 12))
+        costs = [99, 101] * 5 + [100]
+        sample = {"iters": iters, "times": [t * n for t, n in zip(costs, iters, strict=True)]}
+        arms = {"base": sample | {"median": 100}, "slow": sample | {"median": 105}}
+        (self.root / "samples.json").write_bytes(json.dumps({"solver/a": arms}).encode())
+        self.declare()
+        self.study("--session", "reference-1", error="solver/a: Criterion median differs from raw sample")
+        assert self.study("--report")["completed_sessions"] == []
+
+    def test_equivalent_even_median_rounding_gives_identical_arm_timings(self):
+        self.plan["cases"] = self.plan["cases"][:1]
+        self.plan["inputs"].append("samples.json")
+        self.plan["sample-size"] = 12
+        # Interpolating 0.2 + (1.0 - 0.2) * 0.5 rounds one ULP above
+        # the correctly rounded average of the same two binary64 inputs.
+        sample = {"iters": [1] * 12, "times": [0.2, 1.0] * 6}
+        arms = {"base": sample | {"median": 0.6}, "slow": sample | {"median": 0.6000000000000001}}
+        (self.root / "samples.json").write_bytes(json.dumps({"solver/a": arms}).encode())
+        self.declare()
+        (pair,) = self.study("--session", "reference-1")["pairs"]
+        assert (pair["ratio"], pair["drift"]) == (1.0, 0.0)
+
     def test_drift_uses_relative_change_between_medians_of_raw_halves(self):
         self.plan["sample-size"] = 12
         self.plan["max-drift"] = 0.05
@@ -740,10 +796,19 @@ worker.wait()
             "solver/b": [100] * 6 + [95] * 6,
             "solver/c": [1e308, 1.2e308] * 3 + [1.2e308, 1e308] * 3,
         }
-        (self.root / "samples.json").write_bytes(json.dumps({case: {"iters": [1] * 12, "times": times} for case, times in samples.items()}).encode())
+        medians = {"solver/a": 102.5, "solver/b": 97.5, "solver/c": 1.1e308}
+        observations = {}
+        for case, costs in samples.items():
+            iters = [1] * 12 if case == "solver/c" else list(range(1, 13))
+            observations[case] = {
+                mode: {"iters": iters, "times": [cost * factor * n for cost, n in zip(costs, iters, strict=True)], "median": medians[case] * factor}
+                for mode, factor in (("base", 1), ("slow", 1.05))
+            }
+        (self.root / "samples.json").write_bytes(json.dumps(observations).encode())
         self.declare()
         first = self.study("--session", "reference-1")
         assert {row["case"]: row["drift"] for row in first["pairs"]} == {"solver/a": 0.05, "solver/b": 0.05, "solver/c": 0.0}
+        assert all(row["ratio"] == pytest.approx(1.05, rel=5e-16, abs=0) for row in first["pairs"])
         assert self.study("--resume", "--session", "reference-2")["reference_verified"]
 
     def test_result_and_reference_controls(self):

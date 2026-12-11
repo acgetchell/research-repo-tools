@@ -6,7 +6,7 @@ import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from research_repo_tools.process import run_command
+from research_repo_tools.process import ExecutableNotFoundError, resolve_executable, run_command
 
 __all__ = ["discover_environment"]
 
@@ -22,7 +22,7 @@ def discover_environment(
     or ABI compatibility. Consumers own libraries, SDKs, versions and permissions.
     """
     env = dict(os.environ if environment is None else environment)
-    system = system or platform.system()
+    system = platform.system() if system is None else system
     if system not in {"Linux", "Darwin", "Windows"}:
         raise ValueError(f"unsupported Tectonic native platform: {system}")
     if system == "Windows":
@@ -46,11 +46,14 @@ def discover_environment(
                 for package in ("fontconfig", "freetype", "graphite2", "icu4c*", "libpng"):
                     candidates.extend(path / "lib/pkgconfig" for path in (prefix / "opt").glob(package))
             # These probes only read installation/SDK locations.
-            import shutil
-
-            if shutil.which("brew", path=env.get("PATH")) is not None and shutil.which("xcrun", path=env.get("PATH")) is not None:
-                repository = run_command("brew", ["--repository"], env=env, timeout=30).stdout.strip()
-                sdk = run_command("xcrun", ["--sdk", "macosx", "--show-sdk-version"], env=env, timeout=30).stdout.strip()
+            try:
+                brew = resolve_executable("brew", env=env)
+                xcrun = resolve_executable("xcrun", env=env)
+            except ExecutableNotFoundError:
+                pass
+            else:
+                repository = run_command(brew, ["--repository"], env=env, timeout=30).stdout.strip()
+                sdk = run_command(xcrun, ["--sdk", "macosx", "--show-sdk-version"], env=env, timeout=30).stdout.strip()
                 if not repository or re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", sdk) is None:
                     raise ValueError("malformed Homebrew repository or macOS SDK discovery output")
                 candidates.append(Path(repository) / "Library/Homebrew/os/mac/pkgconfig" / sdk.split(".")[0])

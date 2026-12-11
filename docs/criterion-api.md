@@ -53,14 +53,14 @@ aliases before execution; failed discovery never replaces existing evidence.
 
 ## Common-harness phases
 
-`common_measurement.DiscoveryPolicy(discovery, sample_count=100,
-statistics=("mean", "median"), confidence_level=0.95, unit="ns", *, sample_counts=())` carries validated
+`common_measurement.DiscoveryPolicy(discovery, *, sampling=UniformCount(100),
+statistics=("mean", "median"), confidence_level=0.95, unit="ns")` carries validated
 sample requirements without inventing expected IDs. `MeasurementPhase.policy`
 accepts either this policy or `CompletePolicy`. A schema-2/3 phase requires exactly
 one of `expected` or `discovery`; the latter uses the same table as standalone
 discovery, omitting `schema`. Statistical settings remain at measurement top level.
 Schema 3 also accepts an exhaustive phase `sample-counts` map. In the public API,
-pass full-ID/count pairs as `sample_counts`, or pass `sampling=PerCaseCounts(pairs)`.
+pass full-ID/count pairs as `sampling=PerCaseCounts(pairs)`.
 Assignments are validated immediately; exact discovered inventory coverage is
 checked before either gate or timing. The resolved policy is retained alongside
 the discovery inventory in v2 evidence. See [complete sampling](complete-run-api.md#complete-criterion-data)

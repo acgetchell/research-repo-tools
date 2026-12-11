@@ -21,7 +21,8 @@ from packaging.version import Version
 from research_repo_tools import cli, config, dependencies, python_updates
 from research_repo_tools.changelog import template
 from research_repo_tools.process import run_command_live
-from tests.fixture_environment import justfile_with_uv_launcher
+from research_repo_tools.toml_source import string_literal
+from tests.fixture_environment import justfile_with_uv_launcher, uv_environment
 from tests.fixtures.wheels import fixture_wheel
 
 
@@ -47,17 +48,16 @@ class TestPythonUpdates:
     def prepare_class(cls, request):
         # CI may run the suite on system Python even when setup-uv has selected
         # a managed installation directory. Establish the offline prerequisite.
-        cls.interpreter_environment = {
-            key: value for key, value in os.environ.items() if (not key.startswith("UV_") or key == "UV_PYTHON_INSTALL_DIR") and key != "VIRTUAL_ENV"
-        }
+        temporary = tempfile.TemporaryDirectory(prefix="update managed Python ")
+        request.addfinalizer(temporary.cleanup)
+        work = Path(temporary.name).resolve()
+        cls.interpreter_environment = uv_environment(work / "uv-cache")
         # Distinct patch releases allow the nested-launch probe to identify both interpreters.
         versions = ("3.15.1", "3.15.0")
         find = ["uv", "python", "find", "--no-config", "--no-project", "--system", "--managed-python", "--offline"]
         found = [subprocess.run([*find, v], env=cls.interpreter_environment, capture_output=True, text=True, timeout=30) for v in versions]
         if any(result.returncode for result in found):
-            temporary = tempfile.TemporaryDirectory(prefix="update managed Python ")
-            request.addfinalizer(temporary.cleanup)
-            cls.interpreter_environment["UV_PYTHON_INSTALL_DIR"] = str(Path(temporary.name).resolve() / "python")
+            cls.interpreter_environment["UV_PYTHON_INSTALL_DIR"] = str(work / "python")
             subprocess.run(
                 ["uv", "python", "install", "--no-config", "--no-bin", "--no-registry", *versions],
                 env=cls.interpreter_environment,
@@ -420,7 +420,7 @@ class TestPythonUpdates:
         wheel(self.wheels, "fixed-tool", "2.0")
         wheel(self.wheels, "fixture-tool", "2.0")
         source = self.manifest.read_text(encoding="utf-8").replace("dev=[", 'dev=["fixed-tool==1.0",')
-        source += "[tool.uv.sources]\nfixed-tool={path=" + json.dumps(str(artifact)) + "}\n"
+        source += "[tool.uv.sources]\nfixed-tool={path=" + string_literal(str(artifact)) + "}\n"
         self.manifest.write_text(source, encoding="utf-8", newline="\n")
         assert self.preview() == [dependencies.DevPin("fixture-tool", "2.0")]
         assert dependencies.update_dev_pins(self.manifest, env=self.env) == {"fixture-tool": ("1.0", "2.0")}

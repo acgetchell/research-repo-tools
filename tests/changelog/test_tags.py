@@ -18,7 +18,7 @@ def test_noncanonical_tags_fail(tag):
 
 @pytest.mark.parametrize("path", ["owner/../repo", "owner/repo/extra", "owner/", "owner/repo?query", "owner/repo\n"])
 def test_invalid_repository_components_fail(path):
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="exactly one GitHub owner and repository"):
         _github_repo_url(path)
 
 

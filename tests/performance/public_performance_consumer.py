@@ -151,6 +151,13 @@ class TestPerformanceConsumer:
         assert "| added | added |" in rendered
         assert "| gone | missing |" in rendered
 
+    def test_report_preserves_distinct_timing_bounds(self) -> None:
+        low = math.nextafter(1.0, 0.0)
+        high = math.nextafter(1.0, 2.0)
+        sample = Sample((("case", Estimate(1.0, ConfidenceInterval(low, high, 0.95))),))
+        table = render_comparison(compare_samples(sample, sample))
+        assert "1.0 ns [0.9999999999999999, 1.0000000000000002] (0.95 confidence)" in table
+
     def test_exact_byte_envelope_and_promotion(self) -> None:
         # Consumer schemas remain opaque, including legacy CSV and CRLF.
         payload = b"benchmark,point_ns\r\nstep,100\r\n"

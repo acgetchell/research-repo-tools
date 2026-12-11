@@ -253,7 +253,7 @@ def parse_source(value: object) -> Source:
 class SourceProvider(Protocol):
     """Read bounded exact-URL bytes; raise on absence, redirect or lookup failure."""
 
-    def read(self, url: str) -> bytes:
+    def read(self, url: str, /) -> bytes:
         """Return the bytes for the requested source URL."""
         ...
 
@@ -483,7 +483,7 @@ def verify_source(source: Source, *, provider: SourceProvider | None = None, rel
                     raise ValueError("Git tree contains duplicate paths")
                 seen.add(member)
                 if PurePosixPath(member).name == "Cargo.toml":
-                    if entry.get("type") != "blob" or entry.get("mode") not in {"100644", "100755"}:
+                    if entry.get("type") != "blob" or entry.get("mode") not in ("100644", "100755"):
                         raise ValueError("Cargo manifest must be a regular Git blob")
                     manifests.append((member, entry.get("sha")))
             if not manifests or len(manifests) > 100:

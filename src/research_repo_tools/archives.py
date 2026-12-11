@@ -7,16 +7,14 @@ import shutil
 import stat
 import tarfile
 import tempfile
-import urllib.parse
-import urllib.request
 import zipfile
 import zlib
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import IO, override
+from typing import IO
 
 from research_repo_tools._archive_paths import ArchivePaths
-from research_repo_tools._http import closing_http_errors
+from research_repo_tools._http import open_https
 from research_repo_tools.evidence import _digest, verify_sha256
 from research_repo_tools.files import replace_many
 from research_repo_tools.process import _positive_timeout
@@ -56,19 +54,6 @@ class ArchiveLimits:
                 raise ValueError(f"archive limit {name} must be a positive integer")
 
 
-def _https(url: str) -> str:
-    parsed = urllib.parse.urlsplit(url)
-    if parsed.scheme != "https" or parsed.hostname in (None, "") or parsed.username is not None or parsed.password is not None or parsed.fragment:
-        raise ValueError("asset URL must be HTTPS without credentials or a fragment")
-    return url
-
-
-class _HTTPSRedirect(urllib.request.HTTPRedirectHandler):
-    @override
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return super().redirect_request(req, fp, code, msg, headers, _https(newurl))
-
-
 def download_asset(url: str, destination: Path, *, expected_sha256: str, limits: ArchiveLimits = ArchiveLimits(), timeout: float = 60) -> None:
     """Fetch HTTPS bytes with a required independently supplied SHA-256 digest.
 
@@ -76,12 +61,9 @@ def download_asset(url: str, destination: Path, *, expected_sha256: str, limits:
     verified download. No credentials or release discovery are supplied. Timeout
     is a positive finite per-socket timeout, not a total download deadline.
     """
-    _https(url)
     _digest(expected_sha256, "expected digest")
     timeout = _positive_timeout(timeout, "asset timeout")
-    opener = urllib.request.build_opener(_HTTPSRedirect())
-    with closing_http_errors(), opener.open(url, timeout=timeout) as response:
-        _https(response.geturl())
+    with open_https(url, timeout=timeout) as response:
         payload = response.read(limits.archive_bytes + 1)
     if len(payload) > limits.archive_bytes:
         raise ValueError("release asset exceeds the archive byte limit")

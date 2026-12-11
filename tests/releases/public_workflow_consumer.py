@@ -22,10 +22,10 @@ import tomli_w
 from research_repo_tools import cli
 from research_repo_tools.evidence import deterministic_json
 from research_repo_tools.release_assets import ReleaseTarget
-from research_repo_tools.release_evidence import EvidencePolicy, PythonDistributionPolicy, create_evidence_manifest
+from research_repo_tools.release_evidence import CargoArchivePolicy, PythonDistributionPolicy, PythonEvidencePolicy, create_evidence_manifest
 from research_repo_tools.release_receipts import TagPushPolicy
 from research_repo_tools.release_validation import ValidationPolicy
-from tests.fixture_environment import git_environment
+from tests.fixture_environment import cargo_environment, git_environment, uv_environment
 from tests.fixtures.receipts import Provider as ReceiptProvider
 from tests.fixtures.release_evidence import Provider as EvidenceProvider
 from tests.fixtures.release_evidence import interface_policy
@@ -52,6 +52,11 @@ def build_sdist(sdist_directory, config_settings=None):
 
 def command(root, *arguments):
     return subprocess.run(arguments, cwd=root, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", timeout=120).stdout.strip()
+
+
+def workflow_environment(work):
+    """Isolate Git configuration, Cargo home and the uv cache for release workflow subprocesses."""
+    return uv_environment(work / "uv-cache", git_environment(cargo_environment(work / "cargo-home")))
 
 
 def registry_files(files):
@@ -223,20 +228,13 @@ def project(work, *, cargo, tool_files, crate_path="", oversized_dispatch=False,
         steps = tuple(f"Verify the installed distribution and native dependencies in environment {i}" for i in range(10))
         jobs = tuple((f"target-{i}", steps) for i in range(90))
     validation = ValidationPolicy(REPOSITORY, ".github/workflows/ci.yml", "CI", jobs)
-    policy = EvidencePolicy(
-        validation,
-        "sample",
-        "native",
-        "cargo-archive" if cargo else "python-distributions",
-        None if github_only and cargo else ("sign", ("Sign",)),
-        package_kind="cargo" if cargo else "python",
-        path_in_vcs=crate_path,
-        distributions=None
-        if cargo
-        else PythonDistributionPolicy(
+    if cargo:
+        policy = CargoArchivePolicy(validation, "sample", "native", None if github_only else ("sign", ("Sign",)), package_kind="cargo", path_in_vcs=crate_path)
+    else:
+        distributions = PythonDistributionPolicy(
             tuple(name.replace(VERSION, "{version}") for name in (WHEEL, SDIST)), index_url=None if github_only else "https://pypi.org"
-        ),
-    )
+        )
+        policy = PythonEvidencePolicy(validation, "sample", "native", distributions, ("sign", ("Sign",)), path_in_vcs=crate_path)
     interface_policy(directory, policy).rename(directory / "release-evidence.toml")
     draft = TagPushPolicy(REPOSITORY, ".github/workflows/prepare.yml", "Prepare", (("stage", ("Retain",)),))
     (directory / "draft-receipt.toml").write_bytes(
@@ -594,13 +592,7 @@ class MaintainerWorkflowCase:
                     assert b"evidence is missing or expired" in result.stderr
 
     def exercise(self, resources, subtests, work, *, cargo, crate_path="", oversized_dispatch=False, publisher_only_retry=False, github_only=False):
-        environment = {
-            name: value
-            for name, value in git_environment().items()
-            if not name.upper().startswith("UV_INDEX") and name.upper() not in {"UV_DEFAULT_INDEX", "UV_EXTRA_INDEX_URL", "UV_FIND_LINKS", "UV_NO_INDEX"}
-        }
-        environment["UV_CACHE_DIR"] = str(work / "uv-cache")
-        resources.enter_context(patch.dict(os.environ, environment, clear=True))
+        resources.enter_context(patch.dict(os.environ, workflow_environment(work), clear=True))
         tool_files = {TOOL_WHEEL: fixture_wheel(TOOL, VERSION, "py3-none-any"), TOOL_SDIST: b"locked source"} if cargo else {}
         root, native, draft_policy = project(
             work, cargo=cargo, tool_files=tool_files, crate_path=crate_path, oversized_dispatch=oversized_dispatch, github_only=github_only
@@ -1145,13 +1137,12 @@ class TestMaintainerWorkflow(MaintainerWorkflowCase):
             managed = root / "managed installations"
             managed.mkdir()
             env = {
-                **{key: value for key, value in os.environ.items() if not key.startswith("UV_")},
+                **uv_environment(root / "cache"),
                 "PATH": os.pathsep.join((str(system_bin), os.environ["PATH"])),
                 "UV_PYTHON_DOWNLOADS": "never",
                 "UV_PYTHON_INSTALL_DIR": str(managed),
                 "UV_NO_INDEX": "1",
                 "UV_FIND_LINKS": root.as_uri(),
-                "UV_CACHE_DIR": str(root / "cache"),
             }
             for document, expected in (
                 ('[tool.uv]\nrequired-version="==0.0.1"', 37),
@@ -1176,13 +1167,15 @@ class TestMaintainerWorkflow(MaintainerWorkflowCase):
                     assert b"release-run requires" in result.stderr
                     assert not (root / "received.json").exists()
 
-    def test_staging_controller_resumes_the_original_journal_across_processes(self, resources, subtests):
+    def test_staging_controller_resumes_the_original_journal_across_processes(self, subtests):
         from research_repo_tools.changelog import template
 
-        env = {k: v for k, v in git_environment().items() if not k.startswith("UV_") or k == "UV_PYTHON_INSTALL_DIR"}
-        resources.enter_context(patch.dict(os.environ, env, clear=True))
         for legacy in (False, True):
-            with subtests.test(legacy=legacy), tempfile.TemporaryDirectory(prefix="staging controller ") as directory:
+            with (
+                subtests.test(legacy=legacy),
+                tempfile.TemporaryDirectory(prefix="staging controller ") as directory,
+                patch.dict(os.environ, workflow_environment(Path(directory).resolve()), clear=True),
+            ):
                 work = Path(directory).resolve()
                 wheel = fixture_wheel(TOOL, VERSION, "py3-none-any")
                 (work / TOOL_WHEEL).write_bytes(wheel)
@@ -1213,7 +1206,6 @@ class TestMaintainerWorkflow(MaintainerWorkflowCase):
                     result = subprocess.run(
                         ["just", "--justfile", str(selected), *options, "release-stage"],
                         cwd=launcher,
-                        env=env,
                         capture_output=True,
                         encoding="utf-8",
                         errors="replace",

@@ -14,11 +14,11 @@ import tarfile
 import tempfile
 import tomllib
 import zlib
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Mapping, MutableMapping
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal, assert_never
+from typing import Any, ClassVar, Literal, assert_never
 
 from research_repo_tools._archive_paths import ArchivePaths
 from research_repo_tools.evidence import deterministic_json
@@ -41,7 +41,16 @@ from research_repo_tools.release_validation import (
     verify_distributions,
 )
 
-__all__ = ["EvidencePolicy", "PythonDistributionPolicy", "create_evidence_manifest", "verify_cargo_archive", "verify_release_evidence"]
+__all__ = [
+    "CargoArchivePolicy",
+    "EvidencePolicy",
+    "PythonDistributionPolicy",
+    "PythonEvidencePolicy",
+    "SignedSourcePolicy",
+    "create_evidence_manifest",
+    "verify_cargo_archive",
+    "verify_release_evidence",
+]
 
 MANIFEST = "validation.json"
 BUNDLE = "validation.sigstore.json"
@@ -124,52 +133,82 @@ class PythonDistributionPolicy:
         return distribution_names(f"v{version}", package=package, filenames=tuple(name.replace("{version}", version) for name in self.files))
 
 
+type _SigningJob = tuple[str, tuple[str, ...]]
+
+
 @dataclass(frozen=True, slots=True)
-class EvidencePolicy:
-    """Consumer-owned gates and artifact/signature policy, captured in each record.
-
-    Artifact names are PREFIX-RUN_ID-ATTEMPT. Signed source evidence requires a
-    separate signing job; its successful steps are checked only when consuming
-    the completed run. Cargo and Python gates must describe the retained artifacts.
-    """
-
+class _EvidencePolicy:
     validation: ValidationPolicy
     package: str
     artifact_prefix: str
-    guarantee: Literal["signed-source", "cargo-archive", "python-distributions"]
-    signing_job: tuple[str, tuple[str, ...]] | None = None
-    path_in_vcs: str = ""
-    package_kind: Literal["auto", "cargo", "python"] = "auto"
-    distributions: PythonDistributionPolicy | None = None
+    path_in_vcs: str = field(default="", kw_only=True)
 
-    def __post_init__(self) -> None:
+    def _validate(self, package_kind: str, signing_job: _SigningJob | None) -> None:
         if not isinstance(self.validation, ValidationPolicy):
             raise TypeError("validation must be a ValidationPolicy")
-        if self.package_kind not in ("auto", "cargo", "python"):
-            raise ValueError("package kind must be auto, cargo or python")
-        if self.package_kind == "python":
+        if package_kind == "python":
             distribution_names("v0.0.0", package=self.package)
         else:
             _package(self.package)
         _relative(self.path_in_vcs)
         if not isinstance(self.artifact_prefix, str) or re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", self.artifact_prefix) is None:
             raise ValueError("artifact prefix must contain portable letters, digits, hyphens or underscores")
-        if self.guarantee not in ("signed-source", "cargo-archive", "python-distributions"):
-            raise ValueError("unknown release evidence guarantee")
-        if self.guarantee == "python-distributions":
-            if self.package_kind != "python" or not isinstance(self.distributions, PythonDistributionPolicy):
-                raise ValueError("Python distribution evidence requires explicit python package kind and distribution policy")
-            self.distributions.filenames(self.package, "0.0.0")
-        elif self.distributions is not None or (self.guarantee == "cargo-archive" and self.package_kind == "python"):
-            raise ValueError("distribution policy/package kind differs from evidence guarantee")
-        if self.guarantee == "signed-source" and self.signing_job is None:
-            raise ValueError("signed source validation requires a signing job")
-        if self.signing_job is not None:
-            name, steps = self.signing_job
-            object.__setattr__(self, "signing_job", (name, tuple(steps)))
-            replace(self.validation, required_steps=(self.signing_job,), runner_labels=())
-            if name in dict(self.validation.required_steps):
+        if signing_job is not None:
+            checked = replace(self.validation, required_steps=(signing_job,), runner_labels=()).required_steps[0]
+            if checked[0] in dict(self.validation.required_steps):
                 raise ValueError("signing job must be separate from the jobs it attests")
+            object.__setattr__(self, "signing_job", checked)
+
+
+@dataclass(frozen=True, slots=True)
+class SignedSourcePolicy(_EvidencePolicy):
+    """Require a separate signing job for source evidence."""
+
+    signing_job: _SigningJob
+    package_kind: Literal["auto", "cargo", "python"] = "auto"
+    guarantee: ClassVar[Literal["signed-source"]] = "signed-source"
+    distributions: ClassVar[None] = None
+
+    def __post_init__(self) -> None:
+        if self.signing_job is None:
+            raise ValueError("signed source validation requires a signing job")
+        if self.package_kind not in ("auto", "cargo", "python"):
+            raise ValueError("package kind must be auto, cargo or python")
+        self._validate(self.package_kind, self.signing_job)
+
+
+@dataclass(frozen=True, slots=True)
+class CargoArchivePolicy(_EvidencePolicy):
+    """Require a retained Cargo archive and its tool identities."""
+
+    signing_job: _SigningJob | None = None
+    package_kind: Literal["auto", "cargo"] = "auto"
+    guarantee: ClassVar[Literal["cargo-archive"]] = "cargo-archive"
+    distributions: ClassVar[None] = None
+
+    def __post_init__(self) -> None:
+        if self.package_kind not in ("auto", "cargo"):
+            raise ValueError("Cargo archive evidence requires auto or cargo package kind")
+        self._validate(self.package_kind, self.signing_job)
+
+
+@dataclass(frozen=True, slots=True)
+class PythonEvidencePolicy(_EvidencePolicy):
+    """Require the declared Python distributions and destination policy."""
+
+    distributions: PythonDistributionPolicy
+    signing_job: _SigningJob | None = None
+    package_kind: ClassVar[Literal["python"]] = "python"
+    guarantee: ClassVar[Literal["python-distributions"]] = "python-distributions"
+
+    def __post_init__(self) -> None:
+        self._validate(self.package_kind, self.signing_job)
+        if not isinstance(self.distributions, PythonDistributionPolicy):
+            raise ValueError("Python distribution evidence requires a distribution policy")
+        self.distributions.filenames(self.package, "0.0.0")
+
+
+type EvidencePolicy = SignedSourcePolicy | CargoArchivePolicy | PythonEvidencePolicy
 
 
 def _policy(policy: EvidencePolicy) -> dict[str, Any]:
@@ -471,7 +510,7 @@ def verify_release_evidence(
     distributions: Path | None = None,
     collect_crate: Callable[[bytes], None] | None = None,
     backup: ArtifactBackup | None = None,
-    collect_files: dict[str, bytes] | None = None,
+    collect_files: MutableMapping[str, bytes] | None = None,
 ) -> bytes:
     """Verify one exact complete push; return a deterministic JSON approval record.
 

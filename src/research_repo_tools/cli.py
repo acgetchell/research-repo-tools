@@ -3,6 +3,7 @@
 import argparse
 import os
 import shlex
+import stat
 import subprocess
 import sys
 from collections.abc import Sequence
@@ -15,17 +16,10 @@ from typing import TypedDict
 from research_repo_tools import __version__
 from research_repo_tools._console import write_json_stdout
 from research_repo_tools._console import write_stdout as _write_stdout
-from research_repo_tools._diagnostics import workflow_diagnostic
+from research_repo_tools._diagnostics import CommandParser, nonempty_argument, workflow_diagnostic
 from research_repo_tools.process import ExecutableNotFoundError, format_exception_diagnostics
 lazy import research_repo_tools.config as config
 lazy from research_repo_tools.release_assets import ReleaseTarget
-
-
-class _CommandParser(argparse.ArgumentParser):
-    """Require exact long options on the root parser and every subcommand."""
-
-    def __init__(self, *args, allow_abbrev: bool = False, **kwargs) -> None:
-        super().__init__(*args, allow_abbrev=allow_abbrev, **kwargs)
 
 
 def _clean_mode(command: argparse.ArgumentParser) -> None:
@@ -36,7 +30,7 @@ def _clean_mode(command: argparse.ArgumentParser) -> None:
 
 def parser() -> argparse.ArgumentParser:
     """Build the shared CLI and its command-specific options."""
-    result = _CommandParser(description=__doc__)
+    result = CommandParser(description=__doc__)
     result.add_argument("--version", action="version", version=__version__)
     result.add_argument("--config", type=Path, help="TOML config; defaults to [tool.research-repo-tools] in pyproject.toml")
     result.add_argument("--root", type=Path, help="consumer root; defaults to the configuration directory")
@@ -50,12 +44,20 @@ def parser() -> argparse.ArgumentParser:
         "update": "resolve and update explicitly selected commit pins",
     }.items():
         command = actions.add_parser(name, help=help_text, description=help_text)
-        command.add_argument("--policy", type=Path, required=True, help="consumer selected-actions JSON or Actions update TOML")
-        command.add_argument("paths", nargs="+", help="explicit workflow/composite action files or YAML directories")
         if name == "update":
             mode = command.add_mutually_exclusive_group()
+            mode.add_argument("--apply-plan", metavar="ID", help="apply the reviewed candidate diff with this preview's plan ID")
+            command.add_argument(
+                "--candidate",
+                action="append",
+                default=[],
+                metavar="ACTION@TAG[=SHA]",
+                help="preview this exact release for a declared action or repository release group (repeatable)",
+            )
             mode.add_argument("--check", action="store_true", help="preview and return nonzero when selected pins differ")
             mode.add_argument("--dry-run", action="store_true", help="preview resolved pins without writing")
+        command.add_argument("--policy", type=Path, required=True, help="consumer selected-actions JSON or Actions update TOML")
+        command.add_argument("paths", nargs="+", help="explicit workflow/composite action files or YAML directories")
     changelog = groups.add_parser("changelog", help="generate, normalize, archive, and extract release history").add_subparsers(dest="action", required=True)
     for name, help_text in {
         "archive": "rotate completed minor series from the existing changelog",
@@ -95,7 +97,7 @@ def parser() -> argparse.ArgumentParser:
     report.add_argument("--descending", action="store_true")
     deps = groups.add_parser("deps", help="maintain dependency and tool pins").add_subparsers(dest="action", required=True)
     uv = deps.add_parser("check-uv")
-    uv.add_argument("--uv-executable")
+    uv.add_argument("--uv-executable", type=nonempty_argument)
     uv.add_argument("--output", help="validate captured output without running an executable")
     source = deps.add_parser("source", help="preview/apply a verified dependency-sources.toml selection")
     source.add_argument("name", help="configured source selection name")
@@ -199,7 +201,7 @@ def parser() -> argparse.ArgumentParser:
     command = release.add_parser("cargo-target", help="read the manifest and package selected by the native publishing policy as JSON")
     command.add_argument("--github-env", type=Path, help="append RRT_CARGO_MANIFEST and RRT_CARGO_PACKAGE to a GitHub Actions environment file")
     command = release.add_parser("check")
-    command.add_argument("tag", nargs="?", help="canonical stable tag; requires final metadata and release notes")
+    command.add_argument("tag", nargs="?", type=nonempty_argument, help="canonical stable tag; requires final metadata and release notes")
     command.add_argument("--final-release", action="store_true")
     command.add_argument("--previous-release")
     command = release.add_parser("compare-crate", help="compare the local Cargo dry-run archive with the immutable release attachment")
@@ -478,7 +480,16 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
             return check(settings.root, policy, args.paths)
         from research_repo_tools.action_updates import update
 
-        return update(settings, policy, args.paths, dry_run=args.dry_run, check=args.check)
+        return update(
+            settings.root,
+            policy,
+            args.paths,
+            dry_run=args.dry_run,
+            check=args.check,
+            candidates=tuple(args.candidate),
+            apply_plan=args.apply_plan,
+            config_path=args.config,
+        )
     if args.group == "python":
         from research_repo_tools.python_checks import run
 
@@ -790,12 +801,13 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
         return 0
     if args.group == "sarif":
         from research_repo_tools.sarif import split
-        from research_repo_tools.scanner_output import _print
+        from research_repo_tools.scanner_output import _check_report_paths, _print
 
         if settings.sarif is None:
             raise ValueError("sarif split requires explicit sarif.drivers configuration")
         source, destination = settings.path(args.source), settings.path(args.output)
         command_file = None if args.github_output is None else settings.path(str(args.github_output))
+        _check_report_paths(destination, root=settings.root, inputs=(args.config or settings.root / "pyproject.toml",), sidecar=command_file)
         if command_file is not None:
             from research_repo_tools.files import _paths_alias, _validate_distinct_paths
 
@@ -807,7 +819,6 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
             if command_file.exists() and source.exists() and command_file.samefile(source):
                 raise ValueError("SARIF command file must not alias the source")
             if command_file.exists() and destination.is_dir():
-                from stat import S_ISREG
 
                 def fail_output_walk(error: OSError) -> None:
                     raise error
@@ -815,7 +826,7 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
                 for directory, _, filenames in destination.walk(on_error=fail_output_walk):
                     for name in filenames:
                         member = directory / name
-                        if S_ISREG(member.stat().st_mode) and command_file.samefile(member):
+                        if stat.S_ISREG(member.stat().st_mode) and command_file.samefile(member):
                             raise ValueError("SARIF command file must not alias an output file")
             if any(character in str(destination) for character in "\0\r\n"):
                 raise ValueError("SARIF directory command-file value must not contain NUL/CR/LF")
@@ -861,6 +872,12 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
         from research_repo_tools.semgrep_scan import check_documentation_fixtures, scan
 
         if args.action == "scan":
+            if args.config is not None:
+                from research_repo_tools.scanner_output import _check_report_paths
+                from research_repo_tools.semgrep_scan import _attempt_path
+
+                destination = settings.path(args.output)
+                _check_report_paths(destination, root=settings.root, inputs=(args.config,), sidecar=_attempt_path(destination))
             return scan(
                 settings,
                 include=tuple(args.include),
@@ -938,7 +955,7 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
         from research_repo_tools.tool_pins import check_uv, update
 
         if args.action == "check-uv":
-            version = check_uv(executable=settings.executable(args.uv_executable or deps.uv), output=args.output)
+            version = check_uv(executable=settings.executable(deps.uv if args.uv_executable is None else args.uv_executable), output=args.output)
             print(f"uv {version} satisfies the stable X.Y.Z contract")
             return 0
 
@@ -1104,7 +1121,7 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
             if result.checksum is not None:
                 print(f"Registry archive SHA-256 {result.checksum}")
             return 0
-        if args.action == "check" and args.tag:
+        if args.action == "check" and args.tag is not None:
             release_publishing.check_metadata(settings, args.tag, previous_tag=args.previous_release)
             print(f"Ready to validate packages for {args.tag}.")
             return 0
@@ -1179,7 +1196,11 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Run the command line and report expected command failures as nonzero exit statuses."""
+    """Run argv without the program name, or use the process arguments when argv is None.
+
+    Return the command's exit status and write diagnostics to stderr. Argument
+    parsing raises SystemExit for help, version information and usage errors.
+    """
     # Reporting a completed mutation must not fail on an unencodable path.
     # Preserve the encoding and restore caller-owned stream policies on exit.
     with ExitStack() as streams:
@@ -1220,17 +1241,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         except ExceptionGroup as error:
             expected, unexpected = error.split(expected_errors)
             if expected is not None:
-                detail = format_exception_diagnostics(expected)
-                if args.group in {"deps", "release"}:
-                    detail = workflow_diagnostic(detail)
+                detail = workflow_diagnostic(format_exception_diagnostics(expected))
                 print(f"research-repo-tools: {detail}", file=sys.stderr)
             if unexpected is not None:
                 raise unexpected from None
             return 1
         except expected_errors as error:
-            detail = format_exception_diagnostics(error)
-            if args.group in {"deps", "release"}:
-                detail = workflow_diagnostic(detail, single_line=args.group == "deps")
+            detail = workflow_diagnostic(format_exception_diagnostics(error), single_line=args.group == "deps")
             print(f"research-repo-tools: {detail}", file=sys.stderr)
             return 1
 
@@ -1257,7 +1274,7 @@ def entrypoint() -> int:
     except BrokenPipeError:
         return 1
     except OSError as error:
-        print(f"research-repo-tools: {format_exception_diagnostics(error)}", file=sys.stderr)
+        print(f"research-repo-tools: {workflow_diagnostic(format_exception_diagnostics(error))}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         print("research-repo-tools: interrupted", file=sys.stderr)

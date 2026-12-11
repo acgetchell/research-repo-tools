@@ -4,11 +4,10 @@ import json
 import os
 import time
 from collections import ChainMap
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
-from types import EllipsisType
 from typing import Any, Never, overload
 
 from research_repo_tools.benchmark_series import SeriesBaseline
@@ -19,19 +18,18 @@ from research_repo_tools.complete_runs import (
     CompletePolicy,
     CompleteRun,
     CompleteSample,
+    PerCaseCounts,
     RunSeries,
-    Sampling,
     UniformCount,
     _array,
     _integer,
     _SampleSettings,
-    _sampling_choice,
     collect_complete_sample,
     serialize_policy,
     serialize_run,
     validate_run_evidence,
 )
-from research_repo_tools.criterion import Statistic, Unit, _positive, _statistic, _unit
+from research_repo_tools.criterion import _positive, _statistic, _unit
 from research_repo_tools.criterion_inventory import (
     DiscoveryPlan,
     _environment,
@@ -95,28 +93,16 @@ class DiscoveredSeries:
         return RunSeries(self.name, self.phase, rows)
 
 
-@dataclass(frozen=True, slots=True, init=False)
+@dataclass(frozen=True, slots=True)
 class DiscoveryPolicy(_SampleSettings):
     """Validated sample requirements whose exact IDs come from native discovery."""
 
     discovery: DiscoveryPlan
 
-    def __init__(
-        self,
-        discovery: DiscoveryPlan,
-        sample_count: int | None | EllipsisType = ...,
-        statistics: tuple[Statistic, ...] = ("mean", "median"),
-        confidence_level: float = 0.95,
-        unit: Unit = "ns",
-        *,
-        sample_counts: tuple[tuple[str, int], ...] | None = None,
-        sampling: Sampling | None = None,
-        _sampling: Sampling = UniformCount(100),
-    ) -> None:
-        if not isinstance(discovery, DiscoveryPlan):
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if not isinstance(self.discovery, DiscoveryPlan):
             raise TypeError("discovery policy requires a DiscoveryPlan")
-        _SampleSettings.__init__(self, _sampling_choice(sample_count, sample_counts, sampling, _sampling), statistics, confidence_level, unit)
-        object.__setattr__(self, "discovery", discovery)
 
     def resolve(self, expected: tuple[str, ...]) -> CompletePolicy:
         """Bind sampling requirements to the inventory reported by discovery."""
@@ -202,7 +188,7 @@ class CompleteMeasurementPlan:
             if isinstance(policy, CompletePolicy) and isinstance(series, RunSeries) and any(full_id not in policy.expected for _, full_id in series.rows):
                 raise ValueError("series refers to an unexpected benchmark")
         left, right = self.baseline.policy, self.current.policy
-        if self.schema == 2 and (left.sample_count is None or right.sample_count is None or left.sample_count != right.sample_count):
+        if self.schema == 2 and (not isinstance(left.sampling, UniformCount) or left.sampling != right.sampling):
             raise ValueError("schema-2 phases must share a uniform sample count")
         if (left.statistics, left.confidence_level, left.unit) != (right.statistics, right.confidence_level, right.unit):
             raise ValueError("phases must share statistics, confidence and unit")
@@ -281,17 +267,18 @@ def parse_plan(document: dict[str, Any]) -> CompleteMeasurementPlan:
         phase_settings = ChainMap(phase, raw)
         if "sample-counts" in phase and "sample-count" in phase_settings:
             raise ValueError("choose exactly one of shared sample-count or phase sample-counts")
-        counts = tuple((key, _integer(value, "sample count")) for key, value in _object(phase.get("sample-counts", {}), "sample counts").items())
-        settings = (
-            None if "sample-counts" in phase else _integer(phase_settings.get("sample-count", 100), "sample count"),
-            tuple(_statistic(item) for item in _array(raw.get("statistics", ["mean", "median"]), "statistics")),
-            _positive(raw.get("confidence-level", 0.95), "confidence level"),
-            _unit(raw.get("unit", "ns")),
+        sampling = (
+            PerCaseCounts(tuple((key, _integer(value, "sample count")) for key, value in _object(phase["sample-counts"], "sample counts").items()))
+            if "sample-counts" in phase
+            else UniformCount(_integer(phase_settings.get("sample-count", 100), "sample count"))
         )
+        statistics = tuple(_statistic(item) for item in _array(raw.get("statistics", ["mean", "median"]), "statistics"))
+        confidence_level = _positive(raw.get("confidence-level", 0.95), "confidence level")
+        unit = _unit(raw.get("unit", "ns"))
         policy = (
-            CompletePolicy(_strings(phase["expected"], "expected"), *settings, sample_counts=counts)
+            CompletePolicy(_strings(phase["expected"], "expected"), sampling=sampling, statistics=statistics, confidence_level=confidence_level, unit=unit)
             if "expected" in phase
-            else DiscoveryPolicy(_parse_discovery(phase["discovery"]), *settings, sample_counts=counts)
+            else DiscoveryPolicy(_parse_discovery(phase["discovery"]), sampling=sampling, statistics=statistics, confidence_level=confidence_level, unit=unit)
         )
         parsed[name] = MeasurementPhase(
             _strings(phase["command"], "command"),
@@ -405,7 +392,12 @@ def validate_run_policy(evidence: Evidence, plan: MeasurementConfig, *, release:
 def validate_run_policy(
     evidence: Evidence, plan: MeasurementConfig | CompleteMeasurementPlan | SuiteMeasurementPlan, *, release: bool = False
 ) -> CompleteRun | SuiteRun | ScheduledRun:
-    """Validate acquisition against independent declarations; release adds eligibility."""
+    """Return the validated complete, suite or scheduled run for the supplied plan.
+
+    A basic measurement declaration cannot establish run eligibility. Pass a
+    complete or suite plan matching the evidence. With release=True, also
+    enforce that plan's release requirements. A mismatch raises ValueError.
+    """
     from research_repo_tools.suite_runs import validate_suite_policy
 
     if isinstance(plan, SuiteMeasurementPlan):
@@ -496,7 +488,7 @@ def _prepare_phases(
     pair: ReleasePair | FirstRelease | SeriesBaseline,
     *,
     working_tree: bool = False,
-    captured_sources: dict[str, CapturedSource] | None = None,
+    captured_sources: Mapping[str, CapturedSource] | None = None,
     verify: Callable[[], None] | None = None,
     active: tuple[str, ...] = ("baseline", "current"),
     progress: ProgressReporter | None = None,
@@ -531,6 +523,7 @@ def _prepare_phases(
     if plan.schema == 4 and (plan.backend == "export") != (captured_sources is not None):
         raise ValueError("prepared sources must match the declared export/worktree backend")
     if captured_sources is not None:
+        captured_sources = dict(captured_sources)
         if set(captured_sources) != phases:
             raise ValueError("captured sources must identify all selected phases")
         for phase, root in roots.items():
@@ -556,7 +549,7 @@ def _prepare_phases(
     for root in roots.values() if plan.harness_mode == "common" else ():
         # Remove obsolete harness files matched by the same declared patterns.
         for pattern in plan.harness:
-            for path in root.glob(pattern):
+            for path in root.glob(pattern, case_sensitive=os.name != "nt"):
                 name = path.relative_to(root).as_posix()
                 _path(root, name)
                 if name not in captured:
@@ -812,7 +805,7 @@ def measure_prepared_pair(
     pair: ReleasePair,
     *,
     working_tree: bool = False,
-    captured_sources: dict[str, CapturedSource] | None = None,
+    captured_sources: Mapping[str, CapturedSource] | None = None,
     verify: Callable[[], None] | None = None,
     progress: ProgressReporter | None = None,
 ) -> Evidence:
@@ -882,11 +875,10 @@ def _plan_document(plan: CompleteMeasurementPlan) -> dict[str, Any]:
         entry: dict[str, Any] = {"command": selected.command, "gate": selected.gate, "environment": dict(selected.environment)}
         if selected.sources is not None:
             entry["sources"] = selected.sources
-        counts = policy.sample_counts
-        if counts:
-            entry["sample-counts"] = dict(counts)
+        if isinstance(policy.sampling, PerCaseCounts):
+            entry["sample-counts"] = dict(policy.sampling.assignments)
         else:
-            entry["sample-count"] = policy.sample_count
+            entry["sample-count"] = policy.sampling.count
         if isinstance(policy, CompletePolicy):
             entry["expected"] = policy.expected
         else:
@@ -918,21 +910,13 @@ def validate_acquisition(evidence: Evidence, run: CompleteRun) -> None:
     plan = parse_plan(_object(_load_json(declarations[0].encode("utf-8"), "acquisition declaration"), "acquisition declaration"))
     if plan.schema != 4:
         raise ValueError("v3 evidence requires a schema-4 acquisition declaration")
-    if plan.backend == "export":
-        from research_repo_tools.source_exports import validate_source_record
-
-        for source in sources.values():
-            context = dict(source.context)
-            if "source-export" not in context:
-                raise ValueError("export acquisition requires captured source provenance")
-            validate_source_record(context["source-export"], source.revision)
     _validate_policy(evidence, plan, run)
 
 
 def _validate_phase_identity(source: Provenance, plan: CompleteMeasurementPlan, phase: str) -> None:
     """Required per-phase identity is acquisition proof, not cross-phase equality."""
     from research_repo_tools.host_metadata import parse_host
-    from research_repo_tools.source_exports import _names
+    from research_repo_tools.source_exports import _names, parse_source_record
 
     context = dict(source.context)
     if source.harness_sha256 is None:
@@ -984,10 +968,12 @@ def _validate_phase_identity(source: Provenance, plan: CompleteMeasurementPlan, 
     ):
         raise ValueError("independent acquisition must retain its original source identity")
     if plan.backend == "export":
-        receipt = _object(json.loads(context.get("source-export", "null")), "source export")
-        if receipt.get("mode") != ("working-tree" if context["mode"] == "working-tree" else "revision"):
+        if "source-export" not in context:
+            raise ValueError("export acquisition requires captured source provenance")
+        receipt = parse_source_record(context["source-export"], source.revision)
+        if receipt.mode != ("working-tree" if context["mode"] == "working-tree" else "revision"):
             raise ValueError("export source mode differs from acquisition")
-        names = {item[0] for item in _array(receipt["files"], "source files")}
+        names = {name for name, _, _ in receipt.files}
         if getattr(plan, phase).sources is not None:
             expected = {
                 name

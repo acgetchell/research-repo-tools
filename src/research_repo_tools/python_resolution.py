@@ -135,10 +135,9 @@ def policy(text: str, root: Path, *, repository: Path | None = None) -> dict[str
     return result
 
 
-def fixed_source_names(text: str) -> set[str]:
+def fixed_source_names(document: dict[str, object]) -> set[str]:
     """Collect packages with any Git, path, URL, or workspace source instead of an upgrade index."""
-    data = tomllib.loads(text)
-    uv = uv_settings(data)
+    uv = uv_settings(document)
     sources = _table(uv.get("sources", {}), "tool.uv.sources")
     return {
         canonicalize_name(name)
@@ -159,10 +158,9 @@ def group_names(groups: Mapping[str, object]) -> dict[str, str]:
     return result
 
 
-def group_constraints(text: str) -> dict[str, str]:
+def group_constraints(document: dict[str, object]) -> dict[str, str]:
     """Retain per-group Python support when flattening the dev include closure."""
-    data = tomllib.loads(text)
-    uv = uv_settings(data)
+    uv = uv_settings(document)
     groups = _table(uv.get("dependency-groups", {}), "tool.uv.dependency-groups")
     result = {}
     for group, name in group_names(groups).items():

@@ -87,7 +87,7 @@ def _metadata(text: str) -> Justfile:
                 raise ValueError(f"invalid alias {name!r}")
             aliases[name] = alias["target"]
         return Justfile(recipes, aliases)
-    except (ValueError, TypeError) as error:
+    except (ValueError, TypeError, RecursionError) as error:
         raise ValueError(f"invalid Just JSON metadata: {error}") from error
 
 

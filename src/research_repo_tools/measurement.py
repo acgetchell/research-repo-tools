@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from research_repo_tools.criterion import COMPARISON_SCHEMA, Sample, Statistic, Unit, _statistic, _unit, collect_sample, compare_samples, serialize_comparison
-from research_repo_tools.evidence import Evidence, Provenance, _object, _string, compare_provenance, fingerprint_files
+from research_repo_tools.evidence import Evidence, Provenance, _object, _pairs, _string, _string_pairs, compare_provenance, fingerprint_files
 from research_repo_tools.host_metadata import capture_host, serialize_host
 from research_repo_tools.measurement_checkpoints import GatedCheckpoint
 from research_repo_tools.performance_progress import ProgressReporter
@@ -56,9 +56,17 @@ class MeasurementConfig:
         object.__setattr__(self, "workloads", _strings(self.workloads, "workloads", nonempty=False))
         if self.minimum_release is not None:
             object.__setattr__(self, "minimum_release", normalize_tag(_string(self.minimum_release, "minimum-release")))
-        object.__setattr__(self, "probes", tuple((key, _strings(value, f"probe {key}")) for key, value in self.probes))
-        object.__setattr__(self, "dependencies", tuple(tuple(item) for item in self.dependencies))
-        object.__setattr__(self, "context", tuple(tuple(item) for item in self.context))
+        probes = []
+        for key, value in _pairs(self.probes, "probe"):
+            name = _string(key, "probe name")
+            probes.append((name, _strings(value, f"probe {name}")))
+        object.__setattr__(self, "probes", tuple(probes))
+        object.__setattr__(self, "dependencies", _string_pairs(self.dependencies, "dependency name", "dependency path"))
+        entries = []
+        for key, value in _pairs(self.context, "context"):
+            name = _string(key, "context name")
+            entries.append((name, _string(value, f"context {name}")))
+        object.__setattr__(self, "context", tuple(entries))
         for name in ("command", "sources", "harness", "compatible"):
             object.__setattr__(self, name, _strings(getattr(self, name), name, nonempty=name != "compatible"))
         _publication_name(self.criterion_dir)
@@ -96,18 +104,12 @@ class MeasurementConfig:
             "workload-sha256",
             "phase-source-case-sensitive",
         }
-        for key, value in self.context:
-            _string(key, "context name")
-            _string(value, f"context {key}")
         context = dict(self.context)
         if len(context) != len(self.context) or context.keys() & reserved or any(key.startswith(("tool.", "dependency.", "host.")) for key in context):
             raise ValueError("measurement context duplicates or replaces captured metadata")
-        for name, _command in self.probes:
-            _string(name, "probe name")
         if len(dict(self.probes)) != len(self.probes) or len(dict(self.dependencies)) != len(self.dependencies):
             raise ValueError("measurement probes/dependencies must have unique names")
-        for name, path in self.dependencies:
-            _string(name, "dependency name")
+        for _, path in self.dependencies:
             _publication_name(path)
         if self.compatible:
             # Check field names before running any configured commands.

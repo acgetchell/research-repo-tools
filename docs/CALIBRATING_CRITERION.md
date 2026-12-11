@@ -189,17 +189,22 @@ admitted. For manual scheduling, select the next session explicitly, for example
 
 Cooldowns apply before each new session except the first reference. To require
 a quiet host, declare readiness probes appropriate to the measurement machine.
-For example, add these settings to the `[series]` table on a macOS laptop to
-require AC power and two consecutive final CPU samples at or above 80% idle:
+On a macOS laptop, merge these settings into the existing series declaration
+to require AC power and two consecutive final CPU samples at or above 80% idle.
 
 ```toml
+[series]
 consecutive = 2
 interval = 15
 timeout = 600
-readiness = [
-  { command = ["pmset", "-g", "batt"], matches = "AC Power" },
-  { command = ["top", "-l", "2", "-s", "1", "-n", "0"], matches = '(?m)^CPU usage:[^\n]* (?:[89][0-9](?:\.[0-9]+)?|100(?:\.0+)?)% idle[^\n]*$(?![\s\S]*^CPU usage:)' },
-]
+
+[[series.readiness]]
+command = ["pmset", "-g", "batt"]
+matches = "AC Power"
+
+[[series.readiness]]
+command = ["top", "-l", "2", "-s", "1", "-n", "0"]
+matches = '(?m)^CPU usage:[^\n]* (?:[89][0-9](?:\.[0-9]+)?|100(?:\.0+)?)% idle[^\n]*$(?![\s\S]*^CPU usage:)'
 ```
 
 RRT runs each command directly and searches its UTF-8 stdout with the declared
@@ -219,6 +224,12 @@ can begin. Both modes retain every reference and use the original plan and
 supplier when resuming. An interruption retries the incomplete session.
 Accepted sessions retain ordered arguments, timestamps, binary and input hashes,
 toolchain and host identity, wall times, and original Criterion JSON.
+During acquisition and replay, each arm's recorded median must agree with the
+median of its raw per-iteration times. Each observation contributes one value,
+computed as elapsed time divided by its iteration count. For even sample sizes,
+calibration accepts Criterion's binary64 interpolation or the correctly rounded
+midpoint of the two central observations. Paired ratios use the correctly rounded
+midpoint for both arms.
 
 If the first reference fails after the checkpoint is created, retry it with
 `just performance calibrate study.toml --checkpoint study-checkpoint --resume --session reference-1`.
@@ -238,7 +249,9 @@ detects a slowdown when the comparison-to-baseline median ratio reaches
 case triggers, and a detection if **every** slowed case triggers in that session.
 Each session contributes one outcome per family. The two-sided Wilson interval
 for each rate uses the declared confidence and assumes independent session
-outcomes. Shared machine conditions can correlate successive sessions even
+outcomes. Confidence applies separately to each rate. Selecting among several
+protocols or families gives no simultaneous coverage guarantee at that level.
+Shared machine conditions can correlate successive sessions even
 after cooldown. Stability is the absolute relative change
 between the medians of the first and last halves of post-warm-up per-iteration
 times. The report gives the worst arm drift and total measured command time per

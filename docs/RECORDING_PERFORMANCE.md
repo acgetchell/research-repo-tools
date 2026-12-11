@@ -466,6 +466,22 @@ Historical conversion writes new paths and preserves original files and hashes;
 see [migration](performance-migration.md) and the
 [configuration/API contracts](workflow-api.md).
 
+## Fingerprint a Cargo benchmark build
+
+Add `["research-repo-tools", "performance", "cargo-fingerprint"]` to the suite's
+measurement probes and run it from the Cargo workspace root with the benchmark
+environment. The v1 record hashes manifest profiles and features, ordered compiler
+settings, environment overrides, and the contents of selected compilers, wrappers,
+linkers, runners and custom JSON targets. Runner arguments and compiler flags
+contribute through digests. The probe reads configuration without launching Cargo or rustc.
+
+The fingerprint includes potential inputs across targets. An unused fallback flag
+or the first matching JSON file on `RUST_TARGET_PATH` can change it even when the
+compiler uses a built-in target. Pass an absolute linker path to `-fuse-ld` or
+`--ld-path` so the probe can identify the executable. When replacing a local probe,
+remove its script from measured sources, start a new acquisition and retain historical
+evidence under its original probe identity.
+
 ## Host and profiling metadata
 
 These commands write explicit UTF-8 JSON outputs under the consumer root:

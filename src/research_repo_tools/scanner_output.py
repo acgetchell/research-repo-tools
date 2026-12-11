@@ -1,10 +1,58 @@
 """Allowlisted terminal findings; scanner logs and match text never enter here."""
 
 import json
+import os
 import sys
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
+
+from research_repo_tools.files import _path_keys, _paths_alias, _validate_distinct_paths
+
+
+def _git_directories(root: Path) -> tuple[Path, ...]:
+    """Find the checkout's metadata, including worktree and separate Git directories."""
+    root = root.resolve()
+    for parent in (root, *root.parents):
+        marker = parent / ".git"
+        if marker.is_file():
+            pointer = marker.read_bytes().rstrip(b"\r\n")
+            if not pointer.startswith(b"gitdir: ") or not pointer[8:]:
+                raise ValueError(f"invalid Git directory pointer: {marker}")
+            directory = (parent / os.fsdecode(pointer[8:])).resolve()
+        elif marker.is_dir():
+            directory = marker.resolve()
+        else:
+            continue
+        common = directory / "commondir"
+        if common.is_file():
+            location = common.read_bytes().rstrip(b"\r\n")
+            if not location:
+                raise ValueError(f"invalid Git common directory pointer: {common}")
+            return directory, (directory / os.fsdecode(location)).resolve()
+        return (directory,)
+    return ()
+
+
+def _check_report_paths(directory: Path, *, root: Path, inputs: tuple[Path, ...], sidecar: Path | None = None) -> None:
+    """Keep complete report generations and their sidecars away from checkout and policy inputs."""
+    keys = _path_keys(directory)
+    for path in (root, *inputs):
+        for spelling in (path.absolute(), path.resolve()):
+            if any(not keys.isdisjoint(_path_keys(parent)) for parent in (spelling, *spelling.parents)):
+                raise ValueError(f"report directory must not contain the consumer root or a configuration input: {path}")
+    metadata = _git_directories(root)
+    for output in (directory,) if sidecar is None else (directory, sidecar):
+        resolved = output.resolve()
+        if any(part.casefold() == ".git" for part in resolved.parts) or (resolved / ".git").exists():
+            raise ValueError(f"report output must not replace a checkout or Git metadata: {output}")
+        for git_dir in metadata:
+            try:
+                _validate_distinct_paths((resolved, git_dir))
+            except ValueError as error:
+                raise ValueError(f"report output must not replace a checkout or Git metadata: {output}") from error
+    if sidecar is not None and any(_paths_alias(sidecar, path) or (sidecar.is_file() and path.is_file() and sidecar.samefile(path)) for path in inputs):
+        raise ValueError(f"report sidecar must not overwrite a configuration input: {sidecar}")
 
 
 def _text(value: object) -> str:

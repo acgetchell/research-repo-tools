@@ -13,7 +13,7 @@ Import from `research_repo_tools.publication`:
 | Name | Contract |
 | --- | --- |
 | `GitCheck(tag, paths=(), revision=None, allow_missing=False)` | Local tag, ordered root-relative blob paths, optional full lowercase source commit ID; explicit future-tag allowance is rechecked before publication |
-| `GlobCheck(patterns, paths)` | Root-relative glob patterns and their complete expected regular-file inventory; every path must have validated bytes in planner inputs |
+| `GlobCheck(patterns, paths, *, case_sensitive=True)` | Root-relative glob patterns and their complete expected regular-file inventory. Set the case rule explicitly when replaying a measured inventory. Every path must have validated bytes in planner inputs. |
 | `MarkerPair(begin, end)` | Nonempty single-line UTF-8 delimiters, distinct and not containing one another |
 | `PublicationPlan` | Planner result with `root`, immutable `outputs` and `originals` path/byte tuples, `git_checks`, `glob_checks`, `run_checks`, and absolute `changed_paths` |
 | `RunSelectionCheck(archive, identity)` | Validated complete history and its selected content-derived run ID, rechecked before publication; outputs cannot enter that archive |
@@ -90,9 +90,10 @@ File snapshots are checked again after staging and before the first replacement,
 so intervening edits remain intact and reject publication.
 It also repeats configured Git checks and expands each `GlobCheck` again to
 reject added, removed, renamed, unsafe, or aliased matching paths. The TOML adapter
-retains these checks for both `current-sources` and `current-harness`; files outside
-those patterns do not change the selected inventory. Caught failures roll back earlier writes;
-incomplete rollback exposes `RecoveryError` backups through the existing
+uses the measured case rule for `current-sources` and `current-harness` when the
+evidence records it. Otherwise it uses native glob matching on the publication host.
+Files outside those patterns do not change the selected inventory. Caught failures
+roll back earlier writes. Incomplete rollback exposes `RecoveryError` backups through the
 [file-publication contract](files-api.md#python-file-publication-api).
 No-op outputs are not rewritten. Concurrent writers must be excluded by the
 caller: snapshot comparisons provide neither locking nor crash atomicity.

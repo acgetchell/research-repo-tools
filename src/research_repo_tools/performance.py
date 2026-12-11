@@ -6,6 +6,7 @@ from pathlib import Path
 
 from research_repo_tools._console import write_json_stdout
 from research_repo_tools._console import write_stdout as _write_stdout
+from research_repo_tools._diagnostics import nonempty_argument
 lazy from research_repo_tools import archives, criterion, evidence
 lazy from research_repo_tools.config import Config
 lazy from research_repo_tools.files import _paths_alias, _publish_new_file, replace_many
@@ -131,7 +132,7 @@ def add_commands(groups) -> None:
     verify = commands.add_parser("verify", help="verify an evidence envelope and its exact payload digest")
     verify.add_argument("payload")
     verify.add_argument("manifest")
-    verify.add_argument("--measurement", help="independent common measurement policy for complete-run eligibility")
+    verify.add_argument("--measurement", type=nonempty_argument, help="independent common measurement policy for complete-run eligibility")
     saved = commands.add_parser("verify-saved", help="validate complete fresh and saved Criterion samples and exact raw bytes")
     saved.add_argument("configuration")
     saved.add_argument("--criterion-dir", help="root-relative Criterion output directory (for example the release CRITERION_HOME)")
@@ -258,7 +259,7 @@ def run(args: argparse.Namespace, settings: Config) -> int:
         archives.download_asset(args.url, settings.path(args.destination), expected_sha256=args.sha256)
     elif args.action == "verify":
         result = evidence.load_evidence(settings.path(args.payload), settings.path(args.manifest))
-        if args.measurement:
+        if args.measurement is not None:
             from research_repo_tools.common_measurement import validate_run_policy
             from research_repo_tools.measurement import load_measurement
 

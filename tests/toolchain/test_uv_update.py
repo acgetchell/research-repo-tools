@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from research_repo_tools import cli, uv_update
+from research_repo_tools.toml_source import string_literal
 
 
 @pytest.fixture
@@ -36,7 +37,7 @@ def test_updates_with_owner_and_reconciles_project_pin(project, monkeypatch, own
     installed.touch()
     if owner == "standalone":
         standalone_receipt(project, installed)
-    monkeypatch.setattr(uv_update.shutil, "which", lambda _: str(installed))
+    monkeypatch.setattr(uv_update, "resolve_executable", lambda _, **kwargs: str(installed))
     calls = []
     current = "0.12.15"
 
@@ -67,7 +68,7 @@ def test_homebrew_inventory_must_include_the_active_version_before_upgrade(proje
     binary = project / "brew" / "bin" / "uv"
     binary.parent.mkdir(parents=True)
     binary.touch()
-    monkeypatch.setattr(uv_update.shutil, "which", lambda _: str(binary))
+    monkeypatch.setattr(uv_update, "resolve_executable", lambda _, **kwargs: str(binary))
     outputs = {
         ("--version",): "uv 0.12.15 (Homebrew)",
         ("--prefix", "uv"): str(binary.parent.parent),
@@ -85,7 +86,7 @@ def test_failed_upgrade_preserves_repository_files(project, monkeypatch):
     installed.touch()
     standalone_receipt(project, installed)
     originals = {path: path.read_bytes() for path in project.rglob("*") if path.is_file()}
-    monkeypatch.setattr(uv_update.shutil, "which", lambda _: str(installed))
+    monkeypatch.setattr(uv_update, "resolve_executable", lambda _, **kwargs: str(installed))
     monkeypatch.setattr(uv_update, "check_uv", lambda **_: "0.12.15")
 
     def run(command, args, **kwargs):
@@ -102,7 +103,7 @@ def test_failed_upgrade_preserves_repository_files(project, monkeypatch):
 def test_invalid_manifest_fails_before_upgrade(project, monkeypatch):
     manifest = project / "pyproject.toml"
     manifest.write_text(manifest.read_text().replace("==0.12.15", ">=0.12.15"), newline="\n")
-    monkeypatch.setattr(uv_update.shutil, "which", lambda _: pytest.fail("must validate pin first"))
+    monkeypatch.setattr(uv_update, "resolve_executable", lambda _, **kwargs: pytest.fail("must validate pin first"))
     with pytest.raises(ValueError, match="required-version"):
         uv_update.update(project)
 
@@ -123,7 +124,7 @@ def test_update_uv_rejects_non_table_configuration_without_effects(tmp_path, mon
     manifest = tmp_path / "pyproject.toml"
     original = f"[tool]\nuv={value}\n".encode()
     manifest.write_bytes(original)
-    monkeypatch.setattr(uv_update.shutil, "which", lambda _: pytest.fail("must reject before probing or upgrading uv"))
+    monkeypatch.setattr(uv_update, "resolve_executable", lambda _, **kwargs: pytest.fail("must reject before probing or upgrading uv"))
     assert cli.main(["--root", str(tmp_path), "deps", "update-uv"]) == 1
     assert "tool.uv" in capsys.readouterr().err
     assert manifest.read_bytes() == original
@@ -151,7 +152,7 @@ def test_unverified_owner_never_invokes_self_update_or_downgrades_pin(project, m
             elif receipt == "non-object":
                 data = []
             path.write_text(json.dumps(data), encoding="utf-8", newline="\n")
-    monkeypatch.setattr(uv_update.shutil, "which", lambda _: str(installed))
+    monkeypatch.setattr(uv_update, "resolve_executable", lambda _, **kwargs: str(installed))
     installed_version = "0.12.15"
 
     def run(command, args, **kwargs):
@@ -196,7 +197,7 @@ def test_xdg_receipt_does_not_fall_through_to_another_installation(project, monk
     assert not uv_update._standalone_installation(installed)
 
 
-@pytest.mark.parametrize("failure", ["missing-entrypoint", "wrong-entrypoint", "different-binary", "missing-environment", "malformed"])
+@pytest.mark.parametrize("failure", ["missing-entrypoint", "wrong-entrypoint", "different-binary", "missing-environment", "malformed", "invalid-name"])
 def test_uv_tool_receipt_never_grants_arbitrary_path_ownership(project, monkeypatch, failure):
     tools = project / "uv tools"
     environment = tools / "uv"
@@ -206,20 +207,22 @@ def test_uv_tool_receipt_never_grants_arbitrary_path_ownership(project, monkeypa
     installed.write_bytes(b"uv binary")
     (environment / "pyvenv.cfg").write_bytes(b"Python environment")
     receipt = environment / "uv-receipt.toml"
-    data = f'[tool]\nentrypoints=[{{name="uv",install-path={json.dumps(str(installed))}}}]\n'
+    data = f'[tool]\nentrypoints=[{{name="uv",install-path={string_literal(str(installed))}}}]\n'
     if failure == "missing-entrypoint":
         data = "[tool]\nentrypoints=[]\n"
     elif failure == "wrong-entrypoint":
-        data = data.replace(json.dumps(str(installed)), json.dumps(str(project / "unrelated uv")))
+        data = data.replace(string_literal(str(installed)), string_literal(str(project / "unrelated uv")))
     elif failure == "different-binary":
         external = project / "active uv"
         external.write_bytes(b"arbitrary different executable")
-        data = data.replace(json.dumps(str(installed)), json.dumps(str(external)))
+        data = data.replace(string_literal(str(installed)), string_literal(str(external)))
         installed = external
     elif failure == "missing-environment":
         (environment / "pyvenv.cfg").unlink()
     elif failure == "malformed":
         data = "["
+    elif failure == "invalid-name":
+        data = data.replace('name="uv"', 'name=["uv"]')
     receipt.write_bytes(data.encode())
     monkeypatch.setattr(uv_update, "run_safe_command", lambda *_, **__: subprocess.CompletedProcess([], 0, str(tools), ""))
     if failure == "wrong-entrypoint":
@@ -250,7 +253,7 @@ def test_uv_verification_and_pin_publication_failure_report_recovery(project, mo
             (project / "pyproject.toml").write_bytes(original + b"# user edit\n")
         return subprocess.CompletedProcess([], 0, "", "")
 
-    monkeypatch.setattr(uv_update.shutil, "which", lambda _: str(installed))
+    monkeypatch.setattr(uv_update, "resolve_executable", lambda _, **kwargs: str(installed))
     monkeypatch.setattr(uv_update, "_standalone_installation", lambda _: False)
 
     def installation(_):
@@ -275,7 +278,7 @@ def test_uv_tool_actual_interpreter_change_preserves_pin_and_reports_recovery(pr
     configuration = environment / "pyvenv.cfg"
     configuration.write_bytes(b"home = original interpreter\nversion_info = 3.15.7\n")
     (environment / "uv-receipt.toml").write_bytes(
-        f'[tool]\npython="3.15"\nrequirements=[{{name="uv"}}]\nentrypoints=[{{name="uv",install-path={json.dumps(str(installed))}}}]\n'.encode()
+        f'[tool]\npython="3.15"\nrequirements=[{{name="uv"}}]\nentrypoints=[{{name="uv",install-path={string_literal(str(installed))}}}]\n'.encode()
     )
     version = "0.12.19"
     mutations = []
@@ -294,7 +297,7 @@ def test_uv_tool_actual_interpreter_change_preserves_pin_and_reports_recovery(pr
             output = ""
         return subprocess.CompletedProcess([], 0, output, "")
 
-    monkeypatch.setattr(uv_update.shutil, "which", lambda _: str(installed))
+    monkeypatch.setattr(uv_update, "resolve_executable", lambda _, **kwargs: str(installed))
     monkeypatch.setattr(uv_update, "run_safe_command", run)
     monkeypatch.setattr(uv_update, "check_uv", lambda **_: version)
     original = (project / "pyproject.toml").read_bytes()

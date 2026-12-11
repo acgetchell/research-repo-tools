@@ -18,7 +18,15 @@ from research_repo_tools import toml_source
 from research_repo_tools._dependency_limits import verification_budget
 from research_repo_tools._dependency_observation import retain_guard
 from research_repo_tools._git_checkout import _in_checkout
-from research_repo_tools.dependency_graphs import CRATES_IO, DependencyGraph, _resolve_cargo, _verify_graph, check_native_graph, inspect_project
+from research_repo_tools.dependency_graphs import (
+    CRATES_IO,
+    DependencyGraph,
+    _resolve_cargo,
+    _verify_graph,
+    check_native_graph,
+    inspect_project,
+    verify_locked_artifacts,
+)
 from research_repo_tools.dependency_policy import (
     MAX_SNAPSHOT_FILES,
     POLICY_FILE,
@@ -432,15 +440,11 @@ def _plan_verified_source(
         matches = [dependency for dependency in graph.dependencies if dependency.source.package == selection.source.package]
         if not matches or any(not _matches(verified, item.source, item.version) for item in matches):
             raise ValueError("native resolver did not select the verified package source")
-        if isinstance(verified.source, RegistryRelease):
-            available = {a.url: a for a in verified.artifacts}
-            if any(
-                any(url not in available or not available[url].matches_lock(url, digest, size) for url, digest, size in item.artifacts)
-                or item.checksum
-                and item.checksum not in {a.sha256 for a in verified.artifacts}
-                for item in matches
-            ):
-                raise ValueError("resolved artifact identity differs from the verified published source")
+        for item in matches:
+            try:
+                verify_locked_artifacts(item, verified)
+            except ValueError as error:
+                raise ValueError("resolved artifact identity differs from the verified published source") from error
         content = (candidate_root / lock.relative_to(root)).read_bytes()
         if content != original_lock:
             changes[lock] = content

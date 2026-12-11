@@ -187,12 +187,15 @@ def test_just_recipe_forwards_arguments_without_shell_expansion(
 ) -> None:
     import json
     import os
+    import shlex
 
     source_root = Path(__file__).resolve().parents[2]
     source = source_root / ("src/research_repo_tools/templates/justfile" if template else "justfile")
     (tmp_path / "justfile").write_text(source.read_text(), newline="\n")
     uv = tmp_path / "uv"
-    uv.write_text(f"#!{sys.executable}\nimport json, sys\nprint(json.dumps(sys.argv[1:]))\n", newline="\n")
+    uv.write_text(
+        f"""#!/bin/sh\nexec {shlex.quote(sys.executable)} -c 'import json, sys; print(json.dumps(sys.argv[1:]))' "$@"\n""", encoding="utf-8", newline="\n"
+    )
     uv.chmod(0o755)
     monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
     result = process.run_safe_command("just", ["--justfile", str(tmp_path / "justfile"), *recipe], cwd=tmp_path)

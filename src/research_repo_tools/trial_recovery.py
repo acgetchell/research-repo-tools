@@ -114,10 +114,12 @@ class TrialRecovery:
 
     @property
     def opened(self) -> bool:
+        """Return whether the current trial segment has started and can accept more events."""
         return self.segment == "open"
 
     @property
     def finished(self) -> int | None:
+        """Return the recorded finish timestamp in nanoseconds, or None until the segment finishes."""
         return self.segment.at_ns if isinstance(self.segment, _Finished) else None
 
 

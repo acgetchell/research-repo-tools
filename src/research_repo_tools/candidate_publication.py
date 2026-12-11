@@ -71,7 +71,7 @@ def _parse_publication(payload: bytes, policy: CandidatePolicy) -> _PublicationR
     if not isinstance(raw["configuration"], str):
         raise ValueError("original report configuration must be UTF-8 text")
     configuration = raw["configuration"].encode("utf-8")
-    original = {name: (digest, bool(mode & 0o111)) for name, digest, mode in json.loads(dict(policy.candidate.context)["source-export"])["files"]}
+    original = policy._source_record.git_files()
     if original.get(policy.report) != (sha256(configuration), False):
         raise ValueError("publisher configuration differs from original acquisition tree")
     declaration = tomllib.loads(configuration.decode("utf-8"))

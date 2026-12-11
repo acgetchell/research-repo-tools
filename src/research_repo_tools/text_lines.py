@@ -1,6 +1,6 @@
 """Read-only raw UTF-8 line limits, without renderer-specific exemptions."""
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path
@@ -67,7 +67,7 @@ def _overlong_lines(path: Path, *, limit: int, label: str | None = None) -> Iter
         raise ValueError(f"{label or path}: failed to read UTF-8 text: {error}") from error
 
 
-def check_lines(root: Path, *, limit: int, include: Sequence[str] = (), exclude: Sequence[str] = ()) -> LineCheck:
+def check_lines(root: Path, *, limit: int, include: Iterable[str] = (), exclude: Iterable[str] = ()) -> LineCheck:
     """Check a complete shared fail-closed Git selection without writing files."""
     if type(limit) is not int or limit <= 0:
         raise ValueError("raw line limit must be a positive integer")

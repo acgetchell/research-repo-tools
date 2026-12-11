@@ -20,6 +20,10 @@ from research_repo_tools.toolchain_config import load
 
 
 class TestSharedCapabilities:
+    def test_inventory_rejects_scalar_exclusion(self):
+        with tempfile.TemporaryDirectory() as directory, pytest.raises(ValueError, match="file patterns"):
+            security.security_inventory(Path(directory), exclude="generated/**")
+
     @staticmethod
     def _fixture_history(args, **kwargs):
         if "config" in args:

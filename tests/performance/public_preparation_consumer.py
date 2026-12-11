@@ -31,6 +31,8 @@ from research_repo_tools.performance_release import (
 from research_repo_tools.performance_reports import load_report_plan
 from research_repo_tools.publication import publish_publication
 from research_repo_tools.release_discovery import PublishedRelease
+from research_repo_tools.release_pairs import ExplicitPair
+from research_repo_tools.toml_source import string_literal
 
 CURRENT = "b" * 40
 BASELINE = "a" * 40
@@ -98,7 +100,7 @@ def add_correctness_fixture(root: Path) -> None:
         b"with Path('calls').open('ab') as out:\n    out.write(stage.encode() + b'\\n')\n"
         b"sys.exit(stage == os.environ.get('FAIL_STAGE'))\n"
     )
-    cmd = json.dumps(sys.executable, ensure_ascii=False)
+    cmd = string_literal(sys.executable)
     (root / "checks.toml").write_bytes(
         (
             'schema=1\n[release-tests]\nordinary=["unit"]\nslow=["stress"]\ninputs=["source.py","check.py"]\n'
@@ -214,11 +216,11 @@ class TestPreparation:
                             patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("selection measured")),
                         ):
                             if accepted:
-                                pair, working = select_measurement_pair(root, "measurement.toml", mode="explicit", current=current, baseline=baseline)
+                                pair, working = select_measurement_pair(root, "measurement.toml", selection=ExplicitPair(current, baseline))
                                 assert (pair.current, pair.baseline, working) == (current, baseline, False)
                             else:
                                 with pytest.raises(ValueError, match="requires v1.0.0 or newer"):
-                                    select_measurement_pair(root, "measurement.toml", mode="explicit", current=current, baseline=baseline)
+                                    select_measurement_pair(root, "measurement.toml", selection=ExplicitPair(current, baseline))
 
     def test_suite_selection_checks_every_active_suite_floor(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -229,9 +231,9 @@ class TestPreparation:
             second = declaration.split("\n", 1)[1].replace('name="shared"\n', 'name="second"\n').replace('minimum-release="v1.0.0"', 'minimum-release="v1.2.0"')
             path.write_text(declaration + second, encoding="utf-8", newline="\n")
             with pytest.raises(ValueError, match="requires v1.2.0 or newer"):
-                select_measurement_pair(root, "measurement.toml", mode="explicit", current="v1.2.0", baseline="v1.1.0")
+                select_measurement_pair(root, "measurement.toml", selection=ExplicitPair("v1.2.0", "v1.1.0"))
             path.write_text(declaration + second.replace('name="second"\n', 'name="second"\nsince="v1.2.0"\n'), encoding="utf-8", newline="\n")
-            pair, working = select_measurement_pair(root, "measurement.toml", mode="explicit", current="v1.2.0", baseline="v1.1.0")
+            pair, working = select_measurement_pair(root, "measurement.toml", selection=ExplicitPair("v1.2.0", "v1.1.0"))
             assert (pair.current, pair.baseline, working) == ("v1.2.0", "v1.1.0", False)
 
     def test_suite_preparation_cli_rejection_preserves_existing_record(self, resources):
@@ -768,14 +770,14 @@ class TestPreparation:
                 assert record.pair.baseline == "v1.0.1"
                 pair, working = select_measurement_pair(root, settings.measurement)
                 assert (pair, working) == (record.pair, record.working_tree)
-            explicit = replace(settings, mode="explicit", current="v1.1.0", baseline="v1.0.0")
+            explicit = replace(settings, selection=ExplicitPair("v1.1.0", "v1.0.0"))
             with patch("research_repo_tools.performance_release.published_releases", side_effect=AssertionError("explicit pair queried provider")):
                 assert prepare_performance(root, explicit).current_revision == "c" * 40
             for releases in ((), (PublishedRelease("v1.1.0", datetime(2024, 1, 1, tzinfo=UTC)),)):
                 with patch("research_repo_tools.performance_release.published_releases", return_value=releases), pytest.raises(ValueError):
                     prepare_performance(root, settings)
             with pytest.raises(ValueError, match="requires v1.0.0"):
-                prepare_performance(root, replace(explicit, baseline="v0.9.0"))
+                prepare_performance(root, replace(explicit, selection=ExplicitPair("v1.1.0", "v0.9.0")))
 
     def test_missing_malformed_partial_and_stale_records_preserve_prior_outputs(self, resources, subtests):
         self.models(resources)

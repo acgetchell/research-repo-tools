@@ -13,7 +13,7 @@ from typing import Any
 
 from research_repo_tools import cli, config, release_assets, release_validation
 from research_repo_tools._console import console_text, write_stdout
-from research_repo_tools._diagnostics import format_exception_diagnostics
+from research_repo_tools._diagnostics import CommandParser, format_exception_diagnostics
 from research_repo_tools._git_checkout import READ_ONLY_OPTIONS, git_context
 from research_repo_tools.files import _publish_new_file
 from research_repo_tools.process import ExecutableNotFoundError, run_command_bytes
@@ -65,8 +65,9 @@ def _inspect_release(root: Path) -> dict[str, Any]:
     ancestry = subprocess.run(
         [git, *READ_ONLY_OPTIONS, "merge-base", "--is-ancestor", commit, head], cwd=root, env=environment, capture_output=True, timeout=30
     )
-    if ancestry.returncode != 0:
+    if ancestry.returncode == 1:
         raise ValueError("cannot establish that the remote release tag is an ancestor of the clean checkout")
+    ancestry.check_returncode()
     with TemporaryDirectory() as temporary:
         proof = release_validation._retrieve_evidence(tag, commit, Path(temporary) / "dist", attempts=1, interval=0)
     if release_validation._checkout_identity(root) != (tag, head):
@@ -102,6 +103,12 @@ def _tracker(root: Path, tag: str) -> str | None:
     return str(matches[0]) if matches else None
 
 
+def _comment_url(url: str, issue: str) -> str:
+    if not re.fullmatch(rf"https://github\.com/{re.escape(REPOSITORY)}/(?:issues|pull)/{re.escape(issue)}#issuecomment-[1-9][0-9]*", url):
+        raise ValueError(f"could not confirm the GitHub comment URL for {REPOSITORY}#{issue}")
+    return url
+
+
 def _post_summary(root: Path, issue: str, body: str) -> str:
     """Post the summary or return the URL of its existing comment."""
     for comment in _listing(root, f"issues/{issue}/comments?per_page=100", "comment"):
@@ -109,9 +116,9 @@ def _post_summary(root: Path, issue: str, body: str) -> str:
         if not isinstance(comment.get("body"), str) or not isinstance(url, str) or not url:
             raise ValueError("malformed comment listing entry")
         if comment["body"] == body:
-            return url
+            return _comment_url(url, issue)
     posted = run_command_bytes("gh", ["issue", "comment", issue, "--repo", REPOSITORY, "--body-file", "-"], input=body.encode("utf-8"), cwd=root)
-    return posted.stdout.decode("utf-8").strip()
+    return _comment_url(posted.stdout.decode("utf-8").removesuffix("\n").removesuffix("\r"), issue)
 
 
 def _evidence_record(root: Path, result: dict[str, Any]) -> tuple[Path, str, str]:
@@ -147,7 +154,7 @@ def record_evidence(root: Path, issue: str | None = None) -> str:
         tracker = _tracker(root, result["tag"])
         if tracker is not None:
             receipt += f"\nRelease tracker: {_post_summary(root, tracker, body)}"
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
+    except (ExecutableNotFoundError, OSError, ValueError, subprocess.SubprocessError) as error:
         diagnostic = redact_release_diagnostic(format_exception_diagnostics(error))
         print(console_text(f"Optional issue handoff incomplete: {diagnostic}", sys.stderr), file=sys.stderr)
     return receipt
@@ -285,7 +292,7 @@ def _workflow(root: Path, args: argparse.Namespace) -> None:
 
 def main() -> int:
     """Run one maintainer handoff and print its comment URL or target path."""
-    parser = cli._CommandParser(description=__doc__)
+    parser = CommandParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("draft").add_argument("tag")
     from research_repo_tools.release_workflow import add_commands

@@ -86,8 +86,16 @@ and `path-in-vcs` defaults to the package root. Optional `package-kind` is `auto
 its separate `name` and `steps`. Use the packaged `release-evidence.toml` as a
 scaffold, declaring the consumer's actual native/feature/Cargo gates.
 
-`EvidencePolicy(validation, package, artifact_prefix, guarantee,
-signing_job=None, path_in_vcs="", package_kind="auto", distributions=None)` is immutable. Its `validation` is a
+`EvidencePolicy` is the union of three immutable policies. Select the constructor for the guarantee you need.
+
+| Constructor | Required evidence |
+| --- | --- |
+| `SignedSourcePolicy(validation, package, artifact_prefix, signing_job)` | A separate signing job and its required steps |
+| `CargoArchivePolicy(validation, package, artifact_prefix, signing_job=None)` | A retained Cargo archive and its tool identities |
+| `PythonEvidencePolicy(validation, package, artifact_prefix, distributions, signing_job=None)` | A `PythonDistributionPolicy` declaring filenames and destination |
+
+All three accept the keyword `path_in_vcs` for the package location. The source and Cargo policies also accept `package_kind`, defaulting to `"auto"`.
+The shared `validation` is a
 `release_validation.ValidationPolicy(repository, workflow, workflow_name,
 required_steps, branch="main", runner_labels=())`. Job and step names are exact;
 optional runner-label requirements bind named jobs to declared hosted platforms.
@@ -138,7 +146,7 @@ selection bytes only after all verification succeeds. It performs one selection
 attempt; pending CI rejects with a manual-retry diagnostic. Missing, expired,
 ambiguous, wrong-context and incomplete evidence never select a fallback commit.
 
-Pass an empty dictionary as `collect_files` to receive the verified distribution
+Pass an empty mutable mapping as `collect_files` to receive the verified distribution
 files or Cargo archive by filename. Verification updates the dictionary after
 all checks pass, replacing matching filenames and preserving other entries.
 Signed-source verification adds no files. With an approved Cargo selection in
@@ -215,7 +223,7 @@ exact portable flat-file inventory and provider ZIP digest.
 
 ## Python distribution evidence
 
-Use `package_kind="python"` with `guarantee="python-distributions"` and
+Construct a `PythonEvidencePolicy` with
 `distributions=PythonDistributionPolicy(files, index_url="https://pypi.org",
 max_age_seconds=2592000, max_distribution_bytes=268435456)`. In TOML these are
 `package-kind` and a `[distributions]` table with `files`, optional `index-url`,

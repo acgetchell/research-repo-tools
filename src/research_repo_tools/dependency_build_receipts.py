@@ -28,7 +28,7 @@ from research_repo_tools._wheel_tags import bounded_wheel_filename, wheel_tags
 from research_repo_tools.dependency_build_policy import member_name, native_platform
 from research_repo_tools.dependency_sources import table
 from research_repo_tools.evidence import _load_json
-from research_repo_tools.files import replace_many
+from research_repo_tools.files import _cleanup_temporary_paths, _publish_new_file, _stage_bytes
 
 MAX_WHEEL_BYTES = 256 * 1024 * 1024
 SCHEMA = "research-repo-tools/source-build/v1"
@@ -90,12 +90,9 @@ def _key(directory: Path, *, create: bool = False) -> bytes:
     path = directory / "key"
     if create and not path.exists():
         try:
-            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            _publish_new_file(path, secrets.token_bytes(32))
         except FileExistsError:
             pass
-        else:
-            with os.fdopen(descriptor, "wb") as stream:
-                stream.write(secrets.token_bytes(32))
     key = read_regular(path, 32)
     if len(key) != 32 or os.name != "nt" and path.stat().st_mode & 0o077:
         raise ValueError("source-build signing key is invalid or not private")
@@ -140,6 +137,17 @@ def _check_built_wheel(filename: str, data: bytes, package: str, version: str) -
         raise ValueError(f"{package}: WHEEL tags differ from the source-built wheel filename")
 
 
+def _store_file(path: Path, payload: bytes) -> None:
+    """Publish complete bytes in the private store, retaining a visible commit."""
+    if path.is_symlink() or path.is_junction() or (path.exists() and not path.is_file()):
+        raise ValueError(f"build evidence requires a regular file: {path}")
+    staged = _stage_bytes(path, payload)
+    try:
+        staged.replace(path)
+    finally:
+        _cleanup_temporary_paths((staged,))
+
+
 def _publish_build_receipt(
     root: Path, package: str, version: str, payload: dict[str, object], wheel: Path, *, build_log: bytes, directory: Path | None = None
 ) -> VerifiedBuild:
@@ -165,9 +173,11 @@ def _publish_build_receipt(
     if object_dir.is_symlink() or object_dir.is_junction():
         raise ValueError("build object directory cannot be a link")
     envelope = {"payload": record, "mac": hmac.new(key, canonical(record), "sha256").hexdigest()}
-    replace_many(
-        {object_dir / wheel.name: data, store / (digest(build_log) + ".log"): build_log, store / (_entry(root, package) + ".json"): canonical(envelope)}
-    )
+    # Another checkout can commit a receipt for these same content-addressed
+    # objects as soon as they appear. Only the final receipt is checkout-specific.
+    _store_file(object_dir / wheel.name, data)
+    _store_file(store / (digest(build_log) + ".log"), build_log)
+    _store_file(store / (_entry(root, package) + ".json"), canonical(envelope))
     return verify_build_receipt(root, package, version, table(payload["source"], "source"), directory=store)
 
 

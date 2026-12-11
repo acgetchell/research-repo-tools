@@ -15,6 +15,7 @@ import pytest
 
 from research_repo_tools import config, sarif
 from research_repo_tools.cli import main
+from tests.fixtures import snapshot
 
 
 def document():
@@ -38,6 +39,76 @@ def document():
 
 
 class TestSarifConsumer:
+    @pytest.mark.parametrize("destination", [".", "..", ".git", ".git/refs", "../../policy", "../CONSUMER", "../other-checkout"])
+    def test_split_preserves_checkout_and_configuration_with_external_input(self, tmp_path, destination, capsys):
+        root = tmp_path / "work" / "consumer"
+        root.mkdir(parents=True)
+        (root / "keep").write_bytes(b"checkout")
+        ref = root / ".git/refs/heads/main"
+        ref.parent.mkdir(parents=True)
+        ref.write_bytes(b"retained revision\n")
+        other = root.parent / "other-checkout"
+        other.mkdir()
+        (other / ".git").write_bytes(b"gitdir: ../fixture-metadata\n")
+        source = tmp_path / "input.sarif"
+        source.write_bytes(b'{"version":"2.1.0","runs":[]}')
+        policy = tmp_path / "policy" / "settings.toml"
+        policy.parent.mkdir()
+        original = b'[sarif.drivers]\nScanner=["project."]\n'
+        policy.write_bytes(original)
+        before = snapshot(tmp_path)
+
+        assert main(["--config", str(policy), "--root", str(root), "sarif", "split", str(source), "--output", destination]) == 1
+        streams = capsys.readouterr()
+        error = (
+            "must not replace a checkout or Git metadata"
+            if destination in {".git", ".git/refs", "../other-checkout"}
+            else "must not contain the consumer root or a configuration input"
+        )
+        assert streams.out == "" and error in streams.err
+        assert snapshot(tmp_path) == before
+
+    def test_split_protects_separate_worktree_and_common_git_directories(self, tmp_path, subtests, capsys):
+        root = tmp_path / "consumer"
+        root.mkdir()
+        metadata = tmp_path / "storage" / "worktree"
+        metadata.mkdir(parents=True)
+        common = tmp_path / "shared"
+        common.mkdir()
+        (root / ".git").write_bytes(b"gitdir: ../storage/worktree\n")
+        (metadata / "commondir").write_bytes(b"../../shared\n")
+        policy = root / "settings.toml"
+        policy.write_bytes(b'[sarif.drivers]\nScanner=["project."]\n')
+        (root / "input.sarif").write_bytes(b'{"version":"2.1.0","runs":[]}')
+        args = ["--config", str(policy), "sarif", "split", "input.sarif"]
+        before = snapshot(tmp_path)
+        for destination in (metadata, metadata.parent, metadata / "logs", common / "refs"):
+            with subtests.test(output=destination):
+                assert main([*args, "--output", str(destination)]) == 1
+                assert "Git metadata" in capsys.readouterr().err
+                assert snapshot(tmp_path) == before
+        assert main([*args, "--output", "reports", "--github-output", str(common / "output")]) == 1
+        assert "Git metadata" in capsys.readouterr().err
+        assert snapshot(tmp_path) == before
+
+    @pytest.mark.parametrize("hardlink", [False, True], ids=["direct", "hardlink"])
+    def test_split_preserves_configuration_used_as_command_file(self, tmp_path, capsys, hardlink):
+        policy = tmp_path / "settings.toml"
+        original = b'[sarif.drivers]\nScanner=["project."]\n'
+        policy.write_bytes(original)
+        (tmp_path / "input.sarif").write_bytes(b'{"version":"2.1.0","runs":[]}')
+        sidecar = policy
+        if hardlink:
+            sidecar = tmp_path / "github-output"
+            sidecar.hardlink_to(policy)
+        args = ["--config", str(policy), "sarif", "split", "input.sarif", "--output", "reports", "--github-output", sidecar.name]
+        assert main(args) == 1
+        streams = capsys.readouterr()
+        assert streams.out == "" and "sidecar must not overwrite a configuration input" in streams.err
+        assert sidecar.samefile(policy)
+        assert policy.read_bytes() == original
+        assert not (tmp_path / "reports").exists()
+
     def test_source_link_stored_inside_output_is_rejected(self, subtests):
         for directory_link in (False, True):
             with subtests.test(directory_link=directory_link), tempfile.TemporaryDirectory() as directory:

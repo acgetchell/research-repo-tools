@@ -573,6 +573,7 @@ def _positive_id(value: str) -> int:
 
 
 def add_commands(release) -> None:
+    """Register the maintainer workflow operations under the release command group."""
     commands = release.add_parser("workflow", help="stage, review and promote the retained exact-commit release").add_subparsers(
         dest="operation", required=True
     )

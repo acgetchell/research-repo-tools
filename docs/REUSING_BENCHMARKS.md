@@ -383,7 +383,8 @@ Missing receipts, a failed content check or a workflow without evidence of exhau
 ### Verify a staged Python benchmark
 
 The generated release-benchmarks workflow checks either signed Cargo archives or Python distributions against the configured native CI policy.
-For a Python workflow with a separate draft preflight, run the installed verifier outside the release checkout after that job succeeds. Pass the captured target file,
+For a Python workflow with a separate draft preflight, run the installed verifier outside the release checkout after that job succeeds.
+Pass the captured target file,
 that job's attempt output, the package name and the benchmark asset name from the consumer's release policy.
 
 ```bash

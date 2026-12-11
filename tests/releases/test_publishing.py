@@ -283,11 +283,11 @@ def test_registry_cli_blocks_existing_versions_and_unavailable_evidence(consumer
 
     settings, _, _ = consumer
     args = cli.parser().parse_args(["release", "registry", "v1.2.3", "--expect", "absent"])
-    visible = registry.RegistryVersion("pypi", "sample", "1.2.3", True)
+    visible = registry.RegistryVersion(package="sample", version="1.2.3", status="published-pypi")
     monkeypatch.setattr(registry, "lookup_version", lambda *args: visible)
     with pytest.raises(ValueError, match="already present"):
         cli.run(args, settings)
-    monkeypatch.setattr(registry, "lookup_version", lambda *args: replace(visible, present=False))
+    monkeypatch.setattr(registry, "lookup_version", lambda *args: replace(visible, status=registry.AbsentVersion("pypi")))
     assert cli.run(args, settings) == 0
 
     def unavailable(*args):

@@ -52,12 +52,36 @@ def fixture_git(root: Path, *args: str, input: bytes | None = None) -> bytes:
 
 
 class TestPublicationConsumer:
+    def test_publication_globs_use_portable_case_sensitive_spelling(self, tmp_path):
+        root = tmp_path.resolve()
+        (root / "README.md").write_bytes(DOCUMENT)
+        (root / "rates.csv").write_bytes(b"rates")
+        (root / "historic.CSV").write_bytes(b"historic")
+        inputs = {"rates.csv": b"rates"}
+        check = GlobCheck(("*.csv",), ("rates.csv",))
+        plan = plan_publication(root, "README.md", MARKERS, "Timings", inputs=inputs, glob_checks=(check,))
+        assert publish_publication(plan) == (root / "README.md",)
+        with pytest.raises(ValueError, match="source pattern has no matches"):
+            plan_publication(root, "README.md", MARKERS, "Timings", inputs=inputs, glob_checks=(GlobCheck(("RATES.csv",), ("rates.csv",)),))
+
     def test_publication_checks_require_distinct_path_entries(self, subtests):
         with pytest.raises(ValueError, match="sequence"):
             GitCheck("v1.0.0", cast(Any, "ab"))
         for patterns, paths in ((iter(()), ("report",)), (("*.md",), iter(()))):
             with subtests.test(patterns=patterns, paths=paths), pytest.raises(ValueError, match="nonempty"):
                 GlobCheck(cast(Any, patterns), cast(Any, paths))
+
+    def test_rechecking_a_case_insensitive_inventory_detects_new_matches(self, tmp_path):
+        root = tmp_path.resolve()
+        (root / "README.md").write_bytes(DOCUMENT)
+        (root / "rates.csv").write_bytes(b"rates")
+        plan = plan_publication(
+            root, "README.md", MARKERS, "Timings", inputs={"rates.csv": b"rates"}, glob_checks=(GlobCheck(("*.CSV",), ("rates.csv",), case_sensitive=False),)
+        )
+        (root / "new.CsV").write_bytes(b"new")
+        with pytest.raises(ValueError, match="inventory changed"):
+            publish_publication(plan)
+        assert (root / "README.md").read_bytes() == DOCUMENT
 
     def test_preview_distinguishes_creating_an_empty_output_from_a_noop(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -237,7 +261,8 @@ class TestPublicationConsumer:
             plan = plan_publication(root, "README.md", MARKERS, "Timings", inputs=complete, glob_checks=(check,))
             assert publish_publication(plan) == (root / "README.md",)
 
-    def test_preparation_rechecks_source_and_harness_inventories_before_writing(self, subtests) -> None:
+    @pytest.mark.parametrize("record_windows_rule", [False, True])
+    def test_preparation_rechecks_source_and_harness_inventories_before_writing(self, subtests, record_windows_rule) -> None:
         for directory in ("source", "harness"):
             for mutation in ("add", "remove", "rename", "edit"):
                 with subtests.test(directory=directory, mutation=mutation), tempfile.TemporaryDirectory() as temporary:
@@ -249,18 +274,22 @@ class TestPublicationConsumer:
                     retained = load_evidence(root / "evidence.json", root / "manifest.json")
                     sources = dict(retained.sources)
                     harness_digest = fingerprint_files(root, (Path("harness/measured.rs"),))
+                    context = {"release": "v1.1.0", "mode": "working-tree", "fingerprint-schema": "research-repo-tools/files/v1"}
+                    if record_windows_rule:
+                        context["phase-source-case-sensitive"] = "false"
                     sources["current"] = replace(
                         sources["current"],
                         source_sha256=fingerprint_files(root, (Path("source/measured.rs"),)),
                         harness_sha256=harness_digest,
-                        context=(("release", "v1.1.0"), ("mode", "working-tree"), ("fingerprint-schema", "research-repo-tools/files/v1")),
+                        context=tuple(context.items()),
                     )
                     publish_evidence(
                         Evidence(retained.payload, retained.payload_schema, tuple(sources.items())), root / "evidence.json", root / "manifest.json"
                     )
                     baseline, current = config.split("[provenance.current]", 1)
+                    extension = "RS" if record_windows_rule or os.name == "nt" else "rs"
                     config = (
-                        'repository="example/project"\ntag-policy="prepare"\ncurrent-sources=["source/*.rs"]\ncurrent-harness=["harness/*.rs"]\n'
+                        f'repository="example/project"\ntag-policy="prepare"\ncurrent-sources=["source/*.{extension}"]\ncurrent-harness=["harness/*.{extension}"]\n'
                         + baseline
                         + "[provenance.current]"
                         + current.replace("c" * 64, harness_digest, 1)

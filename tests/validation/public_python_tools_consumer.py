@@ -2,7 +2,6 @@
 
 import contextlib
 import io
-import json
 import subprocess
 import tempfile
 from importlib.metadata import requires, version
@@ -13,6 +12,7 @@ import pytest
 from packaging.requirements import Requirement
 
 from research_repo_tools.cli import main
+from research_repo_tools.toml_source import string_literal
 
 
 class TestPythonTools:
@@ -200,7 +200,7 @@ class TestPythonTools:
         uv_version = subprocess.run(["uv", "--version"], capture_output=True, check=True, text=True).stdout.split()[1]
         manifest = self.manifest.replace(
             "[tool.research-repo-tools.toolchain]",
-            f'[tool.uv]\nrequired-version="=={uv_version}"\npackage=false\nfind-links=[{json.dumps(registry)}]\n[tool.research-repo-tools.toolchain]',
+            f'[tool.uv]\nrequired-version="=={uv_version}"\npackage=false\nfind-links=[{string_literal(registry)}]\n[tool.research-repo-tools.toolchain]',
         )
         manifest = manifest.replace('"ruff"', '"ruff==0.1.0"')
         manifest = manifest.replace("[tool.research-repo-tools.toolchain]\ninherit-python-tools=true\n", "")

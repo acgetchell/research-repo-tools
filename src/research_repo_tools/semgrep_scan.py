@@ -21,7 +21,7 @@ from research_repo_tools import config, security, semgrep, semgrep_tool
 from research_repo_tools.evidence import _load_json, _object, deterministic_json
 from research_repo_tools.files import _directory_target, _path_keys, publish_directory, replace_many
 from research_repo_tools.sarif import _metadata_references, _objects, _reindex_reference, _rule_id, _rule_relationships, _run
-from research_repo_tools.scanner_output import FindingOutput
+from research_repo_tools.scanner_output import FindingOutput, _check_report_paths
 from research_repo_tools.security import security_inventory
 from research_repo_tools.selection import argument_batches
 from research_repo_tools.semgrep_docs import RustBlock, documentation_blocks
@@ -522,6 +522,10 @@ def scan(
         ):
             raise ValueError("Semgrep output directory must not contain selected inputs")
     _directory_target(destination)
+    inputs = (settings.root / "pyproject.toml",)
+    if policy.config is not None:
+        inputs += (settings.path(policy.config),)
+    _check_report_paths(destination, root=settings.root, inputs=inputs, sidecar=marker)
     if marker.is_symlink() or marker.is_junction():
         raise ValueError("Semgrep attempt marker must not be a link")
     attempt: dict[str, Any] = {"schema": 1, "attempt": str(uuid.uuid4()), "published": False, "exit_code": None, "reports": {}}

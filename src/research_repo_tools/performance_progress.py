@@ -6,6 +6,7 @@ import sys
 import time
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
+from fractions import Fraction
 from threading import TIMEOUT_MAX, Event, Thread
 from typing import TextIO
 
@@ -65,7 +66,7 @@ class ProgressReporter:
         self.suite: str | None = None
         self._last = -math.inf
         self.last_event: str | None = None
-        self._rates: dict[str, float] = {}
+        self._rates: dict[str, Fraction] = {}
         self._remaining: dict[str, int] = {}
         self._inventory: dict[tuple[str, str], int] = {}
         self._accepted: dict[tuple[str, str], int] = {}
@@ -111,8 +112,7 @@ class ProgressReporter:
         self._remaining[work_class] -= count
         self.completed += count
         if count and not retained:
-            numerator, denominator = elapsed.as_integer_ratio()
-            self._rates[work_class] = numerator / (denominator * count)
+            self._rates[work_class] = Fraction(elapsed) / count
         self.emit("retained" if retained else "validated", force=True)
 
     def _compatible_eta(self) -> float | None:
@@ -120,10 +120,9 @@ class ProgressReporter:
         if not self._rates:
             return None
         try:
-            estimate = sum(self._remaining[key] * rate for key, rate in self._rates.items())
+            return float(sum(self._remaining[key] * rate for key, rate in self._rates.items()))
         except OverflowError:
             return None
-        return estimate if math.isfinite(estimate) else None
 
     def emit(self, event: str, *, force: bool = False) -> None:
         """Publish one snapshot; ordinary heartbeats obey the configured cadence."""
@@ -208,10 +207,10 @@ class ProgressReporter:
                 stopped.set()
 
         worker = Thread(target=heartbeat, name="performance-progress", daemon=True)
-        if self.mode != "none" or self.observer is not None:
-            worker.start()
         body_error = None
         try:
+            if self.mode != "none" or self.observer is not None:
+                worker.start()
             yield
         except BaseException as error:
             body_error = error

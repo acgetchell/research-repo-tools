@@ -13,7 +13,7 @@ from research_repo_tools.criterion import COMPARISON_SCHEMA, Estimate, Sample, c
 from research_repo_tools.evidence import Evidence, Provenance, publish_evidence
 from research_repo_tools.performance_reports import load_report_plan
 from research_repo_tools.publication import publish_publication
-from research_repo_tools.report_inventory import check_report
+from research_repo_tools.report_inventory import StaleReport, check_report
 
 
 def snapshot(root):
@@ -34,7 +34,7 @@ class TestReportInventory:
                 self.fixture(root, schema)
                 before = snapshot(root)
                 with patch("research_repo_tools.measurement.measure_pair", side_effect=AssertionError("check measured")):
-                    assert check_report(root, "report.toml").status == "uninitialized"
+                    assert check_report(root, "report.toml") == "uninitialized"
                     output = io.StringIO()
                     with redirect_stdout(output):
                         assert main(["--root", str(root), "performance", "promote", "report.toml", "--check"]) == 0
@@ -106,11 +106,11 @@ class TestReportInventory:
             publish_evidence(retained, root / "scratch/run.json", root / "scratch/evidence.json")
             publish_publication(load_report_plan(root, "report.toml", payload="scratch/run.json", manifest="scratch/evidence.json"))
             before = snapshot(root)
-            assert check_report(root, "report.toml").status == "current"
+            assert check_report(root, "report.toml") == "current"
             assert snapshot(root) == before
             current = root / "docs/history/current.md"
             current.write_bytes(current.read_bytes() + b"stale\n")
-            assert check_report(root, "report.toml").status == "stale"
+            assert check_report(root, "report.toml") == StaleReport((current.resolve(),))
             envelope = next((root / "docs/history").glob("*.evidence.json"))
             envelope.write_bytes(b"{}")
             before = snapshot(root)

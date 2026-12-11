@@ -17,7 +17,7 @@ from packaging.utils import canonicalize_name as canonicalize_name
 from packaging.version import InvalidVersion, Version
 
 from research_repo_tools import config, python_locks, python_resolution
-from research_repo_tools._diagnostics import workflow_diagnostic
+from research_repo_tools._diagnostics import CommandParser, workflow_diagnostic
 from research_repo_tools.dependency_policy import project_manifests
 from research_repo_tools.files import preserve_files, replace_if_unchanged
 from research_repo_tools.process import ExecutableNotFoundError, format_exception_diagnostics, run_safe_command
@@ -66,16 +66,21 @@ def _python_constraints(project: dict[str, object]) -> SpecifierSet:
     return constraints
 
 
-def _upgradeable_pin(requirement: Requirement) -> DevPin | None:
-    """Return the exact registry pin when its version can serve as an upgrade floor."""
+def _exact_pin_version(requirement: Requirement) -> str | None:
+    """Read a single unconditional registry version, including exact local builds."""
     specifiers = list(requirement.specifier)
     if requirement.extras or requirement.marker is not None or requirement.url is not None or len(specifiers) != 1:
         return None
     specifier = specifiers[0]
-    # A local version selects a particular build and cannot become an ordered floor.
-    if specifier.operator != "==" or "*" in specifier.version or Version(specifier.version).local is not None:
+    return specifier.version if specifier.operator == "==" and "*" not in specifier.version else None
+
+
+def _upgradeable_pin(requirement: Requirement) -> DevPin | None:
+    """A local build selects one artifact and cannot serve as an ordered upgrade floor."""
+    version = _exact_pin_version(requirement)
+    if version is None or Version(version).local is not None:
         return None
-    return DevPin(requirement.name, specifier.version)
+    return DevPin(requirement.name, version)
 
 
 def _group_pins(groups: dict[str, object], group: str) -> dict[str, DevPin]:
@@ -146,7 +151,7 @@ def parse_project(text: str, *, toolchain: config.ToolchainSettings | None = Non
 
     project = _required_table(data, "project")
     pins = list(_group_pins(_required_table(data, "dependency-groups"), "dev").values())
-    fixed_sources = python_resolution.fixed_source_names(text) | {canonicalize_name(name) for name in preserve}
+    fixed_sources = python_resolution.fixed_source_names(data) | {canonicalize_name(name) for name in preserve}
     pins = [pin for pin in pins if canonicalize_name(pin.name) not in fixed_sources]
     if toolchain is None:
         tool = config._table(data.get("tool", {}), "tool")
@@ -219,7 +224,7 @@ def _resolution_requirements(text: str, pins: list[DevPin]) -> list[str]:
         requirements.append(dependency)
 
     groups = _required_table(data, "dependency-groups")
-    python_constraints = python_resolution.group_constraints(text)
+    python_constraints = python_resolution.group_constraints(data)
     runtime_count = len(requirements)
     dev = groups.get("dev")
     if not isinstance(dev, list):
@@ -238,7 +243,6 @@ def _resolution_requirements(text: str, pins: list[DevPin]) -> list[str]:
         except InvalidRequirement as error:
             msg = f"dependency-groups.dev contains an invalid requirement: {raw_requirement!r}"
             raise ValueError(msg) from error
-        specifiers = list(requirement.specifier)
         if canonicalize_name(str(project.get("name", ""))) == canonicalize_name(requirement.name) and requirement.extras:
             # The maintainer's dev group selects its own optional tool profile.
             # Resolve those local pins, not a different published self dependency.
@@ -250,16 +254,7 @@ def _resolution_requirements(text: str, pins: list[DevPin]) -> list[str]:
                 requirements.extend(entries)
             continue
         pin = managed.get(canonicalize_name(requirement.name))
-        if (
-            pin is not None
-            and not requirement.extras
-            and requirement.marker is None
-            and requirement.url is None
-            and len(specifiers) == 1
-            and specifiers[0].operator == "=="
-            and "*" not in specifiers[0].version
-            and specifiers[0].version == pin.version
-        ):
+        if pin is not None and _exact_pin_version(requirement) == pin.version:
             requirements.append(f"{pin.name}>={pin.version}")
         else:
             requirements.append(raw_requirement)
@@ -351,17 +346,8 @@ def _masked_manifest(text: str, managed_names: frozenset[str]) -> dict[str, obje
         except InvalidRequirement:
             masked.append(entry)
             continue
-        specifiers = list(requirement.specifier)
         normalized = canonicalize_name(requirement.name)
-        if (
-            normalized in managed_names
-            and not requirement.extras
-            and requirement.marker is None
-            and requirement.url is None
-            and len(specifiers) == 1
-            and specifiers[0].operator == "=="
-            and "*" not in specifiers[0].version
-        ):
+        if normalized in managed_names and _exact_pin_version(requirement) is not None:
             masked.append(f"{normalized}==<managed-version>")
         else:
             masked.append(entry)
@@ -444,7 +430,7 @@ def update_project_groups(
         text = original.decode("utf-8")
         document = tomllib.loads(text)
         groups = config._table(document.get("dependency-groups", {}), "dependency-groups")
-        local_sources = python_resolution.fixed_source_names(text)
+        local_sources = python_resolution.fixed_source_names(document)
         if path == manifest:
             workspace_sources = local_sources
         fixed = workspace_sources | local_sources | {canonicalize_name(name) for name in preserve}
@@ -565,7 +551,7 @@ def _apply_dev_pins(
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse command-line arguments."""
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = CommandParser(description=__doc__)
     parser.add_argument(
         "--pyproject",
         type=Path,

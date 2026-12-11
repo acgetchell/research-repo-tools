@@ -250,7 +250,7 @@ def retained_fixture(*, baseline_point: float = 10, mean_offset: float = 0, conf
                 {"iters": [1, 2, 3], "times": [point, point * 2, point * 3]},
             )
             cases.append(CompleteCase(identity.replace(" / ", "_"), *((json.dumps(value) + "\r\n").encode("utf-8") for value in native)))
-        phases.append((phase, CompleteSample(CompletePolicy(identities, sample_count=3, confidence_level=confidence_level), tuple(cases))))
+        phases.append((phase, CompleteSample(CompletePolicy(identities, sampling=UniformCount(3), confidence_level=confidence_level), tuple(cases))))
         context = {
             "phase": phase,
             "release": "v1.0.0" if phase == "baseline" else "v1.1.0",
@@ -693,8 +693,8 @@ raw-files=["benchmark.json", "estimates.json", "sample.json", "tukey.json"]
             alternatives = [
                 replace(
                     plan,
-                    baseline=replace(plan.baseline, policy=CompletePolicy(("library / 2", "reference / 2"), sample_count=4)),
-                    current=replace(plan.current, policy=CompletePolicy(("library / 2",), sample_count=4)),
+                    baseline=replace(plan.baseline, policy=CompletePolicy(("library / 2", "reference / 2"), sampling=UniformCount(4))),
+                    current=replace(plan.current, policy=CompletePolicy(("library / 2",), sampling=UniformCount(4))),
                 ),
                 replace(plan, baseline=replace(plan.baseline, command=("other",))),
                 replace(plan, baseline=replace(plan.baseline, gate=("other",))),
@@ -793,7 +793,7 @@ raw-files=["benchmark.json", "estimates.json", "sample.json", "tukey.json"]
                     (DiscoveryCommand("native", (sys.executable, "-X", "utf8", "-c", f"print({listing!r})")),),
                     required=selected.policy.expected,
                 )
-                phases[phase] = replace(selected, policy=DiscoveryPolicy(discovery, sample_count=3))
+                phases[phase] = replace(selected, policy=DiscoveryPolicy(discovery, sampling=UniformCount(3)))
             plan = replace(plan, **phases, series=(*plan.series, DiscoveredSeries("all library", "current", ("*",), ("reference*",))))
             with patch("research_repo_tools.measurement.resolve_revision", return_value="a" * 40):
                 evidence = measure_prepared_pair(baseline, current, plan, ReleasePair("v1.1.0", "v1.0.0"))
@@ -1066,7 +1066,9 @@ Selection coverage:
                         assert f"| {ratio} | {reduction} |" in table
         for level, label in ((0.9555, "95.55%"), (0.9999999, "99.99999%")):
             with subtests.test(level=level):
-                table = render_run_table(retained_fixture(confidence_level=level), initial, style=RunTableStyle(timing_legend=True))
+                evidence = retained_fixture(confidence_level=level)
+                assert f"({level} confidence)" in render_run_table(evidence, initial)
+                table = render_run_table(evidence, initial, style=RunTableStyle(timing_legend=True))
                 assert f"Confidence level: {label}." in table
 
     def test_table_confidence_is_independent_of_decimal_context(self, subtests):
@@ -1248,6 +1250,8 @@ ratio-suffix="×"
 
     def test_presentation_invalid_coordinates_units_and_mappings_fail(self, subtests):
         evidence, layout = retained_fixture(), presentation_layout()
+        with pytest.raises(ValueError, match="key/value pairs"):
+            replace(layout.series[0], rows=("ab",))
         for coordinate in (True, "2", float("nan"), float("inf"), 10**1000):
             with subtests.test(coordinate=coordinate), pytest.raises(ValueError):
                 RunRow("x", "X", coordinate)  # ty: ignore[invalid-argument-type]  Exercise untyped runtime callers.
@@ -1483,6 +1487,25 @@ ratio-suffix="×"
                 CoordinatePlot("T", "X", "Y"),
             )
 
+    def test_adjacent_integer_workloads_retain_coordinates_in_csv_and_svg(self, subtests):
+        origin = 2**53
+        layout = replace(
+            presentation_layout(),
+            rows=(RunRow("low", "Low", float(origin)), RunRow("two", "Two", origin + 1), RunRow("high", "High", origin + 2)),
+            missing="unavailable",
+        )
+        evidence = retained_fixture()
+        rows = csv.DictReader(io.StringIO(serialize_run_csv(evidence, layout).decode()))
+        assert {row["coordinate"] for row in rows if row["row"] == "two"} == {str(origin + 1)}
+        for scale in ("linear", "log"):
+            with subtests.test(scale=scale):
+                svg = ET.fromstring(render_coordinate_svg(evidence, layout, CoordinatePlot("Timing", "Size", "Time", x_scale=scale)))
+                points = svg.findall(".//{http://www.w3.org/2000/svg}circle")
+                assert len(points) == len(layout.series)
+                for point in points:
+                    assert float(point.attrib["cx"]) == pytest.approx(490.0, abs=1e-6, rel=0)
+                    assert f"x={origin + 1}:" in "".join(point.itertext())
+
     def test_required_discovery_compatibility_is_checked_before_gates(self, subtests):
         for matching in (True, False, "missing"):
             with subtests.test(matching=matching), tempfile.TemporaryDirectory() as directory:
@@ -1493,17 +1516,18 @@ ratio-suffix="×"
                 (current / "bench.py").write_text(bench, encoding="utf-8", newline="\n")
                 fixture(baseline)
                 command = DiscoveryCommand("suite", (sys.executable, "-c", "print('library / 2: benchmark'); print('reference / 2: benchmark')"))
-                policy = DiscoveryPolicy(DiscoveryPlan((command,)), sample_count=3)
+                policy = DiscoveryPolicy(DiscoveryPlan((command,)), sampling=UniformCount(3))
                 plan = replace(
                     plan,
                     measurement=replace(plan.measurement, compatible=(*plan.measurement.compatible, "context.discovery-inventory")),
                     baseline=replace(plan.baseline, policy=policy),
                     current=replace(
-                        plan.current, policy=policy if matching is True else DiscoveryPolicy(DiscoveryPlan((replace(command, name="other"),)), sample_count=3)
+                        plan.current,
+                        policy=policy if matching is True else DiscoveryPolicy(DiscoveryPlan((replace(command, name="other"),)), sampling=UniformCount(3)),
                     ),
                 )
                 if matching == "missing":
-                    plan = replace(plan, current=replace(plan.current, policy=CompletePolicy(("library / 2", "reference / 2"), sample_count=3)))
+                    plan = replace(plan, current=replace(plan.current, policy=CompletePolicy(("library / 2", "reference / 2"), sampling=UniformCount(3))))
                 with patch("research_repo_tools.measurement.resolve_revision", return_value="a" * 40):
                     if matching is True:
                         evidence = measure_prepared_pair(baseline, current, plan, ReleasePair("v1.1.0", "v1.0.0"))
@@ -1535,7 +1559,7 @@ ratio-suffix="×"
                     + "; "
                     + "; ".join(f"print({identity + ': benchmark'!r})" for identity in original.policy.expected)
                 )
-                discovery = DiscoveryPolicy(DiscoveryPlan((DiscoveryCommand("suite", (python.name, "-c", listing)),)), sample_count=3)
+                discovery = DiscoveryPolicy(DiscoveryPlan((DiscoveryCommand("suite", (python.name, "-c", listing)),)), sampling=UniformCount(3))
                 phases[phase] = replace(
                     original,
                     command=(python.name, *original.command[1:]),
@@ -1617,7 +1641,7 @@ if '--list' in sys.argv:
                         "print('library / 2: benchmark'); print('reference / 2: benchmark')"
                     )
                 )
-                policy = DiscoveryPolicy(DiscoveryPlan((DiscoveryCommand("suite", (sys.executable, "-c", code)),)), sample_count=3)
+                policy = DiscoveryPolicy(DiscoveryPlan((DiscoveryCommand("suite", (sys.executable, "-c", code)),)), sampling=UniformCount(3))
                 plan = replace(plan, baseline=replace(plan.baseline, policy=policy))
                 with (
                     patch("research_repo_tools.measurement.resolve_revision", return_value="a" * 40),
@@ -2111,7 +2135,7 @@ if '--list' in sys.argv:
             assert (root / "docs/current.md").read_bytes() == before
 
     def test_completeness_rejects_missing_samples_statistics_intervals_and_duplicate_ids(self, subtests):
-        policy = CompletePolicy(("semantic / id",), sample_count=3)
+        policy = CompletePolicy(("semantic / id",), sampling=UniformCount(3))
         benchmark = b'{"full_id":"semantic / id"}'
         estimates = deterministic_json(
             {stat: {"point_estimate": 2, "confidence_interval": {"lower_bound": 1, "upper_bound": 3, "confidence_level": 0.95}} for stat in ("mean", "median")}
@@ -2279,14 +2303,14 @@ if '--list' in sys.argv:
                         }
                     )
                 )
-                policy = CompletePolicy(("semantic / id",), sample_count=3)
+                policy = CompletePolicy(("semantic / id",), sampling=UniformCount(3))
                 assert collect_complete_sample(root, "new", policy).cases[0].storage_path == storage
                 (sample / "sample.json").unlink()
                 with pytest.raises(ValueError, match="incomplete"):
                     collect_complete_sample(root, "new", policy)
 
     def test_supplemental_names_fail_before_tree_access(self, subtests):
-        policy = CompletePolicy(("case",), sample_count=3)
+        policy = CompletePolicy(("case",), sampling=UniformCount(3))
         for names in (("../escape.json",), ("benchmark.json",), ("Extra.json", "extra.json"), ("café.json", "cafe\u0301.json")):
             with subtests.test(names=names), patch.object(Path, "walk", side_effect=AssertionError("unexpected tree access")):
                 with pytest.raises(ValueError):
@@ -2310,7 +2334,7 @@ if '--list' in sys.argv:
             case = mixed_case("case", 3)
             for name, payload in (("benchmark", case.benchmark), ("estimates", case.estimates), ("sample", case.sample)):
                 (sample / f"{name}.json").write_bytes(payload)
-            policy = CompletePolicy(("case",), sample_count=3)
+            policy = CompletePolicy(("case",), sampling=UniformCount(3))
             extra = sample / "tukey.json"
             retained = b"[1, 2, 3, 4]\r\n"
             extra.write_bytes(retained)
@@ -2350,9 +2374,9 @@ if '--list' in sys.argv:
             assert not extra.is_file()
             script = """import sys
 from pathlib import Path
-from research_repo_tools.complete_runs import CompletePolicy, collect_complete_sample
+from research_repo_tools.complete_runs import CompletePolicy, UniformCount, collect_complete_sample
 try:
-    collect_complete_sample(Path(sys.argv[1]), 'new', CompletePolicy(('case',), sample_count=3), raw_files=('tukey.json',))
+    collect_complete_sample(Path(sys.argv[1]), 'new', CompletePolicy(('case',), sampling=UniformCount(3)), raw_files=('tukey.json',))
 except ValueError as error:
     assert 'regular JSON files' in str(error), error
 else:
@@ -2527,10 +2551,10 @@ class TestHeterogeneousConsumer:
             plan = load_measurement(root, "benchmark.toml")
         assert isinstance(plan, CommonHarnessPlan)
         assert plan.schema == 3
-        assert dict(plan.baseline.policy.sample_counts) == {"library/workload": 10, "reference/workload": 100}
+        assert plan.baseline.policy.sampling == PerCaseCounts((("library/workload", 10), ("reference/workload", 100)))
 
     def test_exact_counts_and_original_bytes_round_trip_through_public_api(self):
-        policy = CompletePolicy(tuple(identity for identity, _ in COUNTS), sample_count=None, sample_counts=COUNTS)
+        policy = CompletePolicy(tuple(identity for identity, _ in COUNTS), sampling=PerCaseCounts(COUNTS))
         cases = tuple(mixed_case(identity, count) for identity, count in COUNTS)
         sample = CompleteSample(policy, cases)
         assert tuple(policy.count_for(identity) for identity, _ in COUNTS) == (10, 15, 20, 25, 100)
@@ -2550,30 +2574,30 @@ class TestHeterogeneousConsumer:
             policy.count_for("stored_15")
         for uniform in (10, 100):
             with pytest.raises(ValueError, match="raw samples"):
-                CompleteSample(CompletePolicy(policy.expected, sample_count=uniform), cases)
+                CompleteSample(CompletePolicy(policy.expected, sampling=UniformCount(uniform)), cases)
 
     def test_policy_rejects_missing_extra_overlapping_and_invalid_assignments(self, subtests):
         expected = tuple(identity for identity, _ in COUNTS)
         for assignments in ((), COUNTS[:-1], (*COUNTS, ("unexpected", 10)), (*COUNTS, COUNTS[0])):
             with subtests.test(assignments=assignments), pytest.raises(ValueError):
-                CompletePolicy(expected, sample_count=None, sample_counts=assignments)
+                CompletePolicy(expected, sampling=PerCaseCounts(assignments))
         for count in (True, 1, 0, -1, 10.0, "10", None):
             with subtests.test(count=count), pytest.raises(ValueError):
-                CompletePolicy(("case",), sample_count=None, sample_counts=(("case", count),))  # ty: ignore[invalid-argument-type]  Exercise untyped input.
+                CompletePolicy(("case",), sampling=PerCaseCounts((("case", count),)))  # ty: ignore[invalid-argument-type]  Exercise untyped input.
         per_case = PerCaseCounts(COUNTS)
-        assert CompletePolicy(expected, sample_counts=COUNTS) == CompletePolicy(expected, sampling=per_case)
+        assert replace(CompletePolicy(expected), sampling=per_case).sampling == per_case
         assert CompletePolicy(expected).sampling == UniformCount(100)
+        with pytest.raises(TypeError, match="sample_count"):
+            CompletePolicy(expected, sample_count=100, sampling=per_case)  # ty: ignore[unknown-argument]  Mixed constructor options.
         with pytest.raises(ValueError, match="exactly one"):
-            CompletePolicy(expected, sample_count=100, sampling=per_case)
-        with pytest.raises(ValueError, match="exactly one"):
-            CompletePolicy(expected, sample_count=100, sample_counts=COUNTS)
+            parse_policy(json.dumps({**json.loads(serialize_policy(CompletePolicy(expected))), "sample_counts": dict(COUNTS)}).encode())
         mutable = list(COUNTS)
-        policy = CompletePolicy(expected, None, sample_counts=mutable)  # ty: ignore[invalid-argument-type]  Verify defensive copying.
+        policy = CompletePolicy(expected, sampling=PerCaseCounts(mutable))  # ty: ignore[invalid-argument-type]  Verify defensive copying.
         mutable.clear()
-        assert policy.sample_counts == tuple(sorted(COUNTS))
+        assert policy.sampling == PerCaseCounts(COUNTS)
 
     def test_mixed_samples_still_require_inventory_counts_and_complete_intervals(self, subtests):
-        policy = CompletePolicy(tuple(identity for identity, _ in COUNTS), None, sample_counts=COUNTS)
+        policy = CompletePolicy(tuple(identity for identity, _ in COUNTS), sampling=PerCaseCounts(COUNTS))
         cases = tuple(mixed_case(identity, count) for identity, count in COUNTS)
         first = cases[0]
         for changed in (
@@ -2596,7 +2620,7 @@ class TestHeterogeneousConsumer:
         phases = tuple(
             (
                 phase,
-                replace(sample, policy=replace(sample.policy, sample_count=None, sample_counts=tuple((identity, 3) for identity in sample.policy.expected))),
+                replace(sample, policy=replace(sample.policy, sampling=PerCaseCounts(tuple((identity, 3) for identity in sample.policy.expected)))),
             )
             for phase, sample in run.phases
         )
@@ -2612,9 +2636,9 @@ class TestHeterogeneousConsumer:
             )
             with subtests.test(missing=missing), pytest.raises(ValueError):
                 validate_run_evidence(replace(explicit, sources=sources))
-        policy = CompletePolicy(("case",), None, sample_counts=(("case", 10),))
+        policy = CompletePolicy(("case",), sampling=PerCaseCounts((("case", 10),)))
         sample = CompleteSample(policy, (mixed_case("case", 10),))
-        other = CompleteSample(replace(policy, sample_counts=(("case", 15),)), (mixed_case("case", 15),))
+        other = CompleteSample(replace(policy, sampling=PerCaseCounts((("case", 15),))), (mixed_case("case", 15),))
         independent = CompleteRun((("baseline", sample), ("current", other)), (RunSeries("Selected", "current", (("x", "case"),)),), schema=RUN_SCHEMA_V2)
         validate_run_evidence(sampling_evidence(independent, old.sources))
         with pytest.raises(ValueError, match="uniform"):
@@ -2639,7 +2663,7 @@ class TestHeterogeneousConsumer:
             validate_run_evidence(Evidence(serialize_run(explicit_run), RUN_SCHEMA_V2, evidence.sources))
 
     def test_serialized_policy_and_run_reject_missing_extra_and_duplicate_fields(self, subtests):
-        policy = CompletePolicy(tuple(identity for identity, _ in COUNTS), None, sample_counts=COUNTS)
+        policy = CompletePolicy(tuple(identity for identity, _ in COUNTS), sampling=PerCaseCounts(COUNTS))
         valid = json.loads(serialize_policy(policy))
         for changed in (
             {key: value for key, value in valid.items() if key != "sample_counts"},
@@ -2680,11 +2704,11 @@ class TestHeterogeneousConsumer:
             new = load_measurement(root, "benchmark.toml")
             assert isinstance(new, CommonHarnessPlan)
             assert new.schema == 3
-            assert new.baseline.policy.sample_count == 100
-            assert new.current.policy.sample_counts == ()
+            assert new.baseline.policy.sampling == UniformCount(100)
+            assert new.current.policy.sampling == UniformCount(100)
             assert parse_policy(serialize_policy(CompletePolicy(("case",)))) == CompletePolicy(("case",))
             with pytest.raises(ValueError, match="uniform"):
-                replace(new, schema=2, current=replace(new.current, policy=CompletePolicy(("library / 2",), sample_count=10)))
+                replace(new, schema=2, current=replace(new.current, policy=CompletePolicy(("library / 2",), sampling=UniformCount(10))))
 
     def test_v2_policy_evidence_flows_through_document_and_figure_publication(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -2697,9 +2721,7 @@ class TestHeterogeneousConsumer:
                 phases=tuple(
                     (
                         phase,
-                        replace(
-                            sample, policy=replace(sample.policy, sample_count=None, sample_counts=tuple((identity, 3) for identity in sample.policy.expected))
-                        ),
+                        replace(sample, policy=replace(sample.policy, sampling=PerCaseCounts(tuple((identity, 3) for identity in sample.policy.expected)))),
                     )
                     for phase, sample in run.phases
                 ),
@@ -2735,7 +2757,7 @@ class TestHeterogeneousConsumer:
                 run = validate_run_evidence(evidence)
                 assert isinstance(run, CompleteRun)
                 for phase, sample in run.phases:
-                    assert dict(sample.policy.sample_counts) == dict(COUNTS)
+                    assert sample.policy.sampling == PerCaseCounts(COUNTS)
                     assert json.loads(dict(dict(evidence.sources)[phase].context)["sampling-policy"])["sample_counts"] == dict(COUNTS)
                     for case in sample.cases:
                         for key in ("benchmark", "estimates", "sample"):
@@ -2824,12 +2846,14 @@ class TestHeterogeneousConsumer:
                 policy = plan.baseline.policy
                 assert isinstance(policy, DiscoveryPolicy)
                 counts = COUNTS[:-1] if failure == "missing" else (*COUNTS, ("extra", 10)) if failure == "extra" else COUNTS
-                policy = replace(policy, sample_counts=counts)
+                policy = replace(policy, sampling=PerCaseCounts(counts))
                 plan = replace(plan, baseline=replace(plan.baseline, policy=policy))
                 if failure == "compatibility":
                     plan = replace(
                         plan,
-                        current=replace(plan.current, policy=replace(policy, sample_counts=tuple((identity, count + 1) for identity, count in COUNTS))),
+                        current=replace(
+                            plan.current, policy=replace(policy, sampling=PerCaseCounts(tuple((identity, count + 1) for identity, count in COUNTS)))
+                        ),
                         measurement=replace(plan.measurement, compatible=(*plan.measurement.compatible, "context.sampling-policy")),
                     )
                 shutil.copytree(current, baseline)
@@ -2862,7 +2886,7 @@ class TestHeterogeneousConsumer:
     def test_saved_mixed_samples_keep_exact_bytes_and_cli_policy(self):
         with tempfile.TemporaryDirectory(prefix="saved café ") as directory:
             root = Path(directory).resolve()
-            policy = CompletePolicy(tuple(identity for identity, _ in COUNTS), None, sample_counts=COUNTS)
+            policy = CompletePolicy(tuple(identity for identity, _ in COUNTS), sampling=PerCaseCounts(COUNTS))
             for identity, count in COUNTS:
                 case = mixed_case(identity, count)
                 for sample in ("new", "v1.1.0"):

@@ -23,6 +23,7 @@ from research_repo_tools.publication import (
     RunSelectionCheck,
     TableLayout,
     _inventory,
+    _inventory_case_sensitive,
     _path,
     plan_outputs,
     plan_publication,
@@ -373,15 +374,17 @@ def _load_publication(
             suite_inputs, suite_checks = publication_inputs(root, retained)
             inputs.update(suite_inputs)
             inventories.extend(suite_checks)
+    current_context = dict(sources["current"].context)
     for field, attribute in (("current-sources", "source_sha256"), ("current-harness", "harness_sha256")):
         if field in raw:
             patterns = tuple(_string(item, field) for item in _array(raw[field], field))
-            inventory = _inventory(root, patterns)
+            case_sensitive = _inventory_case_sensitive(current_context)
+            inventory = _inventory(root, patterns, case_sensitive=case_sensitive)
             recorded_key = "source-inventory" if field == "current-sources" else "harness-inventory"
-            if schema == 2 and sorted(json.loads(dict(sources["current"].context)[recorded_key])) != list(inventory):
+            if schema == 2 and sorted(json.loads(current_context[recorded_key])) != list(inventory):
                 raise ValueError(f"{field} membership differs from the measured source")
-            inventories.append(GlobCheck(patterns, inventory))
-            if dict(sources["current"].context).get("fingerprint-schema") != "research-repo-tools/files/v1":
+            inventories.append(GlobCheck(patterns, inventory, case_sensitive=case_sensitive))
+            if current_context.get("fingerprint-schema") != "research-repo-tools/files/v1":
                 raise ValueError("current input checks require the shared fingerprint framing")
             expected = getattr(sources["current"], attribute)
             if expected is None or fingerprint_files(root, tuple(map(Path, inventory))) != expected:

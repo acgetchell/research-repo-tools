@@ -12,9 +12,9 @@ IDENTITY = re.compile(r"[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*")
 SHA = re.compile(r"[a-fA-F0-9]{40}")
 
 
-def identity(value: str) -> str:
+def identity(value: object) -> str:
     """Canonicalize the owner and repository of an exact Action identity while preserving its subpath."""
-    if IDENTITY.fullmatch(value) is None or any(part in {".", ".."} for part in value.split("/")):
+    if not isinstance(value, str) or IDENTITY.fullmatch(value) is None or any(part in {".", ".."} for part in value.split("/")):
         raise ValueError(f"expected exact owner/repo[/path] identity: {value!r}")
     owner, repo, *path = value.split("/")
     return "/".join([owner.lower(), repo.lower(), *path])
@@ -39,6 +39,7 @@ class Use:
     column: int
     start: int
     end: int
+    shared: bool = False
 
     @property
     def location(self) -> str:
@@ -68,30 +69,35 @@ def _mapping(node: Node, path: Path) -> dict[str, Node]:
     return result
 
 
-def _validate(node: Node, path: Path, active: set[int], visited: set[int]) -> None:
+def _validate(node: Node, path: Path, active: set[int], visited: set[int], shared: set[int]) -> None:
     if id(node) in active:
         raise ValueError(f"{path}:{node.start_mark.line + 1}: recursive YAML aliases are unsupported")
-    if id(node) in visited:
+    if id(node) in shared:
         return
+    # A second visit also marks descendants of an aliased step, job or sequence.
+    # Those source spans can affect other uses or unrelated workflow data.
+    if id(node) in visited:
+        shared.add(id(node))
+    visited.add(id(node))
     active.add(id(node))
     if isinstance(node, MappingNode):
-        children = list(_mapping(node, path).values())
+        _mapping(node, path)
+        children = [child for pair in node.value for child in pair]
     elif isinstance(node, SequenceNode):
         children = node.value
     else:
         children = []
     for child in children:
-        _validate(child, path, active, visited)
+        _validate(child, path, active, visited, shared)
     active.remove(id(node))
-    visited.add(id(node))
 
 
-def _document(path: Path, text: str) -> dict[str, Node]:
+def _document(path: Path, text: str, *, shared: set[int] | None = None) -> dict[str, Node]:
     """Parse inert Actions YAML without duplicate/merge keys or recursive aliases."""
     try:
         document = yaml.compose(text, Loader=yaml.SafeLoader)
         if document is not None:
-            _validate(document, path, set(), set())
+            _validate(document, path, set(), set(), shared if shared is not None else set())
     except RecursionError as error:
         raise ValueError(f"{path}: Actions YAML nesting exceeds supported depth") from error
     except yaml.YAMLError as error:
@@ -108,7 +114,8 @@ def references(path: Path, text: str) -> tuple[Use, ...]:
     not an actionlint replacement. Local and same-repository references and
     containers are out of scope.
     """
-    top = _document(path, text)
+    shared: set[int] = set()
+    top = _document(path, text, shared=shared)
     uses: list[Use] = []
 
     def collect(node: Node, context: str) -> None:
@@ -126,7 +133,19 @@ def references(path: Path, text: str) -> tuple[Use, ...]:
                 external = ActionRef(identity(raw_action), ref)
             except ValueError as error:
                 raise ValueError(f"{path}:{node.start_mark.line + 1}: {error}") from error
-        uses.append(Use(path, node, context, external, node.start_mark.line + 1, node.start_mark.column + 1, node.start_mark.index, node.end_mark.index))
+        uses.append(
+            Use(
+                path,
+                node,
+                context,
+                external,
+                node.start_mark.line + 1,
+                node.start_mark.column + 1,
+                node.start_mark.index,
+                node.end_mark.index,
+                id(node) in shared,
+            )
+        )
 
     def collect_steps(steps: Node, context: str) -> None:
         if not isinstance(steps, SequenceNode):

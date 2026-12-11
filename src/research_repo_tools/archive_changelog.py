@@ -1,23 +1,12 @@
 #!/usr/bin/env -S uv run
-"""Archive completed minor series from CHANGELOG.md into per-minor files.
+"""Archive completed minor series from CHANGELOG.md.
 
-Parses the full CHANGELOG.md (produced by git-cliff + postprocess-changelog)
-into version blocks, groups them by minor series (X.Y), and writes:
-
-  - ``docs/archives/changelog/X.Y.md`` for each completed minor series
-  - A trimmed ``CHANGELOG.md`` containing only the preamble, Unreleased,
-    the active minor series, and an Archives link section
-
-The active minor is detected from the first tagged release heading after
-Unreleased.  All other minors are archived.
-
-Usage:
-    archive-changelog                      # default: CHANGELOG.md
-    archive-changelog path/to/CHANGELOG.md
-    archive-changelog --archive-dir docs/archives/changelog
+The first release heading selects the active minor series to keep alongside
+Unreleased. Run ``research-repo-tools changelog archive`` in the repository
+to write older series under ``docs/archives/changelog/`` and link them from
+the root changelog.
 """
 
-import argparse
 import logging
 import os
 import re
@@ -27,7 +16,9 @@ from dataclasses import dataclass
 from datetime import date
 from functools import partial
 from pathlib import Path
+from urllib.parse import quote
 
+from research_repo_tools._diagnostics import CommandParser, workflow_diagnostic
 from research_repo_tools.files import _write_text_atomic, _write_texts_transactionally
 from research_repo_tools.markdown import checked_references, heading_documents, reference_blocks, referenced_labels, relocate_links
 from research_repo_tools.postprocess_changelog import (
@@ -47,8 +38,6 @@ _VERSION_HEADING_CANDIDATE_RE = re.compile(r"^##\s+(?:\[|v?[0-9])")
 _RELEASE_HEADING_RE = re.compile(rf"^## \[v?(?P<version>{SEMVER_PATTERN})\](?:\([^\s]+\))?(?: - (?P<date>[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}))?\s*$")
 _UNRELEASED_HEADING_RE = re.compile(r"^## \[Unreleased\](?:\([^\s]+\))?\s*$")
 
-# Matches a reference-style link definition: ``[label]: URL``
-
 # Archive directory relative to the repository root.
 _DEFAULT_ARCHIVE_DIR = "docs/archives/changelog"
 
@@ -57,11 +46,14 @@ LOGGER = logging.getLogger(__name__)
 
 @dataclass(frozen=True, slots=True)
 class HeadingDate:
+    """An ISO date token and its half-open character offsets in a release heading."""
+
     text: str
     start: int
     end: int
 
     def replace_in(self, line: str, released: str) -> str:
+        """Replace just the date token in the original heading line."""
         return line[: self.start] + released + line[self.end :]
 
 
@@ -75,6 +67,7 @@ class ReleaseHeading:
 
     @property
     def date(self) -> str | None:
+        """Return the ISO date text, or None for an undated release heading."""
         return self.date_token.text if self.date_token is not None else None
 
 
@@ -525,7 +518,8 @@ def build_root(
         # Build the Archives section.
         archive_lines = ["## Archives\n"]
         archive_lines.append("Older releases are archived by minor series:\n")
-        archive_lines.extend(f"- [{minor}.x]({archive_dir_rel}/{minor}.md)" for minor in archived_minors)
+        prefix = quote(archive_dir_rel, safe="/")
+        archive_lines.extend(f"- [{minor}.x]({prefix}/{minor}.md)" for minor in archived_minors)
         archive_lines.append("")
         parts.append("\n".join(archive_lines))
 
@@ -686,7 +680,7 @@ def plan_archives(
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point for ``archive-changelog``."""
-    parser = argparse.ArgumentParser(
+    parser = CommandParser(
         prog="archive-changelog",
         description="Archive completed minor series from CHANGELOG.md.",
         suggest_on_error=True,
@@ -695,33 +689,34 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "path",
         nargs="?",
-        default="CHANGELOG.md",
+        type=Path,
+        default=Path("CHANGELOG.md"),
         help="Path to CHANGELOG.md (default: CHANGELOG.md)",
     )
     parser.add_argument(
         "--archive-dir",
+        type=Path,
         default=None,
         help=f"Archive output directory (default: {_DEFAULT_ARCHIVE_DIR})",
     )
     args = parser.parse_args(argv)
 
-    changelog = Path(args.path)
+    changelog = args.path
     if not changelog.is_file():
-        print(f"Error: {changelog} not found", file=sys.stderr)
+        print(workflow_diagnostic(f"Error: {changelog} not found"), file=sys.stderr)
         return 1
 
-    archive_dir = Path(args.archive_dir) if args.archive_dir else None
     try:
-        archive_changelog(changelog, archive_dir)
+        archive_changelog(changelog, args.archive_dir)
     except BaseExceptionGroup as err:
         rollback_errors, unhandled = err.split((OSError, ValueError))
         if rollback_errors is not None:
-            print(f"Error: {format_exception_diagnostics(err)}", file=sys.stderr)
+            print(f"Error: {workflow_diagnostic(format_exception_diagnostics(rollback_errors))}", file=sys.stderr)
         if unhandled is not None:
             raise unhandled from None
         return 1
     except (OSError, ValueError) as err:
-        print(f"Error: {changelog}: {err}", file=sys.stderr)
+        print(workflow_diagnostic(f"Error: {changelog}: {err}"), file=sys.stderr)
         return 1
     return 0
 

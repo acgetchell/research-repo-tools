@@ -355,7 +355,10 @@ class TestPublishingConsumer:
                 subtests.test(changed=changed),
                 patch("research_repo_tools.release_publishing.lookup_release", side_effect=[published, changed]),
                 patch("research_repo_tools.release_publishing._remote_commit", return_value=sha),
-                patch("research_repo_tools.release_publishing.wait_for_version", return_value=registry.RegistryVersion("pypi", "sample", "1.2.3", True)),
+                patch(
+                    "research_repo_tools.release_publishing.wait_for_version",
+                    return_value=registry.RegistryVersion(package="sample", version="1.2.3", status="published-pypi"),
+                ),
                 patch("research_repo_tools.changelog.notes", return_value=("notes\n", self.root / "CHANGELOG.md", "heading")),
             ):
                 with pytest.raises(ValueError):
@@ -822,9 +825,9 @@ class TestPublishingConsumer:
                 registry.lookup_version("crates-io", "sample", "1.2.3")
         release = GitHubRelease("example/project", "v1.2.3", 9, False, False, False, ())
         with pytest.raises(registry.RegistryLookupError, match="checksum"):
-            registry.RegistryVersion("crates-io", "sample", "1.2.3", True)  # ty: ignore[no-matching-overload]  Test untyped construction.
-        absent_result = registry.RegistryVersion("crates-io", "sample", "1.2.3", False)
-        visible = registry.RegistryVersion("crates-io", "sample", "1.2.3", True, "c" * 64)
+            registry.PublishedCrate(None)  # ty: ignore[invalid-argument-type]  A published crate requires a checksum.
+        absent_result = registry.RegistryVersion(package="sample", version="1.2.3", status=registry.AbsentVersion("crates-io"))
+        visible = registry.RegistryVersion(package="sample", version="1.2.3", status=registry.PublishedCrate("c" * 64))
         assert visible.status == registry.PublishedCrate("c" * 64)
         assert replace(visible, status=registry.AbsentVersion("crates-io")) == absent_result
         with patch("research_repo_tools.release_publishing.lookup_release", return_value=release), patch("research_repo_tools.registry.time.sleep"):
@@ -870,14 +873,15 @@ class TestPublishingConsumer:
             patch("research_repo_tools.release_publishing.check_release_source", return_value=commit),
             patch("research_repo_tools.release_publishing.lookup_release", return_value=release) as github,
             patch(
-                "research_repo_tools.registry.lookup_version", return_value=registry.RegistryVersion("crates-io", "sample", "1.2.3", True, checksum)
+                "research_repo_tools.registry.lookup_version",
+                return_value=registry.RegistryVersion(package="sample", version="1.2.3", status=registry.PublishedCrate(checksum)),
             ) as lookup,
         ):
             assert command("gate") == (0, "", "")
             lookup.assert_not_called()
             assert command("verify") == (0, "Verified published GitHub Release and registry version v1.2.3.\n", "")
             lookup.assert_called_once_with("crates-io", "sample", "1.2.3")
-            lookup.return_value = replace(lookup.return_value, checksum="b" * 64)
+            lookup.return_value = replace(lookup.return_value, status=registry.PublishedCrate("b" * 64))
             with patch("research_repo_tools.dependency_provenance.check_release_dependencies", side_effect=AssertionError("post-upload dependency lookup")):
                 status, stdout, stderr = command("verify", "--publication-only")
             assert (status, stdout) == (1, "")

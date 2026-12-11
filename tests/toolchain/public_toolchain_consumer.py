@@ -11,6 +11,7 @@ import tomllib
 import urllib.error
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
+from email.message import Message
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -18,7 +19,6 @@ from unittest.mock import patch
 import pytest
 
 from research_repo_tools import (
-    archives,
     cli,
     config,
     files,
@@ -38,6 +38,49 @@ from research_repo_tools.toolchain_config import CargoTool, RustToolchain, Toolc
 
 
 class TestToolchainConsumer:
+    def test_failed_tool_downloads_close_the_response_and_keep_the_http_status(self, tmp_path, subtests):
+        runtime = toolchain.Runtime(Toolchain(tmp_path, "0.13.13", "3.15", None, ()))
+        for fetch in (lambda: toolchain_upgrade.latest_stable("git-cliff"), runtime._install_rustup):
+            response = io.BytesIO(b"unavailable")
+            failure = urllib.error.HTTPError("https://example.invalid/", 503, "unavailable", Message(), response)
+            with subtests.test(fetch=fetch), patch("urllib.request.OpenerDirector.open", side_effect=failure):
+                with pytest.raises(urllib.error.HTTPError) as caught:
+                    fetch()
+                assert caught.value is failure
+                assert response.closed
+
+    def test_external_tool_status_uses_the_project_relative_search_path(self, tmp_path):
+        runtime = toolchain.Runtime(Toolchain(tmp_path, "0.13.13", "3.15", None, ()))
+        directory = tmp_path / "project tools"
+        directory.mkdir()
+        executables = {}
+        for name in ("uv", "sh"):
+            binary = directory / (name + (".exe" if os.name == "nt" else ""))
+            binary.touch(mode=0o755)
+            executables[name] = binary
+
+        def run(command, args, *, cwd, env, timeout):
+            expected = executables["uv"] if args == ["--version"] else executables["sh"]
+            assert args in (["--version"], ["-cu", ":"])
+            assert cwd == tmp_path and Path(command).is_absolute() and Path(command).samefile(expected)
+            output = "uv 0.13.13\n" if args == ["--version"] else ""
+            return subprocess.CompletedProcess([command, *args], 0, output, "")
+
+        with patch.dict(os.environ, {"PATH": directory.name}), patch.object(toolchain, "run_safe_command", side_effect=run):
+            uv, shell = runtime.uv_status(), runtime.shell_status()
+        assert uv.ok and Path(uv.path).samefile(executables["uv"])
+        assert shell.ok and Path(shell.path).samefile(executables["sh"])
+
+    @pytest.mark.parametrize("json_output", [False, True])
+    def test_report_preserves_failure_from_one_shot_statuses(self, json_output):
+        statuses = (toolchain.Status("probe", "2", "1", "", False), toolchain.Status("other", "2", "2", "", True))
+        output = io.StringIO()
+        assert not toolchain.report(iter(statuses), json_output=json_output, stream=output)
+        if json_output:
+            assert [(row["name"], row["ok"]) for row in json.loads(output.getvalue())] == [("probe", False), ("other", True)]
+        else:
+            assert "FAIL probe" in output.getvalue() and "OK other" in output.getvalue()
+
     def test_isolated_release_runtime_filters_before_probe_and_preserves_dispatch(self):
         with tempfile.TemporaryDirectory(prefix="release runtime café ") as directory:
             parent = Path(directory).resolve()
@@ -237,7 +280,7 @@ class TestToolchainConsumer:
 
     def test_binary_release_rejects_ambiguous_draft_status(self):
         payload = b'{"draft":true,"draft":false,"prerelease":false,"tag_name":"v1.0.0"}'
-        with patch.object(prebuilt_tools.urllib.request, "urlopen", return_value=io.BytesIO(payload)):
+        with patch.object(prebuilt_tools, "open_https", return_value=io.BytesIO(payload)):
             with pytest.raises(ValueError, match="duplicate"):
                 prebuilt_tools.release_metadata("gitleaks", "latest")
 
@@ -248,13 +291,13 @@ class TestToolchainConsumer:
             b"[" * 2000 + b"0" + b"]" * 2000,
         ):
             with subtests.test(payload=payload[:80]):
-                with patch.object(toolchain_upgrade.urllib.request, "urlopen", return_value=io.BytesIO(payload)):
+                with patch.object(toolchain_upgrade, "open_https", return_value=io.BytesIO(payload)):
                     with pytest.raises(ValueError):
                         toolchain_upgrade.latest_stable("git-cliff")
 
     def test_registry_accepts_unicode_separators_in_future_fields(self):
         payload = '{"name":"git-cliff","vers":"3.0.0","yanked":false,"future":"before\u2028after"}\n'.encode()
-        with patch.object(toolchain_upgrade.urllib.request, "urlopen", return_value=io.BytesIO(payload)):
+        with patch.object(toolchain_upgrade, "open_https", return_value=io.BytesIO(payload)):
             assert toolchain_upgrade.latest_stable("git-cliff") == "3.0.0"
 
     def test_adoption_preserves_unicode_prose_and_removes_only_real_target_mirrors(self, subtests):
@@ -587,8 +630,8 @@ class TestManagedReleaseConsumer:
             )
             return process.run_command(sys.executable, ["-I", "-X", "utf8", "-c", code, command], cwd=cwd, env=env)
 
-        resources.enter_context(patch.object(prebuilt_tools.urllib.request, "urlopen", side_effect=metadata))
-        resources.enter_context(patch.object(archives.urllib.request, "build_opener", return_value=AssetOpener()))
+        resources.enter_context(patch.object(prebuilt_tools, "open_https", side_effect=metadata))
+        resources.enter_context(patch("urllib.request.build_opener", return_value=AssetOpener()))
         resources.enter_context(patch.object(prebuilt_tools, "run_safe_command", side_effect=probe))
         # Binary-only sync must work even when ordinary tools are unavailable.
         for name in ("sync", "inspect", "uv_status", "python_status"):

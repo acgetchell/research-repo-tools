@@ -3,7 +3,9 @@
 import os
 import subprocess
 import tempfile
+from importlib.metadata import version
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -42,6 +44,18 @@ class TestJustInspection:
         (self.root / "justfile").write_bytes(self.file.read_bytes())
         assert inspect_justfile(self.root) == snapshot
         assert not (self.root / "forbidden.txt").exists()
+
+    def test_unreadable_nested_metadata_raises_value_error(self):
+        version_probe = subprocess.CompletedProcess([], 0, f"just {version('rust-just')}", "")
+        dump = subprocess.CompletedProcess([], 0, "{}", "")
+        exhausted = RecursionError("native JSON decoder exhausted its stack")
+        with (
+            patch("research_repo_tools.just_inspect.run_command", side_effect=[version_probe, dump]),
+            patch("research_repo_tools.just_inspect.json.loads", side_effect=exhausted),
+            pytest.raises(ValueError, match="invalid Just JSON metadata") as failure,
+        ):
+            inspect_justfile(self.root, justfile=self.file)
+        assert failure.value.__cause__ is exhausted
 
     def test_native_dry_run_preserves_arguments_and_does_not_run_bodies(self):
         before = dict(os.environ)

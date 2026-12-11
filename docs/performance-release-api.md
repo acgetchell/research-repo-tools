@@ -7,7 +7,7 @@ acceptance, interpretation and deployment remain consumer decisions.
 
 | Public interface | Contract |
 | --- | --- |
-| `PerformanceRelease` | Immutable repository, measurement/report/publication paths, ignored preparation path, raw output paths, selection mode/order optional explicit pair and optional correctness declaration |
+| `PerformanceRelease` | Immutable repository, measurement/report/publication paths, ignored preparation path, raw output paths, release selection, order and optional correctness declaration |
 | `Preparation` | Immutable independent release labels and full commits, source mode, package version, selection policy and measurement declaration SHA-256 |
 | `load_performance_release(root, configuration)` | Strict schema-1 declaration with root-relative portable paths; rejects unknown fields and path aliases |
 | `load_preparation(root, settings)` | Require a complete supported record and recheck local package/declaration/reference identity; never reads evidence to supply assertions |
@@ -15,7 +15,7 @@ acceptance, interpretation and deployment remain consumer decisions.
 | `measure_release(root, settings, *, allow_git_mutations=False, before_promotion=None, owner=None, ...)` | Verify configured ordinary and slow suites, acquire the prepared pair, retain raw evidence, optionally capture trusted handoffs, then promote the report; README is independent |
 | `parse_preparation(payload)`, `serialize_preparation(record)` | Strict deterministic UTF-8 JSON with v1 for ordinary pairs and v2 for a declared series and its published history |
 | `prepare_performance(root, settings, *, fetch_tags=False, allow_git_mutations=False, release_intent=False, dependencies=())` | Independently select/resolve and atomically save all assertions; no acquisition or README publication |
-| `select_measurement_pair(root, configuration, *, repository=None, mode="infer-release", order="published", current=None, baseline=None)` | Return the selected release pair or inaugural series baseline and a working-tree flag, enforcing the applicable measurement release floors |
+| `select_measurement_pair(root, configuration, *, repository=None, selection="infer-release", order="published")` | Return the selected release pair or inaugural series baseline and a working-tree flag, enforcing the applicable measurement release floors |
 
 `prepare_performance` and `measure_release` accept `release_intent=True` to
 verify [published upstream dependencies](dependency-provenance-api.md) before
@@ -92,8 +92,8 @@ README publication never does. Select new raw paths to keep multiple acquisition
 ## First-use report inventory
 
 `research_repo_tools.report_inventory.check_report(root, configuration)` returns
-`ReportCheck(status, changed_paths)`, with `status` equal to `uninitialized`,
-`current`, or `stale`. `performance promote CONFIG --check` uses this API when
+the literal `"uninitialized"` or `"current"`, or a `StaleReport(changed_paths)`
+listing the affected outputs. `performance promote CONFIG --check` uses this API when
 no new payload/manifest pair is supplied. Explicit inputs never fall back.
 
 Both report schemas accept an optional `[initialization]` table containing

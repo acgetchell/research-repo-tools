@@ -139,7 +139,7 @@ empty so GitHub recognizes the category. Numbered layout publishes `N.json` /
 categories. Both layouts replace the whole owned output directory, superseding
 0.1.7's per-file double launches and partial numbered-file cleanup.
 
-`check_documentation_fixtures(settings)` (also `semgrep.check(settings,
+`check_documentation_fixtures(settings)` (also `semgrep.check(config=settings,
 rust_docs=True)`) validates mixed native, Markdown prose and Rust-fence fixtures.
 An annotation targets the next nonblank, non-fence line. A block-enabled rule
 assertion targeting a selected Rust block belongs to that block; source-only
@@ -204,7 +204,10 @@ parses duplicate-free strict UTF-8 JSON, transforms and serializes all outputs
 before publishing a complete directory generation. The source must be outside
 the destination directory, including symlink and portable case/Unicode aliases. Invalid input leaves
 the old generation unchanged; empty output removes stale files. CLI `sarif split SOURCE
---output DIRECTORY` uses the configured policy. Optional `--github-output PATH`
+--output DIRECTORY` uses the configured policy. Choose a dedicated report directory.
+The SARIF and Semgrep commands protect the consumer root, Git metadata, and the
+active configuration from replacement by reports or their sidecar files.
+Optional `--github-output PATH`
 calls `ci.export_environment` after publication, exporting `SARIF_DIRECTORY`,
 `SARIF_HAS_UPLOADABLE_RUNS` and `SARIF_RUN_COUNT`. That append is a separate
 operation: failure reports nonzero after the SARIF directory has committed.

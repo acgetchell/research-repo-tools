@@ -543,9 +543,12 @@ def cargo_workflow_project(root, layout):
         )
     tooling = root / "tooling"
     tooling.mkdir()
+    from research_repo_tools.release_evidence import CargoArchivePolicy
     from tests.fixtures.release_evidence import SOURCE, interface_policy
 
-    native = replace(SOURCE, guarantee="cargo-archive", package_kind="cargo", path_in_vcs=crate.relative_to(root).as_posix())
+    native = CargoArchivePolicy(
+        SOURCE.validation, SOURCE.package, SOURCE.artifact_prefix, SOURCE.signing_job, package_kind="cargo", path_in_vcs=crate.relative_to(root).as_posix()
+    )
     policy = interface_policy(tooling, native)
     if layout == "workspace":
         (tooling / "release-workflow.toml").write_bytes(b'schema=1\nnative-policy="tooling/evidence.toml"\n')

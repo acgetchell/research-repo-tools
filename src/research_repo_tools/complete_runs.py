@@ -8,11 +8,21 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from types import EllipsisType
 from typing import Any, Literal
 
 from research_repo_tools.criterion import Estimate, Statistic, Unit, _format_estimate, _markdown_text, _positive, _statistic, _unit, parse_estimate
-from research_repo_tools.evidence import Evidence, Provenance, _digest, _load_json, _object, _string, compare_provenance, deterministic_json, serialize_evidence
+from research_repo_tools.evidence import (
+    Evidence,
+    Provenance,
+    _digest,
+    _load_json,
+    _object,
+    _string,
+    _string_pairs,
+    compare_provenance,
+    deterministic_json,
+    serialize_evidence,
+)
 from research_repo_tools.publication import _publication_name, _relative_link
 from research_repo_tools.release_pairs import ReleasePair
 lazy from research_repo_tools.scheduled_runs import ScheduledRun
@@ -34,6 +44,7 @@ __all__ = [
     "CompleteRun",
     "CompleteSample",
     "RunSeries",
+    "Sampling",
     "PerCaseCounts",
     "UniformCount",
     "collect_complete_sample",
@@ -116,12 +127,12 @@ class PerCaseCounts:
 type Sampling = UniformCount | PerCaseCounts
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, kw_only=True)
 class _SampleSettings:
-    _sampling: Sampling
-    statistics: tuple[Statistic, ...]
-    confidence_level: float
-    unit: Unit
+    sampling: Sampling = UniformCount(100)
+    statistics: tuple[Statistic, ...] = ("mean", "median")
+    confidence_level: float = 0.95
+    unit: Unit = "ns"
 
     def __post_init__(self) -> None:
         if not isinstance(self.sampling, UniformCount | PerCaseCounts):
@@ -134,69 +145,20 @@ class _SampleSettings:
         object.__setattr__(self, "statistics", statistics)
         object.__setattr__(self, "confidence_level", level)
 
-    @property
-    def sampling(self) -> Sampling:
-        """Return the validated choice of uniform or per-workload counts."""
-        return self._sampling
 
-    @property
-    def sample_count(self) -> int | None:
-        return self.sampling.count if isinstance(self.sampling, UniformCount) else None
-
-    @property
-    def sample_counts(self) -> tuple[tuple[str, int], ...]:
-        return self.sampling.assignments if isinstance(self.sampling, PerCaseCounts) else ()
-
-
-def _sampling_choice(
-    sample_count: int | None | EllipsisType,
-    sample_counts: tuple[tuple[str, int], ...] | None,
-    sampling: Sampling | None,
-    original: Sampling,
-) -> Sampling:
-    if sampling is not None:
-        if sample_count is not ... or sample_counts is not None:
-            raise ValueError("choose exactly one of sampling, sample_count or sample_counts")
-        return sampling
-    # dataclasses.replace supplies the stored choice when changing a legacy keyword.
-    if sample_count is None:
-        if sample_counts is None and isinstance(original, PerCaseCounts):
-            return original
-        return PerCaseCounts(sample_counts or ())
-    if sample_count is not ...:
-        if bool(sample_counts):
-            raise ValueError("choose exactly one of sample_count or sample_counts")
-        return UniformCount(sample_count)
-    if sample_counts is not None and (sample_counts or isinstance(original, PerCaseCounts)):
-        return PerCaseCounts(sample_counts)
-    return original
-
-
-@dataclass(frozen=True, slots=True, init=False)
+@dataclass(frozen=True, slots=True)
 class CompletePolicy(_SampleSettings):
     """Exact inventory with either one count or exhaustive per-case assignments."""
 
     expected: tuple[str, ...]
 
-    def __init__(
-        self,
-        expected: tuple[str, ...],
-        sample_count: int | None | EllipsisType = ...,
-        statistics: tuple[Statistic, ...] = ("mean", "median"),
-        confidence_level: float = 0.95,
-        unit: Unit = "ns",
-        *,
-        sample_counts: tuple[tuple[str, int], ...] | None = None,
-        sampling: Sampling | None = None,
-        _sampling: Sampling = UniformCount(100),
-    ) -> None:
-        expected = tuple(sorted(_names(expected, "expected full IDs")))
-        sampling = _sampling_choice(sample_count, sample_counts, sampling, _sampling)
-        if isinstance(sampling, PerCaseCounts):
-            ids = set(dict(sampling.assignments))
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        expected = tuple(sorted(_names(self.expected, "expected full IDs")))
+        if isinstance(self.sampling, PerCaseCounts):
+            ids = set(dict(self.sampling.assignments))
             if ids != set(expected):
                 raise ValueError(f"sample count inventory differs: missing={sorted(set(expected) - ids)}, unexpected={sorted(ids - set(expected))}")
-        _SampleSettings.__init__(self, sampling, statistics, confidence_level, unit)
         object.__setattr__(self, "expected", expected)
 
     def count_for(self, full_id: str) -> int:
@@ -209,8 +171,8 @@ class CompletePolicy(_SampleSettings):
 def _policy_document(policy: CompletePolicy) -> dict[str, object]:
     return {
         "expected": policy.expected,
-        "sample_count": policy.sample_count,
-        "sample_counts": dict(policy.sample_counts),
+        "sample_count": policy.sampling.count if isinstance(policy.sampling, UniformCount) else None,
+        "sample_counts": dict(policy.sampling.assignments) if isinstance(policy.sampling, PerCaseCounts) else {},
         "statistics": policy.statistics,
         "confidence_level": policy.confidence_level,
         "unit": policy.unit,
@@ -230,13 +192,19 @@ def parse_policy(payload: bytes) -> CompletePolicy:
 def _parse_policy(value: object, *, legacy: bool = False) -> CompletePolicy:
     keys = {"expected", "sample_count", "statistics", "confidence_level", "unit"}
     raw = _object(value, "policy", keys if legacy else keys | {"sample_counts"})
+    counts = {} if legacy else _object(raw["sample_counts"], "sample counts")
+    if raw["sample_count"] is None and not legacy:
+        sampling = PerCaseCounts(tuple((key, _sample_count(value)) for key, value in counts.items()))
+    else:
+        if counts:
+            raise ValueError("choose exactly one of sample_count or sample_counts")
+        sampling = UniformCount(_integer(raw["sample_count"], "sample count"))
     return CompletePolicy(
         tuple(_array(raw["expected"], "expected")),
-        None if not legacy and raw["sample_count"] is None else _integer(raw["sample_count"], "sample count"),
-        tuple(_statistic(item) for item in _array(raw["statistics"], "statistics")),
-        _positive(raw["confidence_level"], "confidence level"),
-        _unit(raw["unit"]),
-        sample_counts=() if legacy else tuple((key, _sample_count(value)) for key, value in _object(raw["sample_counts"], "sample counts").items()),
+        sampling=sampling,
+        statistics=tuple(_statistic(item) for item in _array(raw["statistics"], "statistics")),
+        confidence_level=_positive(raw["confidence_level"], "confidence level"),
+        unit=_unit(raw["unit"]),
     )
 
 
@@ -368,7 +336,7 @@ class RunSeries:
         _string(self.name, "series name")
         if self.phase not in {"baseline", "current"}:
             raise ValueError("series phase must be baseline or current")
-        rows = tuple((_string(label, "row label"), _string(full_id, "full ID")) for label, full_id in self.rows)
+        rows = _string_pairs(self.rows, "row label", "full ID")
         _names((label for label, _ in rows), "series row labels")
         object.__setattr__(self, "rows", tuple(sorted(rows)))
 
@@ -396,7 +364,7 @@ class CompleteRun:
         if self.schema != RUN_SCHEMA_V3 and any(case.raw_files for _, sample in phases for case in sample.cases):
             raise ValueError("supplemental raw retention requires complete-run v3")
         policies = [sample.policy for _, sample in phases]
-        if self.schema == LEGACY_RUN_SCHEMA and (any(p.sample_count is None for p in policies) or policies[0].sample_count != policies[1].sample_count):
+        if self.schema == LEGACY_RUN_SCHEMA and (not isinstance(policies[0].sampling, UniformCount) or policies[0].sampling != policies[1].sampling):
             raise ValueError("v1 run phases require matching uniform sample counts")
         if any((p.statistics, p.confidence_level, p.unit) != (policies[0].statistics, policies[0].confidence_level, policies[0].unit) for p in policies):
             raise ValueError("run phases require matching measurement policies")

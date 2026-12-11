@@ -27,12 +27,15 @@ MAX_BUFFERED_BYTES = 512 * MIB
 
 
 def check_limit(package: str, resource: str, observed: int, limit: int) -> None:
+    """Raise ValueError with the package and observed count when the inclusive limit is exceeded."""
     if observed > limit:
         raise ValueError(f"{package}: {resource} limit exceeded (observed={observed}, limit={limit})")
 
 
 @dataclass(frozen=True, slots=True)
 class WheelLimits:
+    """Byte, entry-count and optional download-time ceilings for one wheel."""
+
     download_bytes: int
     expanded_bytes: int
     member_bytes: int
@@ -46,6 +49,8 @@ NATIVE_WHEEL = WheelLimits(4 * GIB, 8 * GIB, 4 * GIB, 100_000, 64 * MIB, downloa
 
 @dataclass(frozen=True, slots=True)
 class InstalledLimits:
+    """Maximum file count and total content bytes for an installed distribution."""
+
     files: int
     content_bytes: int
 
@@ -59,6 +64,7 @@ RECEIPT_INSTALLATION = InstalledLimits(MAX_INSTALLED_FILES, MAX_BUFFERED_BYTES)
 
 
 def buffered_limits(limit: int) -> WheelLimits:
+    """Derive archive limits for a caller that holds at most limit bytes in memory."""
     if type(limit) is not int or not 0 < limit <= MAX_BUFFERED_BYTES:
         raise ValueError("dependency wheel exceeds its bounded byte limit")
     return WheelLimits(limit, limit, limit, MAX_INSTALLED_FILES, min(limit, 16 * MIB))
@@ -100,6 +106,7 @@ def count_work(package: str, *, entries: int = 0, content_bytes: int = 0) -> Non
 
 
 def count_download(package: str, size: int) -> None:
+    """Charge received bytes, including retries, against the active verification budget."""
     totals = _totals.get()
     if totals is not None:
         totals.downloaded += size
@@ -107,6 +114,7 @@ def count_download(package: str, size: int) -> None:
 
 
 def count_inventory(package: str, records: int, metadata_bytes: int) -> None:
+    """Charge metadata bytes and record counts against the active verification budget."""
     totals = _totals.get()
     if totals is not None:
         totals.records += records

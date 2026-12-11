@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from research_repo_tools import release_credentials
-from research_repo_tools._http import closing_http_errors
+from research_repo_tools._http import open_https
 from research_repo_tools.archives import ArchiveLimits, download_asset, extract_archive
 from research_repo_tools.process import run_safe_command
 from research_repo_tools.release_validation import parse_release_json
@@ -52,11 +52,11 @@ def release_metadata(name: str, tag: str) -> dict[str, Any]:
     requested = tag.removeprefix("v") if name == "dprint" else tag
     suffix = "latest" if tag == "latest" else f"tags/{requested}"
     headers = {"Accept": "application/vnd.github+json", "User-Agent": "research-repo-tools"}
-    if token := os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN", ""):
-        headers["Authorization"] = f"Bearer {token}"
     request = urllib.request.Request(f"https://api.github.com/repos/{REPOSITORIES[name]}/releases/{suffix}", headers=headers)
+    if token := os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN", ""):
+        request.add_unredirected_header("Authorization", f"Bearer {token}")
     try:
-        with closing_http_errors(), urllib.request.urlopen(request, timeout=30) as response:
+        with open_https(request, timeout=30) as response:
             payload = response.read(2 * 1024 * 1024 + 1)
     except (OSError, ValueError, ExceptionGroup) as error:
         raise RuntimeError(f"binary release lookup failed: {release_credentials.diagnostics(error)}") from None

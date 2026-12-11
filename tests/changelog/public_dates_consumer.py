@@ -350,6 +350,24 @@ class TestCitationDates:
             assert "### Root only" in path.read_text(encoding="utf-8")
             assert "### Entry details" in archive.read_text(encoding="utf-8")
 
+    def test_archive_links_round_trip_special_directory_names(self, tmp_path: Path) -> None:
+        from urllib.parse import unquote
+
+        from markdown_it import MarkdownIt
+
+        from research_repo_tools.archive_changelog import archive_changelog
+
+        changelog = tmp_path / "Release #1%.md"
+        changelog.write_bytes(b"# Changelog\n\n### Intro\n\n## [0.7.2]\n\n- Current.\n\n## [0.6.2]\n\n- See [intro](#intro).\n")
+        directory = tmp_path / "📈 results #100%"
+        archive_changelog(changelog, directory)
+        tokens = MarkdownIt().parse(changelog.read_text(encoding="utf-8"))
+        targets = [token.attrs["href"] for block in tokens for token in block.children or [] if token.type == "link_open"]
+        (href,) = [value for value in targets if isinstance(value, str) and value.endswith("/0.6.md")]
+        assert "#" not in href and (tmp_path / unquote(href)).samefile(directory / "0.6.md")
+        archive = (directory / "0.6.md").read_text(encoding="utf-8")
+        assert 'href="../Release%20%231%25.md#intro"' in MarkdownIt().render(archive)
+
     def test_rotation_supplies_real_definitions_for_legacy_paragraph_references(self, subtests):
         from markdown_it import MarkdownIt
 

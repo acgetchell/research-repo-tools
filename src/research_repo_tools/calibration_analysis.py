@@ -16,6 +16,8 @@ from research_repo_tools.evidence import _object, _string
 
 @dataclass(frozen=True, slots=True)
 class Result:
+    """A paired observation with the comparison-to-baseline median ratio, maximum within-arm drift and total wall time in nanoseconds."""
+
     session: str
     protocol: str
     family: str
@@ -27,6 +29,7 @@ class Result:
 
 
 def verify_controls(value: object, schedule: list[Pair], original: dict[str, object] | None) -> dict[str, object]:
+    """Return the encoded control outputs after checking every scheduled case against the first session when supplied."""
     proofs = _object(value, "result controls", {pair.case.id for pair in schedule})
     if any(not isinstance(proof, str) or not base64.b64decode(proof, validate=True).strip() for proof in proofs.values()):
         raise ValueError("missing calibration result control")
@@ -35,11 +38,10 @@ def verify_controls(value: object, schedule: list[Pair], original: dict[str, obj
     return proofs
 
 
-def _median_cost(costs: list[float]) -> float:
-    """Average the middle costs without overflowing their sum."""
+def _middle_costs(costs: list[float]) -> tuple[float, float]:
+    """Sort the costs in place and return the observations bracketing the median."""
     costs.sort()
-    middle = len(costs) // 2
-    return costs[middle] if len(costs) % 2 else mean((costs[middle - 1], costs[middle]))
+    return costs[(len(costs) - 1) // 2], costs[len(costs) // 2]
 
 
 def results(study: Study, session: str, record: dict[str, object], identity: str, schedule: list[Pair]) -> list[Result]:
@@ -81,11 +83,18 @@ def results(study: Study, session: str, record: dict[str, object], identity: str
             if sample.policy != study.policy(pair.case):
                 raise ValueError("observed Criterion settings differ from calibration plan")
             (case,) = sample.cases
-            points[arm] = case.estimate("median").point
+            median = case.estimate("median").point
             raw = json.loads(case.sample)
-            costs = [t / n for t, n in zip(raw["times"], raw["iters"], strict=True)]
+            costs = [float(t) / float(n) for t, n in zip(raw["times"], raw["iters"], strict=True)]
             half = len(costs) // 2
-            first, last = _median_cost(costs[:half]), _median_cost(costs[-half:])
+            first, last = mean(_middle_costs(costs[:half])), mean(_middle_costs(costs[-half:]))
+            low, high = _middle_costs(costs)
+            midpoint = mean((low, high))
+            # Criterion linearly interpolates the 50th percentile in binary64.
+            # Its last bit can differ from a single correctly rounded midpoint.
+            if median != low + (high - low) * 0.5 and median != midpoint:
+                raise ValueError(f"{case.full_id}: Criterion median differs from raw sample")
+            points[arm] = midpoint
             drift = abs(last - first) / first
             if not math.isfinite(drift):
                 raise ValueError("calibration drift exceeds the finite floating-point range")
@@ -97,6 +106,8 @@ def results(study: Study, session: str, record: dict[str, object], identity: str
 
 @dataclass(frozen=True, slots=True)
 class Qualification:
+    """Verified reference families, families admitted to trials, and per-family failure details."""
+
     verified: frozenset[str]
     eligible: frozenset[str]
     failures: dict[str, list[dict[str, object]]]
@@ -123,10 +134,23 @@ def qualify(study: Study, rows: list[Result]) -> Qualification:
 
 
 def references_verified(study: Study, rows: list[Result]) -> bool:
+    """Return whether every declared family passed the complete reference schedule."""
     return qualify(study, rows).verified == study.families
 
 
+def _critical_value(confidence: float) -> float:
+    """Return the two-sided normal critical value without losing a small tail or central probability."""
+    z = -NormalDist().inv_cdf((1 - confidence) / 2)
+    if confidence < 0.5:
+        # Refine against the central probability directly. Forming the tail
+        # via 1 - confidence can discard most of a tiny confidence level.
+        derivative = math.sqrt(2 / math.pi) * math.exp(-z * z / 2)
+        z += (confidence - math.erf(z / math.sqrt(2))) / derivative
+    return z
+
+
 def _rate(count: int, total: int, z: float) -> tuple[float | None, float, float]:
+    """Return the observed rate and Wilson bounds. An empty sample yields (None, 0.0, 1.0)."""
     if not total:
         return None, 0.0, 1.0
     p = count / total
@@ -142,11 +166,12 @@ def _rate(count: int, total: int, z: float) -> tuple[float | None, float, float]
 
 
 def report(study: Study, rows: list[Result], completed: list[str]) -> dict[str, object]:
+    """Summarize paired sessions by protocol and family, with decision rates, confidence bounds and the reference qualification."""
     qualification = qualify(study, rows)
     groups = defaultdict(list)
     for row in rows:
         groups[row.protocol, row.family, row.kind, row.session].append(row)
-    z = NormalDist().inv_cdf((1 + study.settings.confidence) / 2)
+    z = _critical_value(study.settings.confidence)
     estimates = []
     for protocol in study.settings.protocols:
         for family in sorted(study.families):
@@ -154,7 +179,9 @@ def report(study: Study, rows: list[Result], completed: list[str]) -> dict[str, 
             rates = {}
             for kind in ("control", "slowdown"):
                 sessions = [group for (p, f, k, _), group in groups.items() if (p, f, k) == (protocol, family, kind)]
-                count = sum((any if kind == "control" else all)(r.ratio > 1 and r.ratio >= 1 + study.settings.threshold for r in group) for group in sessions)
+                # Any false alarm counts against a control session. Detection requires every slowdown case to cross the threshold.
+                session_detected = any if kind == "control" else all
+                count = sum(session_detected(row.ratio > 1 and row.ratio >= 1 + study.settings.threshold for row in group) for group in sessions)
                 rate, low, high = _rate(count, len(sessions), z)
                 eligible &= len(sessions) == study.settings.trials and all(r.drift <= study.settings.drift for group in sessions for r in group)
                 eligible &= high <= study.settings.false_alarm if kind == "control" else low >= study.settings.detection

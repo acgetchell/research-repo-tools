@@ -1,17 +1,20 @@
 """Public CLI composition for complete configured performance workflows."""
 
 import argparse
+import os
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
+from typing import assert_never
 
+from research_repo_tools._diagnostics import nonempty_argument
 lazy from research_repo_tools import criterion, evidence, release_assets
 lazy from research_repo_tools.config import Config
 lazy from research_repo_tools.files import _validate_distinct_paths
 lazy from research_repo_tools.measurement import MeasurementConfig, load_measurement, measure_checkout, resolve_revision
 lazy from research_repo_tools.performance_reports import render_report
 lazy from research_repo_tools.publication import _inventory, _path
-lazy from research_repo_tools.release_pairs import resolve_pair
+lazy from research_repo_tools.release_pairs import ExplicitPair, parse_pair_selection, resolve_pair
 lazy from research_repo_tools.releases import published_releases
 
 COMMANDS = {
@@ -84,13 +87,13 @@ def add_command(commands, name: str) -> None:
         mode.add_argument("--check", action="store_true")
         mode.add_argument("--preview", action="store_true")
     if name in {"assets", "measure"}:
-        command.add_argument("current", nargs="?", default="")
-        command.add_argument("baseline", nargs="?", default="")
+        command.add_argument("current", nargs="?", type=nonempty_argument)
+        command.add_argument("baseline", nargs="?", type=nonempty_argument)
         command.add_argument("--order", choices=("published", "version"), default="published")
         command.add_argument("--repository", required=name == "assets")
     if name == "assets":
         command.add_argument("--asset-template", required=True, help="exact filename with one {tag} placeholder")
-        command.add_argument("--legacy-configuration", help="explicit historical archive metadata layout")
+        command.add_argument("--legacy-configuration", type=nonempty_argument, help="explicit historical archive metadata layout")
     if name == "measure":
         command.add_argument("--allow-git-mutations", action="store_true", help="permit temporary worktree creation/removal for measurement")
         command.add_argument("--backend", choices=("export", "worktree"), help="source isolation backend; must agree with complete declaration")
@@ -98,7 +101,7 @@ def add_command(commands, name: str) -> None:
     if name in {"assets", "convert", "measure"}:
         command.add_argument("--payload", required=True)
         command.add_argument("--manifest", required=True)
-        command.add_argument("--report")
+        command.add_argument("--report", type=nonempty_argument)
     if name == "baseline":
         command.add_argument("tag")
         command.add_argument("output")
@@ -155,16 +158,13 @@ def _outputs(
 
 
 def _asset_pair(args: argparse.Namespace, settings: Config) -> evidence.Evidence:
-    if bool(args.current) != bool(args.baseline):
+    if (args.current is None) != (args.baseline is None):
         raise ValueError("current and baseline tags must be provided together")
-    releases = () if args.current else published_releases(settings.root, repository=args.repository)
+    releases = () if args.current is not None else published_releases(settings.root, repository=args.repository)
     pair = resolve_pair(
-        "explicit" if args.current else "published-latest",
-        package_tag=args.current or "v0.0.0",
+        ExplicitPair(args.current, args.baseline) if args.current is not None else "published-latest",
         releases=releases,
         order=args.order,
-        current=args.current or None,
-        baseline=args.baseline or None,
     )
     if args.asset_template.count("{tag}") != 1 or "{" in args.asset_template.replace("{tag}", "") or "}" in args.asset_template.replace("{tag}", ""):
         raise ValueError("asset template requires exactly one {tag} placeholder and no other braces")
@@ -200,14 +200,12 @@ def run(args: argparse.Namespace, settings: Config) -> int:
         from research_repo_tools.publication import preview_publication, publish_publication
 
         if args.action == "capture":
-            workflow = load_performance_release(root, args.configuration)
-            import os
-
             from research_repo_tools.candidate_handoff import capture_candidate_handoff
             from research_repo_tools.candidate_hosted import _actions_producer
             from research_repo_tools.evidence import deterministic_json
             from research_repo_tools.performance_release import _acquisition_owner
 
+            workflow = load_performance_release(root, args.configuration)
             if args.owner is None and not args.release_intent:
                 raise ValueError("capture requires --release-intent or an explicit --owner")
             owner = settings.path(args.owner) if args.owner is not None else _acquisition_owner(root, workflow, None)
@@ -297,7 +295,7 @@ def run(args: argparse.Namespace, settings: Config) -> int:
         sample, source = measure_checkout(root, config, tag, mode="tag")
         release_assets.package_baseline(sample, source, _path(root, args.output))
     elif args.action == "measure":
-        if bool(args.current) != bool(args.baseline):
+        if (args.current is None) != (args.baseline is None):
             raise ValueError("current and baseline tags must be provided together")
         from research_repo_tools.benchmark_series import SeriesBaseline, SeriesPair
         from research_repo_tools.performance_acquisition import measure_and_retain
@@ -307,10 +305,10 @@ def run(args: argparse.Namespace, settings: Config) -> int:
             root,
             args.configuration,
             repository=args.repository,
-            mode=args.mode or ("explicit" if args.current else "infer-release"),
+            selection=parse_pair_selection(
+                args.mode or ("explicit" if args.current is not None else "infer-release"), current=args.current, baseline=args.baseline
+            ),
             order=args.order,
-            current=args.current or None,
-            baseline=args.baseline or None,
         )
         if isinstance(pair, (SeriesBaseline, SeriesPair)):
             raise ValueError("declared series acquisition requires performance prepare and performance release --owner")
@@ -358,11 +356,18 @@ def run(args: argparse.Namespace, settings: Config) -> int:
                 raise ValueError("--from-release uses the declared payload and manifest; omit --payload and --manifest")
             plan = _release_report_plan(root, load_performance_release(root, args.configuration))
         elif args.check and args.payload is None and args.manifest is None:
-            from research_repo_tools.report_inventory import check_report
+            from research_repo_tools.report_inventory import StaleReport, check_report
 
             checked = check_report(root, args.configuration)
-            print(f"Report inventory: {checked.status}.")
-            return int(checked.status == "stale")
+            match checked:
+                case StaleReport():
+                    print("Report inventory: stale.")
+                    return 1
+                case "current" | "uninitialized":
+                    print(f"Report inventory: {checked}.")
+                    return 0
+                case _:
+                    assert_never(checked)
         else:
             plan = load_report_plan(root, args.configuration, payload=args.payload, manifest=args.manifest)
         if args.preview:

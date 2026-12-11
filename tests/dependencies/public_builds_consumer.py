@@ -44,6 +44,7 @@ from research_repo_tools.dependency_builds import prepare_dependency_builds
 from research_repo_tools.dependency_policy import DependencyProject, load_policy, parse_policy
 from research_repo_tools.dependency_provenance import verify_wheel_payload
 from research_repo_tools.process import run_safe_command
+from tests.fixture_environment import uv_environment
 from tests.fixtures import directory_alias
 from tests.fixtures.wheels import fixture_wheel
 
@@ -103,8 +104,9 @@ class TestSourceBuilds:
         self.root = Path(temporary) / "checkout"
         self.root.mkdir()
         self.store = Path(temporary) / "private store"
-        resources.enter_context(patch.dict(os.environ, {"RESEARCH_REPO_TOOLS_BUILD_STORE": str(self.store)}))
-        resources.enter_context(patch.dict(os.environ, {key: value for key, value in os.environ.items() if not key.startswith("UV_")}, clear=True))
+        env = uv_environment(Path(temporary) / "uv-cache")
+        env["RESEARCH_REPO_TOOLS_BUILD_STORE"] = str(self.store)
+        resources.enter_context(patch.dict(os.environ, env, clear=True))
         (self.root / "pyproject.toml").write_bytes(
             b'[project]\nname="consumer"\nversion="0.1.0"\nrequires-python=">=3.15"\ndependencies=["sample-pkg==1.2.3"]\n'
             b"[tool.uv]\npackage=false\n[dependency-groups]\nbuild=[]\n"
@@ -401,6 +403,29 @@ class TestSourceBuilds:
         with pytest.raises(ValueError, match="differs from authenticated receipt"):
             verify_build_receipt(self.root, "sample-pkg", "1.2.3", self.source)
 
+    def test_failed_signing_key_creation_can_be_retried(self) -> None:
+        with patch.object(os, "fsync", side_effect=OSError("signing store unavailable")), pytest.raises(OSError, match="signing store unavailable"):
+            dependency_build_receipts._key(self.store, create=True)
+        assert list(self.store.iterdir()) == []
+        key = dependency_build_receipts._key(self.store, create=True)
+        assert len(key) == 32
+        assert dependency_build_receipts._key(self.store) == key
+
+    def test_first_signers_share_one_complete_key(self) -> None:
+        generate = dependency_build_receipts.secrets.token_bytes
+        winner = []
+
+        def competing_signer(size):
+            if size == 32:
+                with patch.object(dependency_build_receipts.secrets, "token_bytes", generate):
+                    winner.append(dependency_build_receipts._key(self.store, create=True))
+            return generate(size)
+
+        with patch.object(dependency_build_receipts.secrets, "token_bytes", competing_signer):
+            key = dependency_build_receipts._key(self.store, create=True)
+        assert winner == [key]
+        assert dependency_build_receipts._key(self.store) == key
+
     def test_receipt_authentication_and_live_inputs_are_required(self, subtests) -> None:
         self.build()
         path = next(self.store.glob("*.json"))
@@ -422,6 +447,37 @@ class TestSourceBuilds:
         path.unlink()
         with pytest.raises(ValueError, match="missing"):
             verify_python_environment(self.graph)
+
+    def test_failed_receipt_preserves_another_checkouts_shared_wheel_and_log(self) -> None:
+        other = self.root.parent / "other checkout"
+        shutil.copytree(self.root, other)
+        wheel = self.root / "sample_pkg-1.2.3-py3-none-any.whl"
+        wheel.write_bytes(self.wheel)
+        log = b"successful build"
+        record: dict[str, object] = {
+            "source": self.source,
+            "tools": {"builder": "fixture"},
+            "external": [],
+            "build_log_sha256": hashlib.sha256(log).hexdigest(),
+        }
+        first = self.store.resolve() / (dependency_build_receipts._entry(self.root, "sample-pkg") + ".json")
+
+        def publish(root):
+            return dependency_build_receipts._publish_build_receipt(root, "sample-pkg", "1.2.3", record, wheel, build_log=log, directory=self.store)
+
+        rename = Path.replace
+
+        def interleave_receipts(source, destination):
+            if destination == first:
+                publish(other)
+                raise OSError("first receipt unavailable")
+            return rename(source, destination)
+
+        with patch.object(Path, "replace", interleave_receipts), pytest.raises(OSError, match="first receipt unavailable"):
+            publish(self.root)
+        assert not first.exists()
+        assert verify_build_receipt(other, "sample-pkg", "1.2.3", self.source, directory=self.store).payload == self.wheel
+        assert publish(self.root).payload == self.wheel
 
     def test_foreign_build_cannot_replace_an_existing_receipt(self, subtests) -> None:
         from research_repo_tools.dependency_build_receipts import _publish_build_receipt

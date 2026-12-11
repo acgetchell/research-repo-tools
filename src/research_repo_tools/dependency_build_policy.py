@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 from packaging.utils import canonicalize_name
 
 from research_repo_tools._archive_paths import _member_path
+from research_repo_tools._parsed_values import typed_entries
 from research_repo_tools.dependency_sources import string, table
 
 
@@ -68,11 +69,11 @@ class SourceBuildPolicy:
     external: tuple[ExternalBuildInput, ...] = ()
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "packages", tuple(self.packages))
-        object.__setattr__(self, "external", tuple(self.external))
-        if not self.packages or len(set(self.packages)) != len(self.packages) or any(canonicalize_name(name, validate=True) != name for name in self.packages):
+        object.__setattr__(self, "packages", typed_entries(self.packages, str, "source-build packages"))
+        object.__setattr__(self, "external", typed_entries(self.external, ExternalBuildInput, "external build inputs"))
+        if not self.packages or any(canonicalize_name(name, validate=True) != name for name in self.packages) or len(set(self.packages)) != len(self.packages):
             raise ValueError("source builds require distinct normalized package names")
-        if re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", self.group) is None:
+        if not isinstance(self.group, str) or re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", self.group) is None:
             raise ValueError("source builds require a dependency group")
         identities = [(item.package, item.platform, item.wheel_member) for item in self.external]
         if len(set(identities)) != len(identities) or any(item.package not in self.packages for item in self.external):

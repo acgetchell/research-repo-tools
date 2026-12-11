@@ -2,10 +2,10 @@
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Literal, overload
+from typing import Any
 
 from research_repo_tools.common_measurement import DiscoveredSeries, _validate_phase_sample
 from research_repo_tools.complete_runs import (
@@ -23,9 +23,9 @@ from research_repo_tools.criterion import Comparison, Statistic, Unit, _format_e
 from research_repo_tools.evidence import Evidence, Provenance, _load_json, _object, _string, compare_provenance, deterministic_json, fingerprint_files
 from research_repo_tools.host_metadata import parse_host
 from research_repo_tools.measurement import _strings
-from research_repo_tools.publication import GlobCheck, _inventory, _path
+from research_repo_tools.publication import GlobCheck, _inventory, _inventory_case_sensitive, _path
 from research_repo_tools.release_pairs import FirstRelease, ReleasePair
-from research_repo_tools.source_exports import validate_source_record
+from research_repo_tools.source_exports import parse_source_record
 from research_repo_tools.suite_measurement import AcquisitionSuite, SuiteMeasurementPlan, _comparison_fields, parse_suite_plan
 
 __all__ = ["FIRST_RELEASE_RUN_SCHEMA", "SUITE_RUN_SCHEMA", "SuiteRun", "SuiteRunMode", "comparison_incompatibilities", "parse_suite_run"]
@@ -57,7 +57,7 @@ def validate_unit(
 ) -> tuple[tuple[str, CompleteSample, Provenance], ...]:
     """Validate a whole paired unit; unavailable sides have no sample object."""
     unit = _object(value, "acquisition unit", {"name", "contract", "availability", "session", "started_ns", "finished_ns", "observations"})
-    if unit["name"] != suite.name or unit["contract"] != suite.contract or unit["availability"] != decisions:
+    if unit["name"] != suite.name or unit["contract"] != suite.contract or deterministic_json(unit["availability"]) != deterministic_json(decisions):
         raise ValueError("unit declaration or availability differs")
     if not isinstance(unit["session"], str) or re.fullmatch(r"[0-9a-f]{32}", unit["session"]) is None:
         raise ValueError("unit requires a collection session identity")
@@ -75,9 +75,11 @@ def validate_unit(
         source = _source(observation["source"])
         context = dict(source.context)
         _validate_sample_source(source, phase)
-        if context.get("release") != decisions[phase]["release"] or json.loads(context.get("source-export", "null")) != decisions[phase]["source"]:
+        if context.get("release") != decisions[phase]["release"] or context.get("source-export") is None:
             raise ValueError("unit source differs from independently resolved availability")
-        validate_source_record(context["source-export"], source.revision)
+        record = parse_source_record(context["source-export"], source.revision)
+        if record.document() != decisions[phase]["source"]:
+            raise ValueError("unit source differs from independently resolved availability")
         _validate_phase_sample(suite.measurement, phase, sample, source)
         if parse_policy(context.get("sampling-policy", "").encode("utf-8")) != sample.policy:
             raise ValueError("unit retained sampling policy differs from its complete sample")
@@ -139,49 +141,20 @@ type _Units = tuple[dict[str, Any], ...]
 type _Observations = tuple[tuple[str, str, CompleteSample, Provenance], ...]
 
 
-@dataclass(frozen=True, slots=True, init=False)
+@dataclass(frozen=True, slots=True)
 class SuiteRun:
     """Authoritative units and their derived observations in one release mode."""
 
     plan: SuiteMeasurementPlan
     units: _Units
     observations: _Observations
-    mode: SuiteRunMode
+    mode: SuiteRunMode = field(default=SuiteRunMode.PAIRED, kw_only=True)
 
-    @overload
-    def __init__(self, plan: SuiteMeasurementPlan, units: _Units, observations: _Observations, *, mode: SuiteRunMode) -> None: ...
-    @overload
-    def __init__(
-        self, plan: SuiteMeasurementPlan, units: _Units, observations: _Observations, first_release: bool = False, series_baseline: Literal[False] = False
-    ) -> None: ...
-    @overload
-    def __init__(
-        self, plan: SuiteMeasurementPlan, units: _Units, observations: _Observations, first_release: Literal[False] = False, series_baseline: bool = False
-    ) -> None: ...
-
-    def __init__(
-        self,
-        plan: SuiteMeasurementPlan,
-        units: _Units,
-        observations: _Observations,
-        first_release: bool = False,
-        series_baseline: bool = False,
-        *,
-        mode: SuiteRunMode | None = None,
-    ) -> None:
-        if type(first_release) is not bool or type(series_baseline) is not bool:
-            raise TypeError("release mode flags must be booleans")
-        if first_release and series_baseline or mode is not None and (first_release or series_baseline):
-            raise ValueError("choose one suite run mode")
-        if mode is None:
-            mode = SuiteRunMode.FIRST_RELEASE if first_release else SuiteRunMode.SERIES_BASELINE if series_baseline else SuiteRunMode.PAIRED
-        mode = SuiteRunMode(mode)
-        if mode is not SuiteRunMode.PAIRED and (mode is SuiteRunMode.SERIES_BASELINE) != (plan.benchmark_series is not None):
+    def __post_init__(self) -> None:
+        mode = SuiteRunMode(self.mode)
+        if mode is not SuiteRunMode.PAIRED and (mode is SuiteRunMode.SERIES_BASELINE) != (self.plan.benchmark_series is not None):
             raise ValueError("current-only evidence differs from declared series mode")
         object.__setattr__(self, "mode", mode)
-        object.__setattr__(self, "plan", plan)
-        object.__setattr__(self, "units", units)
-        object.__setattr__(self, "observations", observations)
 
     @property
     def first_release(self) -> bool:
@@ -278,21 +251,20 @@ def parse_suite_run(evidence: Evidence) -> SuiteRun:
     for phase, source in sources.items():
         context = dict(source.context)
         receipt = context.get("source-export", "")
-        validate_source_record(receipt, source.revision)
-        record = json.loads(receipt)
-        if context.get("mode") != ("working-tree" if record["mode"] == "working-tree" else "tag"):
+        record = parse_source_record(receipt, source.revision)
+        if context.get("mode") != ("working-tree" if record.mode == "working-tree" else "tag"):
             raise ValueError("suite envelope source mode differs from its receipt")
-        if record["sha256"] != source.source_sha256:
+        if record.sha256 != source.source_sha256:
             raise ValueError("suite envelope source identity differs")
         receipts[phase] = receipt
     if isinstance(selection, ReleasePair):
         if selection.current == selection.baseline and (
-            sources["current"].source_sha256 == sources["baseline"].source_sha256 or json.loads(receipts["current"])["mode"] != "working-tree"
+            sources["current"].source_sha256 == sources["baseline"].source_sha256 or dict(sources["current"].context)["mode"] != "working-tree"
         ):
             raise ValueError("same-release suite runs require a distinct working-tree source")
-        if json.loads(receipts["baseline"])["mode"] != "revision":
+        if dict(sources["baseline"].context)["mode"] != "tag":
             raise ValueError("baseline requires a revision source")
-    elif selection.current != releases["current"] or json.loads(receipts["current"])["mode"] != "working-tree":
+    elif selection.current != releases["current"] or dict(sources["current"].context)["mode"] != "working-tree":
         raise ValueError("first-release evidence requires a canonical release and working-tree source")
     units = tuple(_object(item, "unit") for item in raw["units"])
     reused = raw["reused"]
@@ -488,6 +460,7 @@ def publication_inputs(root: Path, evidence: Evidence) -> tuple[dict[str, bytes]
     for name, phase, _sample, source in run.observations:
         suite = suites[name]
         context = dict(source.context)
+        case_sensitive = _inventory_case_sensitive(context)
         selections = []
         if phase == "current":
             selections.extend(
@@ -499,10 +472,10 @@ def publication_inputs(root: Path, evidence: Evidence) -> tuple[dict[str, bytes]
         if phase == "current" or suite.measurement.harness_mode == "common":
             selections.append((suite.measurement.harness, "harness-inventory", source.harness_sha256))
         for patterns, key, expected in selections:
-            inventory = _inventory(root, patterns)
+            inventory = _inventory(root, patterns, case_sensitive=case_sensitive)
             if list(inventory) != json.loads(context[key]) or fingerprint_files(root, tuple(map(Path, inventory))) != expected:
                 raise ValueError(f"current {name} {key} differs from measured inputs")
-            checks.append(GlobCheck(patterns, inventory))
+            checks.append(GlobCheck(patterns, inventory, case_sensitive=case_sensitive))
             inputs.update({path: _path(root, path).read_bytes() for path in inventory})
             if fingerprint_files(root, tuple(map(Path, inventory))) != expected:
                 raise ValueError("suite publication inputs changed during planning")

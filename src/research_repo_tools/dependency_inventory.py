@@ -14,6 +14,7 @@ from research_repo_tools.toml_source import uv_settings
 
 
 def verified_owners(policy: DependencyPolicy | None, directory: str) -> dict[str, str]:
+    """Map packages in one project directory to the source or build policy that owns their updates."""
     if policy is None:
         return {}
     result = {}
@@ -133,6 +134,7 @@ def check_uv_configuration(project: Path, root: Path, document: dict[str, object
 
 
 def declarations(manifest: Path, locked: python_locks.LockVersions, owners: Mapping[str, str]) -> Iterator[str]:
+    """Read a project manifest and yield inventory lines identifying declaration owners and locked versions."""
     data = tomllib.loads(manifest.read_bytes().decode("utf-8"))
     uv = uv_settings(data)
     sources = {canonicalize_name(key): key for key in config._table(uv.get("sources", {}), "tool.uv.sources")}

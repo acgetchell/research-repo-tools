@@ -314,6 +314,10 @@ def _benchmark_run_id(receipt: Path, request: bytes) -> int:
 def benchmarks(
     settings: Config, target: ReleaseTarget, state: Path, config: dict[str, str], *, recover_run: int | None = None, resume_fetch: int | None = None
 ) -> None:
+    """Dispatch the configured benchmark workflow or reconcile its existing request with the original provider run.
+
+    Keep the request and run receipt in state so retrying can reuse the dispatch.
+    """
     if "benchmark-workflow" not in config:
         if recover_run is not None or resume_fetch is not None:
             raise ValueError("no benchmark workflow is configured for receipt recovery")
@@ -702,6 +706,10 @@ def _check_candidate(
 
 
 def upload(settings: Config, target: ReleaseTarget, state: Path, *, failed_run: int | None = None) -> None:
+    """Verify an existing registry release or use its reviewed transfer to dispatch the configured publisher.
+
+    Consult provider history and the saved request in state before retrying a failed publication.
+    """
     publishing = _settings(settings)
     registry = publishing.registry_destination
     transfer = _read(state / "transfer.json", 1024 * 1024)

@@ -30,6 +30,7 @@ from research_repo_tools.process import (
     run_command_bytes,
     run_command_live,
     run_git_bytes,
+    run_git_command_with_input,
     run_safe_command,
 )
 from research_repo_tools.selection import run_selected
@@ -196,6 +197,17 @@ class TestCoverageCleanup(ConsumerCase):
 
 
 class TestProcess(ConsumerCase):
+    def test_text_commands_resolve_from_the_child_environment(self) -> None:
+        empty = self.root / "empty path"
+        empty.mkdir()
+        env = {**os.environ, "PATH": str(empty)}
+        with pytest.raises(ExecutableNotFoundError):
+            run_git_command_with_input(["--version"], b"", cwd=self.root, env=env)
+        python = Path(sys.executable)
+        with patch.dict(os.environ, {"PATH": str(empty)}):
+            result = run_safe_command(python.name, ["-I", "-c", "print(42)"], cwd=self.root, env={**env, "PATH": str(python.parent)})
+        assert result.stdout == "42\n" and result.stderr == ""
+
     def test_text_command_reports_only_the_streams_it_captured(self) -> None:
         args = ("-I", "-c", "import sys; print('captured'); print('discarded', file=sys.stderr)")
         captured = run_safe_command(sys.executable, args, cwd=self.root)

@@ -5,10 +5,10 @@ import tomllib
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from research_repo_tools.complete_runs import CompletePolicy, CompleteSample, _integer, collect_complete_sample
+from research_repo_tools.complete_runs import CompletePolicy, CompleteSample, PerCaseCounts, UniformCount, _integer, collect_complete_sample
 from research_repo_tools.criterion import _positive, _statistic, _unit
 from research_repo_tools.criterion_inventory import CriterionInventory, parse_inventory
-from research_repo_tools.evidence import _load_json, _object, _string
+from research_repo_tools.evidence import _load_json, _object, _string, _string_pairs
 from research_repo_tools.files import portable_spelling
 from research_repo_tools.measurement import _strings
 from research_repo_tools.publication import _path, _publication_name
@@ -81,7 +81,9 @@ class SavedSamplePlan:
         if not isinstance(self.policy, CompletePolicy):
             raise TypeError("saved sample plan requires a CompletePolicy")
         object.__setattr__(self, "raw_files", _raw_files(self.raw_files))
-        paths = tuple((_string(identity, "storage ID"), _publication_name(path)) for identity, path in self.storage_paths)
+        paths = _string_pairs(self.storage_paths, "storage ID", "storage path")
+        for _, path in paths:
+            _publication_name(path)
         if len(dict(paths)) != len(paths) or not dict(paths).keys() <= set(self.policy.expected):
             raise ValueError("storage paths must name unique expected IDs")
         keys = {tuple(portable_spelling(part) for part in path.split("/")) for _, path in paths}
@@ -100,7 +102,10 @@ def _scope_plan(plan: SavedSamplePlan, inventory: CriterionInventory, suite: str
     if not expected:
         raise ValueError(f"Criterion suite has no included cases: {suite}")
     selected = set(expected)
-    policy = replace(plan.policy, expected=expected, sample_counts=tuple((key, value) for key, value in plan.policy.sample_counts if key in selected))
+    sampling = plan.policy.sampling
+    if isinstance(sampling, PerCaseCounts):
+        sampling = PerCaseCounts(tuple((key, value) for key, value in sampling.assignments if key in selected))
+    policy = replace(plan.policy, expected=expected, sampling=sampling)
     return replace(plan, policy=policy, storage_paths=tuple((key, value) for key, value in plan.storage_paths if key in selected))
 
 
@@ -141,11 +146,12 @@ def _load_saved_sample(
         raise ValueError("saved inventory omits required IDs or required IDs are duplicated")
     policy = CompletePolicy(
         expected,
-        None if "sample-counts" in raw else _integer(raw.get("sample-count", 100), "sample count"),
-        tuple(_statistic(value) for value in _strings(raw.get("statistics", ["mean", "median"]), "statistics")),
-        _positive(raw.get("confidence-level", 0.95), "confidence level"),
-        _unit(raw.get("unit", "ns")),
-        sample_counts=tuple((key, _integer(value, "sample count")) for key, value in _object(raw.get("sample-counts", {}), "sample counts").items()),
+        sampling=PerCaseCounts(tuple((key, _integer(value, "sample count")) for key, value in _object(raw["sample-counts"], "sample counts").items()))
+        if "sample-counts" in raw
+        else UniformCount(_integer(raw.get("sample-count", 100), "sample count")),
+        statistics=tuple(_statistic(value) for value in _strings(raw.get("statistics", ["mean", "median"]), "statistics")),
+        confidence_level=_positive(raw.get("confidence-level", 0.95), "confidence level"),
+        unit=_unit(raw.get("unit", "ns")),
     )
     plan = SavedSamplePlan(
         _string(criterion_dir if criterion_dir is not None else raw.get("criterion-dir", "target/criterion"), "criterion-dir"),

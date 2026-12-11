@@ -32,7 +32,7 @@ from research_repo_tools.release_assets import (
     _stable_tag,
     require_draft,
 )
-from research_repo_tools.release_evidence import EvidencePolicy, verify_release_evidence
+from research_repo_tools.release_evidence import CargoArchivePolicy, EvidencePolicy, PythonEvidencePolicy, SignedSourcePolicy, verify_release_evidence
 from research_repo_tools.release_publishing import RequiredCheck, _api, _protected_source, require_checks
 from research_repo_tools.release_validation import api
 
@@ -258,7 +258,11 @@ def _prepare_release_draft(
     assertions = _Assertions(repository, tag, commit, title, notes, expected)
     if approve is not True:
         raise ValueError("draft preparation requires explicit approve=True")
-    if not isinstance(policy, EvidencePolicy) or policy.validation.repository != repository or (require_signed and policy.signing_job is None):
+    if (
+        not isinstance(policy, (SignedSourcePolicy, CargoArchivePolicy, PythonEvidencePolicy))
+        or policy.validation.repository != repository
+        or (require_signed and policy.signing_job is None)
+    ):
         raise ValueError("draft preparation requires a matching signed release evidence policy")
     if recover_release_id is not None:
         assertions.target(recover_release_id)  # Reject booleans and invalid IDs before effects.

@@ -1,19 +1,20 @@
 """Byte-preserving document sections, retained timing renderers, and publication plans."""
 
 import html
+import os
 import posixpath
 import re
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import cast
 from urllib.parse import quote
 
 from research_repo_tools.criterion import Comparison, ComparisonSet, Unit, _format_estimate, _markdown_text, _unit
-from research_repo_tools.evidence import _string, sha256
+from research_repo_tools.evidence import _string, _string_pairs, sha256
 from research_repo_tools.files import _text_diff, _validate_distinct_paths, replace_many
 from research_repo_tools.process import run_git_bytes
-from research_repo_tools.release_policy import FixedValue, ReleaseRule, relative_path
+from research_repo_tools.release_policy import FixedValue, ReleaseRule, _relative_path, relative_path
 
 __all__ = [
     "GitCheck",
@@ -84,7 +85,7 @@ class TableLayout:
     unit: Unit
 
     def __post_init__(self) -> None:
-        rows = tuple((_string(name, "benchmark"), _string(label, "row label")) for name, label in self.rows)
+        rows = _string_pairs(self.rows, "benchmark", "row label")
         if not rows or len(dict(rows)) != len(rows):
             raise ValueError("publication requires a nonempty selection of unique benchmarks")
         _string(self.baseline_label, "baseline label")
@@ -207,14 +208,26 @@ def _path(root: Path, name: str, *, directory: bool = False) -> Path:
     return path
 
 
-def _inventory(root: Path, patterns: tuple[str, ...]) -> tuple[str, ...]:
+def _inventory_case_sensitive(context: Mapping[str, str]) -> bool:
+    """Recover the measured glob rule, falling back to the native rule for older evidence."""
+    match context.get("phase-source-case-sensitive"):
+        case "true":
+            return True
+        case "false":
+            return False
+        case None:
+            return os.name != "nt"
+        case _:
+            raise ValueError("invalid phase-source-case-sensitive value in measured provenance")
+
+
+def _inventory(root: Path, patterns: tuple[str, ...], *, case_sensitive: bool = os.name != "nt") -> tuple[str, ...]:
     paths: set[str] = set()
     for pattern in patterns:
         # Validate traversal before allowing glob expansion; wildcard components
         # intentionally remain patterns until the selected paths are validated.
-        if pattern.startswith("/") or "\\" in pattern or any(part in {"", ".", "..", ".git"} for part in pattern.split("/")):
-            raise ValueError(f"source pattern must be root-relative: {pattern!r}")
-        found = list(root.glob(pattern))
+        _relative_path(pattern, patterns=True)
+        found = list(root.glob(pattern, case_sensitive=case_sensitive))
         if not found:
             raise ValueError(f"source pattern has no matches: {pattern}")
         for path in found:
@@ -237,8 +250,11 @@ class GlobCheck:
 
     patterns: tuple[str, ...]
     paths: tuple[str, ...]
+    case_sensitive: bool = field(default=True, kw_only=True)
 
     def __post_init__(self) -> None:
+        if not isinstance(self.case_sensitive, bool):
+            raise ValueError("glob check case_sensitive must be a boolean")
         if isinstance(self.patterns, (str, bytes)) or isinstance(self.paths, (str, bytes)):
             raise ValueError("glob check requires nonempty pattern and path sequences")
         object.__setattr__(self, "patterns", tuple(_string(pattern, "glob pattern") for pattern in self.patterns))
@@ -491,7 +507,7 @@ def _verify_snapshots(plan: PublicationPlan) -> None:
 def _verify_plan(plan: PublicationPlan) -> None:
     _verify_snapshots(plan)
     for check in plan.glob_checks:
-        if _inventory(plan.root, check.patterns) != check.paths:
+        if _inventory(plan.root, check.patterns, case_sensitive=check.case_sensitive) != check.paths:
             raise ValueError("publication source inventory changed after planning")
     for check in plan.run_checks:
         from research_repo_tools.complete_runs import run_identity
