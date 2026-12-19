@@ -75,6 +75,25 @@ class TestPublicationConsumer:
             plan = plan_publication(root, "README.md", MARKERS, "Timings", inputs=inputs, glob_checks=(check,))
             assert publish_publication(plan) == (root / "README.md",)
 
+    def test_glob_prefix_skips_file_links_but_rejects_directory_links(self, tmp_path):
+        root = tmp_path.resolve()
+        (root / "README.md").write_bytes(DOCUMENT)
+        module = root / "src/module"
+        module.mkdir(parents=True)
+        (module / "a.rs").write_bytes(b"source")
+        note = root / "src/note"
+        note.write_bytes(b"note")
+        inputs = {"src/module/a.rs": b"source"}
+        check = GlobCheck(("src/*/a.rs",), tuple(inputs))
+        # Model the two target kinds even on hosts without symlink privileges.
+        with attribute(Path, "is_symlink", lambda path: path == note):
+            plan = plan_publication(root, "README.md", MARKERS, "Timings", inputs=inputs, glob_checks=(check,))
+        linked = root / "src/extra"
+        linked.mkdir()
+        with attribute(Path, "is_symlink", lambda path: path == linked), pytest.raises(ValueError, match="symlink"):
+            publish_publication(plan)
+        assert (root / "README.md").read_bytes() == DOCUMENT
+
     def test_publication_globs_use_portable_case_sensitive_spelling(self, tmp_path):
         root = tmp_path.resolve()
         (root / "README.md").write_bytes(DOCUMENT)

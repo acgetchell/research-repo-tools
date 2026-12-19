@@ -8,7 +8,7 @@ from typing import NamedTuple
 import yaml
 from yaml.nodes import MappingNode, Node, ScalarNode, SequenceNode
 
-from research_repo_tools.files import _glob_paths
+from research_repo_tools.files import _directory_link, _glob_paths
 
 IDENTITY = re.compile(r"[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*")
 SHA = re.compile(r"[a-fA-F0-9]{40}")
@@ -188,16 +188,18 @@ def decode_workflow(path: Path, payload: bytes) -> str:
 
 
 def workflow_paths(root: Path, inputs: list[str]) -> tuple[Path, ...]:
-    """Expand explicit workflow/composite directories to YAML, rejecting leaf symlinks."""
+    """Expand workflow/composite directories to YAML without following links."""
     paths: set[Path] = set()
     for value in inputs:
         path = Path(value)
         path = path if path.is_absolute() else root / path
-        if path.is_symlink():
-            raise ValueError(f"workflow input must not be a symlink: {path}")
+        if path.is_symlink() or path.is_junction():
+            raise ValueError(f"workflow input must not be a symlink or junction: {path}")
         path = path.resolve()
         if path.is_dir():
             for item in _glob_paths(path, "**/*"):
+                if _directory_link(item):
+                    raise ValueError(f"workflow directory contains a symlink or junction: {item}")
                 if item.suffix not in {".yml", ".yaml"}:
                     continue
                 if item.is_symlink():

@@ -363,6 +363,29 @@ def test_workflow_inventory_deduplicates_spellings_and_ignores_yaml_directories(
     assert workflow_paths(tmp_path, [".", "ci.yml", "subdir/../ci.yml"]) == (workflow,)
 
 
+@pytest.mark.parametrize("selection", [".", "nested"])
+def test_workflow_inventory_rejects_junctions_before_filtering_by_suffix(tmp_path, monkeypatch, selection):
+    root = tmp_path.resolve()
+    (root / "ci.yml").write_bytes(b"jobs: {}\n")
+    junction = root / "nested"
+    junction.mkdir()
+    (junction / "hidden.yml").write_bytes(b"jobs: {}\n")
+    monkeypatch.setattr(Path, "is_junction", lambda path: path == junction)
+    with pytest.raises(ValueError, match="junction.*nested"):
+        workflow_paths(root, [selection])
+
+
+@pytest.mark.parametrize("name", ["linked.yml", "nested"])
+def test_workflow_inventory_rejects_linked_yaml_and_subtrees(tmp_path, monkeypatch, name):
+    root = tmp_path.resolve()
+    (root / "ci.yml").write_bytes(b"jobs: {}\n")
+    (root / "linked.yml").write_bytes(b"jobs: {}\n")
+    (root / "nested").mkdir()
+    monkeypatch.setattr(Path, "is_symlink", lambda path: path == root / name)
+    with pytest.raises(ValueError, match="symlink"):
+        workflow_paths(root, ["."])
+
+
 @pytest.mark.parametrize("groups", ['dependency-groups="invalid"', '[dependency-groups]\ndev="scanner==1.2.3"', "[dependency-groups]\ndev=[42]"])
 def test_wrapper_malformed_groups_have_cli_diagnostics(tmp_path, monkeypatch, capsys, groups):
     (tmp_path / "pyproject.toml").write_bytes((groups + "\n").encode())

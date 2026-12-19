@@ -620,8 +620,11 @@ coverage-summary *args:
 ```
 
 `just coverage-summary` prints files with coverable lines in ascending coverage
-order, counting each line once per file. Absolute paths under the consumer
-root and their relative forms count as one file. Each class needs a filename.
+order, counting each line once per file. Absolute paths that start with the
+resolved consumer root count as the same file as their relative forms.
+The tool compares report paths as written. An absolute path through a symlink
+to the root can appear separately and fall outside a relative `--prefix` filter.
+Each class needs a filename.
 Each line needs a positive line number and a nonnegative hit count, both
 written as decimal digits. For the ten lowest entries under
 `src`, run `just coverage-summary --prefix src --limit 10`. Match the path

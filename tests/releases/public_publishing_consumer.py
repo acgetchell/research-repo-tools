@@ -387,6 +387,13 @@ class TestPublishingConsumer:
                 replace(release, asset_states=states)
         with pytest.raises(ValueError, match="duplicate release asset"):
             replace(release, asset_records=(one, replace(two, identifier=7)))
+        with pytest.raises(TypeError, match="explicit asset inventory"):
+            GitHubRelease("example/project", "v1.2.3", 9, True, False, False)
+        for invalid in ({"identifier": True}, {"identifier": 0}, {"size": -1}):
+            with subtests.test(invalid=invalid), pytest.raises(ValueError, match="identity or size"):
+                replace(one, **invalid)
+        with pytest.raises(ValueError, match="upload state"):
+            replace(one, state=cast(Any, "unknown"))
         with pytest.raises(ValueError, match="digest"):
             replace(one, digest="invalid")
         assert release.assets == (one.identity, two.identity)

@@ -12,7 +12,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from research_repo_tools.files import _path_keys, _PathKey, _paths_alias, _staged_new_files, _write_targets, replace_many
+from research_repo_tools.files import _path_keys, _PathKey, _paths_alias, _publish, _write_targets
 
 __all__ = [
     "Compatibility",
@@ -338,13 +338,7 @@ def publish_evidence(
         elif path.read_bytes() != data:
             raise ValueError(f"immutable evidence already exists with different bytes: {path}")
 
-    with _staged_new_files(new, verify=verify) as publish:
-        # Stage mutable replacements before any exclusive creation. If a
-        # replacement fails, the outer context also rolls back our creations.
-        if updates:
-            replace_many(updates, verify=publish)
-        else:
-            publish()
+    _publish(tuple(updates.items()), creations=new, verify=verify)
 
 
 def fingerprint_files(root: Path, paths: Iterable[Path]) -> str:

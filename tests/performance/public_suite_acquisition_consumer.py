@@ -2337,6 +2337,8 @@ sys.exit(status)
             replace(run, mode=SuiteRunMode.FIRST_RELEASE)
         with pytest.raises(ValueError, match="authoritative units"):
             SuiteRun(run.plan, run.units, observations[1:])
+        with pytest.raises(ValueError, match="suite unit inventory/order differs"):
+            replace(run, units=tuple(reversed(run.units)))
         with pytest.raises(ValueError, match="available sides"):
             SuiteRun(run.plan, units, observations)
         assert serialize_evidence(evidence) == original
@@ -2354,6 +2356,11 @@ sys.exit(status)
         evidence = measure_pair(self.root, plan(self.log, ("new",)), PAIR, progress=self.quiet)
         run = parse_suite_run(evidence)
         assert {phase for _, phase, _, _ in run.observations} == {"current"}
+        suite, _, sample, source = run.observations[0]
+        workload = sample.policy.expected[0]
+        assert run.observation("current", workload) == (suite, sample, source)
+        with pytest.raises(ValueError, match="observation is unavailable or ambiguous: baseline/"):
+            run.observation("baseline", workload)
         with pytest.raises(ValueError, match="release mode"):
             replace(run, mode=SuiteRunMode.FIRST_RELEASE)
         changed = run.units
@@ -2362,6 +2369,10 @@ sys.exit(status)
             replace(run, units=changed)
         assert replace(run) == run
         for phase in ("baseline", "current"):
+            sources = dict(evidence.sources)
+            sources[phase] = replace(sources[phase], source_sha256="0" * 64)
+            with subtests.test(phase=phase, mismatched="digest"), pytest.raises(ValueError, match="source identity differs"):
+                parse_suite_run(replace(evidence, sources=tuple(sources.items())))
             for mode in (None, "working-tree"):
                 sources = dict(evidence.sources)
                 context = dict(sources[phase].context)
@@ -3697,11 +3708,11 @@ class TestCandidatePublication(AcquisitionCase):
         from research_repo_tools.candidate_reuse import retain_candidate_release
 
         evidence, policy, native, _, accepted, _ = self.candidate_fixture(subtests, generated=True)
-        destination = directory / "acceptance.json"
-        policy_output = directory / "policy.json"
-        native_output = directory / "native.json"
 
-        def retain(*, verify_acceptance=None):
+        def retain(*, output=directory, verify_acceptance=None):
+            destination = output / "acceptance.json"
+            policy_output = output / "policy.json"
+            native_output = output / "native.json"
             result = retain_candidate_release(
                 self.root,
                 evidence,
@@ -3781,20 +3792,17 @@ class TestCandidatePublication(AcquisitionCase):
             retain(verify_acceptance=verify_attachment)
             assert phases == ["dependencies", "attachment", "dependencies", "attachment"]
             change_attachment = True
-            outputs = [directory / name for name in ("acceptance.json", "policy.json", "native.json")]
-            for existing in (True, False):
+            for existing, output in ((True, directory), (False, self.root / "fresh")):
                 with subtests.test(existing=existing):
-                    if not existing:
-                        for path in outputs:
-                            path.unlink()
-                    before = snapshot(directory)
+                    assert output.exists() == existing
+                    before = snapshot(output) if existing else {}
                     attachment.write_bytes(b"original")
                     phases.clear()
                     with pytest.raises(ValueError, match="attachment changed"):
-                        retain(verify_acceptance=verify_attachment)
+                        retain(output=output, verify_acceptance=verify_attachment)
                     assert phases == ["dependencies", "attachment", "dependencies", "attachment"]
-                    assert snapshot(directory) == before
-                    assert all(path.exists() == existing for path in outputs)
+                    assert output.exists() == existing
+                    assert snapshot(output) == before
 
     def test_candidate_retention_checks_handoff_again_after_final_dependency_guard(self, subtests):
         from research_repo_tools.candidate_reuse import retain_candidate_release
@@ -5642,15 +5650,31 @@ class TestProgress:
         with open_checkpoint(root, {}, ("shared",), resume=False, events=True) as journal:
             assert journal.read_events() == []
 
-    def test_event_append_after_sync_failure_uses_the_persisted_chain(self, tmp_path) -> None:
+    @pytest.mark.parametrize("persisted", ["complete", "absent", "partial"])
+    def test_event_append_after_sync_failure_uses_the_persisted_chain(self, tmp_path, persisted) -> None:
         root = tmp_path.resolve() / "checkpoint"
+        events = root / "events.jsonl"
         with open_checkpoint(root, {}, ("shared",), resume=False, events=True) as journal:
             journal.append_event({"trial": 1})
+            first = events.read_bytes()
             with attribute(os, "fsync", raises(OSError("disk sync failed"))), pytest.raises(OSError, match="disk sync failed"):
                 journal.append_event({"trial": 2})
+            # Model which bytes survived the failed sync before retrying on the same handle.
+            if persisted == "partial":
+                partial = events.read_bytes()[:-1]
+                assert partial.startswith(first) and len(partial) > len(first)
+                events.write_bytes(partial)
+                with pytest.raises(ValueError, match="partial checkpoint event journal"):
+                    journal.append_event({"trial": 3})
+                assert events.read_bytes() == partial
+                return
+            if persisted == "absent":
+                events.write_bytes(first)
             journal.append_event({"trial": 3})
+            assert events.read_bytes().startswith(first)
         with open_checkpoint(root, {}, ("shared",), resume=True, events=True) as journal:
-            assert journal.read_events() == [{"trial": 1}, {"trial": 2}, {"trial": 3}]
+            trials = (1, 2, 3) if persisted == "complete" else (1, 3)
+            assert journal.read_events() == [{"trial": trial} for trial in trials]
 
     def test_checkpoint_resumes_after_long_unit_staging_is_interrupted(self) -> None:
         from research_repo_tools.files import _open_sibling_temporary

@@ -398,15 +398,27 @@ class TestDraftReceipts:
             output = directory / "saved receipt"
             relative_output = str(Path("..") / output.name)
             arguments = ["--root", str(root), "release", "assets", "retrieve", "receipt.toml", "--tag", SOURCE.tag, "--commit", COMMIT]
+            competing = directory / "competing"
+
+            def retrieve(*args, **kwargs):
+                receipt = retrieve_draft_receipt(*args, **kwargs)
+                competing.mkdir()
+                (competing / "selection.json").write_bytes(b"other selection")
+                return receipt
+
             with (
                 substitute("research_repo_tools.release_interfaces.api", lambda endpoint, **kwargs: self.provider.read(endpoint)),
                 substitute("research_repo_tools.release_validation.subprocess.run", self.provider.execute),
                 contextlib.redirect_stdout(io.StringIO()),
-                contextlib.redirect_stderr(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()) as errors,
             ):
                 assert cli.main([*arguments, "--output", relative_output]) == 0
                 before = {path.name: path.read_bytes() for path in output.iterdir()}
                 assert set(before) == {"selection.json", "target.json", "draft-receipt.json"}
+                with substitute("research_repo_tools.release_receipts.retrieve_draft_receipt", retrieve):
+                    assert cli.main([*arguments, "--output", str(competing)]) == 1
+                assert "receipt output changed during retrieval" in errors.getvalue()
+                assert {path.name: path.read_bytes() for path in competing.iterdir()} == {"selection.json": b"other selection"}
                 self.provider.history = []
                 assert cli.main([*arguments, "--output", relative_output]) == 0
                 assert cli.main([*arguments, "--output", str(output)]) == 0

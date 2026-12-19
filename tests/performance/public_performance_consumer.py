@@ -231,6 +231,23 @@ class TestPerformanceConsumer:
         if mutable_report:
             assert report.read_bytes() == b"original"
 
+    def test_interrupt_after_report_backup_removal_preserves_the_complete_publication(self, tmp_path):
+        data, manifest, report = tmp_path / "data", tmp_path / "manifest", tmp_path / "report"
+        retained = Evidence(b"payload", "consumer/v1", (("current", Provenance("a" * 40)),))
+        report.write_bytes(b"original")
+        unlink = Path.unlink
+
+        def interrupt(path, *, missing_ok=False):
+            unlink(path, missing_ok=missing_ok)
+            if path.parent == tmp_path and path.suffix == ".bak":
+                raise KeyboardInterrupt("report backup removed")
+
+        with attribute(Path, "unlink", interrupt), pytest.raises(KeyboardInterrupt, match="report backup removed"):
+            publish_evidence(retained, data, manifest, reports={report: b"updated"}, immutable=(data, manifest))
+        assert set(tmp_path.iterdir()) == {data, manifest, report}
+        assert load_evidence(data, manifest) == retained
+        assert report.read_bytes() == b"updated"
+
     def test_provenance_is_explicit_and_missing_is_not_compatible(self) -> None:
         baseline = Provenance("a" * 40, harness_sha256="b" * 64, context=(("cpu", "test CPU"),))
         current = Provenance("c" * 40, harness_sha256="b" * 64, context=(("cpu", "test CPU"),))

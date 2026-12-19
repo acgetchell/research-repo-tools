@@ -1716,6 +1716,23 @@ class TestEvidenceInterfaces:
         assert self.command_file.read_bytes() == prior
         assert self.output.read_bytes() == b"original"
 
+    def test_concurrent_release_output_survives_without_exporting_identity(self):
+        from research_repo_tools.files import replace_many
+
+        prior = self.command_file.read_bytes()
+
+        def compete(updates, *, verify):
+            self.output.write_bytes(b"competing evidence")
+            replace_many(updates, verify=verify)
+
+        with (
+            substitute("research_repo_tools.release_interfaces.replace_many", compete),
+            pytest.raises(ValueError, match="release output changed"),
+        ):
+            write_release_outputs(self.output, b"verified", github_output=self.command_file, values={"identity": "value"})
+        assert self.output.read_bytes() == b"competing evidence"
+        assert self.command_file.read_bytes() == prior
+
     def test_normal_and_quiet_just_produce_the_same_file_based_identity(self):
         from tests.fixture_environment import justfile_with_uv_launcher
 

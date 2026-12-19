@@ -54,6 +54,18 @@ def _walk_error(error: OSError) -> Never:
     raise error
 
 
+def _directory_link(path: Path) -> bool:
+    """Identify links that could hide a subtree without masking permission errors."""
+    if path.is_junction():
+        return True
+    if not path.is_symlink():
+        return False
+    try:
+        return stat.S_ISDIR(path.stat().st_mode)
+    except FileNotFoundError:
+        return False
+
+
 def _glob_paths(root: Path, pattern: str, *, case_sensitive: bool = os.name != "nt") -> Iterable[Path]:
     """Expand a validated relative pattern without suppressing directory read errors."""
     pending = [(root, pattern)]
@@ -77,7 +89,7 @@ def _glob_paths(root: Path, pattern: str, *, case_sensitive: bool = os.name != "
                 continue
             if not tail:
                 yield child
-            elif child.is_symlink() or child.is_junction():
+            elif _directory_link(child):
                 raise ValueError(f"input path must not contain a symlink or junction: {child}")
             elif stat.S_ISDIR(child.lstat().st_mode):
                 pending.append((child, tail))
@@ -303,39 +315,9 @@ def _staged_new_file(path: Path, payload: bytes) -> Generator[Callable[[], None]
             _cleanup_temporary_paths((staged,))
 
 
-@contextmanager
-def _staged_new_files(writes: Mapping[Path, bytes], *, verify: Callable[[], None] | None = None) -> Generator[Callable[[], None]]:
-    """Stage exclusive creations and roll them back together if publication fails."""
-    created: list[Path] = []
-    try:
-        with ExitStack() as stack:
-            publishers = []
-            for path, payload in writes.items():
-                created.extend(_ensure_parent_directory(path.parent))
-                publishers.append(stack.enter_context(_staged_new_file(path, payload)))
-
-            def publish() -> None:
-                if verify is not None:
-                    verify()
-                try:
-                    for create in publishers:
-                        create()
-                except BaseException as error:
-                    # Unwind creations before the caller cleans up its staged
-                    # replacements. The outer exit then has no callbacks left.
-                    stack.__exit__(type(error), error, error.__traceback__)
-                    raise
-
-            yield publish
-    except BaseException:
-        _remove_created_directories(created)
-        raise
-
-
 def _publish_new_file(path: Path, payload: bytes, *, verify: Callable[[], None] | None = None) -> None:
     """Publish complete bytes at an absent path, preserving a competing directory entry."""
-    with _staged_new_files({path: payload}, verify=verify) as publish:
-        publish()
+    _publish((), creations={path: payload}, verify=verify)
 
 
 def _stage_writes(writes: Sequence[tuple[Path, bytes]]) -> tuple[list[_StagedWrite], list[Path]]:
@@ -537,14 +519,19 @@ def _write_targets(writes: Sequence[tuple[Path, bytes]]) -> tuple[Path, ...]:
     return targets
 
 
-def _publish(writes: Sequence[tuple[Path, bytes]], *, expected: Mapping[Path, bytes] | None = None, verify: Callable[[], None] | None = None) -> None:
+def _publish(
+    writes: Sequence[tuple[Path, bytes]],
+    *,
+    creations: Mapping[Path, bytes] | None = None,
+    expected: Mapping[Path, bytes] | None = None,
+    verify: Callable[[], None] | None = None,
+) -> None:
     """Publish byte sequences as one rollback-capable transaction.
 
-    All replacement files and backups are prepared before the first visible
-    change. If a later replacement fails, every earlier replacement is restored
-    before the original error is re-raised.
+    Stage replacements and exclusive creations before verifying inputs. Roll
+    back both groups on failure, then discard backups after a successful commit.
     """
-    if not writes:
+    if not writes and creations is None:
         return
 
     targets = _write_targets(writes)
@@ -565,10 +552,19 @@ def _publish(writes: Sequence[tuple[Path, bytes]], *, expected: Mapping[Path, by
         for target, (_path, original) in zip(guard_targets, guards, strict=True):
             if target.read_bytes() != original:
                 raise ValueError(f"file changed before publication: {target}; refusing to overwrite it")
-        if verify is not None:
-            verify()
-        for attempted, item in enumerate(staged_writes, 1):
-            _replace_path(item.staged, item.target)
+        # Keep exclusive creations reversible through the last replacement.
+        # Commit both groups before discarding any original backups.
+        with ExitStack() as stack:
+            publishers = []
+            for path, payload in (creations or {}).items():
+                created_directories.extend(_ensure_parent_directory(path.parent))
+                publishers.append(stack.enter_context(_staged_new_file(path, payload)))
+            if verify is not None:
+                verify()
+            for publish in publishers:
+                publish()
+            for attempted, item in enumerate(staged_writes, 1):
+                _replace_path(item.staged, item.target)
     except BaseException as publication_error:
         # Only the last attempted rename can have an uncertain outcome. An
         # interrupt may arrive after it consumed the staging file.
