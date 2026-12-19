@@ -11,7 +11,8 @@ import pytest
 
 from research_repo_tools import archive_changelog, changelog, changelog_issues, cli, config, postprocess_changelog, update_release
 from research_repo_tools.markdown import reference_blocks, relocate_links
-from research_repo_tools.process import run_git_command, run_safe_command
+from research_repo_tools.process import run_safe_command
+from tests.fixtures import configure_fixture_git, fixture_git, fixture_git_text
 
 
 def settings(root: Path, **changes: object) -> config.Config:
@@ -308,14 +309,11 @@ def test_invalid_unicode_versions_cannot_publish_archives(tmp_path, version):
 
 @pytest.fixture
 def git_consumer(tmp_path: Path, git_mutations_allowed: None) -> Path:
-    run_git_command(["init", "-q"], cwd=tmp_path)
-    run_git_command(["config", "user.name", "Test Author"], cwd=tmp_path)
-    run_git_command(["config", "user.email", "test@example.invalid"], cwd=tmp_path)
-    run_git_command(["config", "commit.gpgsign", "false"], cwd=tmp_path)
-    run_git_command(["config", "tag.gpgsign", "false"], cwd=tmp_path)
+    fixture_git(tmp_path, "init", "-q")
+    configure_fixture_git(tmp_path)
     (tmp_path / "pyproject.toml").write_text('[project]\nname="consumer"\nversion="1.2.0"\n', newline="\n")
-    run_git_command(["add", "pyproject.toml"], cwd=tmp_path)
-    run_git_command(["commit", "-qm", "feat: add scientific data reader (#7)"], cwd=tmp_path)
+    fixture_git(tmp_path, "add", "pyproject.toml")
+    fixture_git(tmp_path, "commit", "-qm", "feat: add scientific data reader (#7)")
     return tmp_path
 
 
@@ -342,12 +340,12 @@ def test_backfill_links_original_commits_in_retained_and_current_releases(git_co
         "Example ``first\nResolves #20\nlast``.\n\nAn unmatched ` delimiter.\n\nFixes #21\n\n    ~~~text\n\nFixes #22\n\n"
         "<pre>\nCloses #23\n</pre>\n\nCloses #24"
     )
-    run_git_command(["commit", "--allow-empty", "-qm", "Ship\u2028reporting (#42)", "-m", body], cwd=git_consumer)
-    oid = run_git_command(["rev-parse", "HEAD"], cwd=git_consumer).stdout.strip()
+    fixture_git(git_consumer, "commit", "--allow-empty", "-qm", "Ship\u2028reporting (#42)", "-m", body)
+    oid = fixture_git_text(git_consumer, "rev-parse", "HEAD")
     reference = f"See the original [`{oid[:7]}`](https://github.com/example/research/commit/{oid})"
-    run_git_command(["commit", "--allow-empty", "-qm", "Add a usage reference (#45)", "-m", f"* docs: related work\n\n- {reference}"], cwd=git_consumer)
-    run_git_command(["tag", "v1.0.0"], cwd=git_consumer)
-    run_git_command(["commit", "--allow-empty", "-qm", "fix: keep reports readable (#43)", "-m", "Fixed #19"], cwd=git_consumer)
+    fixture_git(git_consumer, "commit", "--allow-empty", "-qm", "Add a usage reference (#45)", "-m", f"* docs: related work\n\n- {reference}")
+    fixture_git(git_consumer, "tag", "v1.0.0")
+    fixture_git(git_consumer, "commit", "--allow-empty", "-qm", "fix: keep reports readable (#43)", "-m", "Fixed #19")
     current = changelog.generate(cfg, tag="v1.1.0", released="2026-09-07")
     assert current.count("[#19](https://github.com/example/research/issues/19)") == 1
     changelog.check(cfg)
@@ -377,13 +375,11 @@ def test_backfill_links_original_commits_in_retained_and_current_releases(git_co
 @pytest.mark.skipif(shutil.which("git-cliff") is None, reason="external git-cliff required")
 def test_generation_recovers_title_only_archive_from_the_same_history(git_consumer: Path) -> None:
     cfg = settings(git_consumer)
-    run_git_command(["commit", "--allow-empty", "-qm", "Ship reporting (#42)", "-m", "Record café observations."], cwd=git_consumer)
+    fixture_git(git_consumer, "commit", "--allow-empty", "-qm", "Ship reporting (#42)", "-m", "Record café observations.")
     authored = "Closes [#8](https://github.com/example/research/issues/8)."
-    run_git_command(
-        ["commit", "--allow-empty", "-qm", "fix: read reports", "-m", authored + "\n\nRead samples.\nCloses #31\nPreserve metadata."], cwd=git_consumer
-    )
-    run_git_command(["tag", "v1.0.0"], cwd=git_consumer)
-    run_git_command(["commit", "--allow-empty", "-qm", "fix: next release"], cwd=git_consumer)
+    fixture_git(git_consumer, "commit", "--allow-empty", "-qm", "fix: read reports", "-m", authored + "\n\nRead samples.\nCloses #31\nPreserve metadata.")
+    fixture_git(git_consumer, "tag", "v1.0.0")
+    fixture_git(git_consumer, "commit", "--allow-empty", "-qm", "fix: next release")
     changelog.generate(cfg, tag="v1.1.0", released="2026-09-07")
     archive = git_consumer / "docs/archives/changelog/1.0.md"
     current = archive.read_text(encoding="utf-8").replace("# Changelog - 1.0.x\n", "# Changelog - 1.0.x\n\nRetained introduction.\n")
@@ -506,13 +502,13 @@ def test_tag_preserves_utf8_notes_and_force_replaces_atomically(git_consumer: Pa
     cfg = replace(cfg, release=config.ReleasePolicy(date_policy="declared"))
     (git_consumer / "CHANGELOG.md").write_text("# Changelog\n\n## [1.2.0] - 2026-09-07\n\n- Preserve β → γ.\n", newline="\n")
     preview = changelog.tag(cfg, "v1.2.0", dry_run=True)
-    assert run_git_command(["tag", "--list"], cwd=git_consumer).stdout == ""
+    assert fixture_git(git_consumer, "tag", "--list") == b""
     changelog.tag(cfg, "v1.2.0")
-    obj = run_git_command(["cat-file", "tag", "v1.2.0"], cwd=git_consumer).stdout
+    obj = fixture_git(git_consumer, "cat-file", "tag", "v1.2.0").decode("utf-8")
     assert obj.partition("\n\n")[2] == preview
-    old = run_git_command(["rev-parse", "refs/tags/v1.2.0"], cwd=git_consumer).stdout
+    old = fixture_git_text(git_consumer, "rev-parse", "refs/tags/v1.2.0")
     with pytest.raises(ValueError, match="already exists"):
         changelog.tag(cfg, "v1.2.0")
     (git_consumer / "CHANGELOG.md").write_text("# Changelog\n\n## [1.2.0] - 2026-09-07\n\n- Revised β → γ.\n", newline="\n")
     changelog.tag(cfg, "v1.2.0", force=True)
-    assert run_git_command(["rev-parse", "refs/tags/v1.2.0"], cwd=git_consumer).stdout != old
+    assert fixture_git_text(git_consumer, "rev-parse", "refs/tags/v1.2.0") != old

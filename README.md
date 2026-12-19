@@ -295,6 +295,25 @@ If published releases predate the workload, follow the [benchmark series
 procedure][series-guide]. For a preparation PR that includes a large raw payload,
 use the [receipt-backed review procedure][raw-review].
 
+### Historical benchmark evidence
+
+To check which commit an archived benchmark tag identifies, use the
+[historical tag API][historical-tags] with a pin that includes it. These
+helpers are new since v0.3.7. Run the lookup in a repository that already
+has the tag and its commit.
+
+```python
+from pathlib import Path
+
+from research_repo_tools.release_tags import resolve_semver_tag
+
+commit = resolve_semver_tag(Path.cwd(), "v1.2.3-rc.1+build.007")
+```
+
+Compare `commit` with the revision recorded in the archive. For a syntax-only
+check, use `validate_semver(tag)` from the same module. Keep using
+`measurement.resolve_revision` for `HEAD` and stable measurement tags.
+
 ### Releases
 
 Print the release guide shipped with your pin and adapt it to your repository's
@@ -398,6 +417,7 @@ BSD-3-Clause. See [LICENSE][license].
 [first-release]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/candidate-reuse-api.md#first-stable-release
 [grouped-actions]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/UPDATING_DEPENDENCIES.md#pin-actions-from-the-same-release
 [github-settings]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/CONFIGURING_GITHUB.md
+[historical-tags]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/api.md#historical-release-tags
 [license]: https://github.com/acgetchell/research-repo-tools/blob/main/LICENSE
 [license-badge]: https://badgen.net/github/license/acgetchell/research-repo-tools
 [line-checks]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/RUNNING_CHECKS.md#raw-text-line-limits

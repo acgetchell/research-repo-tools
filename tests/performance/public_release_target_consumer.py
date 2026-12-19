@@ -32,8 +32,7 @@ from research_repo_tools.release_assets import (
 from research_repo_tools.release_publishing import publish_reviewed_release
 from research_repo_tools.release_staging import stage_release_assets
 from tests.doubles import Recorder, attribute, expected_call, raises, returns, scripted, substitute, temporary_mapping
-from tests.fixture_environment import git_environment
-from tests.fixtures import directory_alias
+from tests.fixtures import directory_alias, fixture_git_text, link_directory
 from tests.fixtures.receipts import Provider
 
 REPOSITORY = "example/project"
@@ -306,10 +305,7 @@ class TestReleaseStaging:
         receipt = self.root / "benchmark-dispatch.run.json"
         target = self.root / "missing receipt"
         target.mkdir()
-        if os.name == "nt":
-            subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", receipt.name, target.name], cwd=self.root, check=True, capture_output=True, timeout=30)
-        else:
-            receipt.symlink_to(target, target_is_directory=True)
+        link_directory(receipt, target)
         target.rmdir()
         assert not receipt.exists()
         assert receipt.exists(follow_symlinks=False)
@@ -447,7 +443,7 @@ class TestReleaseStaging:
         resources.enter_context(substitute("research_repo_tools.registry_dispatch._configuration", returns(options)))
         resources.enter_context(substitute("research_repo_tools.release_workflow._state", returns(self.root)))
         resources.enter_context(substitute("research_repo_tools.release_workflow.require_release_checkout", returns(None)))
-        resources.enter_context(substitute("research_repo_tools.release_workflow.run_git_command", returns(subprocess.CompletedProcess([], 0, SHA))))
+        resources.enter_context(substitute("research_repo_tools.release_workflow._release_head", returns(SHA)))
         steps = (
             ("runtime", ("Retain original benchmark dispatch inputs",)),
             ("fetch", ("Retrieve exact independently selected draft assets", "Confirm exhausted GitHub read retries", "Upload inert candidate input")),
@@ -650,13 +646,10 @@ class TestReleaseStaging:
                     verify_benchmark(settings, self.target, transfer, record_review=True)
                 assert approval.read_bytes() == retained
 
-    def test_review_and_publish_require_the_original_successful_benchmark(self, resources, subtests):
-        from research_repo_tools.process import run_git_command
+    def test_review_and_publish_require_the_original_successful_benchmark(self, resources, subtests, git_mutations_allowed):
         from research_repo_tools.release_backup import evidence_directory
         from research_repo_tools.release_receipts import TagPushPolicy
 
-        if os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1":
-            pytest.skip("disposable Git mutations disabled")
         checkout = self.root / "checkout"
         (checkout / "tooling").mkdir(parents=True)
         (checkout / "pyproject.toml").write_bytes(
@@ -667,11 +660,11 @@ class TestReleaseStaging:
         policy.write_bytes(
             b'schema=1\nbenchmark-asset="payload.tar.gz"\nbenchmark-workflow="benchmark.yml"\nbenchmark-job="archive"\nbenchmark-step="Check transfer"\n'
         )
-        git = partial(run_git_command, cwd=checkout, env=git_environment())
-        git(["init", "-q"])
-        git(["add", "--", "tooling/release-workflow.toml", "pyproject.toml"])
-        git(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--no-gpg-sign", "-m", "Release policy"])
-        commit = git(["rev-parse", "HEAD"]).stdout.strip()
+        git = partial(fixture_git_text, checkout)
+        git("init", "-q")
+        git("add", "--", "tooling/release-workflow.toml", "pyproject.toml")
+        git("commit", "--no-gpg-sign", "-m", "Release policy")
+        commit = git("rev-parse", "HEAD")
         self.target = ReleaseTarget(REPOSITORY, TAG, 9, commit, TAG)
         self.server.commit = commit
         state = evidence_directory(checkout, REPOSITORY, TAG, commit).parent
@@ -694,7 +687,6 @@ class TestReleaseStaging:
         resources.enter_context(substitute("research_repo_tools.release_assets.require_release_checkout", returns(None)))
         resources.enter_context(substitute("research_repo_tools.release_publishing._check_release_source", returns(commit)))
         head = subprocess.CompletedProcess([], 0, commit)
-        resources.enter_context(substitute("research_repo_tools.release_workflow.run_git_command", returns(head)))
         resources.enter_context(substitute("research_repo_tools.release_publishing.run_git_command", returns(head)))
         resources.enter_context(substitute("research_repo_tools.release_publishing._api", returns({"enabled": True})))
         resources.enter_context(substitute("research_repo_tools.registry_dispatch.check_upload_capacity", returns(None)))
@@ -739,7 +731,7 @@ def send(*args, **kwargs):
     raise subprocess.TimeoutExpired("gh", 30)
 with pytest.MonkeyPatch.context() as scope:
     scope.setattr(release_workflow, "require_release_checkout", lambda *a, **kw: None)
-    scope.setattr(release_workflow, "run_git_command", lambda *a, **kw: subprocess.CompletedProcess([], 0, sys.argv[2]))
+    scope.setattr(release_workflow, "_release_head", lambda root: sys.argv[2])
     scope.setattr(registry_dispatch, "run_command_bytes", send)
     status = cli.main(["--root", sys.argv[1], "release", "workflow", "benchmarks", sys.argv[3]])
     assert len(attempts) == 1
@@ -984,6 +976,13 @@ with pytest.MonkeyPatch.context() as scope:
         assert self.server.calls == []
         assert not self.journal.exists()
         assert not self.destination.exists()
+
+    def test_batch_rejects_directory_as_journal_before_upload(self):
+        self.journal.mkdir()
+        with pytest.raises(ValueError, match="asset batch requires regular files"):
+            self.stage()
+        assert self.server.calls == []
+        assert self.journal.is_dir() and not self.destination.exists()
 
     def test_batch_rejects_aliased_checkout_outputs_before_effects(self, subtests):
         checkout = self.root / "checkout"

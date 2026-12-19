@@ -2,9 +2,9 @@
 
 import contextlib
 import io
-import os
 import subprocess
 import tempfile
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 
@@ -13,8 +13,8 @@ import pytest
 from research_repo_tools import config, selection
 from research_repo_tools.cli import main
 from research_repo_tools.text_lines import check_lines, inspect_lines
-from tests.doubles import attribute, raises, returns, temporary_mapping
-from tests.fixture_environment import git_environment
+from tests.doubles import attribute, raises, returns
+from tests.fixtures import fixture_git
 
 
 class TestRawLines:
@@ -77,13 +77,8 @@ class TestRawLines:
         with pytest.raises(ValueError, match="UTF-8"):
             inspect_lines(self.root / "missing", limit=10)
 
-    @pytest.mark.skipif(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", reason="Git mutations disabled")
-    def test_native_git_selection_tracked_new_ignored_and_excluded(self, resources) -> None:
-        resources.enter_context(temporary_mapping(os.environ, git_environment(), clear=True))
-
-        def git(*args: str) -> None:
-            subprocess.run(["git", *args], cwd=self.root, check=True, capture_output=True, timeout=30)
-
+    def test_native_git_selection_tracked_new_ignored_and_excluded(self, git_mutations_allowed) -> None:
+        git = partial(fixture_git, self.root)
         git("init")
         self.source.write_bytes(b"12345")
         git("add", "--", self.source.name)
@@ -91,8 +86,8 @@ class TestRawLines:
         (self.root / "history.md").write_bytes(b"long long long")
         (self.root / ".gitignore").write_bytes(b"ignored.md\n")
         (self.root / "ignored.md").write_bytes(b"long long long")
-        before = subprocess.check_output(["git", "ls-files", "--stage", "-z"], cwd=self.root, timeout=30)
+        before = git("ls-files", "--stage", "-z")
         result = check_lines(self.root, limit=4, include=iter(["*.md"]), exclude=iter(["history.md"]))
         assert result.files == 2
         assert [item.path for item in result.violations] == ["new café.md", self.source.name]
-        assert subprocess.check_output(["git", "ls-files", "--stage", "-z"], cwd=self.root, timeout=30) == before
+        assert git("ls-files", "--stage", "-z") == before

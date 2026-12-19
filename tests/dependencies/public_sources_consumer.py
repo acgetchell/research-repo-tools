@@ -60,8 +60,8 @@ from research_repo_tools.dependency_sources import GitCommit, RegistryRelease, V
 from research_repo_tools.dependency_workflows import apply_source, check_dependency_policy, plan_source
 from research_repo_tools.toml_source import string_literal
 from tests.doubles import Recorder, attribute, expected_call, raises, returns, scripted, substitute, temporary_mapping
-from tests.fixture_environment import git_environment, uv_environment
-from tests.fixtures import directory_alias, snapshot
+from tests.fixture_environment import uv_environment
+from tests.fixtures import commit_fixture_tree, directory_alias, fixture_git, fixture_git_text, link_directory, snapshot
 from tests.fixtures.wheels import WheelResponse, fixture_wheel
 
 
@@ -1406,7 +1406,7 @@ class TestSourceWorkflows:
             source = target / "module.py"
             source.write_bytes(b"external source\r\n")
             link = self.root / "linked source"
-            subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(target)], check=True, capture_output=True, timeout=30)
+            link_directory(link, target)
             try:
                 assert link.is_junction()
                 with (
@@ -1841,10 +1841,7 @@ class TestSourceWorkflows:
         cache_links = [self.root / relative / "linked-environment" for relative in caches]
         for link in cache_links:
             link.parent.mkdir(parents=True)
-            if os.name == "nt":
-                subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(environment)], check=True, capture_output=True, timeout=30)
-            else:
-                link.symlink_to(environment, target_is_directory=True)
+            link_directory(link, environment)
 
         def assert_cache_links() -> None:
             for link in cache_links:
@@ -2987,9 +2984,7 @@ class TestSourceWorkflows:
         assert tomllib.loads(manifest.read_text(encoding="utf-8"))["patch"]["crates-io"] == {}
         check_dependency_policy(self.root, provider=self.provider)
 
-    @pytest.mark.skipif(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", reason="disposable Git mutations disabled")
-    def test_native_cargo_resolves_registry_to_git_and_git_to_registry(self, resources, subtests) -> None:
-        resources.enter_context(temporary_mapping(os.environ, git_environment(), clear=True))
+    def test_native_cargo_resolves_registry_to_git_and_git_to_registry(self, resources, subtests, git_mutations_allowed) -> None:
         upstream = self.root / "upstream"
         vendor = self.root / "vendor/sample-crate"
         consumer = self.root / "consumer"
@@ -3024,20 +3019,13 @@ class TestSourceWorkflows:
             "CARGO_HOME": str(cargo_home),
             "RUSTUP_TOOLCHAIN": process.run_command("rustup", ["show", "active-toolchain"], cwd=self.root.parent).stdout.strip().split(" (", 1)[0],
             "GIT_CONFIG_GLOBAL": str(git_config),
-            "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_CONFIG_COUNT": "0",
             "GIT_TERMINAL_PROMPT": "0",
             "GIT_ALLOW_PROTOCOL": "file",
         }
         with temporary_mapping(os.environ, environment):
-            process.run_command("git", ["init", "--quiet"], cwd=upstream)
-            process.run_command("git", ["add", "."], cwd=upstream)
-            process.run_command(
-                "git",
-                ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "fixture"],
-                cwd=upstream,
-            )
-            commit = process.run_command("git", ["--no-pager", "rev-parse", "HEAD"], cwd=upstream).stdout.strip()
+            fixture_git(upstream, "init", "--quiet")
+            commit_fixture_tree(upstream, "fixture")
+            commit = fixture_git_text(upstream, "rev-parse", "HEAD")
             process.run_command("cargo", ["generate-lockfile", "--manifest-path", str(manifest), "--offline"], cwd=self.root.parent)
             self.provider.git("cargo", commit=commit)
             selections = (GitCommit("cargo", "sample-crate", "example/upstream", commit), RegistryRelease("cargo", "sample-crate", "1.2.3"))

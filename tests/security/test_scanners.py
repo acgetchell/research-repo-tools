@@ -5,14 +5,15 @@ import os
 import re
 import shutil
 import subprocess
+from functools import partial
 from pathlib import Path
 
 import pytest
 
 from research_repo_tools import config, security
-from research_repo_tools.process import run_git_command
 from tests.doubles import Recorder, attribute, returns, temporary_mapping
 from tests.fixture_environment import git_environment
+from tests.fixtures import fixture_git, fixture_git_text
 
 
 @pytest.fixture
@@ -172,8 +173,8 @@ def test_scanner_does_not_publish_after_serialization_exceeds_read_limit(tmp_pat
 
 def pinned_gitleaks() -> Path:
     executable = shutil.which("gitleaks")
-    if executable is None or os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1":
-        pytest.skip("requires pinned Gitleaks and a disposable Git checkout")
+    if executable is None:
+        pytest.skip("requires pinned Gitleaks")
     binary = Path(executable).resolve()
     version = subprocess.run([binary, "version"], capture_output=True, check=True, timeout=30)
     if version.stdout.strip() != b"8.30.1":
@@ -198,41 +199,32 @@ def test_partial_clone_identifies_missing_history_before_scanning(tmp_path, git_
     stage = tmp_path / "stage"
     stage.mkdir()
 
-    def git(*args, cwd=source):
-        return run_git_command(list(args), cwd=cwd, env=env).stdout.strip()
-
+    git = partial(fixture_git_text, source)
     git("init", "--quiet", "--template=")
     (source / "fixture.txt").write_bytes(b"original blob\n")
     git("add", "fixture.txt")
-    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+    git("commit", "-qm", "fixture")
     oid = git("rev-parse", "HEAD:fixture.txt")
     git("config", "uploadpack.allowFilter", "true")
-    partial = tmp_path / "partial"
-    git("clone", "--no-checkout", "--filter=blob:none", source.as_uri(), str(partial))
+    clone = tmp_path / "partial"
+    git("clone", "--no-checkout", "--filter=blob:none", source.as_uri(), str(clone))
     with pytest.raises(ValueError, match=f"partial clone .* lacks historical Git object {oid}"):
-        security._capture_gitleaks_history(partial, stage, env)
+        security._capture_gitleaks_history(clone, stage, env)
     assert not (stage / "history.git").exists()
-    assert git("cat-file", "blob", oid, cwd=partial) == "original blob"
-    mirror, verify = security._capture_gitleaks_history(partial, stage, env)
-    assert git("cat-file", "blob", oid, cwd=mirror) == "original blob"
+    assert fixture_git_text(clone, "cat-file", "blob", oid) == "original blob"
+    mirror, verify = security._capture_gitleaks_history(clone, stage, env)
+    assert fixture_git_text(mirror, "cat-file", "blob", oid) == "original blob"
     verify()
 
 
-def test_pinned_gitleaks_matches_anchored_working_paths_with_relative_extensions(tmp_path, capsys):
+def test_pinned_gitleaks_matches_anchored_working_paths_with_relative_extensions(tmp_path, capsys, git_mutations_allowed):
     binary = pinned_gitleaks()
 
     root = tmp_path.resolve() / "repository"
     root.mkdir()
-    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
-    env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
-
-    def git(*args: str, cwd: Path = root) -> str:
-        return run_git_command(list(args), cwd=cwd, env=env).stdout.strip()
-
+    env = git_environment()
+    git = partial(fixture_git_text, root)
     git("init", "--quiet", "--template=")
-    git("config", "user.name", "Fixture")
-    git("config", "user.email", "fixture@example.invalid")
-    git("config", "commit.gpgsign", "false")
     git("config", "diff.renames", "false")
     (root / "policies").mkdir()
     (root / "policies" / "shared.toml").write_bytes(b"extend.path = 'leaf.toml'\n")
@@ -288,9 +280,9 @@ regex = 'synthetic-scanner-match'
     linked = root.parent / "linked worktree"
     git("worktree", "add", "--quiet", "--detach", str(linked), captured_commit)
     (linked / "src" / "linked.txt").write_bytes(b"synthetic-scanner-match\n")
-    git("add", "src/linked.txt", cwd=linked)
-    git("commit", "-qm", "linked worktree fixture", cwd=linked)
-    linked_commit = git("rev-parse", "HEAD", cwd=linked)
+    fixture_git_text(linked, "add", "src/linked.txt")
+    fixture_git_text(linked, "commit", "-qm", "linked worktree fixture")
+    linked_commit = fixture_git_text(linked, "rev-parse", "HEAD")
     settings = config.Config(root=root)
 
     native = security.run_command_bytes
@@ -299,7 +291,7 @@ regex = 'synthetic-scanner-match'
     def scan(binary, args, **kwargs):
         if args[0] == "git":
             history_scans.append(kwargs["cwd"])
-            assert git("rev-parse", "--verify", hidden_ref, cwd=kwargs["cwd"]) == renamed_commit
+            assert fixture_git_text(kwargs["cwd"], "rev-parse", "--verify", hidden_ref) == renamed_commit
             if len(history_scans) == 2:
                 git("update-ref", "refs/heads/transient", transient_commit)
                 try:
@@ -337,7 +329,7 @@ regex = 'synthetic-scanner-match'
         assert not report.exists()
 
 
-def test_pinned_gitleaks_scopes_the_documented_allowlist(tmp_path, capsys):
+def test_pinned_gitleaks_scopes_the_documented_allowlist(tmp_path, capsys, git_mutations_allowed):
     binary = pinned_gitleaks()
     runbook = (Path(__file__).resolve().parents[2] / "docs" / "RUNNING_CHECKS.md").read_text(encoding="utf-8")
     policy = next(block for block in re.findall(r"```toml\n(.*?)```", runbook, re.S) if "Reviewed numeric benchmark statistics" in block)
@@ -351,14 +343,11 @@ def test_pinned_gitleaks_scopes_the_documented_allowlist(tmp_path, capsys):
         path = root / name
         path.parent.mkdir(parents=True)
         path.write_bytes(json.dumps({"api_key": match[1]}).encode("utf-8"))
-    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
-    env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    env = git_environment()
     with temporary_mapping(os.environ, env, clear=True), attribute(security, "_binary", returns((binary, env))):
-        run_git_command(["init", "--quiet", "--template="], cwd=root)
-        run_git_command(["add", "--", intended, nested], cwd=root)
-        run_git_command(
-            ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture"], cwd=root
-        )
+        fixture_git(root, "init", "--quiet", "--template=")
+        fixture_git(root, "add", "--", intended, nested)
+        fixture_git(root, "commit", "-qm", "fixture")
         security.check_secret_exceptions(config.Config(root=root), "proposed.toml")
     output = capsys.readouterr().out
     suppressed, matching = output.split("Introduced: 0 finding(s)")

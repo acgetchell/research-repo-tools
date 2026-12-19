@@ -1,19 +1,17 @@
 """Installed citation date parsing and transactional generation contracts."""
 
 import io
-import os
 import subprocess
 import tempfile
 from contextlib import redirect_stderr, redirect_stdout
+from functools import partial
 from pathlib import Path
 
 import pytest
 
 from research_repo_tools import changelog, cli, config
-from research_repo_tools.process import run_git_bytes
 from tests.doubles import Recorder, attribute, expected_call, raises, returns, substitute
-from tests.fixture_environment import git_environment
-from tests.fixtures import snapshot
+from tests.fixtures import commit_fixture_tree, fixture_git, fixture_git_text, snapshot
 
 
 def reviewed_changelog(root: Path) -> config.Config:
@@ -593,19 +591,11 @@ class TestCitationDates:
                         assert changelog.generate(settings).encode() == preview
                         assert path.read_bytes() == preview
 
-    @pytest.mark.skipif(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", reason="disposable Git mutations disabled")
-    def test_published_history_checks_real_ancestor_and_preserves_checkout_bytes(self):
-        environment = git_environment()
+    def test_published_history_checks_real_ancestor_and_preserves_checkout_bytes(self, git_mutations_allowed):
         with tempfile.TemporaryDirectory(prefix="changelog café ") as temporary:
             root = Path(temporary).resolve()
 
-            def git(*args: str) -> bytes:
-                return run_git_bytes(
-                    ["--no-pager", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", *args],
-                    cwd=root,
-                    env=environment,
-                ).stdout
-
+            git = partial(fixture_git, root)
             git("init", "--template=", "--object-format=sha1")
             (root / ".gitattributes").write_bytes(b"*.md text eol=crlf filter=changelog\n")
             path = root / "CHANGELOG.md"
@@ -616,11 +606,10 @@ class TestCitationDates:
             archive_blob = b"# Archived notes\n\n## [1.0.0] - 2025-12-30\n\n- Archived text.\n"
             path.write_bytes(root_blob)
             archive.write_bytes(archive_blob)
-            git("add", ".")
-            git("commit", "-m", "Published notes")
-            reviewed = git("rev-parse", "HEAD").decode("ascii").strip()
+            commit_fixture_tree(root, "Published notes")
+            reviewed = fixture_git_text(root, "rev-parse", "HEAD")
             git("commit", "--allow-empty", "-m", "Next release")
-            divergent = git("commit-tree", "HEAD^{tree}", "-m", "Independent history").decode("ascii").strip()
+            divergent = fixture_git_text(root, "commit-tree", "HEAD^{tree}", "-m", "Independent history")
             for target, blob in ((path, root_blob), (archive, archive_blob)):
                 name = target.relative_to(root).as_posix()
                 assert git("cat-file", "blob", f"{reviewed}:{name}") == blob

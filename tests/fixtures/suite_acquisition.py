@@ -105,13 +105,22 @@ def git_model(revisions: dict[str, dict[str, bytes]]):
     blobs = {oid(data): data for files in revisions.values() for data in files.values()}
 
     def git(directory: Path, *args: str, input: bytes | None = None) -> bytes:
-        if args == ("rev-parse", "--show-prefix"):
+        if args == ("rev-parse", "--show-prefix") or args[0] == "check-ref-format":
             return b""
+        if args[:3] == ("show-ref", "--verify", "--hash"):
+            return (keys[args[-1].removeprefix("refs/tags/")] + "\n").encode()
         if args[0] == "rev-parse":
-            tag = args[-1].removeprefix("refs/tags/").removesuffix("^{commit}")
+            tag = args[-1].removesuffix("^{commit}")
             if tag == "HEAD":
                 tag = next(reversed(keys))
             return ((tag if tag in keys.values() else keys[tag]) + "\n").encode()
+        if args[:3] == ("ls-tree", "-z", "--long"):
+            files = next(files for tag, files in revisions.items() if keys[tag] == args[3])
+            return b"".join(
+                b"100644 blob " + oid(files[name]) + b" " + str(len(files[name])).encode() + b"\t" + name.encode() + b"\0"
+                for name in sorted(args[5:])
+                if name in files
+            )
         if args[0] == "ls-tree":
             files = next(files for tag, files in revisions.items() if keys[tag] == args[-1])
             return b"".join(b"100644 blob " + oid(data) + b"\t" + name.encode() + b"\0" for name, data in sorted(files.items()))

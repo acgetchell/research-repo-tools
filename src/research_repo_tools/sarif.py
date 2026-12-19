@@ -114,6 +114,15 @@ def _reindex_reference(reference: dict[str, object], indices: dict[int, int], ke
         reference[key] = indices[old]
 
 
+def _reindex_result(result: dict[str, object], indices: dict[int, int]) -> None:
+    """Keep both SARIF rule reference forms in sync when the rule table changes."""
+    _reindex_reference(result, indices, "ruleIndex")
+    if "rule" in result:
+        reference = _object(result["rule"], "result.rule")
+        _reindex_reference(reference, indices, "index")
+        result["rule"] = reference
+
+
 def _metadata_reference(reference: dict[str, object], indices: dict[int, int], rule_table: list[dict[str, object]] | None) -> None:
     if "toolComponent" in reference:
         raise ValueError("SARIF extension rule references are unsupported")
@@ -193,11 +202,7 @@ def transform(document: object, policy: SarifPolicy) -> tuple[SarifOutput, ...]:
         indices = {old: new for new, old in enumerate(retained)}
         findings = [copy.deepcopy(result) for result in results if selected(_rule_id(result, rules))]
         for result in findings:
-            _reindex_reference(result, indices, "ruleIndex")
-            if "rule" in result:
-                reference = _object(result["rule"], "result.rule")
-                _reindex_reference(reference, indices, "index")
-                result["rule"] = reference
+            _reindex_result(result, indices)
         if not retained and not findings:
             continue
         tool = _object(run["tool"], "tool")

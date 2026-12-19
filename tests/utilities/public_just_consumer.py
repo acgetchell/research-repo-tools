@@ -51,7 +51,7 @@ class TestJustInspection:
         exhausted = RecursionError("native JSON decoder exhausted its stack")
         with (
             substitute("research_repo_tools.just_inspect.run_command", scripted([version_probe, dump])),
-            substitute("research_repo_tools.just_inspect.json.loads", raises(exhausted)),
+            substitute("research_repo_tools._strict_json.loads", raises(exhausted)),
             pytest.raises(ValueError, match="invalid Just JSON metadata") as failure,
         ):
             inspect_justfile(self.root, justfile=self.file)

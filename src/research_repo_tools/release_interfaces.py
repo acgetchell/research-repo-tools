@@ -25,7 +25,7 @@ from research_repo_tools.process import _COMMAND_ERRORS, format_exception_diagno
 lazy from research_repo_tools.ci import export_environment
 lazy from research_repo_tools.config import Config
 lazy from research_repo_tools.evidence import _string
-lazy from research_repo_tools.files import _read_if_present, _validate_distinct_paths, replace_many
+lazy from research_repo_tools.files import _read_if_present, _regular_or_missing, _validate_distinct_paths, replace_many
 lazy from research_repo_tools.measurement import resolve_revision
 lazy from research_repo_tools.publication import _path
 lazy from research_repo_tools.publication_config import _table
@@ -258,7 +258,7 @@ def load_receipt_policy(path: Path) -> "TagPushPolicy":
 
 
 def _regular(path: Path) -> None:
-    if any(item.is_symlink() or item.is_junction() for item in (path, *path.parents)) or (path.exists() and not path.is_file()):
+    if not _regular_or_missing(path):
         raise ValueError(f"release handoff must be a regular file without links: {path}")
 
 

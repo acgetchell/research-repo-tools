@@ -1,7 +1,6 @@
 """Configured benchmark measurement and independently captured source provenance."""
 
 import json
-import re
 import tempfile
 import tomllib
 from collections.abc import Callable, Mapping
@@ -11,14 +10,16 @@ from pathlib import Path
 
 from research_repo_tools.criterion import COMPARISON_SCHEMA, Sample, Statistic, Unit, _statistic, _unit, collect_sample, compare_samples, serialize_comparison
 from research_repo_tools.evidence import Evidence, Provenance, _object, _pairs, _string, _string_pairs, compare_provenance, fingerprint_files
+from research_repo_tools.git_inspect import _resolve_local_commit
 from research_repo_tools.host_metadata import capture_host, serialize_host
 from research_repo_tools.measurement_checkpoints import GatedCheckpoint
 from research_repo_tools.performance_progress import ProgressReporter
-from research_repo_tools.process import run_command_live, run_git_bytes
+from research_repo_tools.process import run_command_live
 from research_repo_tools.publication import _inventory, _path, _publication_name
 from research_repo_tools.publication_config import _table
 from research_repo_tools.release_discovery import _tag_version, normalize_tag
 from research_repo_tools.release_pairs import ReleasePair
+from research_repo_tools.release_tags import STABLE_TAG
 from research_repo_tools.source_exports import CapturedSource, capture_source, export_source
 from research_repo_tools.worktrees import apply_snapshot, capture_snapshot, temporary_worktree
 lazy from research_repo_tools.common_measurement import CompleteMeasurementPlan
@@ -163,13 +164,9 @@ def load_measurement(root: Path, configuration: str) -> MeasurementConfig | Comp
 
 def resolve_revision(root: Path, reference: str) -> str:
     """Resolve HEAD or an existing local stable tag without fetching."""
-    if reference != "HEAD" and re.fullmatch(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", reference) is None:
+    if reference != "HEAD" and STABLE_TAG.fullmatch(reference) is None:
         raise ValueError("measurement reference must be HEAD or a canonical stable tag")
-    selected = reference if reference == "HEAD" else f"refs/tags/{reference}"
-    revision = run_git_bytes(["--no-pager", "--no-replace-objects", "rev-parse", "--verify", f"{selected}^{{commit}}"], cwd=root).stdout.decode("ascii").strip()
-    if re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", revision) is None:
-        raise ValueError(f"invalid resolved revision for {reference}")
-    return revision
+    return _resolve_local_commit(root, reference if reference == "HEAD" else f"refs/tags/{reference}")
 
 
 def capture_provenance(

@@ -16,6 +16,7 @@ import time
 import unicodedata
 from contextlib import ExitStack, chdir, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
+from functools import partial
 from pathlib import Path, PureWindowsPath
 from threading import TIMEOUT_MAX, Event, Thread
 from types import SimpleNamespace
@@ -64,7 +65,7 @@ from research_repo_tools.suite_runs import SuiteRun, SuiteRunMode, comparison_in
 from research_repo_tools.trial_recovery import capture_failed_output, replay_trial
 from research_repo_tools.trial_schedule import AlternatingOrder, RandomizedOrder, SequentialOrder, TrialSchedule, parse_schedule
 from tests.doubles import Recorder, attribute, deny_stat_once, expected_call, raises, returns, scripted, substitute, temporary_mapping
-from tests.fixtures import snapshot
+from tests.fixtures import commit_fixture_tree, fixture_git, fixture_git_text, link_directory, snapshot
 from tests.fixtures.suite_acquisition import HOST, PAIR, git_model, plan, sources
 
 NATIVE_POLICY = SignedSourcePolicy(
@@ -1084,31 +1085,12 @@ sys.exit(status)
         (self.root / "publication.toml").write_text(config, encoding="utf-8", newline="\n")
         tagged_files = None
 
-        def publication_git(args, *, cwd, check=True):
-            assert cwd == self.root
-            command = tuple(args)
-            status, output = 0, b""
-            if command == ("--no-pager", "show-ref", "--verify", "--quiet", "refs/tags/v1.1.0"):
-                status = 1 if tagged_files is None else 0
-            elif command in (
-                ("--no-pager", "--no-replace-objects", "rev-parse", "--show-prefix"),
-                ("--no-pager", "--no-replace-objects", "check-ref-format", "refs/tags/v1.1.0"),
-            ):
-                pass
-            elif command == ("--no-pager", "--no-replace-objects", "rev-parse", "--verify", "refs/tags/v1.1.0^{commit}"):
-                status, output = (1, b"") if tagged_files is None else (0, ("b" * 40 + "\n").encode())
-            elif command[:5] == ("--no-pager", "--no-replace-objects", "ls-tree", "-z", "b" * 40):
-                assert tagged_files is not None
-                name = command[-1].removeprefix(":(literal)")
-                output = b"100644 blob " + b"c" * 40 + b"\t" + name.encode() + b"\0" if name in tagged_files else b""
-            elif command[:4] == ("--no-pager", "--no-replace-objects", "cat-file", "blob"):
-                assert tagged_files is not None
-                output = tagged_files[command[-1].split(":", 1)[1]]
-            else:
-                raise AssertionError(f"unexpected Git operation: {command}")
-            return subprocess.CompletedProcess(args, status, output, b"")
+        def publication_git(root, *args, **kwargs):
+            assert root == self.root and tagged_files is not None
+            return git_model({"v1.0.0": {}, "v1.1.0": tagged_files})(root, *args, **kwargs)
 
-        self.stack.enter_context(substitute("research_repo_tools.publication.run_git_bytes", publication_git))
+        self.stack.enter_context(substitute("research_repo_tools.publication._local_tag_exists", lambda root, tag: tagged_files is not None))
+        self.stack.enter_context(substitute("research_repo_tools.git_inspect._local_git", publication_git))
         output_path = self.root / "result.csv"
         output_path.write_bytes(b"previous artifact\r\n")
         prepared = load_publication(self.root, "publication.toml", artifacts_only=True)
@@ -1614,10 +1596,8 @@ sys.exit(status)
         assert b"Current" in (self.root / "README.md").read_bytes()
         assert self.log.read_bytes().count(b"shared measure") == 1
 
-    @pytest.mark.skipif(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", reason="Git-mutating fixture disabled")
-    def test_series_baseline_then_paired_release(self, resources, subtests):
+    def test_series_baseline_then_paired_release(self, resources, subtests, git_mutations_allowed):
         from research_repo_tools.performance_release import load_performance_release, load_preparation
-        from research_repo_tools.process import run_git_bytes
 
         resources.enter_context(temporary_mapping(os.environ, {}))
         os.environ.pop("RRT_RELEASE_ACQUISITION", None)
@@ -1626,35 +1606,9 @@ sys.exit(status)
         checkout.mkdir()
         self.log = checkout / "calls.log"
         owner = self.root / "explicit owner"
-        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
-        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
 
-        def git(*args):
-            return (
-                run_git_bytes(
-                    [
-                        "--no-pager",
-                        "-c",
-                        "commit.gpgsign=false",
-                        "-c",
-                        "tag.gpgsign=false",
-                        "-c",
-                        f"core.hooksPath={checkout / 'disabled-hooks'}",
-                        "-c",
-                        "user.name=Fixture",
-                        "-c",
-                        "user.email=fixture@example.invalid",
-                        *args,
-                    ],
-                    cwd=checkout,
-                    env=env,
-                )
-                .stdout.decode()
-                .strip()
-            )
-
+        git = partial(fixture_git_text, checkout)
         git("init", "--template=", "-b", "main")
-        git("config", "core.autocrlf", "false")
         (checkout / ".gitignore").write_bytes(b"scratch/\ncalls.log\n")
         git("add", ".gitignore")
         git("commit", "-m", "Prior release without benchmark series")
@@ -1791,8 +1745,7 @@ sys.exit(status)
             assert b"Current" in readme
             assert b"Complete run evidence" in readme
             assert main([*args, "readme", "workflow.toml", "--check"]) == 0
-            git("add", ".")
-            git("commit", "-m", "Prepared series baseline and absolute reports")
+            commit_fixture_tree(checkout, "Prepared series baseline and absolute reports")
             policy = replace(policy, commit=git("rev-parse", "HEAD"))
             accepted = verify(owner, policy)
             history_reads = 0
@@ -1917,8 +1870,7 @@ sys.exit(status)
             measurement.write_bytes(tomli_w.dumps(damaged).encode())
             rejection(prepare, "stable declaration path" if field == "id" else "workload contract changed")
         measurement.write_bytes(tomli_w.dumps(declaration).encode())
-        git("add", ".")
-        git("commit", "-m", "Prepared paired successor")
+        commit_fixture_tree(checkout, "Prepared paired successor")
         successor = replace(parse_candidate_policy((next_owner / "policy.json").read_bytes()), commit=git("rev-parse", "HEAD"))
         successor_acceptance = verify(next_owner, successor)
         (next_owner / "final-policy.json").write_bytes(serialize_candidate_policy(successor))
@@ -3654,7 +3606,7 @@ class TestCandidatePublication(AcquisitionCase):
                 substitute("research_repo_tools.common_measurement.run_command_live", raises(AssertionError("unexpected benchmark acquisition"))),
             ):
                 with (
-                    attribute(release_workflow, "run_git_command", returns(subprocess.CompletedProcess([], 0, commit, ""))),
+                    attribute(release_workflow, "_release_head", returns(commit)),
                     attribute(release_workflow, "require_release_checkout", Recorder()) as checked,
                     redirect_stdout(io.StringIO()) as output,
                 ):
@@ -3733,6 +3685,16 @@ class TestCandidatePublication(AcquisitionCase):
             assert json.loads(native_output.read_bytes()) == json.loads(accepted)["native"]
 
         return retain, accepted
+
+    def test_candidate_retention_rejects_linked_output_before_writing(self, subtests):
+        directory = self.root / "retained"
+        retain, _ = self.retention_fixture(subtests, directory)
+        target = self.root / "external"
+        target.mkdir()
+        link_directory(directory, target)
+        with pytest.raises(ValueError, match="regular destinations without links"):
+            retain()
+        assert not tuple(target.iterdir())
 
     def test_candidate_retention_uses_two_fresh_checks_and_preserves_originals_on_failure(self, subtests):
         from research_repo_tools.dependency_provenance import check_release_dependencies
@@ -4017,37 +3979,14 @@ class TestCandidatePublication(AcquisitionCase):
             with pytest.raises(ValueError, match="approved"):
                 verify_candidate_release(self.root, evidence, policy, native, lambda endpoint: {}, **options)
 
-    @pytest.mark.skipif(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", reason="Git-mutating fixture disabled")
-    def test_committed_evidence_native_commit_and_merge(self, subtests):
+    def test_committed_evidence_native_commit_and_merge(self, subtests, git_mutations_allowed):
         from research_repo_tools.candidate_reuse import preflight_candidate_release
-        from research_repo_tools.process import run_git_bytes
         from research_repo_tools.selection import select_files
 
         evidence, policy, native, provider, _, mapping = self.candidate_fixture(subtests, generated=True)
         checkout = self.root / "native merge café"
         checkout.mkdir()
-        environment = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
-        environment.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
-
-        def git(*args):
-            return run_git_bytes(
-                [
-                    "--no-pager",
-                    "-c",
-                    "core.autocrlf=false",
-                    "-c",
-                    "commit.gpgsign=false",
-                    "-c",
-                    f"core.hooksPath={checkout / 'disabled-hooks'}",
-                    "-c",
-                    "user.name=Fixture",
-                    "-c",
-                    "user.email=fixture@example.invalid",
-                    *args,
-                ],
-                cwd=checkout,
-                env=environment,
-            ).stdout
+        git = partial(fixture_git, checkout)
 
         def write_tree(files):
             for name, data in files.items():
@@ -4057,19 +3996,14 @@ class TestCandidatePublication(AcquisitionCase):
 
         git("init", "--template=", "-b", "main")
         write_tree(self.acquisition_tree)
-        git("add", ".")
-        git("commit", "-m", "original source and history")
+        commit_fixture_tree(checkout, "original source and history")
         git("switch", "-c", "test/release-preparation")
         write_tree(mapping["final"])
-        git("add", ".")
-        git("commit", "-m", "generated evidence and reports")
-        preparation = git("rev-parse", "HEAD").decode("ascii").strip()
+        commit_fixture_tree(checkout, "generated evidence and reports")
+        preparation = fixture_git_text(checkout, "rev-parse", "HEAD")
         before = self.log.read_bytes()
         with (
-            substitute(
-                "research_repo_tools.source_exports._git",
-                lambda root, *args, input=None: run_git_bytes(["--no-pager", "--no-replace-objects", *args], cwd=root, env=environment, input=input).stdout,
-            ),
+            substitute("research_repo_tools.source_exports._git", original_git_query),
             substitute("research_repo_tools.source_exports.select_files", select_files),
             substitute("research_repo_tools.candidate_reuse.require_release_checkout", require_release_checkout),
             substitute("research_repo_tools.common_measurement.run_command_live", raises(AssertionError("no acquisition or native gate retry"))),
@@ -4088,7 +4022,7 @@ class TestCandidatePublication(AcquisitionCase):
             readme.write_bytes(mapping["final"]["README.md"])
             git("switch", "main")
             git("merge", "--no-ff", "test/release-preparation", "-m", "merge release outputs")
-            final = git("rev-parse", "HEAD").decode("ascii").strip()
+            final = fixture_git_text(checkout, "rev-parse", "HEAD")
             policy = replace(policy, commit=final)
             provider.action = returns(deterministic_json({"artifact": {"id": 123}, "commit": final}))
             accepted = verify_candidate_release(
@@ -4157,44 +4091,18 @@ class TestCandidatePublication(AcquisitionCase):
             verify_candidate_archive(self.root / "not-opened.tar.gz", pending, accepted)
         assert not provider.calls
 
-    @pytest.mark.skipif(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", reason="Git-mutating fixture disabled")
-    def test_candidate_public_api_rejects_staged_changes_with_clean_working_bytes(self, subtests):
+    def test_candidate_public_api_rejects_staged_changes_with_clean_working_bytes(self, subtests, git_mutations_allowed):
         evidence, policy, native, provider, _, _ = self.candidate_fixture(subtests)
         checkout = self.root / "index-checkout"
         checkout.mkdir()
 
-        def git(*arguments):
-            environment = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
-            environment.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
-            return subprocess.run(
-                [
-                    "git",
-                    "--no-pager",
-                    "-c",
-                    "core.autocrlf=false",
-                    "-c",
-                    "commit.gpgsign=false",
-                    "-c",
-                    f"core.hooksPath={checkout / 'disabled-hooks'}",
-                    "-c",
-                    "user.name=Fixture",
-                    "-c",
-                    "user.email=fixture@example.invalid",
-                    *arguments,
-                ],
-                timeout=60,
-                cwd=checkout,
-                env=environment,
-                check=True,
-                capture_output=True,
-            ).stdout
-
+        git = partial(fixture_git, checkout)
         git("init", "--template=")
         tracked = checkout / "source.txt"
         tracked.write_bytes(b"original\r\n")
         git("add", "source.txt")
         git("commit", "-m", "fixture")
-        policy = replace(policy, commit=git("rev-parse", "HEAD").decode("ascii").strip())
+        policy = replace(policy, commit=fixture_git_text(checkout, "rev-parse", "HEAD"))
         tracked.write_bytes(b"staged\r\n")
         git("add", "source.txt")
         tracked.write_bytes(b"original\r\n")
@@ -4972,7 +4880,7 @@ class TestCandidatePublication(AcquisitionCase):
             (checkout / "Cargo.toml").write_bytes(f'[package]\nname="{native.package}"\nversion="{version}"\n'.encode())
             with (
                 substitute("research_repo_tools.release_workflow._state", returns(owner)),
-                substitute("research_repo_tools.release_workflow.run_git_command", returns(subprocess.CompletedProcess([], 0, target.commit, ""))),
+                substitute("research_repo_tools.release_workflow._release_head", returns(target.commit)),
                 substitute("research_repo_tools.release_workflow.require_release_checkout", returns(None)),
             ):
                 assert (

@@ -47,6 +47,7 @@ resolving the `Notebook.node` annotation to `nbformat.NotebookNode`.
 | Coverage cleanup | [Plans, typed removals and explicit application](#coverage-cleanup) |
 | Files and text | [Selection, line checks and transactional file/directory publication](files-api.md) |
 | Git inspection | [Index-preserving status and content-based changed paths](process-api.md#python-git-inspection-api) |
+| Historical release tags | [Full SemVer validation and local commit lookup](#historical-release-tags) |
 | Notebooks | [Workflow and isolated test APIs](notebooks-api.md), [inspection JSON](notebooks-api.md#notebook-inspection-schema) |
 | Papers | [Explicit dates, PDFs and native dependency discovery](papers-api.md) |
 | Path identity | [Typed native observations and versioned fingerprints](files-api.md#native-path-observations) |
@@ -59,6 +60,32 @@ resolving the `Notebook.node` annotation to `nbformat.NotebookNode`.
 | Toolchains | [Python adoption and managed-install cleanup](toolchain-api.md) |
 | Upstream tooling | [Development identity and published release dependencies](dependency-provenance-api.md) |
 | Workflows | [Configured measurement/assets, validation and CI export](workflow-api.md) |
+
+## Historical release tags
+
+Import these functions from `research_repo_tools.release_tags` when reading
+[archived benchmark evidence](../README.md#historical-benchmark-evidence).
+
+- `validate_semver(tag_version: str) -> None` checks syntax without invoking Git.
+  It requires a lowercase `v` followed by a SemVer version. Prerelease and build
+  identifiers can appear together. For example, `v1.2.3-rc.1+build.007` is valid.
+  Leading zeroes are allowed in build metadata but forbidden in the three core
+  numbers and purely numeric prerelease identifiers.
+- `resolve_semver_tag(root: Path, tag: str) -> str` validates the tag, looks up
+  exactly `refs/tags/<tag>` in the local repository and peels annotated tags to
+  a commit. It returns the full lowercase 40- or 64-digit hexadecimal commit ID.
+  Inherited Git repository selectors such as `GIT_DIR` cannot redirect the lookup.
+  Git replacement objects and lazy fetching are disabled.
+
+Both functions raise `ValueError` for invalid tag syntax, including `HEAD`, bare
+versions and revision expressions. The resolver also raises `ValueError` for
+malformed object IDs. A missing tag or a tag that points to a tree or blob
+raises `subprocess.CalledProcessError`.
+
+For new measurements, `research_repo_tools.measurement.resolve_revision(root, reference)`
+accepts only `HEAD` or a canonical stable `vX.Y.Z` tag. Historical lookups leave
+[release discovery and pair selection](workflow-api.md#measurement-and-pair-selection)
+and publication eligibility unchanged.
 
 ## Coverage cleanup
 

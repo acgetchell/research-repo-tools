@@ -10,6 +10,7 @@ import tempfile
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 
@@ -33,6 +34,7 @@ from research_repo_tools.release_discovery import PublishedRelease
 from research_repo_tools.release_pairs import ExplicitPair
 from research_repo_tools.toml_source import string_literal
 from tests.doubles import Recorder, attribute, expected_call, raises, returns, substitute, temporary_mapping
+from tests.fixtures import commit_fixture_tree, fixture_git, fixture_git_text
 
 CURRENT = "b" * 40
 BASELINE = "a" * 40
@@ -267,42 +269,17 @@ class TestPreparation:
                 assert "Saved preparation" not in output.getvalue()
                 assert (destination.read_bytes() if destination.exists() else None) == original
 
-    @pytest.mark.skipif(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", reason="Git-mutating fixture disabled")
-    def test_native_preparation_preserves_index_and_refs(self, resources):
-        from research_repo_tools.process import run_git_bytes
-
-        environment = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
-        environment.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
-        resources.enter_context(temporary_mapping(os.environ, environment, clear=True))
+    def test_native_preparation_preserves_index_and_refs(self, git_mutations_allowed):
         with tempfile.TemporaryDirectory(prefix="native préparation ") as temporary:
             root = Path(temporary).resolve()
             settings = fixture(root)
             (root / ".gitignore").write_bytes(b"scratch/\n")
 
-            def git(*arguments):
-                return run_git_bytes(
-                    [
-                        "--no-pager",
-                        "-c",
-                        "core.autocrlf=false",
-                        "-c",
-                        "commit.gpgsign=false",
-                        "-c",
-                        f"core.hooksPath={root / 'disabled-hooks'}",
-                        "-c",
-                        "user.name=Fixture",
-                        "-c",
-                        "user.email=fixture@example.invalid",
-                        *arguments,
-                    ],
-                    cwd=root,
-                ).stdout
-
+            git = partial(fixture_git, root)
             git("init", "--template=")
-            git("add", ".")
-            git("commit", "-m", "fixture")
+            commit_fixture_tree(root, "fixture")
             git("tag", "v1.0.0")
-            head = git("--no-pager", "rev-parse", "HEAD").decode().strip()
+            head = fixture_git_text(root, "rev-parse", "HEAD")
             before = {path: path.read_bytes() for path in (root / ".git").rglob("*") if path.is_file()}
             with substitute(
                 "research_repo_tools.performance_release.published_releases", returns((PublishedRelease("v1.0.0", datetime(2024, 1, 1, tzinfo=UTC)),))
@@ -322,12 +299,11 @@ class TestPreparation:
 
         def git(args, **kwargs):
             self.calls.append(args)
-            assert args[1] in ("ls-files", "check-ignore", "show-ref")
-            if args[1] == "show-ref":
-                return subprocess.CompletedProcess(args, 1, b"")
+            assert args[1] in ("ls-files", "check-ignore")
             return subprocess.CompletedProcess(args, 0, b"")
 
         resources.enter_context(substitute("research_repo_tools.performance_release.run_git_bytes", git))
+        resources.enter_context(substitute("research_repo_tools.performance_release._local_tag_exists", returns(False)))
         resources.enter_context(substitute("research_repo_tools.performance_release.resolve_revision", lambda root, ref: self.refs[ref]))
         resources.enter_context(
             substitute("research_repo_tools.performance_release.published_releases", returns((PublishedRelease("v1.0.0", datetime(2024, 1, 1, tzinfo=UTC)),)))
@@ -679,13 +655,7 @@ class TestPreparation:
             assert not (root / settings.preparation).exists()
             assert not (root / "calls").exists()
 
-    @pytest.mark.skipif(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", reason="Git-mutating fixture disabled")
-    def test_tagged_correctness_accepts_clean_sha256_checkout_and_rejects_dirty_source(self, resources):
-        from research_repo_tools.process import run_git_bytes
-
-        environment = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
-        environment.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
-        resources.enter_context(temporary_mapping(os.environ, environment, clear=True))
+    def test_tagged_correctness_accepts_clean_sha256_checkout_and_rejects_dirty_source(self, git_mutations_allowed):
         with tempfile.TemporaryDirectory(prefix="local sha256 ") as temporary:
             root = Path(temporary).resolve()
             fixture(root)
@@ -694,11 +664,11 @@ class TestPreparation:
             with (root / "release.toml").open("ab") as stream:
                 stream.write(b'mode="explicit"\ncurrent="v1.1.0"\nbaseline="v1.0.0"\n')
             settings = load_performance_release(root, "release.toml")
-            run_git_bytes(["init", "--template=", "--object-format=sha256"], cwd=root)
-            run_git_bytes(["add", "."], cwd=root)
-            run_git_bytes(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "fixture"], cwd=root)
+            git = partial(fixture_git, root)
+            git("init", "--template=", "--object-format=sha256")
+            commit_fixture_tree(root, "fixture")
             for tag in ("v1.0.0", "v1.1.0"):
-                run_git_bytes(["tag", tag], cwd=root)
+                git("tag", tag)
             record = prepare_performance(root, settings)
             assert re.search(r"^[0-9a-f]{64}$", record.current_revision) is not None
             source = root / "source.py"
@@ -812,7 +782,7 @@ class TestPreparation:
                 self.refs[ref] = prior
             # A tag created since preparation must agree with prospective HEAD.
             with (
-                substitute("research_repo_tools.performance_release.run_git_bytes", returns(subprocess.CompletedProcess([], 0, b""))),
+                substitute("research_repo_tools.performance_release._local_tag_exists", returns(True)),
                 pytest.raises(ValueError, match="prospective tag"),
             ):
                 load_preparation(root, settings)

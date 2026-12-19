@@ -10,6 +10,7 @@ import sys
 import tarfile
 import tempfile
 from contextlib import chdir, contextmanager, redirect_stderr, redirect_stdout
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -29,9 +30,9 @@ from research_repo_tools.release_pairs import ReleasePair
 from research_repo_tools.selection import argument_batches
 from research_repo_tools.toml_source import string_literal
 from research_repo_tools.validation import run_checks
-from research_repo_tools.worktrees import apply_snapshot, capture_snapshot, temporary_worktree
+from research_repo_tools.worktrees import TreeSnapshot, apply_snapshot, capture_snapshot, temporary_worktree
 from tests.doubles import Recorder, attribute, raises, returns, substitute, temporary_mapping
-from tests.fixture_environment import git_environment
+from tests.fixtures import commit_fixture_tree, fixture_git, link_directory
 from tests.fixtures import snapshot as file_snapshot
 from tests.fixtures.performance_reports import retained
 
@@ -487,6 +488,16 @@ record="$"
                 with pytest.raises(ValueError, match="already exists"):
                     measure_checkout(root, config, "v1.0.0", mode="tag")
 
+    def test_worktrees_require_resolved_revisions_before_git(self, tmp_path):
+        with pytest.raises(ValueError, match="full lowercase Git revision"):
+            TreeSnapshot("HEAD", b"", ())
+        with (
+            substitute("research_repo_tools.worktrees.run_git_bytes", raises(AssertionError("Git must not run"))),
+            pytest.raises(ValueError, match="resolved full lowercase commit ID"),
+            temporary_worktree(tmp_path, tmp_path / "checkout", "v1.0.0", allow_git_mutations=True),
+        ):
+            pytest.fail("accepted an unresolved tag")
+
     def test_linked_worktree_destination_fails_before_git(self, subtests) -> None:
         for native in (False, True):
             with subtests.test(native=native), tempfile.TemporaryDirectory() as directory:
@@ -495,13 +506,7 @@ record="$"
                 target.mkdir()
                 linked = root / "linked"
                 if native:
-                    if os.name == "nt":
-                        subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(linked), str(target)], check=True, capture_output=True, timeout=30)
-                        assert linked.is_junction()
-                        assert not linked.is_symlink()
-                    else:
-                        linked.symlink_to(target, target_is_directory=True)
-                        assert linked.is_symlink()
+                    link_directory(linked, target)
                 else:
                     linked.mkdir()
                 original = Path.is_junction
@@ -515,24 +520,16 @@ record="$"
                     assert not git.calls
                 assert tuple(target.iterdir()) == ()
 
-    @pytest.mark.skipif(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", reason="Git mutations disabled by local policy")
-    def test_native_binary_snapshot_and_worktree_cleanup(self, resources) -> None:
-        resources.enter_context(temporary_mapping(os.environ, git_environment(), clear=True))
+    def test_native_binary_snapshot_and_worktree_cleanup(self, git_mutations_allowed) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve() / "source"
             root.mkdir()
 
-            def git(*args: str) -> bytes:
-                return subprocess.run(["git", "--no-pager", "-c", "commit.gpgsign=false", *args], cwd=root, check=True, capture_output=True, timeout=60).stdout
-
+            git = partial(fixture_git, root)
             git("init")
-            git("config", "user.name", "Fixture")
-            git("config", "user.email", "fixture@example.invalid")
-            git("config", "core.autocrlf", "false")
             (root / "tracked.bin").write_bytes(b"before\0\r\n")
             (root / ".gitattributes").write_bytes(b"* -text\n")
-            git("add", ".")
-            git("commit", "-m", "fixture")
+            commit_fixture_tree(root, "fixture")
             (root / "tracked.bin").write_bytes(b"after\xff\0\r\n")
             (root / "new file.txt").write_bytes(b"new\r\n")
             before = git("status", "--porcelain=v1", "-z")

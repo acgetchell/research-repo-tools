@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.fixtures import load_script
+from tests.fixtures import link_directory, load_script
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts/measure_python_workflows.py"
 
@@ -396,22 +396,6 @@ def test_source_digest_preserves_posix_component_order_across_platforms(harness,
 def test_source_digest_hashes_linked_packages_and_diagnoses_cycles(harness, tmp_path):
     root = tmp_path / "links&targets"
     root.mkdir()
-
-    def link_directory(link, target):
-        if os.name == "nt":
-            # Only the fixture's fixed relative names pass through cmd.exe.
-            subprocess.run(
-                ["cmd.exe", "/d", "/c", "mklink", "/J", str(link.relative_to(root)), str(target.relative_to(root))],
-                cwd=root,
-                check=True,
-                capture_output=True,
-                timeout=30,
-            )
-            assert link.is_junction()
-        else:
-            link.symlink_to(target, target_is_directory=True)
-            assert link.is_symlink()
-        assert link.samefile(target)
 
     source = root / "src"
     package = root / "shared"

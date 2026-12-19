@@ -9,7 +9,8 @@ from subprocess import run as run_subprocess
 
 import pytest
 
-from tests.fixture_environment import git_environment, rust_channel, workflow_bash
+from tests.doubles import temporary_mapping
+from tests.fixture_environment import git_environment, git_mutations_disabled, rust_channel, workflow_bash
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -20,16 +21,15 @@ def pinned_rust_toolchain() -> Iterator[None]:
 
 
 @pytest.fixture
-def git_mutations_allowed(monkeypatch: pytest.MonkeyPatch) -> None:
-    if os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1":
+def git_mutations_allowed(isolated_git_environment: None) -> None:
+    if git_mutations_disabled():
         pytest.skip("Git mutations disabled by RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS=1")
-    environment = git_environment()
-    for name in tuple(os.environ):
-        if name.upper().startswith("GIT_"):
-            monkeypatch.delenv(name)
-    for name, value in environment.items():
-        if name.upper().startswith("GIT_"):
-            monkeypatch.setenv(name, value)
+
+
+@pytest.fixture
+def isolated_git_environment(resources: ExitStack) -> None:
+    """Restore nested overrides in the same order as the rest of the fixture."""
+    resources.enter_context(temporary_mapping(os.environ, git_environment(), clear=True))
 
 
 @pytest.fixture

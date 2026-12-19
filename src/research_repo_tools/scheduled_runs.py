@@ -23,7 +23,7 @@ from research_repo_tools.measurement_checkpoints import GatedCheckpoint, open_ch
 from research_repo_tools.performance_progress import ProgressReporter
 from research_repo_tools.release_pairs import ReleasePair
 from research_repo_tools.source_exports import capture_source
-from research_repo_tools.suite_measurement import SuiteMeasurementPlan, _environment_digest, _measure_suites, _source_record, parse_suite_plan
+from research_repo_tools.suite_measurement import SuiteMeasurementPlan, _acquisition_guard, _measure_suites, _source_record, parse_suite_plan
 from research_repo_tools.suite_runs import SUITE_RUN_SCHEMA, _parse_suite, _ParsedSuite, _require_release_comparison, _Sources, _suite_body
 from research_repo_tools.trial_recovery import LIFECYCLE_SCHEMA, TrialRecovery, _event_timestamp, replay_trial
 
@@ -226,21 +226,13 @@ def measure_schedule(
         "baseline": capture_source(root, pair.baseline),
         "current": capture_source(root, "HEAD" if working_tree else pair.current, working_tree=working_tree),
     }
-    ambient = _environment_digest()
+    ambient, unchanged = _acquisition_guard(captures, verify, context="scheduled acquisition")
     identity: dict[str, object] = {
         "declaration": plan.document(),
         "sources": {phase: source.provenance() for phase, source in captures.items()},
         "environment": ambient,
         **({"series-selection": pair.history.document()} if isinstance(pair, SeriesPair) else {}),
     }
-
-    def unchanged() -> None:
-        if verify is not None:
-            verify()
-        for source in captures.values():
-            source.verify()
-        if _environment_digest() != ambient:
-            raise ValueError("scheduled acquisition environment changed")
 
     keys = plan._checkpoint_units()
     names = tuple(key for key in keys if key.startswith("trial-"))

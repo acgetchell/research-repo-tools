@@ -2,7 +2,6 @@
 
 import io
 import math
-import os
 import shutil
 import subprocess
 import sys
@@ -27,7 +26,6 @@ from research_repo_tools.process import (
     run_safe_command,
 )
 from tests.doubles import Recorder, attribute, expected_call, returns, substitute
-from tests.fixture_environment import git_environment
 
 
 @pytest.mark.parametrize("elapsed", [1.0, 11.0])
@@ -60,15 +58,9 @@ def test_live_deadline_includes_the_final_marker_chunk(monkeypatch, elapsed):
 
 
 @pytest.fixture(autouse=True)
-def invocation_directory(tmp_path, monkeypatch):
+def invocation_directory(tmp_path, monkeypatch, isolated_git_environment):
     """Keep generic subprocess tests independent of Git and the checkout."""
     monkeypatch.chdir(tmp_path)
-    for name in tuple(os.environ):
-        if name.upper().startswith("GIT_"):
-            monkeypatch.delenv(name)
-    for name, value in git_environment().items():
-        if name.startswith("GIT_"):
-            monkeypatch.setenv(name, value)
 
 
 class TestGetSafeExecutable:

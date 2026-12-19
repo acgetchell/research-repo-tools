@@ -29,7 +29,7 @@ from research_repo_tools.evidence import (
     serialize_evidence,
     sha256,
 )
-from research_repo_tools.files import _read_if_present, _validate_distinct_paths, portable_spelling, replace_many
+from research_repo_tools.files import _read_if_present, _regular_or_missing, _validate_distinct_paths, portable_spelling, replace_many
 from research_repo_tools.publication import PublicationPlan, _path, plan_outputs
 from research_repo_tools.release_assets import ReleaseTarget, _repository, _sha, _stable_tag, require_release_checkout
 from research_repo_tools.release_discovery import require_first_release_history
@@ -505,7 +505,7 @@ def _retain_candidate_release(
     _validate_distinct_paths(paths)
 
     def original(path: Path) -> bytes | None:
-        if any(item.is_symlink() or item.is_junction() for item in (path, *path.parents)) or (path.exists() and not path.is_file()):
+        if not _regular_or_missing(path):
             raise ValueError("candidate retention requires regular destinations without links")
         return _read_if_present(path)
 

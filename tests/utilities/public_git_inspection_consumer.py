@@ -7,13 +7,20 @@ import struct
 import subprocess
 import sys
 import tempfile
+from functools import partial
 from pathlib import Path
 
 import pytest
 
 from research_repo_tools.git_inspect import git_diff_paths_bytes, git_status_bytes
-from research_repo_tools.process import run_git_bytes
-from tests.doubles import Recorder, raises, returns, substitute
+from research_repo_tools.measurement import resolve_revision
+from research_repo_tools.publication import GitCheck, plan_publication, verify_tagged_files
+from research_repo_tools.release_tags import resolve_semver_tag
+from research_repo_tools.source_exports import capture_source
+from tests.doubles import Recorder, raises, returns, substitute, temporary_mapping
+from tests.fixture_environment import git_environment
+from tests.fixtures import fixture_git, fixture_git_text
+from tests.fixtures.publication import DOCUMENT, MARKERS
 
 
 class TestInspectionBoundary:
@@ -96,22 +103,15 @@ class TestInspectionBoundary:
 
 class TestGitInspection:
     @pytest.fixture(autouse=True)
-    def prepare_git_inspection(self, resources) -> None:
-        if os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1":
-            pytest.skip("Git mutations disabled by RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS=1")
+    def prepare_git_inspection(self, resources, git_mutations_allowed) -> None:
         temporary = tempfile.TemporaryDirectory(prefix="git-inspection-")
         resources.callback(temporary.cleanup)
         self.root = Path(temporary.name).resolve() / "consumer café"
         self.root.mkdir()
-        # Isolate user/system Git policy and repository-selection variables.
-        self.env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
-        self.env.update({"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_ATTR_NOSYSTEM": "1"})
+        self.env = git_environment()
+        self.git = partial(fixture_git, self.root)
         self.git("init", "--quiet", "--object-format=sha1", "--template=")
         for key, value in {
-            "user.name": "Test Author",
-            "user.email": "test@example.invalid",
-            "commit.gpgsign": "false",
-            "core.autocrlf": "false",
             "core.trustctime": "false",
             "core.checkstat": "minimal",
             "core.fsmonitor": "false",
@@ -121,15 +121,75 @@ class TestGitInspection:
             self.git("config", key, value)
         self.index = self.root / ".git/index"
 
-    def git(self, *args: str) -> bytes:
-        return run_git_bytes(["--no-pager", *args], cwd=self.root, env=self.env, timeout=30).stdout
-
     def commit(self) -> None:
         self.git("add", "--all")
         self.git("commit", "--quiet", "-m", "Fixture")
 
     def snapshot(self) -> tuple[bytes, bytes]:
         return self.index.read_bytes(), self.git("ls-files", "--stage", "-z")
+
+    def test_local_tag_resolution(self) -> None:
+        tag = "v1.2.3-rc.1+build.007"
+        evidence = self.root / "evidence"
+        evidence.write_bytes(b"archive")
+        self.commit()
+        archived = fixture_git_text(self.root, "rev-parse", "HEAD")
+        self.git("tag", "-a", tag, "-m", "annotated")
+        self.git("tag", "v1.2.3-rc.1")
+        evidence.write_bytes(b"current")
+        self.commit()
+        current = fixture_git_text(self.root, "rev-parse", "HEAD")
+        self.git("branch", tag)
+        self.git("tag", "v1.2.3")
+        self.git("tag", "v1.2.3+build.1")
+        self.git("tag", "v1.2.4", "HEAD^{tree}")
+        # Even a branch named like a qualified ref must not stand in for a missing tag.
+        self.git("branch", "refs/tags/v1.2.5")
+        assert fixture_git_text(self.root, "rev-parse", f"refs/heads/{tag}") == current != archived
+        assert self.git("cat-file", "-t", f"refs/tags/{tag}").strip() == b"tag"
+        assert self.git("cat-file", "-t", "refs/tags/v1.2.4").strip() == b"tree"
+
+        before = self.snapshot()
+        assert resolve_semver_tag(self.root, tag) == archived
+        assert resolve_semver_tag(self.root, "v1.2.3-rc.1") == archived
+        assert resolve_semver_tag(self.root, "v1.2.3+build.1") == current
+        assert resolve_semver_tag(self.root, "v1.2.3") == current
+        assert resolve_revision(self.root, "v1.2.3") == resolve_revision(self.root, "HEAD") == current
+        assert capture_source(self.root, "v1.2.3").revision == current
+        assert capture_source(self.root, archived).revision == archived
+        with pytest.raises(ValueError, match="canonical stable tag"):
+            capture_source(self.root, tag)
+        assert verify_tagged_files(self.root, "v1.2.3", {"evidence": b"current"}) == current
+        with pytest.raises(subprocess.CalledProcessError):
+            resolve_semver_tag(self.root, "v1.2.4")
+        with pytest.raises(subprocess.CalledProcessError):
+            resolve_semver_tag(self.root, "v1.2.5")
+        with pytest.raises(ValueError, match="existing local tag"):
+            verify_tagged_files(self.root, "v1.2.5", {"evidence": b"current"})
+        assert self.snapshot() == before
+
+    def test_inherited_repository_cannot_redirect_tag_checks(self, tmp_path, subtests):
+        tag = "v1.2.3-rc.1+build.007"
+        (self.root / "README.md").write_bytes(DOCUMENT)
+        (self.root / "evidence").write_bytes(b"retained")
+        self.commit()
+        self.git("tag", tag)
+        self.git("tag", "v1.2.3")
+        expected = fixture_git_text(self.root, "rev-parse", "HEAD")
+        fixture_git(tmp_path, "init")
+        fixture_git(tmp_path, "commit", "--allow-empty", "-m", "unrelated")
+        fixture_git(tmp_path, "tag", tag)
+        unrelated = fixture_git_text(tmp_path, "rev-parse", "HEAD")
+        assert unrelated != expected
+        with temporary_mapping(os.environ, {"GIT_DIR": str(tmp_path / ".git")}):
+            assert fixture_git_text(self.root, "rev-parse", tag, env=os.environ) == unrelated
+            with subtests.test("historical evidence"):
+                assert resolve_semver_tag(self.root, tag) == expected
+            with subtests.test("stable measurement"):
+                assert resolve_revision(self.root, "HEAD") == expected
+            with subtests.test("existing tag cannot bypass publication checks"), pytest.raises(ValueError, match="recorded source revision"):
+                check = GitCheck("v1.2.3", revision=unrelated, allow_missing=True)
+                plan_publication(self.root, "README.md", MARKERS, "verified", inputs={"evidence": b"retained"}, git_checks=(check,))
 
     def test_stale_and_racy_metadata_preserve_index_and_select_content_changes(self, subtests) -> None:
         names = ("clean.txt", "deleted.txt", "partial.txt", "racy.txt", "staged.txt", "unstaged.txt")

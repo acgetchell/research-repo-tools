@@ -20,6 +20,7 @@ import tomli_w
 
 from research_repo_tools import config, files, toolchain, toolchain_config
 from research_repo_tools.evidence import _load_json
+from research_repo_tools.git_inspect import _GIT_REPOSITORY_ENV
 from research_repo_tools.process import run_command_bytes, run_git_bytes
 from research_repo_tools.scanner_output import FindingOutput, _print, _text
 from research_repo_tools.selection import _patterns, select_files
@@ -32,23 +33,6 @@ GITLEAKS_FINDINGS_EXIT = 3
 GITLEAKS_TIMEOUT = 300
 # Git ignores attribute files at or above this size (attr.h, ATTR_MAX_FILE_SIZE).
 _GIT_ATTRIBUTES_LIMIT = 100 * 1024 * 1024
-_GIT_REPOSITORY_ENV = frozenset(
-    {
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_COMMON_DIR",
-        "GIT_DIR",
-        "GIT_GRAFT_FILE",
-        "GIT_IMPLICIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_NAMESPACE",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_PREFIX",
-        "GIT_QUARANTINE_PATH",
-        "GIT_REPLACE_REF_BASE",
-        "GIT_SHALLOW_FILE",
-        "GIT_WORK_TREE",
-    }
-)
 # The pinned Gitleaks follows at most two local extensions.
 GITLEAKS_EXTEND_DEPTH = 2
 

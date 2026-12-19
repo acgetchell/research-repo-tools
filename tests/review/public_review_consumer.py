@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 from packaging.version import Version
 
-from research_repo_tools import _review_identity, _review_pending, cli, process, review
+from research_repo_tools import _review_identity, _review_pending, cli, review
 from research_repo_tools._review_stream import stream_review
 from research_repo_tools.evidence import deterministic_json
 from research_repo_tools.path_identity import MissingPath, NativePathPolicy, RegularFile
@@ -32,6 +32,8 @@ from research_repo_tools.review_protocol import (
     UncertainReview,
 )
 from tests.doubles import Recorder, attribute, raises, returns, scripted, substitute, temporary_mapping
+from tests.fixture_environment import git_base_environment
+from tests.fixtures import commit_fixture_tree, fixture_git, fixture_git_text
 
 SHA = "a" * 40
 QUOTE = {
@@ -49,19 +51,6 @@ COMPLETE = {"type": "complete", "status": "review_completed", "findings": 0, "re
 
 def event(value: Mapping[str, object]) -> bytes:
     return json.dumps(dict(value), ensure_ascii=False).encode("utf-8") + b"\r\n"
-
-
-def fixture_git_environment() -> dict[str, str]:
-    environment = {name: value for name, value in os.environ.items() if not name.upper().startswith("GIT_")}
-    environment.update(
-        GIT_CONFIG_NOSYSTEM="1",
-        GIT_CONFIG_GLOBAL=os.devnull,
-        GIT_AUTHOR_NAME="Fixture",
-        GIT_AUTHOR_EMAIL="fixture@example.invalid",
-        GIT_COMMITTER_NAME="Fixture",
-        GIT_COMMITTER_EMAIL="fixture@example.invalid",
-    )
-    return environment
 
 
 class GitFixture:
@@ -703,7 +692,7 @@ class TestReviewConsumer:
             )
         }
         with temporary_mapping(os.environ, overrides):
-            environment = fixture_git_environment()
+            environment = git_base_environment()
         assert not set(overrides) & environment.keys()
         assert environment["GIT_CONFIG_NOSYSTEM"] == "1"
         assert environment["GIT_CONFIG_GLOBAL"] == os.devnull
@@ -887,20 +876,15 @@ class TestAgentEvents:
             assert children[-1].poll() is not None
 
 
-@pytest.mark.skipif(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", reason="disposable Git fixture mutations disabled")
+@pytest.mark.usefixtures("git_mutations_allowed")
 class TestNativeGitReviewIdentity:
     def test_release_review_worktree_excludes_only_the_verified_payload(self, resources) -> None:
         area = Path(resources.enter_context(tempfile.TemporaryDirectory())).resolve()
         root, scoped = area / "release", area / "review"
         root.mkdir()
-        environment = fixture_git_environment()
-
-        def git(cwd: Path, *args: str) -> bytes:
-            return process.run_git_bytes(["-c", "core.autocrlf=false", "-c", "commit.gpgsign=false", *args], cwd=cwd, env=environment).stdout
-
-        git(root, "init", "--template=", "-b", "main")
-        git(root, "commit", "--allow-empty", "-m", "Base")
-        git(root, "switch", "-c", "release/fixture")
+        fixture_git(root, "init", "--template=", "-b", "main")
+        fixture_git(root, "commit", "--allow-empty", "-m", "Base")
+        fixture_git(root, "switch", "-c", "release/fixture")
         archive = "docs/performance/runs"
         raw = f"{archive}/runs/{'a' * 64}/run.json"
         sibling = f"{archive}/runs/{'a' * 64}/report.md"
@@ -908,15 +892,14 @@ class TestNativeGitReviewIdentity:
         payload = b'{"samples":[' + b"1.0, " * 490_000 + b"2.0]}\n"
         (root / raw).write_bytes(payload)
         (root / sibling).write_bytes(b"# Absolute timings\n")
-        git(root, "add", ".")
-        git(root, "commit", "-m", "Add raw samples and their interpretation")
-        prepared = git(root, "rev-parse", "HEAD").decode("ascii").strip()
-        git(root, "worktree", "add", "--detach", str(scoped), "main")
-        git(scoped, "restore", f"--source={prepared}", "--staged", "--worktree", "--", ":/")
-        git(scoped, "--literal-pathspecs", "restore", "--source=HEAD", "--staged", "--worktree", "--", raw)
-        git(scoped, "diff", "--cached", "--quiet", prepared, "--", ".", f":(top,exclude,literal){raw}")
-        git(scoped, "--literal-pathspecs", "diff", "--cached", "--quiet", "main", "--", raw)
-        assert git(scoped, "diff", "--name-only", "-z", "main") == sibling.encode() + b"\0"
+        commit_fixture_tree(root, "Add raw samples and their interpretation")
+        prepared = fixture_git_text(root, "rev-parse", "HEAD")
+        fixture_git(root, "worktree", "add", "--detach", str(scoped), "main")
+        fixture_git(scoped, "restore", f"--source={prepared}", "--staged", "--worktree", "--", ":/")
+        fixture_git(scoped, "--literal-pathspecs", "restore", "--source=HEAD", "--staged", "--worktree", "--", raw)
+        fixture_git(scoped, "diff", "--cached", "--quiet", prepared, "--", ".", f":(top,exclude,literal){raw}")
+        fixture_git(scoped, "--literal-pathspecs", "diff", "--cached", "--quiet", "main", "--", raw)
+        assert fixture_git(scoped, "diff", "--name-only", "-z", "main") == sibling.encode() + b"\0"
         assert not (scoped / raw).exists()
         assert (root / raw).read_bytes() == payload
         parser = AgentEvents()
@@ -930,17 +913,13 @@ class TestNativeGitReviewIdentity:
     def test_staged_file_directory_replacements(self) -> None:
         with tempfile.TemporaryDirectory(prefix="native replacements café ") as directory:
             root = Path(directory).resolve()
-            environment = fixture_git_environment()
+            environment = git_base_environment()
             for name in ("AGENTS.md", ".coderabbit.yaml", "file-to-directory", "directory-to-file/child"):
                 path = root / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(b"original\n")
-            for args in (
-                ["init", "--initial-branch=main"],
-                ["-c", "core.autocrlf=false", "add", "."],
-                ["-c", "commit.gpgsign=false", "commit", "-m", "fixture"],
-            ):
-                process.run_git_bytes(args, cwd=root, env=environment)
+            fixture_git(root, "init", "--initial-branch=main")
+            commit_fixture_tree(root, "fixture")
             (root / "file-to-directory").unlink()
             (root / "file-to-directory").mkdir()
             first = root / "file-to-directory/child"
@@ -949,7 +928,7 @@ class TestNativeGitReviewIdentity:
             (root / "directory-to-file").rmdir()
             second = root / "directory-to-file"
             second.write_bytes(b"second replacement\r\n")
-            process.run_git_bytes(["-c", "core.autocrlf=false", "add", "-A"], cwd=root, env=environment)
+            fixture_git(root, "add", "-A")
             instructions = [str(root / "AGENTS.md"), str(root / ".coderabbit.yaml")]
             index = root / ".git/index"
             staged_index = index.read_bytes()
@@ -965,15 +944,11 @@ class TestNativeGitReviewIdentity:
     def test_real_git_selection_index_and_worktree_bytes(self) -> None:
         with tempfile.TemporaryDirectory(prefix="native review café ") as directory:
             root = Path(directory).resolve()
-            environment = fixture_git_environment()
+            environment = git_base_environment()
             for name, payload in (("AGENTS.md", b"instructions\n"), (".coderabbit.yaml", b"reviews: {}\n"), ("café file.txt", b"original\r\n")):
                 (root / name).write_bytes(payload)
-            for args in (
-                ["init", "--initial-branch=main"],
-                ["-c", "core.autocrlf=false", "add", "."],
-                ["-c", "commit.gpgsign=false", "commit", "-m", "fixture"],
-            ):
-                process.run_git_bytes(args, cwd=root, env=environment)
+            fixture_git(root, "init", "--initial-branch=main")
+            commit_fixture_tree(root, "fixture")
             instructions = [str(root / "AGENTS.md"), str(root / ".coderabbit.yaml")]
             index = root / ".git" / "index"
             original_index = index.read_bytes()
@@ -983,7 +958,7 @@ class TestNativeGitReviewIdentity:
             dirty = _review_identity.capture(root, "main", instructions, provider="fixture", env=environment)
             assert first.digest != dirty.digest
             assert index.read_bytes() == original_index
-            process.run_git_bytes(["-c", "core.autocrlf=false", "add", "."], cwd=root, env=environment)
+            fixture_git(root, "add", ".")
             staged_index = index.read_bytes()
             staged = _review_identity.capture(root, "main", instructions, provider="fixture", env=environment)
             assert staged.digest != dirty.digest

@@ -179,6 +179,11 @@ def parse_publishing(data: dict[str, object]) -> PublishingSettings:
     )
 
 
+def _release_head(root: Path) -> str:
+    """Read the current full GitHub commit at each release checkpoint."""
+    return _sha(run_git_command(["--no-pager", "rev-parse", "HEAD"], cwd=root).stdout.strip())
+
+
 def _settings(config: Config) -> PublishingSettings:
     if config.publishing is None:
         raise ValueError("configure [publishing] or [tool.research-repo-tools.publishing] first")
@@ -425,7 +430,7 @@ def _check_release_source(config: Config, tag: str, *, commit: str | None, reuse
     """Recheck source and provider assertions within a dependency-verified operation."""
     settings = _settings(config)
     check_metadata(config, tag)
-    head = _sha(run_git_command(["--no-pager", "rev-parse", "HEAD"], cwd=config.root).stdout.strip())
+    head = _release_head(config.root)
     require_release_checkout(config.root, head)
     if commit is not None and commit != head:
         raise ValueError("release event and checkout tag/commit differ")
@@ -526,7 +531,7 @@ def _publish_checked_draft(
             verify_review(observed)
 
     print("Running initial checks on release metadata, CI results, and the GitHub draft.", flush=True)
-    head = _sha(run_git_command(["--no-pager", "rev-parse", "HEAD"], cwd=config.root).stdout.strip())
+    head = _release_head(config.root)
     release = check_reviewed_release(config, tag, draft=True, reuse_evidence=reuse_evidence, target=target)
     require_draft(release)
     check_inventory(release)

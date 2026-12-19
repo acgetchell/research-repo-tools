@@ -34,6 +34,13 @@ def _entry_stat(path: Path) -> os.stat_result | None:
         return None
 
 
+def _regular_or_missing(path: Path) -> bool:
+    """Accept an absent or regular file only through a link-free lexical path."""
+    if any(item.is_symlink() or item.is_junction() for item in (path, *path.parents)):
+        return False
+    return not path.exists() or path.is_file()
+
+
 def _read_if_present(path: Path) -> bytes | None:
     try:
         return path.read_bytes()

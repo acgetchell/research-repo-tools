@@ -7,12 +7,57 @@ import io
 import os
 import shutil
 import socket
-from collections.abc import Generator
+import subprocess
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from types import ModuleType
 
 from tests.doubles import attribute, returns
+from tests.fixture_environment import GIT_FIXTURE_CONFIG, fixture_git_arguments, git_environment
+
+
+def fixture_git(root: Path, *args: str, input: bytes | None = None, env: Mapping[str, str] | None = None) -> bytes:
+    """Run Git with isolated defaults or an explicit fixture environment. Preserve stdout bytes."""
+    from research_repo_tools.process import run_git_bytes
+
+    return run_git_bytes(fixture_git_arguments(*args), cwd=root, env=git_environment() if env is None else env, input=input, timeout=60).stdout
+
+
+def fixture_git_text(root: Path, *args: str, env: Mapping[str, str] | None = None) -> str:
+    """Read a UTF-8 value such as a revision, with surrounding whitespace removed."""
+    return fixture_git(root, *args, env=env).decode("utf-8").strip()
+
+
+def commit_fixture_tree(root: Path, message: str, *, env: Mapping[str, str] | None = None) -> None:
+    """Stage and commit the current contents of a disposable checkout."""
+    fixture_git(root, "add", ".", env=env)
+    fixture_git(root, "commit", "-m", message, env=env)
+
+
+def configure_fixture_git(root: Path) -> None:
+    """Persist local defaults when the application itself must create commits or tags."""
+    for name, value in GIT_FIXTURE_CONFIG.items():
+        fixture_git(root, "config", "--local", name, value)
+
+
+def link_directory(link: Path, target: Path) -> None:
+    """Create a real directory link without needing Windows symlink privileges."""
+    assert target.is_dir()
+    if os.name == "nt":
+        # Keep temporary paths outside cmd.exe. Only fixture-relative names reach mklink.
+        subprocess.run(
+            ["cmd.exe", "/d", "/c", "mklink", "/J", link.name, os.path.relpath(target, link.parent)],
+            cwd=link.parent,
+            check=True,
+            capture_output=True,
+            timeout=60,
+        )
+        assert link.is_junction() and not link.is_symlink()
+    else:
+        link.symlink_to(target, target_is_directory=True)
+        assert link.is_symlink()
+    assert link.samefile(target)
 
 
 def http_response(url: str, payload: bytes) -> http.client.HTTPResponse:

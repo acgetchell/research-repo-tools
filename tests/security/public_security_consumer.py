@@ -17,7 +17,7 @@ from research_repo_tools.cli import main
 from research_repo_tools.semgrep_docs import rust_blocks
 from research_repo_tools.toolchain_config import load
 from tests.doubles import Recorder, attribute, raises, returns, substitute, temporary_mapping
-from tests.fixtures import snapshot
+from tests.fixtures import link_directory, snapshot
 
 
 class TestSharedCapabilities:
@@ -560,12 +560,7 @@ class TestSharedCapabilities:
                     (parent / name).write_bytes(b"external report\n")
             original = snapshot(external)
             alias = root / "output link"
-            if os.name == "nt":
-                subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(alias), str(external)], timeout=60, capture_output=True, check=True)
-                assert alias.is_junction()
-            else:
-                alias.symlink_to(external, target_is_directory=True)
-                assert alias.is_symlink()
+            link_directory(alias, external)
             assert alias.resolve() == external
             settings = config.parse({"semgrep": {"config": "rules.yml"}}, root=root)
             for scanner in ("osv", "secrets", "semgrep"):

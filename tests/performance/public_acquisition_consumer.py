@@ -7,12 +7,12 @@ shared opt-out before creating any disposable repository.
 import json
 import os
 import shutil
-import subprocess
 import sys
 import tempfile
 import tomllib
 from dataclasses import replace
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Never, assert_type
 
@@ -32,7 +32,8 @@ from research_repo_tools.run_reports import load_latest_run
 from research_repo_tools.source_exports import capture_source, export_source
 from research_repo_tools.toml_source import string_literal
 from tests.doubles import raises, returns, substitute, temporary_mapping
-from tests.fixtures import snapshot
+from tests.fixture_environment import git_environment
+from tests.fixtures import commit_fixture_tree, fixture_git, snapshot
 from tests.fixtures.suite_acquisition import git_model
 
 COUNTS = (10, 12, 15, 20, 25, 100)
@@ -398,13 +399,10 @@ class TestAcquisitionConsumer:
             with substitute("research_repo_tools.measurement.resolve_revision", returns("a" * 40)), pytest.raises(ValueError, match="differs from fresh"):
                 measure_prepared_pair(baseline, current, plan, ReleasePair("v1.1.0", "v1.0.0"))
 
-    @pytest.mark.skipif(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", reason="Git mutations disabled before fixture setup")
-    def test_native_export_cli_dirty_tree_retention_and_offline_read(self, resources) -> None:
+    def test_native_export_cli_dirty_tree_retention_and_offline_read(self, resources, git_mutations_allowed) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary).resolve()
             root = directory / "repository"
-            empty = directory / "empty"
-            empty.mkdir()
             resources.enter_context(
                 temporary_mapping(
                     os.environ,
@@ -418,38 +416,15 @@ class TestAcquisitionConsumer:
                     },
                 )
             )
-            environment = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
-            environment.update(
-                GIT_CONFIG_NOSYSTEM="1",
-                GIT_CONFIG_SYSTEM=os.devnull,
-                GIT_CONFIG_GLOBAL=os.devnull,
-                GIT_TEMPLATE_DIR=str(empty),
-                GIT_CONFIG_COUNT="4",
-                GIT_CONFIG_KEY_0="core.hooksPath",
-                GIT_CONFIG_VALUE_0=str(empty),
-                GIT_CONFIG_KEY_1="commit.gpgSign",
-                GIT_CONFIG_VALUE_1="false",
-                GIT_CONFIG_KEY_2="tag.gpgSign",
-                GIT_CONFIG_VALUE_2="false",
-                GIT_CONFIG_KEY_3="core.autocrlf",
-                GIT_CONFIG_VALUE_3="false",
-            )
-            resources.enter_context(temporary_mapping(os.environ, environment, clear=True))
+            resources.enter_context(temporary_mapping(os.environ, git_environment(), clear=True))
             fixture(root, "baseline")
-
-            def git(*args: str) -> bytes:
-                return subprocess.run(["git", "--no-pager", *args], timeout=60, cwd=root, env=environment, check=True, capture_output=True).stdout
-
+            git = partial(fixture_git, root)
             git("init")
-            git("config", "user.name", "Fixture")
-            git("config", "user.email", "fixture@example.invalid")
-            git("add", ".")
-            git("commit", "-m", "baseline")
+            commit_fixture_tree(root, "baseline")
             git("tag", "v1.0.0")
             fixture(root, "current")
             (root / "bench-baseline-only").unlink()
-            git("add", ".")
-            git("commit", "-m", "current")
+            commit_fixture_tree(root, "current")
             git("tag", "v1.1.0")
             declaration(root)
             (root / "new.bin").write_bytes(b"\xff\0\r\n")

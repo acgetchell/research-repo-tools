@@ -21,8 +21,8 @@ from research_repo_tools.cli import entrypoint, main
 from research_repo_tools.config import load
 from research_repo_tools.toml_source import string_literal
 from tests.doubles import Recorder, attribute, raises, returns, substitute, temporary_mapping
-from tests.fixture_environment import git_environment
-from tests.fixtures import deny_scan, snapshot
+from tests.fixture_environment import git_environment, git_mutations_disabled
+from tests.fixtures import deny_scan, fixture_git, snapshot
 
 ASSETS = ("performance", "assets", "--repository", "owner/repo", "--asset-template", "{tag}")
 MEASURE = ("performance", "measure", "policy.toml")
@@ -457,16 +457,16 @@ class TestPythonPolicy:
             assert command in result.stderr
 
 
-@pytest.mark.skipif(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", reason="Git mutations disabled by agent policy")
+@pytest.mark.skipif(git_mutations_disabled(), reason="Git mutations disabled by agent policy")
 class TestGitDiscovery:
     def test_tracked_and_new_nonignored_python_files_are_selected(self, resources) -> None:
         resources.enter_context(temporary_mapping(os.environ, git_environment(), clear=True))
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            subprocess.run(["git", "init", "--quiet"], timeout=60, cwd=root, check=True)
+            fixture_git(root, "init", "--quiet")
             (root / ".gitignore").write_bytes(b"ignored.py\n")
             (root / "tracked.py").write_bytes(b"")
-            subprocess.run(["git", "add", "tracked.py"], timeout=60, cwd=root, check=True)
+            fixture_git(root, "add", "tracked.py")
             (root / "nested").mkdir()
             (root / "nested/new.py").write_bytes(b"")
             (root / "ignored.py").write_bytes(b"")

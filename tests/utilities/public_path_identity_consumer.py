@@ -3,7 +3,6 @@
 import errno
 import hashlib
 import os
-import subprocess
 import sys
 import tempfile
 from dataclasses import FrozenInstanceError, replace
@@ -29,6 +28,7 @@ from research_repo_tools.path_identity import (
     observe_paths,
 )
 from tests.doubles import Recorder, attribute, raises, returns, scripted
+from tests.fixtures import link_directory
 
 
 class TestPathIdentity:
@@ -187,8 +187,7 @@ class TestPathIdentity:
         target.mkdir()
         (target / "child").write_bytes(b"do not traverse")
         link = self.root / "junction"
-        subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(target)], check=True, capture_output=True, timeout=30)
-        assert link.is_junction()
+        link_directory(link, target)
         for name in ("junction", "junction/child"):
             with subtests.test(name=name), pytest.raises(PathObservationError, match="junction"):
                 observe_paths(self.root, [name])

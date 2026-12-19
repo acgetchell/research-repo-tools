@@ -13,12 +13,11 @@ lazy from research_repo_tools._console import console_text
 lazy from research_repo_tools.config import Config
 lazy from research_repo_tools.evidence import _digest, sha256
 lazy from research_repo_tools.files import _publish_new_file
-lazy from research_repo_tools.process import run_git_command
 lazy from research_repo_tools.published_event import _render_asset_name
 lazy from research_repo_tools.release_assets import ReleaseTarget, _read_target, _stable_tag, require_release_checkout, serialize_release_target
 lazy from research_repo_tools.release_metadata import configured_metadata_policy, read_package_info
 lazy from research_repo_tools.release_policy import relative_path
-lazy from research_repo_tools.release_publishing import _settings, check_reviewed_release, publish_reviewed_transfer, verify_publication
+lazy from research_repo_tools.release_publishing import _release_head, _settings, check_reviewed_release, publish_reviewed_transfer, verify_publication
 lazy from research_repo_tools.release_staging import _read, receive_release_assets, review_digest, stage_release_assets, staged_inventory
 
 __all__: list[str] = []
@@ -413,7 +412,6 @@ def _verify(settings: Config, target: ReleaseTarget, state: Path, *, attempts: i
 def run_workflow(settings: Config, args: argparse.Namespace, *, prepared: tuple[ReleaseTarget, dict[str, bytes]] | None = None) -> None:
     """Carry the retained target and transfer through the maintainer's release actions."""
     from research_repo_tools import registry_dispatch
-    from research_repo_tools.release_assets import _sha
 
     args = argparse.Namespace(**vars(args))
     for name in ("directory", "github_output", "output", "target", "target_dir"):
@@ -435,7 +433,7 @@ def run_workflow(settings: Config, args: argparse.Namespace, *, prepared: tuple[
     tag = _stable_tag(f"v{package.version}" if args.tag is None else args.tag)
     if tag != f"v{package.version}":
         raise ValueError("requested release tag differs from checkout package version")
-    commit = _sha(run_git_command(["--no-pager", "rev-parse", "HEAD"], cwd=settings.root).stdout.strip())
+    commit = _release_head(settings.root)
     state = _state(settings, tag, commit)
     action = args.operation
     if action == "status":

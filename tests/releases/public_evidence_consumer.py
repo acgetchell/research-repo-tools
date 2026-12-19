@@ -24,6 +24,7 @@ from collections import UserDict
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from email.message import Message
+from functools import partial
 from pathlib import Path
 from subprocess import run as run_subprocess
 from types import MappingProxyType
@@ -37,7 +38,6 @@ from research_repo_tools.archives import extract_archive
 from research_repo_tools.changelog import template
 from research_repo_tools.evidence import deterministic_json
 from research_repo_tools.files import RecoveryError
-from research_repo_tools.process import run_git_bytes
 from research_repo_tools.registry import lookup_version, verify_published_distributions
 from research_repo_tools.release_assets import parse_release_target, require_release_checkout, serialize_release_target
 from research_repo_tools.release_drafts import DraftPreparationUnknownError, prepare_release_draft
@@ -62,7 +62,7 @@ from research_repo_tools.release_validation import (
 )
 from tests.doubles import Recorder, attribute, expected_call, raises, returns, scripted, substitute, temporary_mapping
 from tests.fixture_environment import uv_environment
-from tests.fixtures import directory_alias, release_evidence, snapshot
+from tests.fixtures import directory_alias, fixture_git, fixture_git_text, link_directory, release_evidence, snapshot
 from tests.fixtures.release_evidence import (
     COMMIT,
     SOURCE,
@@ -1102,8 +1102,7 @@ class TestEvidenceInterfaces:
         policy.write_bytes(self.policy.read_bytes())
         alias = self.checkout / "policies"
         if os.name == "nt":
-            subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", alias.name, r"..\outside"], cwd=self.checkout, check=True, capture_output=True, timeout=30)
-            assert alias.is_junction()
+            link_directory(alias, outside)
         else:
             alias.mkdir()
             (alias / policy.name).symlink_to(policy)
@@ -1682,6 +1681,16 @@ class TestEvidenceInterfaces:
         assert f"failed to restore {self.output}: rollback denied" in message
         assert "ghp_test_secret" not in message
 
+    def test_linked_companion_output_rejects_the_whole_handoff(self):
+        target = self.root / "external"
+        target.mkdir()
+        linked = self.root / "linked"
+        link_directory(linked, target)
+        with pytest.raises(ValueError, match="regular file without links"):
+            write_release_outputs(self.output, b"verified", additional={linked / "asset": b"payload"})
+        assert not self.output.exists()
+        assert not tuple(target.iterdir())
+
     def test_missing_unwritable_and_failed_output_transactions_preserve_records(self):
         from research_repo_tools.files import _replace_path
 
@@ -2151,19 +2160,7 @@ class TestPythonDistributionEvidence:
             (source / "Cargo.toml").write_bytes(b'[package]\nname="example"\nversion="1.2.3"\n')
             (source / "pyproject.toml").write_bytes(b'[project]\nname="example"\nversion="1.2.3"\n')
         for link, target in ((spelling, checkout), (checkout / "escaped", outside)):
-            if os.name == "nt":
-                # Only the fixture's fixed relative names pass through cmd.exe.
-                subprocess.run(
-                    ["cmd.exe", "/d", "/c", "mklink", "/J", link.name, os.path.relpath(target, link.parent)],
-                    cwd=link.parent,
-                    check=True,
-                    capture_output=True,
-                    timeout=30,
-                )
-                assert link.is_junction()
-            else:
-                link.symlink_to(target, target_is_directory=True)
-            assert link.samefile(target)
+            link_directory(link, target)
         with contextlib.chdir(fixture):
             for kind in ("cargo", "python"):
                 with subtests.test(kind=kind):
@@ -2720,42 +2717,17 @@ class TestPythonDistributionEvidence:
 
 class TestReleaseCheckoutConsumer:
     @pytest.fixture(autouse=True)
-    def prepare_release_checkout_consumer(self, resources):
-        if os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1":
-            pytest.skip("Git mutations disabled by local policy")
+    def prepare_release_checkout_consumer(self, resources, git_mutations_allowed):
         temporary = tempfile.TemporaryDirectory(prefix="release checkout café ")
         resources.callback(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
-        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
-        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
-        resources.enter_context(temporary_mapping(os.environ, env, clear=True))
+        self.git = partial(fixture_git, self.root)
         self.git("init", "--template=")
         self.path = self.root / "tracked café.txt"
         self.path.write_bytes(b"original\n")
         self.git("add", "--", self.path.name)
         self.git("commit", "-m", "fixture")
-        self.commit = self.git("rev-parse", "HEAD").stdout.decode("ascii").strip()
-
-    def git(self, *args, cwd=None):
-        return run_git_bytes(
-            [
-                "--no-pager",
-                "--no-optional-locks",
-                "-c",
-                "core.autocrlf=false",
-                "-c",
-                f"core.hooksPath={self.root / 'disabled-hooks'}",
-                "-c",
-                "commit.gpgsign=false",
-                "-c",
-                "user.name=Release fixture",
-                "-c",
-                "user.email=release@example.invalid",
-                *args,
-            ],
-            cwd=self.root if cwd is None else cwd,
-            timeout=30,
-        )
+        self.commit = fixture_git_text(self.root, "rev-parse", "HEAD")
 
     def observe(self, commit=None):
         before = (self.root / ".git/index").read_bytes()
@@ -2778,7 +2750,7 @@ class TestReleaseCheckoutConsumer:
         self.git("commit", "--allow-empty", "-m", "next commit")
         with pytest.raises(ValueError, match="observed release checkout"):
             self.observe()
-        self.observe(self.git("rev-parse", "HEAD").stdout.decode("ascii").strip())
+        self.observe(fixture_git_text(self.root, "rev-parse", "HEAD"))
 
     def test_checkout_and_submodule_cannot_supply_git_through_path(self, subtests):
 
@@ -2792,13 +2764,13 @@ class TestReleaseCheckoutConsumer:
                 b"@echo off\r\necho injected>git-hijacked\r\nexit /b 99\r\n" if os.name == "nt" else b"#!/bin/sh\n: > git-hijacked\nexit 99\n"
             )
             executable.chmod(0o700)
-        self.git("add", "bin", name, cwd=child)
-        self.git("commit", "-m", "untrusted submodule executable", cwd=child)
-        child_commit = self.git("rev-parse", "HEAD", cwd=child).stdout.decode("ascii").strip()
+        fixture_git(child, "add", "bin", name)
+        fixture_git(child, "commit", "-m", "untrusted submodule executable")
+        child_commit = fixture_git_text(child, "rev-parse", "HEAD")
         self.git("update-index", "--cacheinfo", f"160000,{child_commit},child module")
         self.git("add", "bin", name, "pyproject.toml")
         self.git("commit", "-m", "untrusted checkout executable")
-        self.commit = self.git("rev-parse", "HEAD").stdout.decode("ascii").strip()
+        self.commit = fixture_git_text(self.root, "rev-parse", "HEAD")
         standalone = runpy.run_path(release_validation.__file__)["_checkout_identity"]
         original_path = os.environ.get("PATH", os.defpath)
         prefixes = ["bin", "", str(self.root / "bin"), str(child / "bin")]
@@ -2810,7 +2782,7 @@ class TestReleaseCheckoutConsumer:
         for prefix in prefixes:
             for directory in (self.root, child):
                 (directory / "git-hijacked").unlink(missing_ok=True)
-            assert self.git("status", "--porcelain", "--ignore-submodules=none").stdout == b""
+            assert self.git("status", "--porcelain", "--ignore-submodules=none") == b""
             with subtests.test(prefix=prefix), temporary_mapping(os.environ, {"PATH": prefix + os.pathsep + original_path}):
                 self.observe()
                 assert standalone(self.root) == ("v0.2.5", self.commit)
@@ -2823,21 +2795,21 @@ class TestReleaseCheckoutConsumer:
         (self.root / "pyproject.toml").write_bytes(project)
         self.git("add", "pyproject.toml")
         self.git("commit", "-m", "Python package fixture")
-        self.commit = self.git("rev-parse", "HEAD").stdout.decode("ascii").strip()
+        self.commit = fixture_git_text(self.root, "rev-parse", "HEAD")
         standalone = runpy.run_path(release_validation.__file__)["_checkout_identity"]
         with tempfile.TemporaryDirectory(prefix="alternate checkout café ") as temporary:
             alternate = Path(temporary).resolve()
-            self.git("init", "--template=", cwd=alternate)
+            fixture_git(alternate, "init", "--template=")
             (alternate / "pyproject.toml").write_bytes(project)
-            self.git("add", "pyproject.toml", cwd=alternate)
-            self.git("commit", "-m", "alternate repository", cwd=alternate)
-            alternate_commit = self.git("rev-parse", "HEAD", cwd=alternate).stdout.decode("ascii").strip()
+            fixture_git(alternate, "add", "pyproject.toml")
+            fixture_git(alternate, "commit", "-m", "alternate repository")
+            alternate_commit = fixture_git_text(alternate, "rev-parse", "HEAD")
             assert alternate_commit != self.commit
-            assert self.git("status", "--porcelain", cwd=alternate).stdout == b""
+            assert fixture_git(alternate, "status", "--porcelain") == b""
             overrides = {"GIT_DIR": str(alternate / ".git"), "GIT_WORK_TREE": str(alternate), "GIT_INDEX_FILE": str(alternate / ".git/index")}
             with temporary_mapping(os.environ, overrides):
                 # Prove the inherited environment would select the other repository.
-                assert self.git("rev-parse", "HEAD").stdout.decode("ascii").strip() == alternate_commit
+                assert fixture_git_text(self.root, "rev-parse", "HEAD", env=os.environ) == alternate_commit
                 self.observe()
                 assert standalone(self.root) == ("v0.2.5", self.commit)
                 self.path.write_bytes(b"dirty source\n")
@@ -2850,9 +2822,9 @@ class TestReleaseCheckoutConsumer:
 
     def hidden_change(self, flag, tag):
         self.git("update-index", flag, "--", self.path.name)
-        assert self.git("ls-files", "-v", "-z").stdout.startswith(tag + b" ")
+        assert self.git("ls-files", "-v", "-z").startswith(tag + b" ")
         self.path.write_bytes(b"hidden change\n")
-        assert self.git("status", "--porcelain", "--untracked-files=all").stdout == b""
+        assert self.git("status", "--porcelain", "--untracked-files=all") == b""
         with pytest.raises(ValueError, match="observed release checkout.*index"):
             self.observe()
         assert self.path.read_bytes() == b"hidden change\n"
@@ -2866,21 +2838,21 @@ class TestReleaseCheckoutConsumer:
     def submodule(self):
         child = self.root / "child module"
         child.mkdir()
-        self.git("init", "--template=", cwd=child)
+        fixture_git(child, "init", "--template=")
         (child / "source.txt").write_bytes(b"submodule source\n")
-        self.git("add", "source.txt", cwd=child)
-        self.git("commit", "-m", "child fixture", cwd=child)
+        fixture_git(child, "add", "source.txt")
+        fixture_git(child, "commit", "-m", "child fixture")
         (self.root / ".gitmodules").write_bytes(b'[submodule "child"]\npath = child module\nurl = ../child\nignore = all\n')
         self.git("add", ".gitmodules", "child module")
         self.git("commit", "-m", "submodule fixture")
-        self.commit = self.git("rev-parse", "HEAD").stdout.decode("ascii").strip()
+        self.commit = fixture_git_text(self.root, "rev-parse", "HEAD")
         self.observe()
         return child
 
     def test_submodule_ignore_configuration_cannot_hide_modified_source(self):
         child = self.submodule()
         (child / "source.txt").write_bytes(b"modified submodule\n")
-        assert self.git("status", "--porcelain", "--untracked-files=all").stdout == b""
+        assert self.git("status", "--porcelain", "--untracked-files=all") == b""
         with pytest.raises(ValueError, match="observed release checkout"):
             self.observe()
         assert (child / "source.txt").read_bytes() == b"modified submodule\n"
@@ -2888,9 +2860,9 @@ class TestReleaseCheckoutConsumer:
     def test_inactive_submodule_index_flags_cannot_hide_modified_source(self):
         child = self.submodule()
         self.git("config", "submodule.child.active", "false")
-        self.git("update-index", "--assume-unchanged", "source.txt", cwd=child)
+        fixture_git(child, "update-index", "--assume-unchanged", "source.txt")
         (child / "source.txt").write_bytes(b"hidden submodule\n")
-        assert self.git("status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none").stdout == b""
+        assert self.git("status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none") == b""
         before = (child / ".git/index").read_bytes()
         with pytest.raises(ValueError, match="observed release checkout.*index"):
             self.observe()

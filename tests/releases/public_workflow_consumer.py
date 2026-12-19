@@ -26,6 +26,7 @@ from research_repo_tools.release_receipts import TagPushPolicy
 from research_repo_tools.release_validation import ValidationPolicy
 from tests.doubles import Recorder, attribute, expected_call, raises, returns, substitute, temporary_mapping
 from tests.fixture_environment import cargo_environment, git_environment, uv_environment
+from tests.fixtures import commit_fixture_tree, configure_fixture_git, fixture_git_text
 from tests.fixtures.receipts import Provider as ReceiptProvider
 from tests.fixtures.release_evidence import Provider as EvidenceProvider
 from tests.fixtures.release_evidence import interface_policy
@@ -168,14 +169,10 @@ def project(work, *, cargo, tool_files, crate_path="", oversized_dispatch=False,
 
     (root / "justfile").write_bytes(template("justfile").encode("utf-8"))
     remote = work / "remote.git"
-    command(work, "git", "init", "--bare", str(remote))
-    command(root, "git", "init", "-b", "main")
-    command(root, "git", "config", "user.email", "fixture@example.org")
-    command(root, "git", "config", "user.name", "Fixture")
-    command(root, "git", "config", "commit.gpgsign", "false")
-    command(root, "git", "config", "tag.gpgsign", "false")
-    command(root, "git", "config", "core.autocrlf", "false")
-    command(root, "git", "remote", "add", "origin", str(remote))
+    fixture_git_text(work, "init", "--bare", str(remote))
+    fixture_git_text(root, "init", "-b", "main")
+    configure_fixture_git(root)
+    fixture_git_text(root, "remote", "add", "origin", str(remote))
     release = {
         "registry": "crates-io" if cargo else "pypi",
         "package": "sample" if cargo else "Sample",
@@ -248,9 +245,8 @@ def project(work, *, cargo, tool_files, crate_path="", oversized_dispatch=False,
             }
         ).encode()
     )
-    command(root, "git", "add", ".")
-    command(root, "git", "commit", "-m", "Prepare release")
-    command(root, "git", "push", "origin", "main")
+    commit_fixture_tree(root, "Prepare release")
+    fixture_git_text(root, "push", "origin", "main")
     return root, policy, draft
 
 
@@ -289,7 +285,7 @@ def stage_in_controller(arguments):
 
     work = Path.cwd().parent
     root = work / "release checkout"
-    target = ReleaseTarget(REPOSITORY, TAG, 9, command(root, "git", "rev-parse", "HEAD"), TAG)
+    target = ReleaseTarget(REPOSITORY, TAG, 9, fixture_git_text(root, "rev-parse", "HEAD"), TAG)
     files = {CRATE: b"crate payload", "acceptance.json": b"{}\n"}
     tool_files = {TOOL_WHEEL: (work / TOOL_WHEEL).read_bytes(), TOOL_SDIST: b"locked source"}
     registry = RegistryProvider(target, True, files, tool_files)
@@ -448,7 +444,7 @@ class RegistryProvider:
         return self.files[url.removeprefix(prefix)]
 
 
-@pytest.mark.skipif(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", reason="Git mutations disabled by local policy")
+@pytest.mark.usefixtures("git_mutations_allowed")
 class MaintainerWorkflowCase:
     """Shared setup and assertions for the installed maintainer release workflows."""
 
@@ -600,7 +596,7 @@ class MaintainerWorkflowCase:
         root, native, draft_policy = project(
             work, cargo=cargo, tool_files=tool_files, crate_path=crate_path, oversized_dispatch=oversized_dispatch, github_only=github_only
         )
-        commit = command(root, "git", "rev-parse", "HEAD")
+        commit = fixture_git_text(root, "rev-parse", "HEAD")
         target = ReleaseTarget(REPOSITORY, TAG, 9, commit, TAG)
         producer, packages = package(root, work, native, target)
         draft = ReceiptProvider(draft_policy, target)
@@ -742,11 +738,11 @@ class MaintainerWorkflowCase:
             cli_command("release", "evidence", "accept")
             state = work / "release-handoffs" / "example" / "project" / TAG / commit
             selection = (state / "evidence" / "selection.json").read_bytes()
-            assert not command(root, "git", "tag", "--list")
+            assert not fixture_git_text(root, "tag", "--list")
             cli_command("changelog", "tag", TAG)
-            command(root, "git", "push", "origin", f"refs/tags/{TAG}")
-            assert command(root, "git", "cat-file", "-t", TAG) == "tag"
-            assert commit in command(root, "git", "ls-remote", "origin", f"refs/tags/{TAG}^{{}}")
+            fixture_git_text(root, "push", "origin", f"refs/tags/{TAG}")
+            assert fixture_git_text(root, "cat-file", "-t", TAG) == "tag"
+            assert commit in fixture_git_text(root, "ls-remote", "origin", f"refs/tags/{TAG}^{{}}")
             draft.receipt["selection_sha256"] = hashlib.sha256(selection).hexdigest()
             draft.retain()
             premature = workflow("benchmarks", TAG, status=1)
@@ -857,7 +853,7 @@ class MaintainerWorkflowCase:
                 (root / "tooling/release-workflow.toml").write_bytes(
                     b'schema=1\nevent-policy="tooling/local-event.toml"\nregistry-workflow=".github/workflows/local-publish.yml"\n'
                 )
-                command(root, "git", "check-ignore", "tooling/release-workflow.toml")
+                fixture_git_text(root, "check-ignore", "tooling/release-workflow.toml")
             event_file = work / "release.json"
             event_file.write_bytes(deterministic_json({"action": "published", "repository": {"full_name": REPOSITORY}, "release": server.release}))
             event_receipt = work / "published-release.json"
@@ -1108,7 +1104,7 @@ class MaintainerWorkflowCase:
             name = next(iter(packages))
             registry.files[name] += b"changed bytes"
             assert ("differ" if not cargo else "SHA-256") in workflow("verify", TAG, "--attempts", "1", "--interval", "0", status=1)
-            assert command(root, "git", "status", "--porcelain") == ""
+            assert fixture_git_text(root, "status", "--porcelain") == ""
 
 
 class TestMaintainerWorkflow(MaintainerWorkflowCase):
@@ -1224,7 +1220,7 @@ class TestMaintainerWorkflow(MaintainerWorkflowCase):
                 interrupt.touch()
                 assert "fixture interrupted before second upload" in stage(original, 1)
                 interrupt.unlink()
-                state = work / "release-handoffs/example/project" / TAG / command(root, "git", "rev-parse", "HEAD")
+                state = work / "release-handoffs/example/project" / TAG / fixture_git_text(root, "rev-parse", "HEAD")
                 journal = state / "staging.json"
                 partial = journal.read_bytes()
                 recorded = json.loads(partial)["assets"]

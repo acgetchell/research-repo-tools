@@ -9,7 +9,7 @@ from research_repo_tools._git_checkout import _in_checkout
 from research_repo_tools.archives import ArchiveLimits
 from research_repo_tools.dependency_progress import DependencyProgress, report, reporting
 from research_repo_tools.evidence import _digest, _load_json, _object, deterministic_json, sha256
-from research_repo_tools.files import _directory_target, _validate_distinct_paths, publish_directory, replace_many
+from research_repo_tools.files import _directory_target, _regular_or_missing, _validate_distinct_paths, publish_directory, replace_many
 from research_repo_tools.process import _COMMAND_ERRORS, format_exception_diagnostics
 from research_repo_tools.release_assets import (
     GitHubRelease,
@@ -35,7 +35,7 @@ def _batch_asset_name(name: str) -> str:
 
 
 def _regular(path: Path) -> None:
-    if any(p.is_symlink() or p.is_junction() for p in (path, *path.parents)) or (path.exists() and not path.is_file()):
+    if not _regular_or_missing(path):
         raise ValueError(f"asset batch requires regular files without links: {path}")
 
 

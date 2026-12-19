@@ -15,6 +15,7 @@ import tomllib
 import urllib.error
 from dataclasses import replace
 from email.message import Message
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -24,7 +25,7 @@ import yaml
 
 from research_repo_tools import _registry_requests, changelog, cli, config, registry, release_metadata, toolchain, toolchain_config, update_release
 from research_repo_tools.just_inspect import dry_run, inspect_justfile
-from research_repo_tools.process import get_safe_executable, run_git_command
+from research_repo_tools.process import get_safe_executable
 from research_repo_tools.release_assets import GitHubRelease, ReleaseAsset, ReleaseTarget, serialize_release_target
 from research_repo_tools.release_publishing import (
     RequiredCheck,
@@ -37,7 +38,8 @@ from research_repo_tools.release_publishing import (
     verify_publication,
 )
 from tests.doubles import Recorder, attribute, expected_call, raises, returns, scripted, substitute, temporary_mapping
-from tests.fixtures import http_response
+from tests.fixture_environment import git_environment
+from tests.fixtures import commit_fixture_tree, configure_fixture_git, fixture_git_text, http_response
 
 
 class TestPublishingConsumer:
@@ -1109,19 +1111,14 @@ class TestPublishingConsumer:
             assert shlex.split(errors.getvalue().splitlines()[-1]) == ["research-repo-tools", *globals_, *recovery_args]
         assert not tag.calls
 
-    def test_tag_cli_checks_reviewed_commit_and_resumes_after_offline_preflight(self, subtests):
-        if os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1":
-            pytest.skip("disposable Git mutations disabled")
+    def test_tag_cli_checks_reviewed_commit_and_resumes_after_offline_preflight(self, subtests, git_mutations_allowed):
         timeout_key = "RRT_REGISTRY_TIMEOUT_SECONDS"
         for cargo in (False, True):
             with subtests.test(cargo=cargo):
                 checkout = self.root / ("cargo" if cargo else "python")
                 checkout.mkdir()
-                environment = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_") and key.upper() != timeout_key}
-                environment.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
-
-                def git(*args: str) -> str:
-                    return run_git_command(list(args), cwd=checkout, env=environment).stdout.strip()
+                environment = {key: value for key, value in git_environment().items() if key.upper() != timeout_key}
+                git = partial(fixture_git_text, checkout, env=environment)
 
                 annotation = "- Authored notes from the reviewed commit. 修訂"
                 (checkout / "CHANGELOG.md").write_bytes(f"# Changelog\n\n## [1.2.3] - 2026-09-01\n\n{annotation}\n".encode())
@@ -1137,12 +1134,9 @@ class TestPublishingConsumer:
                     (checkout / name).write_bytes(content.encode())
                 git("init", "--quiet", "--template=")
                 git("config", "core.hooksPath", ".no-hooks")
-                git("add", ".")
-                git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "candidate")
-                git("config", "user.name", "Fixture")
-                git("config", "user.email", "fixture@example.invalid")
-                git("config", "tag.gpgSign", "false")
-                commit = git("--no-pager", "rev-parse", "HEAD")
+                configure_fixture_git(checkout)
+                commit_fixture_tree(checkout, "candidate")
+                commit = git("rev-parse", "HEAD")
                 retained = self.root / (checkout.name + "-reviewed.json")
                 retained.write_bytes(json.dumps({"tag": "v1.2.3", "commit": commit}).encode())
 
@@ -1157,7 +1151,7 @@ class TestPublishingConsumer:
                 status, _, errors = invoke("a" * 40)
                 assert status == 1, errors
                 assert "differs from the captured commit" in errors
-                assert git("--no-pager", "tag", "--list") == ""
+                assert git("tag", "--list") == ""
 
                 if cargo:
                     package = {"id": "sample", "name": "sample", "version": "1.2.3", "manifest_path": str(checkout / "Cargo.toml"), "source": None}
@@ -1174,7 +1168,7 @@ class TestPublishingConsumer:
                         assert "just release-cargo-fetch" in errors
                         assert "Resume in a POSIX shell" in errors
                         assert f"--commit {commit}" in errors
-                        assert git("--no-pager", "tag", "--list") == ""
+                        assert git("tag", "--list") == ""
                         cargo_command.action = returns(subprocess.CompletedProcess([], 0, json.dumps(graph), ""))
                         status, output, errors = invoke(json.loads(retained.read_bytes())["commit"])
                         assert "--offline" in cargo_command.calls[-1].args[1]
@@ -1183,7 +1177,7 @@ class TestPublishingConsumer:
                     status, _, errors = invoke(commit, timeout_override="901")
                     assert status == 1
                     assert "from 1 to 900" in errors
-                    assert git("--no-pager", "tag", "--list") == ""
+                    assert git("tag", "--list") == ""
                     reviewed = json.loads(retained.read_bytes())
                     launcher = (
                         'import sys; from research_repo_tools.cli import main; sys.stdout.reconfigure(encoding="cp1252", errors="strict"); sys.exit(main())'
@@ -1201,8 +1195,8 @@ class TestPublishingConsumer:
                 assert f"Created local annotated tag v1.2.3 at {commit}" in output
                 display = annotation if cargo else annotation.encode("cp1252", "backslashreplace").decode("cp1252")
                 assert display in output
-                assert git("--no-pager", "rev-parse", "v1.2.3^{commit}") == commit
-                assert annotation in git("--no-pager", "cat-file", "tag", "v1.2.3")
+                assert git("rev-parse", "v1.2.3^{commit}") == commit
+                assert annotation in git("cat-file", "tag", "v1.2.3")
 
     def test_installed_cli_generation_with_real_external_generator(self):
         # Synthetic git-cliff context avoids creating Git objects or refs. Hosted
