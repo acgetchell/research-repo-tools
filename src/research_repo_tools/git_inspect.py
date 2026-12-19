@@ -16,6 +16,23 @@ from research_repo_tools.process import DEFAULT_COMMAND_TIMEOUT_SECONDS, run_git
 __all__ = ["git_diff_paths_bytes", "git_status_bytes"]
 
 _PATHSPEC_ENVIRONMENT = frozenset({"GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"})
+_GIT_REPOSITORY_ENV = frozenset(
+    {
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_DIR",
+        "GIT_GRAFT_FILE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_NAMESPACE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_PREFIX",
+        "GIT_QUARANTINE_PATH",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_SHALLOW_FILE",
+        "GIT_WORK_TREE",
+    }
+)
 _OBJECT_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 
 
@@ -75,12 +92,19 @@ def _resolve_commit(reference: str, read: Callable[[list[str]], bytes]) -> str:
     return object_id(["rev-parse", "--verify", f"{selected}^{{commit}}"])
 
 
+def _local_environment() -> dict[str, str]:
+    """Bind local object and ref lookups to the requested repository."""
+    env = {key: value for key, value in os.environ.items() if key.upper() not in _GIT_REPOSITORY_ENV}
+    env["GIT_NO_LAZY_FETCH"] = "1"
+    return env
+
+
 def _local_tag_exists(root: Path, tag: str) -> bool:
     """Only a confirmed missing ref may bypass prospective tag checks."""
     result = _inspect(
         ["show-ref", "--verify", "--quiet", f"refs/tags/{tag}"],
         cwd=root,
-        env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
+        env=_local_environment(),
         timeout=DEFAULT_COMMAND_TIMEOUT_SECONDS,
         allow_one=True,
     )
@@ -89,9 +113,7 @@ def _local_tag_exists(root: Path, tag: str) -> bool:
 
 def _local_git(root: Path, *args: str, input: bytes = b"") -> bytes:
     """Read local objects without replacements, pathspec expansion or lazy fetches."""
-    return _inspect(
-        ["--no-replace-objects", *args], cwd=root, env={**os.environ, "GIT_NO_LAZY_FETCH": "1"}, timeout=DEFAULT_COMMAND_TIMEOUT_SECONDS, input=input
-    ).stdout
+    return _inspect(["--no-replace-objects", *args], cwd=root, env=_local_environment(), timeout=DEFAULT_COMMAND_TIMEOUT_SECONDS, input=input).stdout
 
 
 def _resolve_local_commit(root: Path, reference: str) -> str:

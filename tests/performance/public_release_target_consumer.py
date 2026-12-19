@@ -977,6 +977,13 @@ with pytest.MonkeyPatch.context() as scope:
         assert not self.journal.exists()
         assert not self.destination.exists()
 
+    def test_batch_rejects_directory_as_journal_before_upload(self):
+        self.journal.mkdir()
+        with pytest.raises(ValueError, match="asset batch requires regular files"):
+            self.stage()
+        assert self.server.calls == []
+        assert self.journal.is_dir() and not self.destination.exists()
+
     def test_batch_rejects_aliased_checkout_outputs_before_effects(self, subtests):
         checkout = self.root / "checkout"
         checkout.mkdir()

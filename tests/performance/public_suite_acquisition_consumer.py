@@ -65,7 +65,7 @@ from research_repo_tools.suite_runs import SuiteRun, SuiteRunMode, comparison_in
 from research_repo_tools.trial_recovery import capture_failed_output, replay_trial
 from research_repo_tools.trial_schedule import AlternatingOrder, RandomizedOrder, SequentialOrder, TrialSchedule, parse_schedule
 from tests.doubles import Recorder, attribute, deny_stat_once, expected_call, raises, returns, scripted, substitute, temporary_mapping
-from tests.fixtures import commit_fixture_tree, fixture_git, fixture_git_text, snapshot
+from tests.fixtures import commit_fixture_tree, fixture_git, fixture_git_text, link_directory, snapshot
 from tests.fixtures.suite_acquisition import HOST, PAIR, git_model, plan, sources
 
 NATIVE_POLICY = SignedSourcePolicy(
@@ -3685,6 +3685,16 @@ class TestCandidatePublication(AcquisitionCase):
             assert json.loads(native_output.read_bytes()) == json.loads(accepted)["native"]
 
         return retain, accepted
+
+    def test_candidate_retention_rejects_linked_output_before_writing(self, subtests):
+        directory = self.root / "retained"
+        retain, _ = self.retention_fixture(subtests, directory)
+        target = self.root / "external"
+        target.mkdir()
+        link_directory(directory, target)
+        with pytest.raises(ValueError, match="regular destinations without links"):
+            retain()
+        assert not tuple(target.iterdir())
 
     def test_candidate_retention_uses_two_fresh_checks_and_preserves_originals_on_failure(self, subtests):
         from research_repo_tools.dependency_provenance import check_release_dependencies

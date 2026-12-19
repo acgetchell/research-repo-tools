@@ -30,7 +30,7 @@ from research_repo_tools.release_pairs import ReleasePair
 from research_repo_tools.selection import argument_batches
 from research_repo_tools.toml_source import string_literal
 from research_repo_tools.validation import run_checks
-from research_repo_tools.worktrees import apply_snapshot, capture_snapshot, temporary_worktree
+from research_repo_tools.worktrees import TreeSnapshot, apply_snapshot, capture_snapshot, temporary_worktree
 from tests.doubles import Recorder, attribute, raises, returns, substitute, temporary_mapping
 from tests.fixtures import commit_fixture_tree, fixture_git, link_directory
 from tests.fixtures import snapshot as file_snapshot
@@ -487,6 +487,16 @@ record="$"
                 assert dict(provenance.context)["fingerprint-schema"] == "research-repo-tools/files/v1"
                 with pytest.raises(ValueError, match="already exists"):
                     measure_checkout(root, config, "v1.0.0", mode="tag")
+
+    def test_worktrees_require_resolved_revisions_before_git(self, tmp_path):
+        with pytest.raises(ValueError, match="full lowercase Git revision"):
+            TreeSnapshot("HEAD", b"", ())
+        with (
+            substitute("research_repo_tools.worktrees.run_git_bytes", raises(AssertionError("Git must not run"))),
+            pytest.raises(ValueError, match="resolved full lowercase commit ID"),
+            temporary_worktree(tmp_path, tmp_path / "checkout", "v1.0.0", allow_git_mutations=True),
+        ):
+            pytest.fail("accepted an unresolved tag")
 
     def test_linked_worktree_destination_fails_before_git(self, subtests) -> None:
         for native in (False, True):

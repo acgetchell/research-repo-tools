@@ -74,6 +74,7 @@ Import these functions from `research_repo_tools.release_tags` when reading
 - `resolve_semver_tag(root: Path, tag: str) -> str` validates the tag, looks up
   exactly `refs/tags/<tag>` in the local repository and peels annotated tags to
   a commit. It returns the full lowercase 40- or 64-digit hexadecimal commit ID.
+  Inherited Git repository selectors such as `GIT_DIR` cannot redirect the lookup.
   Git replacement objects and lazy fetching are disabled.
 
 Both functions raise `ValueError` for invalid tag syntax, including `HEAD`, bare

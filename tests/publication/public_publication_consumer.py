@@ -40,6 +40,7 @@ from tests.doubles import Recorder, attribute, returns, substitute, temporary_ma
 from tests.fixture_environment import git_environment, git_mutations_disabled
 from tests.fixtures import fixture_git, fixture_git_text, snapshot
 from tests.fixtures.publication import DOCUMENT, LAYOUT, MARKERS, comparison, make_fixture
+from tests.fixtures.suite_acquisition import git_model
 
 
 class TestPublicationConsumer:
@@ -102,6 +103,48 @@ class TestPublicationConsumer:
         for patterns, paths in ((iter(()), ("report",)), (("*.md",), iter(()))):
             with subtests.test(patterns=patterns, paths=paths), pytest.raises(ValueError, match="nonempty"):
                 GlobCheck(cast(Any, patterns), cast(Any, paths))
+
+    def test_publication_rejects_unstable_future_tags_and_symbolic_revisions(self):
+        with pytest.raises(ValueError, match="canonical stable"):
+            GitCheck("v1.0.0-rc.1+build.007", ("report",), allow_missing=True)
+        with pytest.raises(ValueError, match="full lowercase commit ID"):
+            GitCheck("v1.0.0", revision="HEAD")
+
+    @pytest.mark.parametrize(("count", "name_length", "size"), [(100, 180, 1), (129, 10, 65536)], ids=["arguments", "payload"])
+    def test_tag_verification_covers_every_batch(self, tmp_path, count, name_length, size):
+        payload = b"x" * size
+        files = {str(index).zfill(name_length): payload for index in range(count)}
+        tag = "v1.0.0"
+        with attribute(git_inspect, "_local_git", Recorder(git_model({tag: files}))) as git:
+            assert verify_tagged_files(tmp_path, tag, files) == "a" * 40
+            batches = [call.args[call.args.index("--") + 1 :] for call in git.calls if call.args[1] == "ls-tree"]
+            assert len(batches) > 1
+            assert [path for batch in batches for path in batch] == list(files)
+            last = next(reversed(files))
+            with pytest.raises(ValueError, match=f"exact publication artifact {last}"):
+                verify_tagged_files(tmp_path, tag, {**files, last: b"y" * size})
+
+    @pytest.mark.parametrize("damage", ["invalid-id", "wrong-kind", "truncated", "trailing"])
+    def test_tag_verification_rejects_malformed_git_data(self, tmp_path, damage):
+        files = {"report.bin": b"data\r\n\xff"}
+        tag = "v1.0.0"
+        read = git_model({tag: files})
+
+        def corrupted(root, *args, input=None):
+            data = read(root, *args, input=input)
+            if args[0] == "ls-tree" and damage == "invalid-id":
+                return data.replace(b" blob ", b" blob z", 1)
+            if args[0] == "cat-file":
+                if damage == "wrong-kind":
+                    return data.replace(b" blob ", b" tree ", 1)
+                if damage == "truncated":
+                    return data[:-1]
+                if damage == "trailing":
+                    return data + b"extra"
+            return data
+
+        with attribute(git_inspect, "_local_git", corrupted), pytest.raises(ValueError, match="tag v1.0.0 does not contain the exact publication artifacts"):
+            verify_tagged_files(tmp_path, tag, files)
 
     def test_rechecking_a_case_insensitive_inventory_detects_new_matches(self, tmp_path):
         root = tmp_path.resolve()
@@ -504,6 +547,9 @@ class TestGitPublicationConsumer:
                 assert verify_tagged_files(root, "v1.1.0", files) == revision
             batches = [call.kwargs["input"].splitlines() for call in calls.calls if "cat-file" in call.args[0]]
             assert len(batches) == 1 and len(set(batches[0])) == len(batches[0]) == 2
+            assert verify_tagged_files(root, "v1.1.0", {}, revision=revision) == revision
+            with pytest.raises(ValueError, match="repository root"):
+                verify_tagged_files(root / "reports", "v1.1.0", {}, revision=revision)
             with pytest.raises(ValueError, match="exact publication artifact"):
                 verify_tagged_files(root, "v1.1.0", {**files, "asset.bin": b"x" * len(payload)})
             with pytest.raises(ValueError, match="regular publication artifact"):

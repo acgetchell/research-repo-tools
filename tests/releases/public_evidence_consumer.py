@@ -1681,6 +1681,16 @@ class TestEvidenceInterfaces:
         assert f"failed to restore {self.output}: rollback denied" in message
         assert "ghp_test_secret" not in message
 
+    def test_linked_companion_output_rejects_the_whole_handoff(self):
+        target = self.root / "external"
+        target.mkdir()
+        linked = self.root / "linked"
+        link_directory(linked, target)
+        with pytest.raises(ValueError, match="regular file without links"):
+            write_release_outputs(self.output, b"verified", additional={linked / "asset": b"payload"})
+        assert not self.output.exists()
+        assert not tuple(target.iterdir())
+
     def test_missing_unwritable_and_failed_output_transactions_preserve_records(self):
         from research_repo_tools.files import _replace_path
 

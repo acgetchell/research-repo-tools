@@ -15,6 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.doubles import Recorder, returns
 from tests.fixtures import deny_scan, load_script
 
 pytest_plugins = ("pytester",)
@@ -388,6 +389,43 @@ def test_changelog_only_runs_one_installed_generation_contract_per_artifact(
     output = capsys.readouterr().out.splitlines()
     for artifact in ("wheel", "sdist"):
         assert f"PASS: installed {artifact} changelog CLI with real git-cliff" in output
+
+
+@pytest.mark.parametrize("disabled", [False, True], ids=["default", "skip-git"])
+def test_sdist_git_calibration_honors_mutation_control(distribution_inventory, install_checker, monkeypatch, disabled):
+    """Stop at the first ordinary suite and observe Git selection without running any commands."""
+    control = "RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS"
+    if disabled:
+        monkeypatch.setenv(control, "1")
+    else:
+        monkeypatch.delenv(control, raising=False)
+    monkeypatch.setattr(install_checker.shutil, "which", lambda program: program)
+    revision = "a" * 40
+    run = Recorder(returns(revision + "\n"))
+    calibrations = []
+
+    class ReachedImports(Exception):
+        pass
+
+    def observe(python, arguments, *, cwd, env):
+        if Path(arguments[0]).name == "public_import_consumer.py":
+            raise ReachedImports(cwd.name)
+        project = tomllib.loads((cwd / "pyproject.toml").read_text(encoding="utf-8"))
+        assert project["tool"]["uv"]["sources"]["research-repo-tools"]["rev"] == env["RRT_TEST_CALIBRATION_COMMIT"] == revision
+        calibrations.append(cwd.parent.name)
+
+    monkeypatch.setattr(install_checker, "run", run)
+    monkeypatch.setattr(install_checker, "run_consumer_suite", observe)
+    with pytest.raises(ExceptionGroup) as stopped:
+        install_checker.check(distribution_inventory)
+    assert all(isinstance(exc, ReachedImports) for exc in stopped.value.exceptions)
+    assert sorted(map(str, stopped.value.exceptions)) == ["sdist", "wheel"]
+    assert calibrations == ([] if disabled else ["sdist"])
+    git = [call for call in run.calls if Path(call.args[0][0]).stem.casefold() == "git"]
+    assert {call.kwargs["cwd"].parent.parent.name for call in git} == set(calibrations)
+    for call in git:
+        assert "commit.gpgsign=false" in call.args[0]
+        assert call.kwargs["env"]["GIT_CONFIG_GLOBAL"] == os.devnull
 
 
 def test_artifact_checks_overlap_with_separate_empty_caches_and_environments(

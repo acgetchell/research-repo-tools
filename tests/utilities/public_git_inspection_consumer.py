@@ -14,12 +14,13 @@ import pytest
 
 from research_repo_tools.git_inspect import git_diff_paths_bytes, git_status_bytes
 from research_repo_tools.measurement import resolve_revision
-from research_repo_tools.publication import verify_tagged_files
+from research_repo_tools.publication import GitCheck, plan_publication, verify_tagged_files
 from research_repo_tools.release_tags import resolve_semver_tag
 from research_repo_tools.source_exports import capture_source
-from tests.doubles import Recorder, raises, returns, substitute
+from tests.doubles import Recorder, raises, returns, substitute, temporary_mapping
 from tests.fixture_environment import git_environment
 from tests.fixtures import fixture_git, fixture_git_text
+from tests.fixtures.publication import DOCUMENT, MARKERS
 
 
 class TestInspectionBoundary:
@@ -166,6 +167,29 @@ class TestGitInspection:
         with pytest.raises(ValueError, match="existing local tag"):
             verify_tagged_files(self.root, "v1.2.5", {"evidence": b"current"})
         assert self.snapshot() == before
+
+    def test_inherited_repository_cannot_redirect_tag_checks(self, tmp_path, subtests):
+        tag = "v1.2.3-rc.1+build.007"
+        (self.root / "README.md").write_bytes(DOCUMENT)
+        (self.root / "evidence").write_bytes(b"retained")
+        self.commit()
+        self.git("tag", tag)
+        self.git("tag", "v1.2.3")
+        expected = fixture_git_text(self.root, "rev-parse", "HEAD")
+        fixture_git(tmp_path, "init")
+        fixture_git(tmp_path, "commit", "--allow-empty", "-m", "unrelated")
+        fixture_git(tmp_path, "tag", tag)
+        unrelated = fixture_git_text(tmp_path, "rev-parse", "HEAD")
+        assert unrelated != expected
+        with temporary_mapping(os.environ, {"GIT_DIR": str(tmp_path / ".git")}):
+            assert fixture_git_text(self.root, "rev-parse", tag, env=os.environ) == unrelated
+            with subtests.test("historical evidence"):
+                assert resolve_semver_tag(self.root, tag) == expected
+            with subtests.test("stable measurement"):
+                assert resolve_revision(self.root, "HEAD") == expected
+            with subtests.test("existing tag cannot bypass publication checks"), pytest.raises(ValueError, match="recorded source revision"):
+                check = GitCheck("v1.2.3", revision=unrelated, allow_missing=True)
+                plan_publication(self.root, "README.md", MARKERS, "verified", inputs={"evidence": b"retained"}, git_checks=(check,))
 
     def test_stale_and_racy_metadata_preserve_index_and_select_content_changes(self, subtests) -> None:
         names = ("clean.txt", "deleted.txt", "partial.txt", "racy.txt", "staged.txt", "unstaged.txt")
