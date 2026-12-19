@@ -818,10 +818,10 @@ class MaintainerWorkflowCase:
                 # Model a separate publication where GitHub reports a mutable
                 # release despite the enabled setting observed before the PATCH.
                 response = {**server.release, "draft": False, "immutable": False}
-                with pytest.MonkeyPatch.context() as state:
-                    state.setattr(server, "release", server.release.copy())
-                    state.setattr(server, "published", 0)
-                    state.setattr(server, "publication_response", response)
+                with pytest.MonkeyPatch.context() as patches:
+                    patches.setattr(server, "release", server.release.copy())
+                    patches.setattr(server, "published", 0)
+                    patches.setattr(server, "publication_response", response)
                     assert "publication outcome unknown" in workflow("publish", TAG, "--approve", status=1)
                     assert server.published == 1
             with temporary_mapping(server.release, {"body": "edited after approval"}):

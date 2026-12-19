@@ -212,6 +212,25 @@ class TestPerformanceConsumer:
         if mutable_report:
             assert report.read_bytes() == b"original"
 
+    @pytest.mark.parametrize("mutable_report", [False, True])
+    def test_interrupted_cleanup_rolls_back_the_entire_immutable_pair(self, tmp_path, mutable_report):
+        data, manifest, report = tmp_path / "data", tmp_path / "manifest", tmp_path / "report"
+        retained = Evidence(b"payload", "consumer/v1", (("current", Provenance("a" * 40)),))
+        if mutable_report:
+            report.write_bytes(b"original")
+        unlink = Path.unlink
+
+        def interrupt(path, *, missing_ok=False):
+            unlink(path, missing_ok=missing_ok)
+            if path.parent == tmp_path and path.suffix == ".tmp" and data.exists() and manifest.exists():
+                raise KeyboardInterrupt("interrupted after both files were published")
+
+        with attribute(Path, "unlink", interrupt), pytest.raises(KeyboardInterrupt, match="after both files"):
+            publish_evidence(retained, data, manifest, reports={report: b"updated"} if mutable_report else None, immutable=(data, manifest))
+        assert set(tmp_path.iterdir()) == ({report} if mutable_report else set())
+        if mutable_report:
+            assert report.read_bytes() == b"original"
+
     def test_provenance_is_explicit_and_missing_is_not_compatible(self) -> None:
         baseline = Provenance("a" * 40, harness_sha256="b" * 64, context=(("cpu", "test CPU"),))
         current = Provenance("c" * 40, harness_sha256="b" * 64, context=(("cpu", "test CPU"),))

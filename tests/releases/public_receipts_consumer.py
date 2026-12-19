@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from research_repo_tools import cli
+from research_repo_tools import cli, config, release_interfaces
 from research_repo_tools.published_event import PublishedEventPolicy, PublishedEventSelection, verify_published_event
 from research_repo_tools.release_assets import serialize_release_target
 from research_repo_tools.release_receipts import DiscoverOriginal, FrozenReceipt, OriginalRun, TagSource, retrieve_draft_receipt
@@ -413,6 +413,10 @@ class TestDraftReceipts:
                 restored = directory / "restored"
                 assert cli.main([*arguments, "--output", str(restored), "--expected", str(output / "selection.json")]) == 0
                 assert {path.name: path.read_bytes() for path in restored.iterdir()} == before
+                with contextlib.chdir(directory):
+                    direct = cli.parser().parse_args([*arguments[2:], "--output", "../handoff", "--expected", str(Path(relative_output) / "selection.json")])
+                    assert release_interfaces.run(direct, config.Config(root=Path("consumer"))) == 0
+                assert {path.name: path.read_bytes() for path in (directory / "handoff").iterdir()} == before
                 assert cli.main([*arguments, "--output", str(output), "--run-id", "102"]) == 1
                 assert cli.main([*arguments, "--output", str(root / "unsafe")]) == 1
                 assert cli.main([*arguments, "--output", str(Path("..") / root.name / "unsafe")]) == 1

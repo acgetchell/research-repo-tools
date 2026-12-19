@@ -11,7 +11,7 @@ import sys
 import tempfile
 import tomllib
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -1127,7 +1127,7 @@ def _retrieve_receipt(args: argparse.Namespace, settings: Config) -> None:
     original_policy = configuration.read_bytes()
     policy = load_receipt_policy(configuration)
     source = TagSource(f"refs/tags/{args.tag}", args.commit)
-    output = args.output if args.output.is_absolute() else settings.root / args.output
+    output = args.output
     if output.is_symlink() or output.is_junction():
         raise ValueError("receipt output must not be a link or junction")
     if Path(os.path.abspath(output)).is_relative_to(settings.root) or _in_checkout(output, settings.root.resolve()):
@@ -1354,6 +1354,8 @@ def run(args: argparse.Namespace, settings: Config) -> int:
     """Apply --root once and preserve recovery diagnostics for direct callers."""
     from research_repo_tools.dependency_progress import DependencyProgress, reporting
 
+    if not settings.root.is_absolute():
+        settings = replace(settings, root=settings.root.resolve())
     options = vars(args).copy()
     for name, value in options.items():
         if isinstance(value, Path):

@@ -268,14 +268,20 @@ def _staged_new_file(path: Path, payload: bytes) -> Generator[Callable[[], None]
     if _entry_stat(path) is not None:
         raise FileExistsError(f"output already exists: {path}")
     staged = _stage_bytes(path, payload, preserve_mode=False)
+    cleanup_pending = True
     try:
         identity = staged.stat()
 
         def publish() -> None:
+            nonlocal cleanup_pending
             if os.name == "nt":
                 os.rename(staged, path)  # Windows rename fails if the destination exists.
             else:
                 os.link(staged, path)
+            # Finish cleanup while every creation can still roll back and
+            # before a caller commits any accompanying replacements.
+            _cleanup_temporary_paths((staged,))
+            cleanup_pending = False
 
         try:
             yield publish
@@ -293,7 +299,8 @@ def _staged_new_file(path: Path, payload: bytes) -> Generator[Callable[[], None]
                         _raise_incomplete_rollback(error, errors, [(path, None)], preserved)
             raise
     finally:
-        _cleanup_temporary_paths((staged,))
+        if cleanup_pending:
+            _cleanup_temporary_paths((staged,))
 
 
 @contextmanager
@@ -310,8 +317,14 @@ def _staged_new_files(writes: Mapping[Path, bytes], *, verify: Callable[[], None
             def publish() -> None:
                 if verify is not None:
                     verify()
-                for create in publishers:
-                    create()
+                try:
+                    for create in publishers:
+                        create()
+                except BaseException as error:
+                    # Unwind creations before the caller cleans up its staged
+                    # replacements. The outer exit then has no callbacks left.
+                    stack.__exit__(type(error), error, error.__traceback__)
+                    raise
 
             yield publish
     except BaseException:
