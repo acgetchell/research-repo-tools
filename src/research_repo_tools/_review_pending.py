@@ -13,7 +13,7 @@ from pathlib import Path
 
 from research_repo_tools._review_identity import ReviewIdentity
 from research_repo_tools.evidence import _digest, _unique_object, deterministic_json, sha256
-from research_repo_tools.files import _staged_new_file
+from research_repo_tools.files import _publish_new_file
 from research_repo_tools.path_identity import RegularFile, observe_paths
 from research_repo_tools.review_protocol import ConsentRequired, ReviewApproval, ReviewQuote
 
@@ -62,8 +62,8 @@ def destination(path: Path | None, worktree: Path) -> Path:
 
 
 def _create(path: Path, payload: bytes) -> None:
-    with _staged_new_file(path, payload) as publish:
-        publish()
+    path.parent.stat()  # The validated pending directory must still exist.
+    _publish_new_file(path, payload)
 
 
 def save(path: Path, *, root: Path, base: str | None, observed: ReviewIdentity, quote: ReviewQuote) -> ConsentRequired:

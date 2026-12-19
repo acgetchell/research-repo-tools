@@ -270,49 +270,13 @@ def _transaction_temporary_paths(staged_writes: Sequence[_StagedWrite]) -> list[
     return [path for item in staged_writes for path in (item.staged, item.backup) if path is not None]
 
 
-@contextmanager
-def _staged_new_file(path: Path, payload: bytes) -> Generator[Callable[[], None]]:
-    """Exclusively create the target and roll it back on failure.
-
-    Creators may compete for an absent target. Once published, the entry must
-    remain under the winning caller's control until the transaction exits.
-    """
+def _stage_creation(path: Path, payload: bytes, cleanup: ExitStack) -> Path:
+    """Stage an exclusive creation. Its temporary path is the stack's only responsibility."""
     if _entry_stat(path) is not None:
         raise FileExistsError(f"output already exists: {path}")
     staged = _stage_bytes(path, payload, preserve_mode=False)
-    cleanup_pending = True
-    try:
-        identity = staged.stat()
-
-        def publish() -> None:
-            nonlocal cleanup_pending
-            if os.name == "nt":
-                os.rename(staged, path)  # Windows rename fails if the destination exists.
-            else:
-                os.link(staged, path)
-            # Finish cleanup while every creation can still roll back and
-            # before a caller commits any accompanying replacements.
-            _cleanup_temporary_paths((staged,))
-            cleanup_pending = False
-
-        try:
-            yield publish
-        except BaseException as error:
-            # A signal can arrive after link/rename succeeds. Distinguish our
-            # publication from a competing creator that claimed the path first.
-            try:
-                current = _entry_stat(path)
-            except OSError as recovery:
-                raise BaseExceptionGroup("Could not check newly published file during rollback", [error, RecoveryError(path, None, recovery)]) from None
-            else:
-                if current is not None and os.path.samestat(identity, current):
-                    errors, preserved = _restore_backups([(path, None)])
-                    if errors:
-                        _raise_incomplete_rollback(error, errors, [(path, None)], preserved)
-            raise
-    finally:
-        if cleanup_pending:
-            _cleanup_temporary_paths((staged,))
+    cleanup.callback(_cleanup_temporary_paths, (staged,))
+    return staged
 
 
 def _publish_new_file(path: Path, payload: bytes, *, verify: Callable[[], None] | None = None) -> None:
@@ -544,6 +508,7 @@ def _publish(
         raise ValueError("Expected publication snapshots must cover every replacement target")
 
     staged_writes, created_directories = _stage_writes(writes)
+    identities: dict[Path, os.stat_result] = {}
     attempted = 0
 
     try:
@@ -552,25 +517,35 @@ def _publish(
         for target, (_path, original) in zip(guard_targets, guards, strict=True):
             if target.read_bytes() != original:
                 raise ValueError(f"file changed before publication: {target}; refusing to overwrite it")
-        # Keep exclusive creations reversible through the last replacement.
-        # Commit both groups before discarding any original backups.
-        with ExitStack() as stack:
-            publishers = []
+        # Keep ownership records until all staging cleanup has finished.
+        # An interrupted stack exit must still roll back the whole batch.
+        with ExitStack() as cleanup:
+            pending = {}
             for path, payload in (creations or {}).items():
                 created_directories.extend(_ensure_parent_directory(path.parent))
-                publishers.append(stack.enter_context(_staged_new_file(path, payload)))
+                pending[path] = _stage_creation(path, payload, cleanup)
             if verify is not None:
                 verify()
-            for publish in publishers:
-                publish()
+            for path, staged in pending.items():
+                # A signal may arrive after a successful link or rename.
+                identities[path] = staged.stat()
+                if os.name == "nt":
+                    os.rename(staged, path)  # Windows rename fails if the destination exists.
+                else:
+                    os.link(staged, path)
             for attempted, item in enumerate(staged_writes, 1):
                 _replace_path(item.staged, item.target)
     except BaseException as publication_error:
         # Only the last attempted rename can have an uncertain outcome. An
         # interrupt may arrive after it consumed the staging file.
         backups = [(item.target, item.backup) for item in staged_writes[:attempted]]
+        # _restore_backups unwinds in reverse order, removing our creations first.
+        backups.extend((path, None) for path in identities)
 
         def committed(target: Path) -> bool:
+            if target in identities:
+                current = _entry_stat(target)
+                return current is not None and os.path.samestat(identities[target], current)
             last = staged_writes[attempted - 1]
             return target != last.target or _entry_stat(last.staged) is None
 

@@ -12,6 +12,7 @@ import tarfile
 import tempfile
 import urllib.error
 import zipfile
+from contextlib import ExitStack
 from dataclasses import replace
 from email.message import Message
 from pathlib import Path
@@ -230,6 +231,30 @@ class TestPerformanceConsumer:
         assert set(tmp_path.iterdir()) == ({report} if mutable_report else set())
         if mutable_report:
             assert report.read_bytes() == b"original"
+
+    @pytest.mark.parametrize("competing_writer", [False, True])
+    def test_interrupt_at_staging_exit_rolls_back_only_owned_evidence(self, tmp_path, competing_writer):
+        data, manifest, report = tmp_path / "data", tmp_path / "manifest", tmp_path / "report"
+        retained = Evidence(b"payload", "consumer/v1", (("current", Provenance("a" * 40)),))
+        report.write_bytes(b"original")
+        finish = ExitStack.__exit__
+
+        def interrupt(stack, *exc):
+            result = finish(stack, *exc)
+            if report.read_bytes() == b"updated" and data.exists() and manifest.exists():
+                if competing_writer:
+                    other = tmp_path / "other"
+                    other.write_bytes(b"other writer")
+                    other.replace(manifest)
+                raise KeyboardInterrupt("leaving staging")
+            return result
+
+        with attribute(ExitStack, "__exit__", interrupt), pytest.raises(KeyboardInterrupt, match="leaving staging"):
+            publish_evidence(retained, data, manifest, reports={report: b"updated"}, immutable=(data, manifest))
+        assert report.read_bytes() == b"original"
+        assert set(tmp_path.iterdir()) == ({manifest, report} if competing_writer else {report})
+        if competing_writer:
+            assert manifest.read_bytes() == b"other writer"
 
     def test_interrupt_after_report_backup_removal_preserves_the_complete_publication(self, tmp_path):
         data, manifest, report = tmp_path / "data", tmp_path / "manifest", tmp_path / "report"
