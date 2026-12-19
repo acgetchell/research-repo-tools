@@ -4,7 +4,6 @@ import asyncio
 import atexit
 import hashlib
 import json
-import math
 import os
 import re
 import sys
@@ -20,7 +19,7 @@ from pathlib import Path
 from threading import Event
 from typing import Any, Literal
 
-from research_repo_tools import files, toolchain, toolchain_config
+from research_repo_tools import _strict_json, files, toolchain, toolchain_config
 from research_repo_tools._diagnostics import workflow_diagnostic
 from research_repo_tools._venv_config import environment_python
 from research_repo_tools.config import Config, notebook_output_policy
@@ -71,26 +70,6 @@ class NotebookExecution:
         return 0 if self.report["status"] == "passed" else 1
 
 
-def _object(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("duplicate JSON key")
-        result[key] = value
-    return result
-
-
-def _constant(_value: str):
-    raise ValueError("non-finite JSON number")
-
-
-def _finite_float(value: str) -> float:
-    result = float(value)
-    if not math.isfinite(result):
-        _constant(value)
-    return result
-
-
 def _check_unicode(raw: object) -> None:
     pending = [raw]
     while pending:
@@ -109,7 +88,7 @@ def read_raw(path: Path) -> tuple[bytes, dict[str, Any]]:
     """Read unambiguous JSON without conversion, normalization, or ID generation."""
     original = path.read_bytes()
     try:
-        raw = json.loads(original.decode("utf-8"), object_pairs_hook=_object, parse_constant=_constant, parse_float=_finite_float)
+        raw = _strict_json.loads(original.decode("utf-8"))
         _check_unicode(raw)
         if not isinstance(raw, dict) or type(raw.get("nbformat")) is not int or raw["nbformat"] != 4:
             raise ValueError("expected nbformat 4")

@@ -4,17 +4,19 @@ import html
 import os
 import posixpath
 import re
+import subprocess
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import cast
 from urllib.parse import quote
 
+from research_repo_tools import git_inspect
 from research_repo_tools.criterion import Comparison, ComparisonSet, Unit, _format_estimate, _markdown_text, _unit
 from research_repo_tools.evidence import _string, _string_pairs, sha256
 from research_repo_tools.files import _glob_paths, _read_if_present, _text_diff, _validate_distinct_paths, replace_many
-from research_repo_tools.process import run_git_bytes
+from research_repo_tools.git_inspect import _OBJECT_ID, _local_tag_exists, _resolve_local_commit
 from research_repo_tools.release_policy import FixedValue, ReleaseRule, _relative_path, relative_path
+from research_repo_tools.release_tags import STABLE_TAG
 
 __all__ = [
     "GitCheck",
@@ -283,16 +285,33 @@ class GitCheck:
         _string(self.tag, "publication tag")
         if type(self.allow_missing) is not bool:
             raise ValueError("allow_missing must be a boolean")
-        if self.allow_missing and re.fullmatch(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", self.tag) is None:
+        if self.allow_missing and STABLE_TAG.fullmatch(self.tag) is None:
             raise ValueError("future publication tags must use canonical stable vX.Y.Z syntax")
         if isinstance(self.paths, (str, bytes)):
             raise ValueError("Git check paths must be a sequence of file names")
         paths = tuple(_publication_name(path) for path in self.paths)
         if len(set(paths)) != len(paths) or (not paths and self.revision is None):
             raise ValueError("Git check requires unique paths or a source revision")
-        if self.revision is not None and re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", self.revision) is None:
+        if self.revision is not None and _OBJECT_ID.fullmatch(self.revision) is None:
             raise ValueError("Git check revision must be a full lowercase commit ID")
         object.__setattr__(self, "paths", paths)
+
+
+def _artifact_batches(files: Mapping[str, bytes]) -> Iterable[list[str]]:
+    """Bound both Windows command length and retained blob bytes, allowing a large file alone."""
+    paths = []
+    arguments = payload = 0
+    for path, data in files.items():
+        length = len(os.fsencode(path)) + 3  # include quotes and separator
+        if paths and (arguments + length > 16_384 or payload + len(data) > 8 * 1024 * 1024):
+            yield paths
+            paths = []
+            arguments = payload = 0
+        paths.append(path)
+        arguments += length
+        payload += len(data)
+    if paths:
+        yield paths
 
 
 def verify_tagged_files(root: Path, tag: str, files: Mapping[str, bytes], *, revision: str | None = None) -> str:
@@ -307,30 +326,41 @@ def verify_tagged_files(root: Path, tag: str, files: Mapping[str, bytes], *, rev
         if not isinstance(data, bytes):
             raise TypeError("tagged publication contents must be bytes")
 
-    def git(args: list[str], *, check: bool = True):
-        return run_git_bytes(["--no-pager", "--no-replace-objects", *args], cwd=root, check=check)
-
-    prefix = git(["rev-parse", "--show-prefix"]).stdout.strip()
-    if prefix:
+    if git_inspect._local_git(root, "rev-parse", "--show-prefix").strip():
         raise ValueError("tag verification requires the Git repository root")
     reference = f"refs/tags/{check.tag}"
-    valid = git(["check-ref-format", reference], check=False)
-    if valid.returncode:
-        raise ValueError(f"invalid publication tag: {tag}")
-    resolved = git(["rev-parse", "--verify", f"{reference}^{{commit}}"], check=False)
-    if resolved.returncode:
-        raise ValueError(f"publication requires the existing local tag {tag}")
-    commit = resolved.stdout.decode("ascii").strip()
+    try:
+        git_inspect._local_git(root, "check-ref-format", reference)
+    except subprocess.CalledProcessError:
+        raise ValueError(f"invalid publication tag: {tag}") from None
+    try:
+        commit = _resolve_local_commit(root, reference)
+    except subprocess.CalledProcessError as error:
+        raise ValueError(f"publication requires the existing local tag {tag}") from error
     if revision is not None and revision != commit:
         raise ValueError(f"tag {tag} does not identify the recorded source revision {revision}")
-    for path, expected in files.items():
-        entry = git(["ls-tree", "-z", commit, "--", f":(literal){path}"])
-        if not entry.stdout.startswith((b"100644 blob ", b"100755 blob ")):
-            raise ValueError(f"tag {tag} does not contain a regular publication artifact {path}")
-        blob = git(["cat-file", "blob", f"{commit}:{path}"], check=False)
-        if blob.returncode or blob.stdout != expected:
-            raise ValueError(f"tag {tag} does not contain the exact publication artifact {path}")
-    return cast(str, commit)
+    for paths in _artifact_batches(files):
+        listing = git_inspect._local_git(root, "ls-tree", "-z", "--long", commit, "--", *paths)
+        entries = {}
+        for row in listing.split(b"\0"):
+            if row:
+                header, path_bytes = row.split(b"\t", 1)
+                mode, kind, oid, size = header.split()
+                if mode in (b"100644", b"100755") and kind == b"blob":
+                    entries[os.fsdecode(path_bytes)] = (oid, int(size))
+        for path in paths:
+            if path not in entries:
+                raise ValueError(f"tag {tag} does not contain a regular publication artifact {path}")
+            if entries[path][1] != len(files[path]):
+                raise ValueError(f"tag {tag} does not contain the exact publication artifact {path}")
+        try:
+            blobs = git_inspect._read_blobs(root, (entries[name][0] for name in paths), git_inspect._local_git)
+        except (ValueError, subprocess.CalledProcessError) as error:
+            raise ValueError(f"tag {tag} does not contain the exact publication artifacts") from error
+        for path in paths:
+            if blobs[entries[path][0]] != files[path]:
+                raise ValueError(f"tag {tag} does not contain the exact publication artifact {path}")
+    return commit
 
 
 @dataclass(frozen=True, slots=True)
@@ -518,11 +548,8 @@ def _verify_plan(plan: PublicationPlan) -> None:
         missing = set(check.paths) - available.keys()
         if missing:
             raise ValueError(f"Git publication checks select unknown files: {sorted(missing)}")
-        if check.allow_missing:
-            state = run_git_bytes(["--no-pager", "show-ref", "--verify", "--quiet", f"refs/tags/{check.tag}"], cwd=plan.root, check=False)
-            if state.returncode == 1:
-                continue
-            state.check_returncode()
+        if check.allow_missing and not _local_tag_exists(plan.root, check.tag):
+            continue
         verify_tagged_files(plan.root, check.tag, {name: available[name] for name in check.paths}, revision=check.revision)
 
 

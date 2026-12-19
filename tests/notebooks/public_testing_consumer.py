@@ -4,7 +4,6 @@ import asyncio
 import hashlib
 import json
 import os
-import subprocess
 import sys
 import tempfile
 import threading
@@ -19,7 +18,7 @@ import pytest
 from research_repo_tools.notebook_testing import isolated_project
 from research_repo_tools.process import run_command
 from tests.doubles import attribute, substitute, temporary_mapping
-from tests.fixtures import directory_alias
+from tests.fixtures import directory_alias, link_directory
 
 
 def async_failure(error):
@@ -438,12 +437,7 @@ class TestNotebookProject:
         sentinel.write_bytes(b"untouched\r\n")
 
         def link(path):
-            if os.name == "nt":
-                subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(path), str(external)], check=True, capture_output=True, timeout=30)
-                assert path.is_junction()
-            else:
-                path.symlink_to(external, target_is_directory=True)
-                assert path.is_symlink()
+            link_directory(path, external)
             assert path.resolve() == external
 
         link(self.source / "linked")

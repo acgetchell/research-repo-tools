@@ -20,7 +20,7 @@ import yaml
 from research_repo_tools import config, security, semgrep, semgrep_tool
 from research_repo_tools.evidence import _load_json, _object, deterministic_json
 from research_repo_tools.files import _directory_target, _path_keys, publish_directory, replace_many
-from research_repo_tools.sarif import _metadata_references, _objects, _reindex_reference, _rule_id, _rule_relationships, _run
+from research_repo_tools.sarif import _metadata_references, _objects, _reindex_result, _rule_id, _rule_relationships, _run
 from research_repo_tools.scanner_output import FindingOutput, _check_report_paths
 from research_repo_tools.security import security_inventory
 from research_repo_tools.selection import argument_batches
@@ -366,11 +366,7 @@ def _aggregate_sarif(documents: list[dict[str, Any]], category: str) -> dict[str
                         raise ValueError("invalid SARIF parent artifact index")
                     artifact["parentIndex"] = parent + len(all_artifacts)
             for result in results:
-                _reindex_reference(result, indices, "ruleIndex")
-                if "rule" in result:
-                    reference = _object(result["rule"], "result.rule")
-                    _reindex_reference(reference, indices, "index")
-                    result["rule"] = reference
+                _reindex_result(result, indices)
                 old = _invocation_index(result, len(invocations))
                 # SARIF uses -1 for an unknown invocation; only offset known ones.
                 if old >= 0:

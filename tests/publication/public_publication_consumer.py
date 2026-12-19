@@ -8,15 +8,18 @@ import sys
 import tempfile
 import xml.etree.ElementTree as ET
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
 
 from research_repo_tools import files as publication_files
+from research_repo_tools import git_inspect
 from research_repo_tools.cli import main
 from research_repo_tools.evidence import Evidence, fingerprint_files, load_evidence, publish_evidence
 from research_repo_tools.postprocess_changelog import MarkdownFormatError
+from research_repo_tools.process import run_git_bytes
 from research_repo_tools.publication import (
     GitCheck,
     GlobCheck,
@@ -33,23 +36,10 @@ from research_repo_tools.publication import (
 from research_repo_tools.publication_config import load_publication
 from research_repo_tools.release_policy import FixedValue
 from research_repo_tools.releases import ReleaseRule
-from tests.doubles import attribute, returns, substitute, temporary_mapping
-from tests.fixture_environment import git_environment
-from tests.fixtures import snapshot
+from tests.doubles import Recorder, attribute, returns, substitute, temporary_mapping
+from tests.fixture_environment import git_environment, git_mutations_disabled
+from tests.fixtures import fixture_git, fixture_git_text, snapshot
 from tests.fixtures.publication import DOCUMENT, LAYOUT, MARKERS, comparison, make_fixture
-
-
-def fixture_git(root: Path, *args: str, input: bytes | None = None) -> bytes:
-    """Run isolated fixture Git without commit or tag signing preferences."""
-    return subprocess.run(
-        ["git", "--no-pager", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", *args],
-        input=input,
-        cwd=root,
-        env=git_environment(),
-        check=True,
-        capture_output=True,
-        timeout=30,
-    ).stdout.strip()
 
 
 class TestPublicationConsumer:
@@ -337,7 +327,7 @@ class TestPublicationConsumer:
                         + current.replace("c" * 64, harness_digest, 1)
                     )
                     (root / "publication.toml").write_text(config, encoding="utf-8", newline="\n")
-                    with substitute("research_repo_tools.publication.run_git_bytes", returns(subprocess.CompletedProcess([], 1, b"", b""))):
+                    with substitute("research_repo_tools.publication._local_tag_exists", returns(False)):
                         plan = load_publication(root, "publication.toml")
                         measured, added = root / directory / "measured.rs", root / directory / "added.rs"
                         if mutation == "add":
@@ -370,9 +360,9 @@ class TestPublicationConsumer:
         with tempfile.TemporaryDirectory() as temporary, temporary_mapping(os.environ, {**git_environment(), **inherited}, clear=True):
             root = Path(temporary)
             for key in ("commit.gpgsign", "tag.gpgsign"):
-                original = subprocess.run(["git", "--no-pager", "config", "--get", key], cwd=root, check=True, capture_output=True, timeout=30)
+                original = run_git_bytes(["--no-pager", "config", "--get", key], cwd=root)
                 assert original.stdout.strip() == b"true"
-                assert fixture_git(root, "config", "--get", key) == b"false"
+                assert fixture_git(root, "config", "--get", key).strip() == b"false"
 
     def test_preview_preserves_utf8_and_newlines_on_stdout(self, subtests) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -489,30 +479,35 @@ class TestPublicationConsumer:
             assert (root / "README.md").read_bytes() == before
 
 
-@pytest.mark.skipif(
-    os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", reason="Git mutations disabled by RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS=1"
-)
+@pytest.mark.skipif(git_mutations_disabled(), reason="Git mutations disabled by RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS=1")
+@pytest.mark.usefixtures("git_mutations_allowed")
 class TestGitPublicationConsumer:
-    def test_git_verifies_stored_bytes_without_filters_or_text_conversion(self, resources) -> None:
-        resources.enter_context(temporary_mapping(os.environ, git_environment(), clear=True))
+    def test_git_verifies_stored_bytes_without_filters_or_text_conversion(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
 
-            def git(*args, input=None):
-                return fixture_git(root, *args, input=input)
+            git = partial(fixture_git, root)
 
             # Mutating Git is confined to a disposable fixture, never a checkout.
             git("init", "--quiet")
-            git("config", "user.name", "Publication fixture")
-            git("config", "user.email", "fixture@example.test")
-            git("config", "core.autocrlf", "false")
             payload = b"\xff\x00\r\nexact retained bytes\r\n"
-            (root / "asset.bin").write_bytes(payload)
             (root / "README.md").write_bytes(DOCUMENT)
-            git("add", "asset.bin", "README.md")
+            (root / "reports").mkdir()
+            files = {"reports/[a].bin": payload, "asset.bin": payload, "reports/a.bin": b"other"}
+            for name, data in files.items():
+                (root / name).write_bytes(data)
+            git("add", "asset.bin", "README.md", "reports")
             git("commit", "--quiet", "-m", "fixture")
             git("tag", "v1.1.0")
-            revision = git("rev-parse", "HEAD").decode("ascii")
+            revision = fixture_git_text(root, "rev-parse", "HEAD")
+            with attribute(git_inspect, "run_git_bytes", Recorder(git_inspect.run_git_bytes)) as calls:
+                assert verify_tagged_files(root, "v1.1.0", files) == revision
+            batches = [call.kwargs["input"].splitlines() for call in calls.calls if "cat-file" in call.args[0]]
+            assert len(batches) == 1 and len(set(batches[0])) == len(batches[0]) == 2
+            with pytest.raises(ValueError, match="exact publication artifact"):
+                verify_tagged_files(root, "v1.1.0", {**files, "asset.bin": b"x" * len(payload)})
+            with pytest.raises(ValueError, match="regular publication artifact"):
+                verify_tagged_files(root, "v1.1.0", {**files, "missing": b""})
             # A clean filter must not be applied while verifying stored objects.
             (root / ".gitattributes").write_bytes(b"asset.bin text eol=lf\n")
             assert verify_tagged_files(root, "v1.1.0", {"asset.bin": payload}, revision=revision) == revision
@@ -525,7 +520,7 @@ class TestGitPublicationConsumer:
             with pytest.raises(ValueError, match="invalid publication tag"):
                 verify_tagged_files(root, "v1.1.0~1", {"asset.bin": payload})
             # Model a stored symlink without requiring native symlink privileges.
-            link_blob = git("hash-object", "-w", "--stdin", input=b"asset.bin").decode("ascii")
+            link_blob = git("hash-object", "-w", "--stdin", input=b"asset.bin").decode("ascii").strip()
             git("update-index", "--add", "--cacheinfo", f"120000,{link_blob},link.bin")
             git("commit", "--quiet", "-m", "link fixture")
             git("tag", "v1.2.0")
@@ -534,7 +529,7 @@ class TestGitPublicationConsumer:
             (root / "asset.bin").write_bytes(b"substitute content\n")
             git("add", "asset.bin")
             git("commit", "--quiet", "-m", "substitute object fixture")
-            substitute_id = git("rev-parse", "HEAD").decode("ascii")
+            substitute_id = fixture_git_text(root, "rev-parse", "HEAD")
             git("replace", revision, substitute_id)
             assert verify_tagged_files(root, "v1.1.0", {"asset.bin": payload}, revision=revision) == revision
             with pytest.raises(ValueError, match="exact publication artifact"):
@@ -548,21 +543,16 @@ class TestGitPublicationConsumer:
                 publish_publication(plan)
             assert (root / "README.md").read_bytes() == DOCUMENT
 
-    def test_tagged_links_require_the_generated_artifacts_at_the_tag(self, resources) -> None:
-        resources.enter_context(temporary_mapping(os.environ, git_environment(), clear=True))
+    def test_tagged_links_require_the_generated_artifacts_at_the_tag(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             configuration = make_fixture(root)
             local = load_publication(root, "publication.toml")
             publish_publication(local)
 
-            def git(*args):
-                return fixture_git(root, *args)
+            git = partial(fixture_git, root)
 
             git("init", "--quiet")
-            git("config", "user.name", "Publication fixture")
-            git("config", "user.email", "fixture@example.test")
-            git("config", "core.autocrlf", "false")
             git("add", "Cargo.toml", "report.md", "evidence.json", "manifest.json", "figures/timing.svg")
             git("commit", "--quiet", "-m", "retained artifacts")
             tagged_config = 'repository = "example/project"\n' + configuration

@@ -8,7 +8,6 @@ repeated capture detects ordinary races, not adversarial change-and-restore.
 import hashlib
 import json
 import os
-import re
 import shutil
 import stat
 from collections.abc import Generator
@@ -18,8 +17,10 @@ from pathlib import Path
 from typing import Literal, Self
 
 from research_repo_tools.files import _validate_distinct_paths, portable_spelling
+from research_repo_tools.git_inspect import _OBJECT_ID, _read_blobs, _resolve_commit
 from research_repo_tools.process import run_git_bytes
 from research_repo_tools.publication import _path, _publication_name
+from research_repo_tools.release_tags import STABLE_TAG
 from research_repo_tools.selection import select_files
 
 __all__ = ["CapturedSource", "capture_source", "export_source"]
@@ -43,16 +44,11 @@ def _git(root: Path, *args: str, input: bytes | None = None) -> bytes:
 
 
 def _resolve(root: Path, reference: str) -> str:
-    if reference == "HEAD" or re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", reference):
-        selected = reference
-    elif re.fullmatch(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", reference):
-        selected = f"refs/tags/{reference}"
-    else:
+    if STABLE_TAG.fullmatch(reference):
+        reference = f"refs/tags/{reference}"
+    elif reference != "HEAD" and not _OBJECT_ID.fullmatch(reference):
         raise ValueError("source reference requires HEAD, a full commit ID, or a canonical stable tag")
-    result = _git(root, "rev-parse", "--verify", f"{selected}^{{commit}}").decode("ascii").strip()
-    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", result):
-        raise ValueError("invalid resolved source commit")
-    return result
+    return _resolve_commit(reference, lambda args: _git(root, *args))
 
 
 def _names(root: Path | None, names: tuple[str, ...]) -> None:
@@ -112,25 +108,7 @@ def _committed(root: Path, revision: str) -> tuple[tuple[str, bytes, int], ...]:
         entries.append((os.fsdecode(name), mode, oid))
     # Validate before asking for object bytes or creating any destination.
     _names(root, tuple(name for name, _, _ in entries))
-    objects = tuple(dict.fromkeys(oid for _, _, oid in entries))
-    payload = _git(root, "cat-file", "--batch", input=b"".join(oid + b"\n" for oid in objects)) if objects else b""
-    blobs = {}
-    offset = 0
-    for oid in objects:
-        end = payload.index(b"\n", offset)
-        actual, kind, size = payload[offset:end].split(b" ")
-        length = int(size)
-        start = end + 1
-        data = payload[start : start + length]
-        if actual != oid or kind != b"blob" or length < 0 or len(data) != length or payload[start + length : start + length + 1] != b"\n":
-            raise ValueError("invalid Git blob batch response")
-        digest = hashlib.new("sha1" if len(oid) == 40 else "sha256", b"blob " + str(length).encode("ascii") + b"\0" + data).hexdigest()
-        if digest.encode("ascii") != oid:
-            raise ValueError("source blob identity differs from resolved tree")
-        blobs[oid] = data
-        offset = start + length + 1
-    if offset != len(payload):
-        raise ValueError("unexpected Git blob batch data")
+    blobs = _read_blobs(root, (oid for _, _, oid in entries), _git)
     return tuple(sorted((name, blobs[oid], 0o755 if mode == b"100755" else 0o644) for name, mode, oid in entries))
 
 

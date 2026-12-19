@@ -14,7 +14,7 @@ import pytest
 from research_repo_tools import cli, config, tool_pins, toolchain, toolchain_clean, toolchain_config, uv_update
 from research_repo_tools.toml_source import string_literal
 from tests.doubles import attribute, returns, temporary_mapping
-from tests.fixtures import directory_alias
+from tests.fixtures import directory_alias, link_directory
 
 
 class TestOwnersConsumer:
@@ -83,12 +83,7 @@ class TestOwnersConsumer:
             configuration.write_bytes(f"home = {home_alias}\r\nexecutable = {home_alias / 'interpreter'}\r\n".encode())
             before = configuration.read_bytes()
             link = linked.parent / "unrecognized-user-alias"
-            if os.name == "nt":
-                subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(linked_alias)], check=True, capture_output=True, timeout=30)
-                assert link.is_junction()
-            else:
-                link.symlink_to(linked_alias, target_is_directory=True)
-                assert link.is_symlink()
+            link_directory(link, linked_alias)
             assert link.resolve().samefile(linked)
             plan = toolchain_clean.plan_clean(settings)
             assert [removal.path for removal in plan.removals] == [obsolete]

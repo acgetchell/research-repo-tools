@@ -23,6 +23,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 # The checker also runs before this package or its runtime dependencies are installed.
+fixture_environment = runpy.run_path(str(ROOT / "tests/fixture_environment.py"))
 _toml = runpy.run_path(str(ROOT / "src/research_repo_tools/_toml_strings.py"))
 string_literal = _toml["string_literal"]
 string_array = _toml["string_array"]
@@ -388,13 +389,14 @@ def check_git_calibration(consumer: Path, sdist: Path, suite: Path, uv: str, pyt
     with tarfile.open(sdist) as archive:
         archive.extractall(supplier, filter="data")
     (source,) = supplier.iterdir()
-    for args in (
-        ["init", "--quiet", "--template="],
-        ["-c", "core.autocrlf=false", "add", "."],
-        ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "calibration fixture"],
-    ):
-        run(["git", *args], cwd=source, env=env)
-    commit = run(["git", "--no-pager", "rev-parse", "HEAD"], cwd=source, env=env).strip()
+
+    def git(*args: str) -> str:
+        return run(["git", *fixture_environment["fixture_git_arguments"](*args)], cwd=source, env=env).strip()
+
+    git("init", "--quiet")
+    git("add", ".")
+    git("commit", "--quiet", "-m", "calibration fixture")
+    commit = git("rev-parse", "HEAD")
     project = consumer / "Git pinned study"
     project.mkdir()
     url = "https://github.com/example/calibration-fixture.git"
@@ -506,11 +508,11 @@ def check(dist: Path, *, changelog_only: bool = False) -> None:
         "UV_WORKING_DIR",
         "UV_WORKING_DIRECTORY",
     }
-    fixture_environment = runpy.run_path(str(ROOT / "tests/fixture_environment.py"))
     env = {key: value for key, value in fixture_environment["git_environment"]().items() if key not in external_locations}
     env.update(PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1", PYTHONIOENCODING="utf-8", PYTHONNOUSERSITE="1")
     env["RUSTUP_TOOLCHAIN"] = fixture_environment["rust_channel"]()
-    if env.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1":
+    skip_git = fixture_environment["git_mutations_disabled"]()
+    if skip_git:
         print("Git-mutating consumer tests are skipped by RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS=1 (wheel and sdist).")
     with tempfile.TemporaryDirectory(prefix="research-repo-tools-installed-") as directory:
         temporary = Path(directory)
@@ -559,7 +561,7 @@ def check(dist: Path, *, changelog_only: bool = False) -> None:
                 exercise("releases/public_publishing_consumer.py", "TestPublishingConsumer::test_installed_cli_generation_with_real_external_generator")
                 print(f"PASS: installed {name} changelog CLI with real git-cliff")
                 return
-            if artifact == sdist and env.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") != "1":
+            if artifact == sdist and not skip_git:
                 check_git_calibration(consumer, sdist, copy_suite("performance/public_calibration_consumer.py"), uv, python, env, version, pytest_requirement)
             exercise("validation/public_import_consumer.py")
             notebook_suite = "notebooks/public_notebook_consumer.py"

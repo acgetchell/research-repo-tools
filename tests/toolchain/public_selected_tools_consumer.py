@@ -13,6 +13,7 @@ import tempfile
 import tomllib
 from collections import Counter
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -595,8 +596,7 @@ class TestCargoWorkflowShell:
             assert "must declare the configured Cargo package sample" in error.getvalue()
             assert command_file.read_bytes() == b"EXISTING=value\n"
 
-    @pytest.mark.skipif(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", reason="disposable Git mutations disabled")
-    def test_exact_checkout_dry_run_archive_matches_immutable_release(self, resources, subtests):
+    def test_exact_checkout_dry_run_archive_matches_immutable_release(self, resources, subtests, git_mutations_allowed):
         for layout in ("root", "nested"):
             with subtests.test(layout=layout):
                 self.check_native_archive(resources, layout)
@@ -618,6 +618,7 @@ class TestCargoWorkflowShell:
             manifest.write_bytes(b'[package]\nname="sample"\nversion="1.2.3"\nedition="2021"\n')
             (crate / "src/lib.rs").write_bytes(b"pub fn sample() -> u32 { 42 }\n")
             from tests.fixture_environment import cargo_environment, git_environment
+            from tests.fixtures import commit_fixture_tree, fixture_git_text
 
             env = git_environment(cargo_environment(base / "cache"))
             # Keep the shipped --registry crates-io argument. Only Git's index transport is redirected.
@@ -646,43 +647,17 @@ class TestCargoWorkflowShell:
                 assert result.returncode == 0, f"{command[0]} in {cwd}\n{result.stdout}{result.stderr}"
                 return result.stdout.strip()
 
-            run(base, "git", "config", "--file", str(git_config), f"url.{index.as_posix()}.insteadOf", upstream)
+            git = partial(fixture_git_text, env=env)
+            git(base, "config", "--file", str(git_config), f"url.{index.as_posix()}.insteadOf", upstream)
             run(crate, "cargo", "generate-lockfile", "--offline")
             for repository in (source, index):
-                run(repository, "git", "init", "-q")
-                run(repository, "git", "add", ".")
-                run(
-                    repository,
-                    "git",
-                    "-c",
-                    "user.name=Fixture",
-                    "-c",
-                    "user.email=fixture@example.invalid",
-                    "-c",
-                    "commit.gpgSign=false",
-                    "commit",
-                    "-qm",
-                    "Fixture",
-                )
-            commit = run(source, "git", "rev-parse", "HEAD")
-            assert run(base, "git", "ls-remote", upstream, "HEAD").split() == [run(index, "git", "rev-parse", "HEAD"), "HEAD"]
-            run(
-                source,
-                "git",
-                "-c",
-                "user.name=Fixture",
-                "-c",
-                "user.email=fixture@example.invalid",
-                "-c",
-                "tag.gpgSign=false",
-                "tag",
-                "-a",
-                "v1.2.3",
-                "-m",
-                "Release",
-            )
-            run(base, "git", "clone", "--no-checkout", str(source), str(checkout))
-            run(checkout, "git", "checkout", "--detach", "v1.2.3")
+                git(repository, "init", "-q")
+                commit_fixture_tree(repository, "Fixture", env=env)
+            commit = git(source, "rev-parse", "HEAD")
+            assert git(base, "ls-remote", upstream, "HEAD").split() == [git(index, "rev-parse", "HEAD"), "HEAD"]
+            git(source, "tag", "-a", "v1.2.3", "-m", "Release")
+            git(base, "clone", "--no-checkout", str(source), str(checkout))
+            git(checkout, "checkout", "--detach", "v1.2.3")
             outputs = base / "candidate"
             retained = base / "retained"
             run(crate, "cargo", "package", "--locked", "--offline", "--target-dir", str(retained))

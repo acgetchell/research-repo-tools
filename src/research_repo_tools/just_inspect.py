@@ -4,8 +4,6 @@ Only trusted Justfiles should be inspected: native evaluation, imports and
 configuration are not a security sandbox. No recipe body is deliberately run.
 """
 
-import json
-import math
 import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -13,6 +11,7 @@ from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 
+from research_repo_tools import _strict_json
 from research_repo_tools.process import resolve_executable, run_command
 
 __all__ = ["Justfile", "dry_run", "inspect_justfile"]
@@ -46,29 +45,9 @@ def _command(root: Path, justfile: Path, executable: str | Path, env: Mapping[st
     return binary, ["--color", "never", "--justfile", str(path), "--working-directory", str(root)], root
 
 
-def _object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("duplicate JSON key in Just metadata")
-        result[key] = value
-    return result
-
-
-def _invalid_constant(value: str) -> None:
-    raise ValueError(f"non-finite JSON value in Just metadata: {value}")
-
-
-def _finite_float(value: str) -> float:
-    result = float(value)
-    if not math.isfinite(result):
-        raise ValueError("non-finite JSON value in Just metadata")
-    return result
-
-
 def _metadata(text: str) -> Justfile:
     try:
-        document = json.loads(text, object_pairs_hook=_object, parse_constant=_invalid_constant, parse_float=_finite_float)
+        document = _strict_json.loads(text)
         if not isinstance(document, dict) or not isinstance(document.get("recipes"), dict) or not isinstance(document.get("aliases"), dict):
             raise ValueError("expected recipes and aliases tables")
         recipes = document["recipes"]

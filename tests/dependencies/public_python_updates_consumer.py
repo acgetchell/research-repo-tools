@@ -10,6 +10,7 @@ import tempfile
 import tomllib
 import zipfile
 from contextlib import redirect_stderr, redirect_stdout
+from functools import partial
 from itertools import product
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -22,7 +23,8 @@ from research_repo_tools.changelog import template
 from research_repo_tools.process import run_command_live
 from research_repo_tools.toml_source import string_literal
 from tests.doubles import Recorder, attribute, raises, returns, temporary_mapping
-from tests.fixture_environment import justfile_with_uv_launcher, uv_environment
+from tests.fixture_environment import git_environment, git_mutations_disabled, justfile_with_uv_launcher, uv_environment
+from tests.fixtures import commit_fixture_tree, fixture_git_text
 from tests.fixtures.wheels import fixture_wheel
 
 
@@ -135,7 +137,7 @@ class TestPythonUpdates:
         assert manifest["dependency-groups"]["dev"] == ["fixture-tool==1.0", "other-tool==2.0", {"include-group": "tooling"}]
 
     def exact_git_source(self, resources, directory="."):
-        if os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1":
+        if git_mutations_disabled():
             pytest.skip("disposable Git mutations disabled")
         upstream = self.root / "Git supplier café"
         package = upstream / directory
@@ -155,29 +157,21 @@ class TestPythonUpdates:
             encoding="utf-8",
             newline="\n",
         )
-        git_env = {key: value for key, value in self.env.items() if not key.startswith("GIT_")}
-        git_env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_COUNT="0")
-
-        def git(*args):
-            result = subprocess.run(["git", *args], cwd=upstream, env=git_env, capture_output=True, text=True, check=False, timeout=30)
-            assert result.returncode == 0, result.stderr
-            return result.stdout.strip()
-
+        git_env = git_environment(self.env)
+        git = partial(fixture_git_text, upstream, env=git_env)
         git("init", "--quiet", "--template=")
-        git("add", ".")
-        author = ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false")
-        git(*author, "commit", "--quiet", "-m", "fixture")
-        commit = git("--no-pager", "rev-parse", "HEAD")
+        commit_fixture_tree(upstream, "fixture", env=git_env)
+        commit = git("rev-parse", "HEAD")
         (package / "backend.py").write_bytes(b'raise RuntimeError("must not follow the supplier branch")\n')
-        git(*author, "commit", "--quiet", "--all", "-m", "advance branch")
-        assert git("--no-pager", "rev-parse", "HEAD") != commit
+        git("commit", "--quiet", "--all", "-m", "advance branch")
+        assert git("rev-parse", "HEAD") != commit
         # Exercise HTTPS source identity with local, offline Git transport. The
         # URL uv records must remain the declared URL, not the transport rewrite.
         url = "https://example.invalid/fixed-tool.git"
         git_config = self.root / "gitconfig"
         git_config.write_text(f'[url "{upstream.as_uri()}"]\n\tinsteadOf = {url}\n', encoding="utf-8", newline="\n")
-        self.env = {key: value for key, value in self.env.items() if not key.startswith("GIT_")}
-        self.env.update(GIT_CONFIG_GLOBAL=str(git_config), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_COUNT="0", GIT_TERMINAL_PROMPT="0", GIT_ALLOW_PROTOCOL="file")
+        self.env = git_env
+        self.env.update(GIT_CONFIG_GLOBAL=str(git_config), GIT_TERMINAL_PROMPT="0", GIT_ALLOW_PROTOCOL="file")
         # Git fetching is local, but uv's offline mode forbids a first fetch.
         self.env.pop("UV_OFFLINE", None)
         for name in tools:

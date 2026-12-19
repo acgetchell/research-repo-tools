@@ -1,19 +1,22 @@
-"""Fixed Git status/diff queries that leave the selected index bytes unchanged.
+"""Fixed Git inspection queries that leave the selected index bytes unchanged.
 
 Git attributes and clean filters still apply. This is an inspection contract for
 trusted repositories and executables, not a sandbox for arbitrary Git execution.
 """
 
+import hashlib
 import os
+import re
 import subprocess
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 
-from research_repo_tools.process import run_git_bytes
+from research_repo_tools.process import DEFAULT_COMMAND_TIMEOUT_SECONDS, run_git_bytes
 
 __all__ = ["git_diff_paths_bytes", "git_status_bytes"]
 
 _PATHSPEC_ENVIRONMENT = frozenset({"GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"})
+_OBJECT_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 
 
 def _paths(paths: Sequence[str]) -> list[str]:
@@ -25,7 +28,7 @@ def _paths(paths: Sequence[str]) -> list[str]:
 
 
 def _inspect(
-    arguments: Sequence[str], *, cwd: Path | None, env: Mapping[str, str] | None, timeout: float, differences: bool = False
+    arguments: Sequence[str], *, cwd: Path | None, env: Mapping[str, str] | None, timeout: float, allow_one: bool = False, input: bytes = b""
 ) -> subprocess.CompletedProcess[bytes]:
     # A replacement mapping stays a replacement. Never modify the caller's
     # mapping or os.environ. Git's pathspec environment switches can conflict
@@ -49,13 +52,77 @@ def _inspect(
         ],
         cwd=cwd,
         env=environment,
-        input=b"",
+        input=input,
         timeout=timeout,
         check=False,
     )
-    if result.returncode != 0 and not (differences and result.returncode == 1):
+    if result.returncode != 0 and not (allow_one and result.returncode == 1):
         result.check_returncode()
     return result
+
+
+def _resolve_commit(reference: str, read: Callable[[list[str]], bytes]) -> str:
+    """Resolve a qualified tag, HEAD or object ID using the caller's local Git reader."""
+
+    def object_id(args: list[str]) -> str:
+        revision = read(args).decode("ascii").strip()
+        if _OBJECT_ID.fullmatch(revision) is None:
+            raise ValueError(f"invalid resolved revision for {reference}")
+        return revision
+
+    # rev-parse alone can fall back to a branch literally named refs/tags/<tag>.
+    selected = object_id(["show-ref", "--verify", "--hash", reference]) if reference.startswith("refs/tags/") else reference
+    return object_id(["rev-parse", "--verify", f"{selected}^{{commit}}"])
+
+
+def _local_tag_exists(root: Path, tag: str) -> bool:
+    """Only a confirmed missing ref may bypass prospective tag checks."""
+    result = _inspect(
+        ["show-ref", "--verify", "--quiet", f"refs/tags/{tag}"],
+        cwd=root,
+        env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
+        timeout=DEFAULT_COMMAND_TIMEOUT_SECONDS,
+        allow_one=True,
+    )
+    return result.returncode == 0
+
+
+def _local_git(root: Path, *args: str, input: bytes = b"") -> bytes:
+    """Read local objects without replacements, pathspec expansion or lazy fetches."""
+    return _inspect(
+        ["--no-replace-objects", *args], cwd=root, env={**os.environ, "GIT_NO_LAZY_FETCH": "1"}, timeout=DEFAULT_COMMAND_TIMEOUT_SECONDS, input=input
+    ).stdout
+
+
+def _resolve_local_commit(root: Path, reference: str) -> str:
+    """Inspect a local commit without replacements or lazy fetches."""
+    return _resolve_commit(reference, lambda args: _local_git(root, *args))
+
+
+def _read_blobs(root: Path, oids: Iterable[bytes], read: Callable[..., bytes]) -> dict[bytes, bytes]:
+    """Read each full object ID once and verify the batch framing and stored bytes."""
+    objects = tuple(dict.fromkeys(oids))
+    if any(_OBJECT_ID.fullmatch(oid.decode("ascii")) is None for oid in objects):
+        raise ValueError("invalid Git blob object ID")
+    payload = read(root, "cat-file", "--batch", input=b"".join(oid + b"\n" for oid in objects)) if objects else b""
+    blobs = {}
+    offset = 0
+    for oid in objects:
+        end = payload.index(b"\n", offset)
+        actual, kind, size = payload[offset:end].split(b" ")
+        length = int(size)
+        start = end + 1
+        data = payload[start : start + length]
+        if actual != oid or kind != b"blob" or length < 0 or len(data) != length or payload[start + length : start + length + 1] != b"\n":
+            raise ValueError("invalid Git blob batch response")
+        digest = hashlib.new("sha1" if len(oid) == 40 else "sha256", b"blob " + str(length).encode("ascii") + b"\0" + data).hexdigest()
+        if digest.encode("ascii") != oid:
+            raise ValueError("source blob identity differs from resolved tree")
+        blobs[oid] = data
+        offset = start + length + 1
+    if offset != len(payload):
+        raise ValueError("unexpected Git blob batch data")
+    return blobs
 
 
 def git_status_bytes(
@@ -122,7 +189,7 @@ def git_diff_paths_bytes(
         cwd=cwd,
         env=env,
         timeout=timeout,
-        differences=True,
+        allow_one=True,
     )
     # --name-only --exit-code checks contents only while external diffs are
     # enabled in Git 2.56. Disabling them loses that pass. --numstat compares

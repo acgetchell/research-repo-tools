@@ -521,11 +521,10 @@ def stage_failed_writer(root, run, release_id, evidence_mode):
         remote.write_bytes(encode(provider.release))
         return subprocess.CompletedProcess(args, 0, encode(asset), b"")
 
-    git = subprocess.CompletedProcess([], 0, COMMIT, "")
     with (
         contextlib.ExitStack() as fixture,
         workflow_io(provider),
-        substitute("research_repo_tools.release_workflow.run_git_command", returns(git)),
+        substitute("research_repo_tools.release_workflow._release_head", returns(COMMIT)),
         substitute("research_repo_tools.release_workflow.require_release_checkout", returns(None)),
         substitute("research_repo_tools.release_assets.require_release_checkout", returns(None)),
         substitute("research_repo_tools.release_assets.run_command_bytes", github),

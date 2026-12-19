@@ -182,7 +182,9 @@ case = runpy.run_path(str(suite))['TestGitDiscovery']()
 class Intercepted(Exception):
     pass
 def intercept(command, **kwargs):
-    assert command[:2] == ['git', 'init']
+    assert Path(command[0]).is_absolute() and Path(command[0]).stem.casefold() == 'git'
+    assert command[-2:] == ['init', '--quiet']
+    assert kwargs['env'] == fixture_environment.git_environment()
     assert Path(kwargs['cwd']).is_dir()
     assert not {'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR'} & os.environ.keys()
     assert os.environ['GIT_CONFIG_GLOBAL'] == os.devnull

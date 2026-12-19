@@ -8,10 +8,10 @@ from typing import cast
 
 from research_repo_tools.files import replace_if_unchanged
 from research_repo_tools.process import run_safe_command
+from research_repo_tools.release_tags import SEMVER_PATTERN, STABLE_PATTERN
 
-STABLE = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
-_IDENTIFIER = r"(?:0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)"
-SEMVER = re.compile(rf"{STABLE.pattern}(?:-{_IDENTIFIER}(?:\.{_IDENTIFIER})*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?")
+STABLE = re.compile(STABLE_PATTERN)
+SEMVER = re.compile(SEMVER_PATTERN)
 TOOL_VERSION = re.compile(rf"(?<![0-9A-Za-z_.+-])v?(?P<version>{SEMVER.pattern})(?![0-9A-Za-z_.+-])")
 PACKAGE_HEADER = re.compile(r"(?P<package>[A-Za-z0-9_-]+) v(?P<version>[^\s:]+)(?: \([^\r\n]+\))?:")
 

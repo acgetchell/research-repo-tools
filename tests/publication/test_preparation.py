@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from research_repo_tools import publication
+from research_repo_tools import git_inspect, publication
 from research_repo_tools.evidence import Evidence, fingerprint_files, load_evidence, publish_evidence
 from research_repo_tools.publication_config import load_publication
 from tests.fixtures.publication import DOCUMENT, make_fixture
@@ -40,9 +40,14 @@ def prepare(root: Path) -> None:
 
 def test_missing_future_tag_is_allowed_but_new_tag_is_verified_before_write(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     prepare(tmp_path)
-    monkeypatch.setattr(publication, "run_git_bytes", lambda *args, **kwargs: subprocess.CompletedProcess([], 1, b"", b""))
+    monkeypatch.setattr(git_inspect, "run_git_bytes", lambda *args, **kwargs: subprocess.CompletedProcess([], 1, b"", b""))
     plan = load_publication(tmp_path, "publication.toml")
-    monkeypatch.setattr(publication, "run_git_bytes", lambda *args, **kwargs: subprocess.CompletedProcess([], 0, b"", b""))
+    monkeypatch.setattr(git_inspect, "run_git_bytes", lambda *args, **kwargs: subprocess.CompletedProcess([], 128, b"", b"broken reference"))
+    with pytest.raises(subprocess.CalledProcessError) as failure:
+        publication.publish_publication(plan)
+    assert failure.value.stderr == b"broken reference"
+    assert (tmp_path / "README.md").read_bytes() == DOCUMENT
+    monkeypatch.setattr(git_inspect, "run_git_bytes", lambda *args, **kwargs: subprocess.CompletedProcess([], 0, b"", b""))
 
     def invalid_tag(*args, **kwargs):
         raise ValueError("new tag contains differing bytes")

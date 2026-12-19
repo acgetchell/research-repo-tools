@@ -12,15 +12,11 @@ from types import SimpleNamespace
 import pytest
 
 from research_repo_tools.just_inspect import dry_run
-from research_repo_tools.process import run_git_bytes
+from tests.fixtures import commit_fixture_tree, configure_fixture_git, fixture_git_text
 
 ROOT = Path(__file__).resolve().parents[2]
 TAG = "v0.3.2"
 REF = f"refs/tags/{TAG}"
-
-
-def git(root, *args):
-    return run_git_bytes(list(args), cwd=root).stdout.decode().strip()
 
 
 @pytest.fixture
@@ -30,11 +26,10 @@ def candidate(tmp_path, monkeypatch, git_mutations_allowed):
     root = tmp_path / "release café"
     bare = tmp_path / "origin.git"
     root.mkdir()
-    git(tmp_path, "init", "--bare", str(bare))
-    git(root, "init", "--initial-branch=main")
-    for key, value in (("user.name", "Maintainer"), ("user.email", "test@example.org"), ("commit.gpgsign", "false"), ("tag.gpgSign", "false")):
-        git(root, "config", key, value)
-    git(root, "remote", "add", "origin", str(bare))
+    fixture_git_text(tmp_path, "init", "--bare", str(bare))
+    fixture_git_text(root, "init", "--initial-branch=main")
+    configure_fixture_git(root)
+    fixture_git_text(root, "remote", "add", "origin", str(bare))
     (root / "pyproject.toml").write_bytes(
         b'[project]\nname="research-repo-tools"\nversion="0.3.2"\n'
         b'[tool.research-repo-tools.release]\ndate-policy="declared"\n'
@@ -43,11 +38,10 @@ def candidate(tmp_path, monkeypatch, git_mutations_allowed):
     (root / "CITATION.cff").write_bytes(b"version: 0.3.2\ndate-released: 2026-11-23\n")
     (root / "CHANGELOG.md").write_bytes(b"# Changelog\n\n## [0.3.2] - 2026-11-23\n\n- Original feature.\n")
     (root / "justfile").write_bytes(b'set positional-arguments\nchangelog-release tag:\n    research-repo-tools changelog generate --tag "$1"\n')
-    git(root, "add", ".")
-    git(root, "commit", "-m", "feat: original feature")
-    git(root, "tag", "-a", TAG, "-m", "Original candidate")
-    git(root, "push", "origin", REF)
-    old = git(bare, "rev-parse", REF)
+    commit_fixture_tree(root, "feat: original feature")
+    fixture_git_text(root, "tag", "-a", TAG, "-m", "Original candidate")
+    fixture_git_text(root, "push", "origin", REF)
+    old = fixture_git_text(bare, "rev-parse", REF)
     state = {"frozen": True, "published": False, "draft": True}
     record = {
         "id": 73,
@@ -65,7 +59,7 @@ def candidate(tmp_path, monkeypatch, git_mutations_allowed):
         if endpoint == "actions/workflows/publish.yml":
             return {"state": "disabled_manually" if state["frozen"] else "active"}
         assert endpoint == f"git/ref/tags/{TAG}"
-        return {"ref": REF, "object": {"type": "tag", "sha": git(bare, "rev-parse", REF)}}
+        return {"ref": REF, "object": {"type": "tag", "sha": fixture_git_text(bare, "rev-parse", REF)}}
 
     monkeypatch.setattr(recovery, "api", api)
     monkeypatch.setattr(recovery, "lookup_version", lambda *args: SimpleNamespace(present=state["published"]))
@@ -88,12 +82,12 @@ def test_recovery_tag_retry_and_leased_push(candidate, monkeypatch):
     assert "draft 73" in recovery.recover(root, "record", TAG)
     with pytest.raises(ValueError, match="superseded commit"):
         recovery.recover(root, "tag", TAG)
-    git(root, "commit", "--allow-empty", "-m", "fix: corrective release")
-    head = git(root, "rev-parse", "HEAD")
+    fixture_git_text(root, "commit", "--allow-empty", "-m", "fix: corrective release")
+    head = fixture_git_text(root, "rev-parse", "HEAD")
     assert head in recovery.recover(root, "tag", TAG)
-    new = git(root, "rev-parse", REF)
-    assert new != old and git(bare, "rev-parse", REF) == old
-    assert git(root, "cat-file", "-t", new) == "tag" and git(root, "rev-parse", f"{REF}^{{commit}}") == head
+    new = fixture_git_text(root, "rev-parse", REF)
+    assert new != old and fixture_git_text(bare, "rev-parse", REF) == old
+    assert fixture_git_text(root, "cat-file", "-t", new) == "tag" and fixture_git_text(root, "rev-parse", f"{REF}^{{commit}}") == head
     assert new in recovery.recover(root, "tag", TAG)
     with pytest.raises(ValueError, match="old draft still exists"):
         recovery.recover(root, "push", TAG)
@@ -102,19 +96,19 @@ def test_recovery_tag_retry_and_leased_push(candidate, monkeypatch):
         recovery.recover(root, "push", TAG)
 
     def race_before_push(directory):
-        git(bare, "update-ref", REF, git(bare, "rev-parse", f"{REF}^{{commit}}"), old)
+        fixture_git_text(bare, "update-ref", REF, fixture_git_text(bare, "rev-parse", f"{REF}^{{commit}}"), old)
         return bare.as_uri()
 
     monkeypatch.setattr(recovery, "_push_destination", race_before_push)
     with pytest.raises(subprocess.CalledProcessError):
         recovery.recover(root, "push", TAG)
-    assert git(bare, "rev-parse", REF) not in {old, new}
+    assert fixture_git_text(bare, "rev-parse", REF) not in {old, new}
     with pytest.raises(ValueError, match="remote tag changed"):
         recovery.recover(root, "push", TAG)
-    git(bare, "update-ref", REF, old, git(bare, "rev-parse", REF))
+    fixture_git_text(bare, "update-ref", REF, old, fixture_git_text(bare, "rev-parse", REF))
     monkeypatch.setattr(recovery, "_push_destination", lambda directory: bare.as_uri())
     assert "Pushed" in recovery.recover(root, "push", TAG)
-    assert git(bare, "rev-parse", REF) == new
+    assert fixture_git_text(bare, "rev-parse", REF) == new
     assert "already points" in recovery.recover(root, "push", TAG)
     path = root.parent / "release-handoffs" / "research-repo-tools" / TAG / old / "original.json"
     assert json.loads(path.read_bytes())["draft"]["id"] == 73
@@ -185,11 +179,11 @@ def test_invalid_original_record_leaves_tag_and_plan_untouched(candidate, damage
         data = json.dumps(record).encode()
     record_path.write_bytes(data)
     state["draft"] = False
-    git(root, "commit", "--allow-empty", "-m", "fix: corrective release")
+    fixture_git_text(root, "commit", "--allow-empty", "-m", "fix: corrective release")
     with pytest.raises(ValueError, match="duplicate|original recovery record"):
         recovery.recover(root, "tag", TAG)
-    assert git(root, "rev-parse", REF) == git(bare, "rev-parse", REF) == old
-    assert not (directory / git(root, "rev-parse", "HEAD") / "replacement.json").exists()
+    assert fixture_git_text(root, "rev-parse", REF) == fixture_git_text(bare, "rev-parse", REF) == old
+    assert not (directory / fixture_git_text(root, "rev-parse", "HEAD") / "replacement.json").exists()
 
 
 def test_unknown_recovery_step_stops_before_accessing_release(candidate, monkeypatch):
@@ -204,7 +198,7 @@ def test_invalid_workflow_response_cannot_confirm_freeze(candidate, monkeypatch)
     monkeypatch.setattr(recovery, "api", lambda *_: [])
     with pytest.raises(ValueError, match="freeze publication"):
         recovery.recover(root, "record", TAG)
-    assert git(root, "rev-parse", REF) == git(bare, "rev-parse", REF) == old
+    assert fixture_git_text(root, "rev-parse", REF) == fixture_git_text(bare, "rev-parse", REF) == old
 
 
 @pytest.mark.skipif(shutil.which("git-cliff") is None, reason="requires the native changelog generator")
@@ -216,10 +210,10 @@ def test_recovery_notes_include_original_and_committed_corrections(candidate):
     with pytest.raises(ValueError, match="review and commit the release corrections"):
         recovery.recover(root, "notes", TAG)
     assert (root / "CHANGELOG.md").read_bytes() == before
-    git(root, "add", "fix.txt")
-    git(root, "commit", "-m", "fix: include committed correction")
+    fixture_git_text(root, "add", "fix.txt")
+    fixture_git_text(root, "commit", "-m", "fix: include committed correction")
     recovery.recover(root, "notes", TAG)
     notes = (root / "CHANGELOG.md").read_text(encoding="utf-8")
     assert notes.count("## [0.3.2]") == 1 and "2026-11-23" in notes
     assert "original feature" in notes.lower() and "include committed correction" in notes.lower()
-    assert git(root, "rev-parse", REF) == git(bare, "rev-parse", REF) == old
+    assert fixture_git_text(root, "rev-parse", REF) == fixture_git_text(bare, "rev-parse", REF) == old

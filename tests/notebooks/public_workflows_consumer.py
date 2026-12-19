@@ -15,7 +15,7 @@ from research_repo_tools.notebook_workflows import launch, reset
 from research_repo_tools.process import run_command
 from tests.doubles import temporary_mapping
 from tests.fixture_environment import uv_environment
-from tests.fixtures.notebooks import fixture_git
+from tests.fixtures import fixture_git, fixture_git_text
 
 
 class Consumer:
@@ -189,12 +189,8 @@ class TestLaunch(Consumer):
 
 class TestReset(Consumer):
     @pytest.fixture(autouse=True)
-    def prepare_reset(self, prepare_consumer):
-        if os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1":
-            pytest.skip("Git mutations disabled by RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS=1")
+    def prepare_reset(self, prepare_consumer, git_mutations_allowed):
         fixture_git(self.root, "init", "--template=")
-        fixture_git(self.root, "config", "user.name", "Notebook fixture")
-        fixture_git(self.root, "config", "user.email", "notebook@example.invalid")
         self.relative = "notebooks/analysis with spaces.ipynb"
         self.path = self.root / self.relative
         self.path.parent.mkdir()
@@ -203,12 +199,12 @@ class TestReset(Consumer):
         (self.root / "keep.txt").write_bytes(b"tracked other file\n")
         fixture_git(self.root, "add", "--", self.relative, "keep.txt")
         fixture_git(self.root, "commit", "-m", "fixture")
-        self.revision = fixture_git(self.root, "rev-parse", "HEAD").stdout.decode().strip()
+        self.revision = fixture_git_text(self.root, "rev-parse", "HEAD")
 
     def test_preview_and_apply_restore_deleted_and_modified_index_notebooks_without_touching_index(self):
         self.path.write_bytes(b"staged notebook\r\n")
         fixture_git(self.root, "add", "--", self.relative)
-        index = fixture_git(self.root, "ls-files", "--stage", "-z").stdout
+        index = fixture_git(self.root, "ls-files", "--stage", "-z")
         self.path.unlink()
         other = self.root / "keep.txt"
         other.write_bytes(b"local other file")
@@ -229,7 +225,7 @@ class TestReset(Consumer):
         assert checkpoint.is_dir() and scratch.is_dir()
         reset(settings, apply=True)
         assert self.path.read_bytes() == b"staged notebook\r\n"
-        assert fixture_git(self.root, "ls-files", "--stage", "-z").stdout == index
+        assert fixture_git(self.root, "ls-files", "--stage", "-z") == index
         assert not (checkpoint.exists() or scratch.exists())
         assert other.read_bytes() == b"local other file"
         assert untracked.read_bytes() == b"untracked source"
@@ -237,12 +233,12 @@ class TestReset(Consumer):
     def test_revision_restore_pins_the_tree_and_preserves_index_and_unselected_sources(self):
         self.path.write_bytes(b"staged replacement")
         fixture_git(self.root, "add", "--", self.relative)
-        index = fixture_git(self.root, "ls-files", "--stage", "-z").stdout
+        index = fixture_git(self.root, "ls-files", "--stage", "-z")
         self.path.write_bytes(b"local replacement")
         plan = reset(parse({}, root=self.root), [Path(self.relative)], revision=self.revision, apply=True)
         assert self.path.read_bytes() == self.original
-        assert plan.revision == fixture_git(self.root, "rev-parse", "HEAD^{tree}").stdout.decode().strip()
-        assert fixture_git(self.root, "ls-files", "--stage", "-z").stdout == index
+        assert plan.revision == fixture_git_text(self.root, "rev-parse", "HEAD^{tree}")
+        assert fixture_git(self.root, "ls-files", "--stage", "-z") == index
 
     def test_literal_git_magic_spaces_and_native_newline_names(self):
         names = ["notebooks/[literal].ipynb", "notebooks/colon : name.ipynb"] if os.name != "nt" else ["notebooks/[literal].ipynb"]

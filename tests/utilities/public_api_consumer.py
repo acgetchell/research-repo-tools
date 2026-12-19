@@ -35,6 +35,7 @@ from research_repo_tools.process import (
 from research_repo_tools.selection import run_selected
 from tests.doubles import Recorder, attribute, deny_stat_once, raises, returns, substitute, temporary_mapping
 from tests.fixture_environment import git_environment
+from tests.fixtures import fixture_git
 
 
 class ConsumerCase:
@@ -272,18 +273,17 @@ print(count)
                 assert result.stderr is None
                 assert result.returncode == 0
 
-    @pytest.mark.skipif(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", reason="Git-mutating fixture disabled")
-    def test_selected_files_and_child_share_the_replacement_environment(self) -> None:
+    def test_selected_files_and_child_share_the_replacement_environment(self, git_mutations_allowed) -> None:
         # Select tracked files from a separate index. Ambient selection would
         # miss the ignored input retained only in that caller-selected index.
-        git_env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
-        run_git_bytes(["init", "--template="], cwd=self.root, env=git_env)
+        git_env = git_environment()
+        fixture_git(self.root, "init", "--template=", env=git_env)
         (self.root / ".gitignore").write_bytes(b"*.txt\n")
         (self.root / "ambient.txt").write_bytes(b"ambient")
         (self.root / "selected.txt").write_bytes(b"selected")
-        run_git_bytes(["add", "-f", "ambient.txt"], cwd=self.root, env=git_env)
+        fixture_git(self.root, "add", "-f", "ambient.txt", env=git_env)
         alternate = {**git_env, "GIT_INDEX_FILE": str(self.root / ".git" / "selected-index"), "API_SELECTION": "replacement"}
-        run_git_bytes(["add", "-f", "selected.txt"], cwd=self.root, env=alternate)
+        fixture_git(self.root, "add", "-f", "selected.txt", env=alternate)
         original = dict(alternate)
         script = "import os,sys; assert os.environ['API_SELECTION']=='replacement'; assert sys.argv[1:]==['./selected.txt']"
         assert run_selected(self.root, [sys.executable, "-I", "-c", script], include=("*.txt",), env=MappingProxyType(alternate)) == 1
@@ -422,10 +422,9 @@ print(count)
             run_command_bytes(sys.executable, "--version")
         assert not marker.exists()
 
-    def test_git_bytes_and_clean_filters(self, resources) -> None:
+    def test_git_bytes_and_clean_filters(self, isolated_git_environment) -> None:
         # hash-object without -w can apply configured filters outside a Git
         # repository: no index, ref, config, or object-store mutations are needed.
-        resources.enter_context(temporary_mapping(os.environ, git_environment(), clear=True))
         source = self.root / "données.txt"
         filter_script = self.root / "filter.py"
         filter_script.write_text(

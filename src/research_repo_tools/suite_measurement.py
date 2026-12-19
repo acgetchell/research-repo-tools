@@ -6,7 +6,7 @@ import re
 import tempfile
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -24,7 +24,7 @@ from research_repo_tools.prepared_measurement import is_export_executable, retai
 from research_repo_tools.publication_config import _table
 from research_repo_tools.release_discovery import _tag_version, normalize_tag
 from research_repo_tools.release_pairs import FirstRelease, ReleasePair
-from research_repo_tools.source_exports import capture_source, export_source
+from research_repo_tools.source_exports import CapturedSource, capture_source, export_source
 from research_repo_tools.trial_schedule import TrialSchedule, parse_schedule
 
 __all__ = ["AcquisitionSuite", "SuiteMeasurementPlan", "parse_suite_plan", "measure_suites"]
@@ -276,6 +276,23 @@ def _environment_digest() -> str:
     return sha256(deterministic_json({key: value for key, value in os.environ.items() if key not in ignored}))
 
 
+def _acquisition_guard(
+    captures: Mapping[str, CapturedSource], verify: Callable[[], None] | None, *, context: str = "acquisition"
+) -> tuple[str, Callable[[], None]]:
+    """Bind the checkpoint environment and recheck all inputs at every acquisition boundary."""
+    ambient = _environment_digest()
+
+    def unchanged() -> None:
+        if verify is not None:
+            verify()
+        for source in captures.values():
+            source.verify()
+        if _environment_digest() != ambient:
+            raise ValueError(f"{context} environment changed")
+
+    return ambient, unchanged
+
+
 def _retain_failed_phase(phase: str, started: int, directory: Path, error: BaseException, emit: Callable[[dict[str, Any]], None]) -> None:
     from research_repo_tools.trial_recovery import capture_failed_output
 
@@ -382,15 +399,7 @@ def _measure_suites(
         )
         for phase, capture in captures.items()
     )
-    ambient = _environment_digest()
-
-    def unchanged() -> None:
-        if verify is not None:
-            verify()
-        for capture in captures.values():
-            capture.verify()
-        if _environment_digest() != ambient:
-            raise ValueError("acquisition environment changed")
+    ambient, unchanged = _acquisition_guard(captures, verify)
 
     with ExitStack() as stack:
         identity: dict[str, object] = {

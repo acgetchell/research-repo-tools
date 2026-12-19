@@ -51,6 +51,7 @@ from research_repo_tools.evidence import (
 from research_repo_tools.measurement import MeasurementConfig, measure_checkout
 from research_repo_tools.publication import plan_outputs
 from tests.doubles import Recorder, attribute, expected_call, raises, returns, scripted, substitute
+from tests.fixtures import link_directory
 from tests.fixtures.archives import zip_asset
 
 
@@ -369,13 +370,7 @@ class TestPerformanceConsumer:
                 linked = criterion / "linked"
                 if native:
                     target = external
-                    if os.name == "nt":
-                        subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(linked), str(target)], check=True, capture_output=True, timeout=30)
-                        assert linked.is_junction()
-                        assert not linked.is_symlink()
-                    else:
-                        linked.symlink_to(target, target_is_directory=True)
-                        assert linked.is_symlink()
+                    link_directory(linked, target)
                 else:
                     target = linked
                     target.mkdir()

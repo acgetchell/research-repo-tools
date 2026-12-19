@@ -15,6 +15,7 @@ import xml.etree.ElementTree as ET
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from decimal import Inexact, Rounded, localcontext
+from functools import partial
 from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
@@ -71,8 +72,7 @@ from research_repo_tools.run_presentation import (
 from research_repo_tools.run_reports import load_latest_run, load_run_report_plan
 from research_repo_tools.text_lines import inspect_lines
 from tests.doubles import Recorder, attribute, raises, returns, substitute, temporary_mapping
-from tests.fixture_environment import git_environment
-from tests.fixtures import snapshot
+from tests.fixtures import commit_fixture_tree, fixture_git_text, snapshot
 from tests.fixtures.measurements import BENCHMARK, GATE, fixture, measured
 
 # A small renderer-1 report fixture, independent of the current renderer. Its
@@ -489,16 +489,13 @@ class TestCompleteConsumer:
                         load_run_report_plan(root, "report.toml", payload="run.json", manifest="manifest.json")
                     assert snapshot(root) == before
 
-    @pytest.mark.skipif(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", reason="Git mutations disabled by local policy")
-    def test_installed_cli_declarative_measure_save_retain_render_publish(self, resources):
-        self._declarative_workflow(resources, native=True)
+    def test_installed_cli_declarative_measure_save_retain_render_publish(self, git_mutations_allowed):
+        self._declarative_workflow(native=True)
 
-    def test_prepared_sources_then_installed_cli_save_retain_render_publish(self, resources):
-        self._declarative_workflow(resources, native=False)
+    def test_prepared_sources_then_installed_cli_save_retain_render_publish(self):
+        self._declarative_workflow(native=False)
 
-    def _declarative_workflow(self, resources, *, native):
-        if native:
-            resources.enter_context(temporary_mapping(os.environ, git_environment(), clear=True))
+    def _declarative_workflow(self, *, native):
         with tempfile.TemporaryDirectory(prefix="consumer café ") as directory:
             root = Path(directory).resolve() / "consumer"
             fixture(root)
@@ -563,18 +560,7 @@ pattern='^- Library current: measured in \\*\\*current\\*\\* phase \\((?P<value>
 source="tag"
 """)
 
-            def git(*args):
-                return (
-                    subprocess.run(
-                        ["git", "--no-pager", "-c", "commit.gpgsign=false", *args],
-                        cwd=root,
-                        check=True,
-                        capture_output=True,
-                        timeout=30,
-                    )
-                    .stdout.decode("utf-8")
-                    .strip()
-                )
+            git = partial(fixture_git_text, root)
 
             def cli(*args, status=0):
                 result = subprocess.run(
@@ -588,18 +574,14 @@ source="tag"
 
             if native:
                 git("init")
-                git("config", "user.name", "Fixture")
-                git("config", "user.email", "fixture@example.invalid")
                 (root / "src/point.txt").write_bytes(b"10")
                 (root / "Cargo.toml").write_bytes(b'[package]\nname="fixture"\nversion="1.0.0"\n')
-                git("add", ".")
-                git("commit", "-m", "baseline")
+                commit_fixture_tree(root, "baseline")
                 baseline = git("rev-parse", "HEAD")
                 git("tag", "v1.0.0")
                 (root / "src/point.txt").write_bytes(b"5")
                 (root / "Cargo.toml").write_bytes(b'[package]\nname="fixture"\nversion="1.1.0"\n')
-                git("add", ".")
-                git("commit", "-m", "current")
+                commit_fixture_tree(root, "current")
                 current = git("rev-parse", "HEAD")
                 git("tag", "v1.1.0")
                 cli(
@@ -1399,7 +1381,7 @@ ratio-suffix="×"
                 publish_evidence(replace(evidence, sources=tuple(sources.items())), root / "run.json", root / "envelope.json")
                 config = 'repository="example/project"\ntag-policy="prepare"\ncurrent-sources=["source.rs"]\ncurrent-harness=["harness.rs"]\n' + config
                 (root / "publication.toml").write_text(config, encoding="utf-8", newline="\n")
-                with substitute("research_repo_tools.publication.run_git_bytes", returns(subprocess.CompletedProcess([], 1, b"", b""))):
+                with substitute("research_repo_tools.publication._local_tag_exists", returns(False)):
                     plan = load_publication(root, "publication.toml")
                     assert plan.git_checks[-1].tag == "v1.1.0"
                     document = dict(plan.outputs)["README.md"]
@@ -1434,7 +1416,7 @@ ratio-suffix="×"
                     (root / name).write_bytes(b"original source\r\n")
                     plan = load_publication(root, "publication.toml")
                 with (
-                    substitute("research_repo_tools.publication.run_git_bytes", returns(subprocess.CompletedProcess([], 0, b"", b""))),
+                    substitute("research_repo_tools.publication._local_tag_exists", returns(True)),
                     substitute("research_repo_tools.publication.verify_tagged_files", raises(ValueError("tag bytes differ"))),
                     pytest.raises(ValueError, match="tag bytes differ"),
                 ):

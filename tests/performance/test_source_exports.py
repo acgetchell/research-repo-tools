@@ -1,6 +1,5 @@
 """Read-only native capture and controlled Git transport race/failure regressions."""
 
-import hashlib
 from pathlib import Path
 
 import pytest
@@ -8,25 +7,12 @@ import pytest
 from research_repo_tools import source_exports
 from research_repo_tools.source_exports import capture_source, export_source
 from tests.doubles import attribute, raises, scripted
+from tests.fixtures.suite_acquisition import git_model
 
 
 def repository(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, files: dict[str, bytes]) -> None:
-    def git(root: Path, *args: str, input: bytes | None = None) -> bytes:
-        if args == ("rev-parse", "--show-prefix"):
-            return b""
-        if args[0] == "rev-parse":
-            return b"a" * 40 + b"\n"
-        blobs = {hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest().encode(): data for data in files.values()}
-        if args[0] == "ls-tree":
-            return b"".join(
-                b"100644 blob " + hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest().encode() + b"\t" + name.encode() + b"\0"
-                for name, data in files.items()
-            )
-        assert args == ("cat-file", "--batch")
-        assert input is not None
-        return b"".join(oid + b" blob " + str(len(blobs[oid])).encode() + b"\n" + blobs[oid] + b"\n" for oid in input.splitlines())
-
-    monkeypatch.setattr(source_exports, "_git", git)
+    # The ref-race regression reads two different commits with the same tree.
+    monkeypatch.setattr(source_exports, "_git", git_model({"previous": files, "HEAD": files}))
     monkeypatch.setattr(
         source_exports, "select_files", lambda root, **kwargs: tuple(sorted(path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file()))
     )

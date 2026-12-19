@@ -12,13 +12,13 @@ import tempfile
 import zipfile
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from research_repo_tools import cli, config, release_workflow
-from research_repo_tools.process import run_git_bytes
 from research_repo_tools.release_assets import GitHubRelease, ReleaseTarget, serialize_release_target
 from research_repo_tools.release_backup import evidence_directory
 from research_repo_tools.release_publishing import (
@@ -32,6 +32,7 @@ from research_repo_tools.release_publishing import (
 from research_repo_tools.release_reuse import ReusePolicy, create_reuse_manifest, parse_reuse_policy, verify_ci_reuse
 from research_repo_tools.release_validation import ValidationPolicy
 from tests.doubles import Recorder, raises, returns, scripted, substitute, temporary_mapping
+from tests.fixtures import fixture_git_text, link_directory
 from tests.fixtures.release_evidence import encode
 
 HEAD = "a" * 40
@@ -581,7 +582,6 @@ class TestReuseConsumer:
                 ),
                 substitute("research_repo_tools.release_publishing._remote_commit", returns(RELEASE)),
                 substitute("research_repo_tools.release_publishing._api", read),
-                substitute("research_repo_tools.release_workflow.run_git_command", returns(subprocess.CompletedProcess([], 0, RELEASE))),
                 substitute("research_repo_tools.release_workflow._released_workflow_policy", returns(None)),
                 substitute("research_repo_tools.release_workflow.publish_reviewed_transfer", Recorder()) as publish,
                 substitute("research_repo_tools.release_publishing.lookup_release", Recorder(returns(release))) as lookup,
@@ -693,13 +693,7 @@ class TestReuseConsumer:
             root.mkdir()
             settings = self.settings(root)
             alias = root.parent / "checkout-alias"
-            if os.name == "nt":
-                subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(alias), str(root)], check=True, capture_output=True, timeout=30)
-                assert alias.is_junction()
-            else:
-                alias.symlink_to(root, target_is_directory=True)
-                assert alias.is_symlink()
-            assert alias.samefile(root)
+            link_directory(alias, root)
 
             before = {path.name: path.read_bytes() for path in root.iterdir()}
             outputs = [
@@ -772,47 +766,21 @@ class TestReuseConsumer:
                     assert cli.main(["--root", str(checkout), "release", "publish", "v1.2.3", "--approve", "--reuse-evidence", "../approval.json"]) == 0
                     assert publish.calls[-1].kwargs == {"reuse_evidence": saved}
 
-    @pytest.mark.skipif(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", reason="disposable Git mutations explicitly disabled")
-    def test_manifest_observes_real_clean_merge_checkout_without_changing_index(self):
-        environment = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
-        environment.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
-        with (
-            tempfile.TemporaryDirectory(prefix="reuse git café ") as temporary,
-            temporary_mapping(os.environ, environment, clear=True),
-        ):
+    def test_manifest_observes_real_clean_merge_checkout_without_changing_index(self, git_mutations_allowed):
+        with tempfile.TemporaryDirectory(prefix="reuse git café ") as temporary:
             root = Path(temporary)
-
-            def git(*args):
-                return run_git_bytes(
-                    [
-                        "--no-pager",
-                        "-c",
-                        "core.autocrlf=false",
-                        "-c",
-                        "commit.gpgsign=false",
-                        "-c",
-                        f"core.hooksPath={root / 'disabled-hooks'}",
-                        "-c",
-                        "user.name=Reuse fixture",
-                        "-c",
-                        "user.email=reuse@example.invalid",
-                        *args,
-                    ],
-                    cwd=root,
-                    timeout=30,
-                ).stdout
-
+            git = partial(fixture_git_text, root)
             git("init", "--template=")
             path = root / "source.txt"
             path.write_bytes(b"base\r\n")
             git("add", "source.txt")
             git("commit", "-m", "base")
-            base = git("rev-parse", "HEAD").decode("ascii").strip()
+            base = git("rev-parse", "HEAD")
             path.write_bytes(b"candidate\r\n")
             git("add", "source.txt")
             git("commit", "-m", "head")
-            head, tree = (git("rev-parse", value).decode("ascii").strip() for value in ("HEAD", "HEAD^{tree}"))
-            merge = git("commit-tree", tree, "-p", base, "-p", head, "-m", "synthetic merge").decode("ascii").strip()
+            head, tree = (git("rev-parse", value) for value in ("HEAD", "HEAD^{tree}"))
+            merge = git("commit-tree", tree, "-p", base, "-p", head, "-m", "synthetic merge")
             git("checkout", "--detach", merge)
             provider = Provider()
             provider.run["head_sha"] = head

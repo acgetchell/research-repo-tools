@@ -1,7 +1,6 @@
 """Explicit isolated Git measurement checkouts and exact working-tree snapshots."""
 
 import os
-import re
 import stat
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -10,6 +9,7 @@ from pathlib import Path
 
 from research_repo_tools._git_checkout import READ_ONLY_OPTIONS
 from research_repo_tools.files import _validate_distinct_paths
+from research_repo_tools.git_inspect import _OBJECT_ID, _resolve_commit
 from research_repo_tools.process import run_git_bytes
 from research_repo_tools.publication import _path, _publication_name
 from research_repo_tools.selection import select_files
@@ -26,7 +26,7 @@ class TreeSnapshot:
     untracked: tuple[tuple[str, bytes, int], ...]
 
     def __post_init__(self) -> None:
-        if re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", self.revision) is None:
+        if _OBJECT_ID.fullmatch(self.revision) is None:
             raise ValueError("snapshot requires a full lowercase Git revision")
         if not isinstance(self.patch, bytes):
             raise TypeError("snapshot patch must be exact bytes")
@@ -43,6 +43,10 @@ def _git(root: Path, args: list[str], **kwargs):
     return run_git_bytes([*READ_ONLY_OPTIONS, *args], cwd=root, **kwargs)
 
 
+def _head(root: Path) -> str:
+    return _resolve_commit("HEAD", lambda args: _git(root, args).stdout)
+
+
 def capture_snapshot(root: Path) -> TreeSnapshot:
     """Capture tracked changes and nonignored new files without changing Git.
 
@@ -56,7 +60,7 @@ def capture_snapshot(root: Path) -> TreeSnapshot:
         if _git(root, ["rev-parse", "--show-prefix"]).stdout.strip():
             raise ValueError("snapshot requires the Git repository root")
         select_files(root)  # Preflight all current inputs, including links.
-        revision = _git(root, ["rev-parse", "--verify", "HEAD^{commit}"]).stdout.decode("ascii").strip()
+        revision = _head(root)
         patch = _git(root, ["diff", "--binary", "--no-ext-diff", "--no-textconv", "HEAD", "--"]).stdout
         inventory = _git(root, ["ls-files", "--others", "--exclude-standard", "-z", "--"]).stdout
         if inventory and not inventory.endswith(b"\0"):
@@ -81,7 +85,7 @@ def apply_snapshot(checkout: Path, snapshot: TreeSnapshot) -> None:
     modified; its owning temporary_worktree context handles cleanup.
     """
     checkout = checkout.resolve(strict=True)
-    revision = _git(checkout, ["rev-parse", "--verify", "HEAD^{commit}"]).stdout.decode("ascii").strip()
+    revision = _head(checkout)
     if revision != snapshot.revision:
         raise ValueError("snapshot checkout revision does not match captured HEAD")
     paths = [(_path(checkout, name), payload, mode) for name, payload, mode in snapshot.untracked]
@@ -109,7 +113,7 @@ def temporary_worktree(root: Path, destination: Path, revision: str, *, allow_gi
     """
     if not allow_git_mutations:
         raise ValueError("measurement requires explicit permission to create and remove Git worktrees")
-    if re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", revision) is None:
+    if _OBJECT_ID.fullmatch(revision) is None:
         raise ValueError("worktree requires a resolved full lowercase commit ID")
     root = root.resolve(strict=True)
     destination = destination.absolute()

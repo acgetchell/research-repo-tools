@@ -16,6 +16,9 @@ import pytest
 
 from research_repo_tools.cli import main
 from research_repo_tools.files import RecoveryError
+from research_repo_tools.measurement import resolve_revision
+from research_repo_tools.release_assets import ReleaseTarget
+from research_repo_tools.release_tags import resolve_semver_tag, validate_semver
 from research_repo_tools.releases import (
     FixedValue,
     ReleaseAdapter,
@@ -33,7 +36,7 @@ from research_repo_tools.releases import (
 )
 from tests.doubles import attribute, raises, returns, substitute, temporary_mapping
 from tests.fixture_environment import cargo_environment, uv_environment
-from tests.fixtures import snapshot
+from tests.fixtures import link_directory, snapshot
 
 DOI = "10.5281/zenodo.20033111"
 
@@ -56,6 +59,46 @@ def policy() -> ReleasePolicy:
             ReleaseRule("docs/RELEASING.md", r"just performance-release v\S+ (?P<value>v\S+)", replacement=ReleaseSource.PREVIOUS_TAG),
         ),
     )
+
+
+class TestReleaseTags:
+    @pytest.mark.parametrize("tag", ["v1.2.3-rc.1", "v1.2.3+build.1", "v1.2.3-rc.1+build.007"])
+    def test_historical_tags_do_not_change_measurement_or_publication(self, tmp_path, tag):
+        with substitute("subprocess.run", raises(AssertionError("unexpected Git lookup"))):
+            assert validate_semver(tag) is None
+            with pytest.raises(ValueError, match="canonical stable tag"):
+                resolve_revision(tmp_path, tag)
+            with pytest.raises(ValueError, match="stable"):
+                ReleaseTarget("example/project", tag, 1, "a" * 40)
+
+    @pytest.mark.parametrize("tag", ["HEAD", "1.2.3", "v01.2.3", "v1.2.3-rc.01", "v1.2.3-rc_1", "v1.2.3+build..1", "v1.2.3-rc.1+", "v1.2.3^0", "v1.2.3\n"])
+    def test_noncanonical_tags_fail_before_git(self, tmp_path, tag):
+        with substitute("subprocess.run", raises(AssertionError("unexpected Git lookup"))):
+            with pytest.raises(ValueError, match="SemVer"):
+                validate_semver(tag)
+            with pytest.raises(ValueError, match="SemVer"):
+                resolve_semver_tag(tmp_path, tag)
+
+    def test_only_local_objects_and_full_commit_ids_are_accepted(self, tmp_path, monkeypatch, subtests):
+        monkeypatch.setenv("GIT_NO_LAZY_FETCH", "0")
+        tag = "v1.2.3-rc.1+build.007"
+        annotation = "a" * 64
+
+        def git(command, *, cwd, env, **kwargs):
+            assert cwd == tmp_path
+            assert env["GIT_NO_LAZY_FETCH"] == "1"
+            assert "--no-replace-objects" in command
+            if command[-4:] == ["show-ref", "--verify", "--hash", f"refs/tags/{tag}"]:
+                return subprocess.CompletedProcess(command, 0, annotation.encode() + b"\n", b"")
+            assert command[-3:] == ["rev-parse", "--verify", f"{annotation}^{{commit}}"]
+            return subprocess.CompletedProcess(command, 0, output + b"\n", b"")
+
+        with substitute("subprocess.run", git):
+            output = b"b" * 64
+            assert resolve_semver_tag(tmp_path, tag) == output.decode()
+            for output in (b"b" * 12, b"b" * 41, b"B" * 40, b"g" * 64, b"b" * 40 + b"\n" + b"c" * 40):
+                with subtests.test(output=output), pytest.raises(ValueError, match="invalid resolved revision"):
+                    resolve_semver_tag(tmp_path, tag)
 
 
 class TestReleaseConsumer:
@@ -460,13 +503,7 @@ class TestReleaseConsumer:
             with pytest.raises(ValueError, match="symbolic link|junction"):
                 discover_release(self.root, policy=self.policy, adapter=ReleaseAdapter(("data/report.json",)))
         linked = self.root / "linked"
-        if os.name == "nt":
-            subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(linked), str(directory)], check=True, capture_output=True, timeout=30)
-            assert linked.is_junction()
-            assert not linked.is_symlink()
-        else:
-            linked.symlink_to(directory, target_is_directory=True)
-            assert linked.is_symlink()
+        link_directory(linked, directory)
         with pytest.raises(ValueError, match="symbolic link|junction"):
             discover_release(self.root, policy=self.policy, adapter=ReleaseAdapter(("linked/report.json",)))
         assert (directory / "report.json").read_bytes() == b"{}"
@@ -713,7 +750,14 @@ class TestReleaseConsumer:
     def test_discovery_filters_and_orders_published_releases(self) -> None:
         releases = [
             {"tagName": tag, "isDraft": draft, "isPrerelease": pre, "publishedAt": "2026-09-01T00:00:00Z"}
-            for tag, draft, pre in (("v1.2.9", False, False), ("v1.2.10", False, False), ("v2.0.0", True, False), ("v1.3.0-rc.1", False, True))
+            for tag, draft, pre in (
+                ("v1.2.9", False, False),
+                ("v1.2.10", False, False),
+                ("v2.0.0", True, False),
+                ("v1.3.0-rc.1", False, True),
+                ("v1.3.0-rc.1+build.007", False, False),
+                ("v1.3.0+build.1", False, False),
+            )
         ]
         # Public API's gh process boundary; no package implementation patches.
         import subprocess

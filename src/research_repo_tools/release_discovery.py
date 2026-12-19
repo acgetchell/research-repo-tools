@@ -8,9 +8,10 @@ from pathlib import Path
 
 from research_repo_tools.files import replace_many
 from research_repo_tools.process import run_safe_command
+from research_repo_tools.release_tags import STABLE_PATTERN
 from research_repo_tools.release_validation import parse_release_json
 
-TAG = re.compile(r"v?(?P<major>0|[1-9][0-9]*)\.(?P<minor>0|[1-9][0-9]*)\.(?P<patch>0|[1-9][0-9]*)")
+TAG = re.compile(rf"v?(?P<version>{STABLE_PATTERN})")
 _RELEASE_LIST_LIMIT = 1000
 
 
@@ -27,7 +28,7 @@ def normalize_tag(tag: object) -> str:
     match = TAG.fullmatch(tag) if isinstance(tag, str) else None
     if match is None:
         raise ValueError(f"release tag must use stable vX.Y.Z form: {tag!r}")
-    return f"v{match['major']}.{match['minor']}.{match['patch']}"
+    return f"v{match['version']}"
 
 
 def _tag_version(tag: str) -> tuple[int, ...]:

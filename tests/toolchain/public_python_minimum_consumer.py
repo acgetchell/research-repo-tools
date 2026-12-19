@@ -21,6 +21,7 @@ from research_repo_tools.python_baseline import baseline
 from research_repo_tools.toml_source import string_literal
 from tests.doubles import attribute, returns
 from tests.fixture_environment import git_environment
+from tests.fixtures import fixture_git
 from tests.toolchain.adoption_support import consumer as consumer
 
 
@@ -227,9 +228,7 @@ class TestPythonMinimumConsumer:
             (root / ".python-version").write_bytes(authority.selected.encode() + b"\n")
             _assert_table_rejection(root, "tool.uv.dependency-groups.tooling")
 
-    def test_standalone_bootstrap_adoption_and_application_installers(self, subtests):
-        if os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1":
-            pytest.skip("disposable Git initialization disabled")
+    def test_standalone_bootstrap_adoption_and_application_installers(self, subtests, git_mutations_allowed):
         registry = os.environ.get("RRT_TEST_REGISTRY")
         if registry is None:
             pytest.fail("installed checks must supply the exact artifact registry")
@@ -269,8 +268,8 @@ class TestPythonMinimumConsumer:
                 json.dumps({"info": {"name": "research-repo-tools", "version": authority.package_version, "requires_python": authority.requirement}}).encode()
             )
             env["UV_FIND_LINKS"] = registry
-            run(["git", "init"])
-            run(["git", "add", "."])
+            fixture_git(consumer, "init", env=env)
+            fixture_git(consumer, "add", ".", env=env)
 
             def git_snapshot():
                 return {path.relative_to(consumer / ".git").as_posix(): path.read_bytes() for path in (consumer / ".git").rglob("*") if path.is_file()}

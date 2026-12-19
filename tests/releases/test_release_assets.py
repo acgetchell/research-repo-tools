@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tarfile
 import zipfile
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,7 @@ import yaml
 
 from research_repo_tools import release_validation as release
 from research_repo_tools.just_inspect import dry_run
+from tests.fixtures import configure_fixture_git, fixture_git_text
 
 ROOT = Path(__file__).resolve().parents[2]
 COMMIT = "a" * 40
@@ -242,31 +244,7 @@ def checkout(tmp_path, monkeypatch, git_mutations_allowed):
     """Exercise checkout identity with real Git, isolated from user configuration."""
     root = tmp_path / "release café with spaces"
     root.mkdir()
-    run_command = subprocess.run
-
-    def git(*args):
-        return run_command(
-            [
-                "git",
-                "--no-pager",
-                "--no-optional-locks",
-                "-c",
-                "core.autocrlf=false",
-                "-c",
-                "commit.gpgsign=false",
-                "-c",
-                "user.name=Release fixture",
-                "-c",
-                "user.email=release@example.invalid",
-                *args,
-            ],
-            cwd=root,
-            check=True,
-            capture_output=True,
-            encoding="utf-8",
-            timeout=30,
-        ).stdout.strip()
-
+    git = partial(fixture_git_text, root)
     git("init", "--quiet", "--template=", "--initial-branch=main", "--object-format=sha1")
     (root / "pyproject.toml").write_bytes(b'[project]\nname = "research-repo-tools"\nversion = "0.2.3"\n')
     (root / ".gitignore").write_bytes(b"/dist/\n")
@@ -648,9 +626,7 @@ def test_tag_requires_accepted_zips_then_creates_annotation_at_verified_head(che
     (root / "CHANGELOG.md").write_bytes(f"# Changelog\n\n## [{TAG[1:]}] - 2026-11-28\n\n- Release candidate.\n".encode())
     git("add", "CHANGELOG.md")
     git("commit", "-m", "Prepare release")
-    git("config", "user.name", "Release fixture")
-    git("config", "user.email", "release@example.invalid")
-    git("config", "tag.gpgsign", "false")
+    configure_fixture_git(root)
     commit = git("rev-parse", "HEAD")
     mock_remote(monkeypatch, commit=commit)
     settings = config.parse(

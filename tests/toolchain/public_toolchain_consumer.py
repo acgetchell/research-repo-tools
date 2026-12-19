@@ -35,6 +35,7 @@ from research_repo_tools import (
 from research_repo_tools.toolchain_clean import apply_clean, plan_clean
 from research_repo_tools.toolchain_config import CargoTool, RustToolchain, Toolchain, load
 from tests.doubles import Recorder, attribute, raises, returns, scripted, substitute, temporary_mapping
+from tests.fixtures import link_directory
 
 
 class TestToolchainConsumer:
@@ -101,10 +102,7 @@ class TestToolchainConsumer:
             legitimate.mkdir()
             bad_entries = [checked_bin, checked_bin / ".." / checked_bin.name, Path(".")]
             alias = parent / "aliased checkout"
-            if os.name == "nt":
-                process.run_command("cmd", ["/d", "/c", "mklink", "/J", str(alias), str(root)], cwd=parent)
-            else:
-                alias.symlink_to(root, target_is_directory=True)
+            link_directory(alias, root)
             bad_entries.append(alias / checked_bin.relative_to(root))
             environment = {
                 "PATH": os.pathsep.join([*map(str, bad_entries), "", str(legitimate), os.environ["PATH"]]),
@@ -469,12 +467,7 @@ class TestToolchainConsumer:
                 other.mkdir()
                 (other / "pyvenv.cfg").write_bytes(b"external environment\r\n")
                 environment = root / ".venv"
-                if os.name == "nt":
-                    subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(environment), str(other)], timeout=60, capture_output=True, check=True)
-                    assert environment.is_junction()
-                else:
-                    environment.symlink_to(other, target_is_directory=True)
-                    assert environment.is_symlink()
+                link_directory(environment, other)
                 assert environment.resolve() == other
                 runner.calls.clear()
                 with pytest.raises(ValueError, match="regular project virtual environment"):
@@ -521,12 +514,7 @@ class TestToolchainConsumer:
                 old.mkdir(parents=True)
                 (old / "sentinel").write_bytes(b"obsolete private interpreter")
                 alias = old.with_name(key.replace("3.13.7", "3.13"))
-                if os.name == "nt":
-                    subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(alias), str(old)], timeout=60, capture_output=True, check=True)
-                    assert alias.is_junction()
-                else:
-                    alias.symlink_to(old, target_is_directory=True)
-                    assert alias.is_symlink()
+                link_directory(alias, old)
                 assert alias.resolve() == old
                 user = root / "user Python"
                 user.mkdir()

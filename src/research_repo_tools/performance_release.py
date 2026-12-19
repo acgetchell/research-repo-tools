@@ -11,6 +11,7 @@ from typing import Literal, cast
 from research_repo_tools.benchmark_series import SeriesBaseline, SeriesHistory, SeriesPair, select_series
 from research_repo_tools.evidence import Provenance, _load_json, _object, _string, deterministic_json, sha256
 from research_repo_tools.files import _validate_distinct_paths, replace_many
+from research_repo_tools.git_inspect import _local_tag_exists
 from research_repo_tools.measurement import MeasurementConfig, load_measurement, resolve_revision
 from research_repo_tools.performance_progress import ProgressReporter
 from research_repo_tools.process import run_git_bytes
@@ -234,10 +235,7 @@ class Preparation:
             if resolve_revision(root, reference) != revision:
                 raise ValueError(f"stale preparation: {reference} moved; prepare again")
         if self.working_tree and self.mode == "infer-release":
-            present = run_git_bytes(["--no-pager", "show-ref", "--verify", "--quiet", f"refs/tags/{self.pair.current}"], cwd=root, check=False)
-            if present.returncode not in (0, 1):
-                present.check_returncode()
-            if present.returncode == 0 and resolve_revision(root, self.pair.current) != self.current_revision:
+            if _local_tag_exists(root, self.pair.current) and resolve_revision(root, self.pair.current) != self.current_revision:
                 raise ValueError("stale preparation: prospective tag differs from captured HEAD")
 
 

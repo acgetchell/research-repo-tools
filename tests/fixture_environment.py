@@ -70,13 +70,26 @@ def rust_channel() -> str:
     return channel
 
 
-def git_environment(source: Mapping[str, str] | None = None) -> dict[str, str]:
-    """Keep fixture Git inside its cwd, without user configuration or hooks."""
+def git_mutations_disabled() -> bool:
+    """Share the opt-out between collection-time markers and fixture setup."""
+    return os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1"
+
+
+def git_base_environment(source: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Discard inherited Git state without injecting config into configuration observations."""
     environment = {name: value for name, value in (os.environ if source is None else source).items() if not name.upper().startswith("GIT_")}
     environment.update(
         GIT_CONFIG_NOSYSTEM="1",
         GIT_CONFIG_GLOBAL=os.devnull,
         GIT_ATTR_NOSYSTEM="1",
+    )
+    return environment
+
+
+def git_environment(source: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Isolate fixture repositories from external templates, hooks and attributes."""
+    environment = git_base_environment(source)
+    environment.update(
         GIT_TEMPLATE_DIR="",
         GIT_CONFIG_COUNT="2",
         GIT_CONFIG_KEY_0="core.hooksPath",
@@ -85,6 +98,21 @@ def git_environment(source: Mapping[str, str] | None = None) -> dict[str, str]:
         GIT_CONFIG_VALUE_1=os.devnull,
     )
     return environment
+
+
+GIT_FIXTURE_CONFIG = {
+    "core.autocrlf": "false",
+    "commit.gpgsign": "false",
+    "tag.gpgsign": "false",
+    "user.name": "Fixture",
+    "user.email": "fixture@example.invalid",
+}
+
+
+def fixture_git_arguments(*args: str) -> list[str]:
+    """Share fixture policy even in the install checker, which runs without package imports."""
+    config = [arg for key, value in GIT_FIXTURE_CONFIG.items() for arg in ("-c", f"{key}={value}")]
+    return ["--no-pager", "--no-optional-locks", *config, *args]
 
 
 def cargo_environment(home: Path) -> dict[str, str]:
