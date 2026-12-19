@@ -287,7 +287,11 @@ def main() -> int:
 
     def scan_error(error: OSError) -> None:
         """Record unreadable subtrees so a partial scan cannot pass the gate."""
-        errors.append(f"cannot enumerate Python sources: {error}")
+        # OSError quotes its filename and doubles Windows path separators.
+        if error.filename is None:
+            errors.append(f"cannot enumerate Python sources: {error}")
+        else:
+            errors.append(f"{error.filename}: cannot enumerate Python sources: {error.strerror or error}")
 
     for path in args.paths:
         try:
