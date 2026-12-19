@@ -12,7 +12,7 @@ import yaml
 
 from research_repo_tools.just_inspect import dry_run
 from research_repo_tools.process import get_safe_executable
-from tests.fixtures import load_script
+from tests.fixtures import load_script, snapshot
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -57,10 +57,6 @@ def project(
         archive.addfile(member, io.BytesIO(payload))
         assert archive.getnames() == ["research_repo_tools-1.2.3/PKG-INFO", "research_repo_tools-1.2.3/pyproject.toml"]
     return root
-
-
-def snapshot(root: Path) -> dict[Path, bytes]:
-    return {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()}
 
 
 def test_valid_distributions_pass_without_modification(tmp_path, checker, capfd):

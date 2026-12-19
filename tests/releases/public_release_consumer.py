@@ -11,7 +11,6 @@ import tomllib
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
-from unittest.mock import patch
 
 import pytest
 
@@ -32,6 +31,7 @@ from research_repo_tools.releases import (
     plan_release,
     published_releases,
 )
+from tests.doubles import attribute, raises, returns, substitute, temporary_mapping
 from tests.fixture_environment import cargo_environment, uv_environment
 from tests.fixtures import snapshot
 
@@ -64,7 +64,7 @@ class TestReleaseConsumer:
         temporary = tempfile.TemporaryDirectory(prefix="release-api-")
         resources.callback(temporary.cleanup)
         self.root = Path(temporary.name).resolve() / "consumer café"
-        resources.enter_context(patch.dict(os.environ, cargo_environment(self.root.parent / "cargo-home"), clear=True))
+        resources.enter_context(temporary_mapping(os.environ, cargo_environment(self.root.parent / "cargo-home"), clear=True))
         self.root.mkdir()
         self.policy = policy()
         files = {
@@ -310,7 +310,7 @@ class TestReleaseConsumer:
                     # Model the same file lookup on Windows without file-symlink privileges.
                     lock.write_bytes(contents)
                     resolve = Path.resolve
-                    stack.enter_context(patch.object(Path, "resolve", lambda path, *args, **kwargs: target if path == lock else resolve(path, *args, **kwargs)))
+                    stack.enter_context(attribute(Path, "resolve", lambda path, *args, **kwargs: target if path == lock else resolve(path, *args, **kwargs)))
                 for present in (True, False):
                     if not present:
                         target.unlink()
@@ -406,7 +406,7 @@ class TestReleaseConsumer:
             lambda: check_release(self.root, policy=self.policy, previous_tag="v1.2.2"),
             self.plan,
         ):
-            with subtests.test(operation=operation), patch("os.walk", side_effect=unreadable):
+            with subtests.test(operation=operation), substitute("os.walk", unreadable):
                 with pytest.raises(ValueError, match="cannot inspect active Markdown.*docs"):
                     operation()
             assert snapshot(self.root) == before
@@ -456,7 +456,7 @@ class TestReleaseConsumer:
         directory.mkdir()
         (directory / "report.json").write_bytes(b"{}")
         original = Path.is_junction
-        with patch.object(Path, "is_junction", lambda path: path == directory or original(path)):
+        with attribute(Path, "is_junction", lambda path: path == directory or original(path)):
             with pytest.raises(ValueError, match="symbolic link|junction"):
                 discover_release(self.root, policy=self.policy, adapter=ReleaseAdapter(("data/report.json",)))
         linked = self.root / "linked"
@@ -480,7 +480,7 @@ class TestReleaseConsumer:
             for newline in ("\n", "\r\n"):
                 with subtests.test(encoding=encoding, newline=newline):
                     with io.BytesIO() as buffer, io.TextIOWrapper(buffer, encoding=encoding, newline=newline) as stdout:
-                        with patch("sys.stdout", stdout):
+                        with substitute("sys.stdout", stdout):
                             assert main(["--root", str(self.root), "changelog", "notes", "v1.2.3"]) == 0
                         stdout.flush()
                         assert buffer.getvalue() == body.encode()
@@ -624,14 +624,14 @@ class TestReleaseConsumer:
             iterator = original_walk(path, *args, **kwargs)
             while True:
                 # Guard traversal without intercepting Windows temporary cleanup.
-                with patch("os.scandir", scandir):
+                with substitute("os.scandir", scandir):
                     entry = next(iterator, None)
                 if entry is None:
                     return
                 yield entry
 
         before = snapshot(self.root)
-        with patch.object(Path, "is_junction", lambda path: path.name == "linked" or original_junction(path)), patch.object(Path, "walk", walk):
+        with attribute(Path, "is_junction", lambda path: path.name == "linked" or original_junction(path)), attribute(Path, "walk", walk):
             with pytest.raises(ValueError, match="junction"):
                 self.plan(adapter=ReleaseAdapter(validate=mutate))
         assert snapshot(self.root) == before
@@ -663,7 +663,7 @@ class TestReleaseConsumer:
                 raise OSError("simulated release publication failure")
             return replace_path(source, target)
 
-        with patch.object(Path, "replace", fail_once), pytest.raises(OSError, match="publication failure"):
+        with attribute(Path, "replace", fail_once), pytest.raises(OSError, match="publication failure"):
             apply_release(plan)
         assert snapshot(self.root) == before
 
@@ -678,7 +678,7 @@ class TestReleaseConsumer:
                 raise OSError("simulated release failure")
             return replace_path(source, target)
 
-        with patch.object(Path, "replace", fail), pytest.raises(ExceptionGroup) as raised:
+        with attribute(Path, "replace", fail), pytest.raises(ExceptionGroup) as raised:
             apply_release(plan)
         recovery = raised.value.exceptions[1]
         assert isinstance(recovery, RecoveryError)
@@ -719,7 +719,7 @@ class TestReleaseConsumer:
         import subprocess
 
         response = subprocess.CompletedProcess(["gh"], 0, json.dumps(releases).encode(), b"")
-        with patch("shutil.which", return_value=str(Path(__file__).resolve())), patch("subprocess.run", return_value=response):
+        with substitute("shutil.which", returns(str(Path(__file__).resolve()))), substitute("subprocess.run", returns(response)):
             result = published_releases(self.root)
         assert [item.tag for item in result] == ["v1.2.10", "v1.2.9"]
 
@@ -728,7 +728,7 @@ class TestReleaseConsumer:
 
         payload = b'[{"tagName":"v1.2.3","isDraft":true,"isDraft":false,"isPrerelease":false,"publishedAt":"2026-09-01T00:00:00Z"}]'
         response = subprocess.CompletedProcess(["gh"], 0, payload, b"")
-        with patch("shutil.which", return_value=str(Path(__file__).resolve())), patch("subprocess.run", return_value=response):
+        with substitute("shutil.which", returns(str(Path(__file__).resolve()))), substitute("subprocess.run", returns(response)):
             with pytest.raises(ValueError, match="duplicate"):
                 published_releases(self.root)
 
@@ -737,7 +737,7 @@ class TestReleaseConsumer:
 
         previews = [{"tagName": f"v1.0.{index}-rc.1", "isDraft": False, "isPrerelease": True} for index in range(1000)]
         response = subprocess.CompletedProcess(["gh"], 0, json.dumps(previews).encode(), b"")
-        with patch("shutil.which", return_value=str(Path(__file__).resolve())), patch("subprocess.run", return_value=response):
+        with substitute("shutil.which", returns(str(Path(__file__).resolve()))), substitute("subprocess.run", returns(response)):
             with pytest.raises(ValueError, match="1000-release limit"):
                 published_releases(self.root)
 
@@ -757,7 +757,7 @@ class TestFirstRelease:
 
     def test_offline_first_release_is_transactional_and_idempotent(self):
         before = {path.name: path.read_bytes() for path in self.root.iterdir()}
-        with patch("subprocess.run", side_effect=AssertionError("offline planning called a process")):
+        with substitute("subprocess.run", raises(AssertionError("offline planning called a process"))):
             plan = self.plan(offline=True)
             assert plan.context.previous_tag is None
             assert {path.name: path.read_bytes() for path in self.root.iterdir()} == before
@@ -778,8 +778,8 @@ class TestFirstRelease:
         ):
             with (
                 subtests.test(history=raw),
-                patch("shutil.which", return_value=str(Path(__file__).resolve())),
-                patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, json.dumps(raw).encode(), b"")),
+                substitute("shutil.which", returns(str(Path(__file__).resolve()))),
+                substitute("subprocess.run", returns(subprocess.CompletedProcess([], 0, json.dumps(raw).encode(), b""))),
             ):
                 if succeeds:
                     assert self.plan().context.previous_tag is None
@@ -787,8 +787,8 @@ class TestFirstRelease:
                     with pytest.raises(ValueError, match="empty stable published"):
                         self.plan()
         with (
-            patch("shutil.which", return_value=str(Path(__file__).resolve())),
-            patch("subprocess.run", side_effect=subprocess.CalledProcessError(1, ["gh"], stderr=b"unavailable")),
+            substitute("shutil.which", returns(str(Path(__file__).resolve()))),
+            substitute("subprocess.run", raises(subprocess.CalledProcessError(1, ["gh"], stderr=b"unavailable"))),
             pytest.raises(subprocess.CalledProcessError),
         ):
             self.plan()

@@ -10,7 +10,6 @@ from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, assert_type
-from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -18,14 +17,8 @@ from research_repo_tools import process as subprocess_utils
 from research_repo_tools.process import (
     DEFAULT_COMMAND_TIMEOUT_SECONDS,
     ExecutableNotFoundError,
-    _build_run_kwargs,
-    check_git_history,
-    check_git_repo,
     cpu_description,
-    find_project_root,
     format_exception_diagnostics,
-    get_git_commit_hash,
-    get_git_remote_url,
     get_safe_executable,
     resolve_executable,
     run_cargo_command,
@@ -33,6 +26,7 @@ from research_repo_tools.process import (
     run_git_command_with_input,
     run_safe_command,
 )
+from tests.doubles import Recorder, attribute, expected_call, returns, substitute
 from tests.fixture_environment import git_environment
 
 
@@ -77,41 +71,6 @@ def invocation_directory(tmp_path, monkeypatch):
             monkeypatch.setenv(name, value)
 
 
-@pytest.fixture
-def invocation_repository(tmp_path, monkeypatch, git_mutations_allowed):
-    """Exercise Git helpers in a minimal disposable repository."""
-    root = tmp_path / "repository"
-    root.mkdir()
-    for args in (
-        ["init", "--quiet"],
-        [
-            "-c",
-            "user.name=Test Author",
-            "-c",
-            "user.email=test@example.invalid",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "--allow-empty",
-            "--quiet",
-            "-m",
-            "Initial fixture",
-        ],
-        ["remote", "add", "origin", "https://example.invalid/consumer.git"],
-    ):
-        subprocess.run(["git", "--no-pager", *args], cwd=root, check=True, capture_output=True, timeout=30)
-    monkeypatch.chdir(root)
-    return root
-
-
-def test_repository_identity_and_history_are_read_from_the_consumer(invocation_repository):
-    assert check_git_repo() is True
-    assert check_git_history() is True
-    expected = run_git_command(["rev-parse", "HEAD"], cwd=invocation_repository).stdout.strip()
-    assert get_git_commit_hash() == expected
-    assert get_git_remote_url() == "https://example.invalid/consumer.git"
-
-
 class TestGetSafeExecutable:
     @pytest.mark.parametrize("command", ["echo", "git", "ls"])
     def test_finds_existing_executables(self, command) -> None:
@@ -124,12 +83,12 @@ class TestGetSafeExecutable:
         assert Path(result).name.startswith(command)
         assert Path(result).is_absolute()
 
-    @pytest.mark.parametrize("fake_command", ["definitely-nonexistent-command-xyz", "fake-command-for-testing", "nonexistent123"])
-    def test_raises_on_nonexistent_executables(self, fake_command) -> None:
-        """Test that it raises ExecutableNotFoundError for nonexistent commands."""
-        with pytest.raises(ExecutableNotFoundError, match="not found in PATH") as exc_info:
-            get_safe_executable(fake_command)
-        assert fake_command in str(exc_info.value)
+    def test_raises_on_nonexistent_executable(self) -> None:
+        command = "definitely-nonexistent-command-xyz"
+        with pytest.raises(ExecutableNotFoundError) as caught:
+            get_safe_executable(command)
+        assert isinstance(caught.value, Exception)
+        assert str(caught.value) == f"Required executable '{command}' not found in PATH or at the explicit path"
 
     def test_returns_full_executable_path(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         selected = str(tmp_path / "bin" / "git")
@@ -240,63 +199,9 @@ class TestRunGitCommand:
         assert result.returncode != 0
         assert isinstance(result.stdout, str)
 
-    def test_runs_simple_git_command(self, invocation_repository) -> None:
-        result = run_git_command(["rev-parse", "--git-dir"])
-        assert result.returncode == 0
-        assert result.stdout.strip()
 
-    def test_runs_git_with_full_path_and_defaults(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-        calls: dict[str, Any] = {}
-        monkeypatch.setattr(subprocess_utils, "resolve_executable", lambda command, **kwargs: f"/usr/bin/{command}")
-
-        def fake_run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-            calls["args"] = args
-            calls["kwargs"] = kwargs
-            return subprocess.CompletedProcess(args, 0, stdout="ok\n", stderr="")
-
-        monkeypatch.setattr(subprocess_utils.subprocess, "run", fake_run)
-        result = run_git_command(["status", "--short"], cwd=tmp_path)
-        assert result.stdout == "ok\n"
-        assert calls["args"] == ["/usr/bin/git", "status", "--short"]
-        assert calls["kwargs"]["cwd"] == tmp_path
-        assert calls["kwargs"]["capture_output"] is True
-        assert calls["kwargs"]["text"] is True
-        assert calls["kwargs"]["check"] is True
-        assert calls["kwargs"]["encoding"] == "utf-8"
-
-    def test_passes_safe_overrides_to_subprocess(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        calls: dict[str, Any] = {}
-        monkeypatch.setattr(subprocess_utils, "resolve_executable", lambda _command, **kwargs: "/usr/bin/git")
-
-        def fake_run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-            calls["args"] = args
-            calls["kwargs"] = kwargs
-            return subprocess.CompletedProcess(args, 1, stdout="", stderr="bad")
-
-        monkeypatch.setattr(subprocess_utils.subprocess, "run", fake_run)
-        result = run_git_command(["bad-subcommand"], check=False, timeout=10)
-        assert result.returncode == 1
-        assert calls["kwargs"]["check"] is False
-        assert calls["kwargs"]["timeout"] == 10
-
-    def test_rejects_insecure_kwargs_before_running(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        called = False
-        monkeypatch.setattr(subprocess_utils, "resolve_executable", lambda _command, **kwargs: "/usr/bin/git")
-
-        def fake_run(*_args: Any, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
-            nonlocal called
-            called = True
-            return subprocess.CompletedProcess([], 0)
-
-        monkeypatch.setattr(subprocess_utils.subprocess, "run", fake_run)
-        kwargs: dict[str, Any] = {"shell": True}
-        with pytest.raises(ValueError, match="shell=True is not allowed"):
-            run_git_command(["status"], **kwargs)
-        assert called is False
-
-
+@pytest.mark.skipif(shutil.which("cargo") is None, reason="cargo not installed in PATH")
 class TestRunCargoCommand:
-    @pytest.mark.skipif(shutil.which("cargo") is None, reason="cargo not installed in PATH")
     def test_cargo_version(self) -> None:
         """Test basic cargo command execution."""
         result = run_cargo_command(["--version"])
@@ -304,7 +209,6 @@ class TestRunCargoCommand:
         assert "cargo" in result.stdout.lower()
         assert isinstance(result.stdout, str)
 
-    @pytest.mark.skipif(shutil.which("cargo") is None, reason="cargo not installed in PATH")
     def test_cargo_command_with_custom_params(self) -> None:
         """Test cargo command with custom parameters."""
         result = run_cargo_command(["check", "--dry-run"], check=False)
@@ -313,18 +217,12 @@ class TestRunCargoCommand:
 
 
 class TestRunSafeCommand:
-    def test_basic_command_execution(self) -> None:
-        """Test basic command execution with default parameters."""
-        result = run_safe_command(sys.executable, ["-c", "import sys; print(sys.argv[1])", "hello world"])
+    def test_default_command_preserves_literal_arguments(self) -> None:
+        args = ["hello world", "$HOME"]
+        result = run_safe_command(sys.executable, ["-c", "import sys; print(*sys.argv[1:], sep='\\n')", *args])
         assert result.returncode == 0
-        assert result.stdout.strip() == "hello world"
         assert isinstance(result.stdout, str)
-
-    def test_text_parameter_enforced(self) -> None:
-        """Test that text parameter is enforced for security/stability."""
-        result = run_safe_command(sys.executable, ["-c", "import sys; print(sys.argv[1])", "test output"], text=False)
-        assert isinstance(result.stdout, str)
-        assert "test output" in result.stdout
+        assert result.stdout.splitlines() == args
 
     def test_custom_check_parameter(self) -> None:
         """Test overriding check parameter."""
@@ -336,82 +234,57 @@ class TestRunSafeCommand:
         result = run_safe_command(sys.executable, ["-c", "import sys; print(sys.argv[1])", "no capture"], capture_output=False)
         assert result.stdout is None
 
-    def test_multiple_custom_parameters(self) -> None:
-        """Test multiple custom parameters at once (text is enforced)."""
-        result = run_safe_command(sys.executable, ["-c", "import sys; print(sys.argv[1])", "multi param test"], text=False, check=False, capture_output=True)
+    def test_enforces_text_with_custom_options(self) -> None:
+        result = run_safe_command(sys.executable, ["-c", "print('multi param test')"], text=False, check=False, capture_output=True, timeout=10)
         assert isinstance(result.stdout, str)
         assert result.returncode == 0
-        assert "multi param test" in result.stdout
+        assert result.stdout.strip() == "multi param test"
 
     def test_nonexistent_command_raises_error(self) -> None:
         """Test that nonexistent commands raise ExecutableNotFoundError."""
         with pytest.raises(ExecutableNotFoundError):
             run_safe_command("definitely-nonexistent-command", ["arg"])
 
-    def test_additional_kwargs_passed_through(self) -> None:
-        """Test that additional kwargs are passed through to subprocess.run."""
-        result = run_safe_command(sys.executable, ["-c", "import sys; print(sys.argv[1])", "timeout test"], timeout=10)
-        assert result.returncode == 0
-        assert "timeout test" in result.stdout
 
-    def test_resolves_arbitrary_command_and_preserves_hardening(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        calls: dict[str, Any] = {}
-        monkeypatch.setattr(subprocess_utils, "resolve_executable", lambda command, **kwargs: f"/tools/{command}")
+@pytest.mark.parametrize(
+    ("run", "command", "args", "options", "status"),
+    [
+        pytest.param(run_git_command, "git", ["status", "--short"], {}, 0, id="git-defaults"),
+        pytest.param(run_git_command, "git", ["bad-subcommand"], {"check": False, "timeout": 10}, 1, id="git-overrides"),
+        pytest.param(run_cargo_command, "cargo", ["--version"], {}, 0, id="cargo"),
+        pytest.param(run_safe_command, "gnuplot", ["--version"], {}, 0, id="arbitrary-defaults"),
+        pytest.param(run_safe_command, "ruff", ["check", "-"], {"input": "value = 1\n", "timeout": 30}, 0, id="arbitrary-input"),
+        pytest.param(run_safe_command, "ruff", ["check"], {"timeout": 12.5}, 0, id="fractional-timeout"),
+        pytest.param(run_safe_command, "ruff", ["check"], {"timeout": 1800}, 0, id="longer-than-default"),
+        pytest.param(
+            run_safe_command,
+            "ruff",
+            ["check"],
+            {"capture_output": False, "text": False, "check": False, "timeout": 30, "encoding": "latin-1"},
+            0,
+            id="force-text",
+        ),
+    ],
+)
+def test_command_wrappers_resolve_and_forward_options(tmp_path, monkeypatch, run, command, args, options, status):
+    binary = tmp_path / "bin" / command
+    resolve = Recorder(returns(binary))
+    result = subprocess.CompletedProcess([str(binary), *args], status, stdout="ok\n" if not status else "", stderr="bad" if status else "")
+    execute = Recorder(returns(result))
+    monkeypatch.setattr(subprocess_utils, "resolve_executable", resolve)
+    monkeypatch.setattr(subprocess, "run", execute)
 
-        def fake_run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-            calls["args"] = args
-            calls["kwargs"] = kwargs
-            return subprocess.CompletedProcess(args, 0, stdout="ok", stderr="")
-
-        monkeypatch.setattr(subprocess_utils.subprocess, "run", fake_run)
-        result = run_safe_command("ruff", ["check", "-"], input="value = 1\n", timeout=30)
-        assert result.stdout == "ok"
-        assert calls["args"] == ["/tools/ruff", "check", "-"]
-        assert calls["kwargs"]["input"] == "value = 1\n"
-        assert calls["kwargs"]["timeout"] == 30
-        assert calls["kwargs"]["check"] is True
-
-
-class TestErrorHandling:
-    def test_executable_not_found_error_attributes(self) -> None:
-        """Test ExecutableNotFoundError has proper attributes."""
-        error = ExecutableNotFoundError("test message")
-        assert str(error) == "test message"
-        assert isinstance(error, Exception)
-
-    def test_git_functions_handle_missing_git(self, monkeypatch) -> None:
-        """Test git functions handle missing git executable gracefully."""
-
-        def mock_resolve_executable(command, **kwargs) -> str:
-            if command == "git":
-                raise ExecutableNotFoundError(f"Required executable '{command}' not found in PATH")
-            return "/bin/echo"
-
-        monkeypatch.setattr("research_repo_tools.process.resolve_executable", mock_resolve_executable)
-        assert check_git_repo() is False
-        assert check_git_history() is False
-        with pytest.raises(ExecutableNotFoundError):
-            get_git_commit_hash()
-        with pytest.raises(ExecutableNotFoundError):
-            get_git_remote_url()
-
-    def test_git_discovery_checks_handle_failed_git_commands(self, monkeypatch) -> None:
-        """Git discovery helpers return False for nonzero git probes."""
-
-        def mock_run_git_command(_args) -> None:
-            raise subprocess.CalledProcessError(128, "git")
-
-        monkeypatch.setattr("research_repo_tools.process.run_git_command", mock_run_git_command)
-        assert check_git_repo() is False
-        assert check_git_history() is False
+    cwd = tmp_path if command == "git" else None
+    positional = (command, args) if run is run_safe_command else (args,)
+    actual = run(*positional, cwd=cwd, **options)
+    assert (actual.returncode, actual.stdout, actual.stderr) == (status, result.stdout, result.stderr)
+    assert resolve.calls == [expected_call(command, cwd=cwd, env=None)]
+    defaults = {"capture_output": True, "check": True, "encoding": "utf-8", "timeout": DEFAULT_COMMAND_TIMEOUT_SECONDS}
+    assert execute.calls == [expected_call([str(binary), *args], cwd=cwd, **(defaults | options | {"text": True}))]
+    assert math.isfinite(execute.calls[0].kwargs["timeout"])
 
 
 class TestSecurityFeatures:
-    def test_no_shell_execution(self) -> None:
-        """Test that commands don't use shell=True."""
-        result = run_safe_command(sys.executable, ["-c", "import sys; print(sys.argv[1])", "$HOME"])
-        assert result.stdout.strip() == "$HOME"
-
     @pytest.mark.skipif(shutil.which("git") is None, reason="git not installed in PATH")
     def test_check_parameter_security_default(self) -> None:
         """Test that check=True is the default for security."""
@@ -419,41 +292,26 @@ class TestSecurityFeatures:
             run_safe_command("git", ["invalid-git-subcommand-xyz"])
 
     @pytest.mark.parametrize(
-        ("function", "args", "kwargs"),
+        ("function", "args", "key", "value"),
         [
-            (run_git_command, (["status"],), {"executable": "/malicious/fake/git"}),
-            (run_cargo_command, (["--version"],), {"executable": "/malicious/fake/cargo"}),
-            (run_safe_command, ("echo", ["test"]), {"executable": "/malicious/fake/command"}),
+            (run_git_command, (["status"],), "shell", True),
+            (run_git_command, (["status"],), "executable", "/malicious/fake/git"),
+            (run_cargo_command, (["--version"],), "executable", "/malicious/fake/cargo"),
+            (run_safe_command, ("echo", ["test"]), "executable", "/malicious/fake/command"),
+            (run_git_command_with_input, (["hash-object", "--stdin"], "test content"), "executable", "/malicious/fake/git"),
+            (run_git_command_with_input, (["hash-object", "--stdin"], "test content"), "input", "replacement"),
+            (run_git_command_with_input, (["hash-object", "--stdin"], "test content"), "stdin", subprocess.PIPE),
         ],
+        ids=["git-shell", "git-executable", "cargo-executable", "safe-executable", "stdin-executable", "stdin-input", "stdin-stream"],
     )
-    def test_rejects_executable_override(self, function, args, kwargs, monkeypatch) -> None:
-        """Test that functions reject executable override for security."""
-        called = {"run": False}
-
-        def fake_run(*_a: Any, **_k: Any) -> subprocess.CompletedProcess[str]:
-            called["run"] = True
-            msg = "subprocess.run should not be called on override"
-            raise AssertionError(msg)
-
-        monkeypatch.setattr("subprocess.run", fake_run)
-        with pytest.raises(ValueError, match="Overriding 'executable' is not allowed"):
-            function(*args, **kwargs)
-        assert called["run"] is False
-
-    def test_run_git_command_with_input_rejects_executable_override(self) -> None:
-        """Test that run_git_command_with_input raises ValueError when executable is overridden."""
-        with pytest.raises(ValueError, match="Overriding 'executable' is not allowed"):
-            run_git_command_with_input(["hash-object", "--stdin"], "test content", executable="/malicious/fake/git")
-
-    def test_run_git_command_with_input_rejects_input_override(self) -> None:
-        """Test that callers cannot replace the wrapper-managed input payload."""
-        with pytest.raises(ValueError, match="Overriding 'input' is not allowed"):
-            run_git_command_with_input(["hash-object", "--stdin"], "test content", input="replacement")
-
-    def test_run_git_command_with_input_rejects_stdin_override(self) -> None:
-        """Test that callers cannot replace the wrapper-managed stdin stream."""
-        with pytest.raises(ValueError, match="Overriding 'stdin' is not allowed"):
-            run_git_command_with_input(["hash-object", "--stdin"], "test content", stdin=subprocess.PIPE)
+    def test_rejects_overrides_before_launch(self, function, args, key, value, monkeypatch) -> None:
+        execute = Recorder()
+        monkeypatch.setattr(subprocess_utils, "resolve_executable", returns("/usr/bin/selected"))
+        monkeypatch.setattr(subprocess, "run", execute)
+        forbidden = "shell=True" if key == "shell" else f"Overriding '{key}'"
+        with pytest.raises(ValueError, match=f"{forbidden} is not allowed in {function.__name__}"):
+            function(*args, **{key: value})
+        assert execute.calls == []
 
     @pytest.mark.parametrize(
         ("run_options", "expected_encoding", "expected_errors"),
@@ -480,69 +338,6 @@ class TestSecurityFeatures:
         result = run_git_command_with_input(["hash-object", "--stdin"], "café", **run_options)
         assert result.stdout == "café".encode(expected_encoding, expected_errors).decode(expected_encoding, expected_errors)
         assert observed == {"payload": "café".encode(expected_encoding, expected_errors)}
-
-
-class TestBuildRunKwargs:
-    def test_defaults(self) -> None:
-        kwargs = _build_run_kwargs("test_func")
-        assert kwargs["capture_output"] is True
-        assert kwargs["text"] is True
-        assert kwargs["check"] is True
-        assert kwargs["encoding"] == "utf-8"
-        assert kwargs["timeout"] == DEFAULT_COMMAND_TIMEOUT_SECONDS
-        assert math.isfinite(kwargs["timeout"])
-
-    def test_rejects_shell_true(self) -> None:
-        kwargs: dict[str, Any] = {"shell": True}
-        with pytest.raises(ValueError, match="shell=True is not allowed in test_function"):
-            _build_run_kwargs("test_function", **kwargs)
-
-    def test_rejects_executable_override(self) -> None:
-        kwargs: dict[str, Any] = {"executable": "/malicious/fake-git"}
-        with pytest.raises(ValueError, match="Overriding 'executable' is not allowed in test_function"):
-            _build_run_kwargs("test_function", **kwargs)
-
-    def test_strips_text_kwarg(self) -> None:
-        """User-provided text=False is ignored; we always enforce text=True."""
-        kwargs = _build_run_kwargs("test_func", text=False)
-        assert kwargs["text"] is True
-
-    def test_allows_check_false(self) -> None:
-        kwargs = _build_run_kwargs("test_func", check=False)
-        assert kwargs["check"] is False
-
-    def test_respects_custom_encoding(self) -> None:
-        kwargs = _build_run_kwargs("test_func", encoding="latin-1")
-        assert kwargs["encoding"] == "latin-1"
-
-    @pytest.mark.parametrize("timeout", [12.5, 1800], ids=["fractional", "longer-than-default"])
-    def test_respects_custom_timeout(self, timeout: float) -> None:
-        kwargs = _build_run_kwargs("test_func", timeout=timeout)
-        assert kwargs["timeout"] == timeout
-
-    def test_allows_safe_overrides_and_extra_kwargs(self) -> None:
-        kwargs = _build_run_kwargs("test_function", capture_output=False, check=False, timeout=30)
-        assert kwargs["capture_output"] is False
-        assert kwargs["check"] is False
-        assert kwargs["timeout"] == 30
-        assert kwargs["text"] is True
-
-
-class TestFindProjectRoot:
-    def test_accepts_nested_directory_start(self, tmp_path: Path) -> None:
-        root = tmp_path / "checkout"
-        nested = root / "target" / "wheel"
-        nested.mkdir(parents=True)
-        (root / "Cargo.toml").write_text("[package]\n", encoding="utf-8", newline="\n")
-        assert find_project_root(nested) == root
-
-    def test_accepts_file_start(self, tmp_path: Path) -> None:
-        root = tmp_path / "checkout"
-        source = root / "scripts" / "tool.py"
-        source.parent.mkdir(parents=True)
-        source.write_text("", encoding="utf-8", newline="\n")
-        (root / "Cargo.toml").write_text("[package]\n", encoding="utf-8", newline="\n")
-        assert find_project_root(source) == root
 
 
 class TestFormatExceptionDiagnostics:
@@ -581,13 +376,13 @@ class TestRunGitCommandWithInput:
     )
     def test_input_forwarded_without_newline_or_encoding_changes(self, args: list[str], contents: str | bytes, expected: bytes) -> None:
         with (
-            patch("research_repo_tools.process.resolve_executable", return_value="/usr/bin/git") as mock_executable,
-            patch("research_repo_tools.process.subprocess.run", return_value=subprocess.CompletedProcess(["git"], 0, b"", b"")) as mock_run,
+            substitute("research_repo_tools.process.resolve_executable", Recorder(returns("/usr/bin/git"))) as mock_executable,
+            substitute("research_repo_tools.process.subprocess.run", Recorder(returns(subprocess.CompletedProcess(["git"], 0, b"", b"")))) as mock_run,
         ):
             run_git_command_with_input(args, input_data=contents)
-        mock_executable.assert_called_once_with("git", cwd=None, env=None)
-        mock_run.assert_called_once()
-        _args, kwargs = mock_run.call_args
+        assert mock_executable.calls == [expected_call("git", cwd=None, env=None)]
+        assert len(mock_run.calls) == 1
+        _args, kwargs = mock_run.calls[-1]
         assert kwargs["input"] == expected
         assert "stdin" not in kwargs
         assert kwargs["text"] is False
@@ -719,60 +514,10 @@ class TestAdditionalHelpers:
     def test_cpu_description_uses_macos_brand_and_architecture(self) -> None:
         result = subprocess_utils.subprocess.CompletedProcess(args=["sysctl"], returncode=0, stdout="Apple M4 Pro\n", stderr="")
         with (
-            patch.object(subprocess_utils, "_host_system_machine", return_value=("Darwin", "arm64")),
-            patch("research_repo_tools.process.run_command", return_value=result) as probe,
+            attribute(subprocess_utils, "_host_system_machine", returns(("Darwin", "arm64"))),
+            substitute("research_repo_tools.process.run_command", Recorder(returns(result))) as probe,
         ):
             cwd = Path("working-directory")
             env = {"PATH": "selected-tools"}
             assert cpu_description(cwd=cwd, env=env, timeout=7) == "Apple M4 Pro (arm64)"
-            probe.assert_called_once_with("sysctl", ["-n", "machdep.cpu.brand_string"], cwd=cwd, env=env, timeout=7)
-
-    def test_run_cargo_command_uses_safe_executable(self) -> None:
-        with (
-            patch("research_repo_tools.process.resolve_executable", return_value="/usr/bin/cargo") as mock_executable,
-            patch("research_repo_tools.process.subprocess.run") as mock_run,
-        ):
-            run_cargo_command(["--version"])
-        mock_executable.assert_called_once_with("cargo", cwd=None, env=None)
-        mock_run.assert_called_once()
-        args, _kwargs = mock_run.call_args
-        assert args[0] == ["/usr/bin/cargo", "--version"]
-
-    def test_run_safe_command_uses_safe_executable(self) -> None:
-        with (
-            patch("research_repo_tools.process.resolve_executable", return_value="/usr/bin/gnuplot") as mock_executable,
-            patch("research_repo_tools.process.subprocess.run") as mock_run,
-        ):
-            run_safe_command("gnuplot", ["--version"])
-        mock_executable.assert_called_once_with("gnuplot", cwd=None, env=None)
-        mock_run.assert_called_once()
-        args, _kwargs = mock_run.call_args
-        assert args[0] == ["/usr/bin/gnuplot", "--version"]
-
-    @patch("research_repo_tools.process.run_git_command")
-    def test_git_convenience_helpers(self, mock_run_git: MagicMock) -> None:
-
-        def fake_run_git(args: list[str], **_kwargs: object) -> subprocess_utils.subprocess.CompletedProcess[str]:
-            stdout_by_args = {
-                ("rev-parse", "HEAD"): "abc123def456\n",
-                ("remote", "get-url", "origin"): "https://github.com/example/repo.git\n",
-                ("rev-parse", "--git-dir"): ".git\n",
-                ("log", "--oneline", "-n", "1"): "abc123d message\n",
-            }
-            return subprocess_utils.subprocess.CompletedProcess(args=["git", *args], returncode=0, stdout=stdout_by_args[tuple(args)])
-
-        mock_run_git.side_effect = fake_run_git
-        assert get_git_commit_hash() == "abc123def456"
-        assert get_git_remote_url() == "https://github.com/example/repo.git"
-        assert check_git_repo() is True
-        assert check_git_history() is True
-        assert [call_args.args[0] for call_args in mock_run_git.call_args_list] == [
-            ["rev-parse", "HEAD"],
-            ["remote", "get-url", "origin"],
-            ["rev-parse", "--git-dir"],
-            ["log", "--oneline", "-n", "1"],
-        ]
-
-    def test_find_project_root(self, tmp_path) -> None:
-        (tmp_path / "Cargo.toml").write_text('[package]\nname = "consumer"\nversion = "1.0.0"\n', newline="\n")
-        assert (find_project_root() / "Cargo.toml").is_file()
+            assert probe.calls == [expected_call("sysctl", ["-n", "machdep.cpu.brand_string"], cwd=cwd, env=env, timeout=7)]

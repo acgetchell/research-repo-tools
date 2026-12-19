@@ -9,13 +9,13 @@ import re
 import subprocess
 import tempfile
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 
 from research_repo_tools import cli
 from research_repo_tools.cargo_docs import check_documentation
 from research_repo_tools.process import run_command
+from tests.doubles import raises, substitute, temporary_mapping
 from tests.fixture_environment import cargo_environment, rust_channel
 
 STABLE_RUST = rust_channel()
@@ -49,7 +49,7 @@ class TestCargoDocumentation:
         area = Path(directory.name).resolve()
         self.root = area / "consumer"
         self.root.mkdir()
-        resources.enter_context(patch.dict(os.environ, cargo_environment(area / "cargo-home"), clear=True))
+        resources.enter_context(temporary_mapping(os.environ, cargo_environment(area / "cargo-home"), clear=True))
         self.manifest = self.root / "Cargo.toml"
         self.manifest.write_bytes(MANIFEST)
         self.guide = self.root / "guide.md"
@@ -106,7 +106,7 @@ class TestCargoDocumentation:
             b'\n#[cfg(doc)]\n#[cfg(docsrs)]\ncompile_error!("docsrs cfg was enabled automatically");\n'
         )
         # Cargo config, and not any caller's Rust flags, should supply consumer_doc.
-        with patch.dict("os.environ", {"RUSTDOCFLAGS": "--check-cfg=cfg(consumer_doc,explicit_doc,docsrs)"}):
+        with temporary_mapping(os.environ, {"RUSTDOCFLAGS": "--check-cfg=cfg(consumer_doc,explicit_doc,docsrs)"}):
             # Environment flags take precedence over Cargo's build.rustdocflags.
             with pytest.raises(subprocess.CalledProcessError) as raised:
                 check_documentation(self.root, "docs-fixture", cfg=("explicit_doc",))
@@ -118,7 +118,7 @@ class TestCargoDocumentation:
         assert evidence.cfg == ("explicit_doc",)
 
     def test_unsupported_settings_fail_clearly_on_stable(self):
-        with patch("research_repo_tools.cargo_docs.run_command", side_effect=AssertionError("invalid settings reached Cargo")):
+        with substitute("research_repo_tools.cargo_docs.run_command", raises(AssertionError("invalid settings reached Cargo"))):
             with pytest.raises(ValueError, match="array"):
                 check_documentation(self.root, "docs-fixture", features="extra")  # ty: ignore[invalid-argument-type]  One feature is not a sequence of characters.
             with pytest.raises(ValueError, match="booleans"):
@@ -127,6 +127,6 @@ class TestCargoDocumentation:
         with pytest.raises(subprocess.CalledProcessError) as raised:
             check_documentation(self.root, "docs-fixture", cfg=("docsrs",))
         assert b"may not be used on the stable release channel" in raised.value.stderr
-        with patch.dict("os.environ", {"RUSTC_BOOTSTRAP": "1"}):
+        with temporary_mapping(os.environ, {"RUSTC_BOOTSTRAP": "1"}):
             with pytest.raises(ValueError, match="requires RUSTC_BOOTSTRAP to be unset"):
                 check_documentation(self.root, "docs-fixture")

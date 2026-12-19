@@ -15,7 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.fixtures import load_script
+from tests.fixtures import deny_scan, load_script
 
 pytest_plugins = ("pytester",)
 ROOT = Path(__file__).resolve().parents[2]
@@ -30,6 +30,27 @@ def test_install_manifest_preserves_native_path_characters(install_checker):
     paths = [r"C:\Research 📈\wheel file.whl", 'quoted "name"\twith DEL\x7f']
     manifest = f"artifact = {install_checker.string_literal(paths[0])}\ninputs = {install_checker.string_array(paths)}\n"
     assert tomllib.loads(manifest) == {"artifact": paths[0], "inputs": paths}
+
+
+def test_consumer_inventory_distinguishes_same_named_suites_and_ignores_support_files(tmp_path, install_checker):
+    completed = {"releases/public_validation_consumer.py"}
+    missing = "validation/public_validation_consumer.py"
+    for name in (*completed, missing, "support.py"):
+        module = tmp_path / name
+        module.parent.mkdir(exist_ok=True)
+        module.touch()
+    with pytest.raises(ValueError, match="installed consumer suite inventory differs") as rejected:
+        install_checker.verify_consumer_inventory(tmp_path, completed)
+    assert missing in str(rejected.value)
+    install_checker.verify_consumer_inventory(tmp_path, completed | {missing})
+
+
+def test_consumer_inventory_rejects_a_partial_scan(tmp_path, install_checker):
+    blocked = tmp_path / "blocked"
+    blocked.mkdir()
+    (blocked / "public_missing_consumer.py").touch()
+    with deny_scan(blocked), pytest.raises(PermissionError, match="denied inventory"):
+        install_checker.verify_consumer_inventory(tmp_path, set())
 
 
 def collected_selections(pytester: pytest.Pytester, suite: str) -> set[str]:
@@ -61,13 +82,20 @@ def test_installed_acquisition_selections_cover_each_test_once(install_checker, 
     ("entry", "effect", "diagnostic"),
     [
         ("__init__", "pass", None),
-        ("omitted", None, "installed distribution is missing modules: ['omitted.py']"),
-        ("__init__", "from pathlib import Path; Path('generated').touch()", "imports changed consumer files"),
-        ("handler", "from pathlib import Path; Path('README.md').write_bytes(b'replaced')", "imports changed consumer files"),
+        ("omitted", None, "AssertionError: installed distribution is missing modules: ['omitted.py']"),
+        (
+            "__init__",
+            "import sys\nfrom pathlib import Path\nblocked = Path(sys.argv[1]) / 'src/research_repo_tools'\n"
+            "def deny(event, args):\n    if event == 'os.scandir' and Path(args[0]) == blocked: raise PermissionError('blocked source scan')\n"
+            "sys.addaudithook(deny)",
+            "PermissionError: blocked source scan",
+        ),
+        ("__init__", "from pathlib import Path; Path('generated').touch()", "AssertionError: imports changed consumer files"),
+        ("handler", "from pathlib import Path; Path('README.md').write_bytes(b'replaced')", "AssertionError: imports changed consumer files"),
         (
             "__init__",
             "import socket\ntry: socket.getaddrinfo('127.0.0.1', 0, flags=socket.AI_NUMERICHOST)\nexcept AssertionError: pass",
-            "imports attempted network access: ['socket.getaddrinfo']",
+            "AssertionError: imports attempted network access: ['socket.getaddrinfo']",
         ),
     ],
 )
@@ -108,7 +136,7 @@ def test_install_import_probe_checks_module_inventory_and_side_effects(tmp_path:
         assert result.stderr == ""
     else:
         assert result.returncode == 1
-        assert f"AssertionError: {diagnostic}" in result.stderr
+        assert diagnostic in result.stderr
 
 
 @pytest.mark.parametrize("utf8_setting", ["0", "1"])
@@ -343,7 +371,14 @@ def test_changelog_only_runs_one_installed_generation_contract_per_artifact(
     monkeypatch.setattr(install_checker.shutil, "which", lambda program: program)
     monkeypatch.setattr(install_checker, "run", lambda *args, **kwargs: "")
     calls = []
-    monkeypatch.setattr(install_checker, "run_consumer_suite", lambda python, args, **kwargs: calls.append((python, args)))
+
+    def record_suite(python, args, **kwargs):
+        copied_tests = Path(args[0]).parents[1]
+        for helper in ("conftest.py", "doubles.py", "fixture_environment.py"):
+            assert (copied_tests / helper).read_bytes() == (ROOT / "tests" / helper).read_bytes()
+        calls.append((python, args))
+
+    monkeypatch.setattr(install_checker, "run_consumer_suite", record_suite)
     install_checker.check(distribution_inventory, changelog_only=True)
     assert len(calls) == 2
     assert {python.parent.parent.parent.name for python, _ in calls} == {"wheel", "sdist"}

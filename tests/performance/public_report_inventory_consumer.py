@@ -4,7 +4,6 @@ import io
 import tempfile
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 
@@ -14,6 +13,7 @@ from research_repo_tools.evidence import Evidence, Provenance, publish_evidence
 from research_repo_tools.performance_reports import load_report_plan
 from research_repo_tools.publication import publish_publication
 from research_repo_tools.report_inventory import StaleReport, check_report
+from tests.doubles import attribute, raises, substitute
 
 
 def snapshot(root):
@@ -33,7 +33,7 @@ class TestReportInventory:
                 root = Path(temporary)
                 self.fixture(root, schema)
                 before = snapshot(root)
-                with patch("research_repo_tools.measurement.measure_pair", side_effect=AssertionError("check measured")):
+                with substitute("research_repo_tools.measurement.measure_pair", raises(AssertionError("check measured"))):
                     assert check_report(root, "report.toml") == "uninitialized"
                     output = io.StringIO()
                     with redirect_stdout(output):
@@ -89,7 +89,7 @@ class TestReportInventory:
             # exercised by the common publication/path suite when supported.
             original = Path.is_symlink
             for name in ("publication.toml", "docs", "scratch"):
-                with subtests.test(name=name), patch.object(Path, "is_symlink", lambda path: path == root / name or original(path)):
+                with subtests.test(name=name), attribute(Path, "is_symlink", lambda path: path == root / name or original(path)):
                     with pytest.raises(ValueError, match="link"):
                         check_report(root, "report.toml")
 

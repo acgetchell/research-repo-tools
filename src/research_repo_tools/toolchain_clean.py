@@ -16,6 +16,7 @@ from packaging.version import Version
 from research_repo_tools import config, toolchain, toolchain_config
 from research_repo_tools._git_checkout import _in_checkout
 from research_repo_tools._venv_config import configuration_fields
+from research_repo_tools.files import _read_if_present
 from research_repo_tools.process import ExecutableNotFoundError, run_safe_command
 from research_repo_tools.tool_pins import SEMVER, STABLE
 
@@ -248,7 +249,7 @@ def plan_clean(settings: config.Config, *, keep_roots: tuple[Path, ...] = ()) ->
                 removals.append(_removal("rust", installed))
     removals.extend(_python_removals(runtime, plans))
     declarations = tuple(
-        (path, path.read_bytes() if path.exists() else None)
+        (path, _read_if_present(path))
         for plan in plans
         for name in ("pyproject.toml", ".python-version", "rust-toolchain.toml")
         for path in (plan.root / name,)

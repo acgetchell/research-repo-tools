@@ -3,7 +3,6 @@
 import argparse
 import os
 import tempfile
-from collections.abc import Callable
 from pathlib import Path
 from typing import assert_never
 
@@ -138,23 +137,21 @@ def add_command(commands, name: str) -> None:
         command.add_argument("--output", help="write target JSON here; otherwise print JSON when --commit is supplied")
 
 
-def _outputs(
-    args: argparse.Namespace, settings: Config, retained: evidence.Evidence, *, inputs: tuple[str, ...] = (), verify: Callable[[], None] | None = None
-) -> None:
+def _outputs(args: argparse.Namespace, settings: Config, retained: evidence.Evidence, *, inputs: tuple[str, ...] = ()) -> None:
     root = settings.root
-    targets = tuple(_path(root, name) for name in (args.payload, args.manifest, *([args.report] if args.report else [])))
-    _validate_distinct_paths((*targets, *(_path(root, name) for name in inputs)))
+    payload, manifest = _path(root, args.payload), _path(root, args.manifest)
     reports = {}
-    if args.report:
+    if args.report is not None:
         from research_repo_tools.complete_runs import RUN_SCHEMAS, render_run
 
-        report = (
+        reports[_path(root, args.report)] = (
             render_run(retained, report_path=args.report, payload_path=args.payload, manifest_path=args.manifest)
             if retained.payload_schema in RUN_SCHEMAS
             else render_report(retained)
         )
-        reports[_path(root, args.report)] = report
-    evidence.publish_evidence(retained, targets[0], targets[1], reports=reports, verify=verify)
+    targets = (payload, manifest, *reports)
+    _validate_distinct_paths((*targets, *(_path(root, name) for name in inputs)))
+    evidence.publish_evidence(retained, payload, manifest, reports=reports, immutable=targets if args.action == "convert" else ())
 
 
 def _asset_pair(args: argparse.Namespace, settings: Config) -> evidence.Evidence:

@@ -10,6 +10,7 @@ import pytest
 
 from research_repo_tools import cli, uv_update
 from research_repo_tools.toml_source import string_literal
+from tests.fixtures import snapshot
 
 
 @pytest.fixture
@@ -85,7 +86,7 @@ def test_failed_upgrade_preserves_repository_files(project, monkeypatch):
     installed = project / ("uv.exe" if os.name == "nt" else "uv")
     installed.touch()
     standalone_receipt(project, installed)
-    originals = {path: path.read_bytes() for path in project.rglob("*") if path.is_file()}
+    originals = snapshot(project)
     monkeypatch.setattr(uv_update, "resolve_executable", lambda _, **kwargs: str(installed))
     monkeypatch.setattr(uv_update, "check_uv", lambda **_: "0.12.15")
 
@@ -97,7 +98,7 @@ def test_failed_upgrade_preserves_repository_files(project, monkeypatch):
     monkeypatch.setattr(uv_update, "run_safe_command", run)
     with pytest.raises(RuntimeError, match="project pin unchanged"):
         uv_update.update(project)
-    assert {path: path.read_bytes() for path in project.rglob("*") if path.is_file()} == originals
+    assert snapshot(project) == originals
 
 
 def test_invalid_manifest_fails_before_upgrade(project, monkeypatch):

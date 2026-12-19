@@ -11,10 +11,11 @@ import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 from urllib.parse import quote
 
 from research_repo_tools._git_checkout import git_context, require_checkout
+from research_repo_tools._parsed_values import typed_entries
 from research_repo_tools.archives import ArchiveLimits, _extract_archive
 from research_repo_tools.criterion import SAMPLE_SCHEMA, Sample, parse_sample, serialize_sample
 from research_repo_tools.evidence import (
@@ -35,6 +36,7 @@ from research_repo_tools.release_discovery import normalize_tag
 
 __all__ = [
     "GitHubRelease",
+    "ReleaseAsset",
     "ReleasePublicationUnknownError",
     "ReleaseTarget",
     "download_release_asset",
@@ -186,9 +188,59 @@ def _resolve_tag_commit(tag: str, read: Callable[[str], object]) -> str:
     raise ValueError("remote tag does not resolve to one bounded commit identity")
 
 
+type _AssetIdentity = tuple[str, int, int, str | None]
+type _UploadState = Literal["uploaded", "starter"]
+
+
 @dataclass(frozen=True, slots=True)
+class ReleaseAsset:
+    """One observed release file. Missing historical state never establishes a completed upload."""
+
+    name: str
+    identifier: int
+    size: int
+    digest: str | None
+    state: _UploadState | None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str) or type(self.identifier) is not int or self.identifier <= 0 or type(self.size) is not int or self.size < 0:
+            raise ValueError("invalid release asset name, identity or size")
+        if self.digest is not None and (not isinstance(self.digest, str) or re.fullmatch(r"[0-9a-f]{64}", self.digest) is None):
+            raise ValueError("unsupported release asset digest")
+        if self.state not in (None, "uploaded", "starter"):
+            raise ValueError("invalid release asset upload state")
+
+    @property
+    def identity(self) -> _AssetIdentity:
+        """Return the file identity used by staged and reviewed inventories."""
+        return self.name, self.identifier, self.size, self.digest
+
+
+def _asset_records(
+    assets: tuple[_AssetIdentity, ...] | None, states: tuple[tuple[int, str], ...] | None, retained: tuple[ReleaseAsset, ...]
+) -> tuple[ReleaseAsset, ...]:
+    """Join historical constructor arguments by ID, retaining only states of unchanged IDs on replacement."""
+    retained = typed_entries(retained, ReleaseAsset, "asset records")
+    if assets is None and states is None:
+        return retained
+    by_id: dict[int, _UploadState | None] = {}
+    if states is None:
+        by_id = {item.identifier: item.state for item in retained}
+    else:
+        for identifier, state in states:
+            if type(identifier) is not int or identifier in by_id or state not in ("uploaded", "starter"):
+                raise ValueError("invalid or duplicate release asset upload state")
+            by_id[identifier] = state
+    identities = assets if assets is not None else tuple(item.identity for item in retained)
+    records = tuple(ReleaseAsset(name, identifier, size, digest, by_id.get(identifier)) for name, identifier, size, digest in identities)
+    if states is not None and by_id.keys() - {item.identifier for item in records}:
+        raise ValueError("upload state identifies an unknown release asset")
+    return records
+
+
+@dataclass(frozen=True, slots=True, init=False)
 class GitHubRelease:
-    """Observed GitHub release identity, publication state, and attached asset metadata."""
+    """Observed release with one immutable record per asset and derived legacy tuple views."""
 
     repository: str
     tag: str
@@ -196,11 +248,57 @@ class GitHubRelease:
     draft: bool
     immutable: bool
     prerelease: bool
-    assets: tuple[tuple[str, int, int, str | None], ...]
-    title: str | None = None
-    asset_states: tuple[tuple[int, str], ...] = ()
-    body: str | None = None
-    html_url: str | None = None
+    asset_records: tuple[ReleaseAsset, ...]
+    title: str | None
+    body: str | None
+    html_url: str | None
+
+    def __init__(
+        self,
+        repository: str,
+        tag: str,
+        identifier: int,
+        draft: bool,
+        immutable: bool,
+        prerelease: bool,
+        assets: tuple[_AssetIdentity, ...] | None = None,
+        title: str | None = None,
+        asset_states: tuple[tuple[int, str], ...] | None = None,
+        body: str | None = None,
+        html_url: str | None = None,
+        *,
+        asset_records: tuple[ReleaseAsset, ...] | None = None,
+    ) -> None:
+        if assets is None and asset_records is None:
+            raise TypeError("release requires an explicit asset inventory")
+        records = _asset_records(assets, asset_states, () if asset_records is None else asset_records)
+        if len({item.name for item in records}) != len(records) or len({item.identifier for item in records}) != len(records):
+            raise ValueError("duplicate release asset name or identity")
+        object.__setattr__(self, "repository", repository)
+        object.__setattr__(self, "tag", tag)
+        object.__setattr__(self, "identifier", identifier)
+        object.__setattr__(self, "draft", draft)
+        object.__setattr__(self, "immutable", immutable)
+        object.__setattr__(self, "prerelease", prerelease)
+        object.__setattr__(self, "asset_records", records)
+        object.__setattr__(self, "title", title)
+        object.__setattr__(self, "body", body)
+        object.__setattr__(self, "html_url", html_url)
+
+    @property
+    def assets(self) -> tuple[_AssetIdentity, ...]:
+        """Return asset identities in provider order."""
+        return tuple(item.identity for item in self.asset_records)
+
+    @property
+    def asset_states(self) -> tuple[tuple[int, str], ...]:
+        """Return only observed upload states, keyed by provider ID."""
+        return tuple((item.identifier, item.state) for item in self.asset_records if item.state is not None)
+
+    @property
+    def uploaded_assets(self) -> frozenset[_AssetIdentity]:
+        """Identify files with a completed upload receipt."""
+        return frozenset(item.identity for item in self.asset_records if item.state == "uploaded")
 
 
 def lookup_release(root: Path, repository: str, tag: str) -> GitHubRelease:
@@ -245,23 +343,19 @@ def _parse_release(data: dict[str, object], repository: str, tag: str, expected_
     raw_assets = data.get("assets")
     if not isinstance(raw_assets, list):
         raise ValueError("GitHub release assets must be an array")
-    assets = []
-    states = []
+    records = []
     for item in raw_assets:
         asset = _object(item, "release asset")
         name, identifier, size = asset.get("name"), asset.get("id"), asset.get("size")
-        if not isinstance(name, str) or type(identifier) is not int or identifier <= 0 or type(size) is not int or size < 0:
+        if not isinstance(name, str) or type(identifier) is not int or type(size) is not int:
             raise ValueError("invalid release asset name, identity or size")
         digest = asset.get("digest")
-        if digest is not None and (not isinstance(digest, str) or re.fullmatch(r"sha256:[0-9a-f]{64}", digest) is None):
+        if digest is not None and (not isinstance(digest, str) or not digest.startswith("sha256:")):
             raise ValueError("unsupported release asset digest")
-        assets.append((name, identifier, size, None if digest is None else digest.removeprefix("sha256:")))
         state = asset.get("state")
-        if not isinstance(state, str) or state not in {"uploaded", "starter"}:
+        if not isinstance(state, str) or state not in ("uploaded", "starter"):
             raise ValueError("invalid release asset upload state")
-        states.append((identifier, state))
-    if len({name for name, *_ in assets}) != len(assets) or len({identifier for _, identifier, *_ in assets}) != len(assets):
-        raise ValueError("duplicate release asset name or identity")
+        records.append(ReleaseAsset(name, identifier, size, None if digest is None else digest.removeprefix("sha256:"), state))
     link = data.get("html_url")
     if link is not None and (
         not isinstance(link, str)
@@ -275,11 +369,10 @@ def _parse_release(data: dict[str, object], repository: str, tag: str, expected_
         data["draft"] is True,
         data["immutable"] is True,
         data["prerelease"] is True,
-        tuple(assets),
-        data["name"],
-        tuple(states),
-        body,
-        link,
+        title=data["name"],
+        body=body,
+        html_url=link,
+        asset_records=tuple(records),
     )
 
 
@@ -303,7 +396,7 @@ def _require_identity(release: GitHubRelease, target: ReleaseTarget) -> None:
 
 
 def _require_reviewed_inventory(release: GitHubRelease, expected: frozenset[tuple[str, int, int, str]]) -> None:
-    if frozenset(release.assets) != expected or dict(release.asset_states) != {identifier: "uploaded" for _, identifier, _, _ in expected}:
+    if len(release.asset_records) != len(expected) or release.uploaded_assets != expected:
         raise ValueError("release assets differ from the reviewed inventory")
 
 
@@ -553,17 +646,17 @@ def read_baseline(
 
 
 def _verified_asset(release: GitHubRelease, name: str, original: bytes) -> tuple[str, int, int, str | None]:
-    asset = next((entry for entry in release.assets if entry[0] == name), None)
+    asset = next((entry for entry in release.asset_records if entry.name == name), None)
     if asset is None:
         raise ValueError("uploaded release asset is missing")
-    _, identifier, size, digest = asset
-    if dict(release.asset_states).get(identifier) != "uploaded":
+    _, _, size, digest = asset.identity
+    if asset.state != "uploaded":
         raise ValueError("release asset upload is incomplete; inspect it before retrying")
     if digest is None:
         raise ValueError("release asset requires provider SHA-256 digest metadata")
     if size != len(original) or digest != hashlib.sha256(original).hexdigest():
         raise ValueError("existing release asset differs; refusing to overwrite or publish")
-    return asset
+    return asset.identity
 
 
 def publish_release_asset(

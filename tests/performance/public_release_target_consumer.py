@@ -14,7 +14,6 @@ from collections import Counter
 from functools import partial
 from pathlib import Path
 from typing import Any, override
-from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -32,6 +31,7 @@ from research_repo_tools.release_assets import (
 )
 from research_repo_tools.release_publishing import publish_reviewed_release
 from research_repo_tools.release_staging import stage_release_assets
+from tests.doubles import Recorder, attribute, expected_call, raises, returns, scripted, substitute, temporary_mapping
 from tests.fixture_environment import git_environment
 from tests.fixtures import directory_alias
 from tests.fixtures.receipts import Provider
@@ -51,7 +51,7 @@ def locked_claim(claim):
             raise PermissionError("claim is locked")
         return unlink(path, missing_ok=missing_ok)
 
-    with patch.object(Path, "unlink", refuse_claim_removal):
+    with attribute(Path, "unlink", refuse_claim_removal):
         yield
 
 
@@ -184,8 +184,8 @@ class TestReleaseStaging:
         self.destination = self.root / "transfer.json"
         self.target = ReleaseTarget(REPOSITORY, TAG, 9, SHA, TAG)
         self.server = BatchGitHubFixture()
-        resources.enter_context(patch("research_repo_tools.release_assets.run_command_bytes", side_effect=self.server.run))
-        resources.enter_context(patch("research_repo_tools.release_assets._download", side_effect=self.server.download))
+        resources.enter_context(substitute("research_repo_tools.release_assets.run_command_bytes", self.server.run))
+        resources.enter_context(substitute("research_repo_tools.release_assets._download", self.server.download))
 
     def stage(self, assets=None):
         return stage_release_assets(
@@ -212,7 +212,7 @@ class TestReleaseStaging:
             "--transfer-sha256",
             hashlib.sha256(transfer).hexdigest(),
         ]
-        with patch.object(release_staging, "_download", side_effect=self.server.download):
+        with attribute(release_staging, "_download", self.server.download):
             for _ in range(2):
                 assert cli.main(args) == 0
                 assert [(destination / p.name).read_bytes() for p in self.assets] == [p.read_bytes() for p in self.assets]
@@ -229,7 +229,7 @@ class TestReleaseStaging:
         other.mkdir()
         monkeypatch.chdir(self.root)
         self.server.on_download = lambda: monkeypatch.chdir(other)
-        with patch.object(release_staging, "_download", side_effect=self.server.download), pytest.raises(ValueError, match="staged asset destination changed"):
+        with attribute(release_staging, "_download", self.server.download), pytest.raises(ValueError, match="staged asset destination changed"):
             release_staging.receive_release_assets(
                 self.root, self.target, transfer, transfer_sha256=hashlib.sha256(transfer).hexdigest(), output=Path("restored")
             )
@@ -255,24 +255,24 @@ class TestReleaseStaging:
         ]
         expected = {(asset["name"], asset["id"], asset["size"], asset["digest"].removeprefix("sha256:")) for asset in self.server.release["assets"]}
         with (
-            patch.object(release_staging, "_download", side_effect=AssertionError("repeated asset download")),
-            patch("research_repo_tools.release_publishing.publish_reviewed_release") as publish,
+            attribute(release_staging, "_download", raises(AssertionError("repeated asset download"))),
+            substitute("research_repo_tools.release_publishing.publish_reviewed_release", Recorder()) as publish,
         ):
             assert cli.main(args) == 0
-            assert publish.call_args.kwargs["target"] == self.target
-            assert publish.call_args.kwargs["expected_assets"] == expected
+            assert publish.calls[-1].kwargs["target"] == self.target
+            assert publish.calls[-1].kwargs["expected_assets"] == expected
             self.destination.write_bytes(transfer + b" ")
             with contextlib.redirect_stderr(io.StringIO()) as error:
                 assert cli.main(args) == 1
             assert "trusted transfer" in error.getvalue()
-            assert publish.call_count == 1
+            assert len(publish.calls) == 1
 
     def test_uncertain_dispatch_retains_the_request_and_reports_its_path(self):
         from research_repo_tools.registry_dispatch import _dispatch
 
         settings = config.parse({}, root=self.root)
         failure = subprocess.TimeoutExpired("gh", 30)
-        with patch("research_repo_tools.registry_dispatch.run_command_bytes", side_effect=failure) as send:
+        with substitute("research_repo_tools.registry_dispatch.run_command_bytes", Recorder(raises(failure))) as send:
             with pytest.raises(ValueError, match="inspect the original workflow run") as raised:
                 _dispatch(settings, self.target, "publish.yml", {"tag": TAG}, self.journal)
             assert str(self.journal) in str(raised.value)
@@ -280,7 +280,7 @@ class TestReleaseStaging:
             assert json.loads(self.journal.read_bytes()) == {"ref": TAG, "inputs": {"tag": TAG}}
             with pytest.raises(ValueError, match="dispatch outcome is uncertain"):
                 _dispatch(settings, self.target, "publish.yml", {"tag": TAG}, self.journal)
-            assert send.call_count == 1
+            assert len(send.calls) == 1
 
     def test_accepted_dispatch_reports_run_when_the_local_receipt_cannot_be_saved(self):
         from research_repo_tools.registry_dispatch import _dispatch
@@ -290,7 +290,7 @@ class TestReleaseStaging:
         # Preserve a conflicting receipt so the operator can reconcile both run IDs.
         receipt = self.journal.with_suffix(".run.json")
         receipt.write_bytes(b'{"run":30}')
-        with patch("research_repo_tools.registry_dispatch.run_command_bytes", return_value=response) as send:
+        with substitute("research_repo_tools.registry_dispatch.run_command_bytes", Recorder(returns(response))) as send:
             with pytest.raises(ValueError, match="GitHub accepted workflow run 31") as raised:
                 _dispatch(settings, self.target, "publish.yml", {"tag": TAG}, self.journal)
             assert str(self.journal) in str(raised.value)
@@ -298,7 +298,7 @@ class TestReleaseStaging:
             assert receipt.read_bytes() == b'{"run":30}'
             with pytest.raises(ValueError, match="dispatch outcome is uncertain"):
                 _dispatch(settings, self.target, "publish.yml", {"tag": TAG}, self.journal)
-            send.assert_called_once()
+            assert len(send.calls) == 1
 
     def test_dangling_benchmark_receipt_prevents_another_dispatch(self):
         from research_repo_tools.registry_dispatch import benchmarks
@@ -314,9 +314,12 @@ class TestReleaseStaging:
         assert not receipt.exists()
         assert receipt.exists(follow_symlinks=False)
         (self.root / "transfer.json").write_bytes(b'{"selected":"original"}\n')
-        with patch("research_repo_tools.registry_dispatch.run_command_bytes") as send, pytest.raises(ValueError, match="requires the original request"):
+        with (
+            substitute("research_repo_tools.registry_dispatch.run_command_bytes", Recorder()) as send,
+            pytest.raises(ValueError, match="requires the original request"),
+        ):
             benchmarks(config.parse({}, root=self.root), self.target, self.root, {"benchmark-workflow": "benchmark.yml"})
-        send.assert_not_called()
+        assert not send.calls
         assert not (self.root / "benchmark-dispatch.json").exists()
 
     def test_benchmark_retry_identifies_the_original_run_and_sends_one_request(self):
@@ -337,17 +340,17 @@ class TestReleaseStaging:
         }
         response = subprocess.CompletedProcess([], 0, b'{"workflow_run_id":31}', b"")
         with (
-            patch("research_repo_tools.registry_dispatch.run_command_bytes", return_value=response) as send,
-            patch("research_repo_tools.registry_dispatch.api", return_value=run) as read,
+            substitute("research_repo_tools.registry_dispatch.run_command_bytes", Recorder(returns(response))) as send,
+            substitute("research_repo_tools.registry_dispatch.api", Recorder(returns(run))) as read,
         ):
             benchmarks(settings, self.target, self.root, options)
             with contextlib.redirect_stdout(io.StringIO()) as output:
                 benchmarks(settings, self.target, self.root, options)
             assert "/actions/runs/31" in output.getvalue()
-            read.assert_called_once_with("actions/runs/31", repository=self.target.repository)
+            assert read.calls == [expected_call("actions/runs/31", repository=self.target.repository)]
             with pytest.raises(ValueError, match="differs from the selected run"):
                 benchmarks(settings, self.target, self.root, options, recover_run=32)
-            with patch.dict(run, run_attempt=2), pytest.raises(ValueError, match="differs from the original"):
+            with temporary_mapping(run, {"run_attempt": 2}), pytest.raises(ValueError, match="differs from the original"):
                 benchmarks(settings, self.target, self.root, options)
             with pytest.raises(ValueError, match="differs from the original"):
                 benchmarks(settings, self.target, self.root, {"benchmark-workflow": "other.yml"})
@@ -362,7 +365,7 @@ class TestReleaseStaging:
             receipt.unlink()
             with pytest.raises(ValueError, match="uncertain"):
                 benchmarks(settings, self.target, self.root, options)
-            assert send.call_count == 1
+            assert len(send.calls) == 1
 
     def test_lost_benchmark_response_recovers_the_original_inputs_without_redispatch(self):
         from research_repo_tools.registry_dispatch import benchmarks
@@ -376,13 +379,13 @@ class TestReleaseStaging:
         (self.root / "transfer.json").write_bytes(b'{"selected":"original"}\n')
         receipt = self.root / "benchmark-dispatch.run.json"
         with (
-            patch("research_repo_tools.registry_dispatch.run_command_bytes", side_effect=subprocess.TimeoutExpired("gh", 30)) as send,
-            patch("research_repo_tools.registry_dispatch.api", side_effect=lambda endpoint, *, repository: provider.read(endpoint)),
-            patch("research_repo_tools.release_validation._download_zip", side_effect=lambda repository, identifier, limit: provider.zip),
+            substitute("research_repo_tools.registry_dispatch.run_command_bytes", Recorder(raises(subprocess.TimeoutExpired("gh", 30)))) as send,
+            substitute("research_repo_tools.registry_dispatch.api", lambda endpoint, *, repository: provider.read(endpoint)),
+            substitute("research_repo_tools.release_validation._download_zip", lambda repository, identifier, limit: provider.zip),
         ):
             with pytest.raises(ValueError, match="requires the original request"):
                 benchmarks(settings, self.target, self.root, options, recover_run=101)
-            send.assert_not_called()
+            assert not send.calls
             with pytest.raises(ValueError, match="uncertain"):
                 benchmarks(settings, self.target, self.root, options)
             request = (self.root / "benchmark-dispatch.json").read_bytes()
@@ -393,7 +396,7 @@ class TestReleaseStaging:
                 benchmarks(settings, self.target, self.root, options, recover_run=101)
             assert not receipt.exists()
             provider.retain({"benchmark-dispatch.json": json.dumps(record).encode()})
-            with patch.object(provider, "history", [provider.run, {**provider.run, "id": 102}]), pytest.raises(ValueError, match="ambiguous original"):
+            with attribute(provider, "history", [provider.run, {**provider.run, "id": 102}]), pytest.raises(ValueError, match="ambiguous original"):
                 benchmarks(settings, self.target, self.root, options, recover_run=101)
             assert not receipt.exists()
             journal = self.root / "benchmark-dispatch.json"
@@ -403,7 +406,7 @@ class TestReleaseStaging:
                 return provider.zip
 
             with (
-                patch("research_repo_tools.release_validation._download_zip", side_effect=change_request_during_download),
+                substitute("research_repo_tools.release_validation._download_zip", change_request_during_download),
                 pytest.raises(ValueError, match="request or transfer changed"),
             ):
                 benchmarks(settings, self.target, self.root, options, recover_run=101)
@@ -412,7 +415,7 @@ class TestReleaseStaging:
             benchmarks(settings, self.target, self.root, options, recover_run=101)
             assert json.loads(receipt.read_bytes()) == {"run": 101, "request_sha256": hashlib.sha256(request).hexdigest()}
             benchmarks(settings, self.target, self.root, options)
-            send.assert_called_once()
+            assert len(send.calls) == 1
 
     def test_resume_failed_fetch_rechecks_the_original_and_recovery_at_review_and_publish(self, resources):
         self._check_draft_read_recovery(resources, "fetch")
@@ -436,15 +439,15 @@ class TestReleaseStaging:
         (self.root / "draft/target.json").write_bytes(serialize_release_target(self.target))
         transfer = self.stage()
         digest = hashlib.sha256(transfer).hexdigest()
-        resources.enter_context(patch("research_repo_tools.release_assets.require_release_checkout"))
+        resources.enter_context(substitute("research_repo_tools.release_assets.require_release_checkout", returns(None)))
         draft = revalidate_release_target(self.root, self.target)
         (self.root / "staged-content.sha256").write_bytes(review_digest(draft, digest).encode())
         options = {"benchmark-workflow": "benchmark.yml"}
-        resources.enter_context(patch("research_repo_tools.release_workflow._configuration", return_value=options))
-        resources.enter_context(patch("research_repo_tools.registry_dispatch._configuration", return_value=options))
-        resources.enter_context(patch("research_repo_tools.release_workflow._state", return_value=self.root))
-        resources.enter_context(patch("research_repo_tools.release_workflow.require_release_checkout"))
-        resources.enter_context(patch("research_repo_tools.release_workflow.run_git_command", return_value=subprocess.CompletedProcess([], 0, SHA)))
+        resources.enter_context(substitute("research_repo_tools.release_workflow._configuration", returns(options)))
+        resources.enter_context(substitute("research_repo_tools.registry_dispatch._configuration", returns(options)))
+        resources.enter_context(substitute("research_repo_tools.release_workflow._state", returns(self.root)))
+        resources.enter_context(substitute("research_repo_tools.release_workflow.require_release_checkout", returns(None)))
+        resources.enter_context(substitute("research_repo_tools.release_workflow.run_git_command", returns(subprocess.CompletedProcess([], 0, SHA))))
         steps = (
             ("runtime", ("Retain original benchmark dispatch inputs",)),
             ("fetch", ("Retrieve exact independently selected draft assets", "Confirm exhausted GitHub read retries", "Upload inert candidate input")),
@@ -488,9 +491,9 @@ class TestReleaseStaging:
                 return {"artifacts": [original.artifact, recovered.artifact]}
             return original.read(endpoint)
 
-        resources.enter_context(patch("research_repo_tools.registry_dispatch.api", side_effect=read))
+        resources.enter_context(substitute("research_repo_tools.registry_dispatch.api", read))
         resources.enter_context(
-            patch("research_repo_tools.release_validation._download_zip", side_effect=lambda repo, ident, limit: {201: original.zip, 202: recovered.zip}[ident])
+            substitute("research_repo_tools.release_validation._download_zip", lambda repo, ident, limit: {201: original.zip, 202: recovered.zip}[ident])
         )
 
         def benchmarks(*args, error=None):
@@ -504,22 +507,22 @@ class TestReleaseStaging:
                 assert err.getvalue() == ""
             return err.getvalue()
 
-        with patch("research_repo_tools.registry_dispatch.run_command_bytes", return_value=subprocess.CompletedProcess([], 0, b'{"workflow_run_id":101}')):
+        with substitute("research_repo_tools.registry_dispatch.run_command_bytes", returns(subprocess.CompletedProcess([], 0, b'{"workflow_run_id":101}'))):
             benchmarks()
         before = {name: (self.root / name).read_bytes() for name in ("transfer.json", "benchmark-dispatch.json", "benchmark-dispatch.run.json")}
-        with patch("research_repo_tools.registry_dispatch.run_command_bytes") as rerun:
+        with substitute("research_repo_tools.registry_dispatch.run_command_bytes", Recorder()) as rerun:
             if failed_job == "fetch":
                 benchmarks("--resume-fetch", "102", error="must select the original dispatch ID")
-                with patch.object(original, "jobs", [*original.jobs, failed]):
+                with attribute(original, "jobs", [*original.jobs, failed]):
                     benchmarks("--resume-fetch", "101", error="ambiguous benchmark job history")
                 cleanup_job = {**original.jobs[0], "id": 99, "name": "cleanup", "conclusion": "cancelled"}
-                with patch.object(original, "jobs", [*original.jobs, cleanup_job]):
+                with attribute(original, "jobs", [*original.jobs, cleanup_job]):
                     benchmarks("--resume-fetch", "101", error="only failed job")
-                with patch.dict(original.workflow, id=19):
+                with temporary_mapping(original.workflow, {"id": 19}):
                     benchmarks("--resume-fetch", "101", error="recovery workflow ID differs")
-                with patch.dict(original.run, status="in_progress", conclusion=None):
+                with temporary_mapping(original.run, {"status": "in_progress", "conclusion": None}):
                     benchmarks("--resume-fetch", "101", error="requires a terminal failed run")
-                with patch.dict(failed, steps=[*failed["steps"], dict(name="Other check", conclusion="cancelled", status="completed")]):
+                with temporary_mapping(failed, {"steps": [*failed["steps"], dict(name="Other check", conclusion="cancelled", status="completed")]}):
                     benchmarks("--resume-fetch", "101", error="only failed step")
                 staged_digest = self.root / "staged-content.sha256"
                 previous = staged_digest.read_bytes()
@@ -538,60 +541,65 @@ class TestReleaseStaging:
                         change()
                         return draft
 
-                    with patch.dict(original.run), patch.object(release_assets, "_observe_release_target", side_effect=change_during_inventory):
+                    with temporary_mapping(original.run, {}), attribute(release_assets, "_observe_release_target", change_during_inventory):
                         benchmarks("--resume-fetch", "101", error=diagnostic)
                     self.destination.write_bytes(transfer)
-            with patch.dict(failed["steps"][1], conclusion="skipped"):
+            with temporary_mapping(failed["steps"][1], {"conclusion": "skipped"}):
                 benchmarks("--resume-fetch", "101", error="Confirm exhausted GitHub read retries")
-            with patch.dict(original.jobs[2], conclusion="failure"):
+            with temporary_mapping(original.jobs[2], {"conclusion": "failure"}):
                 benchmarks("--resume-fetch", "101", error="only failed job")
-            with patch.object(original, "history", [original.run, original.run]):
+            with attribute(original, "history", [original.run, original.run]):
                 benchmarks("--resume-fetch", "101", error="ambiguous original")
             if failed_job == "confirm-draft":
-                with patch.dict(original.jobs[2]["steps"][0], conclusion="failure"):
+                with temporary_mapping(original.jobs[2]["steps"][0], {"conclusion": "failure"}):
                     benchmarks("--resume-fetch", "101", error="Verify original acquisition")
-            rerun.assert_not_called()
+            assert not rerun.calls
             post = ["api", "--include", "--method", "POST", f"repos/{REPOSITORY}/actions/runs/101/rerun"]
             claim = self.root / "benchmark-recovery-2.json"
             claim.write_bytes(b"another recovery")
             benchmarks("--resume-fetch", "101", error="conflicting benchmark recovery claim")
-            rerun.assert_not_called()
+            assert not rerun.calls
             assert claim.read_bytes() == b"another recovery"
             claim.unlink()
             if failed_job == "fetch":
-                rerun.side_effect = subprocess.CalledProcessError(
-                    1,
-                    ["gh", "api"],
-                    output=b'HTTP/2.0 503 Service Unavailable\r\n\r\n{"message":"HTTP 403"}',
-                    stderr=b"HTTP 503 for https://example.test/api?ticket=private",
+                rerun.action = raises(
+                    subprocess.CalledProcessError(
+                        1,
+                        ["gh", "api"],
+                        output=b'HTTP/2.0 503 Service Unavailable\r\n\r\n{"message":"HTTP 403"}',
+                        stderr=b"HTTP 503 for https://example.test/api?ticket=private",
+                    )
                 )
                 diagnostic = benchmarks("--resume-fetch", "101", error="outcome is uncertain")
                 assert "HTTP 503" in diagnostic
                 assert "inspect run 101" in diagnostic
                 assert "ticket=private" not in diagnostic
             else:
-                rerun.side_effect = ExecutableNotFoundError("fixture gh is unavailable")
+                rerun.action = raises(ExecutableNotFoundError("fixture gh is unavailable"))
                 benchmarks("--resume-fetch", "101", error="fixture gh is unavailable")
                 assert not claim.exists()
-                rerun.assert_called_once_with("gh", post, cwd=self.root)
-                rerun.reset_mock(side_effect=True)
-                rerun.side_effect = subprocess.CalledProcessError(1, ["gh", "api"], output=b"HTTP/2.0 403 Forbidden\r\n\r\n", stderr=b"Resource not accessible")
+                assert rerun.calls == [expected_call("gh", post, cwd=self.root)]
+                rerun.calls.clear()
+                rerun.action = raises(
+                    subprocess.CalledProcessError(1, ["gh", "api"], output=b"HTTP/2.0 403 Forbidden\r\n\r\n", stderr=b"Resource not accessible")
+                )
                 with locked_claim(claim):
                     diagnostic = benchmarks("--resume-fetch", "101", error="GitHub rejected the benchmark rerun (HTTP 403)")
                 assert f"could not release the claim at {claim}" in diagnostic
                 assert "claim is locked" in diagnostic
                 assert json.loads(claim.read_bytes())["failed_job"] == failed_job
                 claim.rename(self.root / "rejected-recovery.json")
-                rerun.assert_called_once_with("gh", post, cwd=self.root)
-                rerun.reset_mock()
+                assert rerun.calls == [expected_call("gh", post, cwd=self.root)]
+                rerun.calls.clear()
                 diagnostic = benchmarks("--resume-fetch", "101", error="GitHub rejected the benchmark rerun (HTTP 403)")
                 assert "--resume-fetch 101" in diagnostic
                 assert not claim.exists()
                 assert before == {name: (self.root / name).read_bytes() for name in before}
-                rerun.assert_called_once_with("gh", post, cwd=self.root)
-                rerun.reset_mock(side_effect=True)
+                assert rerun.calls == [expected_call("gh", post, cwd=self.root)]
+                rerun.calls.clear()
+                rerun.action = returns(None)
                 benchmarks("--resume-fetch", "101")
-            rerun.assert_called_once_with("gh", post, cwd=self.root)
+            assert rerun.calls == [expected_call("gh", post, cwd=self.root)]
             assert json.loads(claim.read_bytes())["failed_job"] == failed_job
             diagnostic = benchmarks("--resume-fetch", "101", error="outcome is uncertain")
             assert "inspect run 101 for attempt 2" in diagnostic
@@ -600,11 +608,11 @@ class TestReleaseStaging:
                 verify_benchmark(settings, self.target, transfer, record_review=True)
             assert not (self.root / "reviewed-benchmark.json").exists()
             current = recovered
-            with patch.dict(original.run, conclusion="success"):
+            with temporary_mapping(original.run, {"conclusion": "success"}):
                 benchmarks("--resume-fetch", "101", error="expected a terminal draft read failure")
             benchmarks("--resume-fetch", "101")
             benchmarks()
-            assert rerun.call_count == 1
+            assert len(rerun.calls) == 1
         assert before == {name: (self.root / name).read_bytes() for name in before}
         verify_benchmark(settings, self.target, transfer, record_review=True)
         selected = json.loads((self.root / "reviewed-benchmark.json").read_bytes())
@@ -612,9 +620,9 @@ class TestReleaseStaging:
         assert selected["jobs"] == {job["name"]: job["id"] for job in recovered.jobs}
         assert len(selected["recovery"]) == 1
         verify_benchmark(settings, self.target, transfer, record_review=False)
-        with patch.dict(original.jobs[1], id=23), pytest.raises(ValueError, match="retained authorization"):
+        with temporary_mapping(original.jobs[1], {"id": 23}), pytest.raises(ValueError, match="retained authorization"):
             verify_benchmark(settings, self.target, transfer, record_review=False)
-        with patch.dict(recovered.jobs[2]["steps"][0], conclusion="failure"), pytest.raises(ValueError, match="required step"):
+        with temporary_mapping(recovered.jobs[2]["steps"][0], {"conclusion": "failure"}), pytest.raises(ValueError, match="required step"):
             verify_benchmark(settings, self.target, transfer, record_review=False)
 
         if failed_job == "confirm-draft":
@@ -627,7 +635,7 @@ class TestReleaseStaging:
             recovered.retain({"benchmark-dispatch.json": json.dumps(dict(run="101", attempt="51", inputs=inputs)).encode()})
             approval = self.root / "reviewed-benchmark.json"
             approval.unlink()
-            with patch("research_repo_tools.registry_dispatch._benchmark_recovery", return_value=(recovered.run, history)) as authenticate:
+            with substitute("research_repo_tools.registry_dispatch._benchmark_recovery", Recorder(returns((recovered.run, history)))) as authenticate:
                 verify_benchmark(settings, self.target, transfer, record_review=True)
                 retained = approval.read_bytes()
                 assert len(retained) > 4096
@@ -637,7 +645,7 @@ class TestReleaseStaging:
                 with pytest.raises(ValueError, match="exceeds its byte limit"):
                     verify_benchmark(settings, self.target, transfer, record_review=False)
                 approval.write_bytes(retained)
-                authenticate.side_effect = [(recovered.run, history), (recovered.run, history[:-1])]
+                authenticate.action = scripted([(recovered.run, history), (recovered.run, history[:-1])])
                 with pytest.raises(ValueError, match="recovery changed during verification"):
                     verify_benchmark(settings, self.target, transfer, record_review=True)
                 assert approval.read_bytes() == retained
@@ -681,23 +689,23 @@ class TestReleaseStaging:
             member.size = len(PAYLOAD)
             archive.addfile(member, io.BytesIO(PAYLOAD))
         files = {path.name: path.read_bytes() for path in self.assets}
-        resources.enter_context(patch("research_repo_tools.release_workflow._collect", return_value=(self.target, files)))
-        resources.enter_context(patch("research_repo_tools.release_workflow.require_release_checkout"))
-        resources.enter_context(patch("research_repo_tools.release_assets.require_release_checkout"))
-        resources.enter_context(patch("research_repo_tools.release_publishing._check_release_source", return_value=commit))
+        resources.enter_context(substitute("research_repo_tools.release_workflow._collect", returns((self.target, files))))
+        resources.enter_context(substitute("research_repo_tools.release_workflow.require_release_checkout", returns(None)))
+        resources.enter_context(substitute("research_repo_tools.release_assets.require_release_checkout", returns(None)))
+        resources.enter_context(substitute("research_repo_tools.release_publishing._check_release_source", returns(commit)))
         head = subprocess.CompletedProcess([], 0, commit)
-        resources.enter_context(patch("research_repo_tools.release_workflow.run_git_command", return_value=head))
-        resources.enter_context(patch("research_repo_tools.release_publishing.run_git_command", return_value=head))
-        resources.enter_context(patch("research_repo_tools.release_publishing._api", return_value={"enabled": True}))
-        resources.enter_context(patch("research_repo_tools.registry_dispatch.check_upload_capacity"))
-        resources.enter_context(patch("research_repo_tools.release_staging._download", side_effect=self.server.download))
-        resources.enter_context(patch("research_repo_tools.registry_dispatch.api", side_effect=lambda endpoint, *, repository: provider.read(endpoint)))
-        resources.enter_context(patch("research_repo_tools.release_validation._download_zip", side_effect=lambda *args: provider.zip))
+        resources.enter_context(substitute("research_repo_tools.release_workflow.run_git_command", returns(head)))
+        resources.enter_context(substitute("research_repo_tools.release_publishing.run_git_command", returns(head)))
+        resources.enter_context(substitute("research_repo_tools.release_publishing._api", returns({"enabled": True})))
+        resources.enter_context(substitute("research_repo_tools.registry_dispatch.check_upload_capacity", returns(None)))
+        resources.enter_context(substitute("research_repo_tools.release_staging._download", self.server.download))
+        resources.enter_context(substitute("research_repo_tools.registry_dispatch.api", lambda endpoint, *, repository: provider.read(endpoint)))
+        resources.enter_context(substitute("research_repo_tools.release_validation._download_zip", lambda *args: provider.zip))
         resources.enter_context(
-            patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("unexpected benchmark acquisition"))
+            substitute("research_repo_tools.common_measurement.run_command_live", raises(AssertionError("unexpected benchmark acquisition")))
         )
         dispatch = resources.enter_context(
-            patch("research_repo_tools.registry_dispatch.run_command_bytes", side_effect=AssertionError("unexpected redispatch"))
+            substitute("research_repo_tools.registry_dispatch.run_command_bytes", Recorder(raises(AssertionError("unexpected redispatch"))))
         )
 
         def workflow(operation, *arguments, error=None):
@@ -723,15 +731,18 @@ class TestReleaseStaging:
                 "-c",
                 """
 import subprocess, sys
-from unittest.mock import patch
-from research_repo_tools import cli
-with (
-    patch("research_repo_tools.release_workflow.require_release_checkout"),
-    patch("research_repo_tools.release_workflow.run_git_command", return_value=subprocess.CompletedProcess([], 0, sys.argv[2])),
-    patch("research_repo_tools.registry_dispatch.run_command_bytes", side_effect=subprocess.TimeoutExpired("gh", 30)) as send,
-):
+import pytest
+from research_repo_tools import cli, release_workflow, registry_dispatch
+attempts = []
+def send(*args, **kwargs):
+    attempts.append(args)
+    raise subprocess.TimeoutExpired("gh", 30)
+with pytest.MonkeyPatch.context() as scope:
+    scope.setattr(release_workflow, "require_release_checkout", lambda *a, **kw: None)
+    scope.setattr(release_workflow, "run_git_command", lambda *a, **kw: subprocess.CompletedProcess([], 0, sys.argv[2]))
+    scope.setattr(registry_dispatch, "run_command_bytes", send)
     status = cli.main(["--root", sys.argv[1], "release", "workflow", "benchmarks", sys.argv[3]])
-    send.assert_called_once()
+    assert len(attempts) == 1
     sys.exit(status)
 """,
                 str(checkout),
@@ -752,21 +763,21 @@ with (
         workflow("benchmarks", "--recover-run", "101")
         workflow("benchmarks")
         for status, conclusion in (("queued", None), ("in_progress", None), ("completed", "cancelled"), ("completed", "failure")):
-            with subtests.test(status=status, conclusion=conclusion), patch.dict(provider.run, status=status, conclusion=conclusion):
+            with subtests.test(status=status, conclusion=conclusion), temporary_mapping(provider.run, {"status": status, "conclusion": conclusion}):
                 workflow("review", error="has not succeeded")
-        with patch.object(provider, "jobs", [*provider.jobs, *provider.jobs]):
+        with attribute(provider, "jobs", [*provider.jobs, *provider.jobs]):
             workflow("review", error="ambiguous verify")
-        with patch.object(provider, "jobs", provider.jobs[:-1]):
+        with attribute(provider, "jobs", provider.jobs[:-1]):
             workflow("review", error="missing or ambiguous confirm-draft")
-        with patch.dict(provider.jobs[-1]["steps"][0], conclusion="skipped"):
+        with temporary_mapping(provider.jobs[-1]["steps"][0], {"conclusion": "skipped"}):
             workflow("review", error="Confirm live draft inventory")
-        with patch.dict(provider.jobs[0]["steps"][0], conclusion="skipped"):
+        with temporary_mapping(provider.jobs[0]["steps"][0], {"conclusion": "skipped"}):
             workflow("review", error="did not validate required step")
-        with patch.dict(provider.run, workflow_id=34):
+        with temporary_mapping(provider.run, {"workflow_id": 34}):
             workflow("review", error="configured workflow ID")
-        with patch.dict(provider.run["head_repository"], full_name="example/other"):
+        with temporary_mapping(provider.run["head_repository"], {"full_name": "example/other"}):
             workflow("review", error="repository differs from the target")
-        with patch.object(provider, "artifacts", []):
+        with attribute(provider, "artifacts", []):
             workflow("review", error="no unique benchmark-dispatch")
         # The other transfer has exactly the same archive and checksums, on a different draft.
         other = json.loads(request["inputs"]["transfer"])
@@ -783,7 +794,7 @@ with (
         workflow("review")
         workflow("review")
 
-        with patch.dict(provider.run, conclusion="failure"):
+        with temporary_mapping(provider.run, {"conclusion": "failure"}):
             workflow("review", error="has not succeeded")
             workflow("publish", "--approve", error="has not succeeded")
         assert self.server.published == 0
@@ -796,7 +807,7 @@ with (
             provider.run["conclusion"] = "cancelled"
             return provider.zip
 
-        with patch("research_repo_tools.release_validation._download_zip", side_effect=cancel_during_download):
+        with substitute("research_repo_tools.release_validation._download_zip", cancel_during_download):
             workflow("publish", "--approve", error="benchmark run is no longer successful")
         provider.run["conclusion"] = "success"
 
@@ -806,13 +817,13 @@ with (
             provider.run["conclusion"] = "failure"
             return release
 
-        with patch("research_repo_tools.release_publishing.revalidate_release_target", side_effect=invalidate_verifier):
+        with substitute("research_repo_tools.release_publishing.revalidate_release_target", invalidate_verifier):
             workflow("publish", "--approve", error="has not succeeded")
         provider.run["conclusion"] = "success"
-        with patch.dict(provider.run, run_attempt=2):
+        with temporary_mapping(provider.run, {"run_attempt": 2}):
             workflow("publish", "--approve", error="differs from the original")
         for job in provider.jobs:
-            with patch.dict(job, id=500):
+            with temporary_mapping(job, {"id": 500}):
                 workflow("publish", "--approve", error="differs from the original draft review")
         original_zip, original_artifact = provider.zip, provider.artifact.copy()
         provider.retain({"benchmark-dispatch.json": json.dumps(other_record).encode()})
@@ -830,11 +841,11 @@ with (
                 self.server.release["immutable"] = True
             return self.server.run(program, arguments, **kwargs)
 
-        with patch("research_repo_tools.release_assets.run_command_bytes", side_effect=publish):
+        with substitute("research_repo_tools.release_assets.run_command_bytes", publish):
             workflow("publish", "--approve")
         assert self.server.published == 1
         assert self.server.release["immutable"]
-        dispatch.assert_not_called()
+        assert not dispatch.calls
         assert Counter(self.server.uploaded) == Counter(files.values())
 
     def test_dispatch_can_be_retried_after_restoring_a_missing_github_cli(self):
@@ -843,7 +854,7 @@ with (
 
         settings = config.parse({}, root=self.root)
         response = subprocess.CompletedProcess([], 0, b'{"workflow_run_id":31}', b"")
-        with patch("research_repo_tools.registry_dispatch.run_command_bytes", side_effect=[ExecutableNotFoundError("missing gh"), response]):
+        with substitute("research_repo_tools.registry_dispatch.run_command_bytes", scripted([ExecutableNotFoundError("missing gh"), response])):
             with pytest.raises(ExecutableNotFoundError, match="missing gh"):
                 _dispatch(settings, self.target, "publish.yml", {"tag": TAG}, self.journal)
             assert not self.journal.exists()
@@ -857,7 +868,7 @@ with (
         settings = config.parse({}, root=self.root)
         missing = ExecutableNotFoundError("missing gh")
         with (
-            patch("research_repo_tools.registry_dispatch.run_command_bytes", side_effect=missing),
+            substitute("research_repo_tools.registry_dispatch.run_command_bytes", raises(missing)),
             locked_claim(self.journal),
             pytest.raises(ValueError, match="No workflow request was sent") as raised,
         ):
@@ -873,7 +884,7 @@ with (
 
         settings = config.parse({}, root=self.root)
         rejection = subprocess.CalledProcessError(1, ["gh", "api"], stderr=b"gh: Bad credentials (HTTP 401)")
-        with patch("research_repo_tools.registry_dispatch.run_command_bytes", side_effect=rejection):
+        with substitute("research_repo_tools.registry_dispatch.run_command_bytes", raises(rejection)):
             with pytest.raises(ValueError, match="HTTP 401"):
                 _dispatch(settings, self.target, "publish.yml", {"tag": TAG}, self.journal)
         assert json.loads(self.journal.read_bytes()) == {"ref": TAG, "inputs": {"tag": TAG}}
@@ -884,15 +895,15 @@ with (
 
         settings = config.parse({}, root=self.root)
         inputs: dict[str, str] = {"transfer": "é" * (65_535 - len('{"transfer":""}'))}
-        with patch(
-            "research_repo_tools.registry_dispatch.run_command_bytes", return_value=subprocess.CompletedProcess([], 0, b'{"workflow_run_id":31}', b"")
+        with substitute(
+            "research_repo_tools.registry_dispatch.run_command_bytes", Recorder(returns(subprocess.CompletedProcess([], 0, b'{"workflow_run_id":31}', b"")))
         ) as send:
             with pytest.raises(ValueError, match="65,535-character"):
                 _dispatch(settings, self.target, "publish.yml", {"transfer": inputs["transfer"] + "x"}, self.journal)
             assert not self.journal.exists()
-            send.assert_not_called()
+            assert not send.calls
             _dispatch(settings, self.target, "publish.yml", inputs, self.journal)
-            posted = send.call_args.kwargs["input"]
+            posted = send.calls[-1].kwargs["input"]
             assert json.loads(posted) == {"ref": TAG, "inputs": inputs}
             assert self.journal.read_bytes() == posted
 
@@ -903,7 +914,7 @@ with (
         approval = self.root / "approval.json"
         original = b'{"selection": "original"}\n'
         approval.write_bytes(original)
-        with patch.dict(os.environ):
+        with temporary_mapping(os.environ, {}):
             os.environ.pop("RRT_RELEASE_REUSE_EVIDENCE", None)
             parser = cli.parser()
         review = parser.parse_args(["release", "workflow", "review", TAG, "--reuse-evidence", str(approval)])
@@ -998,9 +1009,9 @@ with (
                 self.destination.unlink(missing_ok=True)
                 self.server.release["assets"] = []
                 self.server.uploaded = []
-                with patch("research_repo_tools.dependency_provenance.check_release_dependencies", wraps=check_release_dependencies) as checks:
+                with substitute("research_repo_tools.dependency_provenance.check_release_dependencies", Recorder(check_release_dependencies)) as checks:
                     receipt = self.stage(self.assets[:count])
-                assert checks.call_count == 2
+                assert len(checks.calls) == 2
                 assert self.server.uploaded == [p.read_bytes() for p in self.assets[:count]]
                 assert self.journal.read_bytes() == receipt
                 assert self.destination.read_bytes() == receipt
@@ -1048,7 +1059,7 @@ with (
                         observed.append(len(payload))
                     return payload
 
-                with patch.object(release_staging, "_read", side_effect=counted):
+                with attribute(release_staging, "_read", counted):
                     receipt = self.stage(selected)
                 expected = [path.read_bytes() for path in selected]
                 assert self.server.uploaded == expected
@@ -1065,7 +1076,7 @@ with (
             self.server.on_read = changed
             return upload(*args, **kwargs)
 
-        with patch.object(release_staging, "_upload_asset", side_effect=armed), pytest.raises(ValueError, match="asset input changed"):
+        with attribute(release_staging, "_upload_asset", armed), pytest.raises(ValueError, match="asset input changed"):
             self.stage()
         assert self.server.uploaded == []
         assert not self.destination.exists()
@@ -1098,7 +1109,7 @@ with (
                 self.journal.write_bytes(b"concurrent journal")
             return payload
 
-        with patch.object(release_staging, "_read", side_effect=changed), pytest.raises(ValueError, match="journal changed concurrently"):
+        with attribute(release_staging, "_read", changed), pytest.raises(ValueError, match="journal changed concurrently"):
             self.stage()
         assert self.server.uploaded == []
         assert self.journal.read_bytes() == b"concurrent journal"
@@ -1123,7 +1134,7 @@ with (
                         self.assets[-1].write_bytes(b"changed during dependency pass")
                     return result
 
-                with patch("research_repo_tools.dependency_provenance.check_release_dependencies", side_effect=check):
+                with substitute("research_repo_tools.dependency_provenance.check_release_dependencies", check):
                     with pytest.raises(ValueError, match="asset input changed"):
                         self.stage()
                 assert len(self.server.uploaded) == (0 if boundary == 1 else 3)
@@ -1196,7 +1207,7 @@ with (
                 raise ValueError("registry release yanked")
             return check_release_dependencies(*args, **kwargs)
 
-        with patch("research_repo_tools.dependency_provenance.check_release_dependencies", side_effect=dependencies), pytest.raises(ValueError):
+        with substitute("research_repo_tools.dependency_provenance.check_release_dependencies", dependencies), pytest.raises(ValueError):
             self.stage()
         assert len(calls) == 2
         assert len(self.server.uploaded) == 3
@@ -1246,9 +1257,9 @@ with (
             return json.dumps({"version": {"crate": "upstream", "num": "1.2.3", "yanked": yank, "checksum": digest, "crate_size": len(payload)}}).encode()
 
         with (
-            patch("research_repo_tools.dependency_sources.HttpSourceProvider.read", side_effect=read),
-            patch("research_repo_tools.dependency_graphs._resolve_cargo", return_value=Path(sys.executable)),
-            patch("research_repo_tools.process.run_command", return_value=subprocess.CompletedProcess([], 0, json.dumps(metadata), "")),
+            substitute("research_repo_tools.dependency_sources.HttpSourceProvider.read", staticmethod(read)),
+            substitute("research_repo_tools.dependency_graphs._resolve_cargo", returns(Path(sys.executable))),
+            substitute("research_repo_tools.process.run_command", returns(subprocess.CompletedProcess([], 0, json.dumps(metadata), ""))),
         ):
             for count in (1, 3):
                 with subtests.test(count=count):
@@ -1326,9 +1337,9 @@ class TestReleaseTargetConsumer:
         assertions = ["assets.toml", "--checkout", str(checkout), "--commit", SHA, "--tag", TAG, "--output", str(output)]
         with (
             directory_alias(checkout, alias),
-            patch("research_repo_tools.release_interfaces.__file__", str(alias / checker.name)),
-            patch("research_repo_tools.dependency_provenance.check_release_dependencies"),
-            patch("research_repo_tools.release_interfaces.resolve_revision", side_effect=AssertionError("checkout must not be inspected")),
+            substitute("research_repo_tools.release_interfaces.__file__", str(alias / checker.name)),
+            substitute("research_repo_tools.dependency_provenance.check_release_dependencies", returns(None)),
+            substitute("research_repo_tools.release_interfaces.resolve_revision", raises(AssertionError("checkout must not be inspected"))),
         ):
             for operation, extra in (
                 ("preflight", []),
@@ -1356,13 +1367,13 @@ class TestReleaseTargetConsumer:
         caller.mkdir()
         with (
             contextlib.chdir(caller),
-            patch("research_repo_tools.release_interfaces.resolve_revision", return_value=SHA),
-            patch("research_repo_tools.release_interfaces.require_release_checkout") as observed,
-            patch("research_repo_tools.release_assets.require_release_checkout"),
+            substitute("research_repo_tools.release_interfaces.resolve_revision", returns(SHA)),
+            substitute("research_repo_tools.release_interfaces.require_release_checkout", Recorder()) as observed,
+            substitute("research_repo_tools.release_assets.require_release_checkout", returns(None)),
             contextlib.redirect_stdout(io.StringIO()),
         ):
             assert cli.main([*common, "preflight", *assertions, "--output", destination.name, "--github-output", output.name]) == 0
-            assert observed.call_count > 0
+            assert len(observed.calls) > 0
             target = parse_release_target(destination.read_bytes())
             assert (target.repository, target.tag, target.commit, target.release_id) == (REPOSITORY, TAG, SHA, 9)
             assert f"commit={SHA}\n".encode() in output.read_bytes()
@@ -1385,8 +1396,8 @@ class TestReleaseTargetConsumer:
         self.asset.write_bytes(PAYLOAD)
         self.server = GitHubFixture()
         self.download_transport = release_assets._download
-        resources.enter_context(patch("research_repo_tools.release_assets.run_command_bytes", side_effect=self.server.run))
-        resources.enter_context(patch("research_repo_tools.release_assets._download", side_effect=self.server.download))
+        resources.enter_context(substitute("research_repo_tools.release_assets.run_command_bytes", self.server.run))
+        resources.enter_context(substitute("research_repo_tools.release_assets._download", self.server.download))
 
     def target(self):
         return preflight_release_target(self.root, REPOSITORY, TAG, SHA, expected_title=TAG)
@@ -1414,7 +1425,7 @@ class TestReleaseTargetConsumer:
 
                 self.server.on_download = changed
                 with (
-                    patch("research_repo_tools.release_assets.run_command_bytes", observe),
+                    substitute("research_repo_tools.release_assets.run_command_bytes", observe),
                 ):
                     with pytest.raises(ValueError, match="observed release checkout"):
                         publish_release_asset(self.root, REPOSITORY, TAG, self.asset, target=target, checkout=self.root / "source", publish=True)
@@ -1509,11 +1520,10 @@ class TestReleaseTargetConsumer:
                 destination.write_bytes(b"prior artifact")
                 program = f"import sys; sys.stdout.buffer.write({emitted!r})"
                 with (
-                    patch("research_repo_tools.release_assets._download", self.download_transport),
-                    patch("research_repo_tools.release_assets.resolve_executable", return_value=Path(sys.executable)),
-                    patch(
-                        "research_repo_tools.release_assets.subprocess.Popen",
-                        side_effect=lambda command, **kwargs: popen([sys.executable, "-c", program], **kwargs),
+                    substitute("research_repo_tools.release_assets._download", self.download_transport),
+                    substitute("research_repo_tools.release_assets.resolve_executable", returns(Path(sys.executable))),
+                    substitute(
+                        "research_repo_tools.release_assets.subprocess.Popen", lambda command, **kwargs: popen([sys.executable, "-c", program], **kwargs)
                     ),
                 ):
                     if emitted == PAYLOAD:
@@ -1771,10 +1781,10 @@ class TestReleaseTargetConsumer:
             root=self.root,
         )
         with (
-            patch("research_repo_tools.release_publishing._check_release_source", return_value=SHA),
-            patch("research_repo_tools.release_publishing.lookup_release", return_value=draft),
-            patch("research_repo_tools.release_publishing.run_git_command", return_value=subprocess.CompletedProcess([], 0, SHA, "")),
-            patch("research_repo_tools.release_workflow._released_workflow_policy", return_value=None),
+            substitute("research_repo_tools.release_publishing._check_release_source", returns(SHA)),
+            substitute("research_repo_tools.release_publishing.lookup_release", returns(draft)),
+            substitute("research_repo_tools.release_publishing.run_git_command", returns(subprocess.CompletedProcess([], 0, SHA, ""))),
+            substitute("research_repo_tools.release_workflow._released_workflow_policy", returns(None)),
         ):
             publish_reviewed_release(settings, TAG)
             assert self.server.published == 1

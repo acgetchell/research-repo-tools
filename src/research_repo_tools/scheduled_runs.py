@@ -9,14 +9,14 @@ import binascii
 import re
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from research_repo_tools.benchmark_series import SeriesPair
-from research_repo_tools.complete_runs import RUN_SCHEMA_V5, _array, _integer, run_identity
+from research_repo_tools.complete_runs import RUN_SCHEMA_V5, _array, _integer, _run_digest
 from research_repo_tools.criterion import _markdown_text
 from research_repo_tools.evidence import Evidence, Provenance, _load_json, _object, deterministic_json, parse_evidence, serialize_evidence
 from research_repo_tools.measurement_checkpoints import GatedCheckpoint, open_checkpoint
@@ -24,9 +24,8 @@ from research_repo_tools.performance_progress import ProgressReporter
 from research_repo_tools.release_pairs import ReleasePair
 from research_repo_tools.source_exports import capture_source
 from research_repo_tools.suite_measurement import SuiteMeasurementPlan, _environment_digest, _measure_suites, _source_record, parse_suite_plan
-from research_repo_tools.suite_runs import SUITE_RUN_SCHEMA, parse_suite_run, validate_suite_policy
-from research_repo_tools.text_lines import _physical_lines
-from research_repo_tools.trial_recovery import LIFECYCLE_SCHEMA, _event_timestamp, replay_trial
+from research_repo_tools.suite_runs import SUITE_RUN_SCHEMA, _parse_suite, _ParsedSuite, _require_release_comparison, _Sources, _suite_body
+from research_repo_tools.trial_recovery import LIFECYCLE_SCHEMA, TrialRecovery, _event_timestamp, replay_trial
 
 __all__ = ["SCHEDULED_RUN_SCHEMA", "ScheduledRun", "parse_scheduled_run", "select_trial"]
 
@@ -63,13 +62,21 @@ def _decode(value: object) -> bytes:
         raise ValueError("invalid trial evidence encoding") from error
 
 
+@dataclass(frozen=True, slots=True)
+class _ParsedTrial:
+    suite: _ParsedSuite
+    receipts: list[Any]
+    lifecycle: tuple[TrialRecovery, list[Any]] | None
+
+
 def parse_scheduled_run(evidence: Evidence) -> ScheduledRun:
     """Validate the retained trial plan, measurements, and source identities."""
-    return _parse_scheduled_run(evidence)
+    plan, trials = _scheduled_trials(evidence)
+    return ScheduledRun(plan, tuple(trial.suite.evidence for trial in trials))
 
 
-def _parse_scheduled_run(evidence: Evidence, *, partial: bool = False) -> ScheduledRun:
-    """Validate trial identities and receipts in schedule order, accepting a nonempty prefix when partial."""
+def _scheduled_trials(evidence: Evidence) -> tuple[SuiteMeasurementPlan, Iterator[_ParsedTrial]]:
+    """Check the inventory up front. Consumers exhaust the trials before using the schedule."""
     raw = _object(_load_json(evidence.payload, "scheduled run"), "scheduled run", {"schema", "declaration", "trials"})
     if evidence.payload_schema != SCHEDULED_RUN_SCHEMA or raw["schema"] != SCHEDULED_RUN_SCHEMA:
         raise ValueError("requires complete-run v5 evidence")
@@ -77,15 +84,28 @@ def _parse_scheduled_run(evidence: Evidence, *, partial: bool = False) -> Schedu
     if plan.schedule is None:
         raise ValueError("scheduled evidence requires schema-6 declaration")
     records = _array(raw["trials"], "trials")
-    if not records or len(records) > plan.schedule.trials or (not partial and len(records) != plan.schedule.trials):
+    if len(records) != plan.schedule.trials:
         raise ValueError("trial inventory differs from schedule")
-    base = replace(plan, schedule=None, outputs=())
-    trials = []
-    sessions = set()
-    identities = set()
-    previous_end = 0
-    observed_sources = None
-    for index, value in enumerate(records):
+    return plan, map(_TrialParser(plan, evidence.sources).parse, records)
+
+
+class _TrialParser:
+    """Check consecutive trials against the same declaration, sources, and prior receipts."""
+
+    def __init__(self, plan: SuiteMeasurementPlan, sources: _Sources | None = None) -> None:
+        self.plan = plan
+        self.declaration = deterministic_json(replace(plan, schedule=None, outputs=()).document())
+        self.sources = sources
+        self.sessions: set[str] = set()
+        self.identities: set[str] = set()
+        self.previous_end = 0
+        self.observed_sources: tuple[tuple[str, str, Provenance], ...] | None = None
+
+    def parse(self, value: object) -> _ParsedTrial:
+        plan = self.plan
+        assert plan.schedule is not None
+        index = len(self.identities)
+        order = plan.schedule.phases[index]
         record = _object(value, "trial")
         _object(
             record,
@@ -93,68 +113,73 @@ def _parse_scheduled_run(evidence: Evidence, *, partial: bool = False) -> Schedu
             {"trial", "session", "started_ns", "finished_ns", "order", "receipts", "payload", "manifest", "identity"}
             | ({"lifecycle"} if "lifecycle" in record else set()),
         )
-        if type(record["trial"]) is not int or record["trial"] != index + 1 or record["order"] != list(plan.schedule.phases[index]):
+        if type(record["trial"]) is not int or record["trial"] != index + 1 or record["order"] != list(order):
             raise ValueError("trial identity/order differs from schedule")
-        if not isinstance(record["session"], str) or re.fullmatch(r"[0-9a-f]{32}", record["session"]) is None or record["session"] in sessions:
+        if not isinstance(record["session"], str) or re.fullmatch(r"[0-9a-f]{32}", record["session"]) is None or record["session"] in self.sessions:
             raise ValueError("trial sessions must be unique collection identities")
-        sessions.add(record["session"])
+        self.sessions.add(record["session"])
         started, ended = (_integer(record[key], key) for key in ("started_ns", "finished_ns"))
-        if started < previous_end or ended < started:
+        if started < self.previous_end or ended < started:
             raise ValueError("trial intervals overlap or are reordered")
-        original = parse_evidence(_decode(record["payload"]), _decode(record["manifest"]))
-        run = validate_suite_policy(original, base)
+        payload, manifest = _decode(record["payload"]), _decode(record["manifest"])
+        original = parse_evidence(payload, manifest)
+        parsed = _parse_suite(original, declaration=self.declaration)
+        run = parsed.run
         if run.current_only:
             raise ValueError("scheduled trials require paired suite runs")
-        if original.sources != evidence.sources:
+        if self.sources is None:
+            self.sources = original.sources
+        elif original.sources != self.sources:
             raise ValueError("trial original source differs from envelope")
-        identity = run_identity(original)
-        if record["identity"] != identity or identity in identities:
+        identity = _run_digest(payload, manifest)
+        if record["identity"] != identity or identity in self.identities:
             raise ValueError("duplicate or changed trial payload identity")
-        identities.add(identity)
+        self.identities.add(identity)
         sources = tuple(sorted((name, phase, source) for name, phase, _, source in run.observations))
-        if observed_sources is not None and sources != observed_sources:
+        if self.observed_sources is not None and sources != self.observed_sources:
             raise ValueError("trial source/host/tool/environment observations changed")
-        observed_sources = sources
-        recovery = None
+        self.observed_sources = sources
+        lifecycle = None
         if "lifecycle" in record:
-            lifecycle = _object(record["lifecycle"], "trial lifecycle", {"schema", "events"})
-            if lifecycle["schema"] != LIFECYCLE_SCHEMA:
+            history = _object(record["lifecycle"], "trial lifecycle", {"schema", "events"})
+            if history["schema"] != LIFECYCLE_SCHEMA:
                 raise ValueError("unknown trial lifecycle schema")
-            events = _array(lifecycle["events"], "trial lifecycle events")
+            events = _array(history["events"], "trial lifecycle events")
             recovery = replay_trial(events, plan, index + 1, complete=True)
             if (
                 (started, ended, record["session"]) != (recovery.started, recovery.finished, events[0]["session"])
-                or deterministic_json(list(run.units)) != deterministic_json(recovery.units)
+                or deterministic_json(parsed.units) != deterministic_json(recovery.units)
                 or record["receipts"] != recovery.receipts
-                or _object(_load_json(original.payload, "trial"), "trial")["reused"] != sorted(recovery.reused)
+                or parsed.reused != tuple(sorted(recovery.reused))
             ):
                 raise ValueError("trial differs from committed recovery lifecycle")
             other_sessions = recovery.sessions - {record["session"]}
-            if sessions & other_sessions:
+            if self.sessions & other_sessions:
                 raise ValueError("recovery collection sessions are reused across trials")
-            sessions.update(other_sessions)
+            self.sessions.update(other_sessions)
+            lifecycle = recovery, events
         expected_order = []
-        units = {unit["name"]: unit for unit in run.units}
-        for suite in base.suites:
-            unit = units[suite.name]
-            if not started <= unit["started_ns"] <= unit["finished_ns"] <= ended or (recovery is None and unit["session"] in sessions):
+        for unit in parsed.units:
+            if not started <= unit["started_ns"] <= unit["finished_ns"] <= ended or (lifecycle is None and unit["session"] in self.sessions):
                 raise ValueError("trial unit session/interval differs")
-            sessions.add(unit["session"])
-            expected_order.extend((suite.name, phase) for phase in plan.schedule.phases[index] if phase in unit["observations"])
+            self.sessions.add(unit["session"])
+            expected_order.extend((unit, phase) for phase in order if phase in unit["observations"])
         receipts = _array(record["receipts"], "phase receipts")
         if len(receipts) != len(expected_order):
             raise ValueError("phase receipt inventory differs")
         phase_end = started
-        for item, (suite, phase) in zip(receipts, expected_order, strict=True):
+        for item, (unit, phase) in zip(receipts, expected_order, strict=True):
             receipt = _object(item, "phase receipt", {"suite", "phase", "started_ns", "finished_ns"})
             first, last = (_integer(receipt[key], key) for key in ("started_ns", "finished_ns"))
-            unit = units[suite]
-            if (receipt["suite"], receipt["phase"]) != (suite, phase) or not unit["started_ns"] <= first <= last <= unit["finished_ns"] or first < phase_end:
+            if (
+                (receipt["suite"], receipt["phase"]) != (unit["name"], phase)
+                or not unit["started_ns"] <= first <= last <= unit["finished_ns"]
+                or first < phase_end
+            ):
                 raise ValueError("phase execution order/interval differs from schedule")
             phase_end = last
-        previous_end = ended
-        trials.append(original)
-    return ScheduledRun(plan, tuple(trials))
+        self.previous_end = ended
+        return _ParsedTrial(parsed, receipts, lifecycle)
 
 
 def select_trial(evidence: Evidence, trial: int) -> Evidence:
@@ -167,13 +192,15 @@ def select_trial(evidence: Evidence, trial: int) -> Evidence:
 
 def validate_scheduled_policy(evidence: Evidence, plan: SuiteMeasurementPlan, *, release: bool = False) -> ScheduledRun:
     """Require the retained schedule and each trial to satisfy the selected measurement policy."""
-    run = parse_scheduled_run(evidence)
-    if deterministic_json(run.plan.document()) != deterministic_json(plan.document()):
+    declared, trials = _scheduled_trials(evidence)
+    suites = [trial.suite for trial in trials]
+    if deterministic_json(declared.document()) != deterministic_json(plan.document()):
         raise ValueError("scheduled acquisition declaration changed")
-    base = replace(plan, schedule=None, outputs=())
-    for trial in run.trials:
-        validate_suite_policy(trial, base, release=release)
-    return run
+    # Each trial already matched the base declaration of this exact schedule.
+    if release:
+        for suite in suites:
+            _require_release_comparison(suite)
+    return ScheduledRun(declared, tuple(suite.evidence for suite in suites))
 
 
 def measure_schedule(
@@ -251,18 +278,14 @@ def measure_schedule(
                 if index != len(prefix):
                     raise ValueError("recovery trial events must form a contiguous prefix")
                 replay_trial(trial_events, plan, index + 1)
+        parser = _TrialParser(plan)
         asserted_units = ()
+        for index, retained_record in enumerate(prefix):
+            trial = parser.parse(retained_record)
+            if index == 0:
+                asserted_units = trial.suite.units
         if prefix:
-            first = parse_evidence(_decode(prefix[0].get("payload")), _decode(prefix[0].get("manifest")))
-            _parse_scheduled_run(
-                Evidence(
-                    deterministic_json({"schema": SCHEDULED_RUN_SCHEMA, "declaration": plan.document(), "trials": prefix}), SCHEDULED_RUN_SCHEMA, first.sources
-                ),
-                partial=True,
-            )
-            # Resume is acquisition, not a read-only report operation. Re-run
-            # preparation against the retained units before accepting any work.
-            asserted_units = parse_suite_run(first).units
+            # Re-run preparation against the retained units before accepting any work.
             _measure_suites(
                 root,
                 base,
@@ -273,16 +296,11 @@ def measure_schedule(
                 asserted_units=asserted_units,
                 reuse_assertions=True,
             )
-        trials = []
-        envelope = None
+        trials = list(prefix)
         result = None
         for index, order in enumerate(plan.schedule.phases):
             unchanged()
-            record: dict[str, object]
-            if index < len(prefix):
-                record = prefix[index]
-                original = parse_evidence(_decode(record.get("payload")), _decode(record.get("manifest")))
-            else:
+            if index >= len(prefix):
                 marker = f"started-{names[index]}"
                 if journal and marker not in retained:
                     journal.accept(marker, {"trial": index + 1, **({"lifecycle": LIFECYCLE_SCHEMA} if lifecycle_enabled else {})})
@@ -299,9 +317,10 @@ def measure_schedule(
                     trial_events.append(value)
 
                 def prepared(observations: dict[str, dict[str, Provenance]]) -> None:
-                    observed = {name: {phase: _source_record(source) for phase, source in phases.items()} for name, phases in observations.items()}
-                    if recovery.prepared is not None and deterministic_json(observed) != deterministic_json(recovery.prepared):
-                        raise ValueError("checkpoint observations differ from interrupted trial preparation")
+                    if recovery.prepared is not None:
+                        expected = {name: {phase: record.source for phase, record in phases.items()} for name, phases in recovery.prepared.items()}
+                        if observations != expected:
+                            raise ValueError("checkpoint observations differ from interrupted trial preparation")
                     if recovery.finished is not None:
                         return
                     if recovery.opened:
@@ -315,6 +334,7 @@ def measure_schedule(
                             }
                         )
                         return
+                    observed = {name: {phase: _source_record(source) for phase, source in phases.items()} for name, phases in observations.items()}
                     event({"kind": "segment", "session": uuid.uuid4().hex, "at_ns": time.time_ns(), "prepared": observed})
 
                 def phase_receipt(suite: str, phase: str, first: int, last: int) -> None:
@@ -371,7 +391,7 @@ def measure_schedule(
                         original.sources,
                     )
                 payload, manifest = serialize_evidence(original)
-                record = {
+                record: dict[str, object] = {
                     "trial": index + 1,
                     "session": trial_events[0]["session"] if lifecycle_enabled else uuid.uuid4().hex,
                     "started_ns": start,
@@ -380,54 +400,43 @@ def measure_schedule(
                     "receipts": receipts,
                     "payload": base64.b64encode(payload).decode("ascii"),
                     "manifest": base64.b64encode(manifest).decode("ascii"),
-                    "identity": run_identity(original),
+                    "identity": _run_digest(payload, manifest),
                     **({"lifecycle": {"schema": LIFECYCLE_SCHEMA, "events": trial_events}} if lifecycle_enabled else {}),
                 }
-                asserted_units = parse_suite_run(original).units
-            if envelope is not None and original.sources != envelope:
-                raise ValueError("trial original sources changed")
-            envelope = original.sources
-            for phase, source in envelope:
+                # Check the new record against its predecessors before committing it.
+                asserted_units = parser.parse(record).suite.units
+                trials.append(record)
+            assert parser.sources is not None
+            for phase, source in parser.sources:
                 if dict(source.context)["source-export"] != captures[phase].provenance():
                     raise ValueError("retained trial source differs from independently captured input")
-            trials.append(record)
-            result = Evidence(
-                deterministic_json({"schema": SCHEDULED_RUN_SCHEMA, "declaration": plan.document(), "trials": trials}), SCHEDULED_RUN_SCHEMA, envelope
-            )
-            _parse_scheduled_run(result, partial=index < len(names) - 1)
+            if index == len(names) - 1:
+                result = Evidence(
+                    deterministic_json({"schema": SCHEDULED_RUN_SCHEMA, "declaration": plan.document(), "trials": trials}), SCHEDULED_RUN_SCHEMA, parser.sources
+                )
+                parse_scheduled_run(result)
             unchanged()
             if journal and index >= len(prefix):
                 with progress.stage("checkpoint"):
-                    journal.accept(names[index], record)
+                    journal.accept(names[index], trials[index])
         assert result is not None
         return result
 
 
-def render_scheduled_run(
-    evidence: Evidence, *, title: str, links: str, identity: str, split_trial_lines: Callable[[str], list[str]] = _physical_lines
-) -> bytes:
-    """Render trial results separately as UTF-8 Markdown without pooling within-phase samples."""
-    from research_repo_tools.suite_runs import render_suite_run
-
-    run = parse_scheduled_run(evidence)
-    assert run.plan.schedule is not None
-    schedule = run.plan.schedule.document()
+def _scheduled_body(evidence: Evidence, split_trial_lines: Callable[[str], list[str]]) -> list[str]:
+    """Render trial results separately without pooling within-phase samples."""
+    plan, parsed = _scheduled_trials(evidence)
+    trials = list(parsed)
+    assert plan.schedule is not None
+    schedule = plan.schedule.document()
     lines = [
-        "<!-- research-repo-tools/run-report/v2 -->",
-        f"# {_markdown_text(title)}",
-        "",
-        f"Run: `{identity}`",
-        "",
-        links,
-        "",
-        f"Acquisition schedule: {schedule['order']}; trials: {len(run.trials)}; seed: {schedule['seed']}.",
+        f"Acquisition schedule: {schedule['order']}; trials: {len(trials)}; seed: {schedule['seed']}.",
         "Each trial is retained separately. Within-phase samples are not independent trials; no pooled significance claim is made.",
     ]
-    records = _array(_object(_load_json(evidence.payload, "schedule"), "schedule")["trials"], "trials")
-    for index, trial in enumerate(run.trials):
-        lines.extend(["", f"## Trial {index + 1}: {' → '.join(run.plan.schedule.phases[index])}", ""])
-        if "lifecycle" in records[index]:
-            recovery = replay_trial(records[index]["lifecycle"]["events"], run.plan, index + 1, complete=True)
+    for index, (trial, order) in enumerate(zip(trials, plan.schedule.phases, strict=True), start=1):
+        lines.extend(["", f"## Trial {index}: {' → '.join(order)}", ""])
+        if trial.lifecycle is not None:
+            recovery, events = trial.lifecycle
             lines.extend(
                 [
                     f"Collection: {recovery.segments} segment(s); {recovery.abandoned} abandoned attempt(s). Validated abandoned phases are retained and excluded from accepted pairs; failed-output capture status is recorded.",
@@ -435,7 +444,7 @@ def render_scheduled_run(
                     "",
                 ]
             )
-            for event in records[index]["lifecycle"]["events"]:
+            for event in events:
                 if event["kind"] == "segment":
                     lines.append(f"- Collection segment `{event['session']}` started: {event['at_ns']} (Unix ns).")
                 elif event["kind"] == "abandoned":
@@ -444,9 +453,8 @@ def render_scheduled_run(
                     lines.append(f"- Failed {event['phase']} output: {event['output']['status']}; {len(event['output']['files'])} opaque file(s) retained.")
                 elif event["kind"] == "recovered-end":
                     lines.append(f"- Recovery finalization observed: {event['at_ns']} (Unix ns); original collection finish unknown.")
-        for receipt in records[index]["receipts"]:
+        for receipt in trial.receipts:
             lines.append(f"- {receipt['suite']}/{receipt['phase']}: {receipt['started_ns']}–{receipt['finished_ns']} (Unix ns).")
-        trial_report = split_trial_lines(render_suite_run(trial, title=f"Trial {index + 1}", links=links, identity=run_identity(trial)).decode("utf-8"))
-        # The scheduled report owns the marker, title, identity and evidence links.
-        lines.extend(["", *trial_report[7:]])
-    return ("\n".join(lines) + "\n").encode("utf-8")
+        # Historical renderers split Unicode line separators within trial text.
+        lines.extend(["", *split_trial_lines("\n".join(_suite_body(trial.suite)) + "\n")])
+    return lines

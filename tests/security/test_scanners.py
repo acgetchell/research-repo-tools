@@ -6,12 +6,12 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 
 from research_repo_tools import config, security
 from research_repo_tools.process import run_git_command
+from tests.doubles import Recorder, attribute, returns, temporary_mapping
 from tests.fixture_environment import git_environment
 
 
@@ -55,9 +55,9 @@ def test_osv_fresh_report_coverage_and_exit_status(consumer, behavior, expected)
         return subprocess.CompletedProcess([], 23 if behavior == "error" else 0, b"", b"")
 
     with (
-        patch.object(security, "security_inventory", return_value=("uv.lock",)),
-        patch.object(security, "_binary", return_value=(Path("osv"), {})),
-        patch.object(security, "run_command_bytes", side_effect=run),
+        attribute(security, "security_inventory", returns(("uv.lock",))),
+        attribute(security, "_binary", returns((Path("osv"), {}))),
+        attribute(security, "run_command_bytes", run),
     ):
         assert security.scan_osv(consumer, ("uv.lock",)) == expected
     assert len(seen) == 2
@@ -68,19 +68,19 @@ def test_osv_fresh_report_coverage_and_exit_status(consumer, behavior, expected)
 
 
 def test_osv_missing_inputs_dont_execute(consumer):
-    with patch.object(security, "security_inventory", return_value=("uv.lock",)), patch.object(security, "_binary") as binary, pytest.raises(ValueError):
+    with attribute(security, "security_inventory", returns(("uv.lock",))), attribute(security, "_binary", Recorder()) as binary, pytest.raises(ValueError):
         security.scan_osv(consumer, ("Cargo.lock",))
-    binary.assert_not_called()
+    assert not binary.calls
 
 
 def test_shallow_history_blocks_before_scanner(consumer):
     with (
-        patch.object(security, "run_git_bytes", return_value=subprocess.CompletedProcess([], 0, b"true\r\n", b"")),
-        patch.object(security, "_binary") as binary,
+        attribute(security, "run_git_bytes", returns(subprocess.CompletedProcess([], 0, b"true\r\n", b""))),
+        attribute(security, "_binary", Recorder()) as binary,
         pytest.raises(ValueError, match="non-shallow"),
     ):
         security.scan_secrets(consumer)
-    binary.assert_not_called()
+    assert not binary.calls
 
 
 def test_uncommitted_files_and_redacted_reports(consumer):
@@ -104,7 +104,7 @@ def test_uncommitted_files_and_redacted_reports(consumer):
     }
     # Summaries and exception comparisons only read finding identities.
     original = finding.copy()
-    with patch.object(security, "_load_report", return_value=[finding]):
+    with attribute(security, "_load_report", returns([finding])):
         identities = security._secret_findings(Path("report.json"), "working", consumer.root)
     assert [item.rule for item in identities] == ["synthetic"]
     assert finding == original
@@ -129,10 +129,10 @@ def test_uncommitted_files_and_redacted_reports(consumer):
         return subprocess.CompletedProcess(args, 0, b"a" * 40 + b"\n" if "rev-list" in args else b"false\n", b"")
 
     with (
-        patch.object(security, "run_git_bytes", side_effect=git),
-        patch.object(security, "security_inventory", return_value=("new file.txt",)),
-        patch.object(security, "_binary", return_value=(Path("gitleaks"), {"GITLEAKS_CONFIG": "ambient"})),
-        patch.object(security, "run_command_bytes", side_effect=run),
+        attribute(security, "run_git_bytes", git),
+        attribute(security, "security_inventory", returns(("new file.txt",))),
+        attribute(security, "_binary", returns((Path("gitleaks"), {"GITLEAKS_CONFIG": "ambient"}))),
+        attribute(security, "run_command_bytes", run),
     ):
         assert security.scan_secrets(consumer) == 1
     assert len(seen) == 4
@@ -162,7 +162,7 @@ def test_scanner_does_not_publish_after_serialization_exceeds_read_limit(tmp_pat
         Path(args[0]).write_bytes(payload)
         return subprocess.CompletedProcess(args, 0, b"", b"")
 
-    with patch.object(security, "REPORT_LIMIT", len(payload)), patch.object(security, "run_command_bytes", side_effect=native):
+    with attribute(security, "REPORT_LIMIT", len(payload)), attribute(security, "run_command_bytes", native):
         assert (
             security._report_run(Path("scanner"), ["{report}"], destination, "json", root=tmp_path, env={}, prepare_report=lambda value, fmt: (value, False))
             == 1
@@ -309,8 +309,8 @@ regex = 'synthetic-scanner-match'
         return native(binary, args, **kwargs)
 
     hook_environment = env | {"GIT_DIR": str(root / ".git"), "GIT_WORK_TREE": str(root)}
-    with patch.dict(os.environ, hook_environment, clear=True), patch.object(security, "_binary", return_value=(binary, hook_environment)):
-        with patch.object(security, "run_command_bytes", side_effect=scan):
+    with temporary_mapping(os.environ, hook_environment, clear=True), attribute(security, "_binary", returns((binary, hook_environment))):
+        with attribute(security, "run_command_bytes", scan):
             security.check_secret_exceptions(settings, "candidate.toml")
         output = capsys.readouterr().out
         assert "Suppressed: 0 finding(s)" in output
@@ -353,7 +353,7 @@ def test_pinned_gitleaks_scopes_the_documented_allowlist(tmp_path, capsys):
         path.write_bytes(json.dumps({"api_key": match[1]}).encode("utf-8"))
     env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
     env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
-    with patch.dict(os.environ, env, clear=True), patch.object(security, "_binary", return_value=(binary, env)):
+    with temporary_mapping(os.environ, env, clear=True), attribute(security, "_binary", returns((binary, env))):
         run_git_command(["init", "--quiet", "--template="], cwd=root)
         run_git_command(["add", "--", intended, nested], cwd=root)
         run_git_command(
@@ -371,10 +371,10 @@ def test_pinned_gitleaks_scopes_the_documented_allowlist(tmp_path, capsys):
 
 
 def test_generated_inventory_exclusions(tmp_path):
-    with patch.object(security, "select_files", return_value=()) as select:
+    with attribute(security, "select_files", Recorder(returns(()))) as select:
         security.security_inventory(tmp_path, exclude=("private/**",))
-    assert "**/.venv/**" in select.call_args.kwargs["exclude"]
-    assert "private/**" in select.call_args.kwargs["exclude"]
+    assert "**/.venv/**" in select.calls[-1].kwargs["exclude"]
+    assert "private/**" in select.calls[-1].kwargs["exclude"]
 
 
 @pytest.mark.parametrize("invocations", ["invalid", {}, [None], [{}], [{"executionSuccessful": "false"}]])

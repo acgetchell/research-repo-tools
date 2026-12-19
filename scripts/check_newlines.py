@@ -115,6 +115,8 @@ def _call_sites(body: list[ast.stmt]) -> tuple[bool, dict[ast.AST, tuple[str, tu
                             continue
                     indices[node] = (table.id, slot)
                     table_uses.add(table)
+                case _:
+                    continue
     # A sequence passed elsewhere or mutated could contain different callees.
     # Leave such references to the existing conservative deferred-body check.
     assigned = {name for name, _ in definitions.values()}
@@ -285,7 +287,11 @@ def main() -> int:
 
     def scan_error(error: OSError) -> None:
         """Record unreadable subtrees so a partial scan cannot pass the gate."""
-        errors.append(f"cannot enumerate Python sources: {error}")
+        # OSError quotes its filename and doubles Windows path separators.
+        if error.filename is None:
+            errors.append(f"cannot enumerate Python sources: {error}")
+        else:
+            errors.append(f"{error.filename}: cannot enumerate Python sources: {error.strerror or error}")
 
     for path in args.paths:
         try:

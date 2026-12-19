@@ -1,5 +1,6 @@
 """Synthetic date and real PDF contracts for source, wheel and sdist."""
 
+import builtins
 import contextlib
 import importlib.util
 import io
@@ -7,7 +8,6 @@ import tempfile
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, cast
-from unittest.mock import patch
 
 import pytest
 
@@ -15,6 +15,7 @@ from research_repo_tools import config, files
 from research_repo_tools.cli import main
 from research_repo_tools.paper_dates import PaperDate, parse_source_date, read_source_date
 from research_repo_tools.paper_pdf import PdfPolicy, check_pdf, compare_structure, inspect_pdf, normalize_pdf, normalize_pdf_bytes
+from tests.doubles import attribute, raises
 
 
 def pdf_bytes(
@@ -150,6 +151,21 @@ class TestPdf:
         self.original = pdf_bytes()
         self.pdf.write_bytes(self.original)
 
+    def test_broken_pdf_dependency_preserves_import_cause(self) -> None:
+        missing = ModuleNotFoundError("No module named 'inner'", name="inner")
+        original_import = builtins.__import__
+
+        def load(name, *args, **kwargs):
+            if name == "pypdf":
+                raise missing
+            return original_import(name, *args, **kwargs)
+
+        with attribute(builtins, "__import__", load), pytest.raises(ValueError, match="inner") as caught:
+            inspect_pdf(self.pdf)
+        assert "install the optional extra" not in str(caught.value)
+        assert isinstance(caught.value.__cause__, ValueError)
+        assert caught.value.__cause__.__cause__ is missing
+
     def test_real_pdf_text_structure_and_native_byte_equivalence(self, subtests) -> None:
         reference = self.root / "retained.pdf"
         reference.write_bytes(pdf_bytes(volatile="2025-03-04T05:06:07"))
@@ -234,7 +250,7 @@ class TestPdf:
             assert check_pdf(self.root / "published.pdf").page_count == 1
 
     def test_atomic_failure_and_invalid_source_preserve_input(self, subtests) -> None:
-        with patch.object(files, "_replace_path", side_effect=OSError("publication failed")):
+        with attribute(files, "_replace_path", raises(OSError("publication failed"))):
             with pytest.raises(OSError, match="publication failed"):
                 normalize_pdf(self.pdf, tex=self.tex, identity="stable")
         assert self.pdf.read_bytes() == self.original

@@ -9,7 +9,6 @@ import xml.etree.ElementTree as ET
 from dataclasses import replace
 from decimal import Decimal, localcontext
 from typing import Literal
-from unittest.mock import patch
 
 import pytest
 from markdown_it import MarkdownIt
@@ -34,6 +33,7 @@ from research_repo_tools.complete_runs import (
 from research_repo_tools.evidence import Evidence, Provenance, serialize_evidence
 from research_repo_tools.host_metadata import HostMetadata, serialize_host
 from research_repo_tools.run_presentation import CoordinatePlot, RunLayout, RunRow, SeriesSelection, render_coordinate_svg
+from tests.doubles import Recorder, substitute
 
 
 def encoded(value):
@@ -280,7 +280,7 @@ class TestRenderingConsumer:
                         decoded += 1
 
                 previous = sys.getprofile()
-                with patch("research_repo_tools.complete_runs.dict", wraps=dict, create=True) as mapped:
+                with substitute("research_repo_tools.complete_runs.dict", Recorder(dict), raising=False) as mapped:
                     try:
                         sys.setprofile(profile)
                         report(evidence)
@@ -288,7 +288,7 @@ class TestRenderingConsumer:
                         sys.setprofile(previous)
                 # Count copied row entries, not wall time or a particular local
                 # index variable. Validation remains active throughout rendering.
-                copied = sum(len(call.args[0]) for call in mapped.call_args_list if call.args and isinstance(call.args[0], tuple) and call.args[0] in rows)
+                copied = sum(len(call.args[0]) for call in mapped.calls if call.args and isinstance(call.args[0], tuple) and call.args[0] in rows)
                 counts.append((decoded, copied))
             with subtests.test(schema=schema, disjoint=disjoint, counts=counts):
                 assert counts[0][0] > 0

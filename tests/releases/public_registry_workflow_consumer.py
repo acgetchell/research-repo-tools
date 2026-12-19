@@ -3,8 +3,8 @@
 import os
 import tempfile
 from pathlib import Path
-from unittest.mock import patch
 
+from tests.doubles import temporary_mapping
 from tests.releases.public_workflow_consumer import MaintainerWorkflowCase
 
 
@@ -28,7 +28,7 @@ class TestRegistryWorkflows(MaintainerWorkflowCase):
                 "UV_PROJECT_ENVIRONMENT": str(external / ".venv"),
                 "RUSTC_WRAPPER": str(external / "missing-wrapper"),
             }
-            resources.enter_context(patch.dict(os.environ, settings))
+            resources.enter_context(temporary_mapping(os.environ, settings))
             self.exercise(resources, subtests, work, cargo=True)
             assert not external.exists()
 

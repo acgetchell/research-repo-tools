@@ -4,7 +4,6 @@ import subprocess
 import sys
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from unittest.mock import Mock
 
 import pytest
 from packaging.version import Version
@@ -13,6 +12,7 @@ from research_repo_tools import cli, process, review
 from research_repo_tools._review_identity import ReviewIdentity
 from research_repo_tools._review_stream import stream_review
 from research_repo_tools.review_protocol import CompletedReview, FailedReview, ProviderResult
+from tests.doubles import Recorder, raises, returns, scripted
 
 SHA = "a" * 40
 REAL_PROVIDER = review._provider
@@ -26,9 +26,9 @@ def root(tmp_path: Path) -> Path:
 
 
 @pytest.fixture
-def commands(monkeypatch: pytest.MonkeyPatch) -> tuple[Mock, Mock]:
-    git = Mock(side_effect=lambda args, **kwargs: subprocess.CompletedProcess(args, 0, SHA + ("\trefs/heads/main\n" if "ls-remote" in args else "\n")))
-    rabbit = Mock(return_value=CompletedReview(0, ()))
+def commands(monkeypatch: pytest.MonkeyPatch) -> tuple[Recorder, Recorder]:
+    git = Recorder(lambda args, **kwargs: subprocess.CompletedProcess(args, 0, SHA + ("\trefs/heads/main\n" if "ls-remote" in args else "\n")))
+    rabbit = Recorder(returns(CompletedReview(0, ())))
     monkeypatch.setattr(review, "get_safe_executable", lambda name: "/tools/coderabbit")
     monkeypatch.setattr(review, "run_git_command", git)
     monkeypatch.setattr(review, "_provider", lambda: review._Provider(Path("/tools/coderabbit"), Version("0.9.5"), "0" * 64))
@@ -37,45 +37,45 @@ def commands(monkeypatch: pytest.MonkeyPatch) -> tuple[Mock, Mock]:
     return git, rabbit
 
 
-def test_default_branch_verifies_remote_and_streams(root: Path, commands: tuple[Mock, Mock]) -> None:
+def test_default_branch_verifies_remote_and_streams(root: Path, commands: tuple[Recorder, Recorder]) -> None:
     git, rabbit = commands
     assert cli.main(["--root", str(root), "review", "branch"]) == 0
-    assert [call.args[0] for call in git.call_args_list] == [
+    assert [call.args[0] for call in git.calls] == [
         ["--no-pager", "rev-parse", "--verify", "--end-of-options", "refs/remotes/origin/main^{commit}"],
         ["--no-pager", "ls-remote", "--exit-code", "origin", "refs/heads/main"],
     ]
-    assert all(call.kwargs["cwd"] == root for call in git.call_args_list)
-    rabbit.assert_called_once()
-    assert rabbit.call_args.args == (
+    assert all(call.kwargs["cwd"] == root for call in git.calls)
+    assert len(rabbit.calls) == 1
+    assert rabbit.calls[-1].args == (
         Path("/tools/coderabbit"),
         ["review", "--agent", "--include-untracked", "--base=origin/main", "--config", str(root / "AGENTS.md"), str(root / ".coderabbit.yaml")],
     )
-    assert rabbit.call_args.kwargs["cwd"] == root
-    assert rabbit.call_args.kwargs["timeout"] is None
-    assert callable(rabbit.call_args.kwargs["output"])
+    assert rabbit.calls[-1].kwargs["cwd"] == root
+    assert rabbit.calls[-1].kwargs["timeout"] is None
+    assert callable(rabbit.calls[-1].kwargs["output"])
 
 
 @pytest.mark.parametrize("base", ["main", "feature/$(touch-pwned);literal", "a" * 40])
-def test_explicit_base_is_one_argument_and_never_queries_remote(root: Path, commands: tuple[Mock, Mock], base: str) -> None:
+def test_explicit_base_is_one_argument_and_never_queries_remote(root: Path, commands: tuple[Recorder, Recorder], base: str) -> None:
     git, rabbit = commands
     assert cli.main(["--root", str(root), "review", "branch", f"--base={base}"]) == 0
-    assert git.call_count == 1
-    assert git.call_args.args[0][-1] == base + "^{commit}"
-    assert f"--base={base}" in rabbit.call_args.args[1]
+    assert len(git.calls) == 1
+    assert git.calls[-1].args[0][-1] == base + "^{commit}"
+    assert f"--base={base}" in rabbit.calls[-1].args[1]
 
 
-def test_uncommitted_skips_base_lookup_and_accepts_yml(root: Path, commands: tuple[Mock, Mock]) -> None:
+def test_uncommitted_skips_base_lookup_and_accepts_yml(root: Path, commands: tuple[Recorder, Recorder]) -> None:
     (root / ".coderabbit.yaml").rename(root / ".coderabbit.yml")
     git, rabbit = commands
     assert cli.main(["--root", str(root), "review", "uncommitted"]) == 0
-    git.assert_not_called()
-    args = rabbit.call_args.args[1]
+    assert not git.calls
+    args = rabbit.calls[-1].args[1]
     assert "--uncommitted" in args and not any(arg.startswith("--base") for arg in args)
     assert str(root / ".coderabbit.yml") in args
 
 
 @pytest.mark.parametrize("state", ["stale", "missing", "partial-failure", "remote-timeout", "empty", "wrong-ref", "multiple", "bad-hash"])
-def test_bad_freshness_never_starts_review(root: Path, commands: tuple[Mock, Mock], capsys: pytest.CaptureFixture[str], state: str) -> None:
+def test_bad_freshness_never_starts_review(root: Path, commands: tuple[Recorder, Recorder], capsys: pytest.CaptureFixture[str], state: str) -> None:
     git, rabbit = commands
     remote = SHA + "\trefs/heads/main\n"
     results: list[object] = [subprocess.CompletedProcess([], 0, SHA + "\n")]
@@ -92,23 +92,23 @@ def test_bad_freshness_never_starts_review(root: Path, commands: tuple[Mock, Moc
             "bad-hash": subprocess.CompletedProcess([], 0, "abc\trefs/heads/main\n"),
         }
         results.append(remote_results[state])
-    git.side_effect = results
+    git.action = scripted(results)
     assert cli.main(["--root", str(root), "review", "branch"]) == 1
-    rabbit.assert_not_called()
+    assert not rabbit.calls
     diagnostic = capsys.readouterr().err
     assert "git fetch origin" in diagnostic if state in {"stale", "missing"} else "Cannot verify" in diagnostic
 
 
 @pytest.mark.parametrize("base", ["", "--help", "main\nother", "main branch", "main\0"])
-def test_invalid_base_rejected(root: Path, commands: tuple[Mock, Mock], base: str) -> None:
+def test_invalid_base_rejected(root: Path, commands: tuple[Recorder, Recorder], base: str) -> None:
     git, rabbit = commands
     assert cli.main(["--root", str(root), "review", "branch", f"--base={base}"]) == 1
-    git.assert_not_called()
-    rabbit.assert_not_called()
+    assert not git.calls
+    assert not rabbit.calls
 
 
 @pytest.mark.parametrize("state", ["agents-missing", "config-missing", "ambiguous", "directory"])
-def test_instruction_errors_stop_before_commands(root: Path, commands: tuple[Mock, Mock], state: str) -> None:
+def test_instruction_errors_stop_before_commands(root: Path, commands: tuple[Recorder, Recorder], state: str) -> None:
     git, rabbit = commands
     if state == "agents-missing":
         (root / "AGENTS.md").unlink()
@@ -119,34 +119,36 @@ def test_instruction_errors_stop_before_commands(root: Path, commands: tuple[Moc
         if state == "directory":
             (root / ".coderabbit.yaml").mkdir()
     assert cli.main(["--root", str(root), "review", "uncommitted"]) == 1
-    git.assert_not_called()
-    rabbit.assert_not_called()
+    assert not git.calls
+    assert not rabbit.calls
 
 
-def test_missing_cli_is_actionable(root: Path, commands: tuple[Mock, Mock], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
-    missing = Mock(side_effect=process.ExecutableNotFoundError("missing"))
+def test_missing_cli_is_actionable(
+    root: Path, commands: tuple[Recorder, Recorder], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    missing = Recorder(raises(process.ExecutableNotFoundError("missing")))
     monkeypatch.setattr(review, "get_safe_executable", missing)
     monkeypatch.setattr(review, "_provider", REAL_PROVIDER)
     assert cli.main(["--root", str(root), "review", "branch"]) == 1
     assert "Install and authenticate it explicitly" in capsys.readouterr().err
-    commands[0].assert_not_called()
-    commands[1].assert_not_called()
+    assert not commands[0].calls
+    assert not commands[1].calls
 
 
 @pytest.mark.parametrize("status,expected", [(0, 0), (7, 7), (-15, 143)])
-def test_exit_status(root: Path, commands: tuple[Mock, Mock], status: int, expected: int) -> None:
-    commands[1].return_value = CompletedReview(0, ()) if status == 0 else FailedReview(status, "provider failure")
+def test_exit_status(root: Path, commands: tuple[Recorder, Recorder], status: int, expected: int) -> None:
+    commands[1].action = returns(CompletedReview(0, ()) if status == 0 else FailedReview(status, "provider failure"))
     assert cli.main(["--root", str(root), "review", "uncommitted"]) == expected
 
 
-def test_interruption(root: Path, commands: tuple[Mock, Mock], capsys: pytest.CaptureFixture[str]) -> None:
-    commands[1].side_effect = KeyboardInterrupt
+def test_interruption(root: Path, commands: tuple[Recorder, Recorder], capsys: pytest.CaptureFixture[str]) -> None:
+    commands[1].action = raises(KeyboardInterrupt())
     assert cli.main(["--root", str(root), "review", "uncommitted"]) == 130
     assert "interrupted" in capsys.readouterr().err
 
 
 def test_real_child_inherits_streams_and_has_no_default_timeout(
-    root: Path, commands: tuple[Mock, Mock], monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+    root: Path, commands: tuple[Recorder, Recorder], monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:
     script = root / "fake_coderabbit.py"
     script.write_text(
@@ -207,12 +209,12 @@ def test_just_recipe_forwards_arguments_without_shell_expansion(
 
 @pytest.mark.parametrize("status", [0, 1, 3, 7])
 @pytest.mark.parametrize("base", [None, "main"])
-def test_reviews_never_authorize_credits_or_retry(root: Path, commands: tuple[Mock, Mock], status: int, base: str | None) -> None:
+def test_reviews_never_authorize_credits_or_retry(root: Path, commands: tuple[Recorder, Recorder], status: int, base: str | None) -> None:
     """Provider failures/consent exits must not become an automatic paid retry."""
     rabbit = commands[1]
-    rabbit.return_value = CompletedReview(0, ()) if status == 0 else FailedReview(status, "provider failure")
+    rabbit.action = returns(CompletedReview(0, ()) if status == 0 else FailedReview(status, "provider failure"))
     assert review.run(root, base=base) == status
-    rabbit.assert_called_once()
-    assert "--use-credits" not in rabbit.call_args.args[1]
-    assert "--fresh" not in rabbit.call_args.args[1]
-    assert "--gate" not in rabbit.call_args.args[1]
+    assert len(rabbit.calls) == 1
+    assert "--use-credits" not in rabbit.calls[-1].args[1]
+    assert "--fresh" not in rabbit.calls[-1].args[1]
+    assert "--gate" not in rabbit.calls[-1].args[1]

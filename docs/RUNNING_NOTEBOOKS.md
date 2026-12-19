@@ -87,8 +87,11 @@ evidence, not scientific correctness or deterministic results.
 Execution forces the selected interpreter even when notebook metadata names a
 different kernel. It runs headlessly with private temporary Jupyter/IPython and
 Matplotlib state, rejects cell errors even when tagged as expected errors, and
-stops at the first failing notebook. Reports distinguish failure from success;
-the CLI returns nonzero and prints the notebook and cell diagnostic. A failure
+stops at the first failing notebook. The CLI returns nonzero and identifies the
+notebook and cell. The terminal and JSON report share a short exception message
+or timeout duration. The executed notebook retains cell source, streams and
+tracebacks. Treat both artifacts as private because exception messages can
+also contain input values. A failure
 to publish artifacts is also an error. Files written by notebook code remain the
 consumer's responsibility. Interrupted runs are not successful reports.
 

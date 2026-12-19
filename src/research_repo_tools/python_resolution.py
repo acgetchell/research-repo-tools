@@ -208,7 +208,8 @@ def _minor_marker_support(specifier: Specifier) -> VersionRange:
         case "~=":
             prefix = ".".join(map(str, boundary.release[:-1]))
             return SpecifierSet(f">={minor if inclusive else next_minor}.dev0,=={prefix}.*").to_range()
-    return VersionRange.full()  # pragma: no cover - Specifier validates operators
+        case _:  # pragma: no cover - Specifier validates operators
+            return VersionRange.full()
 
 
 def _marker_atom_support(atom: MarkerItem) -> VersionRange:

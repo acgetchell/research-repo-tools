@@ -20,7 +20,6 @@ from importlib.metadata import PathDistribution
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, BinaryIO, cast
-from unittest.mock import Mock, patch
 
 import pytest
 
@@ -41,7 +40,8 @@ from research_repo_tools import (
 )
 from research_repo_tools._dependency_observation import DependencyOperation
 from research_repo_tools.dependency_provenance import check_development_dependency, check_release_dependencies
-from tests.fixtures import snapshot
+from tests.doubles import Recorder, attribute, expected_call, raises, returns, scripted, substitute, temporary_mapping
+from tests.fixtures import http_response, snapshot
 
 PACKAGE = "research-repo-tools"
 VERSION = "0.2.6"
@@ -61,7 +61,7 @@ class Response(io.BytesIO):
 class TestDependencyProvenance:
     @pytest.fixture(autouse=True)
     def prepare_dependency_provenance(self, resources):
-        resources.enter_context(patch.dict(os.environ, RRT_REGISTRY_TIMEOUT_SECONDS="60"))
+        resources.enter_context(temporary_mapping(os.environ, {"RRT_REGISTRY_TIMEOUT_SECONDS": "60"}))
         temporary = tempfile.TemporaryDirectory(prefix="dependency café ")
         resources.callback(temporary.cleanup)
         self.root = Path(temporary.name)
@@ -121,15 +121,15 @@ class TestDependencyProvenance:
             ],
         }
         self.runtime_path = [str(self.installed)]
-        resources.enter_context(patch.object(_dependency_probe, "sys", SimpleNamespace(path=self.runtime_path, meta_path=[PathFinder])))
+        resources.enter_context(attribute(_dependency_probe, "sys", SimpleNamespace(path=self.runtime_path, meta_path=[PathFinder])))
         # Model the executing checker as belonging to this synthetic distribution.
         # A separate regression overrides this location to exercise source shadowing.
-        resources.enter_context(patch.object(dependency_provenance, "__file__", str(self.installed / "research_repo_tools/dependency_provenance.py")))
-        self.network = resources.enter_context(patch.object(registry, "_json", return_value=self.inventory))
-        resources.enter_context(patch.object(_registry_requests._OPENER, "open", side_effect=lambda *_args, **_kwargs: Response(self.wheel)))
-        self.command = resources.enter_context(patch.object(process, "run_command", return_value=subprocess.CompletedProcess([], 0, "", "")))
+        resources.enter_context(attribute(dependency_provenance, "__file__", str(self.installed / "research_repo_tools/dependency_provenance.py")))
+        self.network = resources.enter_context(attribute(registry, "_json", Recorder(returns(self.inventory))))
+        resources.enter_context(attribute(_registry_requests._OPENER, "open", lambda *_args, **_kwargs: Response(self.wheel)))
+        self.command = resources.enter_context(attribute(process, "run_command", Recorder(returns(subprocess.CompletedProcess([], 0, "", "")))))
         self.source_lookup = resources.enter_context(
-            patch.object(dependency_sources.HttpSourceProvider, "read", side_effect=lambda _url: json.dumps(self.inventory).encode())
+            attribute(dependency_sources.HttpSourceProvider, "read", Recorder(lambda _url: json.dumps(self.inventory).encode()))
         )
 
     def git(self):
@@ -143,12 +143,12 @@ class TestDependencyProvenance:
     def test_published_pin_checks_artifacts_and_installed_bytes_without_mutation(self):
         before = snapshot(self.root)
         (identity,) = check_release_dependencies(self.root)
-        self.network.assert_called_once()
-        self.source_lookup.assert_called_once()
+        assert len(self.network.calls) == 1
+        assert len(self.source_lookup.calls) == 1
         assert (identity.name, identity.version, identity.source, identity.revision) == (PACKAGE, VERSION, dependency_provenance.INDEX, None)
         assert snapshot(self.root) == before
-        assert "--check" in self.command.call_args.args[1]
-        assert "--offline" in self.command.call_args.args[1]
+        assert "--check" in self.command.calls[-1].args[1]
+        assert "--offline" in self.command.calls[-1].args[1]
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
             assert cli.main(["--root", str(self.root), "release", "dependencies"]) == 0
@@ -178,18 +178,18 @@ class TestDependencyProvenance:
                 measured.append(observed)
             check(package, resource, observed, limit)
 
-        with patch.object(_dependency_limits, "check_limit", side_effect=measure):
+        with attribute(_dependency_limits, "check_limit", measure):
             operation = DependencyOperation(self.root, (PACKAGE,))
         entry_cost = max(measured)
         assert entry_cost > 0
-        with patch.object(_dependency_limits, "MAX_TOTAL_CONTENT", entry_cost):
+        with attribute(_dependency_limits, "MAX_TOTAL_CONTENT", entry_cost):
             operation.refresh()
-            assert self.network.call_count == 2
+            assert len(self.network.calls) == 2
             (self.installed / "research_repo_tools/__init__.py").write_bytes(b"changed")
             with pytest.raises(ValueError, match="changed"):
                 operation.refresh()
-            assert self.network.call_count == 2
-        with patch.object(_dependency_limits, "MAX_TOTAL_CONTENT", 1), pytest.raises(ValueError, match="verification.content_bytes"):
+            assert len(self.network.calls) == 2
+        with attribute(_dependency_limits, "MAX_TOTAL_CONTENT", 1), pytest.raises(ValueError, match="verification.content_bytes"):
             operation.check_inputs()
 
     def test_source_build_controller_checks_relocated_published_wheel_script(self):
@@ -209,15 +209,15 @@ class TestDependencyProvenance:
         lock = self.lock.replace(self.digest, digest).replace(f"size={upload['size']}}}", f"size={len(self.wheel)}}}")
         (self.root / "uv.lock").write_bytes(lock.encode())
         upload.update(size=len(self.wheel), digests={"sha256": digest})
-        with patch.object(dependency_provenance.sysconfig, "get_path", return_value=str(scripts)):
+        with attribute(dependency_provenance.sysconfig, "get_path", returns(str(scripts))):
             assert "Verified 1 published" in self.run_cli("release", "dependencies")
             operation = DependencyOperation(self.root, (PACKAGE,))
             operation.check_inputs()
-            self.network.reset_mock()
+            self.network.calls.clear()
             script.write_bytes(b"Controller script\r\n")
             with pytest.raises(ValueError, match="installed script differs"):
                 operation.check_inputs()
-            self.network.assert_not_called()
+            assert not self.network.calls
             script.write_bytes(b"controller script\n")
             assert "installed script differs" in self.run_cli("release", "dependencies", expected=1)
 
@@ -242,7 +242,7 @@ class TestDependencyProvenance:
     def test_controller_requires_build_receipt_when_lock_has_only_foreign_wheels(self, resources):
         store = Path(resources.enter_context(tempfile.TemporaryDirectory(prefix="empty receipt store ")))
         dependency_build_receipts._key(store, create=True)
-        resources.enter_context(patch.dict(os.environ, {"RESEARCH_REPO_TOOLS_BUILD_STORE": str(store)}))
+        resources.enter_context(temporary_mapping(os.environ, {"RESEARCH_REPO_TOOLS_BUILD_STORE": str(store)}))
         with (self.root / "dependency-sources.toml").open("ab") as stream:
             stream.write(f'\n[source-builds]\npackages=["{PACKAGE}"]\ngroup="build"\n'.encode())
         foreign = WHEEL.replace("py3-none-any", "cp39-cp39-unknown_platform")
@@ -261,7 +261,7 @@ class TestDependencyProvenance:
             replacement.replace(archive)
             return json.dumps(self.inventory).encode()
 
-        self.source_lookup.side_effect = registry_lookup
+        self.source_lookup.action = registry_lookup
         assert "selected archive changed" in self.run_cli("deps", "verify-artifact", PACKAGE, VERSION, WHEEL, expected=1)
 
     def test_selected_archive_must_still_match_the_opened_file_after_hashing(self, subtests):
@@ -289,7 +289,7 @@ class TestDependencyProvenance:
                     # Model the renamed entry without requiring Windows delete-sharing on the open handle.
                     return lstat(other if change == "path" and hashed and path == archive else path)
 
-                with patch.object(hashlib, "file_digest", side_effect=digest), patch.object(Path, "lstat", lookup):
+                with attribute(hashlib, "file_digest", digest), attribute(Path, "lstat", lookup):
                     assert "archive changed during verification" in self.run_cli("deps", "verify-artifact", PACKAGE, VERSION, WHEEL, expected=1)
 
     def test_archive_selection_requires_one_matching_lock_record_before_lookup(self, subtests):
@@ -314,7 +314,7 @@ class TestDependencyProvenance:
             with subtests.test(records=records):
                 (self.root / "uv.lock").write_bytes((header + records + "\n").encode())
                 assert error in self.run_cli(*args, expected=1)
-        self.source_lookup.assert_not_called()
+        assert not self.source_lookup.calls
 
     def test_archive_selection_rejects_conflicting_registry_evidence(self, subtests):
         (self.root / WHEEL).write_bytes(self.wheel)
@@ -324,7 +324,7 @@ class TestDependencyProvenance:
             ({"yanked": "false"}, "invalid availability"),
             ({"packagetype": "bdist_egg"}, "unsupported type"),
         ):
-            with subtests.test(change=change), patch.dict(upload, change):
+            with subtests.test(change=change), temporary_mapping(upload, change):
                 assert error in self.run_cli("deps", "verify-artifact", PACKAGE, VERSION, WHEEL, expected=1)
 
     def test_installed_wheel_requires_one_matching_published_build(self):
@@ -344,7 +344,7 @@ class TestDependencyProvenance:
             tar.addfile(member, io.BytesIO(contents))
         sdist = self.inventory["urls"][1]["filename"]
         assert "regular file" in self.run_cli("deps", "verify-artifact", PACKAGE, VERSION, sdist, expected=1)
-        self.source_lookup.assert_not_called()
+        assert not self.source_lookup.calls
         for kind, filename, payload in (
             ("wheel", WHEEL, self.wheel),
             ("sdist", sdist, archive.getvalue()),
@@ -368,7 +368,7 @@ class TestDependencyProvenance:
                     record = f'{{url="{FILE_URL}{filename}",hash="sha256:{digest}"}}'
                     entry = self.lock.split("sdist=")[0] + (f"wheels=[{record}]\n" if kind == "wheel" else f"sdist={record}\nwheels=[]\n")
                 lock.write_bytes(entry.encode())
-                self.source_lookup.side_effect = lambda url: json.dumps(release).encode() if url == api else pytest.fail(f"unexpected GET {url}")
+                self.source_lookup.action = lambda url: json.dumps(release).encode() if url == api else pytest.fail(f"unexpected GET {url}")
                 args = ("deps", "verify-artifact", PACKAGE, VERSION, filename)
                 assert digest in self.run_cli(*args)
                 if kind == "crate":
@@ -413,7 +413,7 @@ class TestDependencyProvenance:
                 else:
                     release["info"] = {"name": "different", "version": VERSION}
                 assert "identity differs" in self.run_cli(*args, expected=1)
-                self.command.assert_not_called()
+                assert not self.command.calls
 
     def test_equivalent_python_pins_retain_one_locked_identity(self):
         manifest = self.manifest.replace("==0.2.6", "==0.2.6.0.0").replace("[tool.uv]", 'tools=["research-repo-tools==0.2.6"]\n[tool.uv]')
@@ -428,19 +428,19 @@ class TestDependencyProvenance:
         self.git()
         before = snapshot(self.root)
         authority = python_baseline.PythonBaseline(">=3.15", "3.15", VERSION)
-        with patch.object(python_baseline, "baseline", return_value=authority), patch.object(python_tools, "version", return_value=VERSION):
+        with attribute(python_baseline, "baseline", returns(authority)), attribute(python_tools, "version", returns(VERSION)):
             python_baseline.check(self.root)
             python_baseline.check_minimum(self.root)
             python_tools.check_declarations(tomllib.loads((self.root / "pyproject.toml").read_text(encoding="utf-8")))
         identity = check_development_dependency(self.root)
         assert identity is not None
         assert identity.revision == COMMIT
-        self.network.assert_not_called()
-        self.command.assert_not_called()
+        assert not self.network.calls
+        assert not self.command.calls
         assert snapshot(self.root) == before
         with pytest.raises(ValueError, match="published registry dependency"):
             check_release_dependencies(self.root)
-        self.network.assert_not_called()
+        assert not self.network.calls
 
     def test_development_rejects_floating_lock_and_installed_commit_drift(self, subtests):
         self.git()
@@ -455,7 +455,7 @@ class TestDependencyProvenance:
                         check_development_dependency(self.root)
                     assert snapshot(self.root) == before
                 path.write_bytes(original)
-        self.network.assert_not_called()
+        assert not self.network.calls
 
     def test_release_rejects_all_source_overrides_before_any_network_or_commands(self, subtests):
         for source in (
@@ -470,8 +470,8 @@ class TestDependencyProvenance:
                 (self.root / "pyproject.toml").write_bytes((self.manifest + f"[tool.uv.sources]\nresearch-repo-tools={source}\n").encode())
                 with pytest.raises(ValueError, match="Publish the supplying upstream version"):
                     check_release_dependencies(self.root)
-        self.command.assert_not_called()
-        self.network.assert_not_called()
+        assert not self.command.calls
+        assert not self.network.calls
 
     def test_requirement_lock_and_runtime_failures_are_closed(self, subtests):
         cases = (
@@ -492,8 +492,8 @@ class TestDependencyProvenance:
                 (self.root / name).write_bytes(data.encode())
                 with pytest.raises(ValueError):
                     check_release_dependencies(self.root)
-        self.network.assert_not_called()
-        self.command.assert_not_called()
+        assert not self.network.calls
+        assert not self.command.calls
 
     def test_same_version_direct_installs_and_missing_provenance_are_rejected(self):
         for origin in (
@@ -506,7 +506,7 @@ class TestDependencyProvenance:
             self.direct(origin)
             with pytest.raises(ValueError, match="direct_url.json"):
                 check_release_dependencies(self.root)
-        self.network.assert_not_called()
+        assert not self.network.calls
         (self.installed / DIST / "direct_url.json").unlink()
         (self.installed / DIST / "RECORD").unlink()
         with pytest.raises(ValueError, match="RECORD is missing"):
@@ -541,7 +541,7 @@ class TestDependencyProvenance:
         directory.mkdir()
         metadata = directory / "METADATA"
         for newline in (b"\n", b"\r\n", b"\r"):
-            with subtests.test(newline=newline), patch.object(_dependency_probe, "MIB", 16384):
+            with subtests.test(newline=newline), attribute(_dependency_probe, "MIB", 16384):
                 # The first CRLF can straddle a discovery read boundary.
                 header = b"Name: helper" + newline + b"X-Padding: "
                 header += b"x" * (8191 - len(header))
@@ -567,7 +567,7 @@ class TestDependencyProvenance:
                     _dependency_probe.inspect_installation(PACKAGE, paths=paths)
                 legacy.write_bytes(b"Name: helper\nVersion: 1\n" + b"x" * 4096)
                 with (
-                    patch.object(_dependency_probe, "MIB", 2048),
+                    attribute(_dependency_probe, "MIB", 2048),
                     pytest.raises(ValueError, match=r"installed\.helper\.egg-info_bytes limit exceeded \(observed=2049, limit=2048\)"),
                 ):
                     _dependency_probe.inspect_installation(PACKAGE, paths=paths)
@@ -576,7 +576,7 @@ class TestDependencyProvenance:
         for paths in (None, (self.installed,)):
             with (
                 subtests.test(paths=paths),
-                patch.object(_dependency_probe, "MAX_SITE_ENTRIES", 1),
+                attribute(_dependency_probe, "MAX_SITE_ENTRIES", 1),
                 pytest.raises(ValueError, match=r"installed\.site_entries.*observed=2, limit=1"),
             ):
                 _dependency_probe.inspect_installation(PACKAGE, paths=paths)
@@ -616,7 +616,7 @@ class TestDependencyProvenance:
             for name in ("helper", PACKAGE):
                 with subtests.test(zip64=zip64, name=name):
                     payload = io.BytesIO()
-                    with patch.object(zipfile, "ZIP_FILECOUNT_LIMIT", 1 if zip64 else 65535), zipfile.ZipFile(payload, "w") as archive:
+                    with attribute(zipfile, "ZIP_FILECOUNT_LIMIT", 1 if zip64 else 65535), zipfile.ZipFile(payload, "w") as archive:
                         archive.writestr("__main__.py", b"")
                         archive.writestr("helper-1.dist-info/METADATA", f"Name: {name}\nVersion: 1\n")
                     assert (b"PK\x06\x07" in payload.getvalue()) == zip64
@@ -654,7 +654,7 @@ class TestDependencyProvenance:
             archive.writestr("helper-1.dist-info/METADATA", b"Name: helper\nVersion: 1\n")
         original = path.read_bytes()
         with (
-            patch.object(_dependency_limits, "MAX_TOTAL_CONTENT", len(original) - 1),
+            attribute(_dependency_limits, "MAX_TOTAL_CONTENT", len(original) - 1),
             pytest.raises(ValueError, match=r"helpers\.zip: verification\.content_bytes"),
         ):
             _dependency_probe.inspect_installation(PACKAGE)
@@ -667,7 +667,7 @@ class TestDependencyProvenance:
             assert stream.read(len(original)) == original
             return inspect(site, requested, stream, deadline, prefix)
 
-        with patch.object(_dependency_probe, "_check_zip_identities", side_effect=update_live), pytest.raises(ValueError, match="changed while reading"):
+        with attribute(_dependency_probe, "_check_zip_identities", update_live), pytest.raises(ValueError, match="changed while reading"):
             _dependency_probe.inspect_installation(PACKAGE)
 
     def test_runtime_zip_classification_propagates_read_errors_and_checks_the_last_member_deadline(self):
@@ -679,11 +679,10 @@ class TestDependencyProvenance:
         @contextlib.contextmanager
         def unreadable(path, diagnostic):
             with original(path, diagnostic) as source:
-                reader = Mock(wraps=source)
-                reader.read.side_effect = OSError("runtime ZIP read failed")
-                yield reader
+                with attribute(source, "read", raises(OSError("runtime ZIP read failed"))):
+                    yield source
 
-        with patch.object(_dependency_probe, "_open_regular", unreadable), pytest.raises(OSError, match="runtime ZIP read failed"):
+        with attribute(_dependency_probe, "_open_regular", unreadable), pytest.raises(OSError, match="runtime ZIP read failed"):
             _dependency_probe._check_runtime_zip(site, frozenset({PACKAGE}))
 
         now = 0.0
@@ -696,8 +695,8 @@ class TestDependencyProvenance:
             return result
 
         with (
-            patch.object(_dependency_probe.time, "monotonic", side_effect=lambda: now),
-            patch.object(zipfile.ZipExtFile, "read", late_read),
+            attribute(_dependency_probe.time, "monotonic", lambda: now),
+            attribute(zipfile.ZipExtFile, "read", late_read),
             pytest.raises(ValueError, match="runtime.zip: wheel verification exceeded"),
         ):
             _dependency_probe._check_runtime_zip(site, frozenset({PACKAGE}))
@@ -713,7 +712,7 @@ class TestDependencyProvenance:
                 raise PermissionError("cannot inspect runtime search root")
             return scan(path)
 
-        with patch.object(os, "scandir", side_effect=unreadable), pytest.raises(PermissionError, match="cannot inspect runtime search root"):
+        with attribute(os, "scandir", unreadable), pytest.raises(PermissionError, match="cannot inspect runtime search root"):
             _dependency_probe.inspect_installation(PACKAGE)
 
     def test_backport_filesystem_finder_shares_the_bounded_runtime_scan(self):
@@ -722,8 +721,8 @@ class TestDependencyProvenance:
                 raise AssertionError("duplicate unbounded filesystem scan")
 
         with (
-            patch.dict(sys.modules, {"importlib_metadata": SimpleNamespace(MetadataPathFinder=BackportFinder)}),
-            patch.object(_dependency_probe.sys, "meta_path", [PathFinder, BackportFinder()]),
+            temporary_mapping(sys.modules, {"importlib_metadata": SimpleNamespace(MetadataPathFinder=BackportFinder)}),
+            attribute(_dependency_probe.sys, "meta_path", [PathFinder, BackportFinder()]),
         ):
             assert (
                 _dependency_probe.inspect_installation(PACKAGE)["version"]
@@ -733,13 +732,13 @@ class TestDependencyProvenance:
     def test_runtime_finder_contributes_to_duplicate_identity_checks(self):
         dist = PathDistribution(self.installed / DIST)
         provider = SimpleNamespace(find_distributions=lambda _context: [dist])
-        with patch.object(_dependency_probe.sys, "meta_path", [PathFinder, provider]), pytest.raises(ValueError, match="found 2"):
+        with attribute(_dependency_probe.sys, "meta_path", [PathFinder, provider]), pytest.raises(ValueError, match="found 2"):
             _dependency_probe.inspect_installation(PACKAGE)
 
     def test_wheel_tag_expansion_is_bounded_before_selection(self):
         metadata = self.installed / DIST / "WHEEL"
         metadata.write_bytes(metadata.read_bytes() + b"Tag: py2.py3-none-any\n")
-        with patch.object(_dependency_limits, "MAX_WHEEL_TAGS", 2, create=True), pytest.raises(ValueError, match=r"wheel\.tags.*observed=3, limit=2"):
+        with attribute(_dependency_limits, "MAX_WHEEL_TAGS", 2, raising=False), pytest.raises(ValueError, match=r"wheel\.tags.*observed=3, limit=2"):
             check_release_dependencies(self.root)
 
     def test_extra_installed_package_code_is_not_publication_evidence(self, subtests):
@@ -757,21 +756,21 @@ class TestDependencyProvenance:
         shadow = self.root / "source checkout" / "dependency_provenance.py"
         shadow.parent.mkdir()
         shadow.write_bytes(b"# same version, separately imported implementation\n")
-        with patch.object(dependency_provenance, "__file__", str(shadow)):
+        with attribute(dependency_provenance, "__file__", str(shadow)):
             with pytest.raises(ValueError, match="executing checker"):
                 check_release_dependencies(self.root)
-        self.network.assert_not_called()
+        assert not self.network.calls
 
     def test_registry_failures_and_hash_mismatch_are_not_accepted(self):
         for inventory in ({}, {"info": {"name": PACKAGE, "version": "0.2.5"}, "urls": []}, {"info": self.inventory["info"], "urls": []}):
-            with patch.object(registry, "_json", return_value=inventory), pytest.raises(ValueError):
+            with attribute(registry, "_json", returns(inventory)), pytest.raises(ValueError):
                 check_release_dependencies(self.root)
         self.inventory["urls"][0]["yanked"] = True
         with pytest.raises(ValueError, match="yanked"):
             check_release_dependencies(self.root)
         self.inventory["urls"][0]["yanked"] = False
         with (
-            patch.object(_registry_requests._OPENER, "open", return_value=Response(b"different bytes")),
+            attribute(_registry_requests._OPENER, "open", returns(Response(b"different bytes"))),
             pytest.raises(ValueError, match="wheel bytes differ"),
         ):
             check_release_dependencies(self.root)
@@ -799,20 +798,20 @@ class TestDependencyProvenance:
 
             with (
                 subtests.test(damaged=damaged),
-                patch.object(_registry_requests, "_CHUNK_SIZE", 19),
-                patch.object(response, "read1", side_effect=bounded),
-                patch.object(_registry_requests._OPENER, "open", return_value=response) as get,
-                patch.object(tempfile, "TemporaryFile", side_effect=temporary),
-                patch.object(_wheel_archive, "preflight", wraps=_wheel_archive.preflight) as preflight,
+                attribute(_registry_requests, "_CHUNK_SIZE", 19),
+                attribute(response, "read1", bounded),
+                attribute(_registry_requests._OPENER, "open", Recorder(returns(response))) as get,
+                attribute(tempfile, "TemporaryFile", temporary),
+                attribute(_wheel_archive, "preflight", Recorder(_wheel_archive.preflight)) as preflight,
             ):
                 if damaged:
                     with pytest.raises(ValueError, match="SHA-256"):
                         check_release_dependencies(self.root)
-                    preflight.assert_not_called()
+                    assert not preflight.calls
                 else:
                     check_release_dependencies(self.root)
-                    assert preflight.call_args.args[1] is spools[-1]
-                get.assert_called_once()
+                    assert preflight.calls[-1].args[1] is spools[-1]
+                assert len(get.calls) == 1
                 assert response.closed
                 assert spools[-1].closed
                 assert len(reads) > 1
@@ -836,14 +835,14 @@ class TestDependencyProvenance:
         ):
             response = Response(body)
             response.headers = {} if declared is None else {"Content-Length": declared}
-            with subtests.test(message=message), tempfile.TemporaryFile() as stream, patch.object(_registry_requests._OPENER, "open", return_value=response):
+            with subtests.test(message=message), tempfile.TemporaryFile() as stream, attribute(_registry_requests._OPENER, "open", returns(response)):
                 with pytest.raises(error, match=message):
                     download(stream, size=locked, limit=limit)
                 assert response.closed
 
         response = Response(payload)
         response.headers = {"Content-Length": " \t10 \t"}
-        with tempfile.TemporaryFile() as stream, patch.object(_registry_requests._OPENER, "open", return_value=response):
+        with tempfile.TemporaryFile() as stream, attribute(_registry_requests._OPENER, "open", returns(response)):
             download(stream, size=len(payload))
             assert stream.read() == payload
 
@@ -852,7 +851,7 @@ class TestDependencyProvenance:
         lengths.add_header("Content-Length", "10")
         lengths.add_header("Content-Length", "10")
         response.headers = lengths
-        with tempfile.TemporaryFile() as stream, patch.object(_registry_requests._OPENER, "open", return_value=response):
+        with tempfile.TemporaryFile() as stream, attribute(_registry_requests._OPENER, "open", returns(response)):
             with pytest.raises(ValueError, match="ambiguous wheel Content-Length"):
                 download(stream)
             assert stream.tell() == 0
@@ -860,19 +859,19 @@ class TestDependencyProvenance:
         first, second = Response(b""), Response(payload)
         with (
             tempfile.TemporaryFile() as stream,
-            patch.object(first, "read1", side_effect=[b"stale", ConnectionResetError()]),
-            patch.object(_registry_requests.time, "sleep"),
-            patch.object(_registry_requests._OPENER, "open", side_effect=[first, second]) as get,
+            attribute(first, "read1", scripted([b"stale", ConnectionResetError()])),
+            attribute(_registry_requests.time, "sleep", returns(None)),
+            attribute(_registry_requests._OPENER, "open", Recorder(scripted([first, second]))) as get,
         ):
             download(stream, size=len(payload), custom_index=False)
-            assert get.call_count == 2
+            assert len(get.calls) == 2
             assert first.closed and second.closed
             assert stream.read() == payload
 
         with (
             _dependency_limits.verification_budget(),
-            patch.object(_dependency_limits, "MAX_TOTAL_DOWNLOAD", 19),
-            patch.object(_registry_requests._OPENER, "open", side_effect=lambda *args, **kwargs: Response(payload)),
+            attribute(_dependency_limits, "MAX_TOTAL_DOWNLOAD", 19),
+            attribute(_registry_requests._OPENER, "open", lambda *args, **kwargs: Response(payload)),
             tempfile.TemporaryFile() as stream,
         ):
             download(stream)
@@ -883,12 +882,12 @@ class TestDependencyProvenance:
             with (
                 subtests.test(operation=operation),
                 tempfile.TemporaryFile() as stream,
-                patch.object(_registry_requests._OPENER, "open", return_value=Response(payload)) as get,
-                patch.object(stream, operation, side_effect=OSError("disk full")),
+                attribute(_registry_requests._OPENER, "open", Recorder(returns(Response(payload)))) as get,
+                attribute(stream, operation, raises(OSError("disk full"))),
                 pytest.raises(ValueError, match="temporary wheel storage failed at 10 bytes: disk full"),
             ):
                 download(stream, custom_index=False)
-            get.assert_called_once()
+            assert len(get.calls) == 1
 
     def test_public_wheel_recovers_only_authenticated_ranges_within_one_budget(self, subtests):
         payload = b"0123456789"
@@ -912,9 +911,9 @@ class TestDependencyProvenance:
                 subtests.test(parts=[item.status for item in parts], error=expected_error),
                 tempfile.TemporaryFile() as spool,
                 _dependency_limits.verification_budget(),
-                patch.object(_dependency_limits, "MAX_TOTAL_DOWNLOAD", budget),
-                patch.object(_registry_requests.time, "sleep"),
-                patch.object(_registry_requests._OPENER, "open", side_effect=parts) as get,
+                attribute(_dependency_limits, "MAX_TOTAL_DOWNLOAD", budget),
+                attribute(_registry_requests.time, "sleep", returns(None)),
+                attribute(_registry_requests._OPENER, "open", Recorder(scripted(parts))) as get,
             ):
 
                 def download():
@@ -929,7 +928,7 @@ class TestDependencyProvenance:
                     with pytest.raises(ValueError, match=expected_error):
                         download()
                 actual = []
-                for call in get.call_args_list:
+                for call in get.calls:
                     request = call.args[0]
                     assert request.full_url == url
                     actual.append((request.get_header("Range"), request.get_header("If-range")))
@@ -943,15 +942,11 @@ class TestDependencyProvenance:
         run([full(payload[:3]), full(payload)], [None, 3], budget=13)
         run([full(payload[:3]), full(payload)], [None, 3], expected_error="verification.download_bytes", budget=12)
         run([response(payload[:3], **{"Content-Length": "10", "ETag": 'W/"weak"'}), full(payload)], [None, None], budget=13)
-        wire = Mock()
-        wire.makefile.return_value = io.BytesIO(b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nETag: "v1"\r\n\r\n3\r\n012\r')
-        interrupted = http.client.HTTPResponse(wire)
-        interrupted.url = url
-        interrupted.begin()
+        interrupted = http_response(url, b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nETag: "v1"\r\n\r\n3\r\n012\r')
         run([interrupted, suffix(payload[3:], "bytes 3-9/10")], [None, 3], budget=len(payload))
 
         unknown = response(b"", ETag=tag)
-        with patch.object(unknown, "read1", side_effect=[payload[:3], http.client.IncompleteRead(b"", 1)]):
+        with attribute(unknown, "read1", scripted([payload[:3], http.client.IncompleteRead(b"", 1)])):
             run([unknown, suffix(payload[3:], "bytes 3-9/10")], [None, 3], locked_size=None)
 
         run([full(payload[:3]), suffix(payload[3:], "bytes 3-9/11")], [None, 3], expected_error="wheel.download_bytes")
@@ -972,14 +967,14 @@ class TestDependencyProvenance:
         refusal = urllib.error.HTTPError(url, 416, "Range Not Satisfiable", http.client.HTTPMessage(), error_body)
         with (
             tempfile.TemporaryFile() as spool,
-            patch.object(_registry_requests._OPENER, "open", side_effect=[first, refusal, last]) as get,
-            patch.object(_registry_requests.time, "sleep"),
+            attribute(_registry_requests._OPENER, "open", Recorder(scripted([first, refusal, last]))) as get,
+            attribute(_registry_requests.time, "sleep", returns(None)),
         ):
             _registry_requests.download_wheel(
                 url, cast(BinaryIO, spool), package=PACKAGE, size=10, digest=hashlib.sha256(payload).hexdigest(), limit=10, custom_index=False
             )
             assert spool.read() == payload
-            assert [call.args[0].get_header("Range") for call in get.call_args_list] == [None, "bytes=3-", None]
+            assert [call.args[0].get_header("Range") for call in get.calls] == [None, "bytes=3-", None]
         assert first.closed and last.closed and error_body.closed
 
     def test_native_download_keeps_its_deadline_and_classifies_header_timeouts(self):
@@ -1006,37 +1001,37 @@ class TestDependencyProvenance:
 
         with (
             io.BytesIO() as stream,
-            patch.dict(os.environ, RRT_REGISTRY_TIMEOUT_SECONDS="180"),
-            patch.object(_registry_requests.time, "monotonic", return_value=1.0),
+            temporary_mapping(os.environ, {"RRT_REGISTRY_TIMEOUT_SECONDS": "180"}),
+            attribute(_registry_requests.time, "monotonic", returns(1.0)),
         ):
-            with patch.object(_registry_requests._OPENER, "open", side_effect=response):
+            with attribute(_registry_requests._OPENER, "open", response):
                 download(_dependency_limits.NATIVE_WHEEL.download_seconds)
                 download(None)
             assert budgets == [1800, 180]
             for failure in (TimeoutError(), urllib.error.URLError(TimeoutError())):
-                with patch.object(_registry_requests._OPENER, "open", side_effect=failure) as get:
+                with attribute(_registry_requests._OPENER, "open", Recorder(raises(failure))) as get:
                     with pytest.raises(registry.TransientRegistryError, match="total budget=1800s") as caught:
                         download(_dependency_limits.NATIVE_WHEEL.download_seconds)
                     assert caught.value.__cause__ is failure
-                    get.assert_called_once()
+                    assert len(get.calls) == 1
 
     def test_stale_lock_check_precedes_registry_and_has_recovery_guidance(self):
-        self.command.side_effect = subprocess.CalledProcessError(1, ["uv", "lock", "--check"], stderr="lock would change")
+        self.command.action = raises(subprocess.CalledProcessError(1, ["uv", "lock", "--check"], stderr="lock would change"))
         with pytest.raises(ValueError, match="resolve and sync uv.lock"):
             check_release_dependencies(self.root)
-        self.network.assert_not_called()
+        assert not self.network.calls
 
     def test_truncated_registry_responses_recommend_retrying_the_same_pins(self, subtests):
         before = snapshot(self.root)
         for stage in ("metadata", "wheel"):
             failure = http.client.IncompleteRead(b"partial", 42)
-            self.network.side_effect = failure if stage == "metadata" else None
-            fault = patch.object(Response, "read1", side_effect=failure) if stage == "wheel" else contextlib.nullcontext()
+            self.network.action = raises(failure) if stage == "metadata" else returns(self.inventory)
+            fault = attribute(Response, "read1", Recorder(raises(failure))) if stage == "wheel" else contextlib.nullcontext()
             with (
                 subtests.test(stage=stage),
                 fault,
-                patch.object(_registry_requests._OPENER, "open", wraps=_registry_requests._OPENER.open) as opener,
-                patch.object(_registry_requests.time, "sleep"),
+                attribute(_registry_requests._OPENER, "open", Recorder(_registry_requests._OPENER.open)) as opener,
+                attribute(_registry_requests.time, "sleep", returns(None)),
             ):
                 with pytest.raises(registry.TransientRegistryError, match="same checkout and pins") as caught:
                     check_release_dependencies(self.root)
@@ -1047,33 +1042,36 @@ class TestDependencyProvenance:
                 assert "resolve and sync" not in errors.getvalue()
                 assert "Traceback" not in errors.getvalue()
                 if stage == "metadata":
-                    opener.assert_not_called()
+                    assert not opener.calls
                 else:
-                    assert opener.call_count == 6  # API and CLI each exhaust three transport attempts.
+                    assert len(opener.calls) == 6  # API and CLI each exhaust three transport attempts.
         assert snapshot(self.root) == before
 
     def test_transient_dns_retries_read_only_and_exhaustion_blocks_evidence_creation(self):
         failure = urllib.error.URLError(socket.gaierror(socket.EAI_AGAIN, "private resolver detail"))
         before = snapshot(self.root)
-        with patch.dict(os.environ, RRT_REGISTRY_TIMEOUT_SECONDS="60"), patch("research_repo_tools._registry_requests.time.sleep") as wait:
-            with patch.object(_registry_requests._OPENER, "open", side_effect=[failure, Response(self.wheel)]) as download:
+        with (
+            temporary_mapping(os.environ, {"RRT_REGISTRY_TIMEOUT_SECONDS": "60"}),
+            substitute("research_repo_tools._registry_requests.time.sleep", Recorder()) as wait,
+        ):
+            with attribute(_registry_requests._OPENER, "open", Recorder(scripted([failure, Response(self.wheel)]))) as download:
                 assert check_release_dependencies(self.root)[0].version == VERSION
-            assert download.call_count == 2
-            wait.assert_called_once_with(1)
+            assert len(download.calls) == 2
+            assert wait.calls == [expected_call(1)]
 
-            with patch.object(_registry_requests._OPENER, "open", side_effect=failure) as download:
+            with attribute(_registry_requests._OPENER, "open", Recorder(raises(failure))) as download:
                 with pytest.raises(registry.TransientRegistryError, match="temporary DNS lookup failure") as rejected:
                     check_release_dependencies(self.root)
                 assert "same checkout and pins" in str(rejected.value)
                 assert "replace development" not in str(rejected.value)
                 assert "private resolver detail" not in str(rejected.value)
-                assert download.call_count == 3
+                assert len(download.calls) == 3
 
             stdout, stderr = io.StringIO(), io.StringIO()
             output, github_output = self.root / "evidence.json", self.root / "github-output.txt"
             with (
-                patch.object(_registry_requests._OPENER, "open", side_effect=failure) as download,
-                patch("research_repo_tools.release_interfaces.create_evidence_manifest") as manifest,
+                attribute(_registry_requests._OPENER, "open", Recorder(raises(failure))) as download,
+                substitute("research_repo_tools.release_interfaces.create_evidence_manifest", Recorder()) as manifest,
                 contextlib.redirect_stdout(stdout),
                 contextlib.redirect_stderr(stderr),
             ):
@@ -1100,8 +1098,8 @@ class TestDependencyProvenance:
                     "2",
                 ]
                 assert cli.main(arguments) == 1
-                manifest.assert_not_called()
-            assert download.call_count == 3
+                assert not manifest.calls
+            assert len(download.calls) == 3
             assert stdout.getvalue() == ""
             assert "commit, run and attempt" in stderr.getvalue()
         assert not output.exists()
@@ -1120,18 +1118,18 @@ class TestDependencyProvenance:
         package = self.lock[self.lock.index("[[package]]") :].replace(PACKAGE, "helper").replace("research_repo_tools", "helper")
         (self.root / "uv.lock").write_bytes((self.lock + package).encode())
         with (
-            patch.object(_dependency_limits, "MAX_TOTAL_METADATA", 24000),
-            patch.object(dependency_provenance, "_policy_identities", return_value=()),
-            patch.object(dependency_provenance, "_published_wheel") as verify,
+            attribute(_dependency_limits, "MAX_TOTAL_METADATA", 24000),
+            attribute(dependency_provenance, "_policy_identities", returns(())),
+            attribute(dependency_provenance, "_published_wheel", Recorder()) as verify,
         ):
             identities = check_release_dependencies(self.root, packages=("helper",))
             assert {identity.name for identity in identities} == {"helper", PACKAGE}
-            assert verify.call_count == 2
+            assert len(verify.calls) == 2
 
             def add_claim(*_args):
                 other.write_bytes(b"Name: helper\nVersion: 1\n")
 
-            verify.side_effect = add_claim
+            verify.action = add_claim
             with pytest.raises(ValueError, match="helper: expected exactly one installed distribution, found 2"):
                 check_release_dependencies(self.root, packages=("helper",))
 
@@ -1140,7 +1138,7 @@ class TestDependencyProvenance:
             (self.root / "pyproject.toml").write_bytes(self.manifest.replace("==0.2.6", "==0.2.7").encode())
             return Response(self.wheel)
 
-        with patch.object(_registry_requests._OPENER, "open", side_effect=download), pytest.raises(ValueError, match="changed during verification"):
+        with attribute(_registry_requests._OPENER, "open", download), pytest.raises(ValueError, match="changed during verification"):
             check_release_dependencies(self.root)
 
     def test_policy_is_selected_upstream_only_and_cannot_be_disabled_by_empty_override(self):
@@ -1154,7 +1152,7 @@ class TestDependencyProvenance:
         )
         (identity,) = check_release_dependencies(self.root)
         assert identity.name == PACKAGE
-        self.network.assert_not_called()
+        assert not self.network.calls
 
     def test_release_intent_fails_before_reading_campaign_configuration(self, subtests):
         self.git()
@@ -1169,7 +1167,7 @@ class TestDependencyProvenance:
                 assert cli.main(["--root", str(self.root), *command]) == 1
                 assert "published registry dependency" in errors.getvalue()
         assert snapshot(self.root) == before
-        self.network.assert_not_called()
+        assert not self.network.calls
 
     def test_release_entry_points_reject_development_before_policy_io_or_effects(self, subtests):
         self.git()
@@ -1204,8 +1202,8 @@ class TestDependencyProvenance:
                 assert cli.main(["--root", str(self.root), *command]) == 1
                 assert "published registry dependency" in errors.getvalue()
         assert snapshot(self.root) == before
-        self.command.assert_not_called()
-        self.network.assert_not_called()
+        assert not self.command.calls
+        assert not self.network.calls
 
     def test_candidate_usage_errors_precede_dependency_observation_and_policy_io(self, subtests):
         base = [
@@ -1238,15 +1236,15 @@ class TestDependencyProvenance:
         )
         before = snapshot(self.root)
         with (
-            patch.object(dependency_provenance, "check_release_dependencies", side_effect=AssertionError("unexpected dependency pass")) as check,
-            patch("research_repo_tools.release_interfaces._read_candidate_input", side_effect=AssertionError("unexpected handoff read")) as read,
+            attribute(dependency_provenance, "check_release_dependencies", Recorder(raises(AssertionError("unexpected dependency pass")))) as check,
+            substitute("research_repo_tools.release_interfaces._read_candidate_input", Recorder(raises(AssertionError("unexpected handoff read")))) as read,
         ):
             for options, diagnostic in cases:
                 with subtests.test(options=options), contextlib.redirect_stderr(io.StringIO()) as errors:
                     assert cli.main([*base, *options]) == 1
                     assert diagnostic in errors.getvalue()
-            check.assert_not_called()
-            read.assert_not_called()
+            assert not check.calls
+            assert not read.calls
         assert snapshot(self.root) == before
 
     def test_public_asset_candidate_and_approval_apis_gate_before_network_or_writes(self):
@@ -1271,7 +1269,7 @@ class TestDependencyProvenance:
         with pytest.raises(ValueError, match="published registry dependency"):
             candidate_reuse.verify_candidate_release(self.root, untrusted, untrusted, untrusted, untrusted, acquisition_sha256="b" * 64)
         assert snapshot(self.root) == before
-        self.network.assert_not_called()
+        assert not self.network.calls
 
     def test_ordinary_acquisition_does_not_inherit_release_rejection(self):
         self.git()
@@ -1279,7 +1277,7 @@ class TestDependencyProvenance:
             assert cli.main(["--root", str(self.root), "performance", "prepare", "missing.toml"]) == 1
         assert "published registry dependency" not in errors.getvalue()
         assert "missing.toml" in errors.getvalue()
-        self.network.assert_not_called()
+        assert not self.network.calls
 
     def test_public_performance_and_candidate_apis_enforce_standalone_dependency_policy(self):
         from research_repo_tools import candidate_reuse, performance_release
@@ -1307,25 +1305,26 @@ class TestDependencyProvenance:
             with pytest.raises(ValueError, match="published registry dependency"):
                 callback()
         assert snapshot(self.root) == before
-        self.command.assert_not_called()
-        self.network.assert_not_called()
+        assert not self.command.calls
+        assert not self.network.calls
 
     def test_mandatory_python_minimum_preserves_non_inheriting_local_artifact_consumers(self):
         source = self.manifest + '[tool.uv.sources]\nresearch-repo-tools={path="../local package.whl"}\n'
         (self.root / "pyproject.toml").write_bytes(source.encode())
         before = snapshot(self.root)
-        with patch.object(python_baseline, "baseline", return_value=python_baseline.PythonBaseline(">=3.15", "3.15", VERSION)):
+        with attribute(python_baseline, "baseline", returns(python_baseline.PythonBaseline(">=3.15", "3.15", VERSION))):
             python_baseline.check_minimum(self.root)
         with pytest.raises(ValueError, match="published registry dependency"):
             check_release_dependencies(self.root)
         assert snapshot(self.root) == before
-        self.network.assert_not_called()
+        assert not self.network.calls
 
     def test_installed_cli_rejects_release_pin_without_mutating_inputs(self):
         self.git()
         before = snapshot(self.root)
         result = subprocess.run(
             [sys.executable, "-I", "-B", "-X", "utf8", "-m", "research_repo_tools", "--root", str(self.root), "release", "dependencies"],
+            timeout=60,
             cwd=self.root,
             capture_output=True,
             encoding="utf-8",
@@ -1341,7 +1340,11 @@ class TestDependencyProvenance:
         venv.EnvBuilder(with_pip=False, symlinks=sys.platform != "win32").create(environment)
         python = environment / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
         output = subprocess.run(
-            [str(python), "-I", "-X", "utf8", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"], check=True, capture_output=True, encoding="utf-8"
+            [str(python), "-I", "-X", "utf8", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+            timeout=60,
+            check=True,
+            capture_output=True,
+            encoding="utf-8",
         )
         site = Path(output.stdout.strip())
         for name, data in self.contents.items():
@@ -1356,7 +1359,7 @@ class TestDependencyProvenance:
                 return subprocess.CompletedProcess([], 0, "", "")
             return original_run([command, *args], cwd=kwargs["cwd"], check=True, capture_output=True, encoding="utf-8")
 
-        self.command.side_effect = execute
+        self.command.action = execute
         return site
 
     def test_normal_environment_requires_explicit_isolation_before_registry_access(self, subtests):
@@ -1370,7 +1373,7 @@ class TestDependencyProvenance:
                 with pytest.raises(ValueError, match="include-system-site-packages explicitly set to false"):
                     check_release_dependencies(self.root)
                 assert snapshot(self.root) == before
-                self.network.assert_not_called()
+                assert not self.network.calls
         configuration.write_bytes(b" \tINCLUDE-SYSTEM-SITE-PACKAGES\t=\tFaLsE \r\n")
         assert check_release_dependencies(self.root)
 
@@ -1392,19 +1395,19 @@ class TestDependencyProvenance:
 
     def test_each_verification_path_reuses_wheel_bytes_but_a_later_check_reacquires(self):
         self.normal_environment(self.root / ".venv")
-        with patch.object(_registry_requests._OPENER, "open", side_effect=lambda *_args, **_kwargs: Response(self.wheel)) as download:
+        with attribute(_registry_requests._OPENER, "open", Recorder(lambda *_args, **_kwargs: Response(self.wheel))) as download:
             check_release_dependencies(self.root)
             # Legacy selection and the full policy graph both verify the wheel;
             # the legacy normal/isolated pair still shares one download.
-            assert download.call_count == 2
+            assert len(download.calls) == 2
             check_release_dependencies(self.root)
-            assert download.call_count == 4
+            assert len(download.calls) == 4
 
     def test_custom_uv_environment_cannot_hide_same_version_drift(self):
         environment = self.root / "custom env"
         site = self.normal_environment(environment)
         (site / "research_repo_tools/__init__.py").write_bytes(b"# unreleased normal environment\n")
-        with patch.dict(os.environ, {"UV_PROJECT_ENVIRONMENT": str(environment)}):
+        with temporary_mapping(os.environ, {"UV_PROJECT_ENVIRONMENT": str(environment)}):
             with pytest.raises(ValueError, match="runtime bytes differ"):
                 check_release_dependencies(self.root)
 
@@ -1439,9 +1442,9 @@ class TestDependencyProvenance:
             raise Intercepted
 
         with (
-            patch.dict(os.environ, inherited),
-            patch.object(self, "normal_environment", return_value=self.root / "site"),
-            patch.object(subprocess, "run", side_effect=intercept),
+            temporary_mapping(os.environ, inherited),
+            attribute(self, "normal_environment", returns(self.root / "site")),
+            attribute(subprocess, "run", intercept),
             pytest.raises(Intercepted),
         ):
             self.test_lock_check_uses_the_observed_root_and_trusted_interpreter()
@@ -1482,8 +1485,8 @@ class TestDependencyProvenance:
         def execute(command, args, **kwargs):
             return subprocess.run([str(command), *args], **kwargs, check=True, capture_output=True, encoding="utf-8")
 
-        self.command.side_effect = execute
-        with patch.dict(os.environ, {"UV_PROJECT": str(self.root / "missing"), "UV_WORKING_DIR": str(self.root / "missing"), "UV_FROZEN": "true"}):
+        self.command.action = execute
+        with temporary_mapping(os.environ, {"UV_PROJECT": str(self.root / "missing"), "UV_WORKING_DIR": str(self.root / "missing"), "UV_FROZEN": "true"}):
             dependency_provenance._check_lock(self.root)
         assert not marker.exists()
         assert snapshot(self.root) == before

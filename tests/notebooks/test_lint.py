@@ -9,6 +9,7 @@ import nbformat
 import pytest
 
 from research_repo_tools import cli, config, notebook_lint, notebooks
+from tests.fixtures import snapshot
 
 
 @pytest.fixture
@@ -38,11 +39,11 @@ def run(settings, path, *args):
 
 def test_real_checkers_keep_cross_cell_references_and_files_unchanged(consumer, capsys):
     path = write(consumer, [("define", "value = 1\n"), ("use", "print(value + 1)\n")])
-    originals = {p: p.read_bytes() for p in consumer.root.rglob("*") if p.is_file()}
+    originals = snapshot(consumer.root)
     assert run(consumer, path) == 0
     captured = capsys.readouterr()
     assert captured.err == "" and captured.out == f"OK linted {path}\n"
-    assert {p: p.read_bytes() for p in consumer.root.rglob("*") if p.is_file()} == originals
+    assert snapshot(consumer.root) == originals
 
 
 def test_native_315_target_lints_cleanly_without_preview_rules(consumer, capsys):

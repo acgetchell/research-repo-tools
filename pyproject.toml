@@ -19,7 +19,7 @@ dependencies = ["markdown-it-py>=4,<5", "packaging>=26.3,<27", "PyYAML>=6", "rus
 [project.optional-dependencies]
 notebooks = ["ipykernel>=7.3.0,<8", "nbclient>=0.11.0,<1", "nbformat>=5.10.4,<6"]
 papers = ["pypdf>=6,<7"]
-python-tools = ["pytest==9.2.0", "ruff==0.17.6", "ty==1.2.0"]
+python-tools = ["pytest==9.2.0", "ruff==0.17.8", "ty==1.5.0"]
 semgrep = ["semgrep>=1.189.0,<2"]
 
 [project.scripts]
@@ -36,7 +36,7 @@ build = [
     "cython==3.3.2",
     "hatchling==1.33.0",
     "requests==2.34.2",
-    "semver==3.2.1",
+    "semver==3.2.2",
     "setuptools==84.2.1",
     "wheel==0.48.0",
 ]
@@ -47,7 +47,7 @@ dev = [
     "nbclient==0.11.0",
     "nbformat==5.11.1",
     "pytest-cov==7.1.0",
-    "pytest-xdist==3.8.0",
+    "pytest-xdist==3.9.0",
     "research-repo-tools[papers,python-tools,semgrep]",
     "twine==7.0.0",
     "zizmor==1.33.1",
@@ -64,7 +64,7 @@ packages = ["src/research_repo_tools"]
 include = ["src", "tests", "docs", "scripts", "pyproject.toml", "uv.lock", "dependency-sources.toml", "rust-toolchain.toml", "README.md", "CONTRIBUTING.md", "AGENTS.md", "CHANGELOG.md", "CITATION.cff", "LICENSE", "justfile", ".gitattributes", ".gitleaks.toml", ".python-version"]
 
 [tool.uv]
-required-version = "==0.13.13"
+required-version = "==0.14.0"
 no-build-package = ["semgrep"]
 override-dependencies = ["jsonschema==4.26.0", "mcp==1.30.0", "tomli==2.5.0", "wcmatch==11.2"]
 

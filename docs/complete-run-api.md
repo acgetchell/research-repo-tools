@@ -105,7 +105,11 @@ inside their owning context; reads and writes reject expired handles.
 `suite_runs.parse_suite_run(evidence)` and `complete_runs.validate_run_evidence`
 return a `SuiteRun` for complete-run v4. Its authoritative `units` retain absence
 decisions, session/collection interval, complete samples and original provenance.
-Its `phases` and `series` are derived presentation views: an absent phase is a
+Accessing `units` returns detached JSON documents. Construction and
+`dataclasses.replace` derive observations from those units and check them
+against the release mode. Current-only runs cannot retain a baseline side,
+even if that side was unavailable. The run derives its `phases` and `series`
+views from the measured observations. An absent phase is a
 `PhaseView` with zero cases, not a `CompleteSample`. Historical evidence still
 returns `CompleteRun`. `serialize_run` remains the v1–v3 serializer; retain v4
 through the ordinary exact-byte evidence envelope.

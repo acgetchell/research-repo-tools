@@ -14,7 +14,6 @@ from collections import Counter
 from datetime import UTC, datetime, timedelta
 from email.message import Message
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 import tomli_w
@@ -25,6 +24,7 @@ from research_repo_tools.release_assets import ReleaseTarget
 from research_repo_tools.release_evidence import CargoArchivePolicy, PythonDistributionPolicy, PythonEvidencePolicy, create_evidence_manifest
 from research_repo_tools.release_receipts import TagPushPolicy
 from research_repo_tools.release_validation import ValidationPolicy
+from tests.doubles import Recorder, attribute, expected_call, raises, returns, substitute, temporary_mapping
 from tests.fixture_environment import cargo_environment, git_environment, uv_environment
 from tests.fixtures.receipts import Provider as ReceiptProvider
 from tests.fixtures.release_evidence import Provider as EvidenceProvider
@@ -320,11 +320,11 @@ def stage_in_controller(arguments):
     assert site.is_relative_to(sys.prefix) and not site.is_relative_to(root)
     (work / "controller.json").write_bytes(deterministic_json({"environment": os.environ["VIRTUAL_ENV"], "site": str(site)}))
     with (
-        patch("research_repo_tools.release_workflow._collect", return_value=(target, files)),
-        patch("research_repo_tools.release_assets.run_command_bytes", side_effect=github),
-        patch("research_repo_tools.release_assets._download", side_effect=server.download),
-        patch("research_repo_tools._registry_requests.read_registry", side_effect=registry.registry),
-        patch("research_repo_tools._registry_requests._OPENER.open", side_effect=registry.open_wheel),
+        substitute("research_repo_tools.release_workflow._collect", returns((target, files))),
+        substitute("research_repo_tools.release_assets.run_command_bytes", github),
+        substitute("research_repo_tools.release_assets._download", server.download),
+        substitute("research_repo_tools._registry_requests.read_registry", registry.registry),
+        substitute("research_repo_tools._registry_requests._OPENER.open", registry.open_wheel),
     ):
         return cli.main(["--root", str(root), *arguments])
 
@@ -516,9 +516,9 @@ class MaintainerWorkflowCase:
 
         with (
             tempfile.TemporaryDirectory() as work,
-            patch.dict(os.environ, {**selection, "GITHUB_REF": f"refs/tags/{TAG}", "GITHUB_REPOSITORY": REPOSITORY}),
-            patch("subprocess.run", side_effect=curl) as lookup,
-            patch("time.sleep") as delay,
+            temporary_mapping(os.environ, {**selection, "GITHUB_REF": f"refs/tags/{TAG}", "GITHUB_REPOSITORY": REPOSITORY}),
+            substitute("subprocess.run", Recorder(curl)) as lookup,
+            substitute("time.sleep", Recorder()) as delay,
         ):
             gate = Path(work) / "gate.py"
             gate.write_bytes(event["run"].encode("utf-8"))
@@ -531,11 +531,11 @@ class MaintainerWorkflowCase:
                 ("1/attempts/1", attempt, {}, "invalid original"),
             ):
                 env = {"PUBLISHED_RUN_ID": selected, "PUBLISHED_RUN_ATTEMPT": selected_attempt}
-                lookup.reset_mock()
+                lookup.calls.clear()
                 with (
                     subtests.test(selected=selected, attempt=selected_attempt, update=update),
-                    patch.dict(os.environ, env),
-                    patch.dict(responses, {run_url: [(200, {**current, **update})]}),
+                    temporary_mapping(os.environ, env),
+                    temporary_mapping(responses, {run_url: [(200, {**current, **update})]}),
                 ):
                     if diagnostic:
                         with pytest.raises(SystemExit, match=diagnostic):
@@ -543,40 +543,43 @@ class MaintainerWorkflowCase:
                     else:
                         runpy.run_path(str(gate))
                     if diagnostic == "invalid original":
-                        lookup.assert_not_called()
+                        assert not lookup.calls
                     elif diagnostic:
-                        assert [item.args[0][-1] for item in lookup.call_args_list] == [run_url]
+                        assert [item.args[0][-1] for item in lookup.calls] == [run_url]
                     else:
-                        assert [item.args[0][-1] for item in lookup.call_args_list] == [run_url, release_url, pypi_url]
+                        assert [item.args[0][-1] for item in lookup.calls] == [run_url, release_url, pypi_url]
             for change in ({"prerelease": True}, {"immutable": False}, {"draft": True}, {"id": int(release_id) + 1}, {"tag_name": "v1.2.4"}):
                 with (
                     subtests.test(release=change),
-                    patch.dict(responses, {release_url: [(200, {**stable, **change})]}),
+                    temporary_mapping(responses, {release_url: [(200, {**stable, **change})]}),
                     pytest.raises(SystemExit, match="stable, published immutable release"),
                 ):
                     runpy.run_path(str(gate))
-            lookup.reset_mock()
-            with patch.dict(os.environ, {"PUBLISHED_RELEASE_ID": "../9"}):
+            lookup.calls.clear()
+            with temporary_mapping(os.environ, {"PUBLISHED_RELEASE_ID": "../9"}):
                 with pytest.raises(SystemExit, match="invalid original"):
                     runpy.run_path(str(gate))
-                lookup.assert_not_called()
+                assert not lookup.calls
             for url, success in ((run_url, (200, current)), (release_url, (200, stable)), (pypi_url, (404, {}))):
-                delay.reset_mock()
-                with subtests.test(retry=url), patch.dict(responses, {url: [(503, {}), success]}):
+                delay.calls.clear()
+                with subtests.test(retry=url), temporary_mapping(responses, {url: [(503, {}), success]}):
                     runpy.run_path(str(gate))
-                delay.assert_called_once_with(1)
-                delay.reset_mock()
-                with subtests.test(exhausted=url), patch.dict(responses, {url: [(503, {})]}), pytest.raises(SystemExit, match="HTTP 503"):
+                assert delay.calls == [expected_call(1)]
+                delay.calls.clear()
+                with subtests.test(exhausted=url), temporary_mapping(responses, {url: [(503, {})]}), pytest.raises(SystemExit, match="HTTP 503"):
                     runpy.run_path(str(gate))
-                assert [call.args for call in delay.call_args_list] == [(1,), (2,)]
+                assert [call.args for call in delay.calls] == [(1,), (2,)]
             for url, code in ((release_url, 404), (pypi_url, 200), (pypi_url, 302), (pypi_url, 403)):
-                delay.reset_mock()
-                with subtests.test(url=url, status=code), patch.dict(responses, {url: [(code, {})]}), pytest.raises(SystemExit, match=f"HTTP {code}"):
+                delay.calls.clear()
+                with subtests.test(url=url, status=code), temporary_mapping(responses, {url: [(code, {})]}), pytest.raises(SystemExit, match=f"HTTP {code}"):
                     runpy.run_path(str(gate))
-                delay.assert_not_called()
-            with patch("subprocess.run", side_effect=subprocess.TimeoutExpired(["curl"], 15)) as timed_out, pytest.raises(SystemExit, match="Timed out"):
+                assert not delay.calls
+            with (
+                substitute("subprocess.run", Recorder(raises(subprocess.TimeoutExpired(["curl"], 15)))) as timed_out,
+                pytest.raises(SystemExit, match="Timed out"),
+            ):
                 runpy.run_path(str(gate))
-            assert timed_out.call_count == 3
+            assert len(timed_out.calls) == 3
         assert freshness["env"]["UPLOAD_DEADLINE_US"] == "${{ needs.verify.outputs.upload-deadline-us }}"
         assert freshness["shell"] == "python3 -I -S {0}"
         for value, now, expected in ((str(deadline), deadline, 0), (str(deadline), deadline + 1, 1), ("", deadline, 1), ("1e99", deadline, 1)):
@@ -592,7 +595,7 @@ class MaintainerWorkflowCase:
                     assert b"evidence is missing or expired" in result.stderr
 
     def exercise(self, resources, subtests, work, *, cargo, crate_path="", oversized_dispatch=False, publisher_only_retry=False, github_only=False):
-        resources.enter_context(patch.dict(os.environ, workflow_environment(work), clear=True))
+        resources.enter_context(temporary_mapping(os.environ, workflow_environment(work), clear=True))
         tool_files = {TOOL_WHEEL: fixture_wheel(TOOL, VERSION, "py3-none-any"), TOOL_SDIST: b"locked source"} if cargo else {}
         root, native, draft_policy = project(
             work, cargo=cargo, tool_files=tool_files, crate_path=crate_path, oversized_dispatch=oversized_dispatch, github_only=github_only
@@ -712,7 +715,7 @@ class MaintainerWorkflowCase:
             site = bootstrap_verifier(root, work, tool_files) if cargo else None
             if site is not None:
                 assert not (root / ".venv").exists()
-                stack.enter_context(patch.object(sys, "path", [str(site), *sys.path]))
+                stack.enter_context(attribute(sys, "path", [str(site), *sys.path]))
             bindings = {
                 "research_repo_tools.release_validation.api": lambda endpoint, *, repository: producer.read(endpoint),
                 "research_repo_tools.release_interfaces.api": draft_read,
@@ -727,7 +730,7 @@ class MaintainerWorkflowCase:
                 "subprocess.run": lambda args, **kwargs: execute(run, args, **kwargs),
             }
             for name, method in bindings.items():
-                stack.enter_context(patch(name, side_effect=method))
+                stack.enter_context(substitute(name, method))
             if crate_path:
                 assert not (root / "Cargo.toml").exists()
                 preview = cli_command("release", "update", "v1.2.4", "--previous-release", TAG, "--date", "2026-12-01", "--dry-run")
@@ -753,7 +756,7 @@ class MaintainerWorkflowCase:
             assert "connection lost" in workflow("stage", "--approve", status=1)
             journal = (state / "staging.json").read_bytes()
             assert json.loads(journal)["target"] == json.loads((state / "draft" / "target.json").read_bytes())
-            with patch.dict(server.release, html_url=None):
+            with temporary_mapping(server.release, {"html_url": None}):
                 assert "URL" in workflow("stage", "--approve", status=1)
             assert (state / "transfer.json").is_file()
             assert "missing staged-content.sha256" in workflow("benchmarks", TAG, status=1)
@@ -763,25 +766,25 @@ class MaintainerWorkflowCase:
                 assert f"matched {name}" in inspected
             assert "Release the consumer." in inspected
             assert not (state / "reviewed.sha256").exists()
-            with patch.dict(server.release, body="Edited after staging"):
+            with temporary_mapping(server.release, {"body": "Edited after staging"}):
                 assert "notes changed" in workflow("inspect", TAG, status=1)
-            with patch.dict(server.release, name="Changed draft title"):
+            with temporary_mapping(server.release, {"name": "Changed draft title"}):
                 assert "Title: Changed draft title" in workflow("inspect", TAG, status=1, read_report=True)
-            with patch.dict(server.release, body="Notes\r\nwith a literal\x1b control"):
+            with temporary_mapping(server.release, {"body": "Notes\r\nwith a literal\x1b control"}):
                 report = workflow("inspect", TAG, status=1, read_report=True)
                 assert r"literal\x1b control" in report
                 assert "\x1b" not in report
-            with patch.dict(server.release, html_url=f"https://github.com/{REPOSITORY}/releases/tag/v9.9.9"):
+            with temporary_mapping(server.release, {"html_url": f"https://github.com/{REPOSITORY}/releases/tag/v9.9.9"}):
                 assert "release URL" in workflow("inspect", TAG, status=1)
-            with patch.dict(server.release, html_url=None):
+            with temporary_mapping(server.release, {"html_url": None}):
                 assert "URL" in workflow("inspect", TAG, status=1)
-            with patch.dict(server.release["assets"][0], size=1):
+            with temporary_mapping(server.release["assets"][0], {"size": 1}):
                 assert "draft inventory differs" in workflow("inspect", TAG, status=1)
-            with patch.dict(server.release, assets=[]):
+            with temporary_mapping(server.release, {"assets": []}):
                 assert "draft inventory differs" in workflow("inspect", TAG, status=1)
             assets = server.release["assets"]
             extra = {**assets[0], "id": max(asset["id"] for asset in assets) + 1, "name": "extra.txt"}
-            with patch.dict(server.release, assets=[*assets, extra]):
+            with temporary_mapping(server.release, {"assets": [*assets, extra]}):
                 assert "extra extra.txt" in workflow("inspect", TAG, status=1, read_report=True)
             assert not (state / "reviewed.sha256").exists()
             assert server.published == 0
@@ -815,10 +818,13 @@ class MaintainerWorkflowCase:
                 # Model a separate publication where GitHub reports a mutable
                 # release despite the enabled setting observed before the PATCH.
                 response = {**server.release, "draft": False, "immutable": False}
-                with patch.multiple(server, release=server.release.copy(), published=0, publication_response=response):
+                with pytest.MonkeyPatch.context() as patches:
+                    patches.setattr(server, "release", server.release.copy())
+                    patches.setattr(server, "published", 0)
+                    patches.setattr(server, "publication_response", response)
                     assert "publication outcome unknown" in workflow("publish", TAG, "--approve", status=1)
                     assert server.published == 1
-            with patch.dict(server.release, body="edited after approval"):
+            with temporary_mapping(server.release, {"body": "edited after approval"}):
                 assert "notes differ" in workflow("publish", TAG, "--approve", status=1)
                 assert server.published == 0
             if github_only:
@@ -836,7 +842,7 @@ class MaintainerWorkflowCase:
                 assert server.published == 1
                 assert "Verified immutable GitHub release" in workflow("verify", TAG)
                 assert "registry dispatch requires a configured registry" in workflow("check-dispatch", status=1)
-                with patch.dict(server.release, body="unexpected"):
+                with temporary_mapping(server.release, {"body": "unexpected"}):
                     assert "notes differ" in workflow("publish", TAG, "--approve", status=1)
                 assert server.published == 1
                 assert registry.requests == []
@@ -864,55 +870,55 @@ class MaintainerWorkflowCase:
                 "GITHUB_RUN_ID": "101",
                 "GITHUB_EVENT_PATH": str(event_file),
             }
-            with patch.dict(os.environ, env):
-                with patch.dict(os.environ, {"GITHUB_RUN_ATTEMPT": "2"}):
+            with temporary_mapping(os.environ, env):
+                with temporary_mapping(os.environ, {"GITHUB_RUN_ATTEMPT": "2"}):
                     assert "expected original published release event" in workflow("event-receipt", "--output", str(event_receipt), status=1)
                     assert not event_receipt.exists()
                 for name in ("GITHUB_RUN_ID", "GITHUB_SHA", "GITHUB_REF", "GITHUB_EVENT_PATH", "GITHUB_EVENT_NAME"):
-                    with subtests.test(missing=name), patch.dict(os.environ):
+                    with subtests.test(missing=name), temporary_mapping(os.environ, {}):
                         del os.environ[name]
                         assert name in workflow("event-receipt", "--output", str(event_receipt), status=1)
                         assert not event_receipt.exists()
                 workflow("event-receipt", "--output", os.path.relpath(event_receipt, root))
             registry.event.retain({"published-release.json": event_receipt.read_bytes()})
             if crate_path:
-                with patch.dict(registry.publisher, name="Different publisher"):
+                with temporary_mapping(registry.publisher, {"name": "Different publisher"}):
                     assert "active workflow identity" in workflow("upload", TAG, "--approve", status=1)
                 assert registry.requests == []
             if not cargo:
                 incomplete = {key: value for key, value in registry.event.artifact.items() if key != "digest"}
-                with patch.object(registry.event, "artifacts", [incomplete]):
+                with attribute(registry.event, "artifacts", [incomplete]):
                     assert "invalid published event artifact SHA-256" in workflow("upload", TAG, "--approve", status=1)
                 assert not (state / "dispatch.json").exists()
                 assert registry.requests == []
             workflow("upload", TAG, "--approve")
             assert len(registry.requests) == 1
             assert "/actions/runs/301" in workflow("upload", TAG, "--approve")
-            with patch.dict(registry.event.run, run_attempt=2):
+            with temporary_mapping(registry.event.run, {"run_attempt": 2}):
                 assert "published event" in workflow("upload", TAG, "--approve", status=1)
                 assert len(registry.requests) == 1
-            with patch.dict(registry.history[0], id=302):
+            with temporary_mapping(registry.history[0], {"id": 302}):
                 assert "differs from the retained dispatch" in workflow("upload", TAG, "--approve", status=1)
             receipt = state / "dispatch.run.json"
             original_receipt = receipt.read_bytes()
             receipt.unlink()
-            with patch.object(registry.recovery, "artifacts", []):
+            with attribute(registry.recovery, "artifacts", []):
                 assert "ambiguous registry dispatch" in workflow("upload", TAG, "--approve", status=1)
-                with patch.dict(registry.history[0], status="completed", conclusion="failure"):
+                with temporary_mapping(registry.history[0], {"status": "completed", "conclusion": "failure"}):
                     assert "restore the original run response" in workflow("upload", TAG, "301", "--approve", status=1)
             registry.retain_dispatch_inputs({**registry.requests[0]["inputs"], "proof": "{}"})
             assert "dispatch inputs differ" in workflow("upload", TAG, "--approve", status=1)
             assert not receipt.exists()
             registry.retain_dispatch_inputs(registry.requests[0]["inputs"])
-            with patch.dict(registry.history[0], status="in_progress"):
-                with patch.dict(registry.dispatch_update, run_attempt=2):
+            with temporary_mapping(registry.history[0], {"status": "in_progress"}):
+                with temporary_mapping(registry.dispatch_update, {"run_attempt": 2}):
                     assert "identity changed during receipt recovery" in workflow("upload", TAG, "--approve", status=1)
                     assert not receipt.exists()
-                with patch.dict(registry.dispatch_update, status="completed", conclusion="success"):
+                with temporary_mapping(registry.dispatch_update, {"status": "completed", "conclusion": "success"}):
                     assert "inspect the completed registry run" in workflow("upload", TAG, "--approve", status=1)
                     assert receipt.read_bytes() == original_receipt
                 receipt.unlink()
-                with patch.dict(registry.dispatch_update, status="waiting"):
+                with temporary_mapping(registry.dispatch_update, {"status": "waiting"}):
                     assert f"Continue the existing registry deployment at https://github.com/{REPOSITORY}/actions/runs/301" in workflow(
                         "upload", TAG, "--approve"
                     )
@@ -934,7 +940,7 @@ class MaintainerWorkflowCase:
                         assert not (state / "dispatch-after-301.json").exists()
                     job["conclusion"] = required
                 first_job = registry.attempt_jobs["actions/runs/301/attempts/1/jobs?per_page=100&page=1"][0]
-                with patch.dict(first_job, run_attempt=True):
+                with temporary_mapping(first_job, {"run_attempt": True}):
                     assert "job attempt must be a positive integer" in workflow("upload", TAG, "301", "--approve", status=1)
                     assert not (state / "dispatch-after-301.json").exists()
                 assert "/actions/runs/302" in workflow("upload", TAG, "301", "--approve")
@@ -950,7 +956,7 @@ class MaintainerWorkflowCase:
                 "GITHUB_EVENT_PATH": str(dispatch_file),
                 "GITHUB_RUN_ID": str(registry.history[-1]["id"]),
             }
-            with patch.dict(os.environ, dispatch_env):
+            with temporary_mapping(os.environ, dispatch_env):
                 actions_output = work / "actions-output"
                 actions_output.write_bytes(b"")
                 options = (
@@ -969,7 +975,7 @@ class MaintainerWorkflowCase:
                     ("proof", "{}", "registry dispatch proof fields"),
                     ("transfer", "[]", "registry dispatch transfer must be a JSON object"),
                 ):
-                    with subtests.test(field=field, malformed=malformed), patch.dict(request["inputs"], {field: malformed}):
+                    with subtests.test(field=field, malformed=malformed), temporary_mapping(request["inputs"], {field: malformed}):
                         dispatch_file.write_bytes(deterministic_json({"inputs": request["inputs"]}))
                         assert diagnostic in workflow("check-dispatch", *options, status=1)
                         assert not (work / "approved").exists()
@@ -988,7 +994,7 @@ class MaintainerWorkflowCase:
                         registry.event.run["run_attempt"] = 2
                     return result
 
-                with patch.object(producer, "execute", side_effect=rerun_during_native_signature):
+                with attribute(producer, "execute", rerun_during_native_signature):
                     assert "published event run differs" in workflow("check-dispatch", *options, status=1)
                 assert registry.event.run["run_attempt"] == 2
                 assert not (work / "approved").exists()
@@ -1000,7 +1006,7 @@ class MaintainerWorkflowCase:
                     server.release["prerelease"] = True
                     return observed
 
-                with patch("research_repo_tools.registry_dispatch.lookup_version", side_effect=mark_prerelease):
+                with substitute("research_repo_tools.registry_dispatch.lookup_version", mark_prerelease):
                     assert "stable" in workflow("check-dispatch", *options, status=1)
                 assert server.release["prerelease"]
                 assert not (work / "approved").exists()
@@ -1063,26 +1069,26 @@ class MaintainerWorkflowCase:
                 retry_options = ["--target-dir", str(retry_target)]
             else:
                 retry_options = ["--output", str(retry_output), "--print-upload-deadline"]
-            with patch.dict(publisher, conclusion="success"):
+            with temporary_mapping(publisher, {"conclusion": "success"}):
                 assert "stopped publisher" in workflow("upload", TAG, "--approve", status=1)
-            with patch.dict(os.environ, {**dispatch_env, "GITHUB_RUN_ATTEMPT": str(retry_attempt)}):
+            with temporary_mapping(os.environ, {**dispatch_env, "GITHUB_RUN_ATTEMPT": str(retry_attempt)}):
                 if publisher_only_retry:
-                    with patch.dict(registry.attempt_jobs):
+                    with temporary_mapping(registry.attempt_jobs, {}):
                         registry.completed_jobs(run_id, 1, publish="failure")
                         assert "stopped publisher" in workflow("check-dispatch", *retry_options, status=1)
-                with patch.dict(os.environ, {"GITHUB_RUN_ID": str(run_id + 1)}):
+                with temporary_mapping(os.environ, {"GITHUB_RUN_ID": str(run_id + 1)}):
                     assert "latest active registry dispatch" in workflow("check-dispatch", *retry_options, status=1)
-                with patch.dict(publisher, conclusion="success"):
+                with temporary_mapping(publisher, {"conclusion": "success"}):
                     assert "stopped publisher" in workflow("check-dispatch", *retry_options, status=1)
                 if not cargo:
                     # Run 302 was authorized only because run 301 never reached its publisher.
                     prior_verify, prior_publish = registry.attempt_jobs["actions/runs/301/attempts/1/jobs?per_page=100&page=1"]
-                    with patch.dict(prior_verify, conclusion="success"), patch.dict(prior_publish, conclusion="failure"):
+                    with temporary_mapping(prior_verify, {"conclusion": "success"}), temporary_mapping(prior_publish, {"conclusion": "failure"}):
                         assert "verify job with conclusion failure" in workflow("check-dispatch", *retry_options, status=1)
-                with patch.dict(registry.event.run, run_attempt=2):
+                with temporary_mapping(registry.event.run, {"run_attempt": 2}):
                     assert "published event run differs" in workflow("check-dispatch", *retry_options, status=1)
                 name = next(iter(packages))
-                with patch.dict(registry.files, {name: packages[name]}):
+                with temporary_mapping(registry.files, {name: packages[name]}):
                     diagnostic = "registry version already exists" if cargo else "PyPI version requires both wheel and sdist"
                     assert diagnostic in workflow("check-dispatch", *retry_options, status=1)
                 assert not retry_output.exists()
@@ -1174,7 +1180,7 @@ class TestMaintainerWorkflow(MaintainerWorkflowCase):
             with (
                 subtests.test(legacy=legacy),
                 tempfile.TemporaryDirectory(prefix="staging controller ") as directory,
-                patch.dict(os.environ, workflow_environment(Path(directory).resolve()), clear=True),
+                temporary_mapping(os.environ, workflow_environment(Path(directory).resolve()), clear=True),
             ):
                 work = Path(directory).resolve()
                 wheel = fixture_wheel(TOOL, VERSION, "py3-none-any")

@@ -87,8 +87,9 @@ def _projects(settings: config.Config) -> tuple[tuple[Path, ...], tuple[Path, ..
             else:
                 python_resolution.policy(text, project, repository=root)
             lock = project / "uv.lock"
-            python_locks.versions(lock.read_bytes() if lock.exists() else None)
-            if (project / ".venv").exists() and not lock.exists():
+            lock_bytes = files._read_if_present(lock)
+            python_locks.versions(lock_bytes)
+            if lock_bytes is None and files._entry_stat(project / ".venv") is not None:
                 raise ValueError("an existing .venv requires uv.lock for recoverable updates")
             if project == main.parent:
                 dependencies.parse_project(text, toolchain=settings.toolchain)
@@ -206,7 +207,7 @@ def update(
         environment = promotion_root / ".venv"
         if Path(sys.prefix).resolve().is_relative_to(environment.resolve()):
             raise ValueError("run supplier adoption from an external installed runtime, such as uv run --isolated, so .venv can be restored")
-        if environment.exists() and not (environment / "pyvenv.cfg").is_file():
+        if files._entry_stat(environment) is not None and not (environment / "pyvenv.cfg").is_file():
             raise ValueError("promotion requires .venv to be absent or a regular project virtual environment")
     if runtime_settings.toolchain.inherit_python_tools:
         python_tools.check(settings.root, executables=False)
@@ -235,7 +236,7 @@ def update(
             if cargo.is_symlink() or cargo.is_junction() or not cargo.is_file():
                 raise ValueError("inherit-rust-msrv requires a regular Cargo.toml")
             original_cargo = cargo.read_bytes()
-    had_environment = {project: (project / ".venv").exists() for project in active_projects}
+    had_environment = {project: files._entry_stat(project / ".venv") is not None for project in active_projects}
     attempted_sync: list[Path] = []
     originals: Mapping[Path, bytes | None] = dict[Path, bytes | None]()
     verified_workspace: dict[Path, bytes | None] = {}
@@ -385,10 +386,11 @@ def update(
                     if any(not _matches_snapshot(path, originals[path]) for path in targets):
                         raise RuntimeError("declarations differ from their original state; inspect the preserved files before synchronizing environments")
                     sync(project, restoring=True)
-                elif (project / ".venv").exists():
+                elif files._entry_stat(project / ".venv") is not None:
                     shutil.rmtree(project / ".venv")
             except BaseException as recovery:
-                recovery_errors.append(RuntimeError(f"failed to restore Python environment {project / '.venv'}: {recovery}"))
+                recovery.add_note(f"failed to restore Python environment {project / '.venv'}")
+                recovery_errors.append(recovery)
         if recovery_errors:
             raise BaseExceptionGroup("Python update failed; environment recovery also failed", [error, *recovery_errors]) from None
         raise

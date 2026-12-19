@@ -8,11 +8,11 @@ from pathlib import Path
 from typing import Any, Literal
 
 from research_repo_tools._archive_paths import ArchivePaths
-from research_repo_tools.common_measurement import _validate_phase_identity, _validate_phase_sample
 from research_repo_tools.complete_runs import _integer, _parse_complete_sample
 from research_repo_tools.evidence import _object, _string, deterministic_json
-from research_repo_tools.suite_measurement import SuiteMeasurementPlan, _source_record
-from research_repo_tools.suite_runs import _source
+from research_repo_tools.files import _entry_stat
+from research_repo_tools.suite_measurement import SuiteMeasurementPlan
+from research_repo_tools.suite_runs import _CompletedSource, _PreparedSource, _source
 
 LIFECYCLE_SCHEMA = "research-repo-tools/trial-lifecycle/v1"
 _FAILED_OUTPUT_BYTES = 16 * 1024 * 1024
@@ -27,7 +27,7 @@ def capture_failed_output(directory: Path) -> dict[str, Any]:
     paths = ArchivePaths()
     total = 0
     try:
-        if not directory.exists() and not directory.is_symlink():
+        if _entry_stat(directory) is None:
             return {"status": "absent", "files": files, "reason": "no output directory observed"}
         _path(directory.parent, directory.name, directory=True)
 
@@ -88,14 +88,40 @@ class _PhaseStart:
     at_ns: int
 
 
+@dataclass(frozen=True, slots=True)
+class _PhaseFailed:
+    start: _PhaseStart
+    at_ns: int
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class _PhaseComplete:
+    start: _PhaseStart
+    finished_ns: int
+    observation: bytes
+
+
+def _phase_outcome(event: dict[str, Any], start: _PhaseStart, at: int, prepared: _PreparedSource) -> _PhaseFailed | _PhaseComplete:
+    if event["kind"] == "phase-failed":
+        reason = _string(event["reason"], "phase failure reason")
+        _validate_failed_output(event["output"])
+        return _PhaseFailed(start, at, reason)
+    completed = _CompletedSource(prepared.plan, start.name, _source(event["source"]), _parse_complete_sample(event["sample"]))
+    if not completed.matches_preparation(prepared.source):
+        raise ValueError("recovery phase differs from independently prepared inputs")
+    # Keep the original JSON values for exact comparison with the whole-pair commit.
+    return _PhaseComplete(start, at, deterministic_json({"sample": event["sample"], "source": event["source"]}))
+
+
 @dataclass(slots=True)
 class _SuiteAttempt:
     name: str
     session: str
     started_ns: int
     order: tuple[str, ...]
-    completed: list[dict[str, Any]] = field(default_factory=list)
-    phase: _PhaseStart | Literal["failed"] | None = None
+    completed: list[_PhaseComplete] = field(default_factory=list)
+    phase: _PhaseStart | _PhaseFailed | None = None
 
 
 @dataclass
@@ -104,7 +130,7 @@ class TrialRecovery:
 
     units: list[dict[str, Any]] = field(default_factory=list)
     receipts: list[dict[str, Any]] = field(default_factory=list)
-    prepared: dict[str, dict[str, Any]] | None = None
+    prepared: dict[str, dict[str, _PreparedSource]] | None = None
     sessions: set[str] = field(default_factory=set)
     started: int = 0
     segment: Literal["closed", "open"] | _Finished = "closed"
@@ -181,12 +207,10 @@ def replay_trial(events: list[Any], plan: SuiteMeasurementPlan, trial: int, *, c
             prepared = {}
             for suite in plan.suites:
                 observations = _object(raw_prepared[suite.name], "prepared phases")
-                prepared[suite.name] = observations
                 if not set(observations) <= {"baseline", "current"}:
                     raise ValueError("invalid recovery preparation phases")
-                for phase, source in observations.items():
-                    _validate_phase_identity(_source(source), suite.measurement, phase)
-            if state.prepared is not None and deterministic_json(prepared) != deterministic_json(state.prepared):
+                prepared[suite.name] = {phase: _PreparedSource(suite.measurement, phase, _source(source)) for phase, source in observations.items()}
+            if state.prepared is not None and prepared != state.prepared:
                 raise ValueError("recovery preparation assertions changed")
             state.prepared = prepared
             state.reused = [unit["name"] for unit in state.units]
@@ -223,25 +247,13 @@ def replay_trial(events: list[Any], plan: SuiteMeasurementPlan, trial: int, *, c
                 if kind == "phase-failed":
                     raise ValueError("failed phase lacks its original unresolved start")
                 raise ValueError("recovery phase completion lacks its original start")
-            if kind == "phase-failed":
-                _string(event["reason"], "phase failure reason")
-                _validate_failed_output(event["output"])
-                pending.phase = "failed"
-                continue
-            suite = plan.suites[len(state.units)]
-            source = _source(event["source"])
-            sample = _parse_complete_sample(event["sample"])
-            phase = pending.phase.name
-            _validate_phase_sample(suite.measurement, phase, sample, source)
-            observed = {
-                **_source_record(source),
-                "context": {key: val for key, val in dict(source.context).items() if key not in {"gate-status", "saved-sample"}},
-            }
             assert state.prepared is not None
-            if deterministic_json(observed) != deterministic_json(state.prepared[suite.name][phase]):
-                raise ValueError("recovery phase differs from independently prepared inputs")
-            pending.completed.append(event)
-            pending.phase = None
+            outcome = _phase_outcome(event, pending.phase, at, state.prepared[pending.name][pending.phase.name])
+            if isinstance(outcome, _PhaseFailed):
+                pending.phase = outcome
+            else:
+                pending.completed.append(outcome)
+                pending.phase = None
         elif kind == "suite-complete":
             unit = _object(event["unit"], "committed recovery suite")
             if (
@@ -251,13 +263,16 @@ def replay_trial(events: list[Any], plan: SuiteMeasurementPlan, trial: int, *, c
                 != (pending.name, pending.session, pending.started_ns)
             ):
                 raise ValueError("committed recovery suite differs from its attempt")
-            if tuple(phase["phase"] for phase in pending.completed) != pending.order:
+            if tuple(phase.start.name for phase in pending.completed) != pending.order:
                 raise ValueError("committed recovery suite lacks complete paired phases")
-            observations = {phase["phase"]: {"sample": phase["sample"], "source": phase["source"]} for phase in pending.completed}
-            if deterministic_json(unit.get("observations")) != deterministic_json(observations):
+            observations = _object(unit.get("observations"), "committed observations", set(pending.order))
+            if any(deterministic_json(observations[phase.start.name]) != phase.observation for phase in pending.completed):
                 raise ValueError("committed recovery raw observations changed")
             state.units.append(unit)
-            state.receipts.extend({"suite": pending.name, **{key: phase[key] for key in ("phase", "started_ns", "finished_ns")}} for phase in pending.completed)
+            state.receipts.extend(
+                {"suite": pending.name, "phase": phase.start.name, "started_ns": phase.start.at_ns, "finished_ns": phase.finished_ns}
+                for phase in pending.completed
+            )
             pending = None
         elif kind == "abandoned":
             _string(event["reason"], "abandonment reason")

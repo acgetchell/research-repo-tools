@@ -1,7 +1,9 @@
 # Validating the package
 
 After [contributor setup](../CONTRIBUTING.md#development-environment), run
-`just check` while editing and `just ci` when the change is ready for review.
+focused regressions while editing and `just check` before review. Reserve
+`just security` and `just ci` for stable changes before each PR push or an
+explicit request.
 Consumer repositories use the [consumer check recipes](RUNNING_CHECKS.md).
 
 ## Local checks

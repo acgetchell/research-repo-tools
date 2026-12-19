@@ -9,7 +9,6 @@ import tempfile
 import tomllib
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 
@@ -17,6 +16,8 @@ from research_repo_tools import config, python_baseline, security, semgrep_scan,
 from research_repo_tools.cli import main
 from research_repo_tools.semgrep_docs import rust_blocks
 from research_repo_tools.toolchain_config import load
+from tests.doubles import Recorder, attribute, raises, returns, substitute, temporary_mapping
+from tests.fixtures import snapshot
 
 
 class TestSharedCapabilities:
@@ -46,8 +47,8 @@ class TestSharedCapabilities:
             arguments = ["--root", str(root), "security", "findings", "--reports", reports.name]
             settings = config.parse({}, root=root)
             with (
-                patch("research_repo_tools.cli.config.load", return_value=settings),
-                patch.object(security, "_binary", side_effect=AssertionError("report summary invoked a scanner")),
+                substitute("research_repo_tools.cli.config.load", returns(settings)),
+                attribute(security, "_binary", raises(AssertionError("report summary invoked a scanner"))),
                 redirect_stdout(io.StringIO()) as stdout,
             ):
                 assert main(arguments) == 0
@@ -189,12 +190,12 @@ class TestSharedCapabilities:
             arguments = ["--root", str(root), "security", "check-exceptions", candidate.name, "--exclude", "**/*.bin"]
             history, captured_refs = root, b""
             with (
-                patch("research_repo_tools.cli.config.load", return_value=settings),
-                patch.dict(os.environ, {"GIT_DIR": str(root / ".git"), "GIT_WORK_TREE": str(root)}),
-                patch.object(security, "security_inventory", return_value=(source.name,)) as inventory,
-                patch.object(security, "_binary", return_value=(root / "gitleaks", {"GIT_DIR": "ambient", "GITLEAKS_CONFIG": "ambient", "FIXTURE": "1"})),
-                patch.object(security, "run_git_bytes", side_effect=git),
-                patch.object(security, "run_command_bytes", side_effect=native),
+                substitute("research_repo_tools.cli.config.load", returns(settings)),
+                temporary_mapping(os.environ, {"GIT_DIR": str(root / ".git"), "GIT_WORK_TREE": str(root)}),
+                attribute(security, "security_inventory", Recorder(returns((source.name,)))) as inventory,
+                attribute(security, "_binary", returns((root / "gitleaks", {"GIT_DIR": "ambient", "GITLEAKS_CONFIG": "ambient", "FIXTURE": "1"}))),
+                attribute(security, "run_git_bytes", git),
+                attribute(security, "run_command_bytes", native),
             ):
                 refs = b"initial refs"
                 exit_code = 3
@@ -204,10 +205,10 @@ class TestSharedCapabilities:
                 with redirect_stdout(io.StringIO()) as stdout:
                     assert main(arguments) == 0
                 output = stdout.getvalue()
-                assert inventory.call_count == 1
-                assert inventory.call_args.args == (root,)
-                assert inventory.call_args.kwargs["exclude"] == ("**/*.bin",)
-                assert "GIT_DIR" not in inventory.call_args.kwargs["env"]
+                assert len(inventory.calls) == 1
+                assert inventory.calls[-1].args == (root,)
+                assert inventory.calls[-1].kwargs["exclude"] == ("**/*.bin",)
+                assert "GIT_DIR" not in inventory.calls[-1].kwargs["env"]
                 assert [(mode, proposed) for mode, _, proposed, _ in calls] == [("git", False), ("dir", False), ("git", True), ("dir", True)]
                 assert calls[1][1] == calls[3][1]
                 assert len({retained for _, _, _, retained in calls}) == 1
@@ -298,22 +299,22 @@ class TestSharedCapabilities:
                 return subprocess.CompletedProcess(args, native_status, b"RAW_SECRET", b"RAW_SECRET")
 
             with (
-                patch.object(security, "security_inventory", return_value=("source.txt",)),
-                patch.object(security, "_binary", return_value=(root / "gitleaks", {})),
-                patch.object(security, "run_git_bytes", side_effect=self._fixture_history),
-                patch.object(security, "run_command_bytes", side_effect=native) as run,
+                attribute(security, "security_inventory", returns(("source.txt",))),
+                attribute(security, "_binary", returns((root / "gitleaks", {}))),
+                attribute(security, "run_git_bytes", self._fixture_history),
+                attribute(security, "run_command_bytes", Recorder(native)) as run,
             ):
                 for failure in ("invalid policy", "partial scan", "invalid history identity"):
                     with subtests.test(failure=failure), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors:
                         native_status = 0
                         assert security.scan_secrets(settings, output=output.name) == 0
                         assert security.show_secret_findings(settings, reports=output.name) is None
-                        run.reset_mock()
+                        run.calls.clear()
                         if failure == "invalid policy":
                             policy.write_bytes(b"[invalid")
                             with pytest.raises(ValueError, match="valid UTF-8 TOML"):
                                 security.scan_secrets(settings, output=output.name)
-                            run.assert_not_called()
+                            assert not run.calls
                             policy.unlink()
                         elif failure == "partial scan":
                             native_status = 1
@@ -349,10 +350,10 @@ class TestSharedCapabilities:
                 return subprocess.CompletedProcess(args, 3 if history else 0, b"", b"")
 
             with (
-                patch.object(security, "security_inventory", return_value=("source.txt",)),
-                patch.object(security, "_binary", return_value=(root / "gitleaks", {})),
-                patch.object(security, "run_git_bytes", side_effect=self._fixture_history),
-                patch.object(security, "run_command_bytes", side_effect=native),
+                attribute(security, "security_inventory", returns(("source.txt",))),
+                attribute(security, "_binary", returns((root / "gitleaks", {}))),
+                attribute(security, "run_git_bytes", self._fixture_history),
+                attribute(security, "run_command_bytes", native),
                 redirect_stdout(io.StringIO()) as stdout,
                 redirect_stderr(io.StringIO()) as errors,
             ):
@@ -491,13 +492,13 @@ class TestSharedCapabilities:
 
                     stdout, stderr = io.StringIO(), io.StringIO()
                     with (
-                        patch("research_repo_tools.cli.config.load", return_value=settings),
-                        patch.object(security, "security_inventory", return_value=("uv.lock", "source café.py")),
-                        patch.object(semgrep_scan, "security_inventory", return_value=("source café.py",)),
-                        patch.object(security, "_binary", return_value=(root / "scanner", {})),
-                        patch.object(semgrep_tool, "verify", return_value=semgrep_tool.VerifiedScanner(root / "scanner", "1.189.0")),
-                        patch.object(security, "run_git_bytes", side_effect=self._fixture_history),
-                        patch.object(security, "run_command_bytes", side_effect=native),
+                        substitute("research_repo_tools.cli.config.load", returns(settings)),
+                        attribute(security, "security_inventory", returns(("uv.lock", "source café.py"))),
+                        attribute(semgrep_scan, "security_inventory", returns(("source café.py",))),
+                        attribute(security, "_binary", returns((root / "scanner", {}))),
+                        attribute(semgrep_tool, "verify", returns(semgrep_tool.VerifiedScanner(root / "scanner", "1.189.0"))),
+                        attribute(security, "run_git_bytes", self._fixture_history),
+                        attribute(security, "run_command_bytes", native),
                         redirect_stdout(stdout),
                         redirect_stderr(stderr),
                     ):
@@ -557,10 +558,10 @@ class TestSharedCapabilities:
             for parent in (external, external / "nested"):
                 for name in ("osv-12.json", "osv-12.sarif", "gitleaks-history.json", "gitleaks-history.sarif", "12.json", "12.sarif"):
                     (parent / name).write_bytes(b"external report\n")
-            original = {path.relative_to(external): path.read_bytes() for path in external.rglob("*") if path.is_file()}
+            original = snapshot(external)
             alias = root / "output link"
             if os.name == "nt":
-                subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(alias), str(external)], capture_output=True, check=True)
+                subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(alias), str(external)], timeout=60, capture_output=True, check=True)
                 assert alias.is_junction()
             else:
                 alias.symlink_to(external, target_is_directory=True)
@@ -572,11 +573,11 @@ class TestSharedCapabilities:
                     with subtests.test(scanner=scanner, suffix=suffix):
                         output = str(alias / suffix)
                         with (
-                            patch.object(security, "security_inventory", return_value=("uv.lock",)),
-                            patch.object(security, "_binary", return_value=(root / "osv-scanner", {})),
-                            patch.object(semgrep_scan, "security_inventory", return_value=("source.py",)),
-                            patch.object(semgrep_tool, "verify", return_value=semgrep_tool.VerifiedScanner(root / "semgrep", "1.189.0")),
-                            patch.object(security, "run_command_bytes", return_value=subprocess.CompletedProcess([], 0, b"", b"")) as run,
+                            attribute(security, "security_inventory", returns(("uv.lock",))),
+                            attribute(security, "_binary", returns((root / "osv-scanner", {}))),
+                            attribute(semgrep_scan, "security_inventory", returns(("source.py",))),
+                            attribute(semgrep_tool, "verify", returns(semgrep_tool.VerifiedScanner(root / "semgrep", "1.189.0"))),
+                            attribute(security, "run_command_bytes", Recorder(returns(subprocess.CompletedProcess([], 0, b"", b"")))) as run,
                         ):
                             with pytest.raises(ValueError, match="report directory.*(?:symlink|junction)"):
                                 if scanner == "osv":
@@ -585,9 +586,9 @@ class TestSharedCapabilities:
                                     security.scan_secrets(settings, output=output)
                                 else:
                                     semgrep_scan.scan(settings, include=("*.py",), output=output)
-                            run.assert_not_called()
+                            assert not run.calls
                         assert not (external / "new").exists()
-                        assert original == {path.relative_to(external): path.read_bytes() for path in external.rglob("*") if path.is_file()}
+                        assert original == snapshot(external)
 
     def test_numbered_reports_are_removed_before_scanning(self, subtests):
         self._assert_numbered_reports_removed(subtests, linked=False)
@@ -639,11 +640,11 @@ class TestSharedCapabilities:
                         return subprocess.CompletedProcess([], 19, b"", b"")
 
                     with (
-                        patch.object(security, "security_inventory", return_value=("uv.lock",)),
-                        patch.object(security, "_binary", return_value=(root / "osv-scanner", {})),
-                        patch.object(semgrep_scan, "security_inventory", return_value=("source.py",)),
-                        patch.object(semgrep_tool, "verify", return_value=semgrep_tool.VerifiedScanner(root / "semgrep", "1.189.0")),
-                        patch.object(security, "run_command_bytes", side_effect=native) as run,
+                        attribute(security, "security_inventory", returns(("uv.lock",))),
+                        attribute(security, "_binary", returns((root / "osv-scanner", {}))),
+                        attribute(semgrep_scan, "security_inventory", returns(("source.py",))),
+                        attribute(semgrep_tool, "verify", returns(semgrep_tool.VerifiedScanner(root / "semgrep", "1.189.0"))),
+                        attribute(security, "run_command_bytes", Recorder(native)) as run,
                     ):
                         status = (
                             security.scan_osv(settings, ("uv.lock",), output=scanner)
@@ -651,7 +652,7 @@ class TestSharedCapabilities:
                             else semgrep_scan.scan(settings, include=("*.py",), output=scanner)
                         )
                     assert status == 19
-                    assert run.call_count == (2 if scanner == "osv" else 1)
+                    assert len(run.calls) == (2 if scanner == "osv" else 1)
                     if scanner == "osv":
                         assert (nested / f"{prefix}12.json").read_bytes() == b"nested report\n"
                     else:
@@ -699,9 +700,9 @@ class TestSharedCapabilities:
                 return subprocess.CompletedProcess([], 19, b"", b"")
 
             with (
-                patch.object(security, "security_inventory", return_value=("uv.lock",)),
-                patch.object(security, "_binary", return_value=(Path("osv-scanner"), {})),
-                patch.object(security, "run_command_bytes", side_effect=native),
+                attribute(security, "security_inventory", returns(("uv.lock",))),
+                attribute(security, "_binary", returns((Path("osv-scanner"), {}))),
+                attribute(security, "run_command_bytes", native),
             ):
                 assert security.scan_osv(config.parse({}, root=root), ("uv.lock",)) == 19
             assert len(args_seen) == 2
@@ -732,9 +733,9 @@ class TestSharedCapabilities:
                 return subprocess.CompletedProcess([], 0, b"", b"")
 
             with (
-                patch.object(security, "security_inventory", return_value=("uv.lock",)),
-                patch.object(security, "_binary", return_value=(root / "osv-scanner", {})),
-                patch.object(security, "run_command_bytes", side_effect=native),
+                attribute(security, "security_inventory", returns(("uv.lock",))),
+                attribute(security, "_binary", returns((root / "osv-scanner", {}))),
+                attribute(security, "run_command_bytes", native),
             ):
                 assert security.scan_osv(settings, ("uv.lock",)) == 1
                 assert not (root / "target/security/osv-0.sarif").exists()

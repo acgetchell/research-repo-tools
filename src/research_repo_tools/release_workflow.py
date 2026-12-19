@@ -312,16 +312,16 @@ def _inspect(settings: Config, state: Path, target: ReleaseTarget) -> None:
         print(_review_text(diff, multiline=True))
     elif entry != body:
         print("The changelog and draft differ only in line endings or their final newline.")
-    observed = {name: (identifier, size, hashed) for name, identifier, size, hashed in release.assets}
-    states = dict(release.asset_states)
+    observed = {item.name: item for item in release.asset_records}
     issues = []
     for name in sorted(expected.keys() | observed.keys()):
-        wanted, actual = expected.get(name), observed.get(name)
-        if actual is None:
+        wanted, asset = expected.get(name), observed.get(name)
+        actual = None if asset is None else asset.identity[1:]
+        if asset is None:
             status = "missing"
         elif wanted is None:
             status = "extra"
-        elif wanted != actual or states.get(actual[0]) != "uploaded":
+        elif wanted != actual or asset.state != "uploaded":
             status = "changed"
         else:
             status = "matched"
@@ -418,7 +418,7 @@ def run_workflow(settings: Config, args: argparse.Namespace, *, prepared: tuple[
     args = argparse.Namespace(**vars(args))
     for name in ("directory", "github_output", "output", "target", "target_dir"):
         if (path := getattr(args, name, None)) is not None:
-            setattr(args, name, settings.path(str(path)))
+            setattr(args, name, settings.path(path))
 
     if args.operation in {"check-benchmark", "check-python-benchmark", "confirm-benchmark", "receive-benchmark"}:
         from research_repo_tools.staged_benchmark import hosted_benchmark

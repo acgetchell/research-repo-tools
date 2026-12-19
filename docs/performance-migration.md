@@ -78,7 +78,9 @@ required by the consumer's compatibility policy. Preserve missing historical
 values as `None` or absent context keys; a required unknown field cannot pass
 compatibility.
 
-If converting retained data, write the new payload and envelope under new paths.
+Choose new paths for the payload, envelope and optional report when running
+the conversion. An identical retry reuses the existing files. If any target
+contains different bytes, the command fails and leaves the whole group unchanged.
 Keep the original payload and sidecar as immutable evidence, with explicit adapter
 schema/version and original digests recorded in consumer provenance context.
 Use those original files for old references. The new format never claims to be

@@ -12,11 +12,11 @@ import tarfile
 import tempfile
 import urllib.error
 import zipfile
+from contextlib import ExitStack
 from dataclasses import replace
 from email.message import Message
 from pathlib import Path
-from typing import cast
-from unittest.mock import patch
+from typing import Any, cast
 
 import pytest
 
@@ -50,6 +50,7 @@ from research_repo_tools.evidence import (
 )
 from research_repo_tools.measurement import MeasurementConfig, measure_checkout
 from research_repo_tools.publication import plan_outputs
+from tests.doubles import Recorder, attribute, expected_call, raises, returns, scripted, substitute
 from tests.fixtures.archives import zip_asset
 
 
@@ -89,15 +90,15 @@ class TestPerformanceConsumer:
             body = io.BytesIO(b"service unavailable")
             error = urllib.error.HTTPError(url, 503, "unavailable", Message(), body)
             response = Response(payload)
-            with patch("urllib.request.OpenerDirector.open", side_effect=[error, response]) as transport:
+            with substitute("urllib.request.OpenerDirector.open", Recorder(scripted([error, response]))) as transport:
                 with pytest.raises(urllib.error.HTTPError) as caught:
                     download_asset(url, target, expected_sha256=sha256(payload))
                 assert caught.value is error
                 assert body.closed
                 assert target.read_bytes() == b"previous asset\r\n"
-                assert transport.call_count == 1
+                assert len(transport.calls) == 1
                 download_asset(url, target, expected_sha256=sha256(payload))
-                assert transport.call_count == 2
+                assert len(transport.calls) == 2
             assert response.closed
             assert target.read_bytes() == payload
             assert list(target.parent.iterdir()) == [target]
@@ -109,13 +110,13 @@ class TestPerformanceConsumer:
             error = urllib.error.HTTPError("https://example.invalid/asset.zip", 503, "unavailable", Message(), body)
             cleanup = OSError("response close failed")
             with (
-                patch("urllib.request.OpenerDirector.open", side_effect=error),
-                patch.object(error, "close", side_effect=cleanup) as close,
+                substitute("urllib.request.OpenerDirector.open", raises(error)),
+                attribute(error, "close", Recorder(raises(cleanup))) as close,
                 pytest.raises(ExceptionGroup, match="HTTP request and response cleanup failed") as caught,
             ):
                 download_asset(error.url, target, expected_sha256="0" * 64)
             assert caught.value.exceptions == (error, cleanup)
-            close.assert_called_once_with()
+            assert close.calls == [expected_call()]
             assert target.read_bytes() == b"previous asset\r\n"
             assert list(target.parent.iterdir()) == [target]
 
@@ -178,13 +179,99 @@ class TestPerformanceConsumer:
             publish_evidence(retained, data_path, manifest_path, reports={report: b"retained report\n"}, immutable=(data_path, manifest_path))
             assert load_evidence(data_path, manifest_path) == retained
             assert manifest_path.read_bytes() == retained_sidecar
+            original = manifest_path.stat()
             publish_evidence(retained, data_path, manifest_path, immutable=(data_path, manifest_path))
+            assert os.path.samestat(original, manifest_path.stat())
             with pytest.raises(ValueError, match="immutable"):
                 publish_evidence(
                     Evidence(b"changed", retained.payload_schema, retained.sources), data_path, manifest_path, immutable=iter((data_path, manifest_path))
                 )
             assert data_path.read_bytes() == payload
             assert report.read_bytes() == b"retained report\n"
+
+    @pytest.mark.parametrize("mutable_report", [False, True])
+    def test_competing_immutable_manifest_preserves_the_winner_and_rolls_back_companions(self, tmp_path, mutable_report):
+        data, manifest, report = tmp_path / "new/data", tmp_path / "manifest", tmp_path / "report"
+        retained = Evidence(b"payload", "consumer/v1", (("current", Provenance("a" * 40)),))
+        if mutable_report:
+            report.write_bytes(b"original")
+
+        def competing_writer():
+            manifest.write_bytes(b"other writer")
+
+        with pytest.raises(FileExistsError):
+            publish_evidence(
+                retained,
+                data,
+                manifest,
+                reports={report: b"updated"},
+                immutable=(data, manifest) if mutable_report else (data, manifest, report),
+                verify=competing_writer,
+            )
+        assert manifest.read_bytes() == b"other writer"
+        assert set(tmp_path.iterdir()) == ({manifest, report} if mutable_report else {manifest})
+        if mutable_report:
+            assert report.read_bytes() == b"original"
+
+    @pytest.mark.parametrize("mutable_report", [False, True])
+    def test_interrupted_cleanup_rolls_back_the_entire_immutable_pair(self, tmp_path, mutable_report):
+        data, manifest, report = tmp_path / "data", tmp_path / "manifest", tmp_path / "report"
+        retained = Evidence(b"payload", "consumer/v1", (("current", Provenance("a" * 40)),))
+        if mutable_report:
+            report.write_bytes(b"original")
+        unlink = Path.unlink
+
+        def interrupt(path, *, missing_ok=False):
+            unlink(path, missing_ok=missing_ok)
+            if path.parent == tmp_path and path.suffix == ".tmp" and data.exists() and manifest.exists():
+                raise KeyboardInterrupt("interrupted after both files were published")
+
+        with attribute(Path, "unlink", interrupt), pytest.raises(KeyboardInterrupt, match="after both files"):
+            publish_evidence(retained, data, manifest, reports={report: b"updated"} if mutable_report else None, immutable=(data, manifest))
+        assert set(tmp_path.iterdir()) == ({report} if mutable_report else set())
+        if mutable_report:
+            assert report.read_bytes() == b"original"
+
+    @pytest.mark.parametrize("competing_writer", [False, True])
+    def test_interrupt_at_staging_exit_rolls_back_only_owned_evidence(self, tmp_path, competing_writer):
+        data, manifest, report = tmp_path / "data", tmp_path / "manifest", tmp_path / "report"
+        retained = Evidence(b"payload", "consumer/v1", (("current", Provenance("a" * 40)),))
+        report.write_bytes(b"original")
+        finish = ExitStack.__exit__
+
+        def interrupt(stack, *exc):
+            result = finish(stack, *exc)
+            if report.read_bytes() == b"updated" and data.exists() and manifest.exists():
+                if competing_writer:
+                    other = tmp_path / "other"
+                    other.write_bytes(b"other writer")
+                    other.replace(manifest)
+                raise KeyboardInterrupt("leaving staging")
+            return result
+
+        with attribute(ExitStack, "__exit__", interrupt), pytest.raises(KeyboardInterrupt, match="leaving staging"):
+            publish_evidence(retained, data, manifest, reports={report: b"updated"}, immutable=(data, manifest))
+        assert report.read_bytes() == b"original"
+        assert set(tmp_path.iterdir()) == ({manifest, report} if competing_writer else {report})
+        if competing_writer:
+            assert manifest.read_bytes() == b"other writer"
+
+    def test_interrupt_after_report_backup_removal_preserves_the_complete_publication(self, tmp_path):
+        data, manifest, report = tmp_path / "data", tmp_path / "manifest", tmp_path / "report"
+        retained = Evidence(b"payload", "consumer/v1", (("current", Provenance("a" * 40)),))
+        report.write_bytes(b"original")
+        unlink = Path.unlink
+
+        def interrupt(path, *, missing_ok=False):
+            unlink(path, missing_ok=missing_ok)
+            if path.parent == tmp_path and path.suffix == ".bak":
+                raise KeyboardInterrupt("report backup removed")
+
+        with attribute(Path, "unlink", interrupt), pytest.raises(KeyboardInterrupt, match="report backup removed"):
+            publish_evidence(retained, data, manifest, reports={report: b"updated"}, immutable=(data, manifest))
+        assert set(tmp_path.iterdir()) == {data, manifest, report}
+        assert load_evidence(data, manifest) == retained
+        assert report.read_bytes() == b"updated"
 
     def test_provenance_is_explicit_and_missing_is_not_compatible(self) -> None:
         baseline = Provenance("a" * 40, harness_sha256="b" * 64, context=(("cpu", "test CPU"),))
@@ -218,13 +305,17 @@ class TestPerformanceConsumer:
                 publish_evidence(Evidence(b"changed", artifact.payload_schema, artifact.sources), payload, manifest, immutable=(root / "DATA",))
             assert {path: path.read_bytes() for path in root.iterdir()} == before
 
-    def test_mutable_envelope_buffers_are_rejected(self) -> None:
+    def test_mutable_envelope_buffers_are_rejected(self, tmp_path) -> None:
         artifact = Evidence(b"retained", "consumer/v1", (("current", Provenance("a" * 40)),))
         payload, manifest = serialize_evidence(artifact)
         with pytest.raises(TypeError, match="manifest must be bytes"):
             parse_evidence(payload, bytearray(manifest))  # ty: ignore[invalid-argument-type]
         with pytest.raises(TypeError, match="payload must be bytes"):
             parse_evidence(bytearray(payload), manifest)  # ty: ignore[invalid-argument-type]
+        report = tmp_path / "report"
+        with pytest.raises(TypeError, match="payloads must be bytes"):
+            publish_evidence(artifact, tmp_path / "data", tmp_path / "manifest", reports={report: cast(Any, bytearray(b"mutable"))}, immutable=(report,))
+        assert not list(tmp_path.iterdir())
 
     def test_hashing_and_fingerprints_preserve_source_bytes(self) -> None:
         assert sha256(b"abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
@@ -303,9 +394,9 @@ class TestPerformanceConsumer:
                 )
                 original_junction = Path.is_junction
                 with (
-                    patch.object(Path, "is_junction", lambda path: (not native and path == linked) or original_junction(path)),
-                    patch("research_repo_tools.measurement.resolve_revision", return_value="a" * 40),
-                    patch("research_repo_tools.criterion.read_estimate", side_effect=AssertionError("linked estimates must not be read")),
+                    attribute(Path, "is_junction", lambda path: (not native and path == linked) or original_junction(path)),
+                    substitute("research_repo_tools.measurement.resolve_revision", returns("a" * 40)),
+                    substitute("research_repo_tools.criterion.read_estimate", raises(AssertionError("linked estimates must not be read"))),
                 ):
                     for name, inspect in (
                         ("fingerprint", lambda: fingerprint_files(root, (Path("criterion/linked/source.rs"),))),
@@ -328,7 +419,7 @@ class TestPerformanceConsumer:
         def windows_name(name: str) -> str:
             return cast(str, normalize(name.replace("\\", "/")))
 
-        with tempfile.TemporaryDirectory() as temporary, patch.object(zipfile, "_sanitize_filename", windows_name):
+        with tempfile.TemporaryDirectory() as temporary, attribute(zipfile, "_sanitize_filename", windows_name):
             root = Path(temporary)
             asset = root / "asset.zip"
             zip_asset(asset, [("valid/first", b"valid"), ("folder\\escape", b"unsafe")])

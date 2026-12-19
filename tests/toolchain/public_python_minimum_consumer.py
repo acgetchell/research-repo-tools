@@ -11,7 +11,6 @@ import tomllib
 import zipfile
 from email.parser import BytesParser
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 from packaging.specifiers import SpecifierSet
@@ -20,8 +19,24 @@ from research_repo_tools import cli, config, python_adoption, toolchain, toolcha
 from research_repo_tools.changelog import template
 from research_repo_tools.python_baseline import baseline
 from research_repo_tools.toml_source import string_literal
+from tests.doubles import attribute, returns
 from tests.fixture_environment import git_environment
 from tests.toolchain.adoption_support import consumer as consumer
+
+
+def _assert_table_rejection(root: Path, field: str) -> None:
+    before = {path.name: path.read_bytes() for path in root.iterdir()}
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-X", "utf8", "-m", "research_repo_tools", "--root", str(root), "toolchain", "python-check"],
+        capture_output=True,
+        encoding="utf-8",
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 1
+    assert f"{field} must be a table" in result.stderr
+    assert "Traceback" not in result.stderr
+    assert before == {path.name: path.read_bytes() for path in root.iterdir()}
 
 
 class TestPythonMinimumConsumer:
@@ -133,10 +148,8 @@ class TestPythonMinimumConsumer:
             command = ["--root", str(root), "toolchain", "adopt"]
             inventory = (".python-version", "Cargo.toml", "pin_consumer/__init__.py", "pyproject.toml", rust.name)
             with (
-                patch.object(toolchain.Runtime, "sync"),
-                patch.object(
-                    python_adoption, "select_files", side_effect=lambda *_args, **_kwargs: (*inventory, "uv.lock") if (root / "uv.lock").exists() else inventory
-                ),
+                attribute(toolchain.Runtime, "sync", returns(None)),
+                attribute(python_adoption, "select_files", lambda *_args, **_kwargs: (*inventory, "uv.lock") if (root / "uv.lock").exists() else inventory),
             ):
                 assert cli.main([*command, "--dry-run"]) == 0
                 preview = capsys.readouterr().out
@@ -196,18 +209,7 @@ class TestPythonMinimumConsumer:
                     ).encode()
                 )
                 (root / ".python-version").write_bytes(authority.selected.encode() + b"\n")
-                before = {path.name: path.read_bytes() for path in root.iterdir()}
-                result = subprocess.run(
-                    [sys.executable, "-I", "-B", "-X", "utf8", "-m", "research_repo_tools", "--root", str(root), "toolchain", "python-check"],
-                    capture_output=True,
-                    encoding="utf-8",
-                    timeout=30,
-                    check=False,
-                )
-                assert result.returncode == 1
-                assert f"{field} must be a table" in result.stderr
-                assert "Traceback" not in result.stderr
-                assert before == {path.name: path.read_bytes() for path in root.iterdir()}
+                _assert_table_rejection(root, field)
 
     def test_malformed_group_constraint_has_installed_cli_diagnostic(self):
         authority = baseline()
@@ -223,18 +225,7 @@ class TestPythonMinimumConsumer:
                 ).encode()
             )
             (root / ".python-version").write_bytes(authority.selected.encode() + b"\n")
-            before = {path.name: path.read_bytes() for path in root.iterdir()}
-            result = subprocess.run(
-                [sys.executable, "-I", "-B", "-X", "utf8", "-m", "research_repo_tools", "--root", str(root), "toolchain", "python-check"],
-                capture_output=True,
-                encoding="utf-8",
-                timeout=30,
-                check=False,
-            )
-            assert result.returncode == 1
-            assert "tool.uv.dependency-groups.tooling must be a table" in result.stderr
-            assert "Traceback" not in result.stderr
-            assert before == {path.name: path.read_bytes() for path in root.iterdir()}
+            _assert_table_rejection(root, "tool.uv.dependency-groups.tooling")
 
     def test_standalone_bootstrap_adoption_and_application_installers(self, subtests):
         if os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1":

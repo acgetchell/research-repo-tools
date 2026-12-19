@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.fixtures import load_script
+from tests.fixtures import deny_scan, load_script
 
 ROOT = Path(__file__).resolve().parents[2]
 CHECKER = ROOT / "scripts/check_newlines.py"
@@ -79,22 +79,13 @@ def test_diagnostics_count_characters_in_the_declared_source_encoding(checker):
 
 def test_partial_inventory_reports_unreadable_directory_and_checks_stubs(checker, tmp_path, monkeypatch, capsys):
     """A failed directory scan must remain visible alongside other source violations."""
-    import os
-
     blocked = tmp_path / "blocked"
     blocked.mkdir()
     stub = tmp_path / "sample.pyi"
     stub.write_bytes(CASES[CASES.index("builtin write") + 1].encode())
-    scandir = os.scandir
-
-    def scan(directory):
-        if directory == blocked or directory == str(blocked):
-            raise PermissionError(f"blocked source directory {blocked}")
-        return scandir(directory)
-
-    monkeypatch.setattr(os, "scandir", scan)
     monkeypatch.setattr(sys, "argv", [str(CHECKER), str(tmp_path)])
-    assert checker.main() == 1
+    with deny_scan(blocked):
+        assert checker.main() == 1
     errors = capsys.readouterr().err
     assert str(blocked) in errors and f"{stub}:1:1: implicit-newline" in errors
 

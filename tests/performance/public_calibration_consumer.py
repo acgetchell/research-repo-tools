@@ -699,7 +699,7 @@ worker.wait()
     def test_family_decision_counts_sessions_and_requires_stability(self, subtests):
         from dataclasses import replace
 
-        from research_repo_tools.calibration_analysis import Result, references_verified, report
+        from research_repo_tools.calibration_analysis import Result, qualify, report
         from research_repo_tools.calibration_plan import Study, parse
 
         self.plan.update({"max-false-alarm": 0.7, "min-detection": 0.3})
@@ -735,11 +735,16 @@ worker.wait()
             assert row["decision"] == "inconclusive"
         edge = replace(study, settings=replace(study.settings, target=0.25, tolerance=0.24999999999999997))
         references = [row for row in rows if row.protocol == "reference"]
-        for ratio, accepted in ((104 / 100, True), (106 / 100, True), (math.nextafter(1.04, 0), False), (math.nextafter(1.06, math.inf), False)):
+        for plan, ratio, expected in (
+            (study, 104 / 100, study.families),
+            (study, 106 / 100, study.families),
+            (study, math.nextafter(1.04, 0), frozenset()),
+            (study, math.nextafter(1.06, math.inf), frozenset()),
+            (edge, 1.0, frozenset()),
+            (edge, 1.25, edge.families),
+        ):
             with subtests.test(ratio=ratio):
-                assert references_verified(study, [replace(row, ratio=ratio) for row in references]) == accepted
-        assert not references_verified(edge, [replace(row, ratio=1.0) for row in references])
-        assert references_verified(edge, [replace(row, ratio=1.25) for row in references])
+                assert qualify(plan, [replace(row, ratio=ratio) for row in references]).verified == expected
         tiny_threshold = report(replace(study, settings=replace(study.settings, threshold=1e-20)), rows, list(study.settings.sessions))["estimates"]
         assert isinstance(tiny_threshold, list)
         for estimate in tiny_threshold:

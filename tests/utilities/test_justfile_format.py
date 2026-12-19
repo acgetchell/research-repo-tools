@@ -22,6 +22,7 @@ def test_justfile_policy_keeps_crlf_out_of_formatter_input(name: str) -> None:
         # so it cannot mask a missing explicit file rule.
         return subprocess.run(
             ["git", "--no-pager", "-c", "core.autocrlf=false", *arguments],
+            timeout=60,
             cwd=root,
             env=git_environment(),
             input=payload,

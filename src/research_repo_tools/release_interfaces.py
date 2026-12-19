@@ -11,7 +11,7 @@ import sys
 import tempfile
 import tomllib
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -19,12 +19,13 @@ from typing import Any, Literal, cast
 from packaging.utils import canonicalize_name
 
 from research_repo_tools._console import console_text, write_stdout
+from research_repo_tools._diagnostics import workflow_diagnostic
 from research_repo_tools._git_checkout import _in_checkout
-from research_repo_tools.process import format_exception_diagnostics
+from research_repo_tools.process import _COMMAND_ERRORS, format_exception_diagnostics
 lazy from research_repo_tools.ci import export_environment
 lazy from research_repo_tools.config import Config
 lazy from research_repo_tools.evidence import _string
-lazy from research_repo_tools.files import _validate_distinct_paths, replace_many
+lazy from research_repo_tools.files import _read_if_present, _validate_distinct_paths, replace_many
 lazy from research_repo_tools.measurement import resolve_revision
 lazy from research_repo_tools.publication import _path
 lazy from research_repo_tools.publication_config import _table
@@ -51,7 +52,7 @@ lazy from research_repo_tools.release_evidence import (
 )
 lazy from research_repo_tools.release_metadata import _resolve_package_kind, read_package_info
 lazy from research_repo_tools.release_receipts import TagPushPolicy
-lazy from research_repo_tools.release_validation import ValidationPolicy, api, parse_release_json, redact_release_diagnostic, select_main_run
+lazy from research_repo_tools.release_validation import ValidationPolicy, api, parse_release_json, select_main_run
 
 __all__ = ["AssetPolicy", "load_asset_policy", "load_evidence_policy", "load_published_event_policy", "load_receipt_policy", "write_release_outputs"]
 
@@ -261,6 +262,11 @@ def _regular(path: Path) -> None:
         raise ValueError(f"release handoff must be a regular file without links: {path}")
 
 
+def _read_output(path: Path) -> bytes | None:
+    _regular(path)
+    return _read_if_present(path)
+
+
 def write_release_outputs(
     destination: Path,
     payload: bytes,
@@ -281,8 +287,7 @@ def write_release_outputs(
     outputs = {destination: payload, **other}
     originals = {}
     for path, data in outputs.items():
-        _regular(path)
-        original = path.read_bytes() if path.exists() else None
+        original = _read_output(path)
         if original is not None and original != data:
             raise ValueError("release handoff already contains different evidence; select a new output path")
         originals[path] = original
@@ -303,10 +308,8 @@ def write_release_outputs(
         originals[github_output] = before
 
     def unchanged() -> None:
-        for path, prior in originals.items():
-            _regular(path)
-            if (path.read_bytes() if path.exists() else None) != prior:
-                raise ValueError("release output changed while preparing handoff")
+        if any(_read_output(path) != prior for path, prior in originals.items()):
+            raise ValueError("release output changed while preparing handoff")
         if verify is not None:
             verify()
 
@@ -1124,7 +1127,7 @@ def _retrieve_receipt(args: argparse.Namespace, settings: Config) -> None:
     original_policy = configuration.read_bytes()
     policy = load_receipt_policy(configuration)
     source = TagSource(f"refs/tags/{args.tag}", args.commit)
-    output = args.output if args.output.is_absolute() else settings.root / args.output
+    output = args.output
     if output.is_symlink() or output.is_junction():
         raise ValueError("receipt output must not be a link or junction")
     if Path(os.path.abspath(output)).is_relative_to(settings.root) or _in_checkout(output, settings.root.resolve()):
@@ -1134,9 +1137,7 @@ def _retrieve_receipt(args: argparse.Namespace, settings: Config) -> None:
     if output.exists() and (not output.is_dir() or {item.name for item in output.iterdir()} not in (set(), names)):
         raise ValueError("receipt output is incomplete or contains unrelated files; retain it and restore the original selection into a new directory")
     paths = {name: output / name for name in names}
-    for path in paths.values():
-        _regular(path)
-    originals = {path: path.read_bytes() if path.exists() else None for path in paths.values()}
+    originals = {path: _read_output(path) for path in paths.values()}
     expected = args.expected.resolve() if args.expected else None
     _validate_distinct_paths((configuration, *paths.values(), *([expected] if expected else [])))
     expected_bytes = expected.read_bytes() if expected else None
@@ -1164,10 +1165,8 @@ def _retrieve_receipt(args: argparse.Namespace, settings: Config) -> None:
     def unchanged() -> None:
         if configuration.read_bytes() != original_policy or (expected and expected.read_bytes() != expected_bytes):
             raise ValueError("receipt assertions changed during retrieval")
-        for path, before in originals.items():
-            _regular(path)
-            if (path.read_bytes() if path.exists() else None) != before:
-                raise ValueError("receipt output changed during retrieval")
+        if any(_read_output(path) != before for path, before in originals.items()):
+            raise ValueError("receipt output changed during retrieval")
 
     replace_many(updates, verify=unchanged)
     print(f"Retrieved original draft {retrieved.target.release_id}; retain {paths['selection.json']} for every retry.")
@@ -1352,31 +1351,23 @@ def run_assets(args: argparse.Namespace, settings: Config) -> None:
 
 
 def run(args: argparse.Namespace, settings: Config) -> int:
-    """Dispatch the requested release operation with sanitized diagnostics on failure."""
-    try:
-        # Every Path-valued option in these commands names a consumer file or
-        # checkout. Keep the parser namespace reusable and apply --root once.
-        args = argparse.Namespace(
-            **{
-                name: settings.path(str(value))
-                if isinstance(value, Path)
-                else [settings.path(str(path)) for path in value]
-                if name == "asset" and isinstance(value, list)
-                else value
-                for name, value in vars(args).items()
-            }
-        )
-        from research_repo_tools.dependency_progress import DependencyProgress, reporting
+    """Apply --root once and preserve recovery diagnostics for direct callers."""
+    from research_repo_tools.dependency_progress import DependencyProgress, reporting
 
-        with reporting(DependencyProgress(mode=getattr(args, "progress", "none")), "release " + args.action):
-            (run_evidence if args.action == "evidence" else run_assets)(args, settings)
-    except Exception as error:
-        diagnostic = redact_release_diagnostic(format_exception_diagnostics(error))
-        if args.action == "evidence" and getattr(args, "format", None) == "summary":
-            diagnostic += (
-                "\nRelease evidence was not accepted. Check the reported paths, exact commit and original trusted handoffs. "
-                "Wait for pending CI; resolve missing/expired artifacts through the complete-run recovery procedure. "
-                "Changed measured inputs require a new acquisition; changed approval selections require explicit review."
-            )
-        raise ValueError(diagnostic) from error
+    if not settings.root.is_absolute():
+        settings = replace(settings, root=settings.root.resolve())
+    options = vars(args).copy()
+    for name, value in options.items():
+        if isinstance(value, Path):
+            options[name] = settings.path(value)
+        elif name == "asset" and isinstance(value, list):
+            options[name] = [settings.path(path) for path in value]
+    with reporting(DependencyProgress(mode=getattr(args, "progress", "none")), "release " + args.action):
+        dispatch = run_evidence if args.action == "evidence" else run_assets
+        try:
+            dispatch(argparse.Namespace(**options), settings)
+        except _COMMAND_ERRORS as error:
+            # Direct callers inspect str(error). Leave groups intact so the
+            # CLI can separate expected failures from unexpected exceptions.
+            raise ValueError(workflow_diagnostic(format_exception_diagnostics(error))) from error
     return 0

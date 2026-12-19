@@ -21,7 +21,7 @@ from research_repo_tools.registry import lookup_version
 from research_repo_tools.release_backup import require_tag_evidence
 from research_repo_tools.release_validation import REPOSITORY, api, redact_release_diagnostic
 
-_ACTIONS = ("record", "notes", "tag", "push")
+_ACTIONS = ("notes", "push", "record", "tag")
 
 
 def _git(root: Path, *args: str) -> str:

@@ -339,10 +339,9 @@ class Config:
     def __post_init__(self) -> None:
         object.__setattr__(self, "papers", MappingProxyType(dict(self.papers)))
 
-    def path(self, value: str) -> Path:
+    def path(self, value: str | Path) -> Path:
         """Interpret relative paths under the consumer root and preserve absolute paths."""
-        path = Path(value)
-        return path if path.is_absolute() else self.root / path
+        return self.root / value
 
     def executable(self, value: str) -> str:
         """Resolve explicit executable paths at the consumer root; keep PATH names."""

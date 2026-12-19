@@ -5,13 +5,13 @@ import subprocess
 import tempfile
 from importlib.metadata import version
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 
 from research_repo_tools.changelog import template
 from research_repo_tools.just_inspect import dry_run, inspect_justfile
 from research_repo_tools.process import ExecutableNotFoundError, resolve_executable
+from tests.doubles import raises, scripted, substitute
 
 
 class TestJustInspection:
@@ -50,8 +50,8 @@ class TestJustInspection:
         dump = subprocess.CompletedProcess([], 0, "{}", "")
         exhausted = RecursionError("native JSON decoder exhausted its stack")
         with (
-            patch("research_repo_tools.just_inspect.run_command", side_effect=[version_probe, dump]),
-            patch("research_repo_tools.just_inspect.json.loads", side_effect=exhausted),
+            substitute("research_repo_tools.just_inspect.run_command", scripted([version_probe, dump])),
+            substitute("research_repo_tools.just_inspect.json.loads", raises(exhausted)),
             pytest.raises(ValueError, match="invalid Just JSON metadata") as failure,
         ):
             inspect_justfile(self.root, justfile=self.file)

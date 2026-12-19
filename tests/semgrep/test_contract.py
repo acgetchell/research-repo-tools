@@ -38,13 +38,11 @@ def consumer(tmp_path: Path, content: str = "# ruleid: shared.rule\nbad()\n") ->
     return (config.parse({"semgrep": {"config": "semgrep.yaml", "fixtures": "tests/semgrep", "namespace": "shared."}}, root=tmp_path), fixture)
 
 
-def test_generated_configuration_retains_rule_semantics_and_rejects_unknown_annotation(tmp_path: Path) -> None:
-    cfg, fixture = consumer(tmp_path)
-    selected = yaml.safe_load(semgrep.build_fixture_config(fixture, cfg.root / "semgrep.yaml"))
-    assert selected["rules"][0]["paths"] == {"exclude": ["tests/**"]}
-    fixture.write_text("# ruleid: unknown\nbad()\n", newline="\n")
-    with pytest.raises(ValueError, match="unknown annotated rules"):
-        semgrep.build_fixture_config(fixture, cfg.root / "semgrep.yaml")
+def test_unknown_annotation_is_rejected_before_scanning(tmp_path: Path) -> None:
+    cfg, _ = consumer(tmp_path, "# ruleid: unknown\nbad()\n")
+    cfg = replace(cfg, semgrep=replace(cfg.semgrep, namespace=""))
+    with pytest.raises(ValueError, match="unknown annotated rules: unknown"):
+        semgrep.check(cfg)
 
 
 def test_shared_rule_selection_rejects_unknown_duplicate_and_local_ids(tmp_path: Path) -> None:

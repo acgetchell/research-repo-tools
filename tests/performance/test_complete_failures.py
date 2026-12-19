@@ -4,7 +4,6 @@ import io
 import json
 import subprocess
 from dataclasses import replace
-from unittest.mock import patch
 
 import pytest
 
@@ -18,6 +17,7 @@ from research_repo_tools.publication import publish_publication
 from research_repo_tools.release_pairs import ReleasePair
 from research_repo_tools.run_reports import load_latest_run
 from research_repo_tools.scanner_output import FindingOutput
+from tests.doubles import Recorder, attribute, expected_call, raises, returns, scripted, substitute
 from tests.fixtures.measurements import fixture, measured
 
 
@@ -64,35 +64,35 @@ def test_unavailable_required_tool_stops_before_gates(tmp_path):
     plan = replace(plan, measurement=replace(plan.measurement, compatible=(*plan.measurement.compatible, "context.cpu")))
     host = HostMetadata("host", "arch", None, None, None, None, (("python", "Python 3.15"),))
     with (
-        patch("research_repo_tools.measurement.resolve_revision", return_value="a" * 40),
-        patch("research_repo_tools.measurement.capture_host", return_value=host),
-        patch("research_repo_tools.common_measurement.run_command_live") as run,
+        substitute("research_repo_tools.measurement.resolve_revision", returns("a" * 40)),
+        substitute("research_repo_tools.measurement.capture_host", returns(host)),
+        substitute("research_repo_tools.common_measurement.run_command_live", Recorder()) as run,
     ):
         with pytest.raises(ValueError, match="unknown before timing"):
             measure_prepared_pair(baseline, current, plan, ReleasePair("v1.1.0", "v1.0.0"))
-        run.assert_not_called()
+        assert not run.calls
 
 
 def test_platform_count_models_without_changing_os_identity(tmp_path):
     cpuinfo = "\n\n".join(f"processor : {i}\nphysical id : {i // 4}\ncore id : {(i // 2) % 2}" for i in range(8))
     assert host_metadata._linux_counts(cpuinfo, "MemTotal: 2048 kB\n") == (4, 2097152)
     assert host_metadata._linux_counts(cpuinfo + "\n\nprocessor : 8", "MemTotal: invalid kB") == (None, None)
-    with patch.object(host_metadata, "_probe", side_effect=["4", "8", "4096"]):
+    with attribute(host_metadata, "_probe", scripted(["4", "8", "4096"])):
         assert host_metadata._hardware_counts("Darwin", tmp_path, {}, 1) == (4, 8, 4096)
     with (
-        patch("research_repo_tools._windows_hardware.counts", return_value=(8, 16, 8192)),
-        patch.object(host_metadata, "_probe", side_effect=AssertionError("Windows counts must not start a shell")),
+        substitute("research_repo_tools._windows_hardware.counts", returns((8, 16, 8192))),
+        attribute(host_metadata, "_probe", raises(AssertionError("Windows counts must not start a shell"))),
     ):
         assert host_metadata._hardware_counts("Windows", tmp_path, {}, 1) == (8, 16, 8192)
 
 
 def test_failed_probes_and_invalid_retained_types_stay_unknown(tmp_path):
     with (
-        patch.object(host_metadata, "run_command", side_effect=subprocess.TimeoutExpired("tool", 1)),
-        patch.object(host_metadata, "cpu_description", return_value="unavailable") as cpu,
+        attribute(host_metadata, "run_command", raises(subprocess.TimeoutExpired("tool", 1))),
+        attribute(host_metadata, "cpu_description", Recorder(returns("unavailable"))) as cpu,
     ):
         host = capture_host(tmp_path, probes=(("slow", ("slow", "--version")),), env={"PATH": "selected-tools"}, timeout=1)
-        cpu.assert_called_once_with(cwd=tmp_path.resolve(), env={"PATH": "selected-tools", "LC_ALL": "C", "LANG": "C"}, timeout=1)
+        assert cpu.calls == [expected_call(cwd=tmp_path.resolve(), env={"PATH": "selected-tools", "LC_ALL": "C", "LANG": "C"}, timeout=1)]
     assert dict(host.tools)["slow"] is None
     assert host.cpu is None
     for key, value in (("physical_cores", True), ("memory_bytes", -1), ("logical_threads", "8"), ("cpu", 1), ("tools", {"rustc": False})):
@@ -105,7 +105,7 @@ def test_failed_probes_and_invalid_retained_types_stay_unknown(tmp_path):
 def test_terminal_output_escapes_controls_and_narrow_encodings(tmp_path):
     buffer = io.BytesIO()
     stream = io.TextIOWrapper(buffer, encoding="ascii", newline="\n")
-    with patch("sys.stdout", stream):
+    with substitute("sys.stdout", stream):
         FindingOutput("Semgrep", "source", tmp_path)(
             {"results": [{"check_id": "rule\x1b[2J", "path": "café\u202e.py", "start": {"line": 2}}]}, "json", tmp_path / "café.json", 0, True
         )

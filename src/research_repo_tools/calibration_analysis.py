@@ -133,11 +133,6 @@ def qualify(study: Study, rows: list[Result]) -> Qualification:
     return Qualification(verified, eligible, failures)
 
 
-def references_verified(study: Study, rows: list[Result]) -> bool:
-    """Return whether every declared family passed the complete reference schedule."""
-    return qualify(study, rows).verified == study.families
-
-
 def _critical_value(confidence: float) -> float:
     """Return the two-sided normal critical value without losing a small tail or central probability."""
     z = -NormalDist().inv_cdf((1 - confidence) / 2)

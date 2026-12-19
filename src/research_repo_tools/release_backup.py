@@ -173,7 +173,7 @@ def accept_native_evidence(
     from research_repo_tools.release_workflow import _NATIVE, _configuration, accept_benchmarks
 
     configured = _configuration(settings).get("native-policy", _NATIVE)
-    if configuration is not None and settings.path(str(configuration)).resolve() != settings.path(configured).resolve():
+    if configuration is not None and settings.path(configuration).resolve() != settings.path(configured).resolve():
         raise ValueError(f"pre-tag evidence requires the configured native policy {configured}; select a custom native-policy in tooling/release-workflow.toml")
 
     original = _native_policy_bytes(settings.root, configured)

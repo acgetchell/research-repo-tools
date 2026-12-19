@@ -10,12 +10,17 @@ import argparse
 import sys
 from collections.abc import Iterable
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
-from xml.etree import ElementTree as ET
+from operator import attrgetter
+from pathlib import Path, PurePath, PurePosixPath
+lazy from xml.etree import ElementTree as ET
 
 from research_repo_tools._diagnostics import CommandParser, workflow_diagnostic
 
 DEFAULT_REPORT = Path("coverage/cobertura.xml")
+
+
+def _relative_path(path: Path, root: PurePath | None) -> Path:
+    return path.relative_to(root) if root is not None and path.is_relative_to(root) else path
 
 
 @dataclass(frozen=True)
@@ -27,68 +32,38 @@ class CoverageEntry:
     covered: int
     path: Path
 
-    def format(self, relative_to: Path | None = None) -> str:
+    def format(self, relative_to: PurePath | None = None) -> str:
         """Render report paths with forward slashes on every platform."""
         display_path = self.relative_path(relative_to)
         return f"{self.coverage:6.2f}%  {display_path.as_posix()}"
 
-    def relative_path(self, relative_to: Path | None) -> Path:
+    def relative_path(self, relative_to: PurePath | None) -> Path:
         """Return a path relative to the requested directory when it contains the entry."""
-        if relative_to is None:
-            return self.path
-        try:
-            return self.path.relative_to(relative_to)
-        except ValueError:
-            return self.path
+        return _relative_path(self.path, relative_to)
 
 
-def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    """
-    Parse command-line options for summarizing Cobertura XML coverage data.
-
-    Returns:
-        argparse.Namespace: Parsed arguments containing the report path,
-            optional path-prefix filter, result limit, and sort order flag.
-    """
-    parser = CommandParser(description="Summarize Cobertura XML coverage report.")
+def add_report_arguments(parser: argparse.ArgumentParser) -> None:
+    """Register the same coverage options on both entry points."""
+    parser.add_argument("--descending", action="store_true", help="Sort by highest coverage first.")
+    parser.add_argument("--limit", type=int, help="Limit output to the first N entries.")
+    parser.add_argument("--prefix", default="", help="Select a relative file or directory. An empty prefix includes all files.")
     parser.add_argument(
         "--report",
         type=Path,
         default=DEFAULT_REPORT,
         help="Path to Cobertura XML report (default: %(default)s).",
     )
-    parser.add_argument(
-        "--prefix",
-        default="",
-        help=("Only include files whose (relative) path starts with this prefix. Use empty string to include all."),
-    )
-    parser.add_argument(
-        "--limit",
-        type=int,
-        default=None,
-        help="Limit output to the N lowest-covered entries.",
-    )
-    parser.add_argument(
-        "--descending",
-        action="store_true",
-        help="Sort in descending order (default: ascending).",
-    )
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse standalone coverage options."""
+    parser = CommandParser(description="Summarize Cobertura XML coverage report.")
+    add_report_arguments(parser)
     return parser.parse_args(argv)
 
 
 def load_report(report_path: Path) -> ET.Element:
-    """
-    Load and parse the Cobertura coverage report from disk.
-
-    Args:
-        report_path (Path): Path to the Cobertura XML coverage report.
-
-    Returns:
-        ET.Element: Parsed XML root describing coverage information.
-
-    Raises:
-        ValueError: If the report is missing, malformed, or not Cobertura XML.
-    """
+    """Load Cobertura XML or raise ValueError with the missing or malformed report's path."""
     if not report_path.is_file():
         raise ValueError(f"Coverage report not found: {report_path}")
 
@@ -101,71 +76,45 @@ def load_report(report_path: Path) -> ET.Element:
     return root
 
 
-def coverage_entries(root: ET.Element) -> Iterable[CoverageEntry]:
-    """
-    Iterate over coverage entries extracted from Cobertura XML data.
+def coverage_entries(root: ET.Element, *, relative_to: PurePath | None = None) -> Iterable[CoverageEntry]:
+    """Yield one entry per coverable file in path order, counting each source line once.
 
-    Args:
-        root (ET.Element): Parsed Cobertura XML root.
-
-    Yields:
-        CoverageEntry: Coverage details for each file with coverable lines.
+    Absolute paths under relative_to merge with their relative spellings.
     """
     # Report paths can come from a case-sensitive checkout on a different host.
-    files: dict[str, dict[int, int]] = {}
-    for class_element in root.findall(".//class"):
-        raw_path = class_element.get("filename")
-        if raw_path in (None, ""):
-            continue
+    files: dict[str, dict[int, bool]] = {}
+    for index, class_element in enumerate(root.iter("class"), start=1):
+        raw_path = class_element.get("filename", "")
+        if not raw_path.strip():
+            raise ValueError(f"Coverage report class {index} needs a nonempty filename")
 
         lines = class_element.findall("./lines/line")
         if not lines:
             continue
 
-        observed = files.setdefault(Path(raw_path.replace("\\", "/")).as_posix(), {})
+        path = _relative_path(Path(raw_path.replace("\\", "/")), relative_to)
+        observed = files.setdefault(path.as_posix(), {})
         for line in lines:
-            hits = _line_hits(line, raw_path)
-            raw_number = line.get("number", "")
-            if not raw_number.isascii() or not raw_number.isdecimal() or int(raw_number) < 1:
-                raise ValueError(f"Coverage report has invalid line number for {raw_path}: {raw_number!r}")
-            number = int(raw_number)
-            observed[number] = max(observed.get(number, 0), hits)
+            number = _count(line, "number", raw_path, minimum=1)
+            hits = _count(line, "hits", f"{raw_path}:{number}", minimum=0)
+            observed[number] = hits > 0 or observed.get(number, False)
     for path, observed in sorted(files.items()):
         coverable = len(observed)
-        covered = sum(hits > 0 for hits in observed.values())
+        covered = sum(observed.values())
         coverage = (covered / coverable) * 100
         yield CoverageEntry(coverage=coverage, coverable=coverable, covered=covered, path=Path(path))
 
 
-def _line_hits(line: ET.Element, raw_path: str) -> int:
-    """Return a Cobertura line hit count or fail with file and line context."""
-    raw_hits = line.get("hits", "0")
-    try:
-        value = int(raw_hits)
-    except ValueError as exc:
-        line_number = line.get("number", "unknown")
-        raise ValueError(f"Coverage report has non-integer hits value for {raw_path}:{line_number}: {raw_hits!r}") from exc
-    if value < 0:
-        raise ValueError(f"Coverage report has negative hits for {raw_path}:{line.get('number', 'unknown')}: {raw_hits!r}")
-    return value
+def _count(line: ET.Element, field: str, location: str, *, minimum: int) -> int:
+    """Require decimal counts without accepting Python signs, whitespace or underscores."""
+    raw = line.get(field, "")
+    if raw.isascii() and raw.isdecimal() and (value := int(raw)) >= minimum:
+        return value
+    raise ValueError(f"Coverage report has invalid line {field} for {location}: {raw!r}")
 
 
-def filter_entries(
-    entries: Iterable[CoverageEntry],
-    prefix: str,
-    relative_to: Path,
-) -> list[CoverageEntry]:
-    """
-    Reduce coverage entries to those matching a path prefix relative to the repo root.
-
-    Args:
-        entries (Iterable[CoverageEntry]): Coverage entries to filter.
-        prefix (str): Path prefix to match against each entry.
-        relative_to (Path): Base directory used to compute relative paths.
-
-    Returns:
-        List[CoverageEntry]: Entries whose relative paths start with the specified prefix.
-    """
+def filter_entries(entries: Iterable[CoverageEntry], prefix: str, relative_to: PurePath | None = None) -> list[CoverageEntry]:
+    """Match whole path components case-sensitively, optionally relative to a repository root."""
     if not prefix:
         return list(entries)
     prefix_path = PurePosixPath(prefix.replace("\\", "/"))
@@ -173,32 +122,26 @@ def filter_entries(
 
 
 def main(argv: list[str] | None = None, *, root: Path | None = None) -> int:
-    """
-    Execute the coverage reporting workflow based on CLI arguments.
+    """Execute the standalone coverage command."""
+    return run_report(parse_args(argv), root=root or Path.cwd())
 
-    This function parses CLI arguments, loads coverage data, filters results,
-    and prints formatted output.
-    """
-    args = parse_args(argv)
+
+def run_report(args: argparse.Namespace, *, root: Path) -> int:
+    """Read, aggregate and filter the entire report before emitting any lines."""
     if args.limit is not None and args.limit < 1:
         raise ValueError("coverage limit must be a positive integer")
-    data = load_report(args.report)
-
-    repo_root = (root or Path.cwd()).resolve()
-    entries = list(coverage_entries(data))
-    filtered = filter_entries(entries, args.prefix, repo_root)
+    data = load_report(root / args.report)
+    filtered = filter_entries(coverage_entries(data, relative_to=root.resolve()), args.prefix)
 
     if not filtered:
         prefix_message = f" with prefix '{args.prefix}'" if args.prefix else ""
         print(f"No coverable files found{prefix_message}.")
         return 0
 
-    sorted_entries = sorted(filtered, key=lambda item: (-item.coverage if args.descending else item.coverage, item.path.as_posix()))
-    if args.limit is not None:
-        sorted_entries = sorted_entries[: args.limit]
-
-    for entry in sorted_entries:
-        print(entry.format(relative_to=repo_root))
+    # The stable sort preserves path order for ties in either direction.
+    filtered.sort(key=attrgetter("coverage"), reverse=args.descending)
+    for entry in filtered[: args.limit]:
+        print(entry.format())
     return 0
 
 

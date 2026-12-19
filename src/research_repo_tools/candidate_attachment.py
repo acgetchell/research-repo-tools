@@ -99,7 +99,7 @@ def verify_candidate_attachment(
 
     def confirm() -> None:
         release = revalidate_release_target(root, target, checkout=checkout, dependencies=dependencies, allow_published=policy.series_history is not None)
-        if (name, identifier, size, digest) not in release.assets or dict(release.asset_states).get(identifier) != "uploaded":
+        if (name, identifier, size, digest) not in release.uploaded_assets:
             raise ValueError("attached asset identity changed since verification")
 
     confirm()

@@ -7,7 +7,6 @@ import subprocess
 import tempfile
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
 from urllib.parse import quote, unquote
 
 import pytest
@@ -15,6 +14,7 @@ import pytest
 from research_repo_tools import config, security, semgrep, semgrep_scan, semgrep_tool
 from research_repo_tools.cli import main
 from research_repo_tools.selection import argument_batches
+from tests.doubles import Recorder, attribute, expected_call, raises, returns, substitute
 from tests.fixtures import snapshot
 
 
@@ -46,7 +46,7 @@ class TestScanConsumer:
         assert streams.out == "" and "must not contain the consumer root or a configuration input" in streams.err
         assert str(policy) in streams.err
         assert snapshot(self.root) == before
-        self.inventory.assert_not_called()
+        assert not self.inventory.calls
         assert self.calls == []
 
     def test_count_expectations_are_validated_and_snapshotted_for_direct_callers(self, subtests):
@@ -76,8 +76,8 @@ class TestScanConsumer:
 
             with (
                 subtests.test(original=original),
-                patch.object(semgrep_scan, "_scan", return_value=0, side_effect=original),
-                patch.object(semgrep_scan, "replace_many", side_effect=write),
+                attribute(semgrep_scan, "_scan", returns(0) if original is None else raises(original)),
+                attribute(semgrep_scan, "replace_many", write),
                 pytest.raises(OSError if original is None else BaseExceptionGroup) as caught,
             ):
                 semgrep_scan.scan(self.settings, include=("*.rs",), output="reports")
@@ -106,7 +106,7 @@ class TestScanConsumer:
         ):
             with (
                 subtests.test(payload=payload),
-                patch("research_repo_tools.semgrep.run_safe_command", return_value=subprocess.CompletedProcess([], 0, payload, "")),
+                substitute("research_repo_tools.semgrep.run_safe_command", returns(subprocess.CompletedProcess([], 0, payload, ""))),
             ):
                 out, err = io.StringIO(), io.StringIO()
                 with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -144,10 +144,10 @@ class TestScanConsumer:
         self.calls = []
         self.behavior = "findings"
         self.invocation_index = 0
-        self.inventory = resources.enter_context(patch.object(semgrep_scan, "security_inventory", return_value=self.names))
+        self.inventory = resources.enter_context(attribute(semgrep_scan, "security_inventory", Recorder(returns(self.names))))
         scanner = semgrep_tool.VerifiedScanner(self.root / "semgrep", "1.189.0")
-        resources.enter_context(patch.object(semgrep_tool, "verify", return_value=scanner))
-        resources.enter_context(patch.object(security, "run_command_bytes", side_effect=self.native))
+        resources.enter_context(attribute(semgrep_tool, "verify", returns(scanner)))
+        resources.enter_context(attribute(security, "run_command_bytes", self.native))
 
     def native(self, binary, args, **kwargs):
         self.calls.append(args)
@@ -239,7 +239,7 @@ class TestScanConsumer:
         assert semgrep_scan.scan(self.settings, include=("*.rs", "*.py"), exclude=("tests/semgrep/**",)) == 1
         assert len(self.calls) == 2
         assert all("--enable-nosem" in args and "--disable-nosem" not in args for args in self.calls)
-        self.inventory.assert_called_once_with(self.root, include=("*.rs", "*.py"), exclude=("tests/semgrep/**",))
+        assert self.inventory.calls == [expected_call(self.root, include=("*.rs", "*.py"), exclude=("tests/semgrep/**",))]
         output = self.root / "target/security/semgrep"
         assert {path.name for path in output.iterdir()} == {"semgrep.json", "semgrep.sarif"}
         sarif = json.loads((output / "semgrep.sarif").read_bytes())
@@ -257,7 +257,7 @@ class TestScanConsumer:
     def test_cli_and_api_use_the_same_policy_and_numbered_layout_replaces_aggregate_files(self):
         self.behavior = "clean"
         semgrep_scan.scan(self.settings, include=("*.rs",))
-        with patch("research_repo_tools.cli.config.load", return_value=self.settings):
+        with substitute("research_repo_tools.cli.config.load", returns(self.settings)):
             assert main(["semgrep", "scan", "--include", "*.rs", "--report-layout", "numbered", "--no-inline-suppressions"]) == 0
         output = self.root / "target/security/semgrep"
         assert {path.name for path in output.iterdir()} == {"0.json", "0.sarif", "1.json", "1.sarif"}
@@ -273,7 +273,7 @@ class TestScanConsumer:
         (self.root / "rules.yml").write_bytes(
             b"rules:\n  - id: project.rule\n    pattern: bad()\n    message: example\n    languages: [rust]\n    severity: ERROR\n"
         )
-        self.inventory.return_value = ("docs/guide café.md",)
+        self.inventory.action = returns(("docs/guide café.md",))
         self.behavior = "documentation"
 
         assert semgrep_scan.scan(self.settings, include=("*.md",), rust_docs=True, batch_size=1) == 1
@@ -342,7 +342,7 @@ class TestScanConsumer:
         assert semgrep_scan.scan(self.settings, include=("*.rs",), failure_reports="retain") == 1
         current = semgrep_scan.require_current_reports(output)
         assert len(current) == 2
-        with patch("research_repo_tools.cli.config.load", return_value=self.settings):
+        with substitute("research_repo_tools.cli.config.load", returns(self.settings)):
             assert main(["semgrep", "check-reports", "--output", str(output)]) == 0
         current[0].write_bytes(b"changed bytes")
         with pytest.raises(ValueError, match="digest differs"):
@@ -373,7 +373,7 @@ class TestScanConsumer:
         self.behavior = "clean"
         semgrep_scan.scan(self.settings, include=("*.rs",))
         previous = {path: path.read_bytes() for path in semgrep_scan.require_current_reports(output)}
-        with patch.object(semgrep_tool, "verify", side_effect=RuntimeError("verification failed")):
+        with attribute(semgrep_tool, "verify", raises(RuntimeError("verification failed"))):
             with pytest.raises(RuntimeError, match="verification failed"):
                 semgrep_scan.scan(self.settings, include=("*.rs",), failure_reports="retain")
         assert {path: path.read_bytes() for path in output.iterdir()} == previous
@@ -453,8 +453,9 @@ class TestScanConsumer:
         source = self.root / "café/one.rs"
         source.parent.mkdir()
         source.write_bytes(b"original\r\n\xff")
-        self.inventory.return_value = (*self.names, "café/one.rs")
-        originals = {(self.root / name): (self.root / name).read_bytes() for name in self.inventory.return_value}
+        selected = (*self.names, "café/one.rs")
+        self.inventory.action = returns(selected)
+        originals = {(self.root / name): (self.root / name).read_bytes() for name in selected}
         for output in ("SRC", "src/ONE.rs", "cafe\u0301"):
             with subtests.test(output=output), pytest.raises(ValueError, match="contain selected inputs"):
                 semgrep_scan.scan(self.settings, include=("*.rs",), output=output)

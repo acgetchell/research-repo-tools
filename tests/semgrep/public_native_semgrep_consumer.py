@@ -13,13 +13,13 @@ from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
-from unittest.mock import patch
 from urllib.parse import unquote
 
 import pytest
 
 from research_repo_tools import cli, config, security, semgrep_scan, semgrep_tool
 from research_repo_tools.process import run_command_bytes
+from tests.doubles import Recorder, attribute, returns, temporary_mapping
 
 
 class TestNativeSemgrepConsumer:
@@ -42,7 +42,7 @@ class TestNativeSemgrepConsumer:
         from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
         from semgrep.telemetry import Telemetry
 
-        with patch.dict(os.environ, {"OTEL_SDK_DISABLED": "false"}):
+        with temporary_mapping(os.environ, {"OTEL_SDK_DISABLED": "false"}):
             telemetry = Telemetry()
             telemetry.configure(False, None, attributes={"rrt.test": "span-export"})
             assert telemetry.resource is not None
@@ -77,7 +77,7 @@ class TestNativeSemgrepConsumer:
         self.write(".python-version", "0.0.0\n")
         source = self.write("example.py", 'print("native")\n')
         settings = self.settings([{"id": "python.print", "languages": ["python"], "pattern": "print(...)", "message": "print", "severity": "WARNING"}])
-        with patch.dict(
+        with temporary_mapping(
             os.environ,
             {
                 "PATH": str(ambient) + os.pathsep + os.environ.get("PATH", ""),
@@ -97,12 +97,12 @@ class TestNativeSemgrepConsumer:
             # Windows. Offline native execution proves warm-cache reuse without
             # depending on the cache's internal environment identity.
             with (
-                patch.object(semgrep_scan, "security_inventory", return_value=("example.py",)),
-                patch.object(security, "run_command_bytes", wraps=security.run_command_bytes) as native,
+                attribute(semgrep_scan, "security_inventory", returns(("example.py",))),
+                attribute(security, "run_command_bytes", Recorder(security.run_command_bytes)) as native,
             ):
                 assert semgrep_scan.scan(settings, include=("*.py",)) == 1
-            native.assert_called_once()
-            assert [key for key in native.call_args.kwargs["env"] if key.upper().startswith("COVERAGE_")] == []
+            assert len(native.calls) == 1
+            assert [key for key in native.calls[-1].kwargs["env"] if key.upper().startswith("COVERAGE_")] == []
             assert os.environ["COVERAGE_PROCESS_CONFIG"] == "scanner must not deserialize caller instrumentation"
         report = json.loads((self.root / "target/security/semgrep/semgrep.json").read_bytes())
         assert [(item["check_id"], Path(item["path"]), item["start"]["line"]) for item in report["results"]] == [("python.print", source, 1)]
@@ -183,7 +183,7 @@ class TestNativeSemgrepConsumer:
             self.write(path, workflow + "jobs:\n  example:\n    steps:\n      - name: Sync\n        run: uv sync\n")
         args = ["--root", str(self.root), "--config", str(policy), "semgrep"]
         assert cli.main([*args, "check-fixtures", "--rust-docs"]) == 0
-        with patch.object(semgrep_scan, "security_inventory", return_value=paths):
+        with attribute(semgrep_scan, "security_inventory", returns(paths)):
             assert cli.main([*args, "scan", "--include", "**"]) == 1
         report = json.loads((self.root / "target/security/semgrep/semgrep.json").read_bytes())
         assert sorted((Path(item["path"]).relative_to(self.root).as_posix(), item["check_id"]) for item in report["results"]) == [
@@ -263,7 +263,7 @@ class TestNativeSemgrepConsumer:
             self.write("docs/archive/sketch.md", "PROSE_BAD\n```rust\nnot valid Rust ...\n"),
         ]
         original = {path: path.read_bytes() for path in sources}
-        with patch.object(semgrep_scan, "security_inventory", return_value=tuple(path.relative_to(self.root).as_posix() for path in sources)):
+        with attribute(semgrep_scan, "security_inventory", returns(tuple(path.relative_to(self.root).as_posix() for path in sources))):
             assert semgrep_scan.scan(settings, include=("*.rs", "*.md"), rust_docs=True, batch_size=1) == 1
         output = self.root / "target/security/semgrep"
         semgrep_scan.require_current_reports(output)
@@ -345,7 +345,7 @@ class TestNativeSemgrepConsumer:
         settings = self.settings(rules)
         source = self.write("src/lib.rs", 'fn main() {}\n/// ```rust\n/// println!("allowed");\n/// ```\n/// ```rust\n/// fn later() {}\n/// ```\n')
         output = self.root / "target/security/semgrep"
-        with patch.object(semgrep_scan, "security_inventory", return_value=("src/lib.rs",)):
+        with attribute(semgrep_scan, "security_inventory", returns(("src/lib.rs",))):
             assert semgrep_scan.scan(settings, include=("*.rs",), rust_docs=True, failure_reports="retain") == 0
             previous = {path: path.read_bytes() for path in semgrep_scan.require_current_reports(output)}
             source.write_bytes(source.read_bytes().replace(b"fn later() {}", b"fn later( {"))
@@ -393,7 +393,7 @@ class TestNativeSemgrepConsumer:
         self.write("fixtures/print.py", '# ruleid: python.print\nprint("fixture")\n')
         source = self.write("production.py", 'print("production")\n')
         assert semgrep.check(settings) == 0
-        with patch.object(semgrep_scan, "security_inventory", return_value=("production.py",)):
+        with attribute(semgrep_scan, "security_inventory", returns(("production.py",))):
             assert semgrep_scan.scan(settings, include=("*.py",)) == 1
         report = json.loads((self.root / "target/security/semgrep/semgrep.json").read_bytes())
         assert [(item["check_id"], Path(item["path"])) for item in report["results"]] == [("python.print", source)]
@@ -461,11 +461,11 @@ class TestNativeSemgrepConsumer:
         # Only Git discovery is supplied by the fixture. The scanner, rule
         # filters, extraction, batching, reports and publication are real.
         with (
-            patch.object(semgrep_scan, "security_inventory", return_value=tuple(path.relative_to(self.root).as_posix() for path in paths)),
-            patch.object(security, "run_command_bytes", wraps=security.run_command_bytes) as native,
+            attribute(semgrep_scan, "security_inventory", returns(tuple(path.relative_to(self.root).as_posix() for path in paths))),
+            attribute(security, "run_command_bytes", Recorder(security.run_command_bytes)) as native,
         ):
             assert semgrep_scan.scan(settings, include=("*.rs", "*.md"), rust_docs=True) == 1
-        for call in native.call_args_list:
+        for call in native.calls:
             if call.kwargs["cwd"] != self.root:
                 assert not call.kwargs["cwd"].exists()
         output = self.root / "target/security/semgrep"
@@ -532,7 +532,7 @@ class TestNativeSemgrepConsumer:
                 }
             ]
         )
-        with patch.object(semgrep_scan, "security_inventory", return_value=("docs/guide.md",)):
+        with attribute(semgrep_scan, "security_inventory", returns(("docs/guide.md",))):
             assert semgrep_scan.scan(settings, include=("*.md",), rust_docs=True) == 1
         report = json.loads((self.root / "target/security/semgrep/semgrep.json").read_bytes())
         assert [(item["check_id"], Path(item["path"]), item["start"]["line"]) for item in report["results"]] == [("prose.bad", source, 1)]
@@ -546,7 +546,7 @@ class TestNativeSemgrepConsumer:
         )
         source = self.write("docs/guide.md", 'before\v\f\x1c\x1d\x1e\x85\u2028\u2029\rafter\r\n```rust\r\nprintln!("example");\r\n```\r\n')
         original = source.read_bytes()
-        with patch.object(semgrep_scan, "security_inventory", return_value=("docs/guide.md",)):
+        with attribute(semgrep_scan, "security_inventory", returns(("docs/guide.md",))):
             assert semgrep_scan.scan(settings, include=("*.md",), rust_docs=True) == 1
         output = self.root / "target/security/semgrep"
         data = json.loads((output / "semgrep.json").read_bytes())
@@ -565,7 +565,7 @@ class TestNativeSemgrepConsumer:
         settings = self.settings(rules)
         source = self.write("src/lib.rs", '//! café\r\n//! ```rust\r\n//! # println!("one"); println!("two");\r\n//! ```\r\n')
         original = source.read_bytes()
-        with patch.object(semgrep_scan, "security_inventory", return_value=("src/lib.rs",)):
+        with attribute(semgrep_scan, "security_inventory", returns(("src/lib.rs",))):
             assert semgrep_scan.scan(settings, include=("*.rs",), rust_docs=True) == 1
         output = self.root / "target/security/semgrep"
         data = json.loads((output / "semgrep.json").read_bytes())
@@ -598,7 +598,7 @@ class TestNativeSemgrepConsumer:
         original = source.read_bytes()
         stale = self.write("target/security/semgrep/old.sarif", "stale")
         error = io.StringIO()
-        with patch.object(semgrep_scan, "security_inventory", return_value=("docs/guide.md",)), contextlib.redirect_stderr(error):
+        with attribute(semgrep_scan, "security_inventory", returns(("docs/guide.md",))), contextlib.redirect_stderr(error):
             assert semgrep_scan.scan(settings, include=("*.md",), rust_docs=True) == 1
         assert "missing: 'docs/guide.md (Rust block 1, lines 2-2)'" in error.getvalue()
         assert "research-semgrep-scan-" not in error.getvalue()
@@ -615,7 +615,7 @@ class TestNativeSemgrepConsumer:
         )
         source = self.write("src/lib.rs", '//! Example\r\n//! ```rust\r\n//! println!("example");\r\n//! ```\r\n')
         original = source.read_bytes()
-        with patch.object(semgrep_scan, "security_inventory", return_value=("src/lib.rs",)):
+        with attribute(semgrep_scan, "security_inventory", returns(("src/lib.rs",))):
             assert semgrep_scan.scan(settings, include=("*.rs",), rust_docs=True) == 1
         output = self.root / "target/security/semgrep"
         data = json.loads((output / "semgrep.json").read_bytes())

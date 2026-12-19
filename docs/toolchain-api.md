@@ -84,7 +84,9 @@ Opting in to `inherit-rust-msrv` includes the root Cargo manifest in the same pr
 Planning resolves and installs a private candidate before returning.
 Construction snapshots collection inputs and requires every replacement to have
 an original byte or absence snapshot. Replacements and source inventories use
-distinct portable paths; a selected notebook group must also be synchronized.
+distinct portable paths. Case and Unicode aliases and file/directory overlaps
+are rejected when the plan is constructed. A selected notebook group must also
+be synchronized.
 Copying a plan with `dataclasses.replace` enforces the same invariants.
 Adoption can
 run without either inheritance setting. It reconciles application metadata for

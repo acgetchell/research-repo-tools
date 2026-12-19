@@ -15,7 +15,6 @@ from importlib.machinery import EXTENSION_SUFFIXES
 from pathlib import Path
 from types import SimpleNamespace
 from typing import get_args, get_type_hints
-from unittest.mock import patch
 
 import pytest
 
@@ -23,7 +22,8 @@ from research_repo_tools import cli, runtime_policy, runtime_policy_build
 from research_repo_tools.evidence import deterministic_json, sha256
 from research_repo_tools.runtime_policy import RuntimePolicy, parse_runtime_policy, runtime_requirements, verify_runtime
 from research_repo_tools.runtime_policy_build import install_runtime, record_runtime_policy, resolve_runtime
-from tests.fixtures import directory_alias
+from tests.doubles import Recorder, attribute, expected_call, raises, returns, temporary_mapping
+from tests.fixtures import directory_alias, snapshot
 
 
 class Registry:
@@ -58,8 +58,8 @@ class TestRuntimePolicy:
         (self.project / "uv.lock").write_bytes(self.lock.encode())
         # The inert provider fixture uses synthetic registry artifacts. Native uv
         # resolution/freshness is a separate boundary; assert its invocation.
-        self.lock_check = resources.enter_context(patch.object(runtime_policy_build, "_check_lock"))
-        resources.enter_context(patch.dict(os.environ, {k: v for k, v in os.environ.items() if not k.upper().startswith("UV_")}, clear=True))
+        self.lock_check = resources.enter_context(attribute(runtime_policy_build, "_check_lock", Recorder()))
+        resources.enter_context(temporary_mapping(os.environ, {k: v for k, v in os.environ.items() if not k.upper().startswith("UV_")}, clear=True))
         self.bundle = self.base / "approved bundle"
 
     def install(self, name: str, version: str, *, requires: str | None = None, tag: str = "py3-none-any") -> None:
@@ -109,20 +109,20 @@ class TestRuntimePolicy:
     def test_recording_rejects_project_alias_before_acquisition_or_writes(self) -> None:
         root = self.project.resolve()
         alias = root.with_name(root.name.upper())
-        before = {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()}
+        before = snapshot(root)
         with (
             directory_alias(root, alias),
-            patch.object(self.provider, "read", side_effect=AssertionError("unexpected acquisition")),
+            attribute(self.provider, "read", raises(AssertionError("unexpected acquisition"))),
             pytest.raises(ValueError, match="outside the runtime project"),
         ):
             record_runtime_policy(root, alias / "bundle", provider=self.provider)
-        self.lock_check.assert_not_called()
+        assert not self.lock_check.calls
         assert not (alias / "bundle").exists()
-        assert {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
+        assert snapshot(root) == before
 
     def test_record_and_checkout_free_verification_preserve_exact_bytes(self) -> None:
         policy = self.record()
-        self.lock_check.assert_called_once_with(self.project.resolve())
+        assert self.lock_check.calls == [expected_call(self.project.resolve())]
         assert verify_runtime(policy, environment=self.environment, artifacts=self.bundle) == ("application", "dependency")
         assert (self.bundle / "requirements.txt").read_bytes() == runtime_requirements(policy)
         assert b"dependency==2.0 --hash=sha256:" in runtime_requirements(policy)
@@ -131,7 +131,7 @@ class TestRuntimePolicy:
         # lock, online resolver, consumer interpreter or local signing key.
         for filename in ("uv.lock", "pyproject.toml", "dependency-sources.toml"):
             (self.project / filename).unlink()
-        with patch.object(self.provider, "read", side_effect=AssertionError("unexpected network")):
+        with attribute(self.provider, "read", raises(AssertionError("unexpected network"))):
             assert len(verify_runtime(policy, environment=self.environment, artifacts=self.bundle)) == 2
 
     def test_requirements_export_preserves_the_wheels_named_by_its_policy(self) -> None:
@@ -269,10 +269,10 @@ class TestRuntimePolicy:
         metadata = self.site / "application-1.0.dist-info/METADATA"
         with metadata.open("wb") as stream:
             stream.truncate(runtime_policy.MAX_POLICY_BYTES + 1)
-        with patch.object(runtime_policy, "distribution_inventory") as discover:
+        with attribute(runtime_policy, "distribution_inventory", Recorder()) as discover:
             with pytest.raises(ValueError, match="metadata.*byte limit"):
                 verify_runtime(policy, environment=self.environment, artifacts=self.bundle)
-        discover.assert_not_called()
+        assert not discover.calls
 
     def test_extra_names_use_packaging_normalization(self) -> None:
         metadata = {
@@ -297,8 +297,8 @@ class TestRuntimePolicy:
         executing.path = [sysconfig.get_path("stdlib"), str(self.site)]
         if dynamic := sysconfig.get_config_var("DESTSHARED"):
             executing.path.append(dynamic)
-        resources.enter_context(patch.object(runtime_policy, "sys", executing))
-        resources.enter_context(patch.object(runtime_policy, "__file__", str(self.site / "checker.py")))
+        resources.enter_context(attribute(runtime_policy, "sys", executing))
+        resources.enter_context(attribute(runtime_policy, "__file__", str(self.site / "checker.py")))
         return executing
 
     def test_executing_runtime_accepts_native_paths_but_rejects_unverified_stdlib_children(self, resources) -> None:
@@ -338,15 +338,15 @@ class TestRuntimePolicy:
         checkout = self.base / "observed checkout"
         checkout.mkdir()
         settings = load(root=checkout)
-        with patch.object(release_runtime, "_prepare", return_value=(dict(os.environ), self.base / "gh")) as prepare:
+        with attribute(release_runtime, "_prepare", Recorder(returns((dict(os.environ), self.base / "gh")))) as prepare:
             with release_runtime.isolated_release_runtime(settings, policy=policy, artifacts=self.bundle):
-                assert prepare.call_count == 1
+                assert len(prepare.calls) == 1
             (self.site / "dependency.py").write_bytes(b"changed")
-            prepare.reset_mock()
+            prepare.calls.clear()
             with pytest.raises(ValueError, match="bytes differ"):
                 with release_runtime.isolated_release_runtime(settings, policy=policy, artifacts=self.bundle):
                     pytest.fail("writer must not execute with changed runtime bytes")
-            prepare.assert_not_called()
+            assert not prepare.calls
 
     def test_recording_rejects_changes_between_initial_parse_and_graph_capture(self) -> None:
         original = runtime_policy_build.inspect_project
@@ -356,10 +356,10 @@ class TestRuntimePolicy:
             path.write_bytes(path.read_bytes().replace(b"application==1.0", b"application>=1.0"))
             return original(*args, **kwargs)
 
-        with patch.object(runtime_policy_build, "inspect_project", side_effect=change_before_capture):
+        with attribute(runtime_policy_build, "inspect_project", change_before_capture):
             with pytest.raises(ValueError, match="inputs changed"):
                 self.record()
-        self.lock_check.assert_not_called()
+        assert not self.lock_check.calls
         assert not self.bundle.exists()
 
     def test_cli_isolation_and_handler_observe_the_same_rooted_checkout(self, resources, subtests) -> None:
@@ -398,15 +398,15 @@ class TestRuntimePolicy:
                         arguments += ["--checkout", selection]
                     with (
                         contextlib.chdir(self.project),
-                        patch.object(release_runtime, "_prepare", return_value=(dict(os.environ), self.base / "gh")) as prepare,
-                        patch.object(release_interfaces, "run_assets") as handler,
+                        attribute(release_runtime, "_prepare", Recorder(returns((dict(os.environ), self.base / "gh")))) as prepare,
+                        attribute(release_interfaces, "run_assets", Recorder()) as handler,
                         contextlib.redirect_stderr(io.StringIO()) as error,
                     ):
                         assert cli.main(arguments) == 0, error.getvalue()
-                    assert prepare.call_count == 1
-                    assert handler.call_count == 1
-                    settings, isolated_checkout = prepare.call_args.args
-                    args, handler_settings = handler.call_args.args
+                    assert len(prepare.calls) == 1
+                    assert len(handler.calls) == 1
+                    settings, isolated_checkout = prepare.calls[-1].args
+                    args, handler_settings = handler.calls[-1].args
                     assert settings.root == checkout
                     assert settings is handler_settings
                     assert isolated_checkout == checkout
@@ -440,7 +440,7 @@ class TestRuntimePolicy:
                 (self.bundle / "runtime.json").write_bytes(b"another writer's selection")
             return original(url)
 
-        with patch.object(self.provider, "read", side_effect=create_destination):
+        with attribute(self.provider, "read", create_destination):
             with pytest.raises(ValueError, match="new bundle directory"):
                 self.record()
         assert {path.name for path in self.bundle.iterdir()} == {"runtime.json"}
@@ -472,8 +472,8 @@ class TestRuntimePolicy:
             assert cwd != directory
             (directory / "uv.lock").write_bytes(self.lock.encode())
 
-        with patch.dict(os.environ, {"GH_TOKEN": "sensitive", "UV_INDEX": "untrusted", "PYTHONPATH": "untrusted"}):
-            with patch.object(runtime_policy_build, "run_command", side_effect=resolve), patch.object(runtime_policy_build, "inspect_project"):
+        with temporary_mapping(os.environ, {"GH_TOKEN": "sensitive", "UV_INDEX": "untrusted", "PYTHONPATH": "untrusted"}):
+            with attribute(runtime_policy_build, "run_command", resolve), attribute(runtime_policy_build, "inspect_project", returns(None)):
                 result = resolve_runtime(directory, requirements)
         assert result == directory.resolve() / "uv.lock"
         manifest = tomllib.loads((directory / "pyproject.toml").read_text(encoding="utf-8"))
@@ -496,12 +496,12 @@ class TestRuntimePolicy:
         # Exercise real uv workspace discovery without a registry dependency.
         # Provenance for active package graphs is covered by the other fixtures;
         # this inactive requirement makes this command-boundary test offline.
-        with patch.object(runtime_policy_build, "inspect_project") as inspect:
+        with attribute(runtime_policy_build, "inspect_project", Recorder()) as inspect:
             result = resolve_runtime(directory, ('application==1.0; python_version < "1"',))
         assert (parent / "uv.lock").read_bytes() == original
         assert result == directory.resolve() / "uv.lock"
         assert result.is_file()
-        inspect.assert_called_once_with(directory.resolve(), runtime_policy_build.DependencyProject("python"))
+        assert inspect.calls == [expected_call(directory.resolve(), runtime_policy_build.DependencyProject("python"))]
 
     def test_changed_registry_wheel_and_concurrent_inputs_publish_nothing(self) -> None:
         url = next(url for url in self.provider.responses if url.endswith(".whl"))
@@ -518,7 +518,7 @@ class TestRuntimePolicy:
                     stream.write(b"\n# changed\n")
             return original_read(url)
 
-        with patch.object(self.provider, "read", side_effect=change_inputs), pytest.raises(ValueError, match="inputs changed"):
+        with attribute(self.provider, "read", change_inputs), pytest.raises(ValueError, match="inputs changed"):
             self.record()
         assert not (self.bundle / "runtime.json").exists()
 
@@ -549,7 +549,7 @@ class TestRuntimePolicy:
 
     def test_resolver_rejects_existing_directories_and_direct_requirements_before_effects(self, subtests) -> None:
         for directory, requirements in ((self.project, ("application==1",)), (self.base / "new", ("application @ https://example.com/a.whl",))):
-            with subtests.test(requirements=requirements), patch.object(runtime_policy_build, "run_command") as run, pytest.raises(ValueError):
+            with subtests.test(requirements=requirements), attribute(runtime_policy_build, "run_command", Recorder()) as run, pytest.raises(ValueError):
                 resolve_runtime(directory, requirements)
-            run.assert_not_called()
+            assert not run.calls
         assert not (self.base / "new").exists()

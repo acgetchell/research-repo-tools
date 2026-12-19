@@ -7,7 +7,6 @@ import tempfile
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 
@@ -19,6 +18,7 @@ from research_repo_tools.criterion_inventory import CriterionInventory, serializ
 from research_repo_tools.criterion_suites import SuiteRun, assemble_saved_suites, pack_saved_suite
 from research_repo_tools.evidence import Provenance, deterministic_json
 from research_repo_tools.host_metadata import HostMetadata, serialize_host
+from tests.doubles import raises, returns, substitute
 
 IDS = ("flat café", "group / size 2")
 REVISION = "a" * 40
@@ -103,7 +103,7 @@ class TestSuiteConsumer:
             assembled = []
             for attempt, clock in enumerate((100, 200)):
                 archives = []
-                with patch("gzip.time.time", return_value=clock):
+                with substitute("gzip.time.time", returns(clock)):
                     for suite in ("left", "right"):
                         output = f"{suite}-{attempt}.tar.gz"
                         pack_saved_suite(root, "saved.toml", suite, output, run=RUN, criterion_dir=suite)
@@ -126,7 +126,7 @@ class TestSuiteConsumer:
         with tempfile.TemporaryDirectory(prefix="suites café ") as temporary:
             root = Path(temporary)
             prepare(root)
-            with patch("research_repo_tools.host_metadata.capture_host", side_effect=AssertionError("must retain original hosts")):
+            with substitute("research_repo_tools.host_metadata.capture_host", raises(AssertionError("must retain original hosts"))):
                 archives = package(root)
                 result = assemble(root, tuple(reversed(archives)))
             assert result.policy.expected == IDS

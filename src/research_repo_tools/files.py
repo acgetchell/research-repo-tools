@@ -11,7 +11,7 @@ import stat
 import tempfile
 import unicodedata
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Never
@@ -24,6 +24,92 @@ __all__ = ["RecoveryError", "publish_directory", "replace_many"]
 def portable_spelling(name: str) -> str:
     """Compare path spellings across case- and normalization-insensitive filesystems."""
     return unicodedata.normalize("NFC", name).casefold()
+
+
+def _entry_stat(path: Path) -> os.stat_result | None:
+    """Return entry metadata, reserving None for a confirmed missing path."""
+    try:
+        return path.stat(follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+
+
+def _read_if_present(path: Path) -> bytes | None:
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def _confirmed_absent(path: Path) -> bool:
+    """An interrupted rename or unlink may have completed. Require proof before discarding recovery state."""
+    try:
+        return _entry_stat(path) is None
+    except OSError:
+        return False
+
+
+def _walk_error(error: OSError) -> Never:
+    """Propagate traversal failures so callers cannot accept partial inventories."""
+    raise error
+
+
+def _directory_link(path: Path) -> bool:
+    """Identify links that could hide a subtree without masking permission errors."""
+    if path.is_junction():
+        return True
+    if not path.is_symlink():
+        return False
+    try:
+        return stat.S_ISDIR(path.stat().st_mode)
+    except FileNotFoundError:
+        return False
+
+
+def _glob_paths(root: Path, pattern: str, *, case_sensitive: bool = os.name != "nt") -> Iterable[Path]:
+    """Expand a validated relative pattern without suppressing directory read errors."""
+    pending = [(root, pattern)]
+    while pending:
+        directory, remaining = pending.pop()
+        component, _, tail = remaining.partition("/")
+        if component == "**":
+            # From here every subtree is in scope. Walk once even for multiple ** components.
+            if not tail:
+                yield directory
+            for parent, directories, files in directory.walk(on_error=_walk_error):
+                for name in (*directories, *files):
+                    child = parent / name
+                    if child.relative_to(directory).full_match(remaining, case_sensitive=case_sensitive):
+                        yield child
+                directories[:] = [name for name in directories if not (parent / name).is_junction()]
+            continue
+        # Only inspect subdirectories selected by the nonrecursive prefix.
+        for child in directory.iterdir():
+            if not Path(child.name).full_match(component, case_sensitive=case_sensitive):
+                continue
+            if not tail:
+                yield child
+            elif _directory_link(child):
+                raise ValueError(f"input path must not contain a symlink or junction: {child}")
+            elif stat.S_ISDIR(child.lstat().st_mode):
+                pending.append((child, tail))
+
+
+def _markdown_files(directory: Path) -> list[Path]:
+    """An absent archive is empty. A directory we cannot read is an error."""
+    try:
+        return sorted(path for path in directory.iterdir() if path.match("*.md"))
+    except FileNotFoundError:
+        return []
+
+
+def require_distinct_paths(paths: Sequence[str], context: str) -> None:
+    """Reject aliases and file/directory overlaps among normalized relative POSIX names without filesystem access."""
+    keys = {tuple(portable_spelling(part) for part in path.split("/")) for path in paths}
+    if len(keys) != len(paths):
+        raise ValueError(f"{context} must not contain duplicate paths (including case/Unicode aliases)")
+    if any(key[:end] in keys for key in keys for end in range(1, len(key))):
+        raise ValueError(f"{context} must not contain overlapping paths")
 
 
 def _workspace_matches(root: Path, relative: Path) -> list[Path]:
@@ -95,26 +181,28 @@ def _open_sibling_temporary(path: Path, suffix: str) -> tuple[int, Path]:
 
 def _stage_bytes(path: Path, payload: bytes, *, preserve_mode: bool = True) -> Path:
     """Write and sync *payload* to an unpublished sibling of *path*."""
-    existing_mode = stat.S_IMODE(path.stat().st_mode) if preserve_mode and path.exists() else None
+    existing = _entry_stat(path) if preserve_mode else None
     descriptor, staged_path = _open_sibling_temporary(path, ".tmp")
     try:
         with os.fdopen(descriptor, "wb") as handle:
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
-        if existing_mode is not None:
-            staged_path.chmod(existing_mode)
+        if existing is not None:
+            staged_path.chmod(stat.S_IMODE(existing.st_mode))
     except BaseException:
         _cleanup_temporary_paths((staged_path,))
         raise
     return staged_path
 
 
-def _stage_backup(path: Path) -> Path:
-    """Copy and sync *path* to an unpublished rollback backup."""
+def _stage_backup(path: Path) -> Path | None:
+    """Copy and sync an existing file, reserving None for a new target."""
+    if _entry_stat(path) is None:
+        return None
     descriptor, backup_path = _open_sibling_temporary(path, ".bak")
-    os.close(descriptor)
     try:
+        os.close(descriptor)
         shutil.copyfile(path, backup_path)
         with backup_path.open("rb+") as handle:
             os.fsync(handle.fileno())
@@ -156,7 +244,7 @@ def _ensure_parent_directory(path: Path) -> list[Path]:
     """Create *path* and return the directories created by this call."""
     missing: list[Path] = []
     for candidate in (path, *path.parents):
-        if candidate.exists():
+        if _entry_stat(candidate) is not None:
             break
         missing.append(candidate)
     else:
@@ -182,57 +270,18 @@ def _transaction_temporary_paths(staged_writes: Sequence[_StagedWrite]) -> list[
     return [path for item in staged_writes for path in (item.staged, item.backup) if path is not None]
 
 
-@contextmanager
-def _staged_new_file(path: Path, payload: bytes) -> Generator[Callable[[], None]]:
-    """Exclusively create the target and roll it back on failure.
-
-    Creators may compete for an absent target. Once published, the entry must
-    remain under the winning caller's control until the transaction exits.
-    """
-    if os.path.lexists(path):
+def _stage_creation(path: Path, payload: bytes, cleanup: ExitStack) -> Path:
+    """Stage an exclusive creation. Its temporary path is the stack's only responsibility."""
+    if _entry_stat(path) is not None:
         raise FileExistsError(f"output already exists: {path}")
     staged = _stage_bytes(path, payload, preserve_mode=False)
-    try:
-        identity = staged.stat()
-
-        def publish() -> None:
-            if os.name == "nt":
-                os.rename(staged, path)  # Windows rename fails if the destination exists.
-            else:
-                os.link(staged, path)
-
-        try:
-            yield publish
-        except BaseException as error:
-            # A signal can arrive after link/rename succeeds. Distinguish our
-            # publication from a competing creator that claimed the path first.
-            try:
-                current = path.lstat()
-            except FileNotFoundError:
-                pass
-            except OSError as recovery:
-                raise BaseExceptionGroup("Could not check newly published file during rollback", [error, RecoveryError(path, None, recovery)]) from None
-            else:
-                if os.path.samestat(identity, current):
-                    errors, preserved = _restore_backups([(path, None)])
-                    if errors:
-                        _raise_incomplete_rollback(error, errors, [(path, None)], preserved)
-            raise
-    finally:
-        _cleanup_temporary_paths((staged,))
+    cleanup.callback(_cleanup_temporary_paths, (staged,))
+    return staged
 
 
 def _publish_new_file(path: Path, payload: bytes, *, verify: Callable[[], None] | None = None) -> None:
     """Publish complete bytes at an absent path, preserving a competing directory entry."""
-    created = _ensure_parent_directory(path.parent)
-    try:
-        with _staged_new_file(path, payload) as publish:
-            if verify is not None:
-                verify()
-            publish()
-    except BaseException:
-        _remove_created_directories(created)
-        raise
+    _publish((), creations={path: payload}, verify=verify)
 
 
 def _stage_writes(writes: Sequence[tuple[Path, bytes]]) -> tuple[list[_StagedWrite], list[Path]]:
@@ -244,7 +293,7 @@ def _stage_writes(writes: Sequence[tuple[Path, bytes]]) -> tuple[list[_StagedWri
             created_directories.extend(_ensure_parent_directory(target.parent))
             staged_path = _stage_bytes(target, payload)
             try:
-                backup_path = _stage_backup(target) if target.exists() else None
+                backup_path = _stage_backup(target)
             except BaseException:
                 _cleanup_temporary_paths((staged_path,))
                 raise
@@ -272,12 +321,8 @@ def _restore_backups(backups: Sequence[tuple[Path, Path | None]], *, restore_if:
             # Recovery can also be interrupted after its rename or unlink
             # completed. Continue restoring other targets, retaining a backup
             # and a structured failure only while recovery is still needed.
-            try:
-                (target if backup is None else backup).lstat()
-            except FileNotFoundError:
+            if _confirmed_absent(target if backup is None else backup):
                 continue
-            except OSError:
-                pass  # An inaccessible path does not prove recovery succeeded.
             rollback_errors.append(RecoveryError(target, backup, rollback_error))
             if backup is not None:
                 preserved_backups.add(backup)
@@ -387,9 +432,12 @@ def _validate_distinct_paths(targets: Sequence[Path]) -> tuple[Path, ...]:
 def _validate_targets(targets: Sequence[Path]) -> tuple[Path, ...]:
     resolved = _validate_distinct_paths(targets)
     for path in targets:
-        if path.is_symlink():
+        entry = _entry_stat(path)
+        if entry is None:
+            continue
+        if stat.S_ISLNK(entry.st_mode):
             raise ValueError(f"Transaction output must not be a symlink: {path}")
-        if path.exists() and not path.is_file():
+        if not stat.S_ISREG(entry.st_mode):
             raise IsADirectoryError(f"output path exists but is not a file: {path}")
     return resolved
 
@@ -408,7 +456,7 @@ def preserve_files(paths: Iterable[Path], *, restore_if: Callable[[Path], bool] 
     backups: list[tuple[Path, Path | None]] = []
     try:
         for path in paths:
-            backups.append((path, _stage_backup(path) if path.exists() else None))
+            backups.append((path, _stage_backup(path)))
         originals = {target: backup.read_bytes() if backup is not None else None for target, backup in backups}
     except BaseException:
         _cleanup_temporary_paths([backup for _, backup in backups if backup is not None])
@@ -427,19 +475,30 @@ def preserve_files(paths: Iterable[Path], *, restore_if: Callable[[Path], bool] 
         _cleanup_temporary_paths(backup_paths)
 
 
-def _publish(writes: Sequence[tuple[Path, bytes]], *, expected: Mapping[Path, bytes] | None = None, verify: Callable[[], None] | None = None) -> None:
-    """Publish byte sequences as one rollback-capable transaction.
-
-    All replacement files and backups are prepared before the first visible
-    change. If a later replacement fails, every earlier replacement is restored
-    before the original error is re-raised.
-    """
-    if not writes:
-        return
-
+def _write_targets(writes: Sequence[tuple[Path, bytes]]) -> tuple[Path, ...]:
+    """Validate the whole batch before separating creations from replacements."""
     targets = _validate_targets([path for path, _payload in writes])
     if any(not isinstance(payload, bytes) for _path, payload in writes):  # ty: ignore[redundant-condition-strict]  Runtime boundary also protects untyped callers.
         raise TypeError("Transaction payloads must be bytes")
+    return targets
+
+
+def _publish(
+    writes: Sequence[tuple[Path, bytes]],
+    *,
+    creations: Mapping[Path, bytes] | None = None,
+    expected: Mapping[Path, bytes] | None = None,
+    verify: Callable[[], None] | None = None,
+) -> None:
+    """Publish byte sequences as one rollback-capable transaction.
+
+    Stage replacements and exclusive creations before verifying inputs. Roll
+    back both groups on failure, then discard backups after a successful commit.
+    """
+    if not writes and creations is None:
+        return
+
+    targets = _write_targets(writes)
     writes = tuple((target, payload) for target, (_path, payload) in zip(targets, writes, strict=True))
     guards = tuple(expected.items()) if expected is not None else ()
     guard_targets = _validate_targets([path for path, _payload in guards])
@@ -449,6 +508,8 @@ def _publish(writes: Sequence[tuple[Path, bytes]], *, expected: Mapping[Path, by
         raise ValueError("Expected publication snapshots must cover every replacement target")
 
     staged_writes, created_directories = _stage_writes(writes)
+    identities: dict[Path, os.stat_result] = {}
+    attempted = 0
 
     try:
         if _validate_targets([path for path, _payload in guards]) != guard_targets:
@@ -456,15 +517,39 @@ def _publish(writes: Sequence[tuple[Path, bytes]], *, expected: Mapping[Path, by
         for target, (_path, original) in zip(guard_targets, guards, strict=True):
             if target.read_bytes() != original:
                 raise ValueError(f"file changed before publication: {target}; refusing to overwrite it")
-        if verify is not None:
-            verify()
-        for item in staged_writes:
-            _replace_path(item.staged, item.target)
+        # Keep ownership records until all staging cleanup has finished.
+        # An interrupted stack exit must still roll back the whole batch.
+        with ExitStack() as cleanup:
+            pending = {}
+            for path, payload in (creations or {}).items():
+                created_directories.extend(_ensure_parent_directory(path.parent))
+                pending[path] = _stage_creation(path, payload, cleanup)
+            if verify is not None:
+                verify()
+            for path, staged in pending.items():
+                # A signal may arrive after a successful link or rename.
+                identities[path] = staged.stat()
+                if os.name == "nt":
+                    os.rename(staged, path)  # Windows rename fails if the destination exists.
+                else:
+                    os.link(staged, path)
+            for attempted, item in enumerate(staged_writes, 1):
+                _replace_path(item.staged, item.target)
     except BaseException as publication_error:
-        # A signal can arrive after the rename succeeds but before its Python
-        # call returns. A consumed staging file identifies that replacement.
-        backups = [(item.target, item.backup) for item in staged_writes if not item.staged.exists()]
-        rollback_errors, preserved_backups = _restore_backups(backups)
+        # Only the last attempted rename can have an uncertain outcome. An
+        # interrupt may arrive after it consumed the staging file.
+        backups = [(item.target, item.backup) for item in staged_writes[:attempted]]
+        # _restore_backups unwinds in reverse order, removing our creations first.
+        backups.extend((path, None) for path in identities)
+
+        def committed(target: Path) -> bool:
+            if target in identities:
+                current = _entry_stat(target)
+                return current is not None and os.path.samestat(identities[target], current)
+            last = staged_writes[attempted - 1]
+            return target != last.target or _entry_stat(last.staged) is None
+
+        rollback_errors, preserved_backups = _restore_backups(backups, restore_if=committed)
         _cleanup_temporary_paths(_transaction_temporary_paths(staged_writes), preserved_backups)
         _remove_created_directories(created_directories)
 
@@ -508,7 +593,8 @@ def _directory_target(destination: Path) -> Path:
     target = destination.resolve()
     if target == target.parent:
         raise ValueError("Cannot publish a filesystem root directory")
-    if target.exists() and not target.is_dir():
+    entry = _entry_stat(target)
+    if entry is not None and not stat.S_ISDIR(entry.st_mode):
         raise NotADirectoryError(f"Directory destination is not a directory: {destination}")
     return target
 
@@ -570,7 +656,7 @@ def publish_directory(destination: Path, *, verify_existing: Callable[[Path], No
     and again on the original directory moved aside at commit.
     """
     target = _directory_target(destination)
-    if verify_existing is not None and target.exists():
+    if verify_existing is not None and _entry_stat(target) is not None:
         verify_existing(target)
     created = _ensure_parent_directory(target.parent)
     try:
@@ -586,11 +672,11 @@ def publish_directory(destination: Path, *, verify_existing: Callable[[Path], No
         _sync_directory_tree(candidate)
         if _directory_target(destination) != target:
             raise ValueError("Directory destination changed during generation")
-        had_destination = target.exists()
-        if had_destination:
-            candidate.chmod(stat.S_IMODE(target.stat().st_mode))
+        previous = _entry_stat(target)
+        if previous is not None:
+            candidate.chmod(stat.S_IMODE(previous.st_mode))
         try:
-            if had_destination:
+            if previous is not None:
                 _replace_path(target, backup)
                 if verify_existing is not None:
                     verify_existing(backup)
@@ -601,18 +687,18 @@ def publish_directory(destination: Path, *, verify_existing: Callable[[Path], No
             # after the call. Move a committed candidate aside before restoring
             # a nonempty original directory (required on Windows and POSIX).
             try:
-                if backup.exists():
-                    if target.exists():
+                if previous is not None and _entry_stat(backup) is not None:
+                    if _entry_stat(target) is not None:
                         _replace_path(target, candidate)
                     _replace_path(backup, target)
-                elif not had_destination and target.exists() and not candidate.exists():
+                elif previous is None and _entry_stat(candidate) is None and _entry_stat(target) is not None:
                     _replace_path(target, candidate)
             except BaseException as recovery:
-                retained = backup.exists()
+                retained = previous is not None and not _confirmed_absent(backup)
                 # A recovery rename can itself return through an interrupt
                 # after succeeding; an absent backup then means restoration
                 # completed. Preserve failures only while recovery is needed.
-                if retained or (not had_destination and target.exists()):
+                if retained or (previous is None and not _confirmed_absent(target)):
                     message = "Directory publication failed and rollback was incomplete"
                     if retained:
                         message += f"; original content retained at {backup}"
@@ -628,11 +714,6 @@ def publish_directory(destination: Path, *, verify_existing: Callable[[Path], No
         else:
             _cleanup_directory(transaction)
         _remove_created_directories(created)
-
-
-def replace(path: Path, payload: bytes) -> None:
-    """Atomically replace bytes, preserving existing permissions and symlinks."""
-    replace_many({path.resolve(): payload})
 
 
 def replace_if_unchanged(path: Path, expected: bytes, payload: bytes) -> None:
@@ -655,7 +736,3 @@ def replace_if_unchanged(path: Path, expected: bytes, payload: bytes) -> None:
 def _write_texts_transactionally(writes: Sequence[tuple[Path, str]]) -> None:
     """Publish explicitly UTF-8 text without platform newline translation."""
     _publish(tuple((path, text.encode("utf-8")) for path, text in writes))
-
-
-def _write_text_atomic(path: Path, text: str) -> None:
-    _write_texts_transactionally(((path, text),))

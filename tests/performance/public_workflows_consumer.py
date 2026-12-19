@@ -12,7 +12,6 @@ import tempfile
 from contextlib import chdir, contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import pytest
 
@@ -31,7 +30,9 @@ from research_repo_tools.selection import argument_batches
 from research_repo_tools.toml_source import string_literal
 from research_repo_tools.validation import run_checks
 from research_repo_tools.worktrees import apply_snapshot, capture_snapshot, temporary_worktree
+from tests.doubles import Recorder, attribute, raises, returns, substitute, temporary_mapping
 from tests.fixture_environment import git_environment
+from tests.fixtures import snapshot as file_snapshot
 from tests.fixtures.performance_reports import retained
 
 LEGACY_CONFIG = b"""schema = 1
@@ -99,8 +100,8 @@ class TestWorkflowConsumer:
                     return rmdir(path)
 
                 with (
-                    patch("research_repo_tools.measurement.capture_source", side_effect=original),
-                    patch.object(Path, "rmdir", remove),
+                    substitute("research_repo_tools.measurement.capture_source", raises(original)),
+                    attribute(Path, "rmdir", remove),
                     pytest.raises(BaseExceptionGroup) as caught,
                 ):
                     measure_pair(
@@ -139,7 +140,10 @@ class TestWorkflowConsumer:
                     pytest.fail(f"unexpected Git command: {args}")
                 return subprocess.CompletedProcess(args, 0, payload, b"")
 
-            with patch("research_repo_tools.worktrees.run_git_bytes", git), patch("research_repo_tools.worktrees.select_files", return_value=("new.bin",)):
+            with (
+                substitute("research_repo_tools.worktrees.run_git_bytes", git),
+                substitute("research_repo_tools.worktrees.select_files", returns(("new.bin",))),
+            ):
                 snapshot = capture_snapshot(root)
             assert snapshot.patch == b"binary patch\r\n"
             assert snapshot.untracked[0][:2] == ("new.bin", b"new\r\n\xff")
@@ -184,13 +188,13 @@ class TestWorkflowConsumer:
             status = SimpleNamespace(name="uv", required="0.12.18", actual="0.12.18", path="uv", ok=True)
             with (
                 chdir(invocation),
-                patch.dict(os.environ, selectors),
-                patch("research_repo_tools.toolchain.Runtime.sync"),
-                patch("research_repo_tools.toolchain.Runtime.uv_status", return_value=status),
-                patch("research_repo_tools.toolchain.Runtime.inspect", return_value=[]),
-                patch("research_repo_tools.toolchain.Runtime.environment", return_value=environment),
-                patch("research_repo_tools.toolchain_setup._probe", return_value=status),
-                patch("research_repo_tools.toolchain_setup.run_safe_command", side_effect=run),
+                temporary_mapping(os.environ, selectors),
+                substitute("research_repo_tools.toolchain.Runtime.sync", returns(None)),
+                substitute("research_repo_tools.toolchain.Runtime.uv_status", returns(status)),
+                substitute("research_repo_tools.toolchain.Runtime.inspect", returns([])),
+                substitute("research_repo_tools.toolchain.Runtime.environment", returns(environment)),
+                substitute("research_repo_tools.toolchain_setup._probe", returns(status)),
+                substitute("research_repo_tools.toolchain_setup.run_safe_command", run),
                 redirect_stdout(io.StringIO()),
             ):
                 assert main(["--root", str(root), "setup"]) == 0
@@ -207,7 +211,7 @@ class TestWorkflowConsumer:
             with subtests.test(failure=type(failure).__name__), tempfile.TemporaryDirectory() as directory:
                 error = ExceptionGroup("measurement and cleanup failed", [failure, RuntimeError("retained recovery checkout")])
                 out, err = io.StringIO(), io.StringIO()
-                with patch("research_repo_tools.cli.run", side_effect=error), redirect_stdout(out), redirect_stderr(err):
+                with substitute("research_repo_tools.cli.run", raises(error)), redirect_stdout(out), redirect_stderr(err):
                     assert (
                         main(["--root", directory, "performance", "measure", "benchmark.toml", "--payload", "result.json", "--manifest", "evidence.json"]) == 1
                     )
@@ -221,7 +225,7 @@ class TestWorkflowConsumer:
             bug = KeyError("unexpected implementation failure")
             error = ExceptionGroup("combined failure", [RuntimeError("retained recovery checkout"), bug])
             err = io.StringIO()
-            with patch("research_repo_tools.cli.run", side_effect=error), redirect_stderr(err), pytest.raises(ExceptionGroup) as caught:
+            with substitute("research_repo_tools.cli.run", raises(error)), redirect_stderr(err), pytest.raises(ExceptionGroup) as caught:
                 main(["--root", directory, "performance", "measure", "benchmark.toml", "--payload", "result.json", "--manifest", "evidence.json"])
             assert caught.value.exceptions == (bug,)
             assert "retained recovery checkout" in err.getvalue()
@@ -234,14 +238,14 @@ class TestWorkflowConsumer:
             payload = b"downloaded asset"
             release = GitHubRelease("owner/repo", "v1.0.0", 1, False, False, False, ((destination.name, 2, len(payload), None),))
             with (
-                patch("research_repo_tools.release_assets.lookup_release", return_value=release) as lookup,
-                patch("research_repo_tools.release_assets._download", return_value=payload) as download,
+                substitute("research_repo_tools.release_assets.lookup_release", Recorder(returns(release))) as lookup,
+                substitute("research_repo_tools.release_assets._download", Recorder(returns(payload))) as download,
             ):
                 for digest in ("", "bad", "A" * 64, "0" * 63):
                     with subtests.test(digest=digest), pytest.raises(ValueError, match="SHA-256"):
                         download_release_asset(root, "owner/repo", "v1.0.0", destination.name, destination, expected_sha256=digest)
-                    lookup.assert_not_called()
-                    download.assert_not_called()
+                    assert not lookup.calls
+                    assert not download.calls
                     assert destination.read_bytes() == b"original"
                 with pytest.raises(ValueError, match="SHA-256"):
                     download_release_asset(root, "owner/repo", "v1.0.0", destination.name, destination, expected_sha256=sha256(b"other"))
@@ -250,38 +254,51 @@ class TestWorkflowConsumer:
                     download_release_asset(root, "owner/repo", "v1.0.0", destination.name, destination, expected_sha256=digest)
                     assert destination.read_bytes() == payload
 
-    def test_cli_export_explicit_paths_use_consumer_root(self, subtests) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            parent = Path(directory).resolve()
-            root, invocation = parent / "consumer", parent / "invocation"
-            root.mkdir()
-            invocation.mkdir()
-            (root / "pyproject.toml").write_bytes(b'[tool.uv]\nrequired-version="==0.12.18"\n')
-            (root / ".python-version").write_bytes(b"3.15\n")
-            with (
-                chdir(invocation),
-                patch.dict(os.environ, {"EXPORTED_VALUE": "café", "GITHUB_ENV": "runner-env"}),
-                patch("research_repo_tools.toolchain.Runtime.inspect", return_value=[]),
-                patch("research_repo_tools.toolchain.Runtime.environment", return_value={"PATH": "managed/bin", "UV_PYTHON_INSTALL_DIR": "managed/python"}),
-            ):
-                for group, names in (("ci", ["EXPORTED_VALUE"]), ("toolchain", [])):
-                    with subtests.test(group=group):
-                        target = root / f"{group}-env"
-                        target.write_bytes(b"EXISTING=yes\r\n")
-                        command = ["--root", str(root), group, "export", *names]
-                        assert main([*command, "--file", target.name]) == 0
-                        assert target.read_bytes().startswith(b"EXISTING=yes\r\n")
-                        expected = "EXPORTED_VALUE=café\n".encode() if group == "ci" else b"PATH=managed/bin\n"
-                        assert expected in target.read_bytes()
-                        if group == "toolchain":
-                            assert b"UV_PYTHON_INSTALL_DIR=managed/python\n" in target.read_bytes()
-                        assert not (invocation / target.name).exists()
-                        absolute = invocation / f"absolute-{group}"
-                        assert main([*command, "--file", str(absolute)]) == 0
-                        assert expected in absolute.read_bytes()
-                        assert main(command) == 0
-                        assert expected in (invocation / "runner-env").read_bytes()
-                        assert not (root / "runner-env").exists()
+    @pytest.mark.parametrize(
+        ("group", "names", "expected"),
+        [
+            ("ci", ["EXPORTED_VALUE"], "EXPORTED_VALUE=café\n".encode()),
+            ("tectonic", [], b"TECTONIC_DEP_BACKEND=pkg-config\n"),
+            ("toolchain", [], b"PATH=managed/bin\n"),
+        ],
+    )
+    def test_cli_export_explicit_paths_use_consumer_root(self, tmp_path, monkeypatch, capsys, group, names, expected) -> None:
+        root, invocation = tmp_path / "consumer", tmp_path / "invocation"
+        root.mkdir()
+        invocation.mkdir()
+        (root / "pyproject.toml").write_bytes(b'[tool.uv]\nrequired-version="==0.12.18"\n')
+        (root / ".python-version").write_bytes(b"3.15\n")
+        monkeypatch.chdir(invocation)
+        monkeypatch.setenv("EXPORTED_VALUE", "café")
+        monkeypatch.setenv("GITHUB_ENV", "runner-env")
+        with (
+            substitute("research_repo_tools.tectonic.discover_environment", returns({"TECTONIC_DEP_BACKEND": "pkg-config"})),
+            substitute("research_repo_tools.toolchain.Runtime.inspect", returns([])),
+            substitute("research_repo_tools.toolchain.Runtime.environment", returns({"PATH": "managed/bin", "UV_PYTHON_INSTALL_DIR": "managed/python"})),
+        ):
+            target = root / f"{group}-env"
+            target.write_bytes(b"EXISTING=yes\r\n")
+            command = ["--root", str(root), group, "export", *names]
+            assert main([*command, "--file", target.name]) == 0
+            payload = target.read_bytes()
+            assert payload.startswith(b"EXISTING=yes\r\n")
+            assert expected in payload
+            if group == "toolchain":
+                assert b"UV_PYTHON_INSTALL_DIR=managed/python\n" in payload
+            assert not (invocation / target.name).exists()
+            absolute = invocation / f"absolute-{group}"
+            assert main([*command, "--file", str(absolute)]) == 0
+            assert expected in absolute.read_bytes()
+            assert main(command) == 0
+            assert expected in (invocation / "runner-env").read_bytes()
+            assert not (root / "runner-env").exists()
+            for missing in (None, ""):
+                if missing is None:
+                    monkeypatch.delenv("GITHUB_ENV")
+                else:
+                    monkeypatch.setenv("GITHUB_ENV", missing)
+                assert main(command) == 1
+                assert f"{group} export requires --file or GITHUB_ENV" in capsys.readouterr().err
 
     def test_toolchain_run_resolves_paths_before_launch_from_consumer_root(self, subtests) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -299,16 +316,16 @@ class TestWorkflowConsumer:
             (root / ".python-version").write_bytes(b"3.15\n")
             with (
                 chdir(invocation),
-                patch("research_repo_tools.toolchain.Runtime.inspect", return_value=[]),
-                patch("research_repo_tools.toolchain.Runtime.environment", return_value={**os.environ, "PATH": "bin"}),
-                patch("subprocess.run", return_value=subprocess.CompletedProcess([], 23)) as launch,
+                substitute("research_repo_tools.toolchain.Runtime.inspect", returns([])),
+                substitute("research_repo_tools.toolchain.Runtime.environment", returns({**os.environ, "PATH": "bin"})),
+                substitute("subprocess.run", Recorder(returns(subprocess.CompletedProcess([], 23)))) as launch,
             ):
                 for command in (f"./bin/{name}", name):
                     with subtests.test(command=command):
                         assert main(["--root", str(root), "toolchain", "run", "--", command, "literal argument"]) == 23
-                        assert Path(launch.call_args.args[0][0]) == root / "bin" / name
-                        assert launch.call_args.args[0][1:] == ["literal argument"]
-                        assert launch.call_args.kwargs["cwd"] == root
+                        assert Path(launch.calls[-1].args[0][0]) == root / "bin" / name
+                        assert launch.calls[-1].args[0][1:] == ["literal argument"]
+                        assert launch.calls[-1].kwargs["cwd"] == root
 
     def test_environment_export_rejects_malformed_and_duplicate_names_before_append(self, subtests) -> None:
         for raw in ('["GOOD", []]', '["GOOD", {}]', '["GOOD", null]', '["GOOD", "GOOD"]', "[]", '"GOOD"'):
@@ -353,7 +370,10 @@ class TestWorkflowConsumer:
                 return ("a" if reference == "v1.0.0" or path.name == "baseline" else "b") * 40
 
             base = ["--root", str(root), "performance"]
-            with patch("research_repo_tools.measurement.temporary_worktree", worktree), patch("research_repo_tools.measurement.resolve_revision", revision):
+            with (
+                substitute("research_repo_tools.measurement.temporary_worktree", worktree),
+                substitute("research_repo_tools.measurement.resolve_revision", revision),
+            ):
                 assert (
                     main(
                         [
@@ -380,10 +400,10 @@ class TestWorkflowConsumer:
                 assert (tag, revision, files["point.txt"]) == ("v1.1.0", "b" * 40, b"5")
 
             with (
-                patch("research_repo_tools.measurement.resolve_revision", revision),
-                patch("research_repo_tools.performance_workflows.resolve_revision", revision),
-                patch("research_repo_tools.process.run_git_bytes", return_value=subprocess.CompletedProcess([], 0, b"", b"")),
-                patch("research_repo_tools.publication.verify_tagged_files", verify),
+                substitute("research_repo_tools.measurement.resolve_revision", revision),
+                substitute("research_repo_tools.performance_workflows.resolve_revision", revision),
+                substitute("research_repo_tools.process.run_git_bytes", returns(subprocess.CompletedProcess([], 0, b"", b""))),
+                substitute("research_repo_tools.publication.verify_tagged_files", verify),
             ):
                 assert main([*base, "baseline", "benchmark.toml", "v1.1.0", "baseline.tar.gz"]) == 0
             sample, source = read_baseline(root / "baseline.tar.gz", expected_tag="v1.1.0")
@@ -437,9 +457,9 @@ record="$"
                 extract_members(*args)
                 archive.write_bytes(b"a later archive revision")
 
-            with patch.object(archives, "_extract", side_effect=replace_after_extraction) as extraction:
+            with attribute(archives, "_extract", Recorder(replace_after_extraction)) as extraction:
                 retained, origin = read_baseline(archive, legacy_configuration=configuration, expected_tag="v1.0.0")
-            extraction.assert_called_once()
+            assert len(extraction.calls) == 1
             assert retained == sample
             assert dict(origin.context)["legacy.archive-sha256"] == sha256(original)
             assert archive.read_bytes() == b"a later archive revision"
@@ -460,7 +480,7 @@ record="$"
                 b'p.write_bytes(b\'{"median":{"point_estimate":2}}\')\n'
             )
             config = MeasurementConfig((sys.executable, "benchmark.py"), ("benchmark.py",), ("benchmark.py",))
-            with patch("research_repo_tools.measurement.resolve_revision", return_value="a" * 40):
+            with substitute("research_repo_tools.measurement.resolve_revision", returns("a" * 40)):
                 sample, provenance = measure_checkout(root, config, "v1.0.0", mode="tag")
                 assert sample == Sample((("workload", Estimate(2)),))
                 assert dict(provenance.context)["fingerprint-schema"] == "research-repo-tools/files/v1"
@@ -486,18 +506,18 @@ record="$"
                     linked.mkdir()
                 original = Path.is_junction
                 with (
-                    patch.object(Path, "is_junction", lambda path: (not native and path == linked) or original(path)),
-                    patch("research_repo_tools.worktrees.run_git_bytes", side_effect=AssertionError("Git must not run")) as git,
+                    attribute(Path, "is_junction", lambda path: (not native and path == linked) or original(path)),
+                    substitute("research_repo_tools.worktrees.run_git_bytes", Recorder(raises(AssertionError("Git must not run")))) as git,
                 ):
                     with pytest.raises(ValueError, match="symlink|junction"):
                         with temporary_worktree(root, linked / "checkout", "a" * 40, allow_git_mutations=True):
                             pytest.fail("linked destination accepted")
-                    git.assert_not_called()
+                    assert not git.calls
                 assert tuple(target.iterdir()) == ()
 
     @pytest.mark.skipif(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", reason="Git mutations disabled by local policy")
     def test_native_binary_snapshot_and_worktree_cleanup(self, resources) -> None:
-        resources.enter_context(patch.dict(os.environ, git_environment(), clear=True))
+        resources.enter_context(temporary_mapping(os.environ, git_environment(), clear=True))
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve() / "source"
             root.mkdir()
@@ -536,7 +556,7 @@ record="$"
                 assert name == f"baseline-{tag}.tar.gz"
                 shutil.copyfile(root / f"{tag}.tar.gz", destination)
 
-            with patch("research_repo_tools.release_assets.download_release_asset", side_effect=download):
+            with substitute("research_repo_tools.release_assets.download_release_asset", download):
                 assert (
                     main(
                         [
@@ -607,6 +627,18 @@ record="$"
         assert comparison.missing_baseline == ("new",)
         assert dict(converted.sources[0][1].context)["legacy.payload-sha256"] == data["sha256"]
 
+    @pytest.mark.parametrize("conflict", ["payload.json", "manifest.json", "report.md"])
+    def test_conversion_preserves_conflicting_companions_as_a_group(self, tmp_path, capsys, conflict):
+        payload, manifest = legacy()
+        inputs = {"conversion.toml": LEGACY_CONFIG, "legacy.csv": payload, "legacy.json": manifest, conflict: b"previous result\r\n"}
+        for name, data in inputs.items():
+            (tmp_path / name).write_bytes(data)
+        args = ["--root", str(tmp_path), "performance", "convert", "conversion.toml", "legacy.csv", "legacy.json"]
+        assert main([*args, "--payload", "payload.json", "--manifest", "manifest.json", "--report", "report.md"]) == 1
+        streams = capsys.readouterr()
+        assert streams.out == "" and "immutable" in streams.err and conflict in streams.err
+        assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == inputs
+
     def test_cli_conversion_promotion_rerender_and_export(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
@@ -616,7 +648,11 @@ record="$"
             (root / "conversion.toml").write_bytes(LEGACY_CONFIG)
             (root / "report.toml").write_bytes(b'schema=1\ncurrent="docs/PERFORMANCE.md"\narchive="docs/evidence"\ntitle="Timing report"\n')
             base = ["--root", str(root), "performance"]
-            assert main([*base, "convert", "conversion.toml", "legacy.csv", "legacy.json", "--payload", "new.json", "--manifest", "new.evidence.json"]) == 0
+            convert = [*base, "convert", "conversion.toml", "legacy.csv", "legacy.json", "--payload", "new.json", "--manifest", "new.evidence.json"]
+            assert main(convert) == 0
+            companions = {root / name: (root / name).read_bytes() for name in ("new.json", "new.evidence.json")}
+            assert main(convert) == 0
+            assert {path: path.read_bytes() for path in companions} == companions
             assert (root / "legacy.csv").read_bytes() == payload
             assert (root / "legacy.json").read_bytes() == manifest
             assert main([*base, "promote", "report.toml", "--payload", "new.json", "--manifest", "new.evidence.json"]) == 0
@@ -634,7 +670,7 @@ record="$"
             root = Path(directory).resolve()
             publish_evidence(retained(), root / "pair.json", root / "pair.evidence.json")
             (root / "report.toml").write_bytes('schema=1\ncurrent="docs/PERFORMANCE.md"\narchive="docs/evidence"\ntitle="café β → γ"\n'.encode())
-            before = {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()}
+            before = file_snapshot(root)
             expected = preview_publication(load_report_plan(root, "report.toml", payload="pair.json", manifest="pair.evidence.json")).encode()
             assert "café β → γ".encode() in expected
             command = ["--root", str(root), "performance", "promote", "report.toml", "--payload", "pair.json", "--manifest", "pair.evidence.json", "--preview"]
@@ -642,11 +678,11 @@ record="$"
                 for newline in ("\n", "\r\n"):
                     with subtests.test(encoding=encoding, newline=newline):
                         with io.BytesIO() as buffer, io.TextIOWrapper(buffer, encoding=encoding, newline=newline) as stdout:
-                            with patch("sys.stdout", stdout):
+                            with substitute("sys.stdout", stdout):
                                 assert main(command) == 0
                             stdout.flush()
                             assert buffer.getvalue() == expected
-            assert {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
+            assert file_snapshot(root) == before
 
     def test_promotion_archives_previous_pair_and_rejects_stale_or_conflicting_plans(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

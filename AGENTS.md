@@ -63,10 +63,11 @@
 
 ## Validation
 
-- Use `just check` for routine validation while implementing changes.
-- Reserve `just ci` for final validation when the implementation is ready for
-  review. It runs the full test suite, builds the package, and checks isolated
-  wheel and sdist installations.
+- Run focused regressions while editing and `just check` when a batch is
+  ready for review. A local review handoff does not trigger full CI.
+- Reserve `just security` and `just ci` for stable changes before each initial
+  or corrective PR push, or an explicit request. Full CI runs the test suite,
+  builds the package, and checks isolated wheel and sdist installations.
 - Do not repeatedly run the full test suite, builds, or installation checks
   during iteration. Run narrowly targeted tests only when needed to diagnose
   or verify a specific behavioral change.

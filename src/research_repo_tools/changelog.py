@@ -21,7 +21,7 @@ from research_repo_tools.release_tags import _GITHUB_REPO_COMPONENT_RE, _GITHUB_
 lazy from research_repo_tools import archive_changelog as archive
 lazy from research_repo_tools import changelog_issues, changelog_notes
 lazy from research_repo_tools.config import Config
-lazy from research_repo_tools.files import preserve_files, replace_many
+lazy from research_repo_tools.files import _markdown_files, preserve_files, replace_many
 lazy from research_repo_tools.postprocess_changelog import check_markdown, fix_markdown, postprocess_text
 
 TEMPLATES = (
@@ -126,7 +126,7 @@ def _retained_files(path: Path, archives: Path) -> dict[Path, bytes]:
     if any(parent.is_symlink() or parent.is_junction() for parent in (archives, *archives.parents) if parent.is_relative_to(path.parent)):
         raise ValueError("changelog archive directory must not contain links")
     retained = {}
-    for source in (path, *sorted(archives.glob("*.md"))):
+    for source in (path, *_markdown_files(archives)):
         if source.is_symlink():
             raise ValueError(f"Changelog output must not be a symlink: {source}")
         if source.exists():
@@ -300,7 +300,7 @@ def _generate_candidates(config: Config, tag: str | None, released: str | None, 
     shared = section.cliff_config is None
     context = (
         _run_cliff(config.root, rendered, [*args, "--context"])
-        if shared and not rebuild and section.published_history is None and any(archives.glob("*.md"))
+        if shared and not rebuild and section.published_history is None and any(source != path for source in retained)
         else None
     )
     generated = _run_cliff(config.root, rendered, args if context is None else [], context=context)
@@ -345,11 +345,12 @@ def _generate_candidates(config: Config, tag: str | None, released: str | None, 
         raise ValueError("git-cliff must generate at least one release or Unreleased section")
 
     def format_candidate(candidate: str, target: Path) -> str:
-        expected = archive.parse_changelog(archive._extract_link_defs(candidate)[0])
-        if formatter is not None:
-            candidate = fix_markdown(candidate, target, formatter)
         parsed = archive.parse_changelog(archive._extract_link_defs(candidate)[0])
-        archive.require_preserved_releases(expected, parsed)
+        if formatter is not None:
+            expected = parsed
+            candidate = fix_markdown(candidate, target, formatter)
+            parsed = archive.parse_changelog(archive._extract_link_defs(candidate)[0])
+            archive.require_preserved_releases(expected, parsed)
         if target == path and parsed.unreleased is None and not parsed.version_blocks:
             raise ValueError("formatted changelog must contain at least one release or Unreleased section")
         return candidate
@@ -413,7 +414,7 @@ def check(config: Config) -> None:
     """Validate the whole root changelog and all archives without changing files."""
     path, archives, _formatter = _paths(config)
     seen: dict[str, Path] = {}
-    for source in (path, *sorted(archives.glob("*.md"))):
+    for source in (path, *_markdown_files(archives)):
         text = source.read_text(encoding="utf-8")
         changelog_notes.reference_definitions(text)
         parsed = archive.parse_changelog(archive._extract_link_defs(text)[0])

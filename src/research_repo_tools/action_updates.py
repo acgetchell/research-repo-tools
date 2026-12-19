@@ -19,7 +19,7 @@ from research_repo_tools.files import _text_diff, replace_many
 from research_repo_tools.process import run_safe_command
 from research_repo_tools.release_validation import parse_release_json
 from research_repo_tools.tool_pins import STABLE
-from research_repo_tools.workflow_uses import SHA, Use, references, version_comment, workflow_paths
+from research_repo_tools.workflow_uses import SHA, Use, decode_workflow, references, version_comment, workflow_paths
 
 
 def _api(endpoint: str, root: Path) -> object:
@@ -214,7 +214,7 @@ def update(
     checks = declaration.compatibility
     paths = workflow_paths(root, inputs)
     originals = {path: path.read_bytes() for path in paths}
-    texts = {path: payload.decode("utf-8") for path, payload in originals.items()}
+    texts = {path: decode_workflow(path, payload) for path, payload in originals.items()}
     inventories = {path: references(path, text) for path, text in texts.items()}
     present = {use.external.action for uses in inventories.values() for use in uses if use.external is not None}
     if missing := (targets.keys() | checks.keys()) - present:
@@ -240,7 +240,7 @@ def update(
             parse_policy(policy, after_policy),
             set(selected),
             ", ".join(inputs),
-            ((path, replacements.get(path, originals[path]).decode("utf-8")) for path in paths),
+            ((path, decode_workflow(path, replacements[path]) if path in replacements else texts[path]) for path in paths),
         )
         if policy_bytes != after_policy:
             replacements[policy] = after_policy

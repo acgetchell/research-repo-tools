@@ -9,19 +9,19 @@ import urllib.error
 import zipfile
 from email.message import Message
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 
 from research_repo_tools import config, release_credentials, toolchain_config
 from research_repo_tools import prebuilt_tools as prebuilt
 from research_repo_tools.toolchain_config import BinaryTool
+from tests.doubles import Recorder, attribute, expected_call, raises, returns, substitute
 
 
 def test_failed_release_lookup_closes_response_before_wrapping():
     body = io.BytesIO(b"service unavailable")
     error = urllib.error.HTTPError("https://api.github.com/", 503, "unavailable", Message(), body)
-    with patch("urllib.request.OpenerDirector.open", side_effect=error):
+    with substitute("urllib.request.OpenerDirector.open", raises(error)):
         with pytest.raises(RuntimeError, match="binary release lookup failed"):
             prebuilt.release_metadata("osv-scanner", "v2.6.0")
     assert body.closed
@@ -33,12 +33,12 @@ def test_release_lookup_preserves_and_redacts_http_and_close_failures(monkeypatc
     with io.BytesIO(b"service unavailable") as body:
         error = urllib.error.HTTPError("https://api.github.com/", 503, "unavailable lookup-secret", Message(), body)
         with (
-            patch("urllib.request.OpenerDirector.open", side_effect=error),
-            patch.object(error, "close", side_effect=OSError("close failed cleanup-secret")) as close,
+            substitute("urllib.request.OpenerDirector.open", raises(error)),
+            attribute(error, "close", Recorder(raises(OSError("close failed cleanup-secret")))) as close,
             pytest.raises(RuntimeError, match="binary release lookup failed") as caught,
         ):
             prebuilt.release_metadata("osv-scanner", "v2.6.0")
-        close.assert_called_once_with()
+        assert close.calls == [expected_call()]
     message = str(caught.value)
     assert "HTTP Error 503" in message
     assert "close failed" in message
@@ -150,15 +150,15 @@ def test_failed_install_preserves_previous(tmp_path, failure):
         destination.write_bytes(payload)
 
     with (
-        patch.object(prebuilt, "release_metadata", return_value=metadata),
-        patch.object(prebuilt, "download_asset", side_effect=download),
-        patch.object(prebuilt, "version_at", return_value="0.0.0") as probe,
+        attribute(prebuilt, "release_metadata", returns(metadata)),
+        attribute(prebuilt, "download_asset", download),
+        attribute(prebuilt, "version_at", Recorder(returns("0.0.0"))) as probe,
         pytest.raises(ValueError),
     ):
         prebuilt.install(tool, host, target, cwd=tmp_path, env=dict(os.environ))
     assert target.read_bytes() == b"old executable"
     if failure != "version":
-        probe.assert_not_called()
+        assert not probe.calls
 
 
 def test_archive_safety_precedes_execution(tmp_path):
@@ -173,13 +173,13 @@ def test_archive_safety_precedes_execution(tmp_path):
     tool = BinaryTool("gitleaks", "8.30.1")
     host = "aarch64-apple-darwin"
     with (
-        patch.object(prebuilt, "release_metadata", return_value=release(tool, host, payload)),
-        patch.object(prebuilt, "download_asset", side_effect=lambda _url, destination, **_: destination.write_bytes(payload)),
-        patch.object(prebuilt, "version_at") as probe,
+        attribute(prebuilt, "release_metadata", returns(release(tool, host, payload))),
+        attribute(prebuilt, "download_asset", lambda _url, destination, **_: destination.write_bytes(payload)),
+        attribute(prebuilt, "version_at", Recorder()) as probe,
         pytest.raises(ValueError, match="unsafe"),
     ):
         prebuilt.install(tool, host, tmp_path / "bin/gitleaks", cwd=tmp_path, env={})
-    probe.assert_not_called()
+    assert not probe.calls
     assert not (tmp_path / "bin/gitleaks").exists()
 
 
@@ -189,18 +189,19 @@ def test_verified_binary_published(tmp_path, host):
     payload = b"verified"
     windows = host == "x86_64-pc-windows-msvc"
     target = tmp_path / "bin" / ("osv-scanner.exe" if windows else "osv-scanner")
+    chmod = Recorder(Path.chmod)
     with (
-        patch.object(prebuilt, "release_metadata", return_value=release(tool, host, payload)),
-        patch.object(prebuilt, "download_asset", side_effect=lambda _url, destination, **_: destination.write_bytes(payload)),
-        patch.object(prebuilt, "version_at", return_value=tool.version) as probe,
-        patch.object(Path, "chmod", autospec=True, side_effect=Path.chmod) as chmod,
+        attribute(prebuilt, "release_metadata", returns(release(tool, host, payload))),
+        attribute(prebuilt, "download_asset", lambda _url, destination, **_: destination.write_bytes(payload)),
+        attribute(prebuilt, "version_at", Recorder(returns(tool.version))) as probe,
+        attribute(Path, "chmod", lambda path, mode: chmod(path, mode)),
     ):
         prebuilt.install(tool, host, target, cwd=tmp_path, env={})
     assert target.read_bytes() == payload
     if windows:
-        chmod.assert_not_called()
+        assert not chmod.calls
     else:
-        chmod.assert_called_once_with(probe.call_args.args[0], 0o700)
+        assert chmod.calls == [expected_call(probe.calls[-1].args[0], 0o700)]
 
 
 @pytest.mark.parametrize(

@@ -4,7 +4,6 @@ import argparse
 import os
 import shlex
 import stat
-import subprocess
 import sys
 from collections.abc import Sequence
 from contextlib import ExitStack
@@ -17,7 +16,7 @@ from research_repo_tools import __version__
 from research_repo_tools._console import write_json_stdout
 from research_repo_tools._console import write_stdout as _write_stdout
 from research_repo_tools._diagnostics import CommandParser, nonempty_argument, workflow_diagnostic
-from research_repo_tools.process import ExecutableNotFoundError, format_exception_diagnostics
+from research_repo_tools.process import _COMMAND_ERRORS, format_exception_diagnostics
 lazy import research_repo_tools.config as config
 lazy from research_repo_tools.release_assets import ReleaseTarget
 
@@ -26,6 +25,19 @@ def _clean_mode(command: argparse.ArgumentParser) -> None:
     mode = command.add_mutually_exclusive_group()
     mode.add_argument("--apply", action="store_true", help="remove the previewed artifacts; stop their writers first")
     mode.add_argument("--dry-run", action="store_true", help="preview only (the default)")
+
+
+def _export_option(command: argparse.ArgumentParser) -> None:
+    command.add_argument("--file", type=Path, help="Append assignments to a file. Relative paths use --root. Defaults to GITHUB_ENV.")
+
+
+def _export_file(args: argparse.Namespace, settings: config.Config) -> Path:
+    """Resolve explicit files under the consumer root and runner paths from the invocation directory."""
+    if args.file is not None:
+        return settings.path(args.file)
+    if destination := os.environ.get("GITHUB_ENV", ""):
+        return Path(destination)
+    raise ValueError(f"{args.group} export requires --file or GITHUB_ENV")
 
 
 def parser() -> argparse.ArgumentParser:
@@ -57,7 +69,7 @@ def parser() -> argparse.ArgumentParser:
             mode.add_argument("--check", action="store_true", help="preview and return nonzero when selected pins differ")
             mode.add_argument("--dry-run", action="store_true", help="preview resolved pins without writing")
         command.add_argument("--policy", type=Path, required=True, help="consumer selected-actions JSON or Actions update TOML")
-        command.add_argument("paths", nargs="+", help="explicit workflow/composite action files or YAML directories")
+        command.add_argument("paths", nargs="+", type=nonempty_argument, help="explicit workflow/composite action files or YAML directories")
     changelog = groups.add_parser("changelog", help="generate, normalize, archive, and extract release history").add_subparsers(dest="action", required=True)
     for name, help_text in {
         "archive": "rotate completed minor series from the existing changelog",
@@ -84,17 +96,15 @@ def parser() -> argparse.ArgumentParser:
     ci = groups.add_parser("ci", help="export validated CI environment values").add_subparsers(dest="action", required=True)
     command = ci.add_parser("export", help="append checked single-line values to GITHUB_ENV")
     command.add_argument("names", nargs="+")
-    command.add_argument("--file", type=Path, help="command file; defaults to GITHUB_ENV")
+    _export_option(command)
     clean = groups.add_parser("clean", help="preview obsolete tool installations and retained coverage artifacts", allow_abbrev=False)
     _clean_mode(clean)
     clean.add_argument("--keep-root", type=Path, action="append", default=[], help="also retain this consumer's tool pins (repeatable)")
     coverage = groups.add_parser("coverage", help="clean retained data or summarize Cobertura coverage").add_subparsers(dest="action", required=True)
     _clean_mode(coverage.add_parser("clean", help="preview retained shards and runs; preserve current database and reports", allow_abbrev=False))
-    report = coverage.add_parser("report")
-    report.add_argument("--report", default="coverage/cobertura.xml")
-    report.add_argument("--prefix", default="")
-    report.add_argument("--limit", type=int)
-    report.add_argument("--descending", action="store_true")
+    from research_repo_tools.coverage import add_report_arguments
+
+    add_report_arguments(coverage.add_parser("report"))
     deps = groups.add_parser("deps", help="maintain dependency and tool pins").add_subparsers(dest="action", required=True)
     uv = deps.add_parser("check-uv")
     uv.add_argument("--uv-executable", type=nonempty_argument)
@@ -139,8 +149,8 @@ def parser() -> argparse.ArgumentParser:
         if action not in ("group", "launch", "sync"):
             command.add_argument("files", nargs="*" if action == "reset" else "+", help="literal paths relative to the consumer root")
         if action == "execute":
-            command.add_argument("--cwd")
-            command.add_argument("--output-dir")
+            command.add_argument("--cwd", type=nonempty_argument)
+            command.add_argument("--output-dir", type=nonempty_argument)
             command.add_argument("--timeout", type=int, help="positive per-cell timeout in seconds")
         if action == "inspect":
             command.add_argument("--json", action="store_true", help="emit the versioned inspection schema")
@@ -333,7 +343,7 @@ def parser() -> argparse.ArgumentParser:
         if action == "discover":
             command.add_argument("--format", choices=("json", "shell"), default="json")
         else:
-            command.add_argument("--file", type=Path, help="append assignments to this command file, or GITHUB_ENV")
+            _export_option(command)
     templates = groups.add_parser("templates", help="print or explicitly create shared package resources")
     templates.add_argument("name", choices=TEMPLATES)
     templates.add_argument("--owner")
@@ -351,7 +361,7 @@ def parser() -> argparse.ArgumentParser:
     _clean_mode(clean)
     clean.add_argument("--keep-root", type=Path, action="append", default=[], help="also retain this consumer's pins (repeatable)")
     export_tools = toolchain.add_parser("export", help="verify tools and export their environment to GITHUB_ENV")
-    export_tools.add_argument("--file", type=Path)
+    _export_option(export_tools)
     toolchain.add_parser("python-check", help="check mandatory shared Python support and optional development mirrors without mutation")
     toolchain.add_parser("python-tools-check", help="check opt-in Python tool declarations, lock, and executable versions without changes")
     run_tools = toolchain.add_parser("run", help="run a command with verified managed tools; never installs")
@@ -412,7 +422,7 @@ def _reuse_payload(args: argparse.Namespace, settings: config.Config) -> bytes |
     """Load the bounded CI reuse approval for a release gate or publication."""
     if args.reuse_evidence is None:
         return None
-    with settings.path(str(args.reuse_evidence)).open("rb") as stream:
+    with settings.path(args.reuse_evidence).open("rb") as stream:
         payload = stream.read(1024 * 1024 + 1)
     if len(payload) > 1024 * 1024:
         raise ValueError("CI reuse approval exceeds the byte limit")
@@ -439,7 +449,7 @@ def _publish(
             raise ValueError("reviewed asset publication requires --asset-transfer, --transfer-sha256 and --target")
         from research_repo_tools.release_staging import _read, staged_inventory
 
-        transfer = _read(settings.path(str(args.asset_transfer)), 1024 * 1024)
+        transfer = _read(settings.path(args.asset_transfer), 1024 * 1024)
         staged = staged_inventory(target, transfer, args.transfer_sha256)
         if expected_assets is not None and staged != expected_assets:
             raise ValueError("staged asset inventory differs from the signed draft inventory")
@@ -448,6 +458,33 @@ def _publish(
         release_publishing.publish_reviewed_release(settings, args.tag, reuse_evidence=reuse_payload, target=target, expected_assets=expected_assets)
     else:
         release_publishing.publish_reviewed_release(settings, args.tag, reuse_evidence=reuse_payload, **_target_options(target))
+
+
+def _check_sarif_command_file(source: Path, destination: Path, command_file: Path) -> None:
+    """Check output aliases and append access before replacing a SARIF generation."""
+    from research_repo_tools.ci import _check_command_file
+    from research_repo_tools.files import _paths_alias, _validate_distinct_paths, _walk_error
+
+    _validate_distinct_paths((source, destination, command_file))
+    if any(_paths_alias(destination, parent) for parent in command_file.absolute().parents):
+        raise ValueError("SARIF command file must be outside the output directory")
+    if any(character in str(destination) for character in "\0\r\n"):
+        raise ValueError("SARIF directory command-file value must not contain NUL/CR/LF")
+    _check_command_file(command_file)
+    if not command_file.exists():
+        if not os.access(command_file.parent, os.W_OK):
+            raise PermissionError(f"cannot create SARIF command file: {command_file}")
+        return
+    if source.exists() and command_file.samefile(source):
+        raise ValueError("SARIF command file must not alias the source")
+    if destination.is_dir():
+        for directory, _, filenames in destination.walk(on_error=_walk_error):
+            for name in filenames:
+                member = directory / name
+                if stat.S_ISREG(member.stat().st_mode) and command_file.samefile(member):
+                    raise ValueError("SARIF command file must not alias an output file")
+    with command_file.open("r+b"):
+        pass
 
 
 def run(args: argparse.Namespace, settings: config.Config) -> int:
@@ -469,7 +506,7 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
             print("Preview only; stop tool/coverage processes and pass --apply to remove the listed entries. Use --keep-root for other consumers' pins.")
         return 0
     if args.group == "actions":
-        policy = settings.path(str(args.policy))
+        policy = settings.path(args.policy)
         if args.action == "check":
             from research_repo_tools.action_checks import check
 
@@ -532,7 +569,7 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
 
                 manifest, package = cargo_target(settings)
                 root = (root / manifest).parent
-            check_cargo_package(root, package, output=settings.path(str(args.output)) if args.output is not None else None)
+            check_cargo_package(root, package, output=settings.path(args.output) if args.output is not None else None)
         elif args.action == "release-tests":
             from research_repo_tools.validation import release_tests
 
@@ -545,10 +582,7 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
     if args.group == "ci":
         from research_repo_tools.ci import export_environment
 
-        destination = settings.path(str(args.file)) if args.file is not None else os.environ.get("GITHUB_ENV")
-        if destination in (None, ""):
-            raise ValueError("ci export requires --file or GITHUB_ENV")
-        export_environment(Path(destination), args.names)
+        export_environment(_export_file(args, settings), args.names)
         return 0
     if args.group == "files":
         from research_repo_tools.selection import run_selected, select_files
@@ -621,10 +655,7 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
         if args.action == "export":
             from research_repo_tools.ci import export_environment
 
-            destination = settings.path(str(args.file)) if args.file is not None else os.environ.get("GITHUB_ENV")
-            if destination in (None, ""):
-                raise ValueError("tectonic export requires --file or GITHUB_ENV")
-            export_environment(Path(destination), sorted(environment), environment=environment)
+            export_environment(_export_file(args, settings), sorted(environment), environment=environment)
         elif args.format == "json":
             write_json_stdout(environment, sort_keys=True)
         else:
@@ -741,10 +772,7 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
         if args.action == "sync-binaries":
             return 0 if toolchain.report(runtime.sync_binaries()) else 1
         if args.action == "export":
-            destination = settings.path(str(args.file)) if args.file is not None else os.environ.get("GITHUB_ENV")
-            if destination in (None, ""):
-                raise ValueError("toolchain export requires --file or GITHUB_ENV")
-            runtime.export_environment(Path(destination))
+            runtime.export_environment(_export_file(args, settings))
             return 0
         if args.action == "run":
             return toolchain.run_command(runtime, args.command)
@@ -782,58 +810,32 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
             else:
                 print("Preview only; stop coverage writers and pass --apply to remove the listed entries.")
             return 0
-        from research_repo_tools.coverage import main
+        from research_repo_tools.coverage import run_report
 
-        arguments = ["--report", str(settings.path(args.report)), f"--prefix={args.prefix}"]
-        if args.limit is not None:
-            arguments += ["--limit", str(args.limit)]
-        if args.descending:
-            arguments.append("--descending")
-        return main(arguments, root=settings.root)
+        return run_report(args, root=settings.root)
     if args.group == "templates":
         from research_repo_tools.changelog import template, write_template
 
         rendered = template(args.name, owner=args.owner, repository=args.repository, dependency_bodies=args.dependency_bodies)
         if args.output:
-            write_template(settings.path(str(args.output)), rendered)
+            write_template(settings.path(args.output), rendered)
         else:
             _write_stdout(rendered.encode("utf-8"))
         return 0
     if args.group == "sarif":
+        from research_repo_tools.ci import export_environment
         from research_repo_tools.sarif import split
         from research_repo_tools.scanner_output import _check_report_paths, _print
 
         if settings.sarif is None:
             raise ValueError("sarif split requires explicit sarif.drivers configuration")
         source, destination = settings.path(args.source), settings.path(args.output)
-        command_file = None if args.github_output is None else settings.path(str(args.github_output))
+        command_file = None if args.github_output is None else settings.path(args.github_output)
         _check_report_paths(destination, root=settings.root, inputs=(args.config or settings.root / "pyproject.toml",), sidecar=command_file)
         if command_file is not None:
-            from research_repo_tools.files import _paths_alias, _validate_distinct_paths
-
-            _validate_distinct_paths((source, destination, command_file))
-            if any(_paths_alias(destination, parent) for parent in command_file.absolute().parents):
-                raise ValueError("SARIF command file must be outside the output directory")
-            if command_file.is_symlink() or (command_file.exists() and not command_file.is_file()):
-                raise ValueError("SARIF command file must be a regular file")
-            if command_file.exists() and source.exists() and command_file.samefile(source):
-                raise ValueError("SARIF command file must not alias the source")
-            if command_file.exists() and destination.is_dir():
-
-                def fail_output_walk(error: OSError) -> None:
-                    raise error
-
-                for directory, _, filenames in destination.walk(on_error=fail_output_walk):
-                    for name in filenames:
-                        member = directory / name
-                        if stat.S_ISREG(member.stat().st_mode) and command_file.samefile(member):
-                            raise ValueError("SARIF command file must not alias an output file")
-            if any(character in str(destination) for character in "\0\r\n"):
-                raise ValueError("SARIF directory command-file value must not contain NUL/CR/LF")
+            _check_sarif_command_file(source, destination, command_file)
         outputs = split(source, destination, settings.sarif)
         if command_file is not None:
-            from research_repo_tools.ci import export_environment
-
             export_environment(
                 command_file,
                 ("SARIF_DIRECTORY", "SARIF_HAS_UPLOADABLE_RUNS", "SARIF_RUN_COUNT"),
@@ -844,7 +846,7 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
                 },
             )
         for output in outputs:
-            _print(f"Published {settings.path(args.output) / output.filename} with category {output.category}")
+            _print(f"Published {destination / output.filename} with category {output.category}")
         _print(f"Published {len(outputs)} uploadable SARIF run(s)")
         return 0
     if args.group == "security":
@@ -973,13 +975,13 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
         from research_repo_tools import review
 
         if args.action == "deny":
-            return review.report(review.deny(settings.path(str(args.pending))))
+            return review.report(review.deny(settings.path(args.pending)))
         if args.action == "resume":
             from research_repo_tools.review_protocol import ReviewApproval
 
             approval = ReviewApproval(args.approve, args.currency, args.review_kind, args.terms_source, args.accept_unenforced_quote)
-            return review.report(review.resume(settings.path(str(args.pending)), approval, timeout=args.timeout))
-        pending = settings.path(str(args.pending)) if args.pending is not None else None
+            return review.report(review.resume(settings.path(args.pending), approval, timeout=args.timeout))
+        pending = settings.path(args.pending) if args.pending is not None else None
         return review.run(settings.root, base=args.base if args.action == "branch" else None, pending_path=pending, timeout=args.timeout)
     if args.group == "release":
         if args.action == "cargo-fetch":
@@ -989,7 +991,7 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
         if args.action == "cargo-handoff":
             from research_repo_tools.cargo_handoff import prepare_cargo_handoff
 
-            prepare_cargo_handoff(settings, settings.path(str(args.directory)), settings.path(str(args.output)), settings.path(str(args.github_output)))
+            prepare_cargo_handoff(settings, settings.path(args.directory), settings.path(args.output), settings.path(args.github_output))
             return 0
         if args.action == "cargo-target":
             from research_repo_tools.ci import export_environment
@@ -1000,7 +1002,7 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
                 write_json_stdout({"manifest": manifest, "package": package})
             else:
                 environment = {"RRT_CARGO_MANIFEST": manifest, "RRT_CARGO_PACKAGE": package}
-                export_environment(settings.path(str(args.github_env)), tuple(environment), environment=environment)
+                export_environment(settings.path(args.github_env), tuple(environment), environment=environment)
             return 0
         if args.action == "workflow":
             from research_repo_tools.release_workflow import run_workflow
@@ -1040,7 +1042,7 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
             publishing = release_publishing._settings(settings)
             if publishing.reuse is None:
                 raise ValueError("configure publishing.reuse before selecting CI evidence")
-            output = settings.path(str(args.output))
+            output = settings.path(args.output)
             if _in_checkout(output, settings.root.resolve()):
                 raise ValueError("save CI reuse approval outside the reviewed checkout; publication requires a clean checkout")
             output = output.parent.resolve(strict=True) / output.name
@@ -1061,9 +1063,9 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
         if args.action in {"gate", "publish", "verify", "visibility"} and args.target is not None:
             from research_repo_tools.release_assets import _read_target
 
-            target = _read_target(settings.path(str(args.target)))
+            target = _read_target(settings.path(args.target))
         if args.action == "compare-crate":
-            release_publishing._compare_crate(settings, args.tag, settings.path(str(args.target_dir)))
+            release_publishing._compare_crate(settings, args.tag, settings.path(args.target_dir))
             return 0
         if args.action == "gate":
             from research_repo_tools.evidence import _load_json
@@ -1195,6 +1197,19 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
     raise ValueError(f"unknown command group: {args.group}")
 
 
+def _report_failure(args: argparse.Namespace, error: Exception) -> None:
+    """Redact expected failures once, preserving grouped recovery details."""
+    terse = args.group == "deps" and not isinstance(error, ExceptionGroup)
+    detail = workflow_diagnostic(format_exception_diagnostics(error), single_line=terse)
+    if args.group == "release" and args.action == "evidence" and getattr(args, "format", None) == "summary":
+        detail += (
+            "\nRelease evidence was not accepted. Check the reported paths, exact commit and original trusted handoffs. "
+            "Wait for pending CI; resolve missing/expired artifacts through the complete-run recovery procedure. "
+            "Changed measured inputs require a new acquisition; changed approval selections require explicit review."
+        )
+    print(f"research-repo-tools: {detail}", file=sys.stderr)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run argv without the program name, or use the process arguments when argv is None.
 
@@ -1209,7 +1224,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                 streams.callback(stream.reconfigure, errors=stream.errors)
                 stream.reconfigure(errors="backslashreplace")
         args = parser().parse_args(argv)
-        expected_errors = (ExecutableNotFoundError, OSError, ValueError, TypeError, RuntimeError, subprocess.SubprocessError)
         try:
             if args.group in {"release", "performance"} or (args.group == "changelog" and args.action == "tag"):
                 from research_repo_tools._registry_requests import registry_timeout
@@ -1224,7 +1238,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
                 if not args.isolated_runtime or args.runtime_policy is None or args.runtime_policy_sha256 is None:
                     raise ValueError("--runtime-policy and --runtime-policy-sha256 require each other and --isolated-runtime")
-                policy_path = settings.path(str(args.runtime_policy))
+                policy_path = settings.path(args.runtime_policy)
                 runtime_policy = parse_runtime_policy(read_regular(policy_path, MAX_POLICY_BYTES), expected_sha256=args.runtime_policy_sha256)
                 runtime_artifacts = policy_path.parent
             if args.group == "release" and args.isolated_runtime:
@@ -1232,23 +1246,18 @@ def main(argv: Sequence[str] | None = None) -> int:
 
                 checkout = getattr(args, "checkout", None)
                 if checkout is not None:
-                    checkout = settings.path(str(checkout))
-                if runtime_policy is None:
-                    streams.enter_context(isolated_release_runtime(settings, checkout=checkout))
-                else:
-                    streams.enter_context(isolated_release_runtime(settings, checkout=checkout, policy=runtime_policy, artifacts=runtime_artifacts))
+                    checkout = settings.path(checkout)
+                streams.enter_context(isolated_release_runtime(settings, checkout=checkout, policy=runtime_policy, artifacts=runtime_artifacts))
             return run(args, settings)
         except ExceptionGroup as error:
-            expected, unexpected = error.split(expected_errors)
+            expected, unexpected = error.split(_COMMAND_ERRORS)
             if expected is not None:
-                detail = workflow_diagnostic(format_exception_diagnostics(expected))
-                print(f"research-repo-tools: {detail}", file=sys.stderr)
+                _report_failure(args, expected)
             if unexpected is not None:
                 raise unexpected from None
             return 1
-        except expected_errors as error:
-            detail = workflow_diagnostic(format_exception_diagnostics(error), single_line=args.group == "deps")
-            print(f"research-repo-tools: {detail}", file=sys.stderr)
+        except _COMMAND_ERRORS as error:
+            _report_failure(args, error)
             return 1
 
 

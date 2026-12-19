@@ -27,6 +27,7 @@ def test_documented_actions_recipe_forwards_preview_flags(tmp_path, preview):
     justfile.write_text(example, encoding="utf-8", newline="\n")
     result = subprocess.run(
         [get_safe_executable("just"), "--justfile", str(justfile), "update-actions", preview],
+        timeout=60,
         cwd=tmp_path,
         capture_output=True,
         text=True,
@@ -360,6 +361,29 @@ def test_workflow_inventory_deduplicates_spellings_and_ignores_yaml_directories(
     (tmp_path / "directory.yaml").mkdir()
     (tmp_path / "subdir").mkdir()
     assert workflow_paths(tmp_path, [".", "ci.yml", "subdir/../ci.yml"]) == (workflow,)
+
+
+@pytest.mark.parametrize("selection", [".", "nested"])
+def test_workflow_inventory_rejects_junctions_before_filtering_by_suffix(tmp_path, monkeypatch, selection):
+    root = tmp_path.resolve()
+    (root / "ci.yml").write_bytes(b"jobs: {}\n")
+    junction = root / "nested"
+    junction.mkdir()
+    (junction / "hidden.yml").write_bytes(b"jobs: {}\n")
+    monkeypatch.setattr(Path, "is_junction", lambda path: path == junction)
+    with pytest.raises(ValueError, match="junction.*nested"):
+        workflow_paths(root, [selection])
+
+
+@pytest.mark.parametrize("name", ["linked.yml", "nested"])
+def test_workflow_inventory_rejects_linked_yaml_and_subtrees(tmp_path, monkeypatch, name):
+    root = tmp_path.resolve()
+    (root / "ci.yml").write_bytes(b"jobs: {}\n")
+    (root / "linked.yml").write_bytes(b"jobs: {}\n")
+    (root / "nested").mkdir()
+    monkeypatch.setattr(Path, "is_symlink", lambda path: path == root / name)
+    with pytest.raises(ValueError, match="symlink"):
+        workflow_paths(root, ["."])
 
 
 @pytest.mark.parametrize("groups", ['dependency-groups="invalid"', '[dependency-groups]\ndev="scanner==1.2.3"', "[dependency-groups]\ndev=[42]"])

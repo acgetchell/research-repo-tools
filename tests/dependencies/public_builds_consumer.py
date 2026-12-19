@@ -19,7 +19,6 @@ from functools import partial
 from importlib.metadata import PathDistribution
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
 
 import pytest
 import tomli_w
@@ -44,6 +43,7 @@ from research_repo_tools.dependency_builds import prepare_dependency_builds
 from research_repo_tools.dependency_policy import DependencyProject, load_policy, parse_policy
 from research_repo_tools.dependency_provenance import verify_wheel_payload
 from research_repo_tools.process import run_safe_command
+from tests.doubles import Recorder, attribute, raises, returns, scripted, temporary_mapping
 from tests.fixture_environment import uv_environment
 from tests.fixtures import directory_alias
 from tests.fixtures.wheels import fixture_wheel
@@ -106,7 +106,7 @@ class TestSourceBuilds:
         self.store = Path(temporary) / "private store"
         env = uv_environment(Path(temporary) / "uv-cache")
         env["RESEARCH_REPO_TOOLS_BUILD_STORE"] = str(self.store)
-        resources.enter_context(patch.dict(os.environ, env, clear=True))
+        resources.enter_context(temporary_mapping(os.environ, env, clear=True))
         (self.root / "pyproject.toml").write_bytes(
             b'[project]\nname="consumer"\nversion="0.1.0"\nrequires-python=">=3.15"\ndependencies=["sample-pkg==1.2.3"]\n'
             b"[tool.uv]\npackage=false\n[dependency-groups]\nbuild=[]\n"
@@ -160,7 +160,7 @@ class TestSourceBuilds:
             python = build_env / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
             return python, dict(os.environ), {"installed": {}, "fixture": "stdlib-only PEP 517 backend"}
 
-        with patch.object(dependency_builds, "_build_environment", side_effect=isolated):
+        with attribute(dependency_builds, "_build_environment", isolated):
             return prepare_dependency_builds(self.root, provider=self.provider)
 
     def test_source_build_with_a_verified_runtime_index_installs_only_locked_build_wheels(self) -> None:
@@ -233,7 +233,7 @@ class TestSourceBuilds:
                 args = [*args[:index_option], "--no-index", "--find-links", str(wheelhouse), *args[index_option + 2 :]]
             return run_safe_command(command, args, **kwargs)
 
-        with patch.object(dependency_builds, "run_safe_command", side_effect=local_registry):
+        with attribute(dependency_builds, "run_safe_command", local_registry):
             original_manifest = manifest.read_bytes()
             manifest.write_bytes(original_manifest.replace(b"[tool.uv.sources]\n", b'[tool.uv.sources]\nbuild-tool={path="../unapproved"}\n'))
             with pytest.raises(ValueError, match="release source overrides"):
@@ -274,13 +274,13 @@ class TestSourceBuilds:
         (wheel,) = self.build()
         interpreter, support = sys.executable, ">=3.15"
         if store := os.environ.get("RRT_TEST_NESTED_PYTHON_STORE", ""):
-            resources.enter_context(patch.dict(os.environ, {"UV_PYTHON_INSTALL_DIR": store}))
+            resources.enter_context(temporary_mapping(os.environ, {"UV_PYTHON_INSTALL_DIR": store}))
             interpreter, support = "3.15", ">=3.15,<3.16"
         manifest = ui / "pyproject.toml"
         manifest.write_bytes(f'[project]\nname="ui"\nversion="1"\nrequires-python="{support}"\n[tool.uv]\npackage=false\n'.encode())
         run_safe_command("uv", ["sync", "--offline", "--no-config", "--no-python-downloads", "--python", interpreter], cwd=ui)
         command = ["--root", str(self.root), "release", "dependencies"]
-        resources.enter_context(patch.object(dependency_sources.HttpSourceProvider, "read", side_effect=self.provider.read))
+        resources.enter_context(attribute(dependency_sources.HttpSourceProvider, "read", staticmethod(self.provider.read)))
         with redirect_stdout(io.StringIO()), redirect_stderr(errors := io.StringIO()):
             assert main(command) == 0, errors.getvalue()
 
@@ -304,7 +304,7 @@ class TestSourceBuilds:
             other_fields = [line for line in original.splitlines() if line.partition(b"=")[0].strip() != b"home"]
             config.write_bytes(b"\n".join([*other_fields, f"home = {other_home}".encode(), b""]))
             with (
-                patch.object(dependency_interpreter, "platform", SimpleNamespace(python_version=lambda: "3.16.0")),
+                attribute(dependency_interpreter, "platform", SimpleNamespace(python_version=lambda: "3.16.0")),
                 redirect_stdout(io.StringIO()),
                 redirect_stderr(errors := io.StringIO()),
             ):
@@ -320,7 +320,7 @@ class TestSourceBuilds:
 
         try:
             with (
-                patch.object(dependency_provenance, "_check_lock", change_configuration),
+                attribute(dependency_provenance, "_check_lock", change_configuration),
                 redirect_stdout(io.StringIO()),
                 redirect_stderr(errors := io.StringIO()),
             ):
@@ -354,7 +354,7 @@ class TestSourceBuilds:
         before = {path.name: path.read_bytes() for path in root.iterdir()}
         with (
             directory_alias(root, alias),
-            patch.object(dependency_build_receipts, "_key", side_effect=AssertionError("signing store must not be opened")),
+            attribute(dependency_build_receipts, "_key", raises(AssertionError("signing store must not be opened"))),
         ):
             for checkout, store in ((root, alias / "private store"), (root / "nested checkout", alias)):
                 with subtests.test(checkout=checkout, store=store), pytest.raises(ValueError, match="separate from the checkout"):
@@ -375,8 +375,8 @@ class TestSourceBuilds:
         # Model installer bookkeeping taking the live tree over the exact wheel ceiling.
         (site / "sample_pkg-1.2.3.dist-info/uv_cache.json").write_bytes(b" " * len(receipt.payload) + b"{}")
         with (
-            patch.object(dependency_build_receipts, "MAX_WHEEL_BYTES", len(receipt.payload)),
-            patch.object(dependency_build_receipts, "verify_build_receipt", return_value=receipt),
+            attribute(dependency_build_receipts, "MAX_WHEEL_BYTES", len(receipt.payload)),
+            attribute(dependency_build_receipts, "verify_build_receipt", returns(receipt)),
         ):
             verify_python_environment(self.graph)
         (scripts / "native-tool.exe").write_bytes(PAYLOAD.replace(b"\r\n", b"\n"))
@@ -404,7 +404,7 @@ class TestSourceBuilds:
             verify_build_receipt(self.root, "sample-pkg", "1.2.3", self.source)
 
     def test_failed_signing_key_creation_can_be_retried(self) -> None:
-        with patch.object(os, "fsync", side_effect=OSError("signing store unavailable")), pytest.raises(OSError, match="signing store unavailable"):
+        with attribute(os, "fsync", raises(OSError("signing store unavailable"))), pytest.raises(OSError, match="signing store unavailable"):
             dependency_build_receipts._key(self.store, create=True)
         assert list(self.store.iterdir()) == []
         key = dependency_build_receipts._key(self.store, create=True)
@@ -417,11 +417,11 @@ class TestSourceBuilds:
 
         def competing_signer(size):
             if size == 32:
-                with patch.object(dependency_build_receipts.secrets, "token_bytes", generate):
+                with attribute(dependency_build_receipts.secrets, "token_bytes", generate):
                     winner.append(dependency_build_receipts._key(self.store, create=True))
             return generate(size)
 
-        with patch.object(dependency_build_receipts.secrets, "token_bytes", competing_signer):
+        with attribute(dependency_build_receipts.secrets, "token_bytes", competing_signer):
             key = dependency_build_receipts._key(self.store, create=True)
         assert winner == [key]
         assert dependency_build_receipts._key(self.store) == key
@@ -473,7 +473,7 @@ class TestSourceBuilds:
                 raise OSError("first receipt unavailable")
             return rename(source, destination)
 
-        with patch.object(Path, "replace", interleave_receipts), pytest.raises(OSError, match="first receipt unavailable"):
+        with attribute(Path, "replace", interleave_receipts), pytest.raises(OSError, match="first receipt unavailable"):
             publish(self.root)
         assert not first.exists()
         assert verify_build_receipt(other, "sample-pkg", "1.2.3", self.source, directory=self.store).payload == self.wheel
@@ -521,12 +521,10 @@ class TestSourceBuilds:
         site = environment_site_packages(environment)
         scripts = environment / ("Scripts" if os.name == "nt" else "bin")
         with (
-            patch.object(dependency_sources, "HttpSourceProvider", return_value=self.provider),
-            patch.object(
-                dependency_provenance, "inspect_selected_installations", side_effect=partial(_dependency_probe.inspect_selected_installations, paths=(site,))
-            ),
-            patch.object(dependency_provenance.sysconfig, "get_path", return_value=str(scripts)),
-            patch.object(dependency_provenance, "_check_lock"),
+            attribute(dependency_sources, "HttpSourceProvider", returns(self.provider)),
+            attribute(dependency_provenance, "inspect_selected_installations", partial(_dependency_probe.inspect_selected_installations, paths=(site,))),
+            attribute(dependency_provenance.sysconfig, "get_path", returns(str(scripts))),
+            attribute(dependency_provenance, "_check_lock", returns(None)),
             redirect_stdout(io.StringIO()) as output,
             redirect_stderr(io.StringIO()) as errors,
         ):
@@ -548,7 +546,7 @@ class TestSourceBuilds:
         assert digest in original
         lock.write_bytes(original.replace(f"size={self.source['size']},".encode(), b"").replace(digest, b"sha256:" + b"0" * 64))
         with (
-            patch.object(dependency_sources, "HttpSourceProvider", return_value=self.provider),
+            attribute(dependency_sources, "HttpSourceProvider", returns(self.provider)),
             pytest.raises(ValueError, match="locked source archive differs"),
         ):
             dependency_builds.locked_sdist(self.graph, "sample-pkg")
@@ -562,7 +560,7 @@ class TestSourceBuilds:
 
         self.build()
         destination = self.root.parent / "runtime bundle"
-        with patch.object(runtime_policy_build, "_check_lock"):
+        with attribute(runtime_policy_build, "_check_lock", returns(None)):
             policy = record_runtime_policy(self.root, destination, provider=self.provider)
         assert verify_runtime(policy, environment=self.root / ".venv", artifacts=destination) == ("sample-pkg",)
         assert "key" not in {path.name for path in destination.iterdir()}
@@ -603,7 +601,7 @@ class TestSourceBuilds:
         with pytest.raises(ValueError, match="SHA-256"):
             verify_runtime(policy, environment=self.root / ".venv", artifacts=destination)
         retained.write_bytes(retained_bytes)
-        with patch.object(runtime_policy_build, "_check_lock"), pytest.raises(ValueError, match="missing"):
+        with attribute(runtime_policy_build, "_check_lock", returns(None)), pytest.raises(ValueError, match="missing"):
             record_runtime_policy(self.root, self.root.parent / "missing receipt bundle", provider=self.provider)
 
     def test_consumer_runtime_retains_only_the_supplier_and_its_locked_source_only_dependency(self) -> None:
@@ -659,7 +657,7 @@ class TestSourceBuilds:
             ],
         )
         bundle = self.root.parent / "runtime-bundle"
-        with patch.object(runtime_policy_build, "_check_lock"), patch.object(self.provider, "read", side_effect=read):
+        with attribute(runtime_policy_build, "_check_lock", returns(None)), attribute(self.provider, "read", read):
             policy = runtime_policy_build.record_runtime_policy(self.root, bundle, provider=self.provider, consumer=True)
         packages = {item["name"]: item for item in json.loads(policy.payload)["packages"]}
         assert set(packages) == {"research-repo-tools", "sample-pkg"}
@@ -676,7 +674,7 @@ class TestSourceBuilds:
         supplier_wheel = wheelhouse / "research_repo_tools-1.0-py3-none-any.whl"
         run_safe_command("uv", ["pip", "install", "--offline", "--no-config", "--no-deps", "--reinstall", "--python", str(python), str(supplier_wheel)])
         untrusted_bundle = self.root.parent / "direct-url-bundle"
-        with patch.object(runtime_policy_build, "_check_lock"), pytest.raises(ValueError, match="requires registry-installed distributions"):
+        with attribute(runtime_policy_build, "_check_lock", returns(None)), pytest.raises(ValueError, match="requires registry-installed distributions"):
             runtime_policy_build.record_runtime_policy(self.root, untrusted_bundle, provider=self.provider, consumer=True)
         assert not untrusted_bundle.exists()
         (self.root / "dependency-sources.toml").write_bytes(b'schema=1\n[projects.nested]\necosystem="python"\ndirectory="nested"\n')
@@ -691,7 +689,7 @@ class TestSourceBuilds:
         self.build()
         with (self.root / "pyproject.toml").open("ab") as stream:
             stream.write(b"\n# changed build inputs\n")
-        with patch.object(runtime_policy_build, "_check_lock"), pytest.raises(ValueError, match="stale"):
+        with attribute(runtime_policy_build, "_check_lock", returns(None)), pytest.raises(ValueError, match="stale"):
             record_runtime_policy(self.root, self.root.parent / "stale runtime bundle", provider=self.provider)
 
     def test_runtime_bundle_authenticates_the_copied_build_log_bytes(self) -> None:
@@ -707,16 +705,16 @@ class TestSourceBuilds:
             # changed observation at the subsequent retained-byte read only.
             return payload + b"changed between reads" if path.suffix == ".log" else payload
 
-        with patch.object(runtime_policy_build, "_check_lock"), patch.object(runtime_policy_build, "read_regular", side_effect=changed_copy):
+        with attribute(runtime_policy_build, "_check_lock", returns(None)), attribute(runtime_policy_build, "read_regular", changed_copy):
             with pytest.raises(ValueError, match="SHA-256"):
                 runtime_policy_build.record_runtime_policy(self.root, destination, provider=self.provider)
         assert not destination.exists()
 
     def test_bad_source_hash_never_installs_or_issues_receipt(self) -> None:
         self.provider.source += b"tampered"
-        with patch.object(dependency_builds, "_build_environment") as build, pytest.raises(ValueError, match="differs|missing"):
+        with attribute(dependency_builds, "_build_environment", Recorder()) as build, pytest.raises(ValueError, match="differs|missing"):
             prepare_dependency_builds(self.root, provider=self.provider)
-        build.assert_not_called()
+        assert not build.calls
         assert not self.store.exists()
         assert not (self.root / ".venv").exists()
 
@@ -753,8 +751,8 @@ class TestBuildPolicy:
             dist = PathDistribution(info)
             # Model native path lookup for importlib.metadata on POSIX. Windows
             # uses the actual distribution and filesystem without substitutions.
-            lookup = nullcontext() if os.name == "nt" else patch.object(dist, "locate_file", side_effect=lambda path: site / str(path).replace("\\", "/"))
-            with lookup, patch.object(_dependency_probe, "os", SimpleNamespace(vars(os), sep="\\")):
+            lookup = nullcontext() if os.name == "nt" else attribute(dist, "locate_file", Recorder(lambda path: site / str(path).replace("\\", "/")))
+            with lookup, attribute(_dependency_probe, "os", SimpleNamespace(vars(os), sep="\\")):
                 snapshot = DistributionSnapshot(dist)
             assert tuple(map(str, snapshot.records)) == ("sample/resource.bin", "sample-1.0.dist-info/METADATA")
             observed = inspect_distribution(snapshot)["files"]
@@ -775,14 +773,14 @@ class TestBuildPolicy:
             assert actual.samefile(differently_cased)
 
             # Model GetFinalPathNameByHandle on a case-insensitive volume.
-            with patch.object(Path, "resolve", return_value=actual):
+            with attribute(Path, "resolve", returns(actual)):
                 assert _dependency_probe._windows_record_spelling(site, site, declared, _dependency_probe._link_spellings) == PurePosixPath(
                     "sample/resource.bin"
                 )
                 different = site / "other"
                 different.write_bytes(PAYLOAD)
                 lstat = Path.lstat
-                with patch.object(Path, "lstat", lambda path: lstat(different if str(path) == str(differently_cased) else path)):
+                with attribute(Path, "lstat", lambda path: lstat(different if str(path) == str(differently_cased) else path)):
                     assert _dependency_probe._windows_record_spelling(site, site, declared, _dependency_probe._link_spellings) == declared
 
             if os.name == "nt" and {p.name for p in package.iterdir()} == {"resource.bin"}:
@@ -814,8 +812,8 @@ class TestBuildPolicy:
             declared_path = site / declared
             lstat, is_link = Path.lstat, Path.is_symlink
             with (
-                patch.object(Path, "is_symlink", lambda path: is_link(link if str(path) == str(declared_path) else path)),
-                patch.object(Path, "lstat", lambda path: lstat(link if str(path) == str(declared_path) else path)),
+                attribute(Path, "is_symlink", lambda path: is_link(link if str(path) == str(declared_path) else path)),
+                attribute(Path, "lstat", lambda path: lstat(link if str(path) == str(declared_path) else path)),
             ):
                 result = _dependency_probe._windows_record_spelling(site, site, declared, _dependency_probe._link_spellings)
             assert result == PurePosixPath("sample/resource.bin")
@@ -873,7 +871,7 @@ class TestBuildPolicy:
 
                 with (
                     subtests.test(selected=selected),
-                    patch.object(os, "open", side_effect=changed),
+                    attribute(os, "open", changed),
                     pytest.raises(ValueError, match="changed before reading"),
                 ):
                     distribution_inventory((site,))
@@ -899,7 +897,7 @@ class TestBuildPolicy:
             nested.mkdir()
             snapshot = distribution_inventory((site,))["sample"]
             with (
-                patch.object(Path, "is_junction", lambda path: path == nested),
+                attribute(Path, "is_junction", lambda path: path == nested),
                 pytest.raises(ValueError, match="sample: .*package directories: sample/nested"),
             ):
                 inspect_distribution(snapshot)
@@ -910,7 +908,7 @@ class TestBuildPolicy:
                     raise PermissionError("unreadable nested package directory")
                 return scandir(path)
 
-            with patch.object(os, "scandir", deny_nested), pytest.raises(PermissionError, match="unreadable nested"):
+            with attribute(os, "scandir", deny_nested), pytest.raises(PermissionError, match="unreadable nested"):
                 inspect_distribution(snapshot)
 
             # Model a dangling file link even on Windows hosts without symlink privileges.
@@ -924,8 +922,8 @@ class TestBuildPolicy:
                 return original_stat(path, **kwargs)
 
             with (
-                patch.object(Path, "stat", dangling_stat),
-                patch.object(Path, "is_symlink", lambda path: path == dangling or original_is_link(path)),
+                attribute(Path, "stat", dangling_stat),
+                attribute(Path, "is_symlink", lambda path: path == dangling or original_is_link(path)),
                 pytest.raises(ValueError, match="sample: installed package requires a regular file: sample/unrecorded"),
             ):
                 inspect_distribution(snapshot)
@@ -1023,8 +1021,8 @@ class TestBuildPolicy:
                         (site / "consumer-1.0.dist-info/RECORD").write_bytes(b"consumer-1.0.dist-info/METADATA,,\n")
 
                 with (
-                    patch.object(_dependency_probe, "_open_regular", counted_open),
-                    patch.object(dependency_provenance, "_published_wheel", side_effect=published),
+                    attribute(_dependency_probe, "_open_regular", counted_open),
+                    attribute(dependency_provenance, "_published_wheel", published),
                 ):
                     if damage is None:
                         verify_python_environment(graph)
@@ -1092,15 +1090,15 @@ class TestBuildPolicy:
                         assert size >= 0
                         assert size <= 4 * 1024 * 1024, "small files must not reserve the whole package allowance"
                         reads.append((path.name, size))
-                        return stream.read(size)
+                        return original_read(size)
 
-                    proxy = Mock(wraps=stream)
-                    proxy.read.side_effect = read
-                    yield proxy
+                    original_read = stream.read
+                    with attribute(stream, "read", read):
+                        yield stream
 
             expected = {name: hashlib.sha256(data).hexdigest() for name, data in contents.items()}
             total = sum(map(len, contents.values()))
-            with patch.object(_dependency_probe, "_open_regular", bounded_open):
+            with attribute(_dependency_probe, "_open_regular", bounded_open):
                 assert inspect_installation("sample", paths=(site,), limit=512 * 1024 * 1024)["files"] == expected
                 assert inspect_installation("sample", paths=(site,), limit=total)["files"] == expected
                 with pytest.raises(ValueError, match=rf"sample: installed\.bytes limit exceeded \(observed={total}, limit={total - 1}\)"):
@@ -1130,18 +1128,19 @@ class TestBuildPolicy:
                 policy = parse_build_policy({"packages": ["sample-pkg"], "group": "build"})
                 assert policy is not None
                 with (
-                    patch.dict(os.environ, inherited, clear=True),
-                    patch.object(dependency_builds, "run_safe_command") as run,
-                    patch.object(dependency_builds, "_tool_inventory", return_value={}),
+                    temporary_mapping(os.environ, inherited, clear=True),
+                    attribute(
+                        dependency_builds, "run_safe_command", Recorder(returns(subprocess.CompletedProcess([], 0, "# locked build requirements\n")))
+                    ) as run,
+                    attribute(dependency_builds, "_tool_inventory", returns({})),
                 ):
-                    run.return_value.stdout = "# locked build requirements\n"
                     _, environment, _ = dependency_builds._build_environment(root, root, policy, uv)
                 assert {key.upper(): value for key, value in environment.items()}[discovery_key.upper()] == r"C:\Native toolchain"
                 assert environment["PATH"] == "native-path"
                 assert environment["HOME"] == str(root / "home")
                 assert "PYTHONPATH" not in environment
                 assert "UV_INDEX_URL" not in environment
-                for call in run.call_args_list:
+                for call in run.calls:
                     assert call.kwargs["env"] == environment
 
     def test_source_build_selection_is_explicit_and_strict(self, subtests) -> None:
@@ -1218,7 +1217,7 @@ class TestBuildPolicy:
         observed = {"files": {path: hashlib.sha256(data).hexdigest() for path, data in files.items()}}
         for zip64 in (False, True):
             buffer = io.BytesIO()
-            with patch.object(zipfile, "ZIP_FILECOUNT_LIMIT", 2 if zip64 else 65535), zipfile.ZipFile(buffer, "w") as archive:
+            with attribute(zipfile, "ZIP_FILECOUNT_LIMIT", 2 if zip64 else 65535), zipfile.ZipFile(buffer, "w") as archive:
                 archive.comment = b"fixture"
                 for path, data in files.items():
                     archive.writestr(path, data)
@@ -1246,7 +1245,7 @@ class TestBuildPolicy:
                         result = read(size)
                         return result[:-1] if size == length_to_shorten else result
 
-                    with patch.object(stream, "read", side_effect=short_read), pytest.raises(ValueError, match=f"pkg: {expected_error}"):
+                    with attribute(stream, "read", short_read), pytest.raises(ValueError, match=f"pkg: {expected_error}"):
                         _wheel_archive.preflight("pkg", stream, limits, float("inf"))
             with pytest.raises(ValueError, match="ZIP64 end record|inconsistent ZIP central directory"):
                 verify(b"#!/usr/bin/env python3\n" + data, limits)
@@ -1270,7 +1269,7 @@ class TestBuildPolicy:
                 struct.pack_into("<I", damaged, end - 4, 2)
                 cases.append((damaged, limits, "ZIP64 locator"))
             for payload, bounds, diagnostic in cases:
-                with subtests.test(zip64=zip64, diagnostic=diagnostic), patch.object(zipfile, "ZipFile", side_effect=AssertionError("allocated ZIP index")):
+                with subtests.test(zip64=zip64, diagnostic=diagnostic), attribute(zipfile, "ZipFile", raises(AssertionError("allocated ZIP index"))):
                     with pytest.raises(ValueError, match=diagnostic):
                         verify(payload, bounds)
 
@@ -1294,9 +1293,11 @@ class TestBuildPolicy:
         member.file_size = 3
         for content in (b"ab", b"abcd"):
             with subtests.test(content=content):
-                archive = Mock(spec=zipfile.ZipFile)
-                archive.open.return_value = io.BytesIO(content)
-                with pytest.raises(ValueError, match="expanded wheel member differs from its declared size"):
+                with (
+                    zipfile.ZipFile(io.BytesIO(), "w") as archive,
+                    attribute(archive, "open", returns(io.BytesIO(content))),
+                    pytest.raises(ValueError, match="expanded wheel member differs from its declared size"),
+                ):
                     _wheel_archive.member_digest("sample", archive, member, NATIVE_WHEEL, 0, float("inf"))
 
     def test_empty_member_must_finish_its_final_read_within_the_deadline(self, subtests) -> None:
@@ -1304,7 +1305,7 @@ class TestBuildPolicy:
             archive.writestr("sample.dist-info/RECORD", b"")
             member = archive.getinfo("sample.dist-info/RECORD")
             for finish in (1, 3):
-                with subtests.test(finish=finish), patch.object(_wheel_archive.time, "monotonic", side_effect=[0, finish]):
+                with subtests.test(finish=finish), attribute(_wheel_archive.time, "monotonic", scripted([0, finish])):
                     if finish == 1:
                         assert _wheel_archive.member_digest("sample", archive, member, NATIVE_WHEEL, 0, 2) == hashlib.sha256(b"").hexdigest()
                     else:
@@ -1336,7 +1337,7 @@ class TestBuildPolicy:
             def verify(bounds):
                 dependency_provenance._verify_wheel_stream("sample", buffer, observed, limits=bounds, scripts=root / "bin", relocated_checks=checks)
 
-            with patch.object(_wheel_archive, "CHUNK_BYTES", 97), patch.object(zipfile.ZipExtFile, "read", bounded):
+            with attribute(_wheel_archive, "CHUNK_BYTES", 97), attribute(zipfile.ZipExtFile, "read", bounded):
                 verify(limits)
                 for bounds, diagnostic in (
                     (replace(limits, member_bytes=len(data) - 1), "wheel.member_bytes"),
@@ -1346,7 +1347,7 @@ class TestBuildPolicy:
                         verify(bounds)
             buffer.close()
             (check,) = checks
-            with patch.object(dependency_provenance.time, "monotonic", return_value=10**12):
+            with attribute(dependency_provenance.time, "monotonic", returns(10**12)):
                 check()
             alternate = root / "alternate"
             alternate.mkdir()
@@ -1354,7 +1355,7 @@ class TestBuildPolicy:
             for parents in ([alternate], [root.resolve(), alternate]):
                 with (
                     subtests.test(parents=parents),
-                    patch.object(Path, "resolve", side_effect=parents),
+                    attribute(Path, "resolve", scripted(parents)),
                     pytest.raises(ValueError, match="differs from the authenticated wheel"),
                 ):
                     check()
@@ -1379,12 +1380,12 @@ class TestBuildPolicy:
                 return result
 
             with (
-                patch.object(os, "read", side_effect=delayed_read) as observed,
-                patch.object(dependency_provenance.time, "monotonic", side_effect=lambda: now),
+                attribute(os, "read", Recorder(delayed_read)) as observed,
+                attribute(dependency_provenance.time, "monotonic", lambda: now),
                 pytest.raises(ValueError, match="sample: wheel verification exceeded"),
             ):
                 destination.verify(len(data), hashlib.sha256(data).hexdigest(), deadline=11.0)
-            observed.assert_called_once()
+            assert len(observed.calls) == 1
 
     def test_record_and_inventory_budgets_count_ignored_rows_and_live_files(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -1395,13 +1396,13 @@ class TestBuildPolicy:
             (root / "a,b").write_bytes(PAYLOAD)
             record = b'"a,b",,\r\nignored.pyc,,\r\n'
             (info / "RECORD").write_bytes(record)
-            with patch.object(_dependency_probe, "MAX_RECORD_BYTES", len(record) - 1), pytest.raises(ValueError, match="sample: installed.record_bytes"):
+            with attribute(_dependency_probe, "MAX_RECORD_BYTES", len(record) - 1), pytest.raises(ValueError, match="sample: installed.record_bytes"):
                 distribution_inventory((root,))
-            with patch.object(_dependency_probe, "MAX_RECORD_ROWS", 1), pytest.raises(ValueError, match="installed.record_rows.*observed=2, limit=1"):
+            with attribute(_dependency_probe, "MAX_RECORD_ROWS", 1), pytest.raises(ValueError, match="installed.record_rows.*observed=2, limit=1"):
                 distribution_inventory((root,))
-            with patch.object(_dependency_probe, "MAX_RECORD_ROW_BYTES", 4), pytest.raises(ValueError, match="installed.record_row_bytes"):
+            with attribute(_dependency_probe, "MAX_RECORD_ROW_BYTES", 4), pytest.raises(ValueError, match="installed.record_row_bytes"):
                 distribution_inventory((root,))
-            with _dependency_limits.verification_budget(), patch.object(_dependency_limits, "MAX_TOTAL_RECORDS", 3):
+            with _dependency_limits.verification_budget(), attribute(_dependency_limits, "MAX_TOTAL_RECORDS", 3):
                 snapshot = distribution_inventory((root,))["sample"]
                 with pytest.raises(ValueError, match="verification.inventory_entries.*observed=4, limit=3"):
                     distribution_inventory((root,))
@@ -1431,7 +1432,7 @@ class TestBuildPolicy:
                     archive.writestr(path, PAYLOAD, compress_type=method)
                 with (
                     subtests.test(path=path),
-                    patch.object(dependency_provenance, "member_digest", side_effect=AssertionError("inflated before preflight")),
+                    attribute(dependency_provenance, "member_digest", raises(AssertionError("inflated before preflight"))),
                     pytest.raises(ValueError, match=diagnostic),
                 ):
                     verify_wheel_payload("sample", buffer.getvalue(), observed, scripts=prefix / "bin")
@@ -1444,14 +1445,14 @@ class TestBuildPolicy:
                 archive.writestr(name, content)
         observed = {"files": {path: hashlib.sha256(content).hexdigest() for path, content in contents.items()}}
         with (
-            patch.object(dependency_provenance, "ARCHIVE_SECONDS", 0),
-            patch.object(zipfile, "ZipFile", side_effect=AssertionError("expired verification allocated the ZIP index")),
+            attribute(dependency_provenance, "ARCHIVE_SECONDS", 0),
+            attribute(zipfile, "ZipFile", raises(AssertionError("expired verification allocated the ZIP index"))),
             pytest.raises(ValueError, match="wheel verification exceeded"),
         ):
             verify_wheel_payload("sample", buffer.getvalue(), observed)
         with pytest.raises(ValueError, match="installed metadata directory"):
             verify_wheel_payload("sample", buffer.getvalue(), observed | {"metadata_root": "other-1.dist-info"})
-        with patch.object(_dependency_limits, "MAX_TOTAL_ENTRIES", 2, create=True), _dependency_limits.verification_budget():
+        with attribute(_dependency_limits, "MAX_TOTAL_ENTRIES", 2, raising=False), _dependency_limits.verification_budget():
             with pytest.raises(ValueError, match=r"verification\.entries.*observed=3, limit=2"):
                 verify_wheel_payload("sample", buffer.getvalue(), observed)
 
@@ -1462,7 +1463,7 @@ class TestBuildPolicy:
             for name, content in contents.items():
                 archive.writestr(name, content)
         observed = {"files": {path: hashlib.sha256(content).hexdigest() for path, content in contents.items()}}
-        with patch.object(_dependency_limits, "MAX_TOTAL_CONTENT", 15, create=True), _dependency_limits.verification_budget():
+        with attribute(_dependency_limits, "MAX_TOTAL_CONTENT", 15, raising=False), _dependency_limits.verification_budget():
             verify_wheel_payload("sample", buffer.getvalue(), observed)
             with pytest.raises(ValueError, match=r"verification\.content_bytes.*observed=16, limit=15"):
                 verify_wheel_payload("sample", buffer.getvalue(), observed)

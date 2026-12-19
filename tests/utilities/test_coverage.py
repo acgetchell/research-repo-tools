@@ -1,4 +1,4 @@
-"""Tests for coverage_report.py XML loading diagnostics."""
+"""Cobertura XML loading diagnostics."""
 
 from typing import TYPE_CHECKING
 from xml.etree import ElementTree as ET
@@ -23,13 +23,10 @@ def test_load_report_parse_error_includes_xml_diagnostic(tmp_path: Path) -> None
 
 
 def test_coverage_entries_reports_malformed_hit_counts() -> None:
-    root = ET.Element("coverage")
-    packages = ET.SubElement(root, "packages")
-    package = ET.SubElement(packages, "package")
-    classes = ET.SubElement(package, "classes")
-    class_element = ET.SubElement(classes, "class", {"filename": "src/lib.rs"})
-    lines = ET.SubElement(class_element, "lines")
-    ET.SubElement(lines, "line", {"number": "7", "hits": "NaN"})
+    root = ET.fromstring(
+        '<coverage><packages><package><classes><class filename="src/lib.rs"><lines>'
+        '<line number="7" hits="NaN"/></lines></class></classes></package></packages></coverage>'
+    )
     with pytest.raises(ValueError) as exc_info:
         list(coverage_entries(root))
     message = str(exc_info.value)

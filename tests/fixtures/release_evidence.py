@@ -14,7 +14,6 @@ import tempfile
 import zipfile
 from pathlib import Path
 from typing import Any, override
-from unittest.mock import patch
 
 from research_repo_tools import cli, config
 from research_repo_tools.release_evidence import (
@@ -25,6 +24,15 @@ from research_repo_tools.release_evidence import (
 from research_repo_tools.release_validation import (
     ValidationPolicy,
 )
+
+if __name__ == "__main__":
+    # Python -I omits the test tree when the workflow runs this file by path.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from tests.doubles import raises, returns, substitute, temporary_mapping
+
+if __name__ == "__main__":
+    sys.path.pop(0)
 
 COMMIT = "a" * 40
 
@@ -90,9 +98,9 @@ def interface_fixture(root, arguments):
     provider = Provider(SOURCE)
     provider.retain(create_evidence_manifest(SOURCE, "1.2.3", COMMIT, 123, 2, provider.read))
     with (
-        patch("research_repo_tools.release_interfaces.api", side_effect=lambda endpoint, **kwargs: provider.read(endpoint)),
-        patch("research_repo_tools.release_interfaces.require_release_checkout"),
-        patch("research_repo_tools.release_validation.subprocess.run", provider.execute),
+        substitute("research_repo_tools.release_interfaces.api", lambda endpoint, **kwargs: provider.read(endpoint)),
+        substitute("research_repo_tools.release_interfaces.require_release_checkout", returns(None)),
+        substitute("research_repo_tools.release_validation.subprocess.run", provider.execute),
     ):
         return cli.main(["--root", str(root), *arguments])
 
@@ -426,16 +434,16 @@ class WorkflowProvider(DraftProvider):
 def workflow_io(provider: WorkflowProvider):
     """Route GitHub and Git calls from the draft workflow to this scenario's provider."""
     with (
-        patch("research_repo_tools.release_validation.subprocess.run", provider.execute),
-        patch("research_repo_tools.release_drafts.api", side_effect=lambda endpoint, **kw: provider.read(endpoint)),
-        patch("research_repo_tools.draft_workflow.api", side_effect=lambda endpoint, **kw: provider.read(endpoint)),
-        patch("research_repo_tools.release_validation.api", side_effect=lambda endpoint, **kw: provider.read(endpoint)),
-        patch("research_repo_tools.release_drafts._api", side_effect=lambda root, repo, endpoint, **kw: provider.read(endpoint)),
-        patch("research_repo_tools.release_assets.run_command_bytes", provider.gh),
-        patch("research_repo_tools.release_publishing._api", side_effect=lambda root, repo, endpoint, **kw: provider.read(endpoint)),
-        patch("research_repo_tools.release_interfaces.require_release_checkout"),
-        patch("research_repo_tools.release_publishing.require_release_checkout"),
-        patch("research_repo_tools.release_publishing.run_git_command", return_value=subprocess.CompletedProcess([], 0, COMMIT, "")),
+        substitute("research_repo_tools.release_validation.subprocess.run", provider.execute),
+        substitute("research_repo_tools.release_drafts.api", lambda endpoint, **kw: provider.read(endpoint)),
+        substitute("research_repo_tools.draft_workflow.api", lambda endpoint, **kw: provider.read(endpoint)),
+        substitute("research_repo_tools.release_validation.api", lambda endpoint, **kw: provider.read(endpoint)),
+        substitute("research_repo_tools.release_drafts._api", lambda root, repo, endpoint, **kw: provider.read(endpoint)),
+        substitute("research_repo_tools.release_assets.run_command_bytes", provider.gh),
+        substitute("research_repo_tools.release_publishing._api", lambda root, repo, endpoint, **kw: provider.read(endpoint)),
+        substitute("research_repo_tools.release_interfaces.require_release_checkout", returns(None)),
+        substitute("research_repo_tools.release_publishing.require_release_checkout", returns(None)),
+        substitute("research_repo_tools.release_publishing.run_git_command", returns(subprocess.CompletedProcess([], 0, COMMIT, ""))),
     ):
         yield
 
@@ -464,9 +472,9 @@ def workflow_fixture(arguments):
     provider.recovery_run.update(path=provider.tag_workflow["path"], name=provider.tag_workflow["name"])
     with (
         workflow_io(provider),
-        patch("research_repo_tools.release_interfaces.api", side_effect=lambda endpoint, **kw: provider.read(endpoint)),
-        patch("research_repo_tools.toolchain.Runtime.sync", side_effect=AssertionError("draft workflow must not install contributor tools")),
-        patch("research_repo_tools.toolchain.Runtime.inspect", side_effect=AssertionError("draft workflow must not probe contributor tools")),
+        substitute("research_repo_tools.release_interfaces.api", lambda endpoint, **kw: provider.read(endpoint)),
+        substitute("research_repo_tools.toolchain.Runtime.sync", raises(AssertionError("draft workflow must not install contributor tools"))),
+        substitute("research_repo_tools.toolchain.Runtime.inspect", raises(AssertionError("draft workflow must not probe contributor tools"))),
     ):
         sys.argv = ["research_repo_tools", *arguments[len(expected) :]]
         try:
@@ -517,21 +525,18 @@ def stage_failed_writer(root, run, release_id, evidence_mode):
     with (
         contextlib.ExitStack() as fixture,
         workflow_io(provider),
-        patch("research_repo_tools.release_workflow.run_git_command", return_value=git),
-        patch("research_repo_tools.release_workflow.require_release_checkout"),
-        patch("research_repo_tools.release_assets.require_release_checkout"),
-        patch("research_repo_tools.release_assets.run_command_bytes", side_effect=github),
-        patch(
-            "research_repo_tools.release_assets._download",
-            side_effect=lambda root, repo, identifier, limit: files[member] if identifier == 411 else b"",
-        ),
-        patch("research_repo_tools.release_workflow._released_workflow_policy", return_value=None),
-        patch("research_repo_tools.measurement.resolve_revision", return_value=COMMIT),
+        substitute("research_repo_tools.release_workflow.run_git_command", returns(git)),
+        substitute("research_repo_tools.release_workflow.require_release_checkout", returns(None)),
+        substitute("research_repo_tools.release_assets.require_release_checkout", returns(None)),
+        substitute("research_repo_tools.release_assets.run_command_bytes", github),
+        substitute("research_repo_tools.release_assets._download", lambda root, repo, identifier, limit: files[member] if identifier == 411 else b""),
+        substitute("research_repo_tools.release_workflow._released_workflow_policy", returns(None)),
+        substitute("research_repo_tools.measurement.resolve_revision", returns(COMMIT)),
     ):
         if evidence_mode == "supplied":
             selection = (root / "accepted.json").read_bytes()
-            fixture.enter_context(patch("research_repo_tools.release_workflow._verified_files", return_value=(selection, files)))
-            fixture.enter_context(patch("research_repo_tools.release_workflow._state", return_value=root / "staging"))
+            fixture.enter_context(substitute("research_repo_tools.release_workflow._verified_files", returns((selection, files))))
+            fixture.enter_context(substitute("research_repo_tools.release_workflow._state", returns(root / "staging")))
         return cli.main(["--root", str(root / "observed"), "release", "workflow", "stage", "--approve", "--recover-draft", run, release_id])
 
 
@@ -549,7 +554,7 @@ class AuthenticatedDraft:
         self.writer.mkdir()
         self.state = self.root / "durable-state"
         self.provider = WorkflowProvider()
-        stack.enter_context(patch.dict(os.environ, {"GITHUB_REPOSITORY": "example/package", "GITHUB_RUN_ID": "101", "GITHUB_RUN_ATTEMPT": "1"}))
+        stack.enter_context(temporary_mapping(os.environ, {"GITHUB_REPOSITORY": "example/package", "GITHUB_RUN_ID": "101", "GITHUB_RUN_ATTEMPT": "1"}))
         self.source = TagSource("refs/tags/v1.2.3", COMMIT)
         self.policy = TagPushPolicy(
             "example/package", ".github/workflows/prepare.yml", "Prepare draft", (("verify", ("Verify source",)),), artifact_prefix="draft-handoff"

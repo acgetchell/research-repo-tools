@@ -14,7 +14,6 @@ from dataclasses import replace
 from email.message import Message
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import pytest
 
@@ -35,6 +34,7 @@ from research_repo_tools import (
 )
 from research_repo_tools.toolchain_clean import apply_clean, plan_clean
 from research_repo_tools.toolchain_config import CargoTool, RustToolchain, Toolchain, load
+from tests.doubles import Recorder, attribute, raises, returns, scripted, substitute, temporary_mapping
 
 
 class TestToolchainConsumer:
@@ -43,7 +43,7 @@ class TestToolchainConsumer:
         for fetch in (lambda: toolchain_upgrade.latest_stable("git-cliff"), runtime._install_rustup):
             response = io.BytesIO(b"unavailable")
             failure = urllib.error.HTTPError("https://example.invalid/", 503, "unavailable", Message(), response)
-            with subtests.test(fetch=fetch), patch("urllib.request.OpenerDirector.open", side_effect=failure):
+            with subtests.test(fetch=fetch), substitute("urllib.request.OpenerDirector.open", raises(failure)):
                 with pytest.raises(urllib.error.HTTPError) as caught:
                     fetch()
                 assert caught.value is failure
@@ -66,7 +66,7 @@ class TestToolchainConsumer:
             output = "uv 0.13.13\n" if args == ["--version"] else ""
             return subprocess.CompletedProcess([command, *args], 0, output, "")
 
-        with patch.dict(os.environ, {"PATH": directory.name}), patch.object(toolchain, "run_safe_command", side_effect=run):
+        with temporary_mapping(os.environ, {"PATH": directory.name}), attribute(toolchain, "run_safe_command", run):
             uv, shell = runtime.uv_status(), runtime.shell_status()
         assert uv.ok and Path(uv.path).samefile(executables["uv"])
         assert shell.ok and Path(shell.path).samefile(executables["sh"])
@@ -135,11 +135,11 @@ class TestToolchainConsumer:
                 return 19
 
             with (
-                patch.dict(os.environ, environment),
-                patch.object(release_runtime, "sys", isolated),
-                patch.object(toolchain.Runtime, "environment", side_effect=AssertionError("ordinary runtime must not probe checkout Python")),
-                patch.object(toolchain, "_probe", wraps=toolchain._probe) as probe,
-                patch.object(release_interfaces, "run", side_effect=dispatch),
+                temporary_mapping(os.environ, environment),
+                attribute(release_runtime, "sys", isolated),
+                attribute(toolchain.Runtime, "environment", raises(AssertionError("ordinary runtime must not probe checkout Python"))),
+                attribute(toolchain, "_probe", Recorder(toolchain._probe)) as probe,
+                attribute(release_interfaces, "run", dispatch),
             ):
                 assert (
                     cli.main(
@@ -163,20 +163,20 @@ class TestToolchainConsumer:
                     )
                     == 19
                 )
-                assert Path(probe.call_args.args[0]).resolve() == uv.resolve()
-                assert not probe.call_args.kwargs["cwd"].is_relative_to(root)
-                assert "PYTHONPATH" not in probe.call_args.kwargs["env"]
+                assert Path(probe.calls[-1].args[0]).resolve() == uv.resolve()
+                assert not probe.calls[-1].kwargs["cwd"].is_relative_to(root)
+                assert "PYTHONPATH" not in probe.calls[-1].kwargs["env"]
                 assert os.environ["PATH"] == environment["PATH"]
                 assert os.environ["PYTHONPATH"] == str(root)
                 assert release_validation._GH_EXECUTABLE.get() == "gh"
-                probe.reset_mock()
+                probe.calls.clear()
                 with (
-                    patch.dict(os.environ, {"UV_PYTHON_INSTALL_DIR": str(root / ".venv")}),
+                    temporary_mapping(os.environ, {"UV_PYTHON_INSTALL_DIR": str(root / ".venv")}),
                     pytest.raises(ValueError, match="UV_PYTHON_INSTALL_DIR must be an absolute managed location outside"),
                     release_runtime.isolated_release_runtime(config.load(root=root)),
                 ):
                     pytest.fail("unsafe runtime must never dispatch")
-                probe.assert_not_called()
+                assert not probe.calls
 
     def test_cargo_build_cache_reuses_compilation_without_reusing_installations(self):
         with tempfile.TemporaryDirectory(prefix="cargo cache café ") as directory:
@@ -193,22 +193,24 @@ class TestToolchainConsumer:
                 )
             ):
                 with (
-                    patch.dict(os.environ, {"RESEARCH_REPO_TOOLS_HOME": str(root / str(index)), "RESEARCH_REPO_TOOLS_CARGO_BUILD_HOME": str(build_home)}),
-                    patch.object(toolchain, "host_target", return_value=host),
-                    patch.object(toolchain, "_probe", return_value=ready),
+                    temporary_mapping(
+                        os.environ, {"RESEARCH_REPO_TOOLS_HOME": str(root / str(index)), "RESEARCH_REPO_TOOLS_CARGO_BUILD_HOME": str(build_home)}
+                    ),
+                    attribute(toolchain, "host_target", returns(host)),
+                    attribute(toolchain, "_probe", returns(ready)),
                 ):
                     tool = CargoTool("git-cliff", version, "git-cliff", ("--version",))
                     runtime = toolchain.Runtime(Toolchain(root, "0.13.6", "3.15", RustToolchain(channel, (), (), "minimal"), (tool,)))
                     with (
-                        patch.object(runtime, "uv_status", return_value=ready),
-                        patch.object(runtime, "python_status", return_value=ready),
-                        patch.object(runtime, "shell_status", return_value=ready),
-                        patch.object(runtime, "rust_statuses", return_value=[ready]),
-                        patch.object(runtime, "cargo_status", side_effect=[replace(ready, ok=False), ready]),
-                        patch.object(runtime, "_install") as install,
+                        attribute(runtime, "uv_status", returns(ready)),
+                        attribute(runtime, "python_status", returns(ready)),
+                        attribute(runtime, "shell_status", returns(ready)),
+                        attribute(runtime, "rust_statuses", returns([ready])),
+                        attribute(runtime, "cargo_status", scripted([replace(ready, ok=False), ready])),
+                        attribute(runtime, "_install", Recorder()) as install,
                     ):
                         runtime.sync()
-                    args = install.call_args.args[1]
+                    args = install.calls[-1].args[1]
                     assert "--locked" in args
                     assert f"={version}" in args
                     commands.append(args)
@@ -220,7 +222,7 @@ class TestToolchainConsumer:
             assert not build_home.exists(), "inspection or command planning created a cache"
 
     def test_cargo_build_cache_override_requires_an_absolute_path(self):
-        with patch.dict(os.environ, {"RESEARCH_REPO_TOOLS_CARGO_BUILD_HOME": "relative-cache"}):
+        with temporary_mapping(os.environ, {"RESEARCH_REPO_TOOLS_CARGO_BUILD_HOME": "relative-cache"}):
             with pytest.raises(ValueError, match="CARGO_BUILD_HOME must be absolute"):
                 toolchain.Runtime(Toolchain(Path.cwd(), "0.13.6", "3.15", None, ()))
 
@@ -278,9 +280,30 @@ class TestToolchainConsumer:
                 with subtests.test(updates=updates), pytest.raises(ValueError):
                     replace(plan, **updates)
 
+    def test_adoption_snapshot_rejects_portable_aliases_and_file_directory_overlaps(self, subtests):
+        root = Path.cwd()
+        original = "café.toml"
+        plan = python_adoption.PythonAdoptionPlan(
+            root,
+            python_baseline.baseline(),
+            ((original, b"before"),),
+            (original,),
+            ((original, b"after"),),
+            Toolchain(root, "0.13.0", "3.15", None, ()),
+            (),
+            None,
+        )
+        for name, reason in (("CAFE\u0301.toml", "duplicate"), ("cafe\u0301.toml/child", "overlapping")):
+            with subtests.test(name=name), pytest.raises(ValueError, match=reason):
+                replace(
+                    plan, originals=((name, b"copy"), *plan.originals), inventory=(*plan.inventory, name), replacements=(*plan.replacements, (name, b"new"))
+                )
+        assert plan.changed_paths == (original,)
+        assert replace(plan, originals=(*plan.originals, ("other.toml", None))).originals[-1] == ("other.toml", None)
+
     def test_binary_release_rejects_ambiguous_draft_status(self):
         payload = b'{"draft":true,"draft":false,"prerelease":false,"tag_name":"v1.0.0"}'
-        with patch.object(prebuilt_tools, "open_https", return_value=io.BytesIO(payload)):
+        with attribute(prebuilt_tools, "open_https", returns(io.BytesIO(payload))):
             with pytest.raises(ValueError, match="duplicate"):
                 prebuilt_tools.release_metadata("gitleaks", "latest")
 
@@ -291,13 +314,13 @@ class TestToolchainConsumer:
             b"[" * 2000 + b"0" + b"]" * 2000,
         ):
             with subtests.test(payload=payload[:80]):
-                with patch.object(toolchain_upgrade, "open_https", return_value=io.BytesIO(payload)):
+                with attribute(toolchain_upgrade, "open_https", returns(io.BytesIO(payload))):
                     with pytest.raises(ValueError):
                         toolchain_upgrade.latest_stable("git-cliff")
 
     def test_registry_accepts_unicode_separators_in_future_fields(self):
         payload = '{"name":"git-cliff","vers":"3.0.0","yanked":false,"future":"before\u2028after"}\n'.encode()
-        with patch.object(toolchain_upgrade, "open_https", return_value=io.BytesIO(payload)):
+        with attribute(toolchain_upgrade, "open_https", returns(io.BytesIO(payload))):
             assert toolchain_upgrade.latest_stable("git-cliff") == "3.0.0"
 
     def test_adoption_preserves_unicode_prose_and_removes_only_real_target_mirrors(self, subtests):
@@ -327,10 +350,10 @@ class TestToolchainConsumer:
                         return subprocess.CompletedProcess([], 0, "", "")
 
                     with (
-                        patch.object(python_adoption, "select_files", return_value=tuple(before)),
-                        patch.object(python_adoption, "get_safe_executable", return_value="mock-uv"),
-                        patch.object(toolchain.Runtime, "uv_status", return_value=toolchain.Status("uv", "0.12.19", "0.12.19", "mock-uv", True)),
-                        patch.object(python_adoption, "run_safe_command", side_effect=execute),
+                        attribute(python_adoption, "select_files", returns(tuple(before))),
+                        attribute(python_adoption, "get_safe_executable", returns("mock-uv")),
+                        attribute(toolchain.Runtime, "uv_status", returns(toolchain.Status("uv", "0.12.19", "0.12.19", "mock-uv", True))),
+                        attribute(python_adoption, "run_safe_command", execute),
                     ):
                         plan = python_adoption.plan_python_adoption(config.load(root=root))
                     assert {path.name: path.read_bytes() for path in root.iterdir()} == before
@@ -381,12 +404,12 @@ class TestToolchainConsumer:
                     raise failure
 
                 with (
-                    patch.object(python_adoption, "select_files", return_value=plan.inventory),
-                    patch.object(python_adoption, "get_safe_executable", return_value="mock-uv"),
-                    patch.object(toolchain.Runtime, "sync"),
-                    patch.object(toolchain.Runtime, "environment", return_value={}),
-                    patch.object(python_adoption, "_sync", side_effect=failed_sync),
-                    patch.object(Path, "rename", interrupted_rename),
+                    attribute(python_adoption, "select_files", returns(plan.inventory)),
+                    attribute(python_adoption, "get_safe_executable", returns("mock-uv")),
+                    attribute(toolchain.Runtime, "sync", returns(None)),
+                    attribute(toolchain.Runtime, "environment", returns({})),
+                    attribute(python_adoption, "_sync", failed_sync),
+                    attribute(Path, "rename", interrupted_rename),
                     pytest.raises(BaseException) as caught,
                 ):
                     python_adoption.apply_python_adoption(plan)
@@ -436,10 +459,10 @@ class TestToolchainConsumer:
                 return subprocess.CompletedProcess([], 0, "", "")
 
             with (
-                patch.object(python_adoption, "select_files", return_value=inventory),
-                patch.object(python_adoption, "get_safe_executable", return_value="mock-uv"),
-                patch.object(toolchain.Runtime, "uv_status", return_value=toolchain.Status("uv", "0.12.19", "0.12.19", "mock-uv", True)),
-                patch.object(python_adoption, "run_safe_command", side_effect=execute) as runner,
+                attribute(python_adoption, "select_files", returns(inventory)),
+                attribute(python_adoption, "get_safe_executable", returns("mock-uv")),
+                attribute(toolchain.Runtime, "uv_status", returns(toolchain.Status("uv", "0.12.19", "0.12.19", "mock-uv", True))),
+                attribute(python_adoption, "run_safe_command", Recorder(execute)) as runner,
             ):
                 plan = python_adoption.plan_python_adoption(config.load(root=root))
                 other = root / "external environment"
@@ -447,16 +470,16 @@ class TestToolchainConsumer:
                 (other / "pyvenv.cfg").write_bytes(b"external environment\r\n")
                 environment = root / ".venv"
                 if os.name == "nt":
-                    subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(environment), str(other)], capture_output=True, check=True)
+                    subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(environment), str(other)], timeout=60, capture_output=True, check=True)
                     assert environment.is_junction()
                 else:
                     environment.symlink_to(other, target_is_directory=True)
                     assert environment.is_symlink()
                 assert environment.resolve() == other
-                runner.reset_mock()
+                runner.calls.clear()
                 with pytest.raises(ValueError, match="regular project virtual environment"):
                     python_adoption.apply_python_adoption(plan)
-                runner.assert_not_called()
+                assert not runner.calls
             assert before == {name: (root / name).read_bytes() for name in inventory}
             assert (other / "pyvenv.cfg").read_bytes() == b"external environment\r\n"
             assert not (root / "uv.lock").exists()
@@ -473,7 +496,7 @@ class TestToolchainConsumer:
                 )
                 (path / ".python-version").write_bytes(b"3.15\r\n")
                 (path / "rust-toolchain.toml").write_bytes(b'[toolchain]\nchannel="1.98.0"\n')
-            with patch.dict(os.environ, {"RESEARCH_REPO_TOOLS_HOME": str(root / "managed")}):
+            with temporary_mapping(os.environ, {"RESEARCH_REPO_TOOLS_HOME": str(root / "managed")}):
                 settings = config.load(root=consumer)
                 runtime = toolchain.Runtime(load(settings))
                 obsolete = runtime.cargo_root(runtime.plan.cargo[0]).with_name("2.13.0")
@@ -488,7 +511,7 @@ class TestToolchainConsumer:
             root = Path(directory).resolve()
             (root / "pyproject.toml").write_bytes(b'[tool.uv]\nrequired-version="==0.12.19"\n')
             (root / ".python-version").write_bytes(b"3.15\r\n")
-            with patch.dict(os.environ, {"RESEARCH_REPO_TOOLS_HOME": str(root / "managed"), "UV_TOOL_DIR": str(root / "tools")}):
+            with temporary_mapping(os.environ, {"RESEARCH_REPO_TOOLS_HOME": str(root / "managed"), "UV_TOOL_DIR": str(root / "tools")}):
                 settings = config.load(root=root)
                 runtime = toolchain.Runtime(load(settings))
                 system = "windows" if "windows" in runtime.host else "macos" if "darwin" in runtime.host else "linux"
@@ -499,7 +522,7 @@ class TestToolchainConsumer:
                 (old / "sentinel").write_bytes(b"obsolete private interpreter")
                 alias = old.with_name(key.replace("3.13.7", "3.13"))
                 if os.name == "nt":
-                    subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(alias), str(old)], capture_output=True, check=True)
+                    subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(alias), str(old)], timeout=60, capture_output=True, check=True)
                     assert alias.is_junction()
                 else:
                     alias.symlink_to(old, target_is_directory=True)
@@ -520,8 +543,8 @@ class TestToolchainConsumer:
                     return subprocess.CompletedProcess([], 0, output, "")
 
                 with (
-                    patch.object(toolchain.Runtime, "uv_status", return_value=toolchain.Status("uv", "0.12.19", "0.12.19", "mock-uv", True)),
-                    patch.object(toolchain_clean, "run_safe_command", side_effect=inventory),
+                    attribute(toolchain.Runtime, "uv_status", returns(toolchain.Status("uv", "0.12.19", "0.12.19", "mock-uv", True))),
+                    attribute(toolchain_clean, "run_safe_command", inventory),
                 ):
                     preview = plan_clean(settings)
                     assert [entry.path for entry in preview.removals] == [alias, old]
@@ -540,7 +563,7 @@ class TestToolchainConsumer:
             )
             (root / ".python-version").write_bytes(b"3.15\r\n")
             (root / "rust-toolchain.toml").write_bytes(b'[toolchain]\r\nchannel="1.98.0"\r\n')
-            with patch.dict(os.environ, {"RESEARCH_REPO_TOOLS_HOME": str(root / "managed")}):
+            with temporary_mapping(os.environ, {"RESEARCH_REPO_TOOLS_HOME": str(root / "managed")}):
                 settings = config.load(root=root)
                 runtime = toolchain.Runtime(load(settings))
                 cargo = runtime.cargo_root(runtime.plan.cargo[0])
@@ -578,7 +601,9 @@ class TestManagedReleaseConsumer:
         (self.root / ".python-version").write_bytes(b"3.15\n")
         self.originals = {path: path.read_bytes() for path in self.root.iterdir()}
         resources.enter_context(
-            patch.dict(os.environ, {"RESEARCH_REPO_TOOLS_HOME": str(self.root / "managed"), "GITHUB_TOKEN": "synthetic-github", "GH_TOKEN": "synthetic-gh"})
+            temporary_mapping(
+                os.environ, {"RESEARCH_REPO_TOOLS_HOME": str(self.root / "managed"), "GITHUB_TOKEN": "synthetic-github", "GH_TOKEN": "synthetic-gh"}
+            )
         )
         runtime = toolchain.Runtime(load(config.load(root=self.root)))
         tool = runtime.plan.binaries[0]
@@ -630,12 +655,12 @@ class TestManagedReleaseConsumer:
             )
             return process.run_command(sys.executable, ["-I", "-X", "utf8", "-c", code, command], cwd=cwd, env=env)
 
-        resources.enter_context(patch.object(prebuilt_tools, "open_https", side_effect=metadata))
-        resources.enter_context(patch("urllib.request.build_opener", return_value=AssetOpener()))
-        resources.enter_context(patch.object(prebuilt_tools, "run_safe_command", side_effect=probe))
+        resources.enter_context(attribute(prebuilt_tools, "open_https", metadata))
+        resources.enter_context(substitute("urllib.request.build_opener", returns(AssetOpener())))
+        resources.enter_context(attribute(prebuilt_tools, "run_safe_command", probe))
         # Binary-only sync must work even when ordinary tools are unavailable.
         for name in ("sync", "inspect", "uv_status", "python_status"):
-            resources.enter_context(patch.object(toolchain.Runtime, name, side_effect=AssertionError(f"binary sync called {name}")))
+            resources.enter_context(attribute(toolchain.Runtime, name, raises(AssertionError(f"binary sync called {name}"))))
 
     def invoke(self):
         stdout, stderr = io.StringIO(), io.StringIO()
@@ -682,7 +707,7 @@ class TestManagedReleaseConsumer:
                     raise _SharingViolation("staged executable is in use")
             return replace(source, destination)
 
-        with patch.object(os, "replace", side_effect=replace_with_contention):
+        with attribute(os, "replace", replace_with_contention):
             status, _, stderr = self.invoke()
         assert status == 0, stderr
         assert self.target.read_bytes() == self.payload
@@ -706,7 +731,7 @@ class TestManagedReleaseConsumer:
                         raise error
                     return replace(source, destination)
 
-                with patch.object(os, "replace", side_effect=fail_publication), patch("time.sleep"):
+                with attribute(os, "replace", fail_publication), substitute("time.sleep", returns(None)):
                     status, _, stderr = self.invoke()
                 assert status == 1
                 assert str(error) in stderr

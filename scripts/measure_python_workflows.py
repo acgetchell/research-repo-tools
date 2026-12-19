@@ -130,7 +130,7 @@ def check_origin(source: Path) -> None:
 
 def worker(mode: str, root: Path, inventory: Path) -> None:
     """Measure the selected Python workflow using the frozen file inventory."""
-    from unittest.mock import patch
+    from contextlib import contextmanager
 
     from research_repo_tools import config, python_checks, selection
 
@@ -165,7 +165,17 @@ def worker(mode: str, root: Path, inventory: Path) -> None:
         selected = native_select(*args, **kwargs)
         return selected
 
-    with patch.object(selection, "run_git_bytes", return_value=subprocess.CompletedProcess([], 0, payload, b"")):
+    @contextmanager
+    def instrument(owner, name, operation):
+        original = getattr(owner, name)
+        try:
+            setattr(owner, name, operation)
+            yield
+        finally:
+            setattr(owner, name, original)
+
+    frozen = subprocess.CompletedProcess([], 0, payload, b"")
+    with instrument(selection, "run_git_bytes", lambda *args, **kwargs: frozen):
         if mode in {"selection", "selection-warm"}:
             iterations = 20 if mode == "selection-warm" else 1
             if mode == "selection-warm":
@@ -175,12 +185,12 @@ def worker(mode: str, root: Path, inventory: Path) -> None:
             for _ in range(iterations):
                 selected = selection.select_files(root, include=("*.py", "*.pyi"))
             elapsed = (time.perf_counter() - start) / iterations
-            with patch.object(Path, "resolve", resolve):
+            with instrument(Path, "resolve", resolve):
                 counted = selection.select_files(root, include=("*.py", "*.pyi"))
             if counted != selected:
                 raise ValueError("selection changed between timing and resolution counting")
         else:
-            with patch.object(python_checks, "run_command_live", run), patch.object(python_checks, "select_files", select):
+            with instrument(python_checks, "run_command_live", run), instrument(python_checks, "select_files", select):
                 start = time.perf_counter()
                 status = python_checks.run(config.load(root=root), "check")
                 elapsed = time.perf_counter() - start

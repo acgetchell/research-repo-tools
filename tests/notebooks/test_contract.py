@@ -242,7 +242,7 @@ def test_real_kernel_uses_project_interpreter_cwd_and_fresh_state(consumer):
         ("raise ValueError('sentinel tag cannot conceal errors')", {"tags": ["research-repo-tools-never-skip"]}, "CellExecutionError", 30),
     ],
 )
-def test_real_cell_failure_and_timeout_publish_failed_report_and_stop(consumer, source, metadata, error, timeout):
+def test_real_cell_failure_and_timeout_publish_failed_report_and_stop(consumer, source, metadata, error, timeout, capsys):
     path = write(consumer.root / "notebooks" / "failure.ipynb", source, cell_id="fail-here", metadata=metadata)
     next_path = write(consumer.root / "notebooks" / "not-run.ipynb")
     original = path.read_bytes()
@@ -250,6 +250,9 @@ def test_real_cell_failure_and_timeout_publish_failed_report_and_stop(consumer, 
     output = consumer.root / "target/notebooks/notebooks/failure.ipynb"
     report = json.loads(output.with_suffix(".report.json").read_bytes())
     assert report["status"] == "failed" and report["error"]["type"] == error
+    stderr = capsys.readouterr().err
+    assert error in stderr and source not in stderr
+    assert source not in report["error"]["message"]
     assert report["failed_cell"] == {"index": 1, "id": "fail-here"}
     assert not (output.parent / "not-run.ipynb").exists()
     assert path.read_bytes() == original
@@ -319,11 +322,12 @@ def test_missing_optional_dependency_has_cli_guidance(consumer, monkeypatch, cap
     path = write(consumer.root / "input.ipynb")
 
     def missing(name):
-        raise ModuleNotFoundError(name)
+        raise ModuleNotFoundError(f"No module named {name!r}", name=name)
 
     monkeypatch.setattr(notebooks, "import_module", missing)
     assert cli.main(["--root", str(consumer.root), "notebooks", "check", str(path)]) == 1
-    assert "research-repo-tools[notebooks]" in capsys.readouterr().err
+    diagnostic = capsys.readouterr().err
+    assert "research-repo-tools[notebooks]" in diagnostic and "notebooks sync" in diagnostic
 
 
 @pytest.mark.parametrize("field,value", [("timeout", True), ("timeout", 0), ("outputs", "ignore"), ("cwd", ""), ("group", "")])

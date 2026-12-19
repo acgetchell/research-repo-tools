@@ -122,8 +122,11 @@ frozen validated identity. Repository is a GitHub `owner/name`, ID is a positive
 integer (booleans reject), tag is canonical stable `vX.Y.Z`, and commit is a full
 40-character lowercase GitHub SHA. An optional title is an exact, nonempty
 single-line assertion; title-equals-tag is expressed with `expected_title=tag`.
-No repository name selects policy. `GitHubRelease` also exposes optional `title`
-and `body` text and the `(asset_id, state)` inventory in `asset_states`.
+No repository name selects policy. `GitHubRelease` exposes optional `title`
+and `body` text. Each immutable `ReleaseAsset` in `asset_records` binds its
+name, provider ID, size, digest and upload state. The `assets` and
+`asset_states` tuple views derive from those records. Only an observed
+`uploaded` state counts toward `uploaded_assets`.
 
 `preflight_release_target(root, repository, tag, commit, *, expected_title=None,
 checkout=None, dependencies=())`

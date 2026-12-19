@@ -9,8 +9,8 @@ import tempfile
 from dataclasses import FrozenInstanceError, replace
 from functools import partial
 from pathlib import Path
-from typing import cast
-from unittest.mock import create_autospec, patch
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -28,6 +28,7 @@ from research_repo_tools.path_identity import (
     fingerprint_paths,
     observe_paths,
 )
+from tests.doubles import Recorder, attribute, raises, returns, scripted
 
 
 class TestPathIdentity:
@@ -93,10 +94,9 @@ class TestPathIdentity:
         path.write_bytes(b"edited\r\n")
         fields = dict(st_dev=1, st_ino=2, st_mode=0o100666, st_size=8, st_mtime_ns=30, st_ctime_ns=20, st_birthtime_ns=10)
 
-        def modeled_stat(**changes: int) -> os.stat_result:
-            result = create_autospec(os.stat_result, instance=True)
-            result.configure_mock(**(fields | changes))
-            return cast(os.stat_result, result)
+        def modeled_stat(**changes: int) -> Any:
+            # Unix stat_result constructors may discard the Windows birth-time field.
+            return SimpleNamespace(**(fields | changes))
 
         opened = modeled_stat()
         named = modeled_stat(st_mode=0o100777, st_ctime_ns=10)
@@ -104,12 +104,12 @@ class TestPathIdentity:
         assert stamp(opened, windows=False) != stamp(named, windows=False)
         # Model CPython's Windows lstat creation time / extension-derived mode,
         # versus fstat metadata-change time / mode without a filename.
-        with patch.object(path_identity, "_stamp", partial(stamp, windows=True)):
+        with attribute(path_identity, "_stamp", partial(stamp, windows=True)):
             expected = path_identity._stamp(named)
-            with patch.object(path_identity.os, "fstat", return_value=opened):
+            with attribute(path_identity.os, "fstat", returns(opened)):
                 assert path_identity._read_file(path, b"edited.exe", expected, 8) == b"edited\r\n"
             changed = modeled_stat(st_ctime_ns=21)
-            with patch.object(path_identity.os, "fstat", side_effect=[opened, changed]), pytest.raises(PathObservationError) as rejected:
+            with attribute(path_identity.os, "fstat", scripted([opened, changed])), pytest.raises(PathObservationError) as rejected:
                 path_identity._read_file(path, b"edited.exe", expected, 8)
             assert rejected.value.problem == PathProblem.CHANGED
 
@@ -176,10 +176,10 @@ class TestPathIdentity:
         def junction(path: Path) -> bool:
             return path == parent or original(path)
 
-        with patch.object(Path, "is_junction", junction), patch.object(path_identity, "_read_file") as read:
+        with attribute(Path, "is_junction", junction), attribute(path_identity, "_read_file", Recorder()) as read:
             with pytest.raises(PathObservationError, match="junction"):
                 observe_paths(self.root, ["parent/child"])
-        read.assert_not_called()
+        assert not read.calls
 
     @pytest.mark.skipif(not (os.name == "nt"), reason="native Windows junction contract")
     def test_native_junction_parent_and_leaf_are_rejected(self, subtests) -> None:
@@ -198,7 +198,7 @@ class TestPathIdentity:
         outside.write_bytes(b"outside secret")
         resources.callback(outside.unlink)
         self.link(self.root / "link", outside)
-        with patch.object(path_identity, "_read_file", side_effect=AssertionError("target read")):
+        with attribute(path_identity, "_read_file", raises(AssertionError("target read"))):
             inventory = observe_paths(self.root, ["link"])
         assert inventory.observations[0].value == Symlink(os.fsencode(os.readlink(self.root / "link")))
 
@@ -217,7 +217,7 @@ class TestPathIdentity:
 
     def test_read_errors_never_become_missing(self) -> None:
         (self.root / "file").write_bytes(b"bytes")
-        with patch.object(path_identity.os, "open", side_effect=PermissionError("denied")):
+        with attribute(path_identity.os, "open", raises(PermissionError("denied"))):
             with pytest.raises(PathObservationError) as rejected:
                 observe_paths(self.root, ["file"])
         assert rejected.value.problem == PathProblem.UNREADABLE
@@ -227,11 +227,11 @@ class TestPathIdentity:
     def test_bounds_stop_before_oversized_reads(self, subtests) -> None:
         (self.root / "file").write_bytes(b"12345")
         for options in ({"max_file_bytes": 4}, {"max_total_bytes": 4}, {"max_paths": 0}):
-            with subtests.test(options=options), patch.object(path_identity, "_read_file") as read:
+            with subtests.test(options=options), attribute(path_identity, "_read_file", Recorder()) as read:
                 with pytest.raises(PathObservationError) as rejected:
                     observe_paths(self.root, ["file"], **options)
                 assert rejected.value.problem == PathProblem.LIMIT
-                read.assert_not_called()
+                assert not read.calls
         assert observe_paths(self.root, ["file"], max_file_bytes=5).observations[0].value == RegularFile(b"12345", False)
         (self.root / "second").write_bytes(b"6")
         with pytest.raises(PathObservationError) as rejected:
@@ -250,7 +250,7 @@ class TestPathIdentity:
                 os.utime(self.root / "a", ns=(1, 1))
             return result
 
-        with patch.object(path_identity, "_read_file", change), pytest.raises(PathObservationError) as rejected:
+        with attribute(path_identity, "_read_file", change), pytest.raises(PathObservationError) as rejected:
             observe_paths(self.root, ["a", "z"])
         assert rejected.value.problem == PathProblem.CHANGED
 
@@ -264,11 +264,11 @@ class TestPathIdentity:
         def substituted(selected, flags):
             return original(other, flags)
 
-        with patch.object(path_identity.os, "open", substituted), patch.object(path_identity.os, "read") as read:
+        with attribute(path_identity.os, "open", substituted), attribute(path_identity.os, "read", Recorder()) as read:
             with pytest.raises(PathObservationError) as rejected:
                 observe_paths(self.root, ["file"])
         assert rejected.value.problem == PathProblem.CHANGED
-        read.assert_not_called()
+        assert not read.calls
 
     def test_missing_path_appearing_during_another_read_is_detected(self) -> None:
         (self.root / "z").write_bytes(b"selected")
@@ -279,7 +279,7 @@ class TestPathIdentity:
             (self.root / "a").write_bytes(b"appeared")
             return result
 
-        with patch.object(path_identity, "_read_file", appear), pytest.raises(PathObservationError) as rejected:
+        with attribute(path_identity, "_read_file", appear), pytest.raises(PathObservationError) as rejected:
             observe_paths(self.root, ["a", "z"])
         assert rejected.value.problem == PathProblem.CHANGED
 
@@ -289,10 +289,10 @@ class TestPathIdentity:
             os.mkfifo(self.root / "fifo")
         else:
             pytest.skip("POSIX FIFO fixture")
-        with patch.object(path_identity.os, "open") as opened, pytest.raises(PathObservationError) as rejected:
+        with attribute(path_identity.os, "open", Recorder()) as opened, pytest.raises(PathObservationError) as rejected:
             observe_paths(self.root, ["fifo"])
         assert rejected.value.problem == PathProblem.UNSUPPORTED
-        opened.assert_not_called()
+        assert not opened.calls
 
     def test_constructor_and_replacement_invariants(self, subtests) -> None:
         file = RegularFile(b"payload", False)

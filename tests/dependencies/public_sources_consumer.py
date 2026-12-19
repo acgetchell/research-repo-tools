@@ -24,8 +24,8 @@ from collections import Counter
 from dataclasses import FrozenInstanceError
 from email.message import Message
 from pathlib import Path
+from types import SimpleNamespace
 from typing import override
-from unittest.mock import MagicMock, patch
 from urllib.parse import urlsplit
 
 import pytest
@@ -59,6 +59,7 @@ from research_repo_tools.dependency_provenance import check_release_dependencies
 from research_repo_tools.dependency_sources import GitCommit, RegistryRelease, VerifiedSource, parse_source, verify_source
 from research_repo_tools.dependency_workflows import apply_source, check_dependency_policy, plan_source
 from research_repo_tools.toml_source import string_literal
+from tests.doubles import Recorder, attribute, expected_call, raises, returns, scripted, substitute, temporary_mapping
 from tests.fixture_environment import git_environment, uv_environment
 from tests.fixtures import directory_alias, snapshot
 from tests.fixtures.wheels import WheelResponse, fixture_wheel
@@ -86,6 +87,10 @@ PYTHON_URL = "https://files.pythonhosted.org/packages/fixture/sample_pkg-1.2.3-p
 PYTHON_API = "https://pypi.org/pypi/sample-pkg/1.2.3/json"
 CARGO_API = "https://crates.io/api/v1/crates/sample-crate/1.2.3"
 REGISTRY_ADDRESS = (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("192.0.2.1", 443))
+
+
+def registry_socket():
+    return SimpleNamespace(connect=Recorder(), close=Recorder(), settimeout=Recorder(), setsockopt=Recorder(), sendall=Recorder())
 
 
 class Provider:
@@ -164,10 +169,10 @@ class TestSources:
                             raise failure
 
                     progress = DependencyProgress(mode="none", observer=observe)
-                    transport = MagicMock(return_value=b"{}")
-                    sleep = MagicMock()
+                    transport = Recorder(returns(b"{}"))
+                    sleep = Recorder()
                     with (
-                        patch.object(_registry_requests, "_requested_at", None),
+                        attribute(_registry_requests, "_requested_at", None),
                         pytest.raises(type(failure)) as rejected,
                         reporting(progress, "fixture"),
                     ):
@@ -175,8 +180,8 @@ class TestSources:
                     assert rejected.value is failure
                     assert events == ["started", "request", "failed"]
                     assert (progress.requests, progress.retries) == (1, 0)
-                    transport.assert_not_called()
-                    sleep.assert_not_called()
+                    assert not transport.calls
+                    assert not sleep.calls
                     assert not _registry_requests._LOCK.locked()
 
     def test_registry_retries_only_temporary_dns_failures(self, subtests) -> None:
@@ -190,24 +195,25 @@ class TestSources:
                     def sleep(seconds: float) -> None:
                         now[0] += seconds
 
-                    with patch.object(_registry_requests, "_request", side_effect=[error, b"{}"] if code == socket.EAI_AGAIN else error) as request:
+                    with attribute(
+                        _registry_requests, "_request", Recorder((scripted([error, b"{}"]) if code == socket.EAI_AGAIN else raises(error)))
+                    ) as request:
                         if code == socket.EAI_AGAIN:
                             assert _registry_requests.read_registry(PYTHON_API, limit=1024, clock=lambda: now[0], sleep=sleep) == b"{}"
-                            assert (request.call_count, now[0]) == (2, 1.0)
+                            assert (len(request.calls), now[0]) == (2, 1.0)
                         else:
                             with pytest.raises(ValueError, match="availability is unproven") as rejected:
                                 _registry_requests.read_registry(PYTHON_API, limit=1024, clock=lambda: now[0], sleep=sleep)
                             assert "private resolver detail" not in str(rejected.value)
-                            assert (request.call_count, now[0]) == (1, 0.0)
+                            assert (len(request.calls), now[0]) == (1, 0.0)
             now = [0.0]
             temporary = socket.gaierror(socket.EAI_AGAIN, "private")
-            with patch.object(_registry_requests, "_request", side_effect=urllib.error.URLError(temporary) if wrapped else temporary) as request:
+            with attribute(_registry_requests, "_request", Recorder((raises(urllib.error.URLError(temporary)) if wrapped else raises(temporary)))) as request:
                 with pytest.raises(ValueError, match="three attempts"):
                     _registry_requests.read_registry(PYTHON_API, limit=1024, clock=lambda: now[0], sleep=sleep)
-                assert request.call_count == 3
+                assert len(request.calls) == 3
 
-    @pytest.mark.parametrize("report_error", [RuntimeError, KeyboardInterrupt])
-    def test_progress_observer_failures_restore_context_and_preserve_verification_error(self, report_error) -> None:
+    def test_progress_observer_failures_restore_context(self) -> None:
         def fail(event: dict[str, object]) -> None:
             raise RuntimeError("observer unavailable")
 
@@ -220,13 +226,28 @@ class TestSources:
 
         contextvars.copy_context().run(scenario)
 
+    @pytest.mark.parametrize("report_error", [RuntimeError, KeyboardInterrupt, SystemExit])
+    def test_failed_progress_preserves_verification_and_interruption(self, report_error) -> None:
+        primary = ValueError("original verification failure")
+        secondary = report_error("observer unavailable")
+
         def fail_on_error(event: dict[str, object]) -> None:
             if event["event"] == "failed":
-                raise report_error("observer unavailable")
+                raise secondary
 
-        with pytest.raises(ValueError, match="original verification failure"):
+        def verify():
             with reporting(DependencyProgress(mode="none", observer=fail_on_error), "fixture"):
-                raise ValueError("original verification failure")
+                raise primary
+
+        if isinstance(secondary, Exception):
+            with pytest.raises(ValueError, match="original verification failure") as caught:
+                verify()
+            assert caught.value is primary
+            assert "Dependency failure progress could not be emitted." in primary.__notes__
+        else:
+            with pytest.raises(BaseExceptionGroup) as group:
+                verify()
+            assert group.value.exceptions == (primary, secondary)
 
     def test_progress_observer_cannot_rewrite_serialized_event(self) -> None:
         stream = io.StringIO()
@@ -237,24 +258,23 @@ class TestSources:
 
     def test_registry_pacing_lock_wait_consumes_retry_budget(self) -> None:
         now = [0.0]
-        lock = MagicMock()
 
         def acquire(*, timeout: float) -> bool:
             now[0] += timeout
             return False
 
-        lock.acquire.side_effect = acquire
+        lock = SimpleNamespace(acquire=Recorder(acquire), release=Recorder())
         with (
-            patch.object(_registry_requests, "_LOCK", lock),
-            patch.object(_registry_requests, "_requested_at", None),
-            patch.object(_registry_requests, "_request", return_value=b"{}") as request,
+            attribute(_registry_requests, "_LOCK", lock),
+            attribute(_registry_requests, "_requested_at", None),
+            attribute(_registry_requests, "_request", Recorder(returns(b"{}"))) as request,
         ):
             with pytest.raises(ValueError, match="60-second"):
                 _registry_requests.read_registry(CARGO_API, limit=1024, clock=lambda: now[0])
         assert now[0] == 60.0
-        lock.acquire.assert_called_once_with(timeout=60.0)
-        lock.release.assert_not_called()
-        request.assert_not_called()
+        assert lock.acquire.calls == [expected_call(timeout=60.0)]
+        assert not lock.release.calls
+        assert not request.calls
 
     def test_registry_retries_are_bounded_paced_and_reported_without_secrets(self) -> None:
         now = [0.0]
@@ -279,7 +299,7 @@ class TestSources:
                 raise TimeoutError("signed?token=SECRET")
             return self.provider.responses[url]
 
-        with patch.object(_registry_requests, "_requested_at", None), reporting(progress, "fixture"):
+        with attribute(_registry_requests, "_requested_at", None), reporting(progress, "fixture"):
             payload = _registry_requests.read_registry(CARGO_API, limit=1024, transport=transport, clock=lambda: now[0], sleep=sleep)
         assert payload == self.provider.responses[CARGO_API]
         assert [row[1] for row in calls] == [0.0, 2.0, 4.0]
@@ -304,17 +324,17 @@ class TestSources:
             if event["event"] == "retry":
                 now += 1.0
 
-        sleep = MagicMock()
+        sleep = Recorder()
         progress = DependencyProgress(mode="none", observer=observe)
         with (
-            patch.dict(os.environ, {"RRT_REGISTRY_TIMEOUT_SECONDS": "3"}),
+            temporary_mapping(os.environ, {"RRT_REGISTRY_TIMEOUT_SECONDS": "3"}),
             reporting(progress, "fixture"),
             pytest.raises(ValueError, match="3-second retry budget"),
         ):
             _registry_requests.read_registry(PYTHON_API, limit=1024, transport=transport, clock=lambda: now, sleep=sleep)
         assert (progress.requests, progress.retries) == (1, 1)
         assert now == 2.5
-        sleep.assert_not_called()
+        assert not sleep.calls
 
     def test_registry_retry_deadline_and_permanent_failures(self) -> None:
         now = [0.0]
@@ -335,19 +355,19 @@ class TestSources:
         for status in (301, 400, 401, 403, 404, 422):
             response = io.BytesIO()
             failure = urllib.error.HTTPError(PYTHON_API, status, "secret", Message(), response)
-            with patch.object(_registry_requests, "_request", side_effect=failure) as request, pytest.raises(ValueError, match=f"HTTP {status}") as rejected:
+            with attribute(_registry_requests, "_request", Recorder(raises(failure))) as request, pytest.raises(ValueError, match=f"HTTP {status}") as rejected:
                 dependency_sources.HttpSourceProvider().read(PYTHON_API)
-            assert request.call_count == 1
+            assert len(request.calls) == 1
             assert "secret" not in str(rejected.value)
             assert response.closed
         for value in (b"malformed", json.dumps({"info": {"name": "wrong", "version": "1.2.3"}}).encode()):
-            with patch.object(_registry_requests, "_request", return_value=value) as request, pytest.raises(ValueError):
+            with attribute(_registry_requests, "_request", Recorder(returns(value))) as request, pytest.raises(ValueError):
                 verify_source(RegistryRelease("python", "sample-pkg", "1.2.3"))
-            assert request.call_count == 1
+            assert len(request.calls) == 1
         for url in ("https://user:SECRET@pypi.org/x", PYTHON_API + "?token=SECRET"):
-            with patch.object(_registry_requests, "_request") as request, pytest.raises(ValueError):
+            with attribute(_registry_requests, "_request", Recorder()) as request, pytest.raises(ValueError):
                 _registry_requests.read_registry(url, limit=1024)
-            request.assert_not_called()
+            assert not request.calls
 
     def test_registry_404_requires_an_on_time_exact_response(self, subtests) -> None:
         for elapsed in (4.0, 5.0):
@@ -360,7 +380,7 @@ class TestSources:
                     now[0] = elapsed
                     raise missing
 
-                with patch.dict(os.environ, {"RRT_REGISTRY_TIMEOUT_SECONDS": "5"}):
+                with temporary_mapping(os.environ, {"RRT_REGISTRY_TIMEOUT_SECONDS": "5"}):
                     if elapsed == 4.0:
                         with pytest.raises(urllib.error.HTTPError) as failure:
                             _registry_requests.read_registry(PYTHON_API, limit=32, transport=transport, clock=lambda: now[0])
@@ -394,29 +414,29 @@ class TestSources:
         def read(url: str) -> bytes:
             return _registry_requests.read_registry(url, limit=16, clock=lambda: now[0], sleep=lambda delay: now.__setitem__(0, now[0] + delay))
 
-        with patch("research_repo_tools._registry_requests._OPENER.open", return_value=Response(PYTHON_URL)) as opener:
-            with patch.dict(os.environ, {"RRT_REGISTRY_TIMEOUT_SECONDS": "90"}):
+        with substitute("research_repo_tools._registry_requests._OPENER.open", Recorder(returns(Response(PYTHON_URL)))) as opener:
+            with temporary_mapping(os.environ, {"RRT_REGISTRY_TIMEOUT_SECONDS": "90"}):
                 assert read(PYTHON_URL) == b"wheel"
             assert now[0] == 65.0
-            assert opener.call_args.kwargs["timeout"] == 30.0
+            assert opener.calls[-1].kwargs["timeout"] == 30.0
 
         now[0] = 0.0
         with (
-            patch("research_repo_tools._registry_requests._OPENER.open", return_value=Response(PYTHON_URL)) as opener,
-            patch.dict(os.environ, {"RRT_REGISTRY_TIMEOUT_SECONDS": "60"}),
+            substitute("research_repo_tools._registry_requests._OPENER.open", Recorder(returns(Response(PYTHON_URL)))) as opener,
+            temporary_mapping(os.environ, {"RRT_REGISTRY_TIMEOUT_SECONDS": "60"}),
             pytest.raises(ValueError, match=r"files.pythonhosted.org sample_pkg.*total download budget exhausted"),
         ):
             read(PYTHON_URL)
-        opener.assert_called_once()
+        assert len(opener.calls) == 1
 
         now[0] = 0.0
         with (
-            patch("research_repo_tools._registry_requests._OPENER.open", side_effect=lambda *_args, **_kwargs: Response(PYTHON_API, stall=True)) as opener,
-            patch.dict(os.environ, {"RRT_REGISTRY_TIMEOUT_SECONDS": "120"}),
+            substitute("research_repo_tools._registry_requests._OPENER.open", Recorder(lambda *_args, **_kwargs: Response(PYTHON_API, stall=True))) as opener,
+            temporary_mapping(os.environ, {"RRT_REGISTRY_TIMEOUT_SECONDS": "120"}),
             pytest.raises(ValueError, match=r"pypi.org sample-pkg/1.2.3.*stalled body read") as failure,
         ):
             read(PYTHON_API)
-        assert opener.call_count == 3
+        assert len(opener.calls) == 3
         assert "private" not in str(failure.value)
 
     def test_registry_deadline_bounds_raw_reads_inside_http_framing(self, subtests) -> None:
@@ -431,7 +451,7 @@ class TestSources:
                 now = [0.0]
                 reads = []
                 records = iter(fragments)
-                sock = MagicMock()
+                sock = registry_socket()
 
                 class Network(io.RawIOBase):
                     @override
@@ -440,7 +460,7 @@ class TestSources:
 
                     @override
                     def readinto(self, buffer):
-                        timeout = sock.settimeout.call_args.args[0]
+                        timeout = sock.settimeout.calls[-1].args[0]
                         reads.append(timeout)
                         delay, payload = next(records, (0, b""))
                         now[0] += min(delay, timeout)
@@ -450,27 +470,27 @@ class TestSources:
                         return len(payload)
 
                 stream = Network()
-                sock.makefile.return_value = io.BufferedReader(stream)
+                sock.makefile = returns(io.BufferedReader(stream))
                 opener = urllib.request.build_opener(
                     urllib.request.ProxyHandler({}), _registry_requests.RegistryHTTPSHandler(), _registry_requests._NoRedirectHandler()
                 )
                 with (
-                    patch.object(_registry_requests, "_OPENER", opener),
-                    patch.object(socket, "getaddrinfo", return_value=[REGISTRY_ADDRESS]),
-                    patch.object(socket, "socket", return_value=sock),
-                    patch.object(ssl.SSLContext, "wrap_socket", return_value=sock),
-                    patch.dict(os.environ, {"RRT_REGISTRY_TIMEOUT_SECONDS": "60"}),
+                    attribute(_registry_requests, "_OPENER", opener),
+                    attribute(socket, "getaddrinfo", returns([REGISTRY_ADDRESS])),
+                    attribute(socket, "socket", returns(sock)),
+                    attribute(ssl.SSLContext, "wrap_socket", returns(sock)),
+                    temporary_mapping(os.environ, {"RRT_REGISTRY_TIMEOUT_SECONDS": "60"}),
                     pytest.raises(registry.TransientRegistryError, match="total download budget exhausted"),
                 ):
                     _registry_requests.read_registry(PYTHON_URL, limit=32, clock=lambda: now[0])
-                sock.connect.assert_called_once_with(REGISTRY_ADDRESS[-1])
+                assert sock.connect.calls == [expected_call(REGISTRY_ADDRESS[-1])]
                 assert now[0] == 60.0
                 assert reads[-1] == 20.0
                 assert stream.closed
 
     def test_registry_deadline_recalculates_after_dns_and_between_tcp_addresses(self) -> None:
         now = [0.0]
-        first, second = MagicMock(), MagicMock()
+        first, second = registry_socket(), registry_socket()
         other_address = (*REGISTRY_ADDRESS[:-1], ("192.0.2.2", 443))
         opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}), _registry_requests.RegistryHTTPSHandler(), _registry_requests._NoRedirectHandler()
@@ -485,24 +505,24 @@ class TestSources:
             raise ConnectionRefusedError
 
         def timeout(_address):
-            now[0] += second.settimeout.call_args.args[0]
+            now[0] += second.settimeout.calls[-1].args[0]
             raise TimeoutError
 
-        first.connect.side_effect = refuse
-        second.connect.side_effect = timeout
+        first.connect.action = refuse
+        second.connect.action = timeout
         with (
-            patch.object(_registry_requests, "_OPENER", opener),
-            patch.object(socket, "getaddrinfo", side_effect=lookup),
-            patch.object(socket, "socket", side_effect=[first, second]) as create_socket,
-            patch.dict(os.environ, {"RRT_REGISTRY_TIMEOUT_SECONDS": "5"}),
+            attribute(_registry_requests, "_OPENER", opener),
+            attribute(socket, "getaddrinfo", lookup),
+            attribute(socket, "socket", Recorder(scripted([first, second]))) as create_socket,
+            temporary_mapping(os.environ, {"RRT_REGISTRY_TIMEOUT_SECONDS": "5"}),
             pytest.raises(registry.TransientRegistryError, match="total download budget exhausted"),
         ):
             _registry_requests.read_registry(PYTHON_URL, limit=32, clock=lambda: now[0])
-        assert (now[0], create_socket.call_count) == (5, 2)
-        first.settimeout.assert_called_once_with(4)
-        second.settimeout.assert_called_once_with(2)
-        first.close.assert_called_once()
-        second.close.assert_called_once()
+        assert (now[0], len(create_socket.calls)) == (5, 2)
+        assert first.settimeout.calls == [expected_call(4)]
+        assert second.settimeout.calls == [expected_call(2)]
+        assert len(first.close.calls) == 1
+        assert len(second.close.calls) == 1
 
     def test_registry_deadline_returns_while_native_dns_is_blocked(self) -> None:
         started, release, finished = threading.Event(), threading.Event(), threading.Event()
@@ -518,16 +538,16 @@ class TestSources:
 
         try:
             with (
-                patch.object(_registry_requests, "_OPENER", opener),
-                patch.object(socket, "getaddrinfo", side_effect=lookup),
-                patch.object(socket, "socket") as connect,
-                patch.dict(os.environ, {"RRT_REGISTRY_TIMEOUT_SECONDS": "1"}),
+                attribute(_registry_requests, "_OPENER", opener),
+                attribute(socket, "getaddrinfo", lookup),
+                attribute(socket, "socket", Recorder()) as connect,
+                temporary_mapping(os.environ, {"RRT_REGISTRY_TIMEOUT_SECONDS": "1"}),
                 pytest.raises(registry.TransientRegistryError, match="total download budget exhausted"),
             ):
                 _registry_requests.read_registry(PYTHON_URL, limit=32)
             assert started.is_set()
             assert not finished.is_set()
-            connect.assert_not_called()
+            assert not connect.calls
         finally:
             release.set()
             if started.is_set():
@@ -548,25 +568,25 @@ class TestSources:
                             target()
                         raise KeyboardInterrupt
 
-                    return MagicMock(start=start)
+                    return SimpleNamespace(start=start)
 
                 with (
-                    patch.object(_registry_requests, "_DNS_SLOTS", slots),
-                    patch.object(_registry_requests.threading, "Thread", side_effect=make_thread),
-                    patch.object(_registry_requests.socket, "getaddrinfo", return_value=[REGISTRY_ADDRESS]) as lookup,
+                    attribute(_registry_requests, "_DNS_SLOTS", slots),
+                    attribute(_registry_requests.threading, "Thread", make_thread),
+                    attribute(_registry_requests.socket, "getaddrinfo", Recorder(returns([REGISTRY_ADDRESS]))) as lookup,
                 ):
                     with pytest.raises(KeyboardInterrupt):
                         _registry_requests._resolve_addresses(("pypi.org", 443), 1, lambda: 1)
                     if not worker_first:
                         callbacks[0]()
-                    assert lookup.call_count == int(worker_first)
+                    assert len(lookup.calls) == int(worker_first)
                 assert slots.acquire(blocking=False)
                 slots.release()
 
     def test_registry_deadline_refreshes_after_proxy_connect_before_tls(self) -> None:
         now = [0.0]
         proxy_timeouts = []
-        sock = MagicMock()
+        sock = registry_socket()
         opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({"https": "http://proxy.example.invalid:8080"}),
             _registry_requests.RegistryHTTPSHandler(),
@@ -580,39 +600,39 @@ class TestSources:
 
             @override
             def readinto(self, buffer):
-                proxy_timeouts.append(sock.settimeout.call_args.args[0])
+                proxy_timeouts.append(sock.settimeout.calls[-1].args[0])
                 now[0] += 4
                 payload = b"HTTP/1.1 200 Connection established\r\n\r\n"
                 buffer[: len(payload)] = payload
                 return len(payload)
 
-        sock.makefile.return_value = io.BufferedReader(ProxyResponse())
+        sock.makefile = returns(io.BufferedReader(ProxyResponse()))
 
         def handshake(_socket, *, server_hostname):
             assert server_hostname == "files.pythonhosted.org"
-            now[0] += sock.settimeout.call_args.args[0]
+            now[0] += sock.settimeout.calls[-1].args[0]
             raise TimeoutError
 
         with (
-            patch.object(_registry_requests, "_OPENER", opener),
-            patch.object(urllib.request, "proxy_bypass", return_value=False),
-            patch.object(socket, "getaddrinfo", return_value=[REGISTRY_ADDRESS]) as lookup,
-            patch.object(socket, "socket", return_value=sock),
-            patch.object(ssl.SSLContext, "wrap_socket", side_effect=handshake) as wrap,
-            patch.dict(os.environ, {"RRT_REGISTRY_TIMEOUT_SECONDS": "5"}),
+            attribute(_registry_requests, "_OPENER", opener),
+            attribute(urllib.request, "proxy_bypass", returns(False)),
+            attribute(socket, "getaddrinfo", Recorder(returns([REGISTRY_ADDRESS]))) as lookup,
+            attribute(socket, "socket", returns(sock)),
+            attribute(ssl.SSLContext, "wrap_socket", Recorder(handshake)) as wrap,
+            temporary_mapping(os.environ, {"RRT_REGISTRY_TIMEOUT_SECONDS": "5"}),
             pytest.raises(registry.TransientRegistryError, match="total download budget exhausted"),
         ):
             _registry_requests.read_registry(PYTHON_URL, limit=32, clock=lambda: now[0])
         assert now[0] == 5
         assert proxy_timeouts == [5]
-        assert lookup.call_args.args[:2] == ("proxy.example.invalid", 8080)
-        wrap.assert_called_once()
-        sock.close.assert_called_once()
+        assert lookup.calls[-1].args[:2] == ("proxy.example.invalid", 8080)
+        assert len(wrap.calls) == 1
+        assert len(sock.close.calls) == 1
 
     def test_registry_deadline_refreshes_after_tls_before_request_write(self) -> None:
         now = [0.0]
         write_timeouts = []
-        sock = MagicMock()
+        sock = registry_socket()
         opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}), _registry_requests.RegistryHTTPSHandler(), _registry_requests._NoRedirectHandler()
         )
@@ -623,24 +643,24 @@ class TestSources:
             return sock
 
         def send(_data):
-            timeout = sock.settimeout.call_args.args[0]
+            timeout = sock.settimeout.calls[-1].args[0]
             write_timeouts.append(timeout)
             now[0] += timeout
             raise TimeoutError
 
-        sock.sendall.side_effect = send
+        sock.sendall.action = send
         with (
-            patch.object(_registry_requests, "_OPENER", opener),
-            patch.object(socket, "getaddrinfo", return_value=[REGISTRY_ADDRESS]),
-            patch.object(socket, "socket", return_value=sock),
-            patch.object(ssl.SSLContext, "wrap_socket", side_effect=handshake),
-            patch.dict(os.environ, {"RRT_REGISTRY_TIMEOUT_SECONDS": "5"}),
+            attribute(_registry_requests, "_OPENER", opener),
+            attribute(socket, "getaddrinfo", returns([REGISTRY_ADDRESS])),
+            attribute(socket, "socket", returns(sock)),
+            attribute(ssl.SSLContext, "wrap_socket", staticmethod(handshake)),
+            temporary_mapping(os.environ, {"RRT_REGISTRY_TIMEOUT_SECONDS": "5"}),
             pytest.raises(registry.TransientRegistryError, match="total download budget exhausted"),
         ):
             _registry_requests.read_registry(PYTHON_URL, limit=32, clock=lambda: now[0])
         assert write_timeouts == [1]
         assert now[0] == 5
-        sock.close.assert_called_once()
+        assert len(sock.close.calls) == 1
 
     def test_retry_after_bound_and_failed_progress_do_not_leak_provider_details(self) -> None:
         events = []
@@ -649,18 +669,18 @@ class TestSources:
         headers["Retry-After"] = "600"
         failure = urllib.error.HTTPError(PYTHON_API, 503, "SECRET", headers, io.BytesIO())
         with (
-            patch.object(_registry_requests, "_request", side_effect=failure) as request,
+            attribute(_registry_requests, "_request", Recorder(raises(failure))) as request,
             pytest.raises(ValueError, match="retry bound"),
             reporting(progress, "fixture"),
         ):
             dependency_sources.HttpSourceProvider().read(PYTHON_API)
-        assert request.call_count == 1
+        assert len(request.calls) == 1
         assert events[-1]["event"] == "failed"
         assert "SECRET" not in json.dumps(events)
 
     @pytest.fixture(autouse=True)
     def prepare_sources(self, resources) -> None:
-        resources.enter_context(patch.dict(os.environ))
+        resources.enter_context(temporary_mapping(os.environ, {}))
         os.environ.pop("RRT_REGISTRY_TIMEOUT_SECONDS", None)
         self.provider = Provider()
         self.provider.python()
@@ -687,10 +707,30 @@ class TestSources:
 
         provider = OfflineProvider()
         provider.python()
-        with patch.object(dependency_sources.HttpSourceProvider, "read", side_effect=AssertionError("unexpected HTTP lookup")):
+        with attribute(dependency_sources.HttpSourceProvider, "read", raises(AssertionError("unexpected HTTP lookup"))):
             verified = verify_source(RegistryRelease("python", "sample-pkg", "1.2.3"), provider=provider)
         assert verified.artifacts[0].sha256 == DIGEST
         assert provider.calls == [PYTHON_API]
+
+    def test_index_artifact_replacement_preserves_authority_and_metadata_identity(self):
+        from dataclasses import asdict, replace
+
+        source = dependency_sources.IndexedRelease("python", "sample-pkg", "1.2.3", "test", "https://index.example/simple", ("wheels.example",))
+        url = PYTHON_URL.replace("files.pythonhosted.org", "wheels.example")
+        filename = url.rsplit("/", 1)[1]
+        self.provider.responses[source.url + "/sample-pkg/"] = f'<a href="{url}#sha256={DIGEST}">{filename}</a>'.encode()
+        proof = verify_source(source, provider=self.provider)
+        (artifact,) = proof.artifacts
+        assert artifact.size is None and artifact.index_source == source
+        assert replace(artifact) == artifact
+        assert replace(artifact, size=12).index_source == source
+        with pytest.raises(ValueError, match="registry URL"):
+            replace(artifact, url=PYTHON_URL)
+        with pytest.raises(ValueError, match="positive byte size"):
+            replace(artifact, index_source=None)
+        record = {"filename": filename, "url": url, "sha256": DIGEST, "size": None}
+        original = {"source": asdict(source), "version": source.version, "artifacts": [record]}
+        assert proof.metadata_sha256 == hashlib.sha256(json.dumps(original, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
     def test_simple_api_versions_gate_both_metadata_formats(self, subtests) -> None:
         source = dependency_sources.IndexedRelease("python", "sample-pkg", "1.2.3", "test", "https://index.example/simple", ("files.pythonhosted.org",))
@@ -957,7 +997,7 @@ class TestSourceWorkflows:
         self.provider.python()
         self.provider.cargo()
         resources.enter_context(
-            patch.dict(
+            temporary_mapping(
                 os.environ,
                 {
                     key: value
@@ -968,13 +1008,13 @@ class TestSourceWorkflows:
                 clear=True,
             )
         )
-        self.native = resources.enter_context(patch.object(dependency_workflows, "check_native_graph"))
+        self.native = resources.enter_context(attribute(dependency_workflows, "check_native_graph", Recorder()))
 
         def fixture_configuration_paths(root: Path, ecosystem: dependency_sources.Ecosystem) -> tuple[Path, ...]:
             return tuple(path for path in dependency_policy.configuration_paths(root, ecosystem) if path.is_relative_to(self.root))
 
         for module in (dependency_graphs, dependency_workflows):
-            resources.enter_context(patch.object(module, "configuration_paths", side_effect=fixture_configuration_paths))
+            resources.enter_context(attribute(module, "configuration_paths", fixture_configuration_paths))
 
     def policy(self, ecosystem: str, *, git: bool = False, directory: str = ".") -> None:
         name = "sample-pkg" if ecosystem == "python" else "sample-crate"
@@ -1032,7 +1072,7 @@ class TestSourceWorkflows:
                     (ecosystem, "sample-pkg" if ecosystem == "python" else "sample-crate", "1.2.3")
                 ]
                 assert snapshot(self.root) == before
-                self.native.assert_called()
+                assert self.native.calls
 
     def test_release_dependency_recheck_accepts_hashed_build_constraints(self) -> None:
         self.python()
@@ -1043,11 +1083,11 @@ class TestSourceWorkflows:
         before = snapshot(self.root)
         assert [p.version for p in check_dependency_policy(self.root, provider=self.provider)] == ["1.2.3"]
         assert snapshot(self.root) == before
-        self.native.reset_mock()
+        self.native.calls.clear()
         manifest.write_bytes(original + constraint.replace(f'["sha256:{DIGEST}"]', '"invalid"').encode())
         with pytest.raises(ValueError, match="hashes array of strings"):
             check_dependency_policy(self.root, provider=self.provider)
-        self.native.assert_not_called()
+        assert not self.native.calls
 
     def test_equivalent_pypi_version_retains_locked_cuda_wheel_identity(self, subtests) -> None:
         version = "13.4.1.0"
@@ -1066,8 +1106,8 @@ class TestSourceWorkflows:
             self.provider.put(api, response)
             with (
                 subtests.test(observed=observed),
-                patch.object(dependency_sources, "HttpSourceProvider", return_value=self.provider),
-                patch.object(registry, "_json", return_value=response),
+                attribute(dependency_sources, "HttpSourceProvider", returns(self.provider)),
+                attribute(registry, "_json", returns(response)),
             ):
                 if observed == "13.4.1":
                     (identity,) = check_release_dependencies(self.root)
@@ -1153,11 +1193,9 @@ class TestSourceWorkflows:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(archive.read(filename))
         with (
-            patch.object(self.native, "side_effect", dependency_graphs.check_native_graph),
-            patch("research_repo_tools.dependency_provenance._check_lock"),
-            patch.object(
-                _registry_requests._OPENER, "open", side_effect=lambda req, **kwargs: WheelResponse(req.full_url, artifacts[req.full_url])
-            ) as download,
+            attribute(self.native, "action", dependency_graphs.check_native_graph),
+            substitute("research_repo_tools.dependency_provenance._check_lock", returns(None)),
+            attribute(_registry_requests._OPENER, "open", Recorder(lambda req, **kwargs: WheelResponse(req.full_url, artifacts[req.full_url]))) as download,
         ):
             observed = check_dependency_policy(self.root, provider=self.provider)
             assert len(observed) == 2
@@ -1165,8 +1203,8 @@ class TestSourceWorkflows:
                 ("2.15.0", cpu_index),
                 (version, index),
             }
-            assert download.call_count == 1
-            assert download.call_args.args[0].full_url == active_url
+            assert len(download.calls) == 1
+            assert download.calls[-1].args[0].full_url == active_url
             parsed = load_policy(self.root)
             assert parsed is not None
             graph = dependency_graphs.inspect_project(self.root, parsed.projects[0])
@@ -1215,7 +1253,7 @@ class TestSourceWorkflows:
                         path.write_bytes(data.replace(old.encode(), new.encode()))
                     with pytest.raises(ValueError, match=diagnostic):
                         check_dependency_policy(self.root, provider=self.provider)
-                    assert download.call_count == 1
+                    assert len(download.calls) == 1
             for path in (policy, manifest, lock):
                 with subtests.test(equivalent_url=path.name), contextlib.ExitStack() as restore:
                     original = path.read_bytes()
@@ -1311,7 +1349,7 @@ class TestSourceWorkflows:
             captured_once = True
             return result
 
-        with patch.object(dependency_graphs.InputSnapshot, "capture", side_effect=edit_between_captures):
+        with attribute(dependency_graphs.InputSnapshot, "capture", staticmethod(edit_between_captures)):
             graph = dependency_graphs.inspect_project(self.root, DependencyProject("python"))
         assert graph.owned == (("consumer", "0.1.0", self.root),)
         assert {path: path.read_bytes() for path in originals} == originals
@@ -1328,8 +1366,8 @@ class TestSourceWorkflows:
             return result
 
         with (
-            patch.object(self.provider, "read", side_effect=read),
-            patch.object(dependency_workflows, "_resolve_candidate", side_effect=AssertionError("resolver started after policy changed")),
+            attribute(self.provider, "read", read),
+            attribute(dependency_workflows, "_resolve_candidate", raises(AssertionError("resolver started after policy changed"))),
             pytest.raises(ValueError, match="dependency inputs changed"),
         ):
             plan_source(self.root, "upstream", provider=self.provider)
@@ -1348,14 +1386,14 @@ class TestSourceWorkflows:
             return path == linked or original(path)
 
         with (
-            patch.object(Path, "is_junction", junction),
-            patch.object(dependency_workflows.InputSnapshot, "capture") as capture,
-            patch.object(dependency_workflows, "_resolve_candidate") as resolve,
+            attribute(Path, "is_junction", junction),
+            attribute(dependency_workflows.InputSnapshot, "capture", Recorder()) as capture,
+            attribute(dependency_workflows, "_resolve_candidate", Recorder()) as resolve,
             pytest.raises(ValueError, match="unlinked candidate checkout"),
         ):
             plan_source(self.root, "upstream", provider=self.provider)
-        capture.assert_not_called()
-        resolve.assert_not_called()
+        assert not capture.calls
+        assert not resolve.calls
         assert snapshot(self.root) == before
 
     @pytest.mark.skipif(not (os.name == "nt"), reason="native Windows junction contract")
@@ -1372,13 +1410,13 @@ class TestSourceWorkflows:
             try:
                 assert link.is_junction()
                 with (
-                    patch.object(dependency_workflows.InputSnapshot, "capture") as capture,
-                    patch.object(dependency_workflows, "_resolve_candidate") as resolve,
+                    attribute(dependency_workflows.InputSnapshot, "capture", Recorder()) as capture,
+                    attribute(dependency_workflows, "_resolve_candidate", Recorder()) as resolve,
                     pytest.raises(ValueError, match="unlinked candidate checkout"),
                 ):
                     plan_source(self.root, "upstream", provider=self.provider)
-                capture.assert_not_called()
-                resolve.assert_not_called()
+                assert not capture.calls
+                assert not resolve.calls
                 assert source.read_bytes() == b"external source\r\n"
             finally:
                 link.rmdir()
@@ -1414,8 +1452,8 @@ class TestSourceWorkflows:
         self.cargo()
         now = [0.0]
         with (
-            patch.object(dependency_sources, "HttpSourceProvider", return_value=self.provider),
-            patch("research_repo_tools._dependency_observation.time.monotonic", side_effect=lambda: now[0]),
+            attribute(dependency_sources, "HttpSourceProvider", returns(self.provider)),
+            substitute("research_repo_tools._dependency_observation.time.monotonic", lambda: now[0]),
         ):
             operation = DependencyOperation(self.root, ())
             assert self.provider.calls == [CARGO_API]
@@ -1446,13 +1484,13 @@ class TestSourceWorkflows:
         with pytest.raises(ValueError, match="pyvenv.cfg.*recreate this environment"):
             check_dependency_policy(self.root, provider=self.provider)
         assert self.provider.calls == []
-        self.native.assert_not_called()
+        assert not self.native.calls
 
         environment.rmdir()
         with (
-            patch.object(dependency_sources.HttpSourceProvider, "read", side_effect=self.provider.read),
-            patch.object(self.native, "side_effect", dependency_graphs.check_native_graph),
-            patch("research_repo_tools.dependency_provenance._check_lock"),
+            attribute(dependency_sources.HttpSourceProvider, "read", staticmethod(self.provider.read)),
+            attribute(self.native, "action", dependency_graphs.check_native_graph),
+            substitute("research_repo_tools.dependency_provenance._check_lock", returns(None)),
         ):
             operation = DependencyOperation(self.root, ())
         environment.mkdir()
@@ -1482,12 +1520,12 @@ class TestSourceWorkflows:
                     check_dependency_policy(self.root, provider=self.provider)
                 assert snapshot(self.root) == before
                 assert self.provider.calls == []
-                self.native.assert_not_called()
+                assert not self.native.calls
 
         configuration.write_bytes(b"home = interpreter\r\n \tINCLUDE-SYSTEM-SITE-PACKAGES\t=\tFaLsE \r\n")
         check_dependency_policy(self.root, provider=self.provider)
         assert self.provider.calls
-        self.native.assert_called()
+        assert self.native.calls
 
     def test_crates_metadata_is_fresh_and_paced_across_graphs_and_providers_only(self) -> None:
         self.cargo()
@@ -1509,10 +1547,10 @@ class TestSourceWorkflows:
             url = "https://static.crates.io/crates/sample-crate/sample-crate-1.2.3.crate"
 
         with (
-            patch.object(_registry_requests, "_requested_at", None),
-            patch.object(_registry_requests.time, "monotonic", side_effect=lambda: now[0]),
-            patch.object(_registry_requests.time, "sleep", side_effect=sleep),
-            patch.object(_registry_requests, "_request", side_effect=read),
+            attribute(_registry_requests, "_requested_at", None),
+            attribute(_registry_requests.time, "monotonic", lambda: now[0]),
+            attribute(_registry_requests.time, "sleep", sleep),
+            attribute(_registry_requests, "_request", read),
         ):
             dependency_graphs.verify_graph(graph)
             dependency_graphs.verify_graph(graph)
@@ -1535,7 +1573,7 @@ class TestSourceWorkflows:
                     check_release_dependencies(self.root)
                 assert snapshot(self.root) == before
                 assert self.provider.calls == []
-                self.native.assert_not_called()
+                assert not self.native.calls
                 for filename in ("pyproject.toml", "uv.lock", "Cargo.toml", "Cargo.lock"):
                     (self.root / filename).unlink(missing_ok=True)
         (self.root / "Cargo.toml").write_bytes(b'[package]\nname="consumer"\nversion="0.1.0"\n')
@@ -1555,16 +1593,16 @@ class TestSourceWorkflows:
             (second / name).write_bytes((self.root / name).read_bytes())
         policy = self.root / "dependency-sources.toml"
         policy.write_bytes(policy.read_bytes() + b'[projects.second]\necosystem="python"\ndirectory="second"\n')
-        with patch.object(dependency_sources, "HttpSourceProvider", return_value=self.provider):
+        with attribute(dependency_sources, "HttpSourceProvider", returns(self.provider)):
             identities = check_release_dependencies(self.root)
         assert [(item.name, item.version) for item in identities] == [("sample-pkg", "1.2.3")]
         # One pass reuses identical metadata; a later pass must fetch afresh.
         assert self.provider.calls == [PYTHON_API]
-        assert self.native.call_count == 2
-        with patch.object(dependency_sources, "HttpSourceProvider", return_value=self.provider):
+        assert len(self.native.calls) == 2
+        with attribute(dependency_sources, "HttpSourceProvider", returns(self.provider)):
             assert check_release_dependencies(self.root) == identities
         assert self.provider.calls == [PYTHON_API, PYTHON_API]
-        assert self.native.call_count == 4
+        assert len(self.native.calls) == 4
 
     def test_missing_policy_accepts_dependency_free_root_with_inherited_cargo_version(self, subtests) -> None:
         (self.root / "Cargo.toml").write_bytes(b'[package]\nname="consumer"\nversion.workspace=true\n[workspace.package]\nversion="1.2.3"\n')
@@ -1592,7 +1630,7 @@ class TestSourceWorkflows:
             check_dependency_free(root)
 
         with (
-            patch.object(dependency_workflows, "_require_dependency_free", side_effect=policy_appears),
+            attribute(dependency_workflows, "_require_dependency_free", policy_appears),
             pytest.raises(ValueError, match="dependency inputs changed"),
         ):
             check_release_dependencies(self.root)
@@ -1603,9 +1641,9 @@ class TestSourceWorkflows:
         config = cargo / "config.toml"
         snapshot = dependency_policy.InputSnapshot.capture((config,))
         assert snapshot.files == ((config, None),)
-        with patch.object(dependency_policy.InputSnapshot, "capture", wraps=dependency_policy.InputSnapshot.capture) as capture:
+        with attribute(dependency_policy.InputSnapshot, "capture", Recorder(dependency_policy.InputSnapshot.capture)) as capture:
             assert check_release_dependencies(self.root) == ()
-        assert all(path.is_relative_to(self.root) for call in capture.call_args_list for path in call.args[0])
+        assert all(path.is_relative_to(self.root) for call in capture.calls for path in call.args[0])
         cargo.unlink()
         cargo.mkdir()
         config.write_bytes(b"[net]\noffline=true\n")
@@ -1619,11 +1657,11 @@ class TestSourceWorkflows:
             self.provider.responses[PYTHON_API] = payload
             with subtests.test(payload=payload), pytest.raises(ValueError):
                 check_dependency_policy(self.root, provider=self.provider)
-            self.native.assert_not_called()
+            assert not self.native.calls
             assert snapshot(self.root) == before
         self.provider.python()
         check_dependency_policy(self.root, provider=self.provider)
-        self.native.assert_called_once()
+        assert len(self.native.calls) == 1
 
     def test_direct_transitive_alternate_target_and_override_sources_reject_before_effects(self, subtests) -> None:
         self.cargo()
@@ -1643,7 +1681,7 @@ class TestSourceWorkflows:
             with subtests.test(addition=addition), pytest.raises(ValueError):
                 check_dependency_policy(self.root, provider=self.provider)
             assert snapshot(self.root) == before
-            self.native.assert_not_called()
+            assert not self.native.calls
         manifest.write_bytes(original)
         lock = self.root / "Cargo.lock"
         lock.write_bytes(
@@ -1655,24 +1693,28 @@ class TestSourceWorkflows:
             check_dependency_policy(self.root, provider=self.provider)
         assert snapshot(self.root) == before
         assert self.provider.calls == []
-        self.native.assert_not_called()
+        assert not self.native.calls
 
     def test_python_overrides_build_requirements_and_transitive_paths_cannot_hide(self, subtests) -> None:
         self.python()
         manifest = self.root / "pyproject.toml"
         original = manifest.read_bytes()
-        for addition in (
-            '[tool.uv.sources]\nsample-pkg={git="https://github.com/example/upstream",rev="' + COMMIT + '"}\n',
-            "[project.optional-dependencies]\nother=[\"hidden @ https://example.test/archive.whl; sys_platform == 'win32'\"]\n",
-            '[build-system]\nrequires=["unlocked-builder==1.0.0"]\n',
-            '[[tool.uv.index]]\nurl="https://private.example/simple"\n',
+        for addition, diagnostic in (
+            ('[tool.uv.sources]\nsample-pkg={git="https://github.com/example/upstream",rev="' + COMMIT + '"}\n', "release source overrides"),
+            ("[project.optional-dependencies]\nother=[\"hidden @ https://example.test/archive.whl; sys_platform == 'win32'\"]\n", "Expected semicolon"),
+            ("[project.optional-dependencies]\nother=[\"hidden @ https://example.test/archive.whl ; sys_platform == 'win32'\"]\n", "cannot use direct URLs"),
+            ('[build-system]\nrequires=["unlocked-builder==1.0.0"]\n', "lacks a matching locked identity"),
+            ('[[tool.uv.index]]\nurl="https://private.example/simple"\n', "index name must be a nonempty string"),
+            ('[[tool.uv.index]]\nname="private"\nexplicit=true\nurl="https://private.example/simple"\n', "explicit release index policy"),
         ):
-            manifest.write_bytes(original + addition.encode())
-            before = snapshot(self.root)
-            with subtests.test(addition=addition), pytest.raises(ValueError):
-                check_dependency_policy(self.root, provider=self.provider)
-            assert snapshot(self.root) == before
-            self.native.assert_not_called()
+            with subtests.test(addition=addition):
+                manifest.write_bytes(original + addition.encode())
+                before = snapshot(self.root)
+                with pytest.raises(ValueError, match=diagnostic):
+                    check_dependency_policy(self.root, provider=self.provider)
+                assert snapshot(self.root) == before
+                assert self.provider.calls == []
+                assert not self.native.calls
         manifest.write_bytes(original)
         lock = self.root / "uv.lock"
         lock.write_bytes(lock.read_bytes() + b'\n[[package]]\nname="hidden"\nversion="1.0.0"\nsource={directory="vendor/hidden"}\n')
@@ -1688,12 +1730,12 @@ class TestSourceWorkflows:
         before = snapshot(self.root)
         with pytest.raises(ValueError, match="development commit"):
             check_dependency_policy(self.root, provider=self.provider)
-        with patch.object(dependency_sources, "HttpSourceProvider", return_value=self.provider):
+        with attribute(dependency_sources, "HttpSourceProvider", returns(self.provider)):
             with pytest.raises(ValueError, match="development commit"):
                 check_release_dependencies(self.root)
         assert snapshot(self.root) == before
         assert self.provider.calls == []
-        self.native.assert_not_called()
+        assert not self.native.calls
 
     def test_automatic_supplier_adopts_exact_registry_release_and_recovers_on_sync_failure(self) -> None:
         self._exercise_registry_adoption(workspace=False)
@@ -1856,24 +1898,25 @@ class TestSourceWorkflows:
                 manifest.write_bytes(original_manifest)
             return read(url)
 
+        sync_tools = Recorder()
         with (
-            patch.object(python_promotion, "HttpSourceProvider", return_value=self.provider),
-            patch.object(python_promotion, "_selection", side_effect=select_before_edit),
-            patch.object(self.provider, "read", side_effect=read_after_revert),
-            patch.object(python_promotion.platform, "python_version", return_value="3.15.3"),
-            patch.object(dependency_workflows, "_resolve_candidate", side_effect=resolve) as resolver,
-            patch.object(toolchain.Runtime, "inspect", return_value=[]),
-            patch.object(toolchain.Runtime, "project_environment", return_value={}),
-            patch.object(python_updates.toolchain_config, "load", side_effect=load_tools),
-            patch.object(toolchain.Runtime, "sync", autospec=True) as sync_tools,
-            patch.object(python_updates, "run_command_live", side_effect=sync),
-            patch.object(python_promotion, "check_promoted_installation", side_effect=ValueError("installed bytes differ")) as installed,
+            attribute(python_promotion, "HttpSourceProvider", returns(self.provider)),
+            attribute(python_promotion, "_selection", select_before_edit),
+            attribute(self.provider, "read", read_after_revert),
+            attribute(python_promotion.platform, "python_version", returns("3.15.3")),
+            attribute(dependency_workflows, "_resolve_candidate", Recorder(resolve)) as resolver,
+            attribute(toolchain.Runtime, "inspect", returns([])),
+            attribute(toolchain.Runtime, "project_environment", returns({})),
+            attribute(python_updates.toolchain_config, "load", load_tools),
+            attribute(toolchain.Runtime, "sync", lambda runtime: sync_tools(runtime)),
+            attribute(python_updates, "run_command_live", sync),
+            attribute(python_promotion, "check_promoted_installation", Recorder(raises(ValueError("installed bytes differ")))) as installed,
             contextlib.redirect_stderr(io.StringIO()) as errors,
         ):
             self.provider.put(yanked_api, {"info": {"name": name, "version": "2.4.0"}, "urls": [yanked_uploads[0] | {"size": "invalid"}, yanked_uploads[1]]})
             assert cli.main(arguments) == 1
             assert "artifact size must be an integer" in errors.getvalue()
-            resolver.assert_not_called()
+            assert not resolver.calls
             assert snapshot(self.root) == before
             self.provider.put(yanked_api, {"info": {"name": name, "version": "2.4.0"}, "urls": yanked_uploads})
             self.provider.calls.clear()
@@ -1882,19 +1925,19 @@ class TestSourceWorkflows:
             assert self.provider.calls.count(narrowed_api) == 1
             assert snapshot(self.root) == before
             assert_cache_links()
-            installed.side_effect = original_install
+            installed.action = original_install
             with (
-                patch.object(registry, "_json", side_effect=lambda url: json.loads(self.provider.read(url))),
-                patch.object(_registry_requests._OPENER, "open", side_effect=lambda req, **kwargs: WheelResponse(req.full_url, wheel_payload)),
+                attribute(registry, "_json", lambda url: json.loads(self.provider.read(url))),
+                attribute(_registry_requests._OPENER, "open", lambda req, **kwargs: WheelResponse(req.full_url, wheel_payload)),
             ):
                 if not workspace:
-                    sync_tools.side_effect = RuntimeError("new compiler unavailable")
+                    sync_tools.action = raises(RuntimeError("new compiler unavailable"))
                     assert cli.main(arguments) == 1, errors.getvalue()
                     assert "new compiler unavailable" in errors.getvalue()
                     assert snapshot(self.root) == before
                     assert rust.read_bytes() == original_rust
                     assert cargo.read_bytes() == original_msrv
-                    sync_tools.side_effect = None
+                    sync_tools.action = returns(None)
                 retained = None if workspace else self.retained_run()
                 assert cli.main(arguments) == 0, errors.getvalue()
                 if retained is not None:
@@ -1913,13 +1956,13 @@ class TestSourceWorkflows:
                         assert rust.read_bytes() == expected
                         assert cargo.read_bytes() == original_msrv.replace(b"1.78", b"1.98.1")
                 timestamp = rust.stat().st_mtime_ns
-                installs = sync_tools.call_count
+                installs = len(sync_tools.calls)
                 assert cli.main(arguments) == 0, errors.getvalue()
                 assert rust.stat().st_mtime_ns == timestamp
-                assert sync_tools.call_count == installs
-                assert [call.args[0].plan.rust.channel for call in sync_tools.call_args_list] == ([] if workspace else ["1.98.1"] * 4)
-            assert resolver.call_count == (2 if workspace else 3)
-            assert installed.call_count == (2 if workspace else 3)
+                assert len(sync_tools.calls) == installs
+                assert [call.args[0].plan.rust.channel for call in sync_tools.calls] == ([] if workspace else ["1.98.1"] * 4)
+            assert len(resolver.calls) == (2 if workspace else 3)
+            assert len(installed.calls) == (2 if workspace else 3)
             if workspace:
                 member_bytes = member.read_bytes()
                 manifest.write_bytes(manifest.read_bytes() + b"\n[tool.research-repo-tools.toolchain]\ninherit-rust=true\n")
@@ -1931,7 +1974,7 @@ class TestSourceWorkflows:
         if workspace:
             assert tomllib.loads(member.read_bytes().decode())["project"]["dependencies"] == [f"{name}==1.3.0"]
         assert tooling_runtime._policy_source(policy, "tooling") == tooling_runtime.ReleasePin("1.3.0")
-        with patch("research_repo_tools.dependency_artifacts.python_environment_layout"):
+        with substitute("research_repo_tools.dependency_artifacts.python_environment_layout", returns(None)):
             assert check_dependency_policy(self.root, provider=self.provider)[0].source == RegistryRelease("python", name, "1.3.0")
 
     def test_promotion_uses_project_python_range_for_build_only_declaration(self) -> None:
@@ -1988,15 +2031,16 @@ class TestSourceWorkflows:
             )
             with (
                 subtests.test(root=root_bytes, member=member_bytes),
-                patch.object(python_promotion, "_selection", return_value=(selection, b"policy", graph)),
-                patch.object(python_promotion.platform, "python_version", return_value=interpreter),
-                patch.object(python_promotion, "_compatible_release") as verify,
-                patch.object(python_promotion, "_plan_release") as plan,
+                attribute(python_promotion, "_selection", returns((selection, b"policy", graph))),
+                attribute(python_promotion.platform, "python_version", returns(interpreter)),
+                attribute(python_promotion, "_compatible_release", Recorder(returns(verified := object()))) as verify,
+                attribute(python_promotion, "_plan_release", Recorder(returns(planned := object()))) as plan,
             ):
-                assert python_promotion.plan_supplier(self.root, "tooling", project=self.root, provider=self.provider) is plan.return_value
-                verify.assert_called_once()
-                assert verify.call_args.args[:2] == (RegistryRelease("python", name, expected), self.provider)
-                assert verify.call_args.args[2]
+                assert python_promotion.plan_supplier(self.root, "tooling", project=self.root, provider=self.provider) is planned
+                assert len(plan.calls) == 1 and plan.calls[0].args[-1] is verified
+                assert len(verify.calls) == 1
+                assert verify.calls[-1].args[:2] == (RegistryRelease("python", name, expected), self.provider)
+                assert verify.calls[-1].args[2]
 
     def test_workspace_exclusion_keeps_the_root_in_the_snapshot(self) -> None:
         manifest = self.root / "pyproject.toml"
@@ -2031,7 +2075,7 @@ class TestSourceWorkflows:
             ('python_full_version >= "3.16" and (sys_platform == "win32" or python_version != "3.17")', False),
             ('(python_version == "3.16" and sys_platform == "win32") or python_version >= "3.17"', True),
         ):
-            with subtests.test(marker=marker), patch.object(python_promotion.platform, "python_version", return_value="3.16.2"):
+            with subtests.test(marker=marker), attribute(python_promotion.platform, "python_version", returns("3.16.2")):
                 entry = json.dumps(f"sample-pkg==1.2.3; {marker}")
                 manifest = f'[project]\nrequires-python = ">=3.15"\ndependencies = [{entry}]\n'
                 (support,) = python_promotion._declared_python_support(tomllib.loads(manifest), "sample-pkg")
@@ -2144,35 +2188,35 @@ class TestSourceWorkflows:
             lock.write_bytes(original + f'sdist={{url="{sdist_url}",hash="sha256:{sdist_digest}",size=13}}\n'.encode())
 
         with (
-            patch.object(python_promotion, "HttpSourceProvider", return_value=self.provider),
-            patch.object(python_promotion, "_download", return_value=asset),
-            patch.object(python_promotion.platform, "python_version", return_value="3.15.2"),
-            patch.object(release_validation, "verify_attestation") as verify,
-            patch.object(dependency_workflows, "_resolve_candidate", side_effect=resolve) as resolve_lock,
-            patch.object(toolchain.Runtime, "inspect", return_value=[]),
-            patch.object(toolchain.Runtime, "project_environment", return_value={}),
-            patch.object(python_updates.toolchain_config, "load"),
+            attribute(python_promotion, "HttpSourceProvider", returns(self.provider)),
+            attribute(python_promotion, "_download", returns(asset)),
+            attribute(python_promotion.platform, "python_version", returns("3.15.2")),
+            attribute(release_validation, "verify_attestation", Recorder()) as verify,
+            attribute(dependency_workflows, "_resolve_candidate", Recorder(resolve)) as resolve_lock,
+            attribute(toolchain.Runtime, "inspect", returns([])),
+            attribute(toolchain.Runtime, "project_environment", returns({})),
+            attribute(python_updates.toolchain_config, "load", returns(None)),
         ):
             settings = config.load(root=self.root)
             assert python_updates.update(settings, promote="upstream") == 0
             assert "https://api.github.com/repos/example/upstream/releases/tags/v1.3.0" not in self.provider.calls
-            verify.assert_not_called()
-            resolve_lock.assert_not_called()
+            assert not verify.calls
+            assert not resolve_lock.calls
             assert snapshot(self.root) == before
             comparison_result("ahead", 0, COMMIT)
             self.provider.put(PYTHON_API, {"info": info, "urls": [upload | {"yanked": True} for upload in uploads]})
             assert python_updates.update(settings, promote="upstream") == 0
             assert snapshot(self.root) == before
-            verify.assert_not_called()
-            resolve_lock.assert_not_called()
+            assert not verify.calls
+            assert not resolve_lock.calls
             self.provider.put(PYTHON_API, {"info": info, "urls": uploads})
-            verify.side_effect = ValueError("signature mismatch")
+            verify.action = raises(ValueError("signature mismatch"))
             with pytest.raises(ValueError, match="signature mismatch"):
                 python_updates.update(settings, promote="upstream")
-            verify.side_effect = None
+            verify.action = returns(None)
             assert snapshot(self.root) == before
-            resolve_lock.assert_not_called()
-            verify.reset_mock()
+            assert not resolve_lock.calls
+            verify.calls.clear()
 
             def fail_sync(_uv, args, **_kwargs):
                 assert args[:2] == ["sync", "--locked"]
@@ -2182,17 +2226,17 @@ class TestSourceWorkflows:
                 (environment / "partial").write_bytes(b"incomplete")
                 raise ValueError("injected install failure")
 
-            with patch.object(python_updates, "run_command_live", side_effect=fail_sync), pytest.raises(ValueError, match="injected install failure"):
+            with attribute(python_updates, "run_command_live", fail_sync), pytest.raises(ValueError, match="injected install failure"):
                 python_updates.update(settings, promote="upstream")
             assert snapshot(self.root) == before
-            assert verify.call_count == 2
+            assert len(verify.calls) == 2
             with (
-                patch.object(python_updates, "run_command_live") as sync,
-                patch.object(python_promotion, "check_promoted_installation") as installed,
+                attribute(python_updates, "run_command_live", Recorder()) as sync,
+                attribute(python_promotion, "check_promoted_installation", Recorder()) as installed,
             ):
                 assert python_updates.update(settings, promote="upstream") == 0
-                sync.assert_called_once()
-                installed.assert_called_once()
+                assert len(sync.calls) == 1
+                assert len(installed.calls) == 1
             final = tomllib.loads(manifest.read_text(encoding="utf-8"))
             assert final["dependency-groups"]["dev"] == [{"include-group": "tooling"}]
             assert final["project"]["dependencies"] == ['sample-pkg[feature]==1.2.3; python_version >= "3.15"']
@@ -2201,7 +2245,7 @@ class TestSourceWorkflows:
             policy = load_policy(self.root)
             assert policy is not None
             assert policy.selections[0].source == RegistryRelease("python", "sample-pkg", "1.2.3")
-            plan, promoted_root = installed.call_args.args
+            plan, promoted_root = installed.calls[-1].args
             lock = promoted_root / "uv.lock"
             original_lock = lock.read_bytes()
             wheel_hash = hashlib.sha256(self.provider.responses[PYTHON_URL]).hexdigest().encode()
@@ -2224,7 +2268,7 @@ class TestSourceWorkflows:
                     assert root.is_relative_to(candidate_checkout)
                     (self.python_lock if ecosystem == "python" else self.cargo_lock)(root=root, git=isinstance(verified.source, GitCommit))
 
-                with patch.object(dependency_workflows, "_resolve_candidate", side_effect=resolve):
+                with attribute(dependency_workflows, "_resolve_candidate", resolve):
                     plan = plan_source(self.root, "upstream", provider=self.provider)
                 assert snapshot(self.root) == original
                 assert COMMIT in plan.diff()
@@ -2250,7 +2294,7 @@ class TestSourceWorkflows:
                 self.policy(ecosystem)
                 with pytest.raises(ValueError, match="changed"):
                     apply_source(plan, provider=self.provider)
-                with patch.object(dependency_workflows, "_resolve_candidate", side_effect=resolve):
+                with attribute(dependency_workflows, "_resolve_candidate", resolve):
                     published = plan_source(self.root, "upstream", provider=self.provider)
                 apply_source(published, provider=self.provider)
                 assert COMMIT.encode() not in manifest.read_bytes()
@@ -2261,11 +2305,11 @@ class TestSourceWorkflows:
         self.python()
         self.policy("python", git=True)
         original = snapshot(self.root)
-        with patch.object(dependency_workflows, "_resolve_candidate", side_effect=ValueError("resolution failed")):
+        with attribute(dependency_workflows, "_resolve_candidate", raises(ValueError("resolution failed"))):
             with pytest.raises(ValueError, match="resolution failed"):
                 plan_source(self.root, "upstream", provider=self.provider)
         assert snapshot(self.root) == original
-        with patch.object(dependency_workflows, "_resolve_candidate", side_effect=lambda root, verified, **_kwargs: self.python_lock(root=root, git=True)):
+        with attribute(dependency_workflows, "_resolve_candidate", lambda root, verified, **_kwargs: self.python_lock(root=root, git=True)):
             plan = plan_source(self.root, "upstream", provider=self.provider)
         marker = self.root / "concurrent.txt"
         marker.write_bytes(b"user bytes")
@@ -2286,7 +2330,7 @@ class TestSourceWorkflows:
                 raise OSError("publication failed")
             real_replace(source, target)
 
-        with patch.object(files, "_replace_path", side_effect=fail_second):
+        with attribute(files, "_replace_path", fail_second):
             with pytest.raises(OSError, match="publication failed"):
                 apply_source(plan, provider=self.provider)
         assert snapshot(self.root) == original | {".uv-cache/entry": original_cache}
@@ -2317,7 +2361,7 @@ class TestSourceWorkflows:
                 assert hashlib.file_digest(stream, "sha256").hexdigest() == digest
             self.python_lock(root=root, git=True)
 
-        with patch.object(dependency_workflows, "_resolve_candidate", side_effect=resolve):
+        with attribute(dependency_workflows, "_resolve_candidate", resolve):
             plan = plan_source(self.root, "upstream", provider=self.provider)
             with data.open("r+b") as stream:
                 stream.seek(-1, os.SEEK_END)
@@ -2329,7 +2373,7 @@ class TestSourceWorkflows:
                 stream.seek(-1, os.SEEK_END)
                 stream.write(b"X")
             args = ["--root", str(self.root), "deps", "source", "upstream"]
-            with patch.object(dependency_sources.HttpSourceProvider, "read", side_effect=self.provider.read), contextlib.redirect_stdout(io.StringIO()):
+            with attribute(dependency_sources.HttpSourceProvider, "read", staticmethod(self.provider.read)), contextlib.redirect_stdout(io.StringIO()):
                 assert cli.main(args) == 0
                 assert {path: path.read_bytes() for path in declarations} == declarations
                 assert cli.main([*args, "--apply"]) == 0
@@ -2344,11 +2388,11 @@ class TestSourceWorkflows:
         manifest.write_bytes(manifest.read_bytes() + b"#" * 2049)
         before = snapshot(self.root)
         for key, limit in (("MAX_SNAPSHOT_FILE_BYTES", 2048), ("MAX_SNAPSHOT_BYTES", sum(map(len, before.values())) - 1)):
-            with patch.object(dependency_policy, key, limit), patch.object(dependency_workflows, "_resolve_candidate") as resolve:
+            with attribute(dependency_policy, key, limit), attribute(dependency_workflows, "_resolve_candidate", Recorder()) as resolve:
                 with pytest.raises(ValueError, match="byte limit"):
                     plan_source(self.root, "upstream", provider=self.provider)
-                resolve.assert_not_called()
-        with patch.object(dependency_workflows, "MAX_SNAPSHOT_FILES", 2), pytest.raises(ValueError, match="entry-count limit"):
+                assert not resolve.calls
+        with attribute(dependency_workflows, "MAX_SNAPSHOT_FILES", 2), pytest.raises(ValueError, match="entry-count limit"):
             plan_source(self.root, "upstream", provider=self.provider)
         assert snapshot(self.root) == before
 
@@ -2367,13 +2411,13 @@ class TestSourceWorkflows:
             return paths
 
         with (
-            patch.object(dependency_workflows, "_source_files", side_effect=remove_after_inventory),
-            patch.object(dependency_workflows, "_resolve_candidate") as resolve,
+            attribute(dependency_workflows, "_source_files", remove_after_inventory),
+            attribute(dependency_workflows, "_resolve_candidate", Recorder()) as resolve,
         ):
             with pytest.raises(ValueError, match="dependency inputs changed") as caught:
                 plan_source(self.root, "upstream", provider=self.provider)
             assert str(config) in str(caught.value)
-            resolve.assert_not_called()
+            assert not resolve.calls
         assert snapshot(self.root) == original
 
     def test_source_copy_keeps_declared_workspaces_inside_normally_excluded_directories(self) -> None:
@@ -2390,7 +2434,7 @@ class TestSourceWorkflows:
             assert (root / "target/support/source.rs").read_bytes() == b"// resolver input\r\n"
             self.cargo_lock(root=root, git=True)
 
-        with patch.object(dependency_workflows, "_resolve_candidate", side_effect=resolve):
+        with attribute(dependency_workflows, "_resolve_candidate", resolve):
             plan = plan_source(self.root, "upstream", provider=self.provider)
         assert member / "source.rs" in dict(plan.streamed)
 
@@ -2410,12 +2454,12 @@ class TestSourceWorkflows:
             "PATH": str(self.root) + os.pathsep + os.environ.get("PATH", ""),
         }
         with (
-            patch.dict(os.environ, settings),
-            patch.object(process, "resolve_executable", return_value=Path(sys.executable)),
-            patch.object(process, "run_command", return_value=subprocess.CompletedProcess([], 0, str(Path(sys.executable)), "")) as run,
+            temporary_mapping(os.environ, settings),
+            attribute(process, "resolve_executable", returns(Path(sys.executable))),
+            attribute(process, "run_command", Recorder(returns(subprocess.CompletedProcess([], 0, str(Path(sys.executable)), "")))) as run,
         ):
             dependency_workflows._resolve_candidate(self.root, proof, checkout=self.root, candidate_checkout=self.root)
-        environment = run.call_args.kwargs["env"]
+        environment = run.calls[-1].kwargs["env"]
         assert environment["CARGO_HOME"] == settings["CARGO_HOME"]
         assert environment["RUSTUP_HOME"] == settings["RUSTUP_HOME"]
         assert environment["RUSTUP_TOOLCHAIN"] == settings["RUSTUP_TOOLCHAIN"]
@@ -2440,21 +2484,21 @@ class TestSourceWorkflows:
         manifest.write_bytes(b'[project]\nname="candidate"\nversion="1.0"\n')
         original = manifest.read_bytes()
         with (
-            patch.dict(os.environ, {"PATH": os.pathsep.join(map(str, (*excluded, trusted)))}),
-            patch.object(process, "resolve_executable", return_value=Path(sys.executable)) as resolve,
-            patch.object(process, "run_command", return_value=subprocess.CompletedProcess([], 0, "", "")) as run,
+            temporary_mapping(os.environ, {"PATH": os.pathsep.join(map(str, (*excluded, trusted)))}),
+            attribute(process, "resolve_executable", Recorder(returns(Path(sys.executable)))) as resolve,
+            attribute(process, "run_command", Recorder(returns(subprocess.CompletedProcess([], 0, "", "")))) as run,
         ):
             dependency_workflows._resolve_candidate(project, proof, checkout=checkout, candidate_checkout=candidate)
-            assert resolve.call_args.kwargs["env"]["PATH"] == str(trusted)
-            assert run.call_args.kwargs["env"]["PATH"] == str(trusted)
-            assert run.call_args.args[0] == Path(sys.executable)
-            assert run.call_count == 1
-            run.reset_mock()
+            assert resolve.calls[-1].kwargs["env"]["PATH"] == str(trusted)
+            assert run.calls[-1].kwargs["env"]["PATH"] == str(trusted)
+            assert run.calls[-1].args[0] == Path(sys.executable)
+            assert len(run.calls) == 1
+            run.calls.clear()
             for directory in excluded:
-                resolve.return_value = directory / "uv"
+                resolve.action = returns(directory / "uv")
                 with subtests.test(directory=directory), pytest.raises(ValueError, match="outside the candidate checkout"):
                     dependency_workflows._resolve_candidate(project, proof, checkout=checkout, candidate_checkout=candidate)
-                run.assert_not_called()
+                assert not run.calls
         assert manifest.read_bytes() == original
 
     def test_native_rustup_cargo_selection_rejects_both_checkouts_and_accepts_external_toolchains(self, subtests) -> None:
@@ -2494,20 +2538,20 @@ class TestSourceWorkflows:
             rustup_launcher = wrappers / ("rustup.exe" if sys.platform == "win32" else "rustup")
             assert not (wrappers / binary_name).samefile(rustup_launcher)
             assert (wrappers / binary_name).read_bytes() != rustup_launcher.read_bytes()
-            for index, toolchain in enumerate((self.root / "toolchain", candidate / "toolchain", trusted)):
-                if toolchain != trusted:
-                    (toolchain / "bin").mkdir(parents=True)
-                    shutil.copy2(binary, toolchain / "bin" / binary_name)
+            for index, toolchain_directory in enumerate((self.root / "toolchain", candidate / "toolchain", trusted)):
+                if toolchain_directory != trusted:
+                    (toolchain_directory / "bin").mkdir(parents=True)
+                    shutil.copy2(binary, toolchain_directory / "bin" / binary_name)
                 for wrapped in (False, True):
                     marker = self.root / f"cargo-ran-{index}-{wrapped}"
                     environment = {
                         **launcher_environment,
-                        "RUSTUP_TOOLCHAIN": str(toolchain),
+                        "RUSTUP_TOOLCHAIN": str(toolchain_directory),
                         "RRT_CARGO_PROBE_MARKER": str(marker),
                         "PATH": str(wrappers) + os.pathsep + os.environ["PATH"] if wrapped else os.environ["PATH"],
                     }
-                    with subtests.test(toolchain=toolchain, wrapped=wrapped), patch.dict(os.environ, environment):
-                        if toolchain == trusted:
+                    with subtests.test(toolchain=toolchain_directory, wrapped=wrapped), temporary_mapping(os.environ, environment):
+                        if toolchain_directory == trusted:
                             dependency_workflows._resolve_candidate(project, proof, checkout=self.root, candidate_checkout=candidate)
                             assert marker.read_bytes() == b"selected"
                             marker.unlink()
@@ -2515,7 +2559,7 @@ class TestSourceWorkflows:
                             with pytest.raises(ValueError, match="outside dependency checkouts"):
                                 dependency_workflows._resolve_candidate(project, proof, checkout=self.root, candidate_checkout=candidate)
                             assert not marker.exists()
-                            if toolchain.is_relative_to(self.root):
+                            if toolchain_directory.is_relative_to(self.root):
                                 graph = dependency_graphs.inspect_project(self.root, DependencyProject("cargo"))
                                 with pytest.raises(ValueError, match="outside dependency checkouts"):
                                     dependency_graphs.check_native_graph(graph)
@@ -2527,8 +2571,8 @@ class TestSourceWorkflows:
         before = snapshot(self.root)
         stdout, stderr = io.StringIO(), io.StringIO()
         with (
-            patch.object(dependency_sources, "HttpSourceProvider", return_value=self.provider),
-            patch.object(dependency_workflows, "_resolve_candidate", side_effect=lambda root, verified, **_kwargs: self.python_lock(root=root, git=True)),
+            attribute(dependency_sources, "HttpSourceProvider", returns(self.provider)),
+            attribute(dependency_workflows, "_resolve_candidate", lambda root, verified, **_kwargs: self.python_lock(root=root, git=True)),
             contextlib.redirect_stdout(stdout),
             contextlib.redirect_stderr(stderr),
         ):
@@ -2651,17 +2695,21 @@ class TestSourceWorkflows:
         }
         before = snapshot(self.root)
         for ecosystem in ("python", "cargo"):
-            with subtests.test(ecosystem=ecosystem), patch.dict(os.environ, launcher), patch.object(process, "run_command", wraps=process.run_command) as run:
+            with (
+                subtests.test(ecosystem=ecosystem),
+                temporary_mapping(os.environ, launcher),
+                attribute(process, "run_command", Recorder(process.run_command)) as run,
+            ):
                 graph = dependency_graphs.inspect_project(self.root, DependencyProject(ecosystem))
                 dependency_graphs.check_native_graph(graph)
                 assert snapshot(self.root) == before
                 if ecosystem == "cargo":
-                    assert run.call_args.kwargs["env"]["RUSTUP_HOME"] == launcher["RUSTUP_HOME"]
-                    assert run.call_args.kwargs["env"]["RUSTUP_TOOLCHAIN"] == toolchain
+                    assert run.calls[-1].kwargs["env"]["RUSTUP_HOME"] == launcher["RUSTUP_HOME"]
+                    assert run.calls[-1].kwargs["env"]["RUSTUP_TOOLCHAIN"] == toolchain
                 override = (
                     {"UV_INDEX_URL": "https://example.invalid"} if ecosystem == "python" else {"CARGO_REGISTRIES_CRATES_IO_INDEX": "https://example.invalid"}
                 )
-                with patch.dict(os.environ, override), pytest.raises(ValueError, match="environment override"):
+                with temporary_mapping(os.environ, override), pytest.raises(ValueError, match="environment override"):
                     dependency_graphs.inspect_project(self.root, DependencyProject(ecosystem))
 
     def test_native_cargo_graph_and_published_archive_detect_cache_tampering(self) -> None:
@@ -2704,8 +2752,8 @@ class TestSourceWorkflows:
             "resolve": {"nodes": [{"id": "consumer", "dependencies": ["upstream"]}, {"id": "upstream", "dependencies": []}]},
         }
         with (
-            patch.object(dependency_graphs, "_resolve_cargo", return_value=Path(sys.executable)),
-            patch.object(process, "run_command", return_value=subprocess.CompletedProcess([], 0, json.dumps(metadata), "")) as command,
+            attribute(dependency_graphs, "_resolve_cargo", returns(Path(sys.executable))),
+            attribute(process, "run_command", Recorder(returns(subprocess.CompletedProcess([], 0, json.dumps(metadata), "")))) as command,
         ):
             self.provider.calls.clear()
             dependency_graphs.check_native_graph(graph, sources=verified, provider=self.provider)
@@ -2721,8 +2769,8 @@ class TestSourceWorkflows:
             compressed.write_bytes(payload)
             self.provider.calls.clear()
             with (
-                patch.object(dependency_sources.HttpSourceProvider, "read", side_effect=self.provider.read),
-                patch.object(self.native, "side_effect", dependency_graphs.check_native_graph),
+                attribute(dependency_sources.HttpSourceProvider, "read", staticmethod(self.provider.read)),
+                attribute(self.native, "action", dependency_graphs.check_native_graph),
             ):
                 operation = DependencyOperation(self.root, ())
                 assert self.provider.calls == [CARGO_API]
@@ -2730,7 +2778,7 @@ class TestSourceWorkflows:
                 with pytest.raises(ValueError, match="yanked"):
                     check_dependency_policy(self.root)
                 assert self.provider.calls == [CARGO_API, CARGO_API]
-            arguments = command.call_args.args[1]
+            arguments = command.calls[-1].args[1]
             assert "--all-features" in arguments
             assert "--locked" in arguments
             assert "--offline" in arguments
@@ -2836,17 +2884,17 @@ class TestSourceWorkflows:
             url = PYTHON_URL
 
         with (
-            patch.object(registry, "_json", return_value=json.loads(self.provider.responses[PYTHON_API])),
-            patch.object(_registry_requests._OPENER, "open", side_effect=http.client.IncompleteRead(payload[:-1], 1)) as opener,
-            patch.object(_registry_requests.time, "sleep"),
+            attribute(registry, "_json", returns(json.loads(self.provider.responses[PYTHON_API]))),
+            attribute(_registry_requests._OPENER, "open", Recorder(raises(http.client.IncompleteRead(payload[:-1], 1)))) as opener,
+            attribute(_registry_requests.time, "sleep", returns(None)),
             pytest.raises(registry.TransientRegistryError, match="sample-pkg: .*truncated response body"),
         ):
             dependency_artifacts.verify_python_environment(graph)
-        assert opener.call_count == 3
+        assert len(opener.calls) == 3
 
         with (
-            patch.object(registry, "_json", return_value=json.loads(self.provider.responses[PYTHON_API])) as metadata,
-            patch.object(_registry_requests._OPENER, "open", side_effect=lambda *_args, **_kwargs: Response(payload)) as opener,
+            attribute(registry, "_json", Recorder(returns(json.loads(self.provider.responses[PYTHON_API])))) as metadata,
+            attribute(_registry_requests._OPENER, "open", Recorder(lambda *_args, **_kwargs: Response(payload))) as opener,
         ):
             before = snapshot(self.root)
             dependency_artifacts.verify_python_environment(graph)
@@ -2877,33 +2925,33 @@ class TestSourceWorkflows:
                     dependency_artifacts.verify_python_environment(graph)
                 assert snapshot(self.root) == before
                 target.write_bytes(original)
-            metadata.reset_mock()
-            opener.reset_mock()
+            metadata.calls.clear()
+            opener.calls.clear()
             self.provider.calls.clear()
             with (
-                patch.object(dependency_sources.HttpSourceProvider, "read", side_effect=self.provider.read),
-                patch.object(self.native, "side_effect", dependency_graphs.check_native_graph),
-                patch("research_repo_tools.dependency_provenance._check_lock"),
+                attribute(dependency_sources.HttpSourceProvider, "read", staticmethod(self.provider.read)),
+                attribute(self.native, "action", dependency_graphs.check_native_graph),
+                substitute("research_repo_tools.dependency_provenance._check_lock", returns(None)),
             ):
                 operation = DependencyOperation(self.root, ())
                 assert self.provider.calls == [PYTHON_API]
-                metadata.assert_not_called()
-                opener.assert_called_once()
-                assert opener.call_args.args[0].full_url == PYTHON_URL
+                assert not metadata.calls
+                assert len(opener.calls) == 1
+                assert opener.calls[-1].args[0].full_url == PYTHON_URL
                 original_data = resource.read_bytes()
                 resource.unlink()
                 with pytest.raises(ValueError, match="differs from the authenticated wheel"):
                     operation.check_inputs()
                 resource.write_bytes(original_data)
                 operation.check_inputs()
-                opener.assert_called_once()
+                assert len(opener.calls) == 1
                 response = json.loads(self.provider.responses[PYTHON_API])
                 response["urls"][0]["yanked"] = True
                 self.provider.put(PYTHON_API, response)
                 with pytest.raises(ValueError, match="yanked"):
                     check_dependency_policy(self.root)
                 assert self.provider.calls == [PYTHON_API, PYTHON_API]
-                opener.assert_called_once()
+                assert len(opener.calls) == 1
             hook = site / "injected.pth"
             hook.write_bytes(b"import unpublished_hook\n")
             with pytest.raises(ValueError, match="startup hooks"):
@@ -2927,13 +2975,13 @@ class TestSourceWorkflows:
         manifest = self.root / "Cargo.toml"
         manifest.write_bytes(b'[package]\nname="consumer"\nversion="0.1.0"\n')
         self.policy("cargo", git=True)
-        with patch.object(dependency_workflows, "_resolve_candidate", side_effect=lambda root, verified, **_kwargs: self.cargo_lock(root=root, git=True)):
+        with attribute(dependency_workflows, "_resolve_candidate", lambda root, verified, **_kwargs: self.cargo_lock(root=root, git=True)):
             plan = plan_source(self.root, "upstream", provider=self.provider)
         apply_source(plan, provider=self.provider)
         patch_data = tomllib.loads(manifest.read_text(encoding="utf-8"))["patch"]["crates-io"]["sample-crate"]
         assert patch_data == {"git": "https://github.com/example/upstream.git", "rev": COMMIT, "version": "=1.2.3"}
         self.policy("cargo")
-        with patch.object(dependency_workflows, "_resolve_candidate", side_effect=lambda root, verified, **_kwargs: self.cargo_lock(root=root)):
+        with attribute(dependency_workflows, "_resolve_candidate", lambda root, verified, **_kwargs: self.cargo_lock(root=root)):
             plan = plan_source(self.root, "upstream", provider=self.provider)
         apply_source(plan, provider=self.provider)
         assert tomllib.loads(manifest.read_text(encoding="utf-8"))["patch"]["crates-io"] == {}
@@ -2941,7 +2989,7 @@ class TestSourceWorkflows:
 
     @pytest.mark.skipif(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", reason="disposable Git mutations disabled")
     def test_native_cargo_resolves_registry_to_git_and_git_to_registry(self, resources, subtests) -> None:
-        resources.enter_context(patch.dict(os.environ, git_environment(), clear=True))
+        resources.enter_context(temporary_mapping(os.environ, git_environment(), clear=True))
         upstream = self.root / "upstream"
         vendor = self.root / "vendor/sample-crate"
         consumer = self.root / "consumer"
@@ -2981,7 +3029,7 @@ class TestSourceWorkflows:
             "GIT_TERMINAL_PROMPT": "0",
             "GIT_ALLOW_PROTOCOL": "file",
         }
-        with patch.dict(os.environ, environment):
+        with temporary_mapping(os.environ, environment):
             process.run_command("git", ["init", "--quiet"], cwd=upstream)
             process.run_command("git", ["add", "."], cwd=upstream)
             process.run_command(

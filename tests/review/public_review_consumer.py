@@ -11,7 +11,6 @@ import tempfile
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 from packaging.version import Version
@@ -32,6 +31,7 @@ from research_repo_tools.review_protocol import (
     ReviewQuote,
     UncertainReview,
 )
+from tests.doubles import Recorder, attribute, raises, returns, scripted, substitute, temporary_mapping
 
 SHA = "a" * 40
 QUOTE = {
@@ -122,11 +122,11 @@ class TestReviewConsumer:
             (self.root / name).write_bytes(content)
         self.pending = self.area / "pending.json"
         self.git = GitFixture(self.root)
-        self.stack.enter_context(patch.object(_review_identity, "run_git_bytes", self.git.run))
+        self.stack.enter_context(attribute(_review_identity, "run_git_bytes", self.git.run))
         self.provider = review._Provider(Path(sys.executable), Version("0.9.5"), "f" * 64)
-        self.stack.enter_context(patch.object(review, "_provider", lambda: self.provider))
+        self.stack.enter_context(attribute(review, "_provider", lambda: self.provider))
         self.base_checks: list[str] = []
-        self.stack.enter_context(patch.object(review, "_verify_base", lambda root, base: self.base_checks.append(base)))
+        self.stack.enter_context(attribute(review, "_verify_base", lambda root, base: self.base_checks.append(base)))
         self.calls: list[list[str]] = []
         self.results: list[Mapping[str, object] | int] = [QUOTE]
         self.findings: list[dict[str, str]] = []
@@ -134,7 +134,7 @@ class TestReviewConsumer:
         self.output: list[bytes] = []
         self.final_newline = True
         self.script = self.area / "synthetic provider.py"
-        self.stack.enter_context(patch.object(review, "stream_review", self.invoke))
+        self.stack.enter_context(attribute(review, "stream_review", self.invoke))
 
     def invoke(
         self, command: Path, args: list[str], *, cwd: Path, env: Mapping[str, str], output: Callable[[bytes], None], timeout: float | None
@@ -194,11 +194,11 @@ class TestReviewConsumer:
                     path.write_bytes(b"new\0bytes\r\n")
                     scope.callback(path.unlink)
                 elif change == "provider":
-                    scope.enter_context(patch.object(self, "provider", replace(self.provider, identity="0" * 64)))
+                    scope.enter_context(attribute(self, "provider", replace(self.provider, identity="0" * 64)))
                 else:
                     name = {"index": "index_hash", "git-config": "config"}.get(change, change)
                     changed = self.git.config + b"local\0file:.git/config\0core.autocrlf\ntrue\0" if change == "git-config" else b"1" * 40
-                    scope.enter_context(patch.object(self.git, name, changed))
+                    scope.enter_context(attribute(self.git, name, changed))
                 count = len(self.calls)
                 with pytest.raises(ValueError, match="inputs changed"):
                     review.resume(self.pending, self.approval(result), output=self.output.append)
@@ -255,17 +255,17 @@ class TestReviewConsumer:
                 self.results = [QUOTE]
                 selected = self.start()
                 refreshed = ReviewQuote(deterministic_json(QUOTE))
-                with patch.object(review, "stream_review", side_effect=[refreshed, failure]) as invoke:
+                with attribute(review, "stream_review", Recorder(scripted([refreshed, failure]))) as invoke:
                     assert isinstance(review.resume(self.pending, self.approval(selected), output=self.output.append), UncertainReview)
-                assert invoke.call_count == 2
+                assert len(invoke.calls) == 2
                 assert self.pending.with_name(self.pending.name + ".used").is_file()
 
     def test_environment_changes_and_missing_acknowledgment_cannot_spend(self) -> None:
         # Installed fixtures already set a config entry for hook isolation.
         # Capture a distinct starting value before testing the original edit.
-        with patch.dict(os.environ, {"GIT_CONFIG_COUNT": "0"}):
+        with temporary_mapping(os.environ, {"GIT_CONFIG_COUNT": "0"}):
             result = self.start()
-            with patch.dict(os.environ, {"GIT_CONFIG_COUNT": "1"}), pytest.raises(ValueError, match="inputs changed"):
+            with temporary_mapping(os.environ, {"GIT_CONFIG_COUNT": "1"}), pytest.raises(ValueError, match="inputs changed"):
                 review.resume(self.pending, self.approval(result), output=self.output.append)
             with contextlib.redirect_stderr(io.StringIO()), pytest.raises(SystemExit):
                 cli.main(["--root", str(self.root), "review", "resume", str(self.pending), "--approve", result.pending_identity or ""])
@@ -283,7 +283,7 @@ class TestReviewConsumer:
         copied.write_bytes(self.pending.read_bytes())
         with pytest.raises(ValueError, match="moved"):
             review.resume(copied, self.approval(result), output=self.output.append)
-        with patch.object(review, "_provider", side_effect=AssertionError("denial must not launch provider")):
+        with attribute(review, "_provider", raises(AssertionError("denial must not launch provider"))):
             assert result.pending_identity is not None
             assert review.deny(self.pending) == ReviewDenied(result.pending_identity)
         with pytest.raises(ValueError, match="already used"):
@@ -333,8 +333,8 @@ class TestReviewConsumer:
             assert sorted(pool.map(attempt, range(2))) == [False, True]
 
     def test_selection_rejects_submodules_unmerged_and_inside_state(self, subtests) -> None:
-        for attribute, value in (("stage", b"2"), ("mode", b"160000")):
-            with subtests.test(attribute=attribute), patch.object(self.git, attribute, value), pytest.raises(ValueError, match="merged index"):
+        for field_name, value in (("stage", b"2"), ("mode", b"160000")):
+            with subtests.test(attribute=field_name), attribute(self.git, field_name, value), pytest.raises(ValueError, match="merged index"):
                 self.start()
         with pytest.raises(ValueError, match="outside the Git worktree"):
             review.start(self.root, base=None, pending_path=self.root / "pending.json", output=self.output.append)
@@ -435,7 +435,7 @@ class TestReviewConsumer:
                 output(bytes([value]))
             return CompletedReview(findings=0, reviewed_files=())
 
-        with patch.object(review, "stream_review", side_effect=stream), contextlib.redirect_stdout(io.StringIO()) as output:
+        with attribute(review, "stream_review", stream), contextlib.redirect_stdout(io.StringIO()) as output:
             assert cli.main(["--root", str(self.root), "review", "uncommitted"]) == 0
         records = [json.loads(line) for line in output.getvalue().splitlines()]
         assert records[0]["message"] == "café"
@@ -545,7 +545,7 @@ class TestReviewConsumer:
         assert len(self.calls) == 1
 
     def test_failed_pending_write_releases_default_directory_and_allows_retry(self) -> None:
-        with patch.object(tempfile, "gettempdir", return_value=str(self.area)), patch.object(os, "fsync", side_effect=OSError("pending sync failed")):
+        with attribute(tempfile, "gettempdir", returns(str(self.area))), attribute(os, "fsync", raises(OSError("pending sync failed"))):
             with pytest.raises(OSError, match="pending sync failed"):
                 review.start(self.root, base=None, output=self.output.append)
         assert list(self.area.glob("rrt-pending-review-*")) == []
@@ -554,14 +554,14 @@ class TestReviewConsumer:
         assert _review_pending.load(self.pending).identity == pending.pending_identity
 
     def test_default_pending_rejects_checkout_temp_without_creating_state(self) -> None:
-        with patch.object(tempfile, "gettempdir", return_value=str(self.root)), patch.object(tempfile, "mkdtemp", wraps=tempfile.mkdtemp) as create:
+        with attribute(tempfile, "gettempdir", returns(str(self.root))), attribute(tempfile, "mkdtemp", Recorder(tempfile.mkdtemp)) as create:
             with pytest.raises(ValueError, match="outside the Git worktree"):
                 _review_pending.destination(None, self.root)
-        create.assert_not_called()
+        assert not create.calls
 
     def test_checkout_temp_stops_before_provider_even_with_explicit_pending(self) -> None:
         # The provider stdout spool must also remain outside its input inventory.
-        with patch.object(tempfile, "gettempdir", return_value=str(self.root)), pytest.raises(ValueError, match="outside the Git worktree"):
+        with attribute(tempfile, "gettempdir", returns(str(self.root))), pytest.raises(ValueError, match="outside the Git worktree"):
             self.start()
         assert self.calls == []
 
@@ -570,9 +570,9 @@ class TestReviewConsumer:
         native_name = "native-\udcff"
         path, root = self.area / native_name / "pending.json", self.root / native_name
         identity = _review_identity.ReviewIdentity(root, "f" * 64, SHA, None, 1)
-        with patch.object(_review_pending, "_create") as create:
+        with attribute(_review_pending, "_create", Recorder()) as create:
             saved = _review_pending.save(path, root=root, base=None, observed=identity, quote=ReviewQuote(deterministic_json(QUOTE)))
-        payload = create.call_args.args[1]
+        payload = create.calls[-1].args[1]
         restored = _review_pending._parse_record(payload, path)
         assert (restored.path, restored.root, restored.worktree) == (path, root, identity.worktree)
         assert restored.identity == saved.pending_identity
@@ -612,10 +612,10 @@ class TestReviewConsumer:
             return (path == alias and other == self.root) or original(path, other)
 
         # An identity model exercises the guard even on case-sensitive hosts.
-        with patch.object(Path, "samefile", samefile):
+        with attribute(Path, "samefile", samefile):
             with pytest.raises(ValueError, match="outside the Git worktree"):
                 _review_pending.destination(parent / "pending.json", self.root)
-            with patch.object(tempfile, "gettempdir", return_value=str(parent)), pytest.raises(ValueError, match="outside the Git worktree"):
+            with attribute(tempfile, "gettempdir", returns(str(parent))), pytest.raises(ValueError, match="outside the Git worktree"):
                 self.start()
         assert self.calls == []
         assert not (parent / "pending.json").exists()
@@ -626,7 +626,7 @@ class TestReviewConsumer:
             pytest.skip("native filesystem is case-sensitive")
         with pytest.raises(ValueError, match="outside the Git worktree"):
             _review_pending.destination(alias / "pending.json", self.root)
-        with patch.object(tempfile, "gettempdir", return_value=str(alias)), pytest.raises(ValueError, match="outside the Git worktree"):
+        with attribute(tempfile, "gettempdir", returns(str(alias))), pytest.raises(ValueError, match="outside the Git worktree"):
             self.start()
         assert self.calls == []
 
@@ -639,7 +639,7 @@ class TestReviewConsumer:
         def windows_inventory(root, paths):
             return replace(observe(root, paths), policy=NativePathPolicy.WINDOWS)
 
-        with patch.object(_review_identity, "observe_paths", windows_inventory):
+        with attribute(_review_identity, "observe_paths", windows_inventory):
             selected = self.start()
             self.results = [QUOTE, COMPLETE]
             assert isinstance(review.resume(self.pending, self.approval(selected), output=self.output.append), CompletedReview)
@@ -667,16 +667,16 @@ class TestReviewConsumer:
     def test_staged_file_directory_replacements_preserve_deleted_identity(self, subtests) -> None:
         for old, new in ((b"file-to-directory", b"file-to-directory/child"), (b"directory-to-file/child", b"directory-to-file")):
             with subtests.test(old=old), contextlib.ExitStack() as scope:
-                scope.enter_context(patch.object(self.git, "tree_paths", [*self.git.tree_paths, old]))
-                scope.enter_context(patch.object(self.git, "tracked", [*self.git.tracked, new]))
+                scope.enter_context(attribute(self.git, "tree_paths", [*self.git.tree_paths, old]))
+                scope.enter_context(attribute(self.git, "tracked", [*self.git.tracked, new]))
                 leaf = self.root / os.fsdecode(new)
                 leaf.parent.mkdir(parents=True, exist_ok=True)
                 leaf.write_bytes(b"replacement\r\n")
                 self.pending = self.area / (os.fsdecode(old).replace("/", "-") + ".json")
                 self.results = [QUOTE]
-                with patch.object(_review_identity, "fingerprint_paths", wraps=_review_identity.fingerprint_paths) as fingerprint:
+                with attribute(_review_identity, "fingerprint_paths", Recorder(_review_identity.fingerprint_paths)) as fingerprint:
                     result = self.start()
-                inventory = fingerprint.call_args.args[0]
+                inventory = fingerprint.calls[-1].args[0]
                 values = {item.name: item.value for item in inventory.observations}
                 assert values[old] == MissingPath()
                 assert values[new] == RegularFile(b"replacement\r\n", False)
@@ -702,7 +702,7 @@ class TestReviewConsumer:
                 "GIT_TEMPLATE_DIR",
             )
         }
-        with patch.dict(os.environ, overrides):
+        with temporary_mapping(os.environ, overrides):
             environment = fixture_git_environment()
         assert not set(overrides) & environment.keys()
         assert environment["GIT_CONFIG_NOSYSTEM"] == "1"
@@ -858,7 +858,7 @@ class TestAgentEvents:
             children.append(child)
             return child
 
-        resources.enter_context(patch("research_repo_tools._review_stream.subprocess.Popen", launch))
+        resources.enter_context(substitute("research_repo_tools._review_stream.subprocess.Popen", launch))
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             script = root / "child.py"

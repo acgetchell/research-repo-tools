@@ -11,7 +11,6 @@ import tempfile
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 
@@ -30,6 +29,8 @@ from research_repo_tools.criterion_inventory import (
 )
 from research_repo_tools.evidence import deterministic_json
 from research_repo_tools.toml_source import string_literal
+from tests.doubles import Recorder, attribute, raises, substitute
+from tests.fixtures import snapshot
 
 IDS = ("flat café", "group / size 2")
 RAW_FILES = ("benchmark.json", "estimates.json", "sample.json", "tukey.json")
@@ -108,7 +109,7 @@ sample-count=3
                 SavedSamplePlan("criterion", "v1.2.3", policy, storage_paths=((IDS[0], left), (IDS[1], right)))
         for left, right in (("group", "group-extra"), ("CAF\u00c9/first", "cafe\u0301/second")):
             paths = ((IDS[1], right), (IDS[0], left))
-            with subtests.test(left=left, right=right), patch.object(Path, "resolve", side_effect=AssertionError("storage names must not resolve")):
+            with subtests.test(left=left, right=right), attribute(Path, "resolve", raises(AssertionError("storage names must not resolve"))):
                 plan = SavedSamplePlan("criterion", "v1.2.3", policy, storage_paths=paths)
                 assert plan.storage_paths == tuple(sorted(paths))
 
@@ -130,7 +131,7 @@ sample-count=3
         selected = str(python.parent)
         code = (
             "import os, subprocess, sys; assert os.environ['PATH'] == sys.argv[1]; "
-            "subprocess.run([sys.argv[2], '-I', '-c', 'pass'], check=True); print('case: benchmark')"
+            "subprocess.run([sys.argv[2], '-I', '-c', 'pass'], check=True, timeout=30); print('case: benchmark')"
         )
         with tempfile.TemporaryDirectory(prefix="path café ") as directory:
             root = Path(directory)
@@ -170,7 +171,7 @@ sample-count=3
                     def regular(path):
                         return False if path == target else original(path)
 
-                    with patch.object(Path, "is_file", regular), pytest.raises(ValueError, match="regular"):
+                    with attribute(Path, "is_file", regular), pytest.raises(ValueError, match="regular"):
                         validate_saved_sample(root, "v1.2.3", policy)
 
     def test_native_fifo_core_file_rejection_is_bounded(self):
@@ -291,14 +292,14 @@ environment={{SELECTED="suite", criterion_home={string_literal(str(retained))}}}
                 lambda: CriterionInventory((("suite", ("x", "x")),)),
                 lambda: CriterionInventory((("suite", ("x",)),), ("x",)),
             )
-            with patch("research_repo_tools.criterion_inventory.run_command") as run:
+            with substitute("research_repo_tools.criterion_inventory.run_command", Recorder()) as run:
                 for build in invalid:
                     with pytest.raises(ValueError):
                         build()
                 (root / "bad.toml").write_bytes(b"schema=1\nsuites=[]\nunknown=1\n")
                 with pytest.raises(ValueError):
                     load_discovery(root, "bad.toml")
-                run.assert_not_called()
+                assert not run.calls
             raw = json.loads(serialize_inventory(CriterionInventory((("suite", ("x",)),))))
             for key, value in (("schema", "unsupported"), ("suites", {"suite": "x"}), ("excluded", ["missing"]), ("extra", True)):
                 with pytest.raises(ValueError):
@@ -322,25 +323,34 @@ environment={{SELECTED="suite", criterion_home={string_literal(str(retained))}}}
                 assert main(["--root", str(root), "performance", "verify-saved", "saved.toml"]) == 0
             assert "Verified 2" in output.getvalue()
 
-    def test_failed_saved_copy_after_success_and_each_raw_file(self, subtests):
-        for filename in RAW_FILES:
-            for failure in ("missing", "malformed", "newline"):
-                with subtests.test(filename=filename, failure=failure), tempfile.TemporaryDirectory() as directory:
-                    root = Path(directory)
-                    policy = samples(root)
-                    destination = root / "sanitized_0/v1.2.3" / filename
-                    if failure == "missing":
-                        # Native benchmark success cannot prove that its save succeeded.
-                        subprocess.run([sys.executable, "-c", "pass"], check=True)
-                        destination.unlink()
-                    elif failure == "malformed":
-                        destination.write_bytes(b"{broken")
-                    else:
-                        destination.write_bytes(destination.read_bytes().replace(b"\r\n", b"\n"))
-                    before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
-                    with pytest.raises(ValueError):
-                        validate_saved_sample(root, "v1.2.3", policy, raw_files=RAW_FILES)
-                    assert {path: path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
+    @pytest.mark.parametrize("filename", RAW_FILES)
+    @pytest.mark.parametrize("failure", ["missing", "malformed", "newline"])
+    def test_failed_saved_copy_after_success_and_each_raw_file(self, tmp_path, filename, failure):
+        policy = samples(tmp_path)
+        destination = tmp_path / "sanitized_0/v1.2.3" / filename
+        if failure == "missing":
+            # A successful producer writes the fresh measurement but omits the saved copy.
+            fresh = tmp_path / "sanitized_0/new" / filename
+            payload = fresh.read_bytes()
+            destination.unlink()
+            fresh.unlink()
+            producer = "import sys; from pathlib import Path; Path(sys.argv[1]).write_bytes(sys.stdin.buffer.read())"
+            subprocess.run([sys.executable, "-I", "-B", "-c", producer, fresh], input=payload, check=True, timeout=30)
+            assert fresh.read_bytes() == payload
+            assert not destination.exists()
+            diagnostic = "missing required Criterion raw file" if filename == "tukey.json" else "incomplete Criterion sample"
+        elif failure == "malformed":
+            destination.write_bytes(b"{broken")
+            diagnostic = "invalid .*tukey.json" if filename == "tukey.json" else "invalid Criterion"
+        else:
+            original = destination.read_bytes()
+            assert original.endswith(b"\r\n")
+            destination.write_bytes(original.replace(b"\r\n", b"\n"))
+            diagnostic = "saved baseline differs from fresh measurement"
+        before = snapshot(tmp_path)
+        with pytest.raises(ValueError, match=diagnostic):
+            validate_saved_sample(tmp_path, "v1.2.3", policy, raw_files=RAW_FILES)
+        assert snapshot(tmp_path) == before
 
     def test_stale_extra_samples_and_statistical_policy_on_both_samples(self, subtests):
         for sample in ("new", "v1.2.3"):

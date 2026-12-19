@@ -5,6 +5,7 @@ import binascii
 import hashlib
 import json
 import re
+from bisect import bisect_left
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -163,17 +164,19 @@ class CompletePolicy(_SampleSettings):
 
     def count_for(self, full_id: str) -> int:
         """Return the exact required count; reject IDs outside this policy."""
-        if full_id not in self.expected:
+        index = bisect_left(self.expected, full_id)
+        if index == len(self.expected) or self.expected[index] != full_id:
             raise ValueError(f"unexpected sample count full ID: {full_id}")
-        return self.sampling.count if isinstance(self.sampling, UniformCount) else dict(self.sampling.assignments)[full_id]
+        # Both inventories are sorted and checked for exact agreement on construction.
+        return self.sampling.count if isinstance(self.sampling, UniformCount) else self.sampling.assignments[index][1]
 
 
 def _policy_document(policy: CompletePolicy) -> dict[str, object]:
     return {
-        "expected": policy.expected,
+        "expected": list(policy.expected),
         "sample_count": policy.sampling.count if isinstance(policy.sampling, UniformCount) else None,
         "sample_counts": dict(policy.sampling.assignments) if isinstance(policy.sampling, PerCaseCounts) else {},
-        "statistics": policy.statistics,
+        "statistics": list(policy.statistics),
         "confidence_level": policy.confidence_level,
         "unit": policy.unit,
     }
@@ -272,19 +275,20 @@ class CompleteSample:
             raise TypeError("complete samples require a policy and complete cases")
         ids = _names((case.full_id for case in cases), "measured full IDs")
         _names((case.storage_path for case in cases), "storage paths")
-        if set(ids) != set(self.policy.expected):
-            raise ValueError(
-                f"benchmark inventory differs: missing={sorted(set(self.policy.expected) - set(ids))}, unexpected={sorted(set(ids) - set(self.policy.expected))}"
-            )
-        for case in cases:
-            count = self.policy.count_for(case.full_id)
-            if case.sample_count != count:
-                raise ValueError(f"{case.full_id}: expected {count} raw samples, got {case.sample_count}")
+        by_id = dict(zip(ids, cases, strict=True))
+        expected = set(self.policy.expected)
+        if by_id.keys() != expected:
+            raise ValueError(f"benchmark inventory differs: missing={sorted(expected - by_id.keys())}, unexpected={sorted(by_id.keys() - expected)}")
+        for full_id, case in by_id.items():
+            count = self.policy.count_for(full_id)
+            actual = case.sample_count
+            if actual != count:
+                raise ValueError(f"{full_id}: expected {count} raw samples, got {actual}")
             for statistic in self.policy.statistics:
                 estimate = case.estimate(statistic)
                 if estimate.confidence_level != self.policy.confidence_level:
-                    raise ValueError(f"{case.full_id}: {statistic} requires a complete interval at confidence {self.policy.confidence_level}")
-        object.__setattr__(self, "cases", tuple(sorted(cases, key=lambda case: case.full_id)))
+                    raise ValueError(f"{full_id}: {statistic} requires a complete interval at confidence {self.policy.confidence_level}")
+        object.__setattr__(self, "cases", tuple(by_id[full_id] for full_id in self.policy.expected))
 
 
 def collect_complete_sample(criterion_dir: Path, sample: str, policy: CompletePolicy, *, raw_files: tuple[str, ...] = ()) -> CompleteSample:
@@ -387,8 +391,12 @@ class CompleteRun:
 
 
 def _sample_document(sample: CompleteSample, schema: str = RUN_SCHEMA_V3) -> dict[str, object]:
+    """Build a JSON-ready sample for both retained runs and in-memory validation."""
+    policy = _policy_document(sample.policy)
+    if schema == LEGACY_RUN_SCHEMA:
+        del policy["sample_counts"]
     return {
-        "policy": {key: value for key, value in _policy_document(sample.policy).items() if schema != LEGACY_RUN_SCHEMA or key != "sample_counts"},
+        "policy": policy,
         "cases": [
             {
                 "storage_path": case.storage_path,
@@ -422,9 +430,6 @@ def _parse_complete_sample(value: object, schema: str = RUN_SCHEMA_V3) -> Comple
         case = _object(item, "case", {"storage_path", "benchmark", "estimates", "sample"} | ({"raw_files"} if modern else set()))
         try:
             files = tuple(base64.b64decode(_string(case[key], key), validate=True) for key in ("benchmark", "estimates", "sample"))
-        except binascii.Error as error:
-            raise ValueError("invalid base64 Criterion file") from error
-        try:
             extra = tuple(
                 (name, base64.b64decode(_string(data, name), validate=True)) for name, data in _object(case.get("raw_files", {}), "raw files").items()
             )
@@ -514,6 +519,14 @@ def _validate_sample_source(source: Provenance, phase: str) -> None:
     context = dict(source.context)
     if source.source_sha256 is None or context.get("phase") != phase or context.get("gate-status") != "passed":
         raise ValueError("run requires source identity and a passed gate attributed to each phase")
+    _validate_phase_source(source, phase)
+
+
+def _validate_phase_source(source: Provenance, phase: str) -> None:
+    """Require provenance shared by a prepared phase and its completed sample."""
+    context = dict(source.context)
+    if source.source_sha256 is None or context.get("phase") != phase:
+        raise ValueError(f"run requires source identity attributed to {phase}")
     for key in (
         "command",
         "environment",
@@ -551,12 +564,15 @@ def ratio_incompatibilities(evidence: Evidence) -> tuple[str, ...]:
     Valid v1/v2 evidence returns an empty tuple without assessing ratio eligibility.
     """
     run = validate_run_evidence(evidence)
-    if run.schema in {RUN_SCHEMA_V4, RUN_SCHEMA_V5, RUN_SCHEMA_V6, RUN_SCHEMA_V7}:
+    if not isinstance(run, CompleteRun):
         return ("suite evidence requires observation-level comparison eligibility",)
+    return _ratio_incompatibilities(evidence, run)
+
+
+def _ratio_incompatibilities(evidence: Evidence, run: CompleteRun) -> tuple[str, ...]:
     if run.schema != RUN_SCHEMA_V3:
         return ()
     sources = dict(evidence.sources)
-    assert isinstance(run, CompleteRun)
     fields = set(run.compatible)
     fields.update(("context.host", "context.workload-sha256", "context.environment"))
     result = compare_provenance(sources["baseline"], sources["current"], fields=tuple(sorted(fields)))
@@ -579,8 +595,13 @@ def ratio_incompatibilities(evidence: Evidence) -> tuple[str, ...]:
 def run_identity(evidence: Evidence) -> str:
     """Versioned length framing over the exact retained payload and envelope."""
     validate_run_evidence(evidence)
+    return _run_digest(*serialize_evidence(evidence))
+
+
+def _run_digest(payload: bytes, manifest: bytes) -> str:
+    """Frame the exact bytes. Callers validate evidence at their own input boundary."""
     digest = hashlib.sha256(b"research-repo-tools/run-id/v1\0")
-    for data in serialize_evidence(evidence):
+    for data in (payload, manifest):
         digest.update(len(data).to_bytes(8, "big"))
         digest.update(data)
     return digest.hexdigest()
@@ -591,6 +612,10 @@ def _render_run_v1(evidence: Evidence, *, title: str = "Benchmark timings") -> b
     run = validate_run_evidence(evidence)
     if isinstance(run, ScheduledRun):
         raise ValueError("select an explicit trial before using a legacy presentation")
+    return ("\n".join(_timing_lines(evidence, run, title)) + "\n").encode("utf-8")
+
+
+def _timing_lines(evidence: Evidence, run: CompleteRun | SuiteRun, title: str) -> list[str]:
     phases = dict(run.phases)
     cases = {phase: {case.full_id: case for case in sample.cases} for phase, sample in run.phases}
     rows = [(series, dict(series.rows)) for series in run.series]
@@ -599,7 +624,7 @@ def _render_run_v1(evidence: Evidence, *, title: str = "Benchmark timings") -> b
     lines = [
         f"# {_markdown_text(title)}",
         "",
-        f"Run: `{run_identity(evidence)}`",
+        f"Run: `{_run_digest(*serialize_evidence(evidence))}`",
         "",
         "Intervals are marginal timing intervals. No significance or ratio interval is inferred.",
         "",
@@ -626,7 +651,7 @@ def _render_run_v1(evidence: Evidence, *, title: str = "Benchmark timings") -> b
                 case = cases[series.phase].get(full_id) if full_id is not None else None
                 cells.append("—" if case is None else _format_estimate(case.estimate(statistic), policy.unit))
             lines.append(f"| {_markdown_text(label)} | " + " | ".join(cells) + " |")
-    return ("\n".join(lines) + "\n").encode("utf-8")
+    return lines
 
 
 _CREDENTIAL = re.compile(r"token|password|passwd|secret|credential|authorization|(?:api|access|private)[-_]?key", re.IGNORECASE)
@@ -779,20 +804,24 @@ def _render_run_v2(
             _publication_name(path)
         payload_link, manifest_link = (_relative_link(report_path, path) for path in (payload_path, manifest_path))
         links = f"Evidence: [run payload]({payload_link}) · [evidence envelope]({manifest_link})."
-    if evidence.payload_schema == RUN_SCHEMA_V5:
-        from research_repo_tools.scheduled_runs import render_scheduled_run
+    if evidence.payload_schema in {RUN_SCHEMA_V4, RUN_SCHEMA_V5, RUN_SCHEMA_V6, RUN_SCHEMA_V7}:
+        if evidence.payload_schema == RUN_SCHEMA_V5:
+            from research_repo_tools.scheduled_runs import _scheduled_body
 
-        return render_scheduled_run(evidence, title=title, links=links, identity=run_identity(evidence), split_trial_lines=split_trial_lines)
-    if evidence.payload_schema in {RUN_SCHEMA_V4, RUN_SCHEMA_V6, RUN_SCHEMA_V7}:
-        from research_repo_tools.suite_runs import render_suite_run
+            body = _scheduled_body(evidence, split_trial_lines)
+        else:
+            from research_repo_tools.suite_runs import _parse_suite, _suite_body
 
-        return render_suite_run(evidence, title=title, links=links, identity=run_identity(evidence))
-    timings = _render_run_v1(evidence, title=title).decode("utf-8").removesuffix("\n").split("\n")
-    timings[4:4] = [links, ""]
+            body = _suite_body(_parse_suite(evidence))
+        identity = _run_digest(*serialize_evidence(evidence))
+        header = ["<!-- research-repo-tools/run-report/v2 -->", f"# {_markdown_text(title)}", "", f"Run: `{identity}`", "", links, ""]
+        return ("\n".join([*header, *body]) + "\n").encode("utf-8")
     run = validate_run_evidence(evidence)
-    assert not isinstance(run, ScheduledRun)
+    assert isinstance(run, CompleteRun)
+    timings = _timing_lines(evidence, run, title)
+    timings[4:4] = [links, ""]
     if run.schema == RUN_SCHEMA_V3:
-        reasons = ratio_incompatibilities(evidence)
+        reasons = _ratio_incompatibilities(evidence, run)
         timings.extend(
             [
                 "",

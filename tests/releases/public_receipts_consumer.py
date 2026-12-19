@@ -8,15 +8,15 @@ import json
 import tempfile
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 
-from research_repo_tools import cli
+from research_repo_tools import cli, config, release_interfaces
 from research_repo_tools.published_event import PublishedEventPolicy, PublishedEventSelection, verify_published_event
 from research_repo_tools.release_assets import serialize_release_target
 from research_repo_tools.release_receipts import DiscoverOriginal, FrozenReceipt, OriginalRun, TagSource, retrieve_draft_receipt
 from research_repo_tools.release_validation import ValidationPolicy
+from tests.doubles import attribute, raises, substitute, temporary_mapping
 from tests.fixtures import directory_alias
 from tests.fixtures.receipts import COMMIT, POLICY, SOURCE, Provider
 
@@ -27,7 +27,7 @@ class TestDraftReceipts:
         self.provider = Provider()
 
     def retrieve(self, *, selection=DiscoverOriginal(), policy=POLICY):
-        with patch("research_repo_tools.release_validation.subprocess.run", side_effect=self.provider.execute):
+        with substitute("research_repo_tools.release_validation.subprocess.run", self.provider.execute):
             return retrieve_draft_receipt(policy, SOURCE, self.provider.read, selection=selection)
 
     def test_original_dotted_tag_annotated_source_and_frozen_retry(self):
@@ -63,10 +63,10 @@ class TestDraftReceipts:
 
     def test_published_event_confirms_the_original_artifact_and_hosted_steps(self, resources, subtests):
         provider, policy, selection, receipt = self.published()
-        resources.enter_context(patch("research_repo_tools.release_validation.subprocess.run", side_effect=provider.execute))
+        resources.enter_context(substitute("research_repo_tools.release_validation.subprocess.run", provider.execute))
         assert verify_published_event(policy, provider.target, selection, provider.read) == receipt
         for field, change in (("workflow_id", 17), ("event", "workflow_dispatch"), ("run_attempt", 2), ("display_title", POLICY.workflow_name)):
-            with subtests.test(field=field), patch.dict(provider.run, {field: change}), pytest.raises(ValueError, match="published event run"):
+            with subtests.test(field=field), temporary_mapping(provider.run, {field: change}), pytest.raises(ValueError, match="published event run"):
                 verify_published_event(policy, provider.target, selection, provider.read)
         failures = [
             (provider.workflow, {"name": "Other publisher"}, "workflow identity"),
@@ -77,7 +77,7 @@ class TestDraftReceipts:
             (provider.jobs[1], {"steps": []}, "required step"),
         ]
         for record, change, diagnostic in failures:
-            with subtests.test(change=change), patch.dict(record, change), pytest.raises(ValueError, match=diagnostic):
+            with subtests.test(change=change), temporary_mapping(record, change), pytest.raises(ValueError, match=diagnostic):
                 verify_published_event(policy, provider.target, selection, provider.read)
         provider.workflow_text = b"on: {release: {types: [edited, published]}}\n"
         with pytest.raises(ValueError, match="published release event"):
@@ -114,7 +114,7 @@ class TestDraftReceipts:
         else:
             provider.retain({"published-release.json": json.dumps(dict(receipt, release_id=True)).encode()})
             selection = replace(selection, digest=provider.artifact["digest"])
-        with patch("research_repo_tools.release_validation.subprocess.run", side_effect=provider.execute), pytest.raises(ValueError, match=diagnostic):
+        with substitute("research_repo_tools.release_validation.subprocess.run", provider.execute), pytest.raises(ValueError, match=diagnostic):
             verify_published_event(policy, provider.target, selection, provider.read)
         assert len(provider.downloads) == 1
 
@@ -128,7 +128,7 @@ class TestDraftReceipts:
             return result
 
         with (
-            patch("research_repo_tools.release_validation.subprocess.run", side_effect=provider.execute),
+            substitute("research_repo_tools.release_validation.subprocess.run", provider.execute),
             pytest.raises(ValueError, match="published event run"),
         ):
             verify_published_event(policy, provider.target, selection, read)
@@ -350,7 +350,7 @@ class TestDraftReceipts:
             FrozenReceipt(b"{}")
         with pytest.raises(ValueError):
             replace(POLICY, required_steps=())
-        with patch.object(self.provider, "read", side_effect=OSError("provider unavailable")), pytest.raises(OSError, match="provider unavailable"):
+        with attribute(self.provider, "read", raises(OSError("provider unavailable"))), pytest.raises(OSError, match="provider unavailable"):
             self.retrieve()
         assert self.provider.downloads == []
 
@@ -370,7 +370,7 @@ class TestDraftReceipts:
             errors = io.StringIO()
             with (
                 directory_alias(root, alias),
-                patch("research_repo_tools.release_interfaces.api", side_effect=AssertionError("unexpected provider request")),
+                substitute("research_repo_tools.release_interfaces.api", raises(AssertionError("unexpected provider request"))),
                 contextlib.redirect_stderr(errors),
             ):
                 assert (
@@ -398,21 +398,37 @@ class TestDraftReceipts:
             output = directory / "saved receipt"
             relative_output = str(Path("..") / output.name)
             arguments = ["--root", str(root), "release", "assets", "retrieve", "receipt.toml", "--tag", SOURCE.tag, "--commit", COMMIT]
+            competing = directory / "competing"
+
+            def retrieve(*args, **kwargs):
+                receipt = retrieve_draft_receipt(*args, **kwargs)
+                competing.mkdir()
+                (competing / "selection.json").write_bytes(b"other selection")
+                return receipt
+
             with (
-                patch("research_repo_tools.release_interfaces.api", side_effect=lambda endpoint, **kwargs: self.provider.read(endpoint)),
-                patch("research_repo_tools.release_validation.subprocess.run", side_effect=self.provider.execute),
+                substitute("research_repo_tools.release_interfaces.api", lambda endpoint, **kwargs: self.provider.read(endpoint)),
+                substitute("research_repo_tools.release_validation.subprocess.run", self.provider.execute),
                 contextlib.redirect_stdout(io.StringIO()),
-                contextlib.redirect_stderr(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()) as errors,
             ):
                 assert cli.main([*arguments, "--output", relative_output]) == 0
                 before = {path.name: path.read_bytes() for path in output.iterdir()}
                 assert set(before) == {"selection.json", "target.json", "draft-receipt.json"}
+                with substitute("research_repo_tools.release_receipts.retrieve_draft_receipt", retrieve):
+                    assert cli.main([*arguments, "--output", str(competing)]) == 1
+                assert "receipt output changed during retrieval" in errors.getvalue()
+                assert {path.name: path.read_bytes() for path in competing.iterdir()} == {"selection.json": b"other selection"}
                 self.provider.history = []
                 assert cli.main([*arguments, "--output", relative_output]) == 0
                 assert cli.main([*arguments, "--output", str(output)]) == 0
                 restored = directory / "restored"
                 assert cli.main([*arguments, "--output", str(restored), "--expected", str(output / "selection.json")]) == 0
                 assert {path.name: path.read_bytes() for path in restored.iterdir()} == before
+                with contextlib.chdir(directory):
+                    direct = cli.parser().parse_args([*arguments[2:], "--output", "../handoff", "--expected", str(Path(relative_output) / "selection.json")])
+                    assert release_interfaces.run(direct, config.Config(root=Path("consumer"))) == 0
+                assert {path.name: path.read_bytes() for path in (directory / "handoff").iterdir()} == before
                 assert cli.main([*arguments, "--output", str(output), "--run-id", "102"]) == 1
                 assert cli.main([*arguments, "--output", str(root / "unsafe")]) == 1
                 assert cli.main([*arguments, "--output", str(Path("..") / root.name / "unsafe")]) == 1

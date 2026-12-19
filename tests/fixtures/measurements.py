@@ -3,13 +3,13 @@
 import shutil
 import sys
 from pathlib import Path
-from unittest.mock import patch
 
 from research_repo_tools.common_measurement import CommonHarnessPlan, measure_prepared_pair
 from research_repo_tools.evidence import Evidence
 from research_repo_tools.measurement import load_measurement
 from research_repo_tools.release_pairs import ReleasePair
 from research_repo_tools.toml_source import string_literal
+from tests.doubles import substitute
 
 BENCHMARK = """import json, os
 from pathlib import Path
@@ -91,5 +91,5 @@ def measured(parent: Path, *, point: bytes = b"10", same_label: bool = False) ->
     (baseline / "bench.py").write_bytes(b'raise RuntimeError("old harness must not run")\n')
     (baseline / "Cargo.lock").write_bytes(b'[[package]]\nname="reference"\nversion="1.0.0"\n')
     (baseline / "Cargo.toml").write_bytes(b'[package]\nname="fixture"\nversion="1.0.0"\n')
-    with patch("research_repo_tools.measurement.resolve_revision", side_effect=lambda root, ref: ("a" if root.name == "baseline" else "b") * 40):
+    with substitute("research_repo_tools.measurement.resolve_revision", lambda root, ref: ("a" if root.name == "baseline" else "b") * 40):
         return measure_prepared_pair(baseline, current, plan, ReleasePair("v1.1.0", "v1.1.0" if same_label else "v1.0.0"))

@@ -6,13 +6,14 @@ import subprocess
 import tempfile
 from importlib.metadata import requires, version
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 from packaging.requirements import Requirement
 
 from research_repo_tools.cli import main
 from research_repo_tools.toml_source import string_literal
+from tests.doubles import raises, substitute
+from tests.fixtures import snapshot
 
 
 class TestPythonTools:
@@ -51,34 +52,33 @@ class TestPythonTools:
             status = main(["--root", str(self.root), "toolchain", "python-tools-check"])
         return status, diagnostics.getvalue()
 
-    def snapshot(self) -> dict[Path, bytes]:
-        return {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
-
     def test_installed_profile_executes_exact_native_versions_without_changes(self) -> None:
-        before = self.snapshot()
+        before = snapshot(self.root)
         assert self.check() == (0, "")
-        assert self.snapshot() == before
+        assert snapshot(self.root) == before
         for name, pin in self.pins.items():
             assert version(name) == pin
 
+    def assert_read_only_rejection(self, file: str, contents: str, expected: str) -> None:
+        for name, original in (("pyproject.toml", self.manifest), ("uv.lock", self.lock)):
+            (self.root / name).write_bytes((contents if name == file else original).encode())
+        before = snapshot(self.root)
+        status, diagnostics = self.check()
+        assert status == 1
+        assert expected in diagnostics
+        assert "toolchain adopt --dry-run" in diagnostics
+        assert snapshot(self.root) == before
+
     def test_drift_is_actionable_and_read_only(self, subtests) -> None:
-        for contents, file, expected in (
-            (self.manifest.replace('"ruff"', '"ruff==0.1"'), "pyproject.toml", "competes"),
-            (self.manifest.replace("[python-tools]", ""), "pyproject.toml", "must request"),
-            (self.manifest.replace(f"=={version('research-repo-tools')}", "==0.0.1"), "pyproject.toml", "must request"),
-            (self.lock.replace(f'version="{self.pins["ruff"]}"', 'version="0.1"'), "uv.lock", "must resolve"),
-            (self.lock.replace(f'version="{version("research-repo-tools")}"', 'version="0.0.1"'), "uv.lock", "must resolve research-repo-tools"),
+        for file, contents, expected in (
+            ("pyproject.toml", self.manifest.replace('"ruff"', '"ruff==0.1"'), "competes"),
+            ("pyproject.toml", self.manifest.replace("[python-tools]", ""), "must request"),
+            ("pyproject.toml", self.manifest.replace(f"=={version('research-repo-tools')}", "==0.0.1"), "must request"),
+            ("uv.lock", self.lock.replace(f'version="{self.pins["ruff"]}"', 'version="0.1"'), "must resolve"),
+            ("uv.lock", self.lock.replace(f'version="{version("research-repo-tools")}"', 'version="0.0.1"'), "must resolve research-repo-tools"),
         ):
-            with subtests.test(expected=expected):
-                (self.root / "pyproject.toml").write_bytes(self.manifest.encode())
-                (self.root / "uv.lock").write_bytes(self.lock.encode())
-                (self.root / file).write_bytes(contents.encode())
-                before = self.snapshot()
-                status, diagnostics = self.check()
-                assert status == 1
-                assert expected in diagnostics
-                assert "toolchain adopt --dry-run" in diagnostics
-                assert self.snapshot() == before
+            with subtests.test(file=file, contents=contents):
+                self.assert_read_only_rejection(file, contents, expected)
 
     def test_malformed_tables_and_lock_records_fail_cleanly_without_changes(self, subtests) -> None:
         for file, contents, expected in (
@@ -93,16 +93,8 @@ class TestPythonTools:
             ("uv.lock", "[[package]]\nname=1\n", "uv.lock package"),
             ("uv.lock", '[[package]]\nname="ruff"\nversion=[]\n', "uv.lock package"),
         ):
-            with subtests.test(contents=contents):
-                (self.root / "pyproject.toml").write_bytes(self.manifest.encode())
-                (self.root / "uv.lock").write_bytes(self.lock.encode())
-                (self.root / file).write_bytes(contents.encode())
-                before = self.snapshot()
-                status, diagnostics = self.check()
-                assert status == 1
-                assert expected in diagnostics
-                assert "toolchain adopt --dry-run" in diagnostics
-                assert self.snapshot() == before
+            with subtests.test(file=file, contents=contents):
+                self.assert_read_only_rejection(file, contents, expected)
 
     def test_path_drift_cannot_pass_based_only_on_installed_metadata(self) -> None:
         native = subprocess.run
@@ -112,7 +104,7 @@ class TestPythonTools:
                 return subprocess.CompletedProcess(command, 0, b"pytest 0.1\n", b"")
             return native(command, **kwargs)
 
-        with patch("subprocess.run", side_effect=run):
+        with substitute("subprocess.run", run):
             status, diagnostics = self.check()
         assert status == 1
         assert "PATH must select pytest" in diagnostics
@@ -126,21 +118,21 @@ class TestPythonTools:
         ):
             with subtests.test(edge=before):
                 (self.root / "uv.lock").write_bytes(self.lock.replace(before, after).encode())
-                snapshot = self.snapshot()
+                files = snapshot(self.root)
                 status, diagnostics = self.check()
                 assert status == 1
                 assert "not reachable from the locked dev profile" in diagnostics
                 assert "toolchain adopt --dry-run" in diagnostics
-                assert self.snapshot() == snapshot
+                assert snapshot(self.root) == files
 
     def test_direct_dev_dependencies_are_reachable_without_an_extra_edge(self) -> None:
         lock = self.lock.replace('extra=["python-tools"]', "extra=[]").replace(
             'dev=[{name="research-repo-tools", extra=[]}]', 'dev=[{name="research-repo-tools"}, {name="pytest"}, {name="ruff"}, {name="ty"}]'
         )
         (self.root / "uv.lock").write_bytes(lock.encode())
-        before = self.snapshot()
+        before = snapshot(self.root)
         assert self.check() == (0, "")
-        assert self.snapshot() == before
+        assert snapshot(self.root) == before
 
     def test_dependency_update_checks_reachability_without_probing_tool_executables(self) -> None:
         native = subprocess.run
@@ -151,23 +143,23 @@ class TestPythonTools:
 
         for locked, expected in ((self.lock, 0), (self.lock.replace('extra=["python-tools"]', "extra=[]"), 1)):
             (self.root / "uv.lock").write_bytes(locked.encode())
-            before = self.snapshot()
+            before = snapshot(self.root)
             diagnostics = io.StringIO()
-            with patch("subprocess.run", side_effect=run), contextlib.redirect_stderr(diagnostics), contextlib.redirect_stdout(io.StringIO()):
+            with substitute("subprocess.run", run), contextlib.redirect_stderr(diagnostics), contextlib.redirect_stdout(io.StringIO()):
                 assert main(["--root", str(self.root), "deps", "update-python"]) == expected
             if expected:
                 assert "not reachable from the locked dev profile" in diagnostics.getvalue()
-            assert self.snapshot() == before
+            assert snapshot(self.root) == before
 
     def test_adoption_rejects_malformed_groups_before_resolution(self) -> None:
         (self.root / "pyproject.toml").write_bytes(b"dependency-groups=[]\n[tool.research-repo-tools.toolchain]\ninherit-python-tools=true\n")
-        before = self.snapshot()
+        before = snapshot(self.root)
         diagnostics = io.StringIO()
-        with patch("subprocess.run", side_effect=AssertionError("malformed manifest reached a subprocess")), contextlib.redirect_stderr(diagnostics):
+        with substitute("subprocess.run", raises(AssertionError("malformed manifest reached a subprocess"))), contextlib.redirect_stderr(diagnostics):
             status = main(["--root", str(self.root), "toolchain", "adopt", "--dry-run"])
         assert status == 1
         assert "dependency-groups must be a table" in diagnostics.getvalue()
-        assert self.snapshot() == before
+        assert snapshot(self.root) == before
 
     def test_public_runtime_constraints_and_uv_overrides_remain_owned_by_consumer(self, subtests) -> None:
         for extra in (
@@ -178,14 +170,14 @@ class TestPythonTools:
         ):
             with subtests.test(extra=extra):
                 (self.root / "pyproject.toml").write_bytes((self.manifest + extra).encode())
-                before = self.snapshot()
+                before = snapshot(self.root)
                 assert self.check()[0] == 1
-                assert before == self.snapshot()
+                assert before == snapshot(self.root)
 
     def test_opt_out_leaves_tool_ownership_to_consumer(self) -> None:
         (self.root / "pyproject.toml").write_bytes(self.manifest.replace("inherit-python-tools=true", "inherit-python-tools=false").encode())
         (self.root / "uv.lock").unlink()
-        with patch("subprocess.run", side_effect=AssertionError("opt-out ran a command")):
+        with substitute("subprocess.run", raises(AssertionError("opt-out ran a command"))):
             assert self.check() == (0, "")
 
     def test_adoption_resolves_and_syncs_real_candidate_before_publication(self) -> None:
@@ -197,7 +189,7 @@ class TestPythonTools:
         registry = os.environ.get("RRT_TEST_REGISTRY")
         if registry is None:
             pytest.skip("real adoption resolution runs in the installed wheel/sdist checks")
-        uv_version = subprocess.run(["uv", "--version"], capture_output=True, check=True, text=True).stdout.split()[1]
+        uv_version = subprocess.run(["uv", "--version"], timeout=60, capture_output=True, check=True, text=True).stdout.split()[1]
         manifest = self.manifest.replace(
             "[tool.research-repo-tools.toolchain]",
             f'[tool.uv]\nrequired-version="=={uv_version}"\npackage=false\nfind-links=[{string_literal(registry)}]\n[tool.research-repo-tools.toolchain]',
@@ -218,21 +210,21 @@ class TestPythonTools:
                 return subprocess.CompletedProcess(command, 0, b"".join(name.encode() + b"\0" for name in names), b"")
             return native(command, **kwargs)
 
-        before = self.snapshot()
+        before = snapshot(self.root)
         output = io.StringIO()
-        with patch("subprocess.run", side_effect=run), contextlib.redirect_stdout(output):
+        with substitute("subprocess.run", run), contextlib.redirect_stdout(output):
             status = main([*command, "--dry-run"])
         assert status == 0
         assert "--- pyproject.toml" in output.getvalue()
         assert "+++ uv.lock" in output.getvalue()
-        assert before == self.snapshot()
-        with patch("subprocess.run", side_effect=run), contextlib.redirect_stdout(io.StringIO()):
+        assert before == snapshot(self.root)
+        with substitute("subprocess.run", run), contextlib.redirect_stdout(io.StringIO()):
             assert main([*command, "--apply"]) == 0
         assert (self.root / ".venv/pyvenv.cfg").is_file()
         after = {name: (self.root / name).read_bytes() for name in ("pyproject.toml", ".python-version", "uv.lock")}
         assert b"ruff==0.1.0" not in after["pyproject.toml"]
         assert b'requires-python=">=3.12,>=3.15"' in after["pyproject.toml"]
         assert after[".python-version"] == b"3.15\n"
-        with patch("subprocess.run", side_effect=run), contextlib.redirect_stdout(io.StringIO()):
+        with substitute("subprocess.run", run), contextlib.redirect_stdout(io.StringIO()):
             assert main([*command, "--apply"]) == 0
         assert after == {name: (self.root / name).read_bytes() for name in after}

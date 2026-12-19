@@ -16,7 +16,6 @@ from contextlib import redirect_stdout
 from pathlib import Path, PureWindowsPath
 from types import MappingProxyType
 from typing import assert_type
-from unittest.mock import patch
 
 import pytest
 
@@ -34,6 +33,7 @@ from research_repo_tools.process import (
     run_safe_command,
 )
 from research_repo_tools.selection import run_selected
+from tests.doubles import Recorder, attribute, deny_stat_once, raises, returns, substitute, temporary_mapping
 from tests.fixture_environment import git_environment
 
 
@@ -46,11 +46,21 @@ class ConsumerCase:
         self.root.mkdir()
 
 
+def test_consumer_paths_accept_text_and_native_paths(tmp_path: Path) -> None:
+    from research_repo_tools.config import Config
+
+    settings = Config(root=tmp_path / "consumer")
+    relative = Path("output café") / "result.json"
+    absolute = tmp_path / relative
+    assert settings.path(relative) == settings.path(str(relative)) == settings.root / relative
+    assert settings.path(absolute) == settings.path(str(absolute)) == absolute
+
+
 class TestEnvironmentExport(ConsumerCase):
     def test_export_separates_an_unterminated_existing_assignment(self) -> None:
         target = self.root / "environment"
         target.write_bytes(b"EXISTING=yes")
-        with patch.dict(os.environ, {"REVIEW_RESULT": "caf\u00e9"}):
+        with temporary_mapping(os.environ, {"REVIEW_RESULT": "caf\u00e9"}):
             status = cli.main(["--root", str(self.root), "ci", "export", "--file", str(target), "REVIEW_RESULT"])
         assert status == 0
         assert target.read_bytes() == b"EXISTING=yes\nREVIEW_RESULT=caf\xc3\xa9\n"
@@ -64,10 +74,11 @@ class TestCoverageReport(ConsumerCase):
 
         report = ElementTree.fromstring(
             '<coverage><class filename="src/A.py"><lines><line number="1" hits="0"/></lines></class>'
-            '<class filename="src/a.py"><lines><line number="1" hits="1"/></lines></class></coverage>'
+            '<class filename="src/a.py"><lines><line number="1" hits="1"/></lines></class>'
+            '<class filename="C:/consumer/src/a.py"><lines><line number="1" hits="0"/></lines></class></coverage>'
         )
-        with patch("research_repo_tools.coverage.Path", PureWindowsPath):
-            entries = list(coverage_entries(report))
+        with substitute("research_repo_tools.coverage.Path", PureWindowsPath):
+            entries = list(coverage_entries(report, relative_to=PureWindowsPath("C:/consumer")))
             assert [entry.format() for entry in entries] == ["  0.00%  src/A.py", "100.00%  src/a.py"]
             assert [entry.format() for entry in filter_entries(entries, "src/A.py", self.root)] == ["  0.00%  src/A.py"]
 
@@ -171,7 +182,7 @@ class TestCoverageCleanup(ConsumerCase):
                 def late_junction(path):
                     return (path == blocked and not first.exists()) or original(path)
 
-                with patch.object(Path, "is_junction", late_junction), pytest.raises(RuntimeError, match="earlier removals remain applied") as raised:
+                with attribute(Path, "is_junction", late_junction), pytest.raises(RuntimeError, match="earlier removals remain applied") as raised:
                     coverage_clean.apply_clean(plan)
                 assert isinstance(raised.value.__cause__, ValueError)
                 assert not first.exists()
@@ -191,7 +202,7 @@ class TestCoverageCleanup(ConsumerCase):
                 return observations > 1
             return original(path)
 
-        with patch.object(Path, "is_symlink", late_link), pytest.raises(ValueError, match="links or junctions"):
+        with attribute(Path, "is_symlink", late_link), pytest.raises(ValueError, match="links or junctions"):
             coverage_clean.apply_clean(plan)
         assert shard.read_bytes() == b"retained"
 
@@ -204,7 +215,7 @@ class TestProcess(ConsumerCase):
         with pytest.raises(ExecutableNotFoundError):
             run_git_command_with_input(["--version"], b"", cwd=self.root, env=env)
         python = Path(sys.executable)
-        with patch.dict(os.environ, {"PATH": str(empty)}):
+        with temporary_mapping(os.environ, {"PATH": str(empty)}):
             result = run_safe_command(python.name, ["-I", "-c", "print(42)"], cwd=self.root, env={**env, "PATH": str(python.parent)})
         assert result.stdout == "42\n" and result.stderr == ""
 
@@ -221,9 +232,9 @@ class TestProcess(ConsumerCase):
         assert redirected.stdout == captured.stdout
         assert redirected.stderr is None
 
-        with patch("subprocess.run") as child, pytest.raises(TypeError, match="individual arguments"):
+        with substitute("subprocess.run", Recorder()) as child, pytest.raises(TypeError, match="individual arguments"):
             run_safe_command(sys.executable, "--version", cwd=self.root)
-        child.assert_not_called()
+        assert not child.calls
 
     def test_public_signatures_are_inspectable_without_loading_optional_dependencies(self) -> None:
         script = """import importlib, inspect, sys
@@ -283,8 +294,8 @@ print(count)
             for command in ("echo", b"echo"):
                 with (
                     subtests.test(files=files, command=command),
-                    patch("research_repo_tools.selection.select_files", return_value=files),
-                    patch("research_repo_tools.selection.resolve_executable", side_effect=AssertionError("must not resolve malformed command")),
+                    substitute("research_repo_tools.selection.select_files", returns(files)),
+                    substitute("research_repo_tools.selection.resolve_executable", raises(AssertionError("must not resolve malformed command"))),
                     pytest.raises(ValueError, match="argument vector"),
                 ):
                     run_selected(self.root, command)  # ty: ignore[invalid-argument-type] -- malformed public boundary input
@@ -414,7 +425,7 @@ print(count)
     def test_git_bytes_and_clean_filters(self, resources) -> None:
         # hash-object without -w can apply configured filters outside a Git
         # repository: no index, ref, config, or object-store mutations are needed.
-        resources.enter_context(patch.dict(os.environ, git_environment(), clear=True))
+        resources.enter_context(temporary_mapping(os.environ, git_environment(), clear=True))
         source = self.root / "données.txt"
         filter_script = self.root / "filter.py"
         filter_script.write_text(
@@ -465,15 +476,14 @@ class TestPublication(ConsumerCase):
         target = self.root / "missing" / "report"
         visited_anchor = False
 
-        def unavailable(path: Path) -> bool:
+        def unavailable(path: Path) -> None:
             """Model an unavailable drive and bound the regression if the walk repeats."""
             nonlocal visited_anchor
             if path == path.parent:
                 assert not visited_anchor, "filesystem root was visited twice"
                 visited_anchor = True
-            return False
 
-        with patch.object(Path, "exists", unavailable), pytest.raises(FileNotFoundError):
+        with substitute("research_repo_tools.files._entry_stat", unavailable), pytest.raises(FileNotFoundError):
             replace_many({target: b"report"})
         assert visited_anchor
         assert list(self.root.iterdir()) == []
@@ -490,8 +500,8 @@ class TestPublication(ConsumerCase):
             mkdir(path)
 
         with (
-            patch.object(Path, "mkdir", competing_mkdir),
-            patch("os.fsync", side_effect=OSError("cannot sync")),
+            attribute(Path, "mkdir", competing_mkdir),
+            substitute("os.fsync", raises(OSError("cannot sync"))),
             pytest.raises(OSError, match="cannot sync"),
         ):
             replace_many({target: b"report"})
@@ -589,7 +599,7 @@ class TestPublication(ConsumerCase):
         target = self.root / "existing"
         target.write_bytes(b"original")
         failure = OSError("sync failed")
-        with patch("os.fsync", side_effect=failure), pytest.raises(OSError) as raised:
+        with substitute("os.fsync", raises(failure)), pytest.raises(OSError) as raised:
             replace_many({target: b"candidate", self.root / "nested/new": b"new"})
         assert raised.value is failure
         assert target.read_bytes() == b"original"
@@ -600,8 +610,8 @@ class TestPublication(ConsumerCase):
         target.write_bytes(b"original")
         failure = OSError("sync failed")
         with (
-            patch("os.fsync", side_effect=failure),
-            patch.object(Path, "unlink", side_effect=PermissionError("cleanup denied")),
+            substitute("os.fsync", raises(failure)),
+            attribute(Path, "unlink", raises(PermissionError("cleanup denied"))),
             caplog.at_level("WARNING"),
             pytest.raises(OSError) as raised,
         ):
@@ -620,7 +630,7 @@ class TestPublication(ConsumerCase):
                 raise failure
             original(path, *args, **kwargs)
 
-        with patch.object(Path, "mkdir", mkdir), pytest.raises(PermissionError) as raised:
+        with attribute(Path, "mkdir", mkdir), pytest.raises(PermissionError) as raised:
             replace_many({target: b"candidate"})
         assert raised.value is failure
         assert list(self.root.iterdir()) == []
@@ -639,7 +649,7 @@ class TestPublication(ConsumerCase):
                 raise failure
             return original(source, target)
 
-        with patch.object(Path, "replace", replace), pytest.raises(PermissionError) as raised:
+        with attribute(Path, "replace", replace), pytest.raises(PermissionError) as raised:
             replace_many({first: b"candidate", new: b"new", last: b"last"})
         assert raised.value is failure
         assert first.read_bytes() == b"original\r\n\xff"
@@ -664,7 +674,7 @@ class TestPublication(ConsumerCase):
                             raise failure
                         return result
 
-                    with patch.object(Path, "replace", replace), pytest.raises(KeyboardInterrupt) as raised:
+                    with attribute(Path, "replace", replace), pytest.raises(KeyboardInterrupt) as raised:
                         replace_many({first: b"new first", second: b"new second"})
                     assert raised.value is failure
                     assert {path.name: path.read_bytes() for path in root.iterdir()} == expected
@@ -692,7 +702,7 @@ class TestPublication(ConsumerCase):
 
                 # Capture interrupts too, then assert the exact error and state
                 # so a regression fails the test instead of stopping the suite.
-                with patch.object(Path, "replace", replace), pytest.raises(BaseException) as raised:
+                with attribute(Path, "replace", replace), pytest.raises(BaseException) as raised:
                     replace_many({first: b"new first", second: b"new second"})
                 assert first.read_bytes() == b"original first"
                 if completed:
@@ -724,7 +734,7 @@ class TestPublication(ConsumerCase):
                 raise recovery
             return original(source, target)
 
-        with patch.object(Path, "replace", replace), pytest.raises(ExceptionGroup, match="rollback was incomplete") as raised:
+        with attribute(Path, "replace", replace), pytest.raises(ExceptionGroup, match="rollback was incomplete") as raised:
             replace_many({first: b"candidate", last: b"candidate"})
         assert raised.value.exceptions[0] is failure
         detail = raised.value.exceptions[1]
@@ -755,7 +765,7 @@ class TestPublication(ConsumerCase):
                 raise PermissionError("removal denied")
             original_unlink(path, *args, **kwargs)
 
-        with patch.object(Path, "replace", replace), patch.object(Path, "unlink", unlink), pytest.raises(ExceptionGroup) as raised:
+        with attribute(Path, "replace", replace), attribute(Path, "unlink", unlink), pytest.raises(ExceptionGroup) as raised:
             replace_many({first: b"new", last: b"new"})
         assert raised.value.exceptions[0] is failure
         detail = raised.value.exceptions[1]
@@ -767,6 +777,31 @@ class TestPublication(ConsumerCase):
 
 
 class TestDirectoryPublication:
+    def test_inaccessible_backup_survives_failed_verification(self, tmp_path, monkeypatch):
+        target = tmp_path.resolve() / "out"
+        target.mkdir()
+        (target / "original").write_bytes(b"old")
+        failure = ValueError("verification failed")
+
+        def verify(folder):
+            if folder != target:
+                assert (folder / "original").read_bytes() == b"old"
+                deny_stat_once(monkeypatch, folder)
+                raise failure
+
+        def publish():
+            with publish_directory(target, verify_existing=verify) as candidate:
+                (candidate / "result").write_bytes(b"new")
+
+        with pytest.raises(ExceptionGroup) as caught:
+            publish()
+        primary, recovery = caught.value.exceptions
+        assert primary is failure
+        assert isinstance(recovery, RecoveryError) and isinstance(recovery.__cause__, PermissionError)
+        assert recovery.target == target and recovery.backup is not None
+        assert (recovery.backup / "original").read_bytes() == b"old"
+        assert str(recovery.backup) in str(caught.value)
+
     def test_existing_content_guard_preserves_a_file_created_during_generation(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
@@ -832,7 +867,7 @@ class TestDirectoryPublication:
                         raise OSError("injected publication failure")
                     native(source, destination)
 
-                with patch.object(files, "_replace_path", side_effect=replace), pytest.raises(OSError, match="injected"):
+                with attribute(files, "_replace_path", replace), pytest.raises(OSError, match="injected"):
                     with publish_directory(output) as stage:
                         (stage / "new").write_bytes(b"candidate")
                         if phase == "generation":
@@ -854,7 +889,7 @@ class TestDirectoryPublication:
                     raise OSError("injected filesystem failure")
                 native(source, destination)
 
-            with patch.object(files, "_replace_path", side_effect=replace), pytest.raises(ExceptionGroup) as caught:
+            with attribute(files, "_replace_path", replace), pytest.raises(ExceptionGroup) as caught:
                 with publish_directory(output) as stage:
                     (stage / "new").write_bytes(b"candidate")
             primary, recovery = caught.value.exceptions
@@ -885,7 +920,7 @@ class TestDirectoryPublication:
                         interrupted = True
                         raise KeyboardInterrupt("injected after rename")
 
-                with patch.object(files, "_replace_path", side_effect=replace), pytest.raises(KeyboardInterrupt):
+                with attribute(files, "_replace_path", replace), pytest.raises(KeyboardInterrupt):
                     with publish_directory(output) as stage:
                         (stage / "candidate").write_bytes(b"candidate")
                 if existing:
@@ -916,7 +951,7 @@ class TestDirectoryPublication:
 
                 retained = existing and phase == "move-candidate"
                 with (
-                    patch.object(files, "_replace_path", side_effect=replace),
+                    attribute(files, "_replace_path", replace),
                     pytest.raises(BaseExceptionGroup if retained else KeyboardInterrupt) as caught,
                 ):
                     with publish_directory(output) as stage:
@@ -964,8 +999,8 @@ class TestDirectoryPublication:
             # Keep the focused Windows model active through public context exit.
             # Path.iterdir is limited to generation traversal, not rmtree cleanup.
             with (
-                patch.object(Path, "is_junction", autospec=True, side_effect=lambda path: path == junction),
-                patch.object(Path, "iterdir", autospec=True, side_effect=iterdir),
+                attribute(Path, "is_junction", lambda path: path == junction),
+                attribute(Path, "iterdir", iterdir),
                 pytest.raises(ValueError, match="link or special entry"),
             ):
                 with publish_directory(output) as stage:

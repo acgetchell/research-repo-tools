@@ -11,6 +11,7 @@ from packaging.specifiers import SpecifierSet
 
 from research_repo_tools import config, python_baseline, toolchain
 from research_repo_tools import python_adoption as adoption
+from tests.doubles import deny_stat_once
 from tests.toolchain.adoption_support import consumer as consumer
 from tests.toolchain.adoption_support import snapshot
 
@@ -257,6 +258,17 @@ def test_stale_plan_fails_before_installs_or_replacement(consumer, monkeypatch):
     with pytest.raises(ValueError, match="source changed"):
         adoption.apply_python_adoption(plan)
     assert snapshot(root) == before
+
+
+def test_inaccessible_environment_never_enters_rebuild(tmp_path, monkeypatch):
+    environment = tmp_path / ".venv"
+    environment.mkdir()
+    original = environment / "pyvenv.cfg"
+    original.write_bytes(b"original")
+    deny_stat_once(monkeypatch, environment)
+    with pytest.raises(PermissionError, match="metadata unavailable"), adoption._rebuild_environment(environment):
+        pytest.fail("rebuild started before establishing environment ownership")
+    assert original.read_bytes() == b"original"
 
 
 def test_windows_locked_environment_rename_leaves_prior_state(consumer, monkeypatch):

@@ -620,10 +620,16 @@ coverage-summary *args:
 ```
 
 `just coverage-summary` prints files with coverable lines in ascending coverage
-order, counting each line once per file. For the ten lowest entries under
+order, counting each line once per file. Absolute paths that start with the
+resolved consumer root count as the same file as their relative forms.
+The tool compares report paths as written. An absolute path through a symlink
+to the root can appear separately and fall outside a relative `--prefix` filter.
+Each class needs a filename.
+Each line needs a positive line number and a nonnegative hit count, both
+written as decimal digits. For the ten lowest entries under
 `src`, run `just coverage-summary --prefix src --limit 10`. Match the path
 spelling in the report. Add `--descending` to see the highest coverage first.
-Missing or malformed reports fail. The consumer runs the tests and sets its
+Missing or malformed reports fail before any results print. The consumer runs the tests and sets its
 coverage threshold.
 
 Use the packaged `just clean-coverage` recipe to preview retained Python coverage

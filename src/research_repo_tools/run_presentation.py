@@ -9,7 +9,7 @@ from decimal import Decimal
 from fractions import Fraction
 from typing import Literal
 
-from research_repo_tools.complete_runs import CompleteRun, ratio_incompatibilities, run_identity, validate_run_evidence
+from research_repo_tools.complete_runs import CompleteRun, _ratio_incompatibilities, _run_digest, validate_run_evidence
 from research_repo_tools.criterion import (
     Comparison,
     ComparisonSet,
@@ -23,7 +23,7 @@ from research_repo_tools.criterion import (
     _statistic,
     _unit,
 )
-from research_repo_tools.evidence import Evidence, _string, _string_pairs
+from research_repo_tools.evidence import Evidence, _string, _string_pairs, serialize_evidence
 from research_repo_tools.publication import TableLayout, _render_ratio_svg
 from research_repo_tools.suite_runs import SuiteRun, comparison_for_run
 
@@ -222,10 +222,10 @@ def render_run_table(evidence: Evidence, layout: RunLayout, *, style: RunTableSt
             raise ValueError("comparison headings must match the number of layout comparisons")
     run, selected = _select(evidence, layout)
     comparisons = layout.comparisons if style.comparison_columns else ()
-    reasons = () if not comparisons or isinstance(run, SuiteRun) else ratio_incompatibilities(evidence)
+    reasons = () if not comparisons or isinstance(run, SuiteRun) else _ratio_incompatibilities(evidence, run)
     phases = {item.name: item.phase for item in run.series}
     labels = {item.name: item.label for item in layout.series}
-    caption = f"Run: `{run_identity(evidence)}`. Statistic: {layout.statistic}. Unit: {layout.unit}."
+    caption = f"Run: `{_run_digest(*serialize_evidence(evidence))}`. Statistic: {layout.statistic}. Unit: {layout.unit}."
     if style.timing_legend:
         # Whole-run validation above guarantees matching, complete intervals.
         confidence_level = dict(run.phases)["current"].policy.confidence_level
@@ -328,7 +328,7 @@ def serialize_run_csv(evidence: Evidence, layout: RunLayout) -> bytes:
             "confidence_level",
         ]
     )
-    identity = run_identity(evidence)
+    identity = _run_digest(*serialize_evidence(evidence))
     for item in layout.series:
         view = next(view for view in run.series if view.name == item.name)
         phase_source = dict(evidence.sources)[view.phase]
@@ -431,7 +431,7 @@ def render_coordinate_svg(evidence: Evidence, layout: RunLayout, plot: Coordinat
     ys = [value for estimate in estimates for value in (estimate.point, estimate.lower, estimate.upper) if value is not None]
     x, y = _axis(xs, plot.x_scale), _axis(ys, plot.y_scale)
     width, height = 960, 530 + 42 * len(layout.series)
-    identity = run_identity(evidence)
+    identity = _run_digest(*serialize_evidence(evidence))
     description = f"Run {identity}. {layout.statistic} timing ({layout.unit}). Recorded marginal timing intervals; no ratio interval or significance claim. "
     description += " ".join(f"{item.label}: {_attribution(evidence, run, item.name)}." for item in layout.series)
     lines = [
@@ -501,7 +501,7 @@ def render_run_ratios(evidence: Evidence, layout: RunLayout) -> bytes:
         raise ValueError("ratio SVG requires exactly one comparison")
     a, b = layout.comparisons[0]
     phases = {item.name: item.phase for item in run.series}
-    reasons = () if isinstance(run, SuiteRun) else ratio_incompatibilities(evidence)
+    reasons = () if isinstance(run, SuiteRun) else _ratio_incompatibilities(evidence, run)
     if phases[a] != phases[b] and reasons:
         raise ValueError(f"cross-phase ratio figure is ineligible: {reasons}")
     keys = [row for row in layout.rows if row.key in selected[a] and row.key in selected[b]]
@@ -519,7 +519,7 @@ def render_run_ratios(evidence: Evidence, layout: RunLayout) -> bytes:
         f"{labels[b]} ({_attribution(evidence, run, b, compact=True)})",
         layout.unit,
     )
-    identity = run_identity(evidence)
+    identity = _run_digest(*serialize_evidence(evidence))
     description = f"Run {identity}. Numerator time / denominator time, point estimates. Greater than one means less denominator time. No ratio interval or significance test. {len(keys)} paired rows; {len(layout.rows) - len(keys)} unavailable rows omitted."
     description += f" Numerator: {labels[a]} ({_attribution(evidence, run, a)}). Denominator: {labels[b]} ({_attribution(evidence, run, b)})."
     # The comparison is presentation only; retain the originating run binding.

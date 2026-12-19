@@ -91,8 +91,10 @@ def reporting(progress: DependencyProgress | None, phase: str) -> Generator[None
         # supplies its separately redacted diagnostic, never this observer.
         try:
             report("failed", phase, detail="Verification did not complete; retained evidence remains subject to its original guards.")
-        except BaseException:
+        except Exception:
             error.add_note("Dependency failure progress could not be emitted.")
+        except BaseException as interruption:
+            raise BaseExceptionGroup("dependency verification and progress reporting failed", [error, interruption]) from None
         raise
     else:
         report("completed", phase)

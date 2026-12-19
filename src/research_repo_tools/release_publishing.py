@@ -329,8 +329,7 @@ def _check_observation(run: dict[str, object]) -> str:
 
 
 def _require_uploaded_assets(release: GitHubRelease, required: Iterable[str]) -> None:
-    states = dict(release.asset_states)
-    completed = {name for name, identifier, size, _ in release.assets if size > 0 and states.get(identifier) == "uploaded"}
+    completed = {asset.name for asset in release.asset_records if asset.size > 0 and asset.state == "uploaded"}
     for name in required:
         if name not in completed:
             raise ValueError(f"required release asset {name!r} is missing, empty or incomplete")
@@ -342,10 +341,9 @@ def _retained_crate_sha256(release: GitHubRelease, registry: str, package: str, 
     if not release.immutable:
         raise ValueError("retained crate verification requires an immutable GitHub Release")
     filename = f"{package}-{version}.crate"
-    states = dict(release.asset_states)
-    for name, identifier, size, digest in release.assets:
-        if name == filename and size > 0 and states.get(identifier) == "uploaded" and digest is not None:
-            return digest
+    for asset in release.asset_records:
+        if asset.name == filename and asset.size > 0 and asset.state == "uploaded" and asset.digest is not None:
+            return asset.digest
     raise ValueError(f"immutable GitHub Release requires an uploaded {filename} with a SHA-256 for the retained crate")
 
 

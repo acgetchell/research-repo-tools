@@ -7,13 +7,13 @@ import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any, cast
-from unittest.mock import patch
 
 import pytest
 
 from research_repo_tools import config, selection
 from research_repo_tools.cli import main
 from research_repo_tools.text_lines import check_lines, inspect_lines
+from tests.doubles import attribute, raises, returns, temporary_mapping
 from tests.fixture_environment import git_environment
 
 
@@ -26,7 +26,7 @@ class TestRawLines:
         self.source = self.root / "source with spaces.md"
 
     def inventory(self, names: bytes):
-        return patch.object(selection, "run_git_bytes", return_value=subprocess.CompletedProcess([], 0, names, b""))
+        return attribute(selection, "run_git_bytes", returns(subprocess.CompletedProcess([], 0, names, b"")))
 
     def test_every_raw_line_and_unicode_count_without_final_newline(self) -> None:
         payload = "é🗺\r\n```\r\n12345\r\n```\r\n|abc|\r\nhttps://x\r\na\u2028b\r\ne\u0301 \tX".encode("utf-8")
@@ -65,7 +65,7 @@ class TestRawLines:
                 config.parse({"text": data}, root=self.root)
 
     def test_discovery_and_decode_fail_closed(self) -> None:
-        with patch.object(selection, "run_git_bytes", side_effect=subprocess.CalledProcessError(8, ["git"])):
+        with attribute(selection, "run_git_bytes", raises(subprocess.CalledProcessError(8, ["git"]))):
             with pytest.raises(subprocess.CalledProcessError):
                 check_lines(self.root, limit=10)
         for inventory in (b"unterminated", b"../escape\0"):
@@ -79,7 +79,7 @@ class TestRawLines:
 
     @pytest.mark.skipif(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", reason="Git mutations disabled")
     def test_native_git_selection_tracked_new_ignored_and_excluded(self, resources) -> None:
-        resources.enter_context(patch.dict(os.environ, git_environment(), clear=True))
+        resources.enter_context(temporary_mapping(os.environ, git_environment(), clear=True))
 
         def git(*args: str) -> None:
             subprocess.run(["git", *args], cwd=self.root, check=True, capture_output=True, timeout=30)

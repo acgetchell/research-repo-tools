@@ -21,9 +21,10 @@ from threading import Event
 from typing import Any, Literal
 
 from research_repo_tools import files, toolchain, toolchain_config
+from research_repo_tools._diagnostics import workflow_diagnostic
 from research_repo_tools._venv_config import environment_python
 from research_repo_tools.config import Config, notebook_output_policy
-from research_repo_tools.process import format_exception_diagnostics, run_safe_command
+from research_repo_tools.process import run_safe_command
 
 KERNEL = "research-repo-tools"
 CELL_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
@@ -34,6 +35,8 @@ def dependency(name: str):
     try:
         return import_module(name)
     except ImportError as error:
+        if not isinstance(error, ModuleNotFoundError) or error.name != name.partition(".")[0]:
+            raise RuntimeError(f"Failed to import {name!r} for research-repo-tools[notebooks]: {error}") from error
         raise RuntimeError(
             f"Notebook dependency {name!r} is unavailable; declare research-repo-tools[notebooks] in the notebook dependency group and run notebooks sync."
         ) from error
@@ -155,8 +158,9 @@ def selected_paths(paths: Iterable[Path]) -> list[Path]:
     resolved = list(files._validate_distinct_paths(tuple(paths)))
     if not resolved:
         raise ValueError("select at least one notebook explicitly")
-    if any(path.suffix != ".ipynb" or not path.is_file() for path in resolved):
-        raise ValueError("selected notebooks must be existing .ipynb files")
+    for path in resolved:
+        if path.suffix != ".ipynb" or not path.is_file():
+            raise ValueError(f"selected notebooks must be existing .ipynb files: {path}")
     return resolved
 
 
@@ -417,6 +421,18 @@ def execute(settings: Config, paths: Iterable[Path], *, cwd: str | None = None, 
     return int(any(result.returncode for result in _execute_reports(settings, paths, cwd=cwd, output_dir=output_dir, timeout=timeout)))
 
 
+def _execution_diagnostic(error: BaseException, timeout: int) -> str:
+    """Keep nbclient's cell source, output and traceback in the executed notebook."""
+    from nbclient.exceptions import CellExecutionError, CellTimeoutError
+
+    if isinstance(error, BaseExceptionGroup):
+        return "; ".join(_execution_diagnostic(child, timeout) for child in error.exceptions)
+    if isinstance(error, CellTimeoutError):
+        return f"Cell timed out after {timeout} seconds"
+    message = f"{error.ename}: {error.evalue}" if isinstance(error, CellExecutionError) else str(error)
+    return workflow_diagnostic(message, single_line=True)
+
+
 def _execute_reports(
     settings: Config,
     paths: Iterable[Path],
@@ -433,10 +449,10 @@ def _execute_reports(
     limit = options.timeout if timeout is None else timeout
     if type(limit) is not int or limit <= 0:
         raise ValueError("notebook timeout must be a positive integer")
-    working = settings.path(cwd or options.cwd).resolve()
+    working = settings.path(options.cwd if cwd is None else cwd).resolve()
     if not working.is_dir():
         raise ValueError(f"notebook working directory does not exist: {working}")
-    destination = settings.path(output_dir or options.output_dir).resolve()
+    destination = settings.path(options.output_dir if output_dir is None else output_dir).resolve()
     notebooks = selected(paths)
     root = settings.root.resolve()
     for notebook in notebooks:
@@ -472,7 +488,7 @@ def _execute_reports(
     for notebook, target, report in zip(notebooks, targets, reports, strict=True):
         clear_node(notebook.node)
         progress: list[int] = []
-        failure: Exception | None = None
+        failure = None
         with tempfile.TemporaryDirectory(prefix="research-notebook-", dir=runtime_dir) as temporary:
             env = managed.environment() if environment is None else managed._environment(python)
             for key, value in (kernel_env or {}).items():
@@ -498,7 +514,7 @@ def _execute_reports(
             except Exception as error:
                 # Third-party execution/startup failures all produce a failed
                 # report and nonzero status. Interrupts are deliberately excluded.
-                failure = error
+                failure = {"type": type(error).__name__, "message": _execution_diagnostic(error, limit)}
         cell_index = progress[0] if progress else None
         result = {
             "schema": 1,
@@ -509,15 +525,15 @@ def _execute_reports(
             "packages": packages,
             "cwd": str(working),
             "timeout": limit,
-            "status": "failed" if failure else "passed",
+            "status": "failed" if failure is not None else "passed",
             "failed_cell": None if failure is None or cell_index is None else {"index": cell_index + 1, "id": notebook.node.cells[cell_index].id},
-            "error": None if failure is None else {"type": type(failure).__name__, "message": format_exception_diagnostics(failure)},
+            "error": failure,
         }
         files.replace_many({target: serialize(notebook.node), report: (json.dumps(result, indent=2) + "\n").encode("utf-8")})
         results.append(NotebookExecution(notebook.path, target, report, result))
         if failure is not None:
             print(
-                f"{notebook.path}: cell {result['failed_cell']}: {type(failure).__name__}: {format_exception_diagnostics(failure)}\nExecution report: {report}",
+                f"{notebook.path}: cell {result['failed_cell']}: {failure['type']}: {failure['message']}\nExecution report: {report}",
                 file=sys.stderr,
             )
             break
