@@ -18,12 +18,14 @@ from contextlib import ExitStack, chdir, contextmanager, redirect_stderr, redire
 from dataclasses import replace
 from pathlib import Path, PureWindowsPath
 from threading import TIMEOUT_MAX, Event, Thread
+from types import SimpleNamespace
 from typing import Any, cast, get_type_hints, override
-from unittest.mock import call, patch
+from uuid import UUID
 
 import pytest
 import tomli_w
 
+from research_repo_tools import scheduled_runs, suite_runs, trial_schedule
 from research_repo_tools.archives import ArchiveLimits, extract_archive
 from research_repo_tools.benchmark_reuse import ReusePolicy, parse_reuse_policy, plan_reuse_archive, serialize_reuse_policy, verify_reuse_archive
 from research_repo_tools.benchmark_series import BenchmarkSeries, SeriesBaseline, SeriesHistory, SeriesPair, series_contract
@@ -61,6 +63,8 @@ from research_repo_tools.suite_measurement import SuiteMeasurementPlan, parse_su
 from research_repo_tools.suite_runs import SuiteRun, SuiteRunMode, comparison_incompatibilities, parse_suite_run
 from research_repo_tools.trial_recovery import capture_failed_output, replay_trial
 from research_repo_tools.trial_schedule import AlternatingOrder, RandomizedOrder, SequentialOrder, TrialSchedule, parse_schedule
+from tests.doubles import Recorder, attribute, deny_stat_once, expected_call, raises, returns, scripted, substitute, temporary_mapping
+from tests.fixtures import snapshot
 from tests.fixtures.suite_acquisition import HOST, PAIR, git_model, plan, sources
 
 NATIVE_POLICY = SignedSourcePolicy(
@@ -107,7 +111,7 @@ def observe_exports(observe):
         with export_source(capture, destination) as directory:
             yield directory
 
-    return patch("research_repo_tools.suite_measurement.export_source", side_effect=tracked)
+    return substitute("research_repo_tools.suite_measurement.export_source", tracked)
 
 
 class AcquisitionCase:
@@ -120,8 +124,8 @@ class AcquisitionCase:
         self.root = Path(self.stack.enter_context(tempfile.TemporaryDirectory())).resolve()
         self.log = self.root / "calls.log"
         self.revisions = {"v1.0.0": sources(("shared", "removed", "later"), "old"), "v1.1.0": sources(("shared", "new", "later"), "new")}
-        self.stack.enter_context(patch("research_repo_tools.source_exports._git", side_effect=git_model(self.revisions)))
-        self.stack.enter_context(patch("research_repo_tools.measurement.capture_host", return_value=HOST))
+        self.stack.enter_context(substitute("research_repo_tools.source_exports._git", git_model(self.revisions)))
+        self.stack.enter_context(substitute("research_repo_tools.measurement.capture_host", returns(HOST)))
         self.quiet = ProgressReporter(mode="none")
 
     def scheduled_fixture(self, schedule=None, *, outputs=(), working_tree=False, checkpoint=None, selected=None, acquisition_owner="local"):
@@ -150,7 +154,7 @@ class AcquisitionCase:
 class TestSuiteAcquisition(AcquisitionCase):
     def native_plan(self, resources):
         revisions = {tag: {**files, "bench.rs": NATIVE_PROGRAM.encode()} for tag, files in self.revisions.items()}
-        resources.enter_context(patch("research_repo_tools.source_exports._git", side_effect=git_model(revisions)))
+        resources.enter_context(substitute("research_repo_tools.source_exports._git", git_model(revisions)))
         suites = []
         program = "bin/fixture.exe" if os.name == "nt" else "bin/fixture"
         for suite in plan(self.log, ("shared", "later")).suites:
@@ -222,7 +226,7 @@ class TestSuiteAcquisition(AcquisitionCase):
             return result
 
         with (
-            patch("research_repo_tools.common_measurement.run_command_live", side_effect=replace_gate_after_execution),
+            substitute("research_repo_tools.common_measurement.run_command_live", replace_gate_after_execution),
             pytest.raises(ValueError, match="baseline prepared tool executable changed before measurement"),
         ):
             measure_pair(self.root, selected, PAIR, progress=self.quiet)
@@ -315,7 +319,7 @@ class TestSuiteAcquisition(AcquisitionCase):
     def test_retained_preparation_rechecks_scope_and_preserves_pair_resume(self, resources, subtests):
         selected = self.native_plan(resources)
         for change, diagnostic in (("artifact", "prepared executable changed"), ("input", "captured inputs changed"), ("flags", "environment changed")):
-            with subtests.test(change=change), patch.dict(os.environ):
+            with subtests.test(change=change), temporary_mapping(os.environ, {}):
                 self.log.unlink(missing_ok=True)
                 exports = []
 
@@ -343,7 +347,7 @@ class TestSuiteAcquisition(AcquisitionCase):
                 raise KeyboardInterrupt()
             return run_command_live(command, args, **kwargs)
 
-        with patch("research_repo_tools.common_measurement.run_command_live", side_effect=interrupt), pytest.raises(KeyboardInterrupt):
+        with substitute("research_repo_tools.common_measurement.run_command_live", interrupt), pytest.raises(KeyboardInterrupt):
             measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, progress=self.quiet)
         recorded = (checkpoint / "events.jsonl").read_bytes()
         completed = next(event["unit"] for line in recorded.splitlines() if (event := json.loads(line)["event"])["kind"] == "suite-complete")
@@ -404,7 +408,7 @@ class TestSuiteAcquisition(AcquisitionCase):
                     ),
                 )
             )
-        self.stack.enter_context(patch("research_repo_tools.source_exports._git", side_effect=git_model(self.revisions)))
+        self.stack.enter_context(substitute("research_repo_tools.source_exports._git", git_model(self.revisions)))
         return replace(selected, suites=tuple(suites))
 
     def test_dependency_labels_use_owning_suite_and_originating_phase(self, subtests):
@@ -505,9 +509,9 @@ class TestSuiteAcquisition(AcquisitionCase):
         self.write_reuse(evidence, policy)
         before = self.log.read_bytes()
         with (
-            patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("no native rerun")),
-            patch("research_repo_tools.measurement.capture_host", side_effect=AssertionError("no host recapture")),
-            patch("research_repo_tools.source_exports.capture_source", side_effect=AssertionError("no source recapture")),
+            substitute("research_repo_tools.common_measurement.run_command_live", raises(AssertionError("no native rerun"))),
+            substitute("research_repo_tools.measurement.capture_host", raises(AssertionError("no host recapture"))),
+            substitute("research_repo_tools.source_exports.capture_source", raises(AssertionError("no source recapture"))),
         ):
             candidate = self.reuse_plan()
             assert not (self.root / "archive.tar.gz").exists()
@@ -600,7 +604,7 @@ class TestSuiteAcquisition(AcquisitionCase):
                 path.unlink()
             else:
                 path.write_bytes(before)
-        with patch("research_repo_tools.files._replace_path", side_effect=OSError("interrupted")), pytest.raises(OSError):
+        with substitute("research_repo_tools.files._replace_path", raises(OSError("interrupted"))), pytest.raises(OSError):
             publish_publication(self.reuse_plan())
         assert not (self.root / "archive.tar.gz").exists()
         for output in ("run.json", "RUN.JSON", "run.json/nested", "../escaped.tar.gz"):
@@ -672,7 +676,7 @@ class TestSuiteAcquisition(AcquisitionCase):
         for name, data in original.items():
             (self.root / name).write_bytes(data)
         (self.root / "revision").write_bytes(b"prospective")
-        with patch("research_repo_tools.source_exports.select_files", return_value=tuple(sorted(original))):
+        with substitute("research_repo_tools.source_exports.select_files", returns(tuple(sorted(original)))):
             self.reuse_fixture(working_tree=True)
         with pytest.raises(ValueError, match="working-tree"):
             self.reuse_plan()
@@ -708,14 +712,14 @@ class TestSuiteAcquisition(AcquisitionCase):
         assert not any(line.startswith("new ") and line.endswith(" old") for line in calls)
         assert not any(line.startswith("removed ") and line.endswith(" new") for line in calls)
         revisions = {"v1.1.0": sources(("new",), "old"), "v1.2.0": sources(("new",), "new")}
-        with patch("research_repo_tools.source_exports._git", side_effect=git_model(revisions)):
+        with substitute("research_repo_tools.source_exports._git", git_model(revisions)):
             evidence = measure_pair(self.root, plan(self.log, ("new",)), ReleasePair("v1.2.0", "v1.1.0"), progress=self.quiet)
         assert len(parse_suite_run(evidence).observations) == 2
 
     def test_supported_compile_and_missing_case_fail_instead_of_becoming_unavailable(self) -> None:
         selected = plan(self.log, ("new",))
         revisions = {"v1.1.0": sources((), "old"), "v1.2.0": sources(("new",), "new")}
-        with patch("research_repo_tools.source_exports._git", side_effect=git_model(revisions)), pytest.raises(subprocess.CalledProcessError):
+        with substitute("research_repo_tools.source_exports._git", git_model(revisions)), pytest.raises(subprocess.CalledProcessError):
             measure_pair(self.root, selected, ReleasePair("v1.2.0", "v1.1.0"), progress=self.quiet)
         first = selected.suites[0]
         policy = first.measurement.current.policy
@@ -743,7 +747,7 @@ class TestSuiteAcquisition(AcquisitionCase):
 
                 with (
                     observe_exports(observe_export),
-                    patch("research_repo_tools.common_measurement.run_command_live", side_effect=checked_command),
+                    substitute("research_repo_tools.common_measurement.run_command_live", checked_command),
                 ):
                     evidence = measure_pair(self.root, plan(self.log, mode=mode), PAIR, progress=self.quiet)
                 expected = {"shared-baseline", "shared-current", "new-current", "removed-baseline"}
@@ -793,7 +797,7 @@ class TestSuiteAcquisition(AcquisitionCase):
                         raise interruption
                     return result
 
-                with patch("research_repo_tools.common_measurement.run_command_live", side_effect=interrupt), pytest.raises(KeyboardInterrupt) as caught:
+                with substitute("research_repo_tools.common_measurement.run_command_live", interrupt), pytest.raises(KeyboardInterrupt) as caught:
                     measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, progress=reporter)
                 assert caught.value is interruption
                 last = events[-1]
@@ -815,7 +819,7 @@ class TestSuiteAcquisition(AcquisitionCase):
         # at the real process boundary in source, wheel and sdist consumers.
         program = r"""import json, sys
 from pathlib import Path
-from unittest.mock import patch
+import pytest
 sys.path.insert(0, sys.argv[1])
 from research_repo_tools.cli import main
 import tomli_w
@@ -833,7 +837,9 @@ measurement['phases'][phase]['gate'] = [sys.executable, '-c',
 if kind == 'pair':
     document = measurement
 (root / 'measurement.toml').write_bytes(tomli_w.dumps(document).encode('utf-8'))
-with patch('research_repo_tools.source_exports._git', side_effect=git_model(revisions)), patch('research_repo_tools.measurement.capture_host', return_value=HOST):
+with pytest.MonkeyPatch.context() as scope:
+    scope.setattr('research_repo_tools.source_exports._git', git_model(revisions))
+    scope.setattr('research_repo_tools.measurement.capture_host', lambda *a, **kw: HOST)
     status = main(['--root', str(root), 'performance', 'measure', 'measurement.toml', PAIR.current, PAIR.baseline,
                    '--payload', 'run.json', '--manifest', 'evidence.json', '--report', 'report.md', '--progress', 'json'])
 sys.exit(status)
@@ -890,8 +896,8 @@ sys.exit(status)
 
                 with (
                     observe_exports(observe_export),
-                    patch("research_repo_tools.measurement.capture_host", side_effect=host),
-                    patch("research_repo_tools.criterion_inventory.run_command", side_effect=discovery),
+                    substitute("research_repo_tools.measurement.capture_host", host),
+                    substitute("research_repo_tools.criterion_inventory.run_command", discovery),
                     pytest.raises(ValueError, match="preparation changed before measurement"),
                 ):
                     measure_pair(self.root, plan(self.log, ("shared",)), PAIR, progress=self.quiet)
@@ -930,8 +936,8 @@ sys.exit(status)
                 os.environ[name] += "-next"
             return run_command_live(command, args, **kwargs)
 
-        with patch.dict(os.environ, dict.fromkeys(ignored, "first")):
-            with patch("research_repo_tools.common_measurement.run_command_live", side_effect=changing_session):
+        with temporary_mapping(os.environ, dict.fromkeys(ignored, "first")):
+            with substitute("research_repo_tools.common_measurement.run_command_live", changing_session):
                 measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, progress=self.quiet)
             accepted = (checkpoint / "unit-shared.json").read_bytes()
             for name in ignored:
@@ -941,7 +947,7 @@ sys.exit(status)
             assert self.log.read_text().splitlines().count("shared measure old") == 1
             assert self.log.read_text().splitlines().count("shared measure new") == 1
             for name in ("RRT_UNKNOWN_SESSION_VALUE", "SSH_UNKNOWN_VALUE", "OMP_NUM_THREADS", "PATH", "TERM"):
-                with subtests.test(name=name), patch.dict(os.environ, {name: "changed"}), pytest.raises(ValueError, match="environment-sha256"):
+                with subtests.test(name=name), temporary_mapping(os.environ, {name: "changed"}), pytest.raises(ValueError, match="environment-sha256"):
                     measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, resume=True, progress=self.quiet)
             changed = SuiteMeasurementPlan((replace(first, measurement=replace(configured, current=replace(configured.current, environment=()))),))
             with pytest.raises(ValueError, match="declaration"):
@@ -952,7 +958,7 @@ sys.exit(status)
                 return run_command_live(command, args, **kwargs)
 
             with (
-                patch("research_repo_tools.common_measurement.run_command_live", side_effect=changing_input),
+                substitute("research_repo_tools.common_measurement.run_command_live", changing_input),
                 pytest.raises(ValueError, match="acquisition environment changed"),
             ):
                 measure_pair(self.root, selected, PAIR, progress=self.quiet)
@@ -963,7 +969,7 @@ sys.exit(status)
             (self.root / name).write_bytes(data)
         (self.root / "revision").write_bytes(b"working")
         selected = plan(self.log, ("shared",))
-        with patch("research_repo_tools.source_exports.select_files", return_value=tuple(sorted(original))):
+        with substitute("research_repo_tools.source_exports.select_files", returns(tuple(sorted(original)))):
             evidence = measure_pair(self.root, selected, ReleasePair("v1.1.0", "v1.1.0"), working_tree=True, progress=self.quiet)
         raw = json.loads(evidence.payload)
         raw["units"][0]["availability"]["current"]["release"] = "1.1.0"
@@ -983,7 +989,7 @@ sys.exit(status)
     def test_document_publication_uses_current_phase_source_inventory(self, subtests) -> None:
         self.revisions["v1.0.0"]["baseline-only.json"] = b"historical compiler input\r\n"
         self.revisions["v1.1.0"]["current-input.json"] = b"current compiler input\r\n"
-        self.stack.enter_context(patch("research_repo_tools.source_exports._git", side_effect=git_model(self.revisions)))
+        self.stack.enter_context(substitute("research_repo_tools.source_exports._git", git_model(self.revisions)))
         selected = plan(self.log, ("shared",))
         suite = selected.suites[0]
         selected = replace(
@@ -1024,7 +1030,7 @@ sys.exit(status)
             encoding="utf-8",
             newline="\n",
         )
-        with patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("publication must not reacquire")):
+        with substitute("research_repo_tools.common_measurement.run_command_live", raises(AssertionError("publication must not reacquire"))):
             prepared = load_publication(self.root, "publication.toml")
             current = self.root / "current-input.json"
             original = current.read_bytes()
@@ -1061,7 +1067,7 @@ sys.exit(status)
         for name, data in original.items():
             (self.root / name).write_bytes(data)
         selected = plan(self.log, ("shared",))
-        with patch("research_repo_tools.source_exports.select_files", return_value=tuple(sorted(original))):
+        with substitute("research_repo_tools.source_exports.select_files", returns(tuple(sorted(original)))):
             evidence = measure_pair(self.root, selected, PAIR, working_tree=True, progress=self.quiet)
         payload, manifest = serialize_evidence(evidence)
         (self.root / "run.json").write_bytes(payload)
@@ -1102,7 +1108,7 @@ sys.exit(status)
                 raise AssertionError(f"unexpected Git operation: {command}")
             return subprocess.CompletedProcess(args, status, output, b"")
 
-        self.stack.enter_context(patch("research_repo_tools.publication.run_git_bytes", side_effect=publication_git))
+        self.stack.enter_context(substitute("research_repo_tools.publication.run_git_bytes", publication_git))
         output_path = self.root / "result.csv"
         output_path.write_bytes(b"previous artifact\r\n")
         prepared = load_publication(self.root, "publication.toml", artifacts_only=True)
@@ -1154,7 +1160,7 @@ sys.exit(status)
                 raise KeyboardInterrupt()
             return run_command_live(command, args, **kwargs)
 
-        with patch("research_repo_tools.common_measurement.run_command_live", side_effect=interrupt), pytest.raises(KeyboardInterrupt):
+        with substitute("research_repo_tools.common_measurement.run_command_live", interrupt), pytest.raises(KeyboardInterrupt):
             measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, progress=self.quiet)
         assert (checkpoint / "unit-shared.json").is_file()
         assert not (checkpoint / "unit-later.json").exists()
@@ -1169,7 +1175,7 @@ sys.exit(status)
         assert comparison_incompatibilities(evidence, ("baseline", "shared/case"), ("current", "shared/case")) == ()
         assert comparison_incompatibilities(evidence, ("current", "shared/case"), ("current", "later/case"))
         validate_run_policy(evidence, selected, release=True)
-        with patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("offline rendering must not run native commands")):
+        with substitute("research_repo_tools.common_measurement.run_command_live", raises(AssertionError("offline rendering must not run native commands"))):
             assert b"shared/case" in render_run(evidence)
 
     def test_rejected_resume_preserves_journal_and_detects_ownership_corruption_and_drift(self) -> None:
@@ -1184,7 +1190,7 @@ sys.exit(status)
         assert {path.name: path.read_bytes() for path in checkpoint.iterdir()} == original
         events = []
         with (
-            patch("research_repo_tools.measurement.capture_host", return_value=replace(HOST, cpu="different")),
+            substitute("research_repo_tools.measurement.capture_host", returns(replace(HOST, cpu="different"))),
             pytest.raises(ValueError, match="checkpoint observations differ"),
         ):
             measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, resume=True, progress=ProgressReporter(mode="none", observer=events.append))
@@ -1281,9 +1287,9 @@ sys.exit(status)
         (self.root / settings.report).write_bytes(b'schema=2\ncurrent="report.md"\narchive="history"\ntitle="Timings"\n')
         revisions = {PAIR.current: "b" * 40, PAIR.baseline: "a" * 40, "HEAD": "b" * 40}
         for module in ("performance_release", "validation"):
-            resources.enter_context(patch(f"research_repo_tools.{module}.resolve_revision", side_effect=lambda root, ref: revisions[ref]))
-        resources.enter_context(patch("research_repo_tools.performance_release.run_git_bytes", return_value=subprocess.CompletedProcess([], 0, b"")))
-        resources.enter_context(patch("research_repo_tools.release_assets._require_local_checkout"))
+            resources.enter_context(substitute(f"research_repo_tools.{module}.resolve_revision", lambda root, ref: revisions[ref]))
+        resources.enter_context(substitute("research_repo_tools.performance_release.run_git_bytes", returns(subprocess.CompletedProcess([], 0, b""))))
+        resources.enter_context(substitute("research_repo_tools.release_assets._require_local_checkout", returns(None)))
         prepare_performance(self.root, settings)
 
         def measured_phases():
@@ -1304,7 +1310,7 @@ sys.exit(status)
         assert not (self.root / settings.payload).exists()
 
         # Interrupt after sampling so that the next release must recover the original observations.
-        with patch("research_repo_tools.performance_acquisition.publish_evidence", side_effect=InterruptedError), pytest.raises(InterruptedError):
+        with substitute("research_repo_tools.performance_acquisition.publish_evidence", raises(InterruptedError())), pytest.raises(InterruptedError):
             measure_release(self.root, settings, checkpoint=gated, progress=self.quiet)
         original = journal(gated)
         assert measured_phases() == phases * 2
@@ -1368,34 +1374,34 @@ sys.exit(status)
             assert not (self.root / "scratch").exists()
 
         with (
-            patch("research_repo_tools.release_validation.api") as provider,
-            patch("research_repo_tools.source_exports.select_files", side_effect=lambda root, **kwargs: tuple(sorted(selected))),
-            patch("research_repo_tools.dependency_provenance.check_release_dependencies"),
+            substitute("research_repo_tools.release_validation.api", Recorder()) as provider,
+            substitute("research_repo_tools.source_exports.select_files", lambda root, **kwargs: tuple(sorted(selected))),
+            substitute("research_repo_tools.dependency_provenance.check_release_dependencies", returns(None)),
         ):
-            provider.side_effect = OSError("release history unavailable")
+            provider.action = raises(OSError("release history unavailable"))
             reject_history("release history unavailable")
-            provider.side_effect = None
-            provider.return_value = [prior]
+            provider.action = returns([prior])
             reject_history("requires empty stable published release history")
             drafts = [{**prior, "draft": True, "id": index} for index in range(2, 102)]
             pages = {"releases?per_page=100&page=1": drafts, "releases?per_page=100&page=2": [prior]}
-            provider.reset_mock()
-            provider.side_effect = lambda endpoint, *, repository: pages[endpoint]
+            provider.calls.clear()
+            provider.action = lambda endpoint, *, repository: pages[endpoint]
             reject_history("requires empty stable published release history")
-            assert provider.call_args_list == [call(endpoint, repository="example/library") for endpoint in pages]
-            provider.side_effect = None
-            provider.return_value = [{**prior, "draft": True}]
+            assert provider.calls == [expected_call(endpoint, repository="example/library") for endpoint in pages]
+            provider.action = returns([{**prior, "draft": True}])
             baseline_only = json.loads(json.dumps(declaration))
             for suite in baseline_only["suites"]:
                 suite["measurement"]["series"] = [series for series in suite["measurement"]["series"] if series["phase"] == "baseline"]
             (self.root / "measurement.toml").write_bytes(tomli_w.dumps(baseline_only).encode())
             with (
-                patch("research_repo_tools.performance_acquisition.measure_and_retain", side_effect=AssertionError("invalid plan must not acquire")) as acquire,
-                patch("sys.stderr", new_callable=io.StringIO) as errors,
+                substitute(
+                    "research_repo_tools.performance_acquisition.measure_and_retain", Recorder(raises(AssertionError("invalid plan must not acquire")))
+                ) as acquire,
+                redirect_stderr(io.StringIO()) as errors,
             ):
                 assert main(command) != 0
                 assert "at least one current-phase series" in errors.getvalue()
-                acquire.assert_not_called()
+                assert not acquire.calls
             assert not self.log.exists()
             assert not owner.exists()
             assert not (self.root / "scratch/run.json").exists()
@@ -1432,19 +1438,19 @@ sys.exit(status)
             assert acquisition_assertion_digest(policy) == (owner / "acquisition.sha256").read_text(encoding="ascii").strip()
             receipt = (owner / "publication.json").read_bytes()
             assert hashlib.sha256(receipt).hexdigest() == (owner / "publication.sha256").read_text(encoding="ascii").strip()
-            with patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("retained retry must not acquire")):
+            with substitute("research_repo_tools.common_measurement.run_command_live", raises(AssertionError("retained retry must not acquire"))):
                 assert main([*command, "--retained"]) == 0
-                provider.return_value = [prior]
+                provider.action = returns([prior])
                 assert main([*command, "--retained"]) != 0
-                provider.return_value = []
+                provider.action = returns([])
                 selected.update(name for name in json.loads(receipt)["outputs"])
                 final = {name: (self.root / name).read_bytes() for name in selected}
                 policy = replace(policy, commit="c" * 40)
                 native = NATIVE_POLICY
                 with (
-                    patch("research_repo_tools.source_exports._git", side_effect=git_model({**self.revisions, "final": final})),
-                    patch("research_repo_tools.candidate_reuse.require_release_checkout"),
-                    patch("research_repo_tools.candidate_reuse.verify_release_evidence", return_value=b"{}"),
+                    substitute("research_repo_tools.source_exports._git", git_model({**self.revisions, "final": final})),
+                    substitute("research_repo_tools.candidate_reuse.require_release_checkout", returns(None)),
+                    substitute("research_repo_tools.candidate_reuse.verify_release_evidence", returns(b"{}")),
                 ):
                     accepted = verify_candidate_release(
                         self.root,
@@ -1479,8 +1485,8 @@ sys.exit(status)
             f"git/ref/tags/{tag}": {"ref": f"refs/tags/{tag}", "object": {"type": "commit", "sha": commit}},
         }
         with (
-            patch("research_repo_tools.source_exports.select_files", return_value=tuple(sorted(files))),
-            patch("research_repo_tools.benchmark_series._tagged_contract", return_value=contract),
+            substitute("research_repo_tools.source_exports.select_files", returns(tuple(sorted(files)))),
+            substitute("research_repo_tools.benchmark_series._tagged_contract", returns(contract)),
         ):
             measure_and_retain(
                 self.root,
@@ -1603,7 +1609,7 @@ sys.exit(status)
             b'{path="tag.txt",pattern=\'^(?P<value>v.*)$\',source="tag"}]\n[provenance.current]\n'
         )
         args = ["--root", str(self.root), "performance", "readme", "workflow.toml", "--current-release", PAIR.current, "--current-revision"]
-        with patch("sys.stdout", new_callable=io.StringIO):
+        with redirect_stdout(io.StringIO()):
             assert main([*args, dict(evidence.sources)["current"].revision]) == 0
         assert b"Current" in (self.root / "README.md").read_bytes()
         assert self.log.read_bytes().count(b"shared measure") == 1
@@ -1613,9 +1619,9 @@ sys.exit(status)
         from research_repo_tools.performance_release import load_performance_release, load_preparation
         from research_repo_tools.process import run_git_bytes
 
-        resources.enter_context(patch.dict(os.environ))
+        resources.enter_context(temporary_mapping(os.environ, {}))
         os.environ.pop("RRT_RELEASE_ACQUISITION", None)
-        resources.enter_context(patch("research_repo_tools.source_exports._git", original_git_query))
+        resources.enter_context(substitute("research_repo_tools.source_exports._git", original_git_query))
         checkout = self.root / "checkout with spaces"
         checkout.mkdir()
         self.log = checkout / "calls.log"
@@ -1680,7 +1686,7 @@ sys.exit(status)
             assert tag in published
             return {"ref": "refs/tags/" + tag, "object": {"type": "commit", "sha": published[tag]}}
 
-        resources.enter_context(patch("research_repo_tools.release_validation.api", side_effect=provider))
+        resources.enter_context(substitute("research_repo_tools.release_validation.api", provider))
         declaration = plan(self.log, ("shared",)).document()
         declaration["suites"][0]["measurement"]["context"] = {"repository": "example/library", "acquisition-owner": "local"}
         series = {"id": "full-suite", "first-release": "v1.1.0", "workloads": {"shared": ["shared/case"]}}
@@ -1708,15 +1714,15 @@ sys.exit(status)
         release = [*args, "release", "workflow.toml", "--owner", str(owner), "--progress", "none"]
 
         def rejection(command, reason):
-            with patch("sys.stderr", new_callable=io.StringIO) as errors:
+            with redirect_stderr(io.StringIO()) as errors:
                 assert main(command) != 0
             assert reason in errors.getvalue()
 
         history_page = provider("releases?per_page=100&page=1")
-        with patch("research_repo_tools.release_validation.api", return_value=history_page * 2):
+        with substitute("research_repo_tools.release_validation.api", returns(history_page * 2)):
             rejection(prepare, "changed during pagination")
         drafts = [{**history_page[0], "draft": True, "id": i} for i in range(1, 101)]
-        with patch("research_repo_tools.release_validation.api", side_effect=[drafts, OSError("second page unavailable")]):
+        with substitute("research_repo_tools.release_validation.api", scripted([drafts, OSError("second page unavailable")])):
             rejection(prepare, "second page unavailable")
         unknown = {**series, "workloads": {"shared": ["shared/case", "shared/missing"]}}
         measurement.write_bytes(tomli_w.dumps({**declaration, "benchmark-series": unknown}).encode())
@@ -1776,9 +1782,9 @@ sys.exit(status)
                 publication_sha256=(storage / "publication.sha256").read_text(encoding="ascii").strip(),
             )
 
-        native_check = resources.enter_context(patch("research_repo_tools.candidate_reuse.verify_release_evidence", return_value=b"{}"))
+        native_check = resources.enter_context(substitute("research_repo_tools.candidate_reuse.verify_release_evidence", Recorder(returns(b"{}"))))
 
-        with patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("recovery must not reacquire")):
+        with substitute("research_repo_tools.common_measurement.run_command_live", raises(AssertionError("recovery must not reacquire"))):
             assert main([*args, "capture", "workflow.toml", "--owner", str(owner), "--promote"]) == 0
             assert main([*args, "readme", "workflow.toml"]) == 0
             readme = (checkout / "README.md").read_bytes()
@@ -1817,10 +1823,10 @@ sys.exit(status)
             archive_bytes = archived.read_bytes()
             git("tag", selected.tag)
             published[selected.tag] = selected.commit
-            with patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("approval must not reacquire")):
+            with substitute("research_repo_tools.common_measurement.run_command_live", raises(AssertionError("approval must not reacquire"))):
                 assert verify(storage, selected, original) == original
-                assert native_check.call_args.kwargs["expected"] == deterministic_json({})
-                with patch("research_repo_tools.release_interfaces.api", side_effect=provider):
+                assert native_check.calls[-1].kwargs["expected"] == deterministic_json({})
+                with substitute("research_repo_tools.release_interfaces.api", provider):
                     command = [
                         "--root",
                         str(storage),
@@ -1851,13 +1857,13 @@ sys.exit(status)
                     assert (storage / "published.json").read_bytes() == original
                 publish_publication(plan_candidate_archive(storage, "run.json", "evidence.json", "final-policy.json", "published.json", archived.name))
                 assert archived.read_bytes() == archive_bytes
-                with patch("research_repo_tools.candidate_reuse.verify_release_evidence", return_value=b'{"attempt":2}') as renewed_native:
+                with substitute("research_repo_tools.candidate_reuse.verify_release_evidence", Recorder(returns(b'{"attempt":2}'))) as renewed_native:
                     renewed = json.loads(verify(storage, selected))
-                    assert renewed_native.call_args.kwargs["expected"] is None
+                    assert renewed_native.calls[-1].kwargs["expected"] is None
                     assert renewed == {**json.loads(original), "native": {"attempt": 2}}
-                with patch.dict(published, {selected.tag: published["v1.0.0"]}), pytest.raises(ValueError, match="history changed"):
+                with temporary_mapping(published, {selected.tag: published["v1.0.0"]}), pytest.raises(ValueError, match="history changed"):
                     verify(storage, selected, original)
-                with patch.dict(published, {"v0.9.0": published["v1.0.0"]}), pytest.raises(ValueError, match="history changed"):
+                with temporary_mapping(published, {"v0.9.0": published["v1.0.0"]}), pytest.raises(ValueError, match="history changed"):
                     verify(storage, selected, original)
 
         publish_and_reverify(owner, policy, accepted)
@@ -1891,17 +1897,17 @@ sys.exit(status)
             "from pathlib import Path; from research_repo_tools.release_backup import acquisition_directory; "
             "import sys; print((acquisition_directory(Path.cwd(), sys.argv[1], sys.argv[2]) / 'acquisition.sha256').read_text(encoding='ascii').strip())"
         )
-        observed = subprocess.run([sys.executable, "-I", "-c", locator, workflow.repository, draft], cwd=checkout, capture_output=True, check=True)
+        observed = subprocess.run([sys.executable, "-I", "-c", locator, workflow.repository, draft], timeout=60, cwd=checkout, capture_output=True, check=True)
         assert observed.stdout.decode().strip() == (next_owner / "acquisition.sha256").read_text(encoding="ascii").strip()
-        with patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("capture remeasured")):
+        with substitute("research_repo_tools.common_measurement.run_command_live", raises(AssertionError("capture remeasured"))):
             rejection([*args, "capture", "next.toml"], "capture requires --release-intent or an explicit --owner")
-            with patch.dict(os.environ, {"RRT_RELEASE_ACQUISITION": "relative-owner"}):
+            with temporary_mapping(os.environ, {"RRT_RELEASE_ACQUISITION": "relative-owner"}):
                 rejection([*args, "capture", "next.toml", "--release-intent"], "must identify the original absolute acquisition directory")
             assert main([*args, "capture", "next.toml", "--release-intent"]) == 0
             # Recover an intact older explicit owner using the same override as release acceptance.
             moved = self.root / "retained owner with spaces"
             next_owner.rename(moved)
-            with patch.dict(os.environ, {"RRT_RELEASE_ACQUISITION": str(moved)}):
+            with temporary_mapping(os.environ, {"RRT_RELEASE_ACQUISITION": str(moved)}):
                 assert main([*args, "capture", "next.toml", "--release-intent", "--promote"]) == 0
             moved.rename(next_owner)
         assert self.log.read_bytes().count(b"shared measure") == 3
@@ -1920,7 +1926,7 @@ sys.exit(status)
         (next_owner / "native.toml").write_bytes((owner / "native.toml").read_bytes())
         publish_publication(plan_candidate_archive(next_owner, "run.json", "evidence.json", "final-policy.json", "acceptance.json", "benchmark.tar.gz"))
         publish_and_reverify(next_owner, successor, successor_acceptance)
-        with patch.dict(published, {policy.tag: successor.commit}), pytest.raises(ValueError, match="history changed"):
+        with temporary_mapping(published, {policy.tag: successor.commit}), pytest.raises(ValueError, match="history changed"):
             verify(next_owner, successor, successor_acceptance)
         assert self.log.read_bytes().count(b"shared measure") == 3
 
@@ -1965,11 +1971,11 @@ sys.exit(status)
 
         args = ["--root", str(owner), "release", "evidence", "archive"]
         assertions = ["--policy", "final-policy.json", "--acceptance", "acceptance.json", "--target", "target.json"]
-        with patch("sys.stdout", new_callable=io.StringIO) as output:
+        with redirect_stdout(io.StringIO()) as output:
             assert main([*args, "inspect", *assertions[:4], "--archive", archive.name]) == 0
             assert json.loads(output.getvalue())["run"] == policy.identity
         package_baseline(Sample((("case", Estimate(3.0)),)), Provenance("a" * 40, context=(("release", "v1.0.0"),)), owner / "historical.tar.gz")
-        with patch("sys.stdout", new_callable=io.StringIO) as output:
+        with redirect_stdout(io.StringIO()) as output:
             assert main([*args, "inspect", "--tag", "v1.0.0", "--archive", "historical.tar.gz"]) == 0
             assert json.loads(output.getvalue()) == {"format": "baseline", "tag": "v1.0.0", "revision": "a" * 40, "benchmarks": 1}
         attach = [*args, "attach", *assertions, "--archive", archive.name, "--output", "attachment.json", "--approve"]
@@ -2006,28 +2012,28 @@ sys.exit(status)
             return frozen_acceptance
 
         with (
-            patch("research_repo_tools.release_assets._release_by_id", side_effect=release),
-            patch("research_repo_tools.release_assets._remote_commit", return_value=policy.commit),
-            patch("research_repo_tools.release_assets._gh", side_effect=upload) as post,
-            patch("research_repo_tools.release_assets._download", side_effect=download),
-            patch("research_repo_tools.candidate_attachment._download", side_effect=download),
-            patch("research_repo_tools.release_interfaces._checkout"),
-            patch("research_repo_tools.release_assets.require_release_checkout"),
-            patch("research_repo_tools.candidate_reuse._verify_candidate_release", side_effect=verified) as acceptance_check,
+            substitute("research_repo_tools.release_assets._release_by_id", release),
+            substitute("research_repo_tools.release_assets._remote_commit", returns(policy.commit)),
+            substitute("research_repo_tools.release_assets._gh", Recorder(upload)) as post,
+            substitute("research_repo_tools.release_assets._download", download),
+            substitute("research_repo_tools.candidate_attachment._download", download),
+            substitute("research_repo_tools.release_interfaces._checkout", returns(None)),
+            substitute("research_repo_tools.release_assets.require_release_checkout", returns(None)),
+            substitute("research_repo_tools.candidate_reuse._verify_candidate_release", Recorder(verified)) as acceptance_check,
         ):
             assert main(attach) == 0
             assert main(verify) == 0
             receipt = (owner / "attachment.json").read_bytes()
             assert json.loads(receipt)["asset"]["id"] == 121
             assert main(attach) == 0
-            assert post.call_count == 1
+            assert len(post.calls) == 1
             assert main(approval) == 0
-            assert acceptance_check.call_args.kwargs["expected"] == frozen_acceptance
+            assert acceptance_check.calls[-1].kwargs["expected"] == frozen_acceptance
             if policy.series_history is not None:
                 published = True
                 assert main(verify) == 0
                 assert main(approval) == 0
-                assert post.call_count == 1
+                assert len(post.calls) == 1
             downloaded = expected + b"changed"
             assert main(verify) != 0
             downloaded = expected
@@ -2067,7 +2073,7 @@ sys.exit(status)
             "json",
         ]
         events = io.StringIO()
-        with patch("sys.stderr", events):
+        with substitute("sys.stderr", events):
             assert main(acquisition) == 0
         status = [json.loads(line) for line in events.getvalue().splitlines()]
         assert "compilation" in {item["state"] for item in status}
@@ -2082,14 +2088,14 @@ sys.exit(status)
         checkpoint = self.root / "target/checkpoint"
         accepted_units = {path.name: path.read_bytes() for path in checkpoint.glob("unit-*.json")}
         measured = [line for line in self.log.read_text().splitlines() if " measure " in line]
-        with patch("sys.stderr", io.StringIO()):
+        with substitute("sys.stderr", io.StringIO()):
             assert main([*acquisition, "--resume"]) == 0
         assert {path.name: path.read_bytes() for path in checkpoint.glob("unit-*.json")} == accepted_units
         assert [line for line in self.log.read_text().splitlines() if " measure " in line] == measured
         (self.root / "report.toml").write_bytes(
             b'schema=2\ncurrent="target/current.md"\narchive="target/history"\ntitle="Fixture"\nmeasurement="measurement.toml"\nrelease=true\n'
         )
-        with patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("retry must not acquire")):
+        with substitute("research_repo_tools.common_measurement.run_command_live", raises(AssertionError("retry must not acquire"))):
             assert main([*args, "promote", "report.toml", "--payload", "target/run.json", "--manifest", "target/evidence.json"]) == 0
             assert main([*args, "promote", "report.toml"]) == 0
         (self.root / "README.md").write_bytes(b"head\r\n<!-- BEGIN -->\r\nold\r\n<!-- END -->\r\ntail\r\n")
@@ -2120,7 +2126,7 @@ sys.exit(status)
         if scheduled:
             publication = "trial=2\n" + publication
         (self.root / "publication.toml").write_text(publication + "\n", encoding="utf-8", newline="\n")
-        with patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("README retry must not acquire")):
+        with substitute("research_repo_tools.common_measurement.run_command_live", raises(AssertionError("README retry must not acquire"))):
             assert main([*args, "publish", "publication.toml"]) == 0
             assert main([*args, "publish", "publication.toml"]) == 0
         before = (self.root / "README.md").read_bytes()
@@ -2183,17 +2189,17 @@ sys.exit(status)
                 (kwargs["cwd"] / "target/criterion/later/new/sample.json").write_bytes(b"{")
             return result
 
-        with patch("research_repo_tools.common_measurement.run_command_live", side_effect=partial), pytest.raises(ValueError):
+        with substitute("research_repo_tools.common_measurement.run_command_live", partial), pytest.raises(ValueError):
             measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, progress=ProgressReporter(mode="none", observer=events.append))
         assert events[-1]["event"] == "failed"
         assert events[-1]["phase"] == "current"
         assert events[-1]["remaining"] == 1
         original = (checkpoint / "unit-shared.json").read_bytes()
-        with patch.dict("os.environ", {"RRT_CHECKPOINT_FIXTURE": "changed"}), pytest.raises(ValueError, match="environment-sha256"):
+        with temporary_mapping(os.environ, {"RRT_CHECKPOINT_FIXTURE": "changed"}), pytest.raises(ValueError, match="environment-sha256"):
             measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, resume=True, progress=self.quiet)
         assert (checkpoint / "unit-shared.json").read_bytes() == original
         with (
-            patch("research_repo_tools.source_exports._git", side_effect=git_model({"v0.1.0": sources((), "unused"), **self.revisions})),
+            substitute("research_repo_tools.source_exports._git", git_model({"v0.1.0": sources((), "unused"), **self.revisions})),
             pytest.raises(ValueError, match="identity changed"),
         ):
             measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, resume=True, progress=self.quiet)
@@ -2259,7 +2265,7 @@ sys.exit(status)
         manifest = self.root / "Cargo.toml"
         manifest.write_bytes(original["Cargo.toml"].replace(b"1.1.0", b"1.2.0"))
         selected = plan(self.log, ("new",))
-        with patch("research_repo_tools.source_exports.select_files", return_value=tuple(sorted(original))):
+        with substitute("research_repo_tools.source_exports.select_files", returns(tuple(sorted(original)))):
             with pytest.raises(ValueError, match="original package version"):
                 measure_pair(self.root, selected, PAIR, working_tree=True, progress=self.quiet)
             assert not self.log.exists()
@@ -2292,20 +2298,49 @@ sys.exit(status)
         (self.root / "measurement.toml").write_bytes(b"fixture declaration")
         selected = plan(self.log, ("shared",))
         with (
-            patch("research_repo_tools.source_exports._git", side_effect=git_model(revisions)),
-            patch("research_repo_tools.performance_acquisition.load_measurement", return_value=selected),
+            substitute("research_repo_tools.source_exports._git", git_model(revisions)),
+            substitute("research_repo_tools.performance_acquisition.load_measurement", returns(selected)),
         ):
             measure_and_retain(self.root, "measurement.toml", PAIR, payload="target/run.json", manifest="target/evidence.json", progress=self.quiet)
             retained = parse_evidence((self.root / "target/run.json").read_bytes(), (self.root / "target/evidence.json").read_bytes())
             assert len(parse_suite_run(retained).observations) == 2
             with (
-                patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("path rejection must precede native commands")),
+                substitute("research_repo_tools.common_measurement.run_command_live", raises(AssertionError("path rejection must precede native commands"))),
                 pytest.raises(ValueError, match="duplicate target paths"),
             ):
                 measure_and_retain(self.root, "measurement.toml", PAIR, payload="case.txt", manifest="target/rejected.json", progress=self.quiet)
         assert (self.root / "case.txt").read_bytes() == b"new casing"
         assert (self.root / "legacy/item").read_bytes() == b"new file"
         assert not (self.root / "target/rejected.json").exists()
+
+    def test_suite_run_copies_derive_observations_from_immutable_units(self):
+        evidence = measure_pair(self.root, plan(self.log), PAIR, progress=self.quiet)
+        original = serialize_evidence(evidence)
+        run = parse_suite_run(evidence)
+        units = run.units
+        observations = run.observations
+        # A JSON object's insertion order must never dictate phase order.
+        units[0]["observations"] = dict(reversed(units[0]["observations"].items()))
+        rebuilt = SuiteRun(run.plan, units, observations, mode=run.mode)
+        assert replace(rebuilt) == run
+        assert [(name, phase) for name, phase, _, _ in observations] == [
+            ("shared", "baseline"),
+            ("shared", "current"),
+            ("new", "current"),
+            ("removed", "baseline"),
+        ]
+        units[0]["observations"].clear()
+        run.units[0]["availability"].clear()
+        assert rebuilt.units == run.units == tuple(json.loads(evidence.payload)["units"])
+        assert rebuilt.observations == observations
+        with pytest.raises(ValueError, match="release mode"):
+            replace(run, mode=SuiteRunMode.FIRST_RELEASE)
+        with pytest.raises(ValueError, match="authoritative units"):
+            SuiteRun(run.plan, run.units, observations[1:])
+        with pytest.raises(ValueError, match="available sides"):
+            SuiteRun(run.plan, units, observations)
+        assert serialize_evidence(evidence) == original
+        assert parse_suite_run(evidence) == run
 
     def test_missing_observation_fields_raise_domain_errors(self, subtests) -> None:
         evidence = measure_pair(self.root, plan(self.log, ("shared",)), PAIR, progress=self.quiet)
@@ -2317,6 +2352,15 @@ sys.exit(status)
 
     def test_envelope_modes_agree_with_original_receipts_including_absent_sides(self, subtests) -> None:
         evidence = measure_pair(self.root, plan(self.log, ("new",)), PAIR, progress=self.quiet)
+        run = parse_suite_run(evidence)
+        assert {phase for _, phase, _, _ in run.observations} == {"current"}
+        with pytest.raises(ValueError, match="release mode"):
+            replace(run, mode=SuiteRunMode.FIRST_RELEASE)
+        changed = run.units
+        changed[0]["availability"]["baseline"]["release"] = "v0.9.0"
+        with pytest.raises(ValueError, match="availability differs"):
+            replace(run, units=changed)
+        assert replace(run) == run
         for phase in ("baseline", "current"):
             for mode in (None, "working-tree"):
                 sources = dict(evidence.sources)
@@ -2350,7 +2394,7 @@ sys.exit(status)
         original_sources = self.revisions["v1.1.0"]
         for name, data in original_sources.items():
             (self.root / name).write_bytes(data)
-        with patch("research_repo_tools.source_exports.select_files", return_value=tuple(sorted(original_sources))):
+        with substitute("research_repo_tools.source_exports.select_files", returns(tuple(sorted(original_sources)))):
             evidence = measure_pair(self.root, plan(self.log, ("shared",)), PAIR, working_tree=True, progress=self.quiet)
         original = serialize_evidence(evidence)
         layout = RunLayout(
@@ -2418,7 +2462,7 @@ sys.exit(status)
             with subtests.test(order=order, seed=seed), pytest.raises(ValueError):
                 parse_schedule({"trials": 2, "order": order, "seed": seed})
 
-    def test_schedules_execute_declared_order_and_keep_original_trial_bytes(self):
+    def test_schedules_execute_declared_order_and_keep_original_trial_bytes(self, monkeypatch):
         for schedule in (TrialSchedule(), TrialSchedule(4, RandomizedOrder(42)), TrialSchedule(1, SequentialOrder())):
             self.log.unlink(missing_ok=True)
             selected, evidence = self.scheduled_fixture(schedule)
@@ -2441,8 +2485,19 @@ sys.exit(status)
                 assert serialize_evidence(select_trial(evidence, index + 1)) == serialize_evidence(trial)
                 for _, _, sample, _ in parse_suite_run(trial).observations:
                     assert sample.cases[0].sample.endswith(b"\r\n")
-            with patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("read-only consumer")):
+            with monkeypatch.context() as scoped:
+                scoped.setattr("research_repo_tools.common_measurement.run_command_live", lambda *a, **kw: pytest.fail("read-only consumer"))
+                # Observe the real parser and replay. Each trial should pay for each operation once.
+                parsed = Recorder(suite_runs._parse_units)
+                replayed = Recorder(scheduled_runs.replay_trial)
+                ranks = Recorder(hashlib.sha256)
+                scoped.setattr(suite_runs, "_parse_units", parsed)
+                scoped.setattr(scheduled_runs, "replay_trial", replayed)
+                scoped.setattr(trial_schedule, "hashlib", SimpleNamespace(sha256=ranks))
                 report = render_run(evidence, title="Trial <script> & notes")
+                assert len(parsed.calls) == schedule.trials
+                assert [call.args[2] for call in replayed.calls] == list(range(1, schedule.trials + 1))
+                assert len(ranks.calls) == (schedule.trials if isinstance(schedule.order, RandomizedOrder) else 0)
                 assert b"Within-phase samples are not independent trials" in report
                 assert b"Trial 1" in report
                 assert b"Trial &lt;script&gt; &amp; notes" in report
@@ -2479,26 +2534,82 @@ sys.exit(status)
                     assert "[evidence envelope][rrt-performance-link-2]" in report
         assert serialize_evidence(evidence) == before
 
+    def test_scheduled_consumers_recheck_later_trial_attribution(self, subtests):
+        selected, evidence = self.scheduled_fixture()
+        run = validate_run_policy(evidence, selected, release=True)
+        assert isinstance(run, ScheduledRun)
+        assert run_identity(evidence).encode() in render_run(evidence)
+
+        # The second trial is valid in isolation, including its new manifest
+        # and identity, but its journal never recorded a reused suite.
+        second = run.trials[1]
+        document = json.loads(second.payload)
+        assert document["reused"] == []
+        document["reused"] = ["shared"]
+        changed = replace(second, payload=deterministic_json(document))
+        outer = json.loads(evidence.payload)
+        payload, manifest = serialize_evidence(changed)
+        outer["trials"][1].update(
+            payload=base64.b64encode(payload).decode("ascii"), manifest=base64.b64encode(manifest).decode("ascii"), identity=run_identity(changed)
+        )
+        conflicting = replace(evidence, payload=deterministic_json(outer))
+        for name, consume in (
+            ("identity", lambda: run_identity(conflicting)),
+            ("report", lambda: render_run(conflicting)),
+            ("first trial", lambda: select_trial(conflicting, 1)),
+            ("release", lambda: validate_run_policy(conflicting, selected, release=True)),
+        ):
+            with subtests.test(consumer=name), pytest.raises(ValueError, match="committed recovery lifecycle"):
+                consume()
+
+    def test_scheduled_absolute_evidence_cannot_be_promoted_without_shared_workloads(self):
+        selected, evidence = self.scheduled_fixture(TrialSchedule(1, SequentialOrder()), selected=plan(self.log, ("new",)))
+        assert isinstance(validate_run_policy(evidence, selected), ScheduledRun)
+        assert b"new/case" in render_run(evidence)
+        with pytest.raises(ValueError, match="no eligible shared workloads"):
+            validate_run_policy(evidence, selected, release=True)
+
+    def test_recovery_requires_prepared_provenance_before_replay(self, subtests):
+        _, evidence = self.scheduled_fixture(TrialSchedule(1, SequentialOrder()))
+        original = serialize_evidence(evidence)
+        for field in (
+            "host",
+            "command",
+            "gate-command",
+            "environment",
+            "source-inventory",
+            "harness-inventory",
+            "original-source-inventory",
+            "original-source-sha256",
+        ):
+            raw = json.loads(evidence.payload)
+            context = raw["trials"][0]["lifecycle"]["events"][0]["prepared"]["shared"]["baseline"]["context"]
+            del context[field]
+            with subtests.test(field=field), pytest.raises(ValueError, match=f"missing {field}"):
+                parse_scheduled_run(replace(evidence, payload=deterministic_json(raw)))
+        raw = json.loads(evidence.payload)
+        raw["trials"][0]["lifecycle"]["events"][0]["prepared"]["shared"]["baseline"]["context"]["gate-status"] = "passed"
+        with pytest.raises(ValueError, match="prepared phase"):
+            parse_scheduled_run(replace(evidence, payload=deterministic_json(raw)))
+        assert serialize_evidence(evidence) == original
+        assert len(parse_scheduled_run(evidence).trials) == 1
+
     def test_schedule_rejects_changed_receipts_trials_and_declarations(self, subtests):
         selected, evidence = self.scheduled_fixture()
-        changes = [
-            lambda raw: raw["trials"].pop(),
-            lambda raw: raw["trials"].reverse(),
-            lambda raw: raw["trials"][1].update(session=raw["trials"][0]["session"]),
-            lambda raw: raw["trials"][1].update(started_ns=0),
-            lambda raw: raw["trials"][1]["receipts"].reverse(),
-            lambda raw: raw["trials"][0]["receipts"].pop(),
-            lambda raw: raw["trials"][0]["receipts"][0].update(finished_ns=0),
-            lambda raw: raw["trials"][0].update(identity="0" * 64),
-            lambda raw: raw["declaration"]["schedule"].update(order="sequential"),
-            lambda raw: raw["trials"][0]["lifecycle"]["events"].reverse(),
-            lambda raw: raw["trials"][0]["lifecycle"]["events"][1].update(session=raw["trials"][0]["session"]),
-            lambda raw: raw["trials"][0]["lifecycle"]["events"][0]["prepared"]["shared"].pop("current"),
-        ]
-        for change in changes:
+        for diagnostic, change in (
+            ("trial inventory differs", lambda raw: raw["trials"].pop()),
+            ("trial identity/order differs", lambda raw: raw["trials"].reverse()),
+            ("trial sessions must be unique", lambda raw: raw["trials"][1].update(session=raw["trials"][0]["session"])),
+            ("trial intervals overlap", lambda raw: raw["trials"][1].update(started_ns=0)),
+            ("changed trial payload identity", lambda raw: raw["trials"][0].update(identity="0" * 64)),
+            ("schedule phases differ", lambda raw: raw["declaration"]["schedule"].update(order="sequential")),
+            ("recovery event outside", lambda raw: raw["trials"][0]["lifecycle"]["events"].reverse()),
+            ("recovery sessions must be unique", lambda raw: raw["trials"][0]["lifecycle"]["events"][1].update(session=raw["trials"][0]["session"])),
+            ("recovery phase order differs", lambda raw: raw["trials"][0]["lifecycle"]["events"][0]["prepared"]["shared"].pop("current")),
+        ):
             raw = json.loads(evidence.payload)
             change(raw)
-            with subtests.test(change=change), pytest.raises(ValueError):
+            with subtests.test(diagnostic=diagnostic), pytest.raises(ValueError, match=diagnostic):
                 parse_scheduled_run(replace(evidence, payload=deterministic_json(raw)))
         raw = json.loads(evidence.payload)
         events = raw["trials"][0]["lifecycle"]["events"]
@@ -2537,12 +2648,33 @@ sys.exit(status)
         assert serialize_evidence(parse_evidence(*legacy_bytes)) == legacy_bytes
         assert len(parse_scheduled_run(legacy_evidence).trials) == len(legacy["trials"])
         assert b"Collection:" not in render_run(legacy_evidence)
+        for document, history in ((evidence, True), (legacy_evidence, False)):
+            for damage, change, diagnostic in (
+                ("order", lambda trials: trials[1]["receipts"].reverse(), "phase execution order/interval"),
+                ("missing", lambda trials: trials[0]["receipts"].pop(), "phase receipt inventory differs"),
+                ("time", lambda trials: trials[0]["receipts"][0].update(finished_ns=0), "phase execution order/interval"),
+            ):
+                with subtests.test(lifecycle=history, damage=damage):
+                    damaged = json.loads(document.payload)
+                    change(damaged["trials"])
+                    with pytest.raises(ValueError, match="trial differs from committed recovery lifecycle" if history else diagnostic):
+                        parse_scheduled_run(replace(document, payload=deterministic_json(damaged)))
         with pytest.raises(ValueError, match="declaration changed"):
             validate_run_policy(evidence, replace(selected, schedule=TrialSchedule(2, RandomizedOrder(1))))
         with pytest.raises(ValueError, match="explicit trial"):
             render_run_table(
                 evidence, RunLayout((SeriesSelection("shared/current", "Current", (("row", "shared/case"),)),), (RunRow("row", "Row"),), "median", "ns")
             )
+
+    def test_repeated_trial_session_is_rejected_before_checkpoint_commit(self, monkeypatch):
+        checkpoint = self.root / "repeated-session"
+        monkeypatch.setattr(scheduled_runs, "uuid", SimpleNamespace(uuid4=lambda: UUID(hex="f" * 32)))
+        with pytest.raises(ValueError, match="trial sessions must be unique"):
+            self.scheduled_fixture(TrialSchedule(4), checkpoint=checkpoint)
+        assert (checkpoint / "unit-trial-1.json").is_file()
+        assert (checkpoint / "unit-started-trial-2.json").is_file()
+        assert not (checkpoint / "unit-trial-2.json").exists()
+        assert not (checkpoint / "unit-started-trial-3.json").exists()
 
     def test_schedule_resume_retains_exact_bytes_and_reconstructs_committed_trial(self):
         checkpoint = self.root / "scheduled"
@@ -2563,7 +2695,7 @@ sys.exit(status)
                 raise AssertionError("completed resume must not measure")
             return run_command_live(command, args, **kwargs)
 
-        with patch("research_repo_tools.common_measurement.run_command_live", side_effect=no_measure):
+        with substitute("research_repo_tools.common_measurement.run_command_live", no_measure):
             resumed = measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, resume=True, progress=self.quiet)
             assert serialize_evidence(resumed) == serialize_evidence(evidence)
             with pytest.raises(ValueError, match="identity changed"):
@@ -2571,7 +2703,7 @@ sys.exit(status)
         assert original == {path.name: path.read_bytes() for path in checkpoint.glob("*.json")}
         before_calls = self.log.read_bytes()
         with (
-            patch("research_repo_tools.measurement.capture_host", return_value=replace(HOST, cpu="other CPU")),
+            substitute("research_repo_tools.measurement.capture_host", returns(replace(HOST, cpu="other CPU"))),
             pytest.raises(ValueError, match="checkpoint observations"),
         ):
             measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, resume=True, progress=self.quiet)
@@ -2582,7 +2714,7 @@ sys.exit(status)
         # The new journal independently retained every paired unit, phase raw
         # file, and completed lifecycle before the outer trial commit. Rebuild
         # that missing receipt exactly, with no replacement measurement.
-        with patch("research_repo_tools.common_measurement.run_command_live", side_effect=no_measure):
+        with substitute("research_repo_tools.common_measurement.run_command_live", no_measure):
             recovered = measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, resume=True, progress=self.quiet)
         assert serialize_evidence(recovered) == serialize_evidence(evidence)
         assert original == {path.name: path.read_bytes() for path in checkpoint.glob("*.json")}
@@ -2596,7 +2728,7 @@ sys.exit(status)
                 raise RuntimeError("after timing output")
             return result
 
-        with patch("research_repo_tools.common_measurement.run_command_live", side_effect=fail), pytest.raises(RuntimeError):
+        with substitute("research_repo_tools.common_measurement.run_command_live", fail), pytest.raises(RuntimeError):
             measure_pair(self.root, selected, PAIR, checkpoint=failed, progress=self.quiet)
         assert (failed / "unit-started-trial-1.json").exists()
         assert not (failed / "unit-trial-1.json").exists()
@@ -2616,7 +2748,7 @@ sys.exit(status)
 
             with subtests.test(schedule=schedule):
                 for attempt in range(2):
-                    with patch("research_repo_tools.common_measurement.run_command_live", side_effect=interrupt), pytest.raises(KeyboardInterrupt):
+                    with substitute("research_repo_tools.common_measurement.run_command_live", interrupt), pytest.raises(KeyboardInterrupt):
                         measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, resume=attempt > 0, progress=self.quiet)
                 with open_checkpoint(
                     checkpoint,
@@ -2644,9 +2776,23 @@ sys.exit(status)
                 assert calls.count(f"later measure {first_revision}") == schedule.trials + 2
                 assert calls.count(f"later measure {revision.decode()}") == schedule.trials
                 lifecycle = json.loads(evidence.payload)["trials"][0]["lifecycle"]
+                if schedule.trials == 1:
+                    original = serialize_evidence(evidence)
+                    for gate in (None, "failed"):
+                        raw = json.loads(evidence.payload)
+                        events = raw["trials"][0]["lifecycle"]["events"]
+                        interrupted = next(i for i, event in enumerate(events) if event["kind"] == "abandoned")
+                        completed = next(event for event in reversed(events[:interrupted]) if event["kind"] == "phase-complete")
+                        context = completed["source"]["context"]
+                        assert context.pop("gate-status") == "passed"
+                        if gate is not None:
+                            context["gate-status"] = gate
+                        with subtests.test(gate=gate), pytest.raises(ValueError, match="passed gate"):
+                            parse_scheduled_run(replace(evidence, payload=deterministic_json(raw)))
+                    assert serialize_evidence(evidence) == original
                 assert sum(event["kind"] == "abandoned" for event in lifecycle["events"]) == 2
                 assert sum(event["kind"] == "segment" for event in lifecycle["events"]) == 3
-                with patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("offline consumer")):
+                with substitute("research_repo_tools.common_measurement.run_command_live", raises(AssertionError("offline consumer"))):
                     assert b"2 abandoned" in render_run(evidence)
 
     def test_scheduled_partial_failure_drift_and_corrupt_events_reject_before_measurement(self):
@@ -2661,7 +2807,7 @@ sys.exit(status)
                 raise RuntimeError("process failed after writing partial output")
             return result
 
-        with patch("research_repo_tools.common_measurement.run_command_live", side_effect=fail), pytest.raises(RuntimeError):
+        with substitute("research_repo_tools.common_measurement.run_command_live", fail), pytest.raises(RuntimeError):
             measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, progress=self.quiet)
         original = (checkpoint / "events.jsonl").read_bytes()
         failed_output = [json.loads(line)["event"] for line in original.splitlines() if json.loads(line)["event"]["kind"] == "phase-failed"]
@@ -2672,17 +2818,17 @@ sys.exit(status)
         assert base64.b64decode(failed_output[0]["output"]["files"]["later/new/sample.json"]) == b'{"iters": [1, 1], "times": [5, 5]}\r\n'
         before = self.log.read_bytes()
         with (
-            patch("research_repo_tools.measurement.capture_host", return_value=replace(HOST, cpu="different")),
+            substitute("research_repo_tools.measurement.capture_host", returns(replace(HOST, cpu="different"))),
             pytest.raises(ValueError, match="checkpoint observations"),
         ):
             measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, resume=True, progress=self.quiet)
         assert (checkpoint / "events.jsonl").read_bytes() == original
         assert [line for line in before.splitlines() if b" measure " in line] == [line for line in self.log.read_bytes().splitlines() if b" measure " in line]
-        with patch.dict(os.environ, {"RECOVERY_INPUT_CHANGE": "different"}), pytest.raises(ValueError, match="identity changed"):
+        with temporary_mapping(os.environ, {"RECOVERY_INPUT_CHANGE": "different"}), pytest.raises(ValueError, match="identity changed"):
             measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, resume=True, progress=self.quiet)
         drift = {tag: dict(files) for tag, files in self.revisions.items()}
         drift[PAIR.current]["revision"] = b"changed source"
-        with patch("research_repo_tools.source_exports._git", side_effect=git_model(drift)), pytest.raises(ValueError, match="identity changed"):
+        with substitute("research_repo_tools.source_exports._git", git_model(drift)), pytest.raises(ValueError, match="identity changed"):
             measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, resume=True, progress=self.quiet)
         (checkpoint / ".writer").mkdir()
         with pytest.raises(ValueError, match="writer"):
@@ -2691,7 +2837,7 @@ sys.exit(status)
         for data in (original[:-1], original + b'{"event":', original.replace(b'"sequence":1,', b'"sequence":0,', 1)):
             (checkpoint / "events.jsonl").write_bytes(data)
             with (
-                patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("corruption must reject before commands")),
+                substitute("research_repo_tools.common_measurement.run_command_live", raises(AssertionError("corruption must reject before commands"))),
                 pytest.raises(ValueError),
             ):
                 measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, resume=True, progress=self.quiet)
@@ -2714,8 +2860,8 @@ sys.exit(status)
                 now[0] = 0
 
         with (
-            patch.object(Checkpoint, "append_event", append_then_step_back),
-            patch("research_repo_tools.scheduled_runs.time.time_ns", side_effect=lambda: now[0]),
+            attribute(Checkpoint, "append_event", append_then_step_back),
+            substitute("research_repo_tools.scheduled_runs.time.time_ns", lambda: now[0]),
             pytest.raises(BaseExceptionGroup) as caught,
         ):
             measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, progress=self.quiet)
@@ -2731,7 +2877,7 @@ sys.exit(status)
         # Recovery also rejects a backward abandonment/segment timestamp before
         # changing the valid prefix or invoking a new measurement.
         with (
-            patch("research_repo_tools.scheduled_runs.time.time_ns", return_value=0),
+            substitute("research_repo_tools.scheduled_runs.time.time_ns", returns(0)),
             pytest.raises(BaseExceptionGroup) as caught,
         ):
             measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, resume=True, progress=self.quiet)
@@ -2761,8 +2907,8 @@ sys.exit(status)
             self.log.unlink(missing_ok=True)
             with subtests.test(kind=kind, timestamp=timestamp), ExitStack() as clock:
                 if timestamp is not None:
-                    clock.enter_context(patch("research_repo_tools.scheduled_runs.time.time_ns", return_value=timestamp))
-                with patch.object(Checkpoint, "append_event", append_then_fail), pytest.raises(OSError):
+                    clock.enter_context(substitute("research_repo_tools.scheduled_runs.time.time_ns", returns(timestamp)))
+                with attribute(Checkpoint, "append_event", append_then_fail), pytest.raises(OSError):
                     measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, progress=self.quiet)
                 prefix = (checkpoint / "events.jsonl").read_bytes()
                 evidence = measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, resume=True, progress=self.quiet)
@@ -2791,7 +2937,7 @@ sys.exit(status)
             deterministic_json({"unit": unit, "sha256": hashlib.sha256(deterministic_json(unit)).hexdigest()})
         )
         with (
-            patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("legacy rejection before commands")),
+            substitute("research_repo_tools.common_measurement.run_command_live", raises(AssertionError("legacy rejection before commands"))),
             pytest.raises(ValueError, match="interrupted trial"),
         ):
             measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, resume=True, progress=self.quiet)
@@ -2829,7 +2975,7 @@ class TestCandidatePublication(AcquisitionCase):
             self.revisions["v1.0.0"]["README.md"] = b"immutable historical compiler input\r\n"
             self.revisions["v1.0.0"]["doc.rs"] = b'#![doc = include_str!("README.md")]\npub fn value() -> u8 { 1 }\n'
             self.revisions["v1.1.0"]["doc.rs"] = b'#![cfg_attr(doc, doc = include_str!("README.md"))]\npub fn value() -> u8 { 1 }\n'
-            self.stack.enter_context(patch("research_repo_tools.source_exports._git", side_effect=git_model(self.revisions)))
+            self.stack.enter_context(substitute("research_repo_tools.source_exports._git", git_model(self.revisions)))
         original = {**self.revisions["v1.1.0"], "README.md": b"before\r\n"}
         if generated:
             # A previous independently retained run establishes a nonempty
@@ -2848,7 +2994,7 @@ class TestCandidatePublication(AcquisitionCase):
         (self.root / "revision").write_bytes(b"candidate")
         self.acquisition_tree = {name: (self.root / name).read_bytes() for name in original}
         inventory = set(original)
-        self.stack.enter_context(patch("research_repo_tools.source_exports.select_files", side_effect=lambda root, **kwargs: tuple(sorted(inventory))))
+        self.stack.enter_context(substitute("research_repo_tools.source_exports.select_files", lambda root, **kwargs: tuple(sorted(inventory))))
         exceptions = ("README.md",)
         if generated and not current_sources:
             exceptions += ("docs/performance-runs/runs/unindexed/report.md",)
@@ -2905,7 +3051,7 @@ class TestCandidatePublication(AcquisitionCase):
                     raise KeyboardInterrupt()
                 return run_command_live(command, args, **kwargs)
 
-            with patch("research_repo_tools.common_measurement.run_command_live", side_effect=interrupt), pytest.raises(KeyboardInterrupt):
+            with substitute("research_repo_tools.common_measurement.run_command_live", interrupt), pytest.raises(KeyboardInterrupt):
                 measure_pair(self.root, selection, PAIR, working_tree=True, checkpoint=checkpoint, progress=self.quiet)
             selected = selection
             evidence = measure_pair(self.root, selected, PAIR, working_tree=True, checkpoint=checkpoint, resume=True, progress=self.quiet)
@@ -2940,7 +3086,7 @@ class TestCandidatePublication(AcquisitionCase):
         assert serialize_candidate_policy(pending) == pending_bytes
         acquisition_digest = acquisition_assertion_digest(policy)
         before = self.log.read_bytes()
-        with patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("no read-only acquisition")):
+        with substitute("research_repo_tools.common_measurement.run_command_live", raises(AssertionError("no read-only acquisition"))):
             if generated:
                 for name, data in zip(("run.json", "evidence.json"), serialize_evidence(evidence), strict=True):
                     (self.root / name).write_bytes(data)
@@ -2974,9 +3120,9 @@ class TestCandidatePublication(AcquisitionCase):
                             "GITHUB_WORKFLOW_REF": "example/library/.github/workflows/bench.yml@refs/heads/main",
                         }
                     with (
-                        patch("research_repo_tools.candidate_handoff.load_preparation", return_value=preparation),
-                        patch("research_repo_tools.candidate_handoff.load_measurement", return_value=selected),
-                        patch.dict(os.environ, environment),
+                        substitute("research_repo_tools.candidate_handoff.load_preparation", returns(preparation)),
+                        substitute("research_repo_tools.candidate_handoff.load_measurement", returns(selected)),
+                        temporary_mapping(os.environ, environment),
                     ):
                         (self.root / "correctness.toml").write_bytes(
                             b'schema=1\n[release-tests]\nordinary=["unit"]\nslow=["stress"]\ninputs=["docs/performance.md"]\nprobes=[["tool","--version"]]\n'
@@ -3019,26 +3165,30 @@ class TestCandidatePublication(AcquisitionCase):
         mapping = {**self.revisions, "final": final}
         policy = replace(policy, commit="c" * 40)
         assert acquisition_assertion_digest(policy) == acquisition_digest
-        self.stack.enter_context(patch("research_repo_tools.source_exports._git", side_effect=git_model(mapping)))
-        self.checkout_guard = self.stack.enter_context(patch("research_repo_tools.candidate_reuse.require_release_checkout"))
+        self.stack.enter_context(substitute("research_repo_tools.source_exports._git", git_model(mapping)))
+        self.checkout_guard = self.stack.enter_context(substitute("research_repo_tools.candidate_reuse.require_release_checkout", Recorder()))
         native = NATIVE_POLICY
         provider = self.stack.enter_context(
-            patch(
+            substitute(
                 "research_repo_tools.candidate_reuse.verify_release_evidence",
-                return_value=deterministic_json(
-                    {
-                        "artifact": {"id": 123, "digest": "sha256:" + "a" * 64},
-                        "commit": "c" * 40,
-                        "package": {"name": "fixture", "version": "1.1.0"},
-                        "run": {"id": 123, "run_attempt": 2, "head_sha": "c" * 40, "name": "CI", "path": ".github/workflows/ci.yml"},
-                        "policy": {
-                            "repository": "example/library",
-                            "event": "push",
-                            "ref": "refs/heads/main",
-                            "guarantee": "signed-source",
-                            "signing_job": {"sign": ["Sign"]},
-                        },
-                    }
+                Recorder(
+                    returns(
+                        deterministic_json(
+                            {
+                                "artifact": {"id": 123, "digest": "sha256:" + "a" * 64},
+                                "commit": "c" * 40,
+                                "package": {"name": "fixture", "version": "1.1.0"},
+                                "run": {"id": 123, "run_attempt": 2, "head_sha": "c" * 40, "name": "CI", "path": ".github/workflows/ci.yml"},
+                                "policy": {
+                                    "repository": "example/library",
+                                    "event": "push",
+                                    "ref": "refs/heads/main",
+                                    "guarantee": "signed-source",
+                                    "signing_job": {"sign": ["Sign"]},
+                                },
+                            }
+                        )
+                    )
                 ),
             )
         )
@@ -3147,9 +3297,9 @@ class TestCandidatePublication(AcquisitionCase):
             producer.workflow,
         ]
         with (
-            patch("research_repo_tools.release_interfaces.api", side_effect=read) as provider,
-            patch("research_repo_tools.candidate_hosted.download_artifact", side_effect=download) as download_zip,
-            patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("receiver must not acquire")),
+            substitute("research_repo_tools.release_interfaces.api", Recorder(read)) as provider,
+            substitute("research_repo_tools.candidate_hosted.download_artifact", Recorder(download)) as download_zip,
+            substitute("research_repo_tools.common_measurement.run_command_live", raises(AssertionError("receiver must not acquire"))),
         ):
             run["run_attempt"] = 3
             assert main(args) != 0
@@ -3157,7 +3307,7 @@ class TestCandidatePublication(AcquisitionCase):
             artifact["expired"] = True
             assert main(args) != 0
             artifact["expired"] = False
-            download_zip.assert_not_called()
+            assert not download_zip.calls
             files["producer.json"] = serialize_acquisition_producer(replace(producer, attempt=1))
             assert main(args) != 0
             assert not owner.exists()
@@ -3165,9 +3315,9 @@ class TestCandidatePublication(AcquisitionCase):
             assert main(args) == 0
             assert {name: (owner / name).read_bytes() for name in files} == files
             assert main(args) == 0
-            provider.reset_mock()
+            provider.calls.clear()
             assert main([*args, "--artifact-id", "124"]) != 0
-            provider.assert_not_called()
+            assert not provider.calls
 
     def test_historical_compiler_input_and_recovered_candidate_publish_without_acquisition(self, subtests):
         evidence, policy, native, _, accepted, _ = self.candidate_fixture(subtests, generated=True, historical_readme=True, recovered=True)
@@ -3190,7 +3340,7 @@ class TestCandidatePublication(AcquisitionCase):
             ("accepted.json", accepted),
         ):
             (self.root / name).write_bytes(data)
-        with patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("Step 2 must remain read-only")):
+        with substitute("research_repo_tools.common_measurement.run_command_live", raises(AssertionError("Step 2 must remain read-only"))):
             assert (
                 verify_candidate_release(
                     self.root,
@@ -3226,7 +3376,7 @@ class TestCandidatePublication(AcquisitionCase):
     def test_phase_source_case_receipts_validate_windows_inventory(self):
         for files in self.revisions.values():
             files["MODULE.RS"] = b"pub fn value() {}\n"
-        self.stack.enter_context(patch("research_repo_tools.source_exports._git", side_effect=git_model(self.revisions)))
+        self.stack.enter_context(substitute("research_repo_tools.source_exports._git", git_model(self.revisions)))
         selection = plan(self.log, ("shared",))
         suite = selection.suites[0]
         pattern = "*.rs" if os.name == "nt" else "*.RS"
@@ -3273,12 +3423,12 @@ class TestCandidatePublication(AcquisitionCase):
         for name, data in (("policy.json", serialize_candidate_policy(policy)), ("accepted.json", accepted)):
             (self.root / name).write_bytes(data)
         before = self.log.read_bytes()
-        with patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("inspection/retry must not build, gate or measure")):
+        with substitute("research_repo_tools.common_measurement.run_command_live", raises(AssertionError("inspection/retry must not build, gate or measure"))):
             cli = ["--root", str(self.root), "release", "evidence", "archive"]
             assertions = ["--policy", "policy.json", "--acceptance", "accepted.json"]
             derive = [*cli, "derive", *assertions, "--payload", "run.json", "--manifest", "evidence.json", "--output", "cli-release.tar.gz"]
             verify = [*cli, "verify", *assertions, "--archive", "cli-release.tar.gz"]
-            with patch("research_repo_tools.dependency_provenance.check_release_dependencies", side_effect=AssertionError("archive operations are offline")):
+            with substitute("research_repo_tools.dependency_provenance.check_release_dependencies", raises(AssertionError("archive operations are offline"))):
                 assert main(derive) == 0
                 assert main(verify) == 0
                 archive_path = self.root / "cli-release.tar.gz"
@@ -3305,7 +3455,7 @@ class TestCandidatePublication(AcquisitionCase):
                     )
                     == accepted
                 )
-                assert provider.call_args.kwargs["expected"] == deterministic_json(json.loads(accepted)["native"])
+                assert provider.calls[-1].kwargs["expected"] == deterministic_json(json.loads(accepted)["native"])
                 # A rendering retry uses the existing publisher and retained
                 # history, never captures a replacement trusted receipt.
                 assert publish_publication(load_run_report_plan(self.root, "report.toml")) == ()
@@ -3344,10 +3494,10 @@ class TestCandidatePublication(AcquisitionCase):
             document = json.loads(self.publication_receipt)
             change(document)
             payload = deterministic_json(document)
-            provider.reset_mock()
+            provider.calls.clear()
             with (
                 subtests.test(scenario=scenario),
-                patch("research_repo_tools.candidate_reuse.require_release_checkout", side_effect=AssertionError("not parsed")),
+                substitute("research_repo_tools.candidate_reuse.require_release_checkout", raises(AssertionError("not parsed"))),
                 pytest.raises(ValueError, match=diagnostic),
             ):
                 verify_candidate_release(
@@ -3360,10 +3510,10 @@ class TestCandidatePublication(AcquisitionCase):
                     publication_receipt=payload,
                     publication_sha256=hashlib.sha256(payload).hexdigest(),
                 )
-            provider.assert_not_called()
+            assert not provider.calls
         mutable_receipt: Any = bytearray(self.publication_receipt)
         with (
-            patch("research_repo_tools.candidate_reuse.require_release_checkout", side_effect=AssertionError("mutable receipt reached checkout")),
+            substitute("research_repo_tools.candidate_reuse.require_release_checkout", raises(AssertionError("mutable receipt reached checkout"))),
             pytest.raises(TypeError, match="immutable bytes"),
         ):
             verify_candidate_release(
@@ -3376,7 +3526,7 @@ class TestCandidatePublication(AcquisitionCase):
                 publication_receipt=mutable_receipt,
                 publication_sha256=self.publication_digest,
             )
-        provider.assert_not_called()
+        assert not provider.calls
 
     def test_committed_candidate_cli_summary_uses_frozen_verification_without_acquisition(self, subtests):
         evidence, policy, _, _, accepted, _ = self.candidate_fixture(subtests, generated=True)
@@ -3390,10 +3540,10 @@ class TestCandidatePublication(AcquisitionCase):
             self.publication_digest,
         ]
         with (
-            patch("research_repo_tools.release_interfaces.require_release_checkout"),
-            patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("no acquisition or build/test")),
-            patch("sys.stdout", new_callable=io.StringIO) as output,
-            patch("sys.stderr", new_callable=io.StringIO) as diagnostic,
+            substitute("research_repo_tools.release_interfaces.require_release_checkout", returns(None)),
+            substitute("research_repo_tools.common_measurement.run_command_live", raises(AssertionError("no acquisition or build/test"))),
+            redirect_stdout(io.StringIO()) as output,
+            redirect_stderr(io.StringIO()) as diagnostic,
         ):
             assert main([*args, "--output", "step-two.json", "--format", "summary"]) == 0
             assert (self.root / "step-two.json").read_bytes() == accepted
@@ -3409,7 +3559,7 @@ class TestCandidatePublication(AcquisitionCase):
             (self.root / "policy.json").write_bytes(serialize_candidate_policy(replace(policy, commit=None)))
             from research_repo_tools.dependency_provenance import check_release_dependencies
 
-            with patch("research_repo_tools.dependency_provenance.check_release_dependencies", wraps=check_release_dependencies) as checks:
+            with substitute("research_repo_tools.dependency_provenance.check_release_dependencies", Recorder(check_release_dependencies)) as checks:
                 assert (
                     main(
                         [
@@ -3426,7 +3576,7 @@ class TestCandidatePublication(AcquisitionCase):
                     )
                     == 0
                 )
-            assert checks.call_count == 2
+            assert len(checks.calls) == 2
             assert (self.root / "pending-accepted.json").read_bytes() == accepted
             assert (self.root / "final-policy.json").read_bytes() == serialize_candidate_policy(policy)
             assert json.loads((self.root / "native.json").read_bytes()) == json.loads(accepted)["native"]
@@ -3474,29 +3624,31 @@ class TestCandidatePublication(AcquisitionCase):
                 root=self.root,
             )
             with (
-                patch.dict(os.environ, {"RRT_RELEASE_ACQUISITION": str(owner)}),
-                patch("research_repo_tools.release_workflow._released_workflow_policy", return_value=(tooling / "release-workflow.toml").read_bytes()),
-                patch("research_repo_tools.release_interfaces.require_release_checkout"),
-                patch(
+                temporary_mapping(os.environ, {"RRT_RELEASE_ACQUISITION": str(owner)}),
+                substitute("research_repo_tools.release_workflow._released_workflow_policy", returns((tooling / "release-workflow.toml").read_bytes())),
+                substitute("research_repo_tools.release_interfaces.require_release_checkout", returns(None)),
+                substitute(
                     "research_repo_tools.release_publishing._api",
-                    return_value=[
-                        {
-                            "total_count": 1,
-                            "check_runs": [
-                                {"id": 33, "head_sha": commit, "name": "native", "app": {"id": 15368}, "status": "completed", "conclusion": "success"}
-                            ],
-                        }
-                    ],
+                    returns(
+                        [
+                            {
+                                "total_count": 1,
+                                "check_runs": [
+                                    {"id": 33, "head_sha": commit, "name": "native", "app": {"id": 15368}, "status": "completed", "conclusion": "success"}
+                                ],
+                            }
+                        ]
+                    ),
                 ),
-                patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("unexpected benchmark acquisition")),
+                substitute("research_repo_tools.common_measurement.run_command_live", raises(AssertionError("unexpected benchmark acquisition"))),
             ):
                 with (
-                    patch.object(release_workflow, "run_git_command", return_value=subprocess.CompletedProcess([], 0, commit, "")),
-                    patch.object(release_workflow, "require_release_checkout") as checked,
-                    patch("sys.stdout", new_callable=io.StringIO) as output,
+                    attribute(release_workflow, "run_git_command", returns(subprocess.CompletedProcess([], 0, commit, ""))),
+                    attribute(release_workflow, "require_release_checkout", Recorder()) as checked,
+                    redirect_stdout(io.StringIO()) as output,
                 ):
                     release_workflow.run_workflow(settings, parser().parse_args(["release", "workflow", "preflight"]))
-                checked.assert_called_once_with(self.root, commit)
+                assert checked.calls == [expected_call(self.root, commit)]
                 preflight = json.loads(output.getvalue())
                 assert (preflight["identity"], preflight["commit"]) == (policy.identity, commit)
                 assert preflight["changed_paths"] == json.loads(accepted)["binding"]["changed"]
@@ -3507,7 +3659,7 @@ class TestCandidatePublication(AcquisitionCase):
                 different["artifact"]["id"] += 1
                 for saved, diagnostic in ((False, "already contains different evidence"), (True, "native selection, acquisition, or archive changed")):
                     with subtests.test(saved=saved):
-                        verifier.return_value = deterministic_json(different)
+                        verifier.action = returns(deterministic_json(different))
                         with pytest.raises(ValueError, match=diagnostic):
                             release_workflow.accept_benchmarks(settings, tag, commit, selection, require_saved=saved)
                         assert (state / "evidence/selection.json").read_bytes() == selection
@@ -3517,7 +3669,7 @@ class TestCandidatePublication(AcquisitionCase):
                         else:
                             assert not (state / "acceptance.json").exists()
                             assert not (state / "policy.json").exists()
-                        verifier.return_value = selection
+                        verifier.action = returns(selection)
                         release_workflow.accept_benchmarks(settings, tag, commit, selection, require_saved=saved)
                 # A new release shell can find the moved, original evidence with
                 # no remembered override or explicit owner argument.
@@ -3540,30 +3692,46 @@ class TestCandidatePublication(AcquisitionCase):
                 assert renamed[reviewed_digest.name] == files[f"fixture-{tag}.tar.gz"]
                 assert reviewed_digest.read_bytes() == b"original transfer digest\n"
 
-    def test_candidate_retention_uses_two_fresh_checks_and_preserves_originals_on_failure(self, subtests):
+    def retention_fixture(self, subtests, directory):
+        """Check every successful retention against the independent candidate and its companion outputs."""
         from research_repo_tools.candidate_reuse import retain_candidate_release
-        from research_repo_tools.dependency_provenance import check_release_dependencies
 
         evidence, policy, native, _, accepted, _ = self.candidate_fixture(subtests, generated=True)
-        destination = self.root / "retained space" / "acceptance.json"
-        policy_output = destination.parent / "policy.json"
-        native_output = destination.parent / "native.json"
-        options: dict[str, Any] = dict(
-            destination=destination,
-            policy_output=policy_output,
-            native_output=native_output,
-            acquisition_sha256=acquisition_assertion_digest(policy),
-            publication_receipt=self.publication_receipt,
-            publication_sha256=self.publication_digest,
-        )
-        with patch("research_repo_tools.dependency_provenance.check_release_dependencies", wraps=check_release_dependencies) as checks:
-            result = retain_candidate_release(self.root, evidence, policy, native, lambda endpoint: {}, **options)
-        assert result == accepted
-        assert checks.call_count == 2
-        assert destination.read_bytes() == accepted
-        assert policy_output.read_bytes() == serialize_candidate_policy(policy)
-        assert json.loads(native_output.read_bytes()) == json.loads(accepted)["native"]
-        before = {path: path.read_bytes() for path in (destination, policy_output, native_output)}
+        destination = directory / "acceptance.json"
+        policy_output = directory / "policy.json"
+        native_output = directory / "native.json"
+
+        def retain(*, verify_acceptance=None):
+            result = retain_candidate_release(
+                self.root,
+                evidence,
+                policy,
+                native,
+                lambda endpoint: {},
+                destination=destination,
+                policy_output=policy_output,
+                native_output=native_output,
+                acquisition_sha256=acquisition_assertion_digest(policy),
+                publication_receipt=self.publication_receipt,
+                publication_sha256=self.publication_digest,
+                verify_acceptance=verify_acceptance,
+            )
+            assert result == accepted
+            assert destination.read_bytes() == accepted
+            assert policy_output.read_bytes() == serialize_candidate_policy(policy)
+            assert json.loads(native_output.read_bytes()) == json.loads(accepted)["native"]
+
+        return retain, accepted
+
+    def test_candidate_retention_uses_two_fresh_checks_and_preserves_originals_on_failure(self, subtests):
+        from research_repo_tools.dependency_provenance import check_release_dependencies
+
+        directory = self.root / "retained space"
+        retain, _ = self.retention_fixture(subtests, directory)
+        with substitute("research_repo_tools.dependency_provenance.check_release_dependencies", Recorder(check_release_dependencies)) as checks:
+            retain()
+        assert len(checks.calls) == 2
+        before = snapshot(directory)
         calls = []
 
         def changed_registry(*args, **kwargs):
@@ -3573,36 +3741,26 @@ class TestCandidatePublication(AcquisitionCase):
             return check_release_dependencies(*args, **kwargs)
 
         with (
-            patch("research_repo_tools.dependency_provenance.check_release_dependencies", side_effect=changed_registry),
+            substitute("research_repo_tools.dependency_provenance.check_release_dependencies", changed_registry),
             pytest.raises(ValueError, match="yanked"),
         ):
-            retain_candidate_release(self.root, evidence, policy, native, lambda endpoint: {}, **options)
+            retain()
         assert len(calls) == 2
-        assert {path: path.read_bytes() for path in before} == before
+        assert snapshot(directory) == before
+        policy_output = directory / "policy.json"
         policy_output.write_bytes(b"conflicting original")
         with pytest.raises(ValueError, match="different evidence"):
-            retain_candidate_release(self.root, evidence, policy, native, lambda endpoint: {}, **options)
-        assert destination.read_bytes() == before[destination]
+            retain()
+        assert (directory / "acceptance.json").read_bytes() == before["acceptance.json"]
         assert policy_output.read_bytes() == b"conflicting original"
 
     def test_candidate_retention_rechecks_attachment_after_final_dependency_guard(self, subtests):
-        from research_repo_tools.candidate_reuse import retain_candidate_release
         from research_repo_tools.dependency_provenance import check_release_dependencies
 
-        evidence, policy, native, _, accepted, _ = self.candidate_fixture(subtests, generated=True)
+        directory = self.root / "retained"
+        retain, accepted = self.retention_fixture(subtests, directory)
         attachment = self.root / "attachment.json"
         attachment.write_bytes(b"original")
-        destination = self.root / "retained" / "acceptance.json"
-        policy_output = destination.parent / "policy.json"
-        native_output = destination.parent / "native.json"
-        options: dict[str, Any] = dict(
-            destination=destination,
-            policy_output=policy_output,
-            native_output=native_output,
-            acquisition_sha256=acquisition_assertion_digest(policy),
-            publication_receipt=self.publication_receipt,
-            publication_sha256=self.publication_digest,
-        )
         phases = []
         change_attachment = False
 
@@ -3619,26 +3777,24 @@ class TestCandidatePublication(AcquisitionCase):
             if attachment.read_bytes() != b"original":
                 raise ValueError("attachment changed")
 
-        with patch("research_repo_tools.dependency_provenance.check_release_dependencies", side_effect=dependencies):
-            result = retain_candidate_release(self.root, evidence, policy, native, lambda endpoint: {}, verify_acceptance=verify_attachment, **options)
-            assert result == accepted
+        with substitute("research_repo_tools.dependency_provenance.check_release_dependencies", dependencies):
+            retain(verify_acceptance=verify_attachment)
             assert phases == ["dependencies", "attachment", "dependencies", "attachment"]
-            assert destination.read_bytes() == accepted
-            assert policy_output.read_bytes() == serialize_candidate_policy(policy)
-            assert json.loads(native_output.read_bytes()) == json.loads(accepted)["native"]
             change_attachment = True
+            outputs = [directory / name for name in ("acceptance.json", "policy.json", "native.json")]
             for existing in (True, False):
                 with subtests.test(existing=existing):
                     if not existing:
-                        for path in (destination, policy_output, native_output):
+                        for path in outputs:
                             path.unlink()
-                    before = {path: path.read_bytes() if path.exists() else None for path in (destination, policy_output, native_output)}
+                    before = snapshot(directory)
                     attachment.write_bytes(b"original")
                     phases.clear()
                     with pytest.raises(ValueError, match="attachment changed"):
-                        retain_candidate_release(self.root, evidence, policy, native, lambda endpoint: {}, verify_acceptance=verify_attachment, **options)
+                        retain(verify_acceptance=verify_attachment)
                     assert phases == ["dependencies", "attachment", "dependencies", "attachment"]
-                    assert {path: path.read_bytes() if path.exists() else None for path in before} == before
+                    assert snapshot(directory) == before
+                    assert all(path.exists() == existing for path in outputs)
 
     def test_candidate_retention_checks_handoff_again_after_final_dependency_guard(self, subtests):
         from research_repo_tools.candidate_reuse import retain_candidate_release
@@ -3662,7 +3818,7 @@ class TestCandidatePublication(AcquisitionCase):
                 raise ValueError("handoff changed")
 
         with (
-            patch("research_repo_tools.dependency_provenance.check_release_dependencies", side_effect=dependencies),
+            substitute("research_repo_tools.dependency_provenance.check_release_dependencies", dependencies),
             pytest.raises(ValueError, match="handoff changed"),
         ):
             retain_candidate_release(
@@ -3720,13 +3876,13 @@ class TestCandidatePublication(AcquisitionCase):
             "--acquisition-sha256",
             assertion,
         ]
-        provider.reset_mock()
-        resources.enter_context(patch("research_repo_tools.dependency_provenance.check_release_dependencies", side_effect=AssertionError("offline")))
-        resources.enter_context(patch("research_repo_tools.release_validation.api", side_effect=AssertionError("offline")))
-        resources.enter_context(patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("preflight must not measure")))
+        provider.calls.clear()
+        resources.enter_context(substitute("research_repo_tools.dependency_provenance.check_release_dependencies", raises(AssertionError("offline"))))
+        resources.enter_context(substitute("research_repo_tools.release_validation.api", raises(AssertionError("offline"))))
+        resources.enter_context(substitute("research_repo_tools.common_measurement.run_command_live", raises(AssertionError("preflight must not measure"))))
         result = preflight_candidate_release(self.root, evidence, pending, commit=policy.commit, **options)
         assert list(result.changed_paths) == json.loads(accepted)["binding"]["changed"]
-        with patch("sys.stdout", new_callable=io.StringIO) as output:
+        with redirect_stdout(io.StringIO()) as output:
             assert main(command) == 0
         assert json.loads(output.getvalue()) == {
             "schema": "research-repo-tools/candidate-preflight/v1",
@@ -3734,12 +3890,12 @@ class TestCandidatePublication(AcquisitionCase):
             "identity": policy.identity,
             "changed_paths": list(result.changed_paths),
         }
-        with patch("sys.stderr", new_callable=io.StringIO) as errors:
+        with redirect_stderr(io.StringIO()) as errors:
             assert main([*command[:-1], "0" * 64]) == 1
         assert "trusted Step 1 handoff" in errors.getvalue()
         for name in ("run.json", "evidence.json", "publication.json"):
             (owner / name).write_bytes(originals[name] + b"!")
-            with subtests.test(name=name), patch("sys.stderr", new_callable=io.StringIO):
+            with subtests.test(name=name), redirect_stderr(io.StringIO()):
                 assert main(command) == 1
             (owner / name).write_bytes(originals[name])
         publication = json.loads(self.publication_receipt)
@@ -3753,9 +3909,9 @@ class TestCandidatePublication(AcquisitionCase):
             for name, data in changes.items():
                 (self.root / name).write_bytes(data)
             with (
-                patch("research_repo_tools.source_exports._git", side_effect=git_model({**mapping, "final": files})),
-                patch("research_repo_tools.source_exports.select_files", return_value=tuple(sorted(files))),
-                patch("sys.stderr", new_callable=io.StringIO) as errors,
+                substitute("research_repo_tools.source_exports._git", git_model({**mapping, "final": files})),
+                substitute("research_repo_tools.source_exports.select_files", returns(tuple(sorted(files)))),
+                redirect_stderr(io.StringIO()) as errors,
             ):
                 assert main(command) == 1
                 assert diagnostic in errors.getvalue()
@@ -3767,7 +3923,7 @@ class TestCandidatePublication(AcquisitionCase):
                 else:
                     (self.root / name).unlink()
         assert {p.name: p.read_bytes() for p in owner.iterdir()} == originals
-        provider.assert_not_called()
+        assert not provider.calls
 
     def test_committed_evidence_rejects_tampering_inputs_history_indexes_and_approval_drift(self, subtests):
         evidence, policy, native, provider, accepted, mapping = self.candidate_fixture(subtests, generated=True)
@@ -3794,7 +3950,7 @@ class TestCandidatePublication(AcquisitionCase):
         damages += [("docs/Performance-Runs/extra.json", b"{}", "portable directory aliases")]
         damages += [("docs/performance-runs/runs/unindexed/report.md", b"unindexed report", undeclared_diagnostic)]
         damages += [("docs/performance.md", None, generated_diagnostic)]
-        with patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("must not reacquire or build")):
+        with substitute("research_repo_tools.common_measurement.run_command_live", raises(AssertionError("must not reacquire or build"))):
             for name, data, diagnostic in damages:
                 files = dict(mapping["final"])
                 path = self.root / name
@@ -3806,17 +3962,17 @@ class TestCandidatePublication(AcquisitionCase):
                 else:
                     files[name] = data
                     path.write_bytes(data)
-                provider.reset_mock()
+                provider.calls.clear()
                 damaged_tree = {path.relative_to(self.root): path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
                 try:
                     with (
                         subtests.test(path=name),
-                        patch("research_repo_tools.source_exports._git", side_effect=git_model({**mapping, "final": files})),
-                        patch("research_repo_tools.source_exports.select_files", return_value=tuple(sorted(files))),
+                        substitute("research_repo_tools.source_exports._git", git_model({**mapping, "final": files})),
+                        substitute("research_repo_tools.source_exports.select_files", returns(tuple(sorted(files)))),
                         pytest.raises(ValueError, match=diagnostic),
                     ):
                         verify_candidate_release(self.root, evidence, policy, native, lambda endpoint: {}, **options)
-                    provider.assert_not_called()
+                    assert not provider.calls
                     assert {path.relative_to(self.root): path.read_bytes() for path in self.root.rglob("*") if path.is_file()} == damaged_tree
                 finally:
                     if original is None:
@@ -3846,10 +4002,10 @@ class TestCandidatePublication(AcquisitionCase):
                     lambda endpoint: {},
                     **forged_options,
                 )
-            provider.assert_not_called()
+            assert not provider.calls
             # Every rejected case leaves the original approved state usable.
             assert verify_candidate_release(self.root, evidence, policy, native, lambda endpoint: {}, **options) == accepted
-            provider.return_value = deterministic_json({"artifact": {"id": 124}, "commit": "c" * 40})
+            provider.action = returns(deterministic_json({"artifact": {"id": 124}, "commit": "c" * 40}))
             with pytest.raises(ValueError, match="approved"):
                 verify_candidate_release(self.root, evidence, policy, native, lambda endpoint: {}, **options)
 
@@ -3902,15 +4058,13 @@ class TestCandidatePublication(AcquisitionCase):
         preparation = git("rev-parse", "HEAD").decode("ascii").strip()
         before = self.log.read_bytes()
         with (
-            patch(
+            substitute(
                 "research_repo_tools.source_exports._git",
-                side_effect=lambda root, *args, input=None: (
-                    run_git_bytes(["--no-pager", "--no-replace-objects", *args], cwd=root, env=environment, input=input).stdout
-                ),
+                lambda root, *args, input=None: run_git_bytes(["--no-pager", "--no-replace-objects", *args], cwd=root, env=environment, input=input).stdout,
             ),
-            patch("research_repo_tools.source_exports.select_files", side_effect=select_files),
-            patch("research_repo_tools.candidate_reuse.require_release_checkout", side_effect=require_release_checkout),
-            patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("no acquisition or native gate retry")),
+            substitute("research_repo_tools.source_exports.select_files", select_files),
+            substitute("research_repo_tools.candidate_reuse.require_release_checkout", require_release_checkout),
+            substitute("research_repo_tools.common_measurement.run_command_live", raises(AssertionError("no acquisition or native gate retry"))),
         ):
             pending = replace(policy, commit=None)
             preflight_options = {
@@ -3928,7 +4082,7 @@ class TestCandidatePublication(AcquisitionCase):
             git("merge", "--no-ff", "test/release-preparation", "-m", "merge release outputs")
             final = git("rev-parse", "HEAD").decode("ascii").strip()
             policy = replace(policy, commit=final)
-            provider.return_value = deterministic_json({"artifact": {"id": 123}, "commit": final})
+            provider.action = returns(deterministic_json({"artifact": {"id": 123}, "commit": final}))
             accepted = verify_candidate_release(
                 checkout,
                 evidence,
@@ -3988,12 +4142,12 @@ class TestCandidatePublication(AcquisitionCase):
     def test_candidate_requires_final_commit_before_release_or_archive_operations(self, subtests):
         evidence, final, native, provider, accepted, _ = self.candidate_fixture(subtests)
         pending = replace(final, commit=None)
-        provider.reset_mock()
+        provider.calls.clear()
         with pytest.raises(ValueError, match="selected final commit"):
             verify_candidate_release(self.root, evidence, pending, native, lambda endpoint: {}, acquisition_sha256=acquisition_assertion_digest(pending))
         with pytest.raises(ValueError, match="selected final commit"):
             verify_candidate_archive(self.root / "not-opened.tar.gz", pending, accepted)
-        provider.assert_not_called()
+        assert not provider.calls
 
     @pytest.mark.skipif(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", reason="Git-mutating fixture disabled")
     def test_candidate_public_api_rejects_staged_changes_with_clean_working_bytes(self, subtests):
@@ -4020,6 +4174,7 @@ class TestCandidatePublication(AcquisitionCase):
                     "user.email=fixture@example.invalid",
                     *arguments,
                 ],
+                timeout=60,
                 cwd=checkout,
                 env=environment,
                 check=True,
@@ -4037,21 +4192,21 @@ class TestCandidatePublication(AcquisitionCase):
         tracked.write_bytes(b"original\r\n")
         assert git("diff", "HEAD", "--", "source.txt") == b""
         assert git("diff", "--cached", "--", "source.txt")
-        provider.reset_mock()
+        provider.calls.clear()
         with (
-            patch("research_repo_tools.candidate_reuse.require_release_checkout", wraps=require_release_checkout),
+            substitute("research_repo_tools.candidate_reuse.require_release_checkout", require_release_checkout),
             pytest.raises(ValueError, match="checkout is dirty"),
         ):
             verify_candidate_release(checkout, evidence, policy, native, lambda endpoint: {}, acquisition_sha256=acquisition_assertion_digest(policy))
-        provider.assert_not_called()
+        assert not provider.calls
 
     def test_candidate_rechecks_checkout_after_native_verification(self, subtests):
         evidence, policy, native, provider, _, _ = self.candidate_fixture(subtests)
-        provider.reset_mock()
-        self.checkout_guard.side_effect = [None, ValueError("checkout changed during verification")]
+        provider.calls.clear()
+        self.checkout_guard.action = scripted([None, ValueError("checkout changed during verification")])
         with pytest.raises(ValueError, match="checkout changed"):
             verify_candidate_release(self.root, evidence, policy, native, lambda endpoint: {}, acquisition_sha256=acquisition_assertion_digest(policy))
-        provider.assert_called_once()
+        assert len(provider.calls) == 1
 
     def test_checkout_free_python_benchmark_matches_both_accepted_distributions(self, resources, subtests):
         from research_repo_tools.release_assets import GitHubRelease, serialize_release_target
@@ -4147,14 +4302,14 @@ class TestCandidatePublication(AcquisitionCase):
             )
             by_id = {a["id"]: payloads[n] for n, a in assets.items()}
             with (
-                patch("research_repo_tools.release_assets._remote_commit", return_value=target.commit),
-                patch("research_repo_tools.release_assets._release_by_id", return_value=release),
-                patch("research_repo_tools.release_staging._download", side_effect=lambda root, repository, identifier, size: by_id[identifier]),
+                substitute("research_repo_tools.release_assets._remote_commit", returns(target.commit)),
+                substitute("research_repo_tools.release_assets._release_by_id", returns(release)),
+                substitute("research_repo_tools.release_staging._download", lambda root, repository, identifier, size: by_id[identifier]),
                 redirect_stderr(io.StringIO()) as errors,
             ):
                 return main(command), errors.getvalue()
 
-        with patch.dict(os.environ, env), chdir(self.root):
+        with temporary_mapping(os.environ, env), chdir(self.root):
             assert observe(files) == (0, "")
             staged = workspace / "staged"
             staged.mkdir()
@@ -4174,25 +4329,27 @@ class TestCandidatePublication(AcquisitionCase):
                 path_in_vcs=native_policy.path_in_vcs,
             )
             native_config = interface_policy(workspace, python_policy)
-            provider.return_value = deterministic_json(native)
+            provider.action = returns(deterministic_json(native))
             workflow = "benchmarks.yml"
             with (
-                patch.dict(os.environ, GITHUB_WORKFLOW_REF=f"{target.repository}/.github/workflows/{workflow}@refs/tags/{target.tag}"),
-                patch("research_repo_tools.staged_benchmark._configuration", return_value={"benchmark-asset": archive, "benchmark-workflow": workflow}),
-                patch("research_repo_tools.staged_benchmark._native_policy_bytes", return_value=native_config.read_bytes()) as read_native,
-                patch("research_repo_tools.staged_benchmark._checkout") as checkout,
+                temporary_mapping(os.environ, {"GITHUB_WORKFLOW_REF": f"{target.repository}/.github/workflows/{workflow}@refs/tags/{target.tag}"}),
+                substitute("research_repo_tools.staged_benchmark._configuration", returns({"benchmark-asset": archive, "benchmark-workflow": workflow})),
+                substitute("research_repo_tools.staged_benchmark._native_policy_bytes", Recorder(returns(native_config.read_bytes()))) as read_native,
+                substitute("research_repo_tools.staged_benchmark._checkout", Recorder()) as checkout,
             ):
                 command = ["--root", str(self.root), "--config", str(publishing), "release", "workflow", "check-benchmark", "--directory", str(staged)]
                 assert observe(files, command=command) == (0, "")
-                checkout.assert_called_once_with(self.root, "fixture", version, target.commit, path_in_vcs=python_policy.path_in_vcs, package_kind="python")
-                assert provider.call_args.kwargs["expected"] == deterministic_json(native)
+                assert checkout.calls == [
+                    expected_call(self.root, "fixture", version, target.commit, path_in_vcs=python_policy.path_in_vcs, package_kind="python")
+                ]
+                assert provider.calls[-1].kwargs["expected"] == deterministic_json(native)
                 (staged / "unreviewed.txt").write_bytes(b"extra")
                 code, detail = observe(files, command=command)
                 assert code == 1
                 assert "differs from the full transfer inventory" in detail
                 (staged / "unreviewed.txt").unlink()
                 publishing.write_bytes(publishing.read_bytes().replace(b'registry="pypi"\n', b""))
-                read_native.return_value = interface_policy(workspace, native_policy).read_bytes()
+                read_native.action = returns(interface_policy(workspace, native_policy).read_bytes())
                 code, detail = observe(files, command=command)
                 assert code == 1
                 assert "staged benchmarks require native Python distributions or independently signed Cargo archive evidence" in detail
@@ -4209,15 +4366,15 @@ class TestCandidatePublication(AcquisitionCase):
                 invalid_command[cmd.index(option) + 1] = invalid
                 with (
                     subtests.test(option=option, invalid=invalid),
-                    patch("research_repo_tools.staged_benchmark.receive_release_assets") as receive,
+                    substitute("research_repo_tools.staged_benchmark.receive_release_assets", Recorder()) as receive,
                     redirect_stdout(io.StringIO()) as out,
                 ):
                     code, detail = observe(files, command=invalid_command)
                     assert code == 1
                     assert diagnostic in detail
                     assert out.getvalue() == ""
-                    receive.assert_not_called()
-            with patch.dict(os.environ), redirect_stdout(io.StringIO()) as out:
+                    assert not receive.calls
+            with temporary_mapping(os.environ, {}), redirect_stdout(io.StringIO()) as out:
                 del os.environ["GITHUB_EVENT_PATH"]
                 assert observe(files) == (1, "research-repo-tools: release workflow requires GITHUB_EVENT_PATH\n")
                 assert out.getvalue() == ""
@@ -4238,7 +4395,7 @@ class TestCandidatePublication(AcquisitionCase):
                 ("GITHUB_SHA", "d" * 40, "dispatch differs from the approved repository, tag or commit"),
                 ("GITHUB_REF", "refs/heads/main", "dispatch differs from the approved repository, tag or commit"),
             ):
-                with patch.dict(os.environ, {key: value}):
+                with temporary_mapping(os.environ, {key: value}):
                     code, detail = observe(files)
                     assert code == 1
                     assert diagnostic in detail
@@ -4280,8 +4437,8 @@ class TestCandidatePublication(AcquisitionCase):
         manifest = create_evidence_manifest(native, version, target.commit, 123, 2, producer.read, archive=owner / crate, tools=tools)
         producer.retain(manifest, (owner / crate).read_bytes())
         # Exercise the installed native verifier against its own signed artifact.
-        verify_native.side_effect = verify_release_evidence
-        resources.enter_context(patch("research_repo_tools.release_validation.subprocess.run", side_effect=producer.execute))
+        verify_native.action = verify_release_evidence
+        resources.enter_context(substitute("research_repo_tools.release_validation.subprocess.run", producer.execute))
         accepted = verify_candidate_release(
             checkout,
             evidence,
@@ -4381,13 +4538,13 @@ class TestCandidatePublication(AcquisitionCase):
             (name,) = (name for name, item in inventory.items() if item["id"] == identifier)
             return payloads[name]
 
-        resources.enter_context(patch("research_repo_tools.release_assets._remote_commit", return_value=target.commit))
-        observation = resources.enter_context(patch("research_repo_tools.release_assets._release_by_id", return_value=release))
-        resources.enter_context(patch("research_repo_tools.release_assets.lookup_release", return_value=release))
-        resources.enter_context(patch("research_repo_tools.release_assets._download", side_effect=download))
-        resources.enter_context(patch("research_repo_tools.published_event.api", side_effect=read))
-        resources.enter_context(patch("research_repo_tools.release_validation.subprocess.run", side_effect=execute))
-        resources.enter_context(patch("research_repo_tools.release_publishing.check_release_source", return_value=target.commit))
+        resources.enter_context(substitute("research_repo_tools.release_assets._remote_commit", returns(target.commit)))
+        observation = resources.enter_context(substitute("research_repo_tools.release_assets._release_by_id", Recorder(returns(release))))
+        resources.enter_context(substitute("research_repo_tools.release_assets.lookup_release", returns(release)))
+        resources.enter_context(substitute("research_repo_tools.release_assets._download", download))
+        resources.enter_context(substitute("research_repo_tools.published_event.api", read))
+        resources.enter_context(substitute("research_repo_tools.release_validation.subprocess.run", execute))
+        resources.enter_context(substitute("research_repo_tools.release_publishing.check_release_source", returns(target.commit)))
         cmd = [
             "--root",
             str(owner),
@@ -4431,8 +4588,8 @@ class TestCandidatePublication(AcquisitionCase):
             return accepted
 
         with (
-            patch("research_repo_tools.candidate_reuse.verify_candidate_release", side_effect=restore_policy_files),
-            patch("research_repo_tools.release_interfaces._read_candidate_input", side_effect=replace_policies_after_capture),
+            substitute("research_repo_tools.candidate_reuse.verify_candidate_release", restore_policy_files),
+            substitute("research_repo_tools.release_interfaces._read_candidate_input", replace_policies_after_capture),
         ):
             assert main(cmd) == 0
         assert len(event.downloads) == 1
@@ -4442,7 +4599,7 @@ class TestCandidatePublication(AcquisitionCase):
             (owner / crate).write_bytes(b"another packaging run")
             return accepted
 
-        with patch("research_repo_tools.candidate_reuse.verify_candidate_release", side_effect=replace_reproduction):
+        with substitute("research_repo_tools.candidate_reuse.verify_candidate_release", replace_reproduction):
             verify_published_candidate(
                 config.load(owner / "pyproject.toml", root=checkout),
                 load_published_event_policy(owner / "event.toml"),
@@ -4455,7 +4612,7 @@ class TestCandidatePublication(AcquisitionCase):
             )
             assert (owner / crate).read_bytes() == b"another packaging run"
             (owner / crate).write_bytes(payloads[crate])
-            with patch("sys.stderr", new_callable=io.StringIO) as error:
+            with redirect_stderr(io.StringIO()) as error:
                 assert main(cmd) == 1
                 assert "reproduced Cargo archive changed during verification" in error.getvalue()
         (owner / crate).write_bytes(payloads[crate])
@@ -4495,68 +4652,69 @@ class TestCandidatePublication(AcquisitionCase):
         confirm = [*commands, "confirm-benchmark", "--repository", target.repository]
         caller = owner / "caller" / "working directory"
         caller.mkdir(parents=True)
+        draft = replace(release, draft=True, immutable=False, title=target.tag)
         with (
             chdir(caller),
-            patch.dict(os.environ, staged_env),
-            patch.object(observation, "return_value", replace(release, draft=True, immutable=False, title=target.tag)),
-            patch("research_repo_tools.release_staging._download", side_effect=download),
-            patch("research_repo_tools.staged_benchmark.api", side_effect=read),
-            patch(
-                "research_repo_tools.staged_benchmark._configuration", return_value={"benchmark-asset": archive, "benchmark-workflow": "release-benchmarks.yml"}
+            temporary_mapping(os.environ, staged_env),
+            attribute(observation, "action", returns(draft)),
+            substitute("research_repo_tools.release_staging._download", download),
+            substitute("research_repo_tools.staged_benchmark.api", read),
+            substitute(
+                "research_repo_tools.staged_benchmark._configuration", returns({"benchmark-asset": archive, "benchmark-workflow": "release-benchmarks.yml"})
             ),
-            patch("research_repo_tools.staged_benchmark._native_policy_bytes", return_value=policy_files[owner / "evidence.toml"]),
-            patch("research_repo_tools.staged_benchmark._checkout") as observed_source,
+            substitute("research_repo_tools.staged_benchmark._native_policy_bytes", returns(policy_files[owner / "evidence.toml"])),
+            substitute("research_repo_tools.staged_benchmark._checkout", Recorder()) as observed_source,
         ):
             assert main(receive) == 0
             assert main(verify) == 0
             assert main(verify) == 0
             # Replacing a live asset with identical bytes changes only its provider identity.
-            draft = observation.return_value
             name, identifier, size, digest = draft.assets[0]
             replacement = replace(
                 draft,
                 assets=((name, identifier + 1000, size, digest), *draft.assets[1:]),
                 asset_states=tuple((i + 1000 if i == identifier else i, state) for i, state in draft.asset_states),
             )
-            with patch("research_repo_tools.release_staging._download", side_effect=AssertionError("confirmation downloaded asset bytes")):
+            with substitute("research_repo_tools.release_staging._download", raises(AssertionError("confirmation downloaded asset bytes"))):
                 assert main(confirm) == 0
-                with patch("research_repo_tools.release_assets._release_by_id", return_value=replacement), redirect_stderr(io.StringIO()) as errors:
+                with substitute("research_repo_tools.release_assets._release_by_id", returns(replacement)), redirect_stderr(io.StringIO()) as errors:
                     assert main(confirm) == 1
                     assert "differ from the reviewed inventory" in errors.getvalue()
             assert self.log.read_bytes() == before
-            assert observed_source.call_args.args == (checkout, native.package, version, target.commit)
+            assert observed_source.calls[-1].args == (checkout, native.package, version, target.commit)
             output = owner / "fetch-step-output"
             with (
-                patch.dict(os.environ, GITHUB_RUN_ATTEMPT="2", GITHUB_OUTPUT=str(output)),
-                patch("research_repo_tools.registry_dispatch._benchmark_recovery", return_value=({"run_attempt": 2}, ["verified prior failure"])) as history,
+                temporary_mapping(os.environ, {"GITHUB_RUN_ATTEMPT": "2", "GITHUB_OUTPUT": str(output)}),
+                substitute("research_repo_tools.registry_dispatch._benchmark_recovery", Recorder()) as history,
             ):
                 inputs = json.loads(dispatch.read_bytes())["inputs"]
                 recovery_target = replace(target, expected_title=target.tag)
                 for command in (receive, verify, confirm):
                     with subtests.test(command=command[len(commands)]):
                         output.write_bytes(b"")
-                        history.reset_mock(side_effect=True)
+                        history.calls.clear()
+                        history.action = returns(({"run_attempt": 2}, ["verified prior failure"]))
                         assert main(command) == 0
-                        history.assert_called_once_with(recovery_target, "release-benchmarks.yml", 101, inputs)
-                        history.reset_mock()
-                        history.side_effect = ValueError("benchmark recovery differs from the retained authorization")
+                        assert history.calls == [expected_call(recovery_target, "release-benchmarks.yml", 101, inputs)]
+                        history.calls.clear()
+                        history.action = raises(ValueError("benchmark recovery differs from the retained authorization"))
                         with redirect_stderr(io.StringIO()) as error:
                             assert main(command) == 1
                         assert "benchmark recovery differs from the retained authorization" in error.getvalue()
-                        history.assert_called_once_with(recovery_target, "release-benchmarks.yml", 101, inputs)
+                        assert history.calls == [expected_call(recovery_target, "release-benchmarks.yml", 101, inputs)]
                         assert output.read_bytes() == b""
-                        history.side_effect = subprocess.TimeoutExpired("gh", 120)
+                        history.action = raises(subprocess.TimeoutExpired("gh", 120))
                         assert main(command) == 1
                         assert output.read_bytes() == (b"" if command == verify else b"transient_read=true\n")
-                history.reset_mock(side_effect=True)
-                history.return_value = ({"run_attempt": 2}, [])
+                history.calls.clear()
+                history.action = returns(({"run_attempt": 2}, []))
                 for command in (receive, verify, confirm):
                     with subtests.test(unapproved=command[len(commands)]), redirect_stderr(io.StringIO()) as error:
                         assert main(command) == 1
                         assert "recovery differs from the current benchmark dispatch attempt" in error.getvalue()
-                history.reset_mock()
+                history.calls.clear()
                 with (
-                    patch.dict(os.environ, GITHUB_WORKFLOW_REF=f"{target.repository}/.github/workflows/release-benchmarks.yml@refs/heads/main"),
+                    temporary_mapping(os.environ, {"GITHUB_WORKFLOW_REF": f"{target.repository}/.github/workflows/release-benchmarks.yml@refs/heads/main"}),
                     redirect_stderr(io.StringIO()) as error,
                 ):
                     assert main(confirm) == 1
@@ -4566,41 +4724,41 @@ class TestCandidatePublication(AcquisitionCase):
                     assert main(confirm) == 1
                     assert "staged batch differs from the trusted transfer" in error.getvalue()
                 stage_event()
-                history.assert_not_called()
+                assert not history.calls
             output.write_bytes(b"")
-            with patch.dict(os.environ, GITHUB_OUTPUT=str(output)):
-                with patch("research_repo_tools.release_assets._release_by_id", return_value=replacement):
+            with temporary_mapping(os.environ, {"GITHUB_OUTPUT": str(output)}):
+                with substitute("research_repo_tools.release_assets._release_by_id", returns(replacement)):
                     assert main(confirm) == 1
                     assert output.read_bytes() == b""
-                with patch("research_repo_tools.release_assets._release_by_id", side_effect=subprocess.TimeoutExpired("gh", 600)):
+                with substitute("research_repo_tools.release_assets._release_by_id", raises(subprocess.TimeoutExpired("gh", 600))):
                     assert main(confirm) == 1
                     assert output.read_bytes() == b"transient_read=true\n"
                 output.write_bytes(b"")
-                with patch("research_repo_tools.release_staging._download", side_effect=ValueError("changed content")):
+                with substitute("research_repo_tools.release_staging._download", raises(ValueError("changed content"))):
                     assert main(receive) == 1
                     assert output.read_bytes() == b""
-                with patch("research_repo_tools.release_staging._download", side_effect=subprocess.TimeoutExpired("gh", 600)):
+                with substitute("research_repo_tools.release_staging._download", raises(subprocess.TimeoutExpired("gh", 600))):
                     assert main(receive) == 1
                     assert output.read_bytes() == b"transient_read=true\n"
             malformed_dispatch = json.loads(dispatch.read_bytes())
             malformed_dispatch["inputs"]["transfer"] = staged
             dispatch.write_bytes(deterministic_json(malformed_dispatch))
-            with patch("sys.stderr", new_callable=io.StringIO) as error:
+            with redirect_stderr(io.StringIO()) as error:
                 assert main(receive) == 1
                 assert "expected the serialized original benchmark transfer" in error.getvalue()
             stage_event()
-            with patch.dict(os.environ, {"GITHUB_WORKFLOW_REF": f"{target.repository}/.github/workflows/other.yml@refs/tags/{target.tag}"}):
-                with patch("sys.stderr", new_callable=io.StringIO) as error:
+            with temporary_mapping(os.environ, {"GITHUB_WORKFLOW_REF": f"{target.repository}/.github/workflows/other.yml@refs/tags/{target.tag}"}):
+                with redirect_stderr(io.StringIO()) as error:
                     assert main(verify) == 1
                     assert "requires the configured workflow" in error.getvalue()
             extra = incoming / "unexpected.txt"
             extra.write_bytes(b"unreviewed")
-            with patch("sys.stderr", new_callable=io.StringIO) as error:
+            with redirect_stderr(io.StringIO()) as error:
                 assert main(verify) == 1
                 assert "requires the complete staged crate, archive, policy and acceptance" in error.getvalue()
             extra.unlink()
             for key, value in (("GITHUB_SHA", "0" * 40), ("GITHUB_REF", "refs/tags/v9.0.0")):
-                with subtests.test(changed=key), patch.dict(os.environ, {key: value}):
+                with subtests.test(changed=key), temporary_mapping(os.environ, {key: value}):
                     assert main(receive) == 1
                     assert main(verify) == 1
             staged["assets"][crate]["id"] += 500
@@ -4625,30 +4783,30 @@ class TestCandidatePublication(AcquisitionCase):
                 staged = original
         dispatch.write_bytes(frozen_event)
         with (
-            patch.dict(os.environ, env),
-            patch("research_repo_tools.registry_dispatch._policy", return_value=load_published_event_policy(owner / "event.toml")),
-            patch("research_repo_tools.release_workflow._released_workflow_policy", return_value=None),
-            patch("research_repo_tools.registry_dispatch._compare_crate", return_value=owner / crate),
-            patch("research_repo_tools.registry_dispatch._tools", return_value=tools),
-            patch("research_repo_tools.release_interfaces.load_evidence_policy", return_value=native),
+            temporary_mapping(os.environ, env),
+            substitute("research_repo_tools.registry_dispatch._policy", returns(load_published_event_policy(owner / "event.toml"))),
+            substitute("research_repo_tools.release_workflow._released_workflow_policy", returns(None)),
+            substitute("research_repo_tools.registry_dispatch._compare_crate", returns(owner / crate)),
+            substitute("research_repo_tools.registry_dispatch._tools", returns(tools)),
+            substitute("research_repo_tools.release_interfaces.load_evidence_policy", returns(native)),
         ):
             for race, diagnostic in (("rerun", "published event run differs"), ("prerelease", "stable"), ("unchanged", None)):
                 event.run["run_attempt"] = 1
-                observation.return_value = release
+                observation.action = returns(release)
 
                 def registry_lookup(registry, package, version):
                     if race == "rerun":
                         event.run["run_attempt"] = 2
                     elif race == "prerelease":
-                        observation.return_value = replace(release, prerelease=True)
+                        observation.action = returns(replace(release, prerelease=True))
                     return RegistryVersion(package=package, version=version, status=AbsentVersion(registry))
 
-                with subtests.test(race=race), patch("research_repo_tools.registry_dispatch.lookup_version", side_effect=registry_lookup) as lookup:
-                    with patch("sys.stderr", new_callable=io.StringIO) as error:
+                with subtests.test(race=race), substitute("research_repo_tools.registry_dispatch.lookup_version", Recorder(registry_lookup)) as lookup:
+                    with redirect_stderr(io.StringIO()) as error:
                         assert main(hosted) == int(diagnostic is not None), error.getvalue()
                         if diagnostic:
                             assert diagnostic in error.getvalue()
-                    lookup.assert_called_once()
+                    assert len(lookup.calls) == 1
         # A failed release event has no receipt ZIP. Recover from the release-specific
         # title in the original provider run and verify the same reviewed candidate.
         from research_repo_tools import registry_dispatch
@@ -4688,29 +4846,29 @@ class TestCandidatePublication(AcquisitionCase):
         )
         receipt_path = owner / "recovered-event.json"
         with (
-            patch.object(event, "artifacts", []),
-            patch.object(event, "jobs", [failed_job]),
-            patch.object(
+            attribute(event, "artifacts", []),
+            attribute(event, "jobs", [failed_job]),
+            attribute(
                 event,
                 "workflow_text",
                 b"on: {release: {types: [published]}}\nrun-name: Verify published release ${{ github.event.release.tag_name }} (release ${{ github.event.release.id }})\n",
             ),
-            patch("research_repo_tools.registry_dispatch._policy", return_value=recovery_policy),
-            patch("research_repo_tools.registry_dispatch.acquisition_directory", return_value=owner),
-            patch("research_repo_tools.registry_dispatch._compare_crate", return_value=owner / crate),
-            patch("research_repo_tools.registry_dispatch._tools", return_value=tools),
-            patch("research_repo_tools.registry_dispatch.api", side_effect=recovery_read),
-            patch("research_repo_tools.published_event.api", side_effect=recovery_read),
-            patch("research_repo_tools.release_interfaces.load_evidence_policy", return_value=native),
-            patch("research_repo_tools.release_workflow._released_workflow_policy", return_value=None),
-            patch.dict(os.environ, env),
+            substitute("research_repo_tools.registry_dispatch._policy", returns(recovery_policy)),
+            substitute("research_repo_tools.registry_dispatch.acquisition_directory", returns(owner)),
+            substitute("research_repo_tools.registry_dispatch._compare_crate", returns(owner / crate)),
+            substitute("research_repo_tools.registry_dispatch._tools", returns(tools)),
+            substitute("research_repo_tools.registry_dispatch.api", recovery_read),
+            substitute("research_repo_tools.published_event.api", recovery_read),
+            substitute("research_repo_tools.release_interfaces.load_evidence_policy", returns(native)),
+            substitute("research_repo_tools.release_workflow._released_workflow_policy", returns(None)),
+            temporary_mapping(os.environ, env),
         ):
-            observation.return_value = release
+            observation.action = returns(release)
 
             def recover():
                 registry_dispatch.recover_event(settings, target, owner, run=101, target_dir=owner)
 
-            with patch.dict(failed_job, conclusion="success"), pytest.raises(ValueError, match="expected completed/failure"):
+            with temporary_mapping(failed_job, {"conclusion": "success"}), pytest.raises(ValueError, match="expected completed/failure"):
                 recover()
             assert not receipt_path.exists()
             for change in (
@@ -4719,16 +4877,16 @@ class TestCandidatePublication(AcquisitionCase):
                 {"event": "workflow_dispatch"},
                 {"head_sha": "f" * 40},
             ):
-                with patch.dict(failed, change), pytest.raises(ValueError, match="published event run differs"):
+                with temporary_mapping(failed, change), pytest.raises(ValueError, match="published event run differs"):
                     recover()
                 assert not receipt_path.exists()
-            with patch.dict(failed_job["steps"][1], conclusion="failure"), pytest.raises(ValueError, match="required step"):
+            with temporary_mapping(failed_job["steps"][1], {"conclusion": "failure"}), pytest.raises(ValueError, match="required step"):
                 recover()
-            with patch.dict(failed_job["steps"][0], conclusion="success"), pytest.raises(ValueError, match="missing failed setup"):
+            with temporary_mapping(failed_job["steps"][0], {"conclusion": "success"}), pytest.raises(ValueError, match="missing failed setup"):
                 recover()
-            with patch.object(event, "artifacts", [event.artifact]), pytest.raises(ValueError, match="original receipt artifact conflicts"):
+            with attribute(event, "artifacts", [event.artifact]), pytest.raises(ValueError, match="original receipt artifact conflicts"):
                 recover()
-            with patch.object(event, "workflow_text", b"on: {release: {types: [published]}}\n"), pytest.raises(ValueError, match="run-name bound"):
+            with attribute(event, "workflow_text", b"on: {release: {types: [published]}}\n"), pytest.raises(ValueError, match="run-name bound"):
                 recover()
             assert not receipt_path.exists()
             native_record.write_bytes(b"{}")
@@ -4750,7 +4908,7 @@ class TestCandidatePublication(AcquisitionCase):
                     return digest, recheck
 
                 with (
-                    patch.object(registry_dispatch, "_check_candidate", side_effect=candidate_with_changing_handoff),
+                    attribute(registry_dispatch, "_check_candidate", candidate_with_changing_handoff),
                     pytest.raises(ValueError, match=diagnostic),
                 ):
                     recover()
@@ -4765,38 +4923,38 @@ class TestCandidatePublication(AcquisitionCase):
             reject_change_during_recheck(owner / crate, b"other crate", "reviewed evidence changed")
             reject_change_during_recheck(owner / "published-event.json", b"{}", "conflicts with the original published-event selection")
             retention_steps = [dict(step, conclusion=result) for step, result in zip(failed_job["steps"], ("success", "success", "failure"), strict=True)]
-            with patch.object(event, "jobs", [failed_job, failed_job]), pytest.raises(ValueError, match="ambiguous original published verification steps"):
+            with attribute(event, "jobs", [failed_job, failed_job]), pytest.raises(ValueError, match="ambiguous original published verification steps"):
                 recover()
             assert not receipt_path.exists()
             for steps, diagnostic in (
                 ([retention_steps[0], retention_steps[2], retention_steps[1]], "retention must follow"),
                 ([*retention_steps, dict(name="Other check", status="completed", conclusion="failure")], "only failed step"),
             ):
-                with subtests.test(diagnostic=diagnostic), patch.dict(failed_job, steps=steps), pytest.raises(ValueError, match=diagnostic):
+                with subtests.test(diagnostic=diagnostic), temporary_mapping(failed_job, {"steps": steps}), pytest.raises(ValueError, match=diagnostic):
                     recover()
                 assert not receipt_path.exists()
-            with patch.dict(failed_job, steps=retention_steps):
+            with temporary_mapping(failed_job, {"steps": retention_steps}):
                 for artifacts in ([], [event.artifact]):
-                    with subtests.test(stored=bool(artifacts)), patch.object(event, "artifacts", artifacts):
+                    with subtests.test(stored=bool(artifacts)), attribute(event, "artifacts", artifacts):
                         recover()
                         retained = receipt_path.read_bytes()
                         recover()
                         assert receipt_path.read_bytes() == retained
                         dispatch.write_bytes(deterministic_json({"inputs": {"tag": target.tag, "transfer": transfer.decode(), "proof": retained.decode()}}))
-                        with patch(
+                        with substitute(
                             "research_repo_tools.registry_dispatch.lookup_version",
-                            return_value=RegistryVersion(package=native.package, version=version, status=AbsentVersion("crates-io")),
+                            returns(RegistryVersion(package=native.package, version=version, status=AbsentVersion("crates-io"))),
                         ):
                             assert main(hosted) == 0
-                        with patch.object(event, "artifacts", [event.artifact, event.artifact]), pytest.raises(ValueError, match="conflicts"):
+                        with attribute(event, "artifacts", [event.artifact, event.artifact]), pytest.raises(ValueError, match="conflicts"):
                             recover()
                         assert receipt_path.read_bytes() == retained
                         receipt_path.unlink()
-                with patch.object(event, "artifacts", [{**event.artifact, "expired": True}]), pytest.raises(ValueError):
+                with attribute(event, "artifacts", [{**event.artifact, "expired": True}]), pytest.raises(ValueError):
                     recover()
                 assert not receipt_path.exists()
                 changed = {**event.artifact, "digest": "sha256:" + "f" * 64}
-                with patch.object(event, "artifacts", [changed]), pytest.raises(ValueError, match="original receipt changed"):
+                with attribute(event, "artifacts", [changed]), pytest.raises(ValueError, match="original receipt changed"):
                     recover()
                 assert not receipt_path.exists()
             recover()
@@ -4805,9 +4963,9 @@ class TestCandidatePublication(AcquisitionCase):
             (owner / "draft/target.json").write_bytes(serialize_release_target(target))
             (checkout / "Cargo.toml").write_bytes(f'[package]\nname="{native.package}"\nversion="{version}"\n'.encode())
             with (
-                patch("research_repo_tools.release_workflow._state", return_value=owner),
-                patch("research_repo_tools.release_workflow.run_git_command", return_value=subprocess.CompletedProcess([], 0, target.commit, "")),
-                patch("research_repo_tools.release_workflow.require_release_checkout"),
+                substitute("research_repo_tools.release_workflow._state", returns(owner)),
+                substitute("research_repo_tools.release_workflow.run_git_command", returns(subprocess.CompletedProcess([], 0, target.commit, ""))),
+                substitute("research_repo_tools.release_workflow.require_release_checkout", returns(None)),
             ):
                 assert (
                     main(
@@ -4834,26 +4992,26 @@ class TestCandidatePublication(AcquisitionCase):
             assert "artifact" not in recovered
             dispatch.unlink()
             with (
-                patch(
+                substitute(
                     "research_repo_tools.registry_dispatch.lookup_version",
-                    return_value=RegistryVersion(package=native.package, version=version, status=AbsentVersion("crates-io")),
+                    returns(RegistryVersion(package=native.package, version=version, status=AbsentVersion("crates-io"))),
                 ),
-                patch("research_repo_tools.registry_dispatch._history", return_value=[]) as history,
-                patch(
-                    "research_repo_tools.registry_dispatch.run_command_bytes", return_value=subprocess.CompletedProcess([], 0, b'{"workflow_run_id":333}')
+                substitute("research_repo_tools.registry_dispatch._history", Recorder(returns([]))) as history,
+                substitute(
+                    "research_repo_tools.registry_dispatch.run_command_bytes", Recorder(returns(subprocess.CompletedProcess([], 0, b'{"workflow_run_id":333}')))
                 ) as send,
             ):
                 registry_dispatch.upload(settings, target, owner)
                 inputs = json.loads(dispatch.read_bytes())["inputs"]
                 assert inputs["proof"].encode() == frozen
                 assert inputs["transfer"].encode() == transfer
-                history.return_value = [dict(id=333, run_attempt=1, status="in_progress", conclusion=None)]
+                history.action = returns([dict(id=333, run_attempt=1, status="in_progress", conclusion=None)])
                 with redirect_stdout(io.StringIO()) as out:
                     registry_dispatch.upload(settings, target, owner)
                 assert "Continue the existing registry deployment" in out.getvalue()
-                with patch.dict(failed_job, id=999), pytest.raises(ValueError, match="differs from the original provider records"):
+                with temporary_mapping(failed_job, {"id": 999}), pytest.raises(ValueError, match="differs from the original provider records"):
                     registry_dispatch.upload(settings, target, owner)
-                send.assert_called_once()
+                assert len(send.calls) == 1
             for supplied, expected in (
                 (recovered, None),
                 ({**recovered, "artifact": 201}, "registry dispatch proof fields"),
@@ -4863,11 +5021,11 @@ class TestCandidatePublication(AcquisitionCase):
             ):
                 dispatch.write_bytes(deterministic_json({"inputs": {"tag": target.tag, "transfer": transfer.decode(), "proof": json.dumps(supplied)}}))
                 with (
-                    patch(
+                    substitute(
                         "research_repo_tools.registry_dispatch.lookup_version",
-                        return_value=RegistryVersion(package=native.package, version=version, status=AbsentVersion("crates-io")),
+                        returns(RegistryVersion(package=native.package, version=version, status=AbsentVersion("crates-io"))),
                     ),
-                    patch("sys.stderr", new_callable=io.StringIO) as error,
+                    redirect_stderr(io.StringIO()) as error,
                 ):
                     assert main(hosted) == int(expected is not None), error.getvalue()
                     if expected:
@@ -4879,16 +5037,16 @@ class TestCandidatePublication(AcquisitionCase):
                 return RegistryVersion(package=package, version=version, status=AbsentVersion(registry))
 
             with (
-                patch("research_repo_tools.registry_dispatch.lookup_version", side_effect=change_attempt),
-                patch("sys.stderr", new_callable=io.StringIO) as error,
+                substitute("research_repo_tools.registry_dispatch.lookup_version", change_attempt),
+                redirect_stderr(io.StringIO()) as error,
             ):
                 assert main(hosted) == 1
                 assert "changed during recovery" in error.getvalue()
-            observation.return_value = replace(release, assets=assets[:-1])
+            observation.action = returns(replace(release, assets=assets[:-1]))
             with pytest.raises(ValueError, match="reviewed inventory"):
                 recover()
             assert receipt_path.read_bytes() == frozen
-        observation.return_value = release
+        observation.action = returns(release)
         for filename, bad, diagnostic in (
             ("proof.json", deterministic_json({**proof, "acquisition": "9" * 64}), "assertions differ from trusted Step 1 handoff"),
             ("proof.json", deterministic_json({**proof, "publication": "9" * 64}), "publication"),
@@ -4897,7 +5055,7 @@ class TestCandidatePublication(AcquisitionCase):
             (crate, b"changed reproduction", "Cargo archive is not a readable"),
         ):
             original = (owner / filename).read_bytes()
-            with subtests.test(filename=filename, diagnostic=diagnostic), patch("sys.stderr", new_callable=io.StringIO) as error:
+            with subtests.test(filename=filename, diagnostic=diagnostic), redirect_stderr(io.StringIO()) as error:
                 (owner / filename).write_bytes(bad)
                 assert main(cmd) == 1
                 assert diagnostic in error.getvalue()
@@ -4923,11 +5081,11 @@ class TestCandidatePublication(AcquisitionCase):
             )
             == accepted
         )
-        assert provider.call_args.args[0] == native
-        assert provider.call_args.kwargs["expected"] == deterministic_json(json.loads(accepted)["native"])
-        assert provider.call_args.kwargs["reproduced_archive"] == archive
-        assert provider.call_args.kwargs["reproduced_tools"] == tools
-        provider.side_effect = ValueError("Cargo reproduction bytes or tools differ from retained validation")
+        assert provider.calls[-1].args[0] == native
+        assert provider.calls[-1].kwargs["expected"] == deterministic_json(json.loads(accepted)["native"])
+        assert provider.calls[-1].kwargs["reproduced_archive"] == archive
+        assert provider.calls[-1].kwargs["reproduced_tools"] == tools
+        provider.action = raises(ValueError("Cargo reproduction bytes or tools differ from retained validation"))
         with pytest.raises(ValueError, match="Cargo reproduction"):
             verify_candidate_release(
                 self.root,
@@ -4957,14 +5115,14 @@ class TestCandidatePublication(AcquisitionCase):
         ):
             (self.root / name).write_bytes(data)
         before = self.log.read_bytes()
-        with patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("no acquisition or preflight")):
+        with substitute("research_repo_tools.common_measurement.run_command_live", raises(AssertionError("no acquisition or preflight"))):
             assert (
                 verify_candidate_release(
                     self.root, evidence, policy, native, lambda endpoint: {}, acquisition_sha256=acquisition_assertion_digest(policy), expected=accepted
                 )
                 == accepted
             )
-            assert provider.call_args.kwargs["expected"] == deterministic_json(receipt["native"])
+            assert provider.calls[-1].kwargs["expected"] == deterministic_json(receipt["native"])
             for _ in range(2):
                 publish_publication(plan_candidate_archive(self.root, "run.json", "evidence.json", "policy.json", "accepted.json", "release.tar.gz"))
                 retained = verify_candidate_archive(
@@ -4986,8 +5144,8 @@ class TestCandidatePublication(AcquisitionCase):
         with (
             tempfile.TemporaryDirectory(prefix="candidate caller ") as caller,
             chdir(caller),
-            patch("research_repo_tools.release_interfaces.require_release_checkout"),
-            patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("Step 2 must not gate or measure")),
+            substitute("research_repo_tools.release_interfaces.require_release_checkout", returns(None)),
+            substitute("research_repo_tools.common_measurement.run_command_live", raises(AssertionError("Step 2 must not gate or measure"))),
         ):
             assert main([*args, "--output", "step-two.json"]) == 0
             assert (self.root / "step-two.json").read_bytes() == accepted
@@ -5001,8 +5159,8 @@ class TestCandidatePublication(AcquisitionCase):
             configuration = self.root / "native.toml"
             configuration.write_bytes(b'package-kind="python"\n' + configuration.read_bytes().replace(b'package="fixture"', b'package="python-fixture"'))
             assert main([*args, "--output", "python-step-two.json"]) == 0
-            assert provider.call_args.args[0].package_kind == "python"
-            assert provider.call_args.args[0].package == "python-fixture"
+            assert provider.calls[-1].args[0].package_kind == "python"
+            assert provider.calls[-1].args[0].package == "python-fixture"
             assert list(Path(caller).iterdir()) == []
         assert before == self.log.read_bytes()
 
@@ -5035,8 +5193,8 @@ class TestCandidatePublication(AcquisitionCase):
             changed = {**mapping, "final": files}
             try:
                 with (
-                    patch("research_repo_tools.source_exports._git", side_effect=git_model(changed)),
-                    patch("research_repo_tools.source_exports.select_files", return_value=tuple(sorted(files))),
+                    substitute("research_repo_tools.source_exports._git", git_model(changed)),
+                    substitute("research_repo_tools.source_exports.select_files", returns(tuple(sorted(files)))),
                     subtests.test(name=name, data=data),
                     pytest.raises(
                         ValueError,
@@ -5067,7 +5225,7 @@ class TestCandidatePublication(AcquisitionCase):
                 verify_candidate_release(
                     self.root, evidence, changed, native, lambda endpoint: {}, acquisition_sha256=acquisition_assertion_digest(policy), expected=accepted
                 )
-        provider.return_value = deterministic_json({"artifact": {"id": 124}, "commit": "c" * 40})
+        provider.action = returns(deterministic_json({"artifact": {"id": 124}, "commit": "c" * 40}))
         with pytest.raises(ValueError, match="approved"):
             verify_candidate_release(
                 self.root, evidence, policy, native, lambda endpoint: {}, acquisition_sha256=acquisition_assertion_digest(policy), expected=accepted
@@ -5112,7 +5270,7 @@ class TestProgress:
                 return super().wait(timeout)
 
         reporter = ProgressReporter(mode="none", cadence=sys.float_info.max, observer=events.append)
-        with patch("research_repo_tools.performance_progress.Event", ObservedStop), reporter.stage("preparation"):
+        with substitute("research_repo_tools.performance_progress.Event", ObservedStop), reporter.stage("preparation"):
             assert waiting.wait(5)
         assert [event["event"] for event in events] == ["started", "finished"]
 
@@ -5155,13 +5313,24 @@ class TestProgress:
                 root.mkdir()
                 for index in range(count):
                     (root / f"{index:03}.bin").write_bytes(b"\x00\xff\r\n")
-                with patch("unicodedata.normalize", wraps=normalize) as observed:
+                with substitute("unicodedata.normalize", Recorder(normalize)) as observed:
                     result = capture_failed_output(root)
                 assert result["status"] == "retained"
                 assert len(result["files"]) == count
-                work.append(observed.call_count)
+                work.append(len(observed.calls))
         assert work[0] > 0
         assert work[1] <= 3 * work[0], "doubling files must not revalidate every previous name"
+
+    def test_failed_output_distinguishes_missing_and_inaccessible_directory(self, tmp_path, monkeypatch):
+        directory = tmp_path / "out"
+        assert capture_failed_output(directory)["status"] == "absent"
+        directory.mkdir()
+        (directory / "trial").write_bytes(b"sample")
+        deny_stat_once(monkeypatch, directory)
+        result = capture_failed_output(directory)
+        assert result["status"] == "unavailable" and result["files"] == {}
+        assert "PermissionError" in result["reason"]
+        assert capture_failed_output(directory)["status"] == "retained"
 
     def test_failed_output_retains_prefix_on_portable_aliases_or_read_failure(self, subtests):
         for first, later in (("A.bin", "a.bin"), ("e\u0301.bin", "\u00e9.bin"), ("Data/a.bin", "data/b.bin")):
@@ -5173,7 +5342,7 @@ class TestProgress:
                 # Model the stored names directly: native filesystems may
                 # normalize Unicode or refuse distinct case aliases.
                 entries = [(path.parent, [], [path.name]), ((root / later).parent, [], [(root / later).name])]
-                with patch.object(Path, "walk", return_value=iter(entries)):
+                with attribute(Path, "walk", returns(iter(entries))):
                     result = capture_failed_output(root)
                 assert result["status"] == "unavailable"
                 assert result["files"] == {first: base64.b64encode(b"\x00\xff\r\n").decode("ascii")}
@@ -5189,7 +5358,7 @@ class TestProgress:
                     raise OSError("modeled read failure")
                 return original_open(path, *args, **kwargs)
 
-            with patch.object(Path, "open", fail_open):
+            with attribute(Path, "open", fail_open):
                 result = capture_failed_output(root)
             assert result["status"] == "unavailable"
             assert result["files"] == {"a.bin": base64.b64encode(b"\x00\xff\r\n").decode("ascii")}
@@ -5239,7 +5408,7 @@ class TestProgress:
             raise KeyboardInterrupt
 
         try:
-            with patch("research_repo_tools.performance_progress.Event", return_value=stopped), patch.object(Thread, "start", interrupt):
+            with substitute("research_repo_tools.performance_progress.Event", returns(stopped)), attribute(Thread, "start", interrupt):
                 with pytest.raises(KeyboardInterrupt), reporter.stage("acquisition"):
                     pytest.fail("acquisition started after interruption")
             assert not workers[0].is_alive()
@@ -5264,7 +5433,7 @@ class TestProgress:
             reporter = ProgressReporter(mode="none", cadence=1, observer=observer)
             with (
                 subtests.test(original=original),
-                patch("threading.excepthook") as uncaught,
+                substitute("threading.excepthook", Recorder()) as uncaught,
                 pytest.raises(OSError if original is None else BaseExceptionGroup) as caught,
             ):
                 with reporter.stage("acquisition"):
@@ -5276,7 +5445,7 @@ class TestProgress:
             else:
                 assert isinstance(caught.value, BaseExceptionGroup)
                 assert caught.value.exceptions == (original, reporting)
-            uncaught.assert_not_called()
+            assert not uncaught.calls
             assert events[-1] == ("interrupted" if isinstance(original, KeyboardInterrupt) else "failed")
             assert "finished" not in events
 
@@ -5295,7 +5464,7 @@ class TestProgress:
                     return rmdir(path)
 
                 with (
-                    patch.object(Path, "rmdir", fail_cleanup),
+                    attribute(Path, "rmdir", fail_cleanup),
                     pytest.raises(OSError if original is None else BaseExceptionGroup) as caught,
                 ):
                     with open_checkpoint(root, {"fixture": "one"}, ("shared",), resume=False) as journal:
@@ -5436,9 +5605,27 @@ class TestProgress:
                 with pytest.raises(ValueError, match="writer"):
                     with open_checkpoint(root, {"fixture": "one"}, ("shared",), resume=True):
                         pytest.fail("concurrent owner accepted")
-                with patch("research_repo_tools.files._replace_path", side_effect=OSError("interrupted commit")), pytest.raises(OSError):
+                with (
+                    attribute(os, "rename" if os.name == "nt" else "link", raises(OSError("interrupted commit"))),
+                    pytest.raises(OSError, match="interrupted commit"),
+                ):
                     journal.accept("shared", {"fixture": True})
                 assert journal.read() == {}
+
+    def test_accepted_checkpoint_unit_survives_failed_lookup_and_repeated_accept(self, tmp_path, monkeypatch):
+        root = tmp_path.resolve() / "chk"
+        with open_checkpoint(root, {}, ("first",), resume=False) as journal:
+            journal.accept("first", {"x": 1})
+            path = root / "unit-first.json"
+            original = path.read_bytes()
+            deny_stat_once(monkeypatch, path)
+            with pytest.raises(PermissionError, match="metadata unavailable"):
+                journal.accept("first", {"x": 2})
+            with pytest.raises(ValueError, match="immutable") as caught:
+                journal.accept("first", {"x": 2})
+            assert isinstance(caught.value.__cause__, FileExistsError)
+            assert path.read_bytes() == original
+            assert journal.read() == {"first": {"x": 1}}
 
     def test_checkpoint_initialization_failure_allows_a_fresh_retry(self, tmp_path) -> None:
         root = tmp_path.resolve() / "checkpoint"
@@ -5448,7 +5635,7 @@ class TestProgress:
                 raise OSError("cannot publish event journal")
             source.replace(destination)
 
-        with patch("research_repo_tools.files._replace_path", fail_event_journal), pytest.raises(OSError, match="cannot publish event journal"):
+        with substitute("research_repo_tools.files._replace_path", fail_event_journal), pytest.raises(OSError, match="cannot publish event journal"):
             with open_checkpoint(root, {}, ("shared",), resume=False, events=True):
                 pytest.fail("checkpoint opened without its event journal")
         assert not root.exists()
@@ -5459,7 +5646,7 @@ class TestProgress:
         root = tmp_path.resolve() / "checkpoint"
         with open_checkpoint(root, {}, ("shared",), resume=False, events=True) as journal:
             journal.append_event({"trial": 1})
-            with patch.object(os, "fsync", side_effect=OSError("disk sync failed")), pytest.raises(OSError, match="disk sync failed"):
+            with attribute(os, "fsync", raises(OSError("disk sync failed"))), pytest.raises(OSError, match="disk sync failed"):
                 journal.append_event({"trial": 2})
             journal.append_event({"trial": 3})
         with open_checkpoint(root, {}, ("shared",), resume=True, events=True) as journal:

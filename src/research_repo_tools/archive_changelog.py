@@ -19,7 +19,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from research_repo_tools._diagnostics import CommandParser, workflow_diagnostic
-from research_repo_tools.files import _write_text_atomic, _write_texts_transactionally
+from research_repo_tools.files import _markdown_files, _write_texts_transactionally
 from research_repo_tools.markdown import checked_references, heading_documents, reference_blocks, referenced_labels, relocate_links
 from research_repo_tools.postprocess_changelog import (
     _changelog_prose,
@@ -377,43 +377,11 @@ def _render_archive(
     return postprocess_text(text, keep_heading_targets=keep_heading_targets)
 
 
-def write_archive(
-    archive_dir: Path,
-    minor: str,
-    blocks: list[tuple[str, str]],
-    link_defs: dict[str, str] | None = None,
-) -> Path:
-    """Write an archive file for a single minor series.
-
-    Parameters:
-        archive_dir: Directory for archive files.
-        minor: The ``X.Y`` minor key.
-        blocks: Version blocks belonging to this minor, newest first, using
-            the ``(semver_label, full_heading_block)`` shape returned by
-            ``parse_changelog``. The archive writer preserves each provided
-            block verbatim after the generated archive title.
-        link_defs: Optional mapping of lowercase labels to reference-style
-            link definition lines.  Only definitions matching versions in
-            *blocks* are included.
-
-    Returns:
-        The path of the written archive file.
-    """
-    archive_dir.mkdir(parents=True, exist_ok=True)
-    path = archive_dir / f"{minor}.md"
-
-    _write_text_atomic(path, _render_archive(minor, blocks, link_defs))
-    return path
-
-
-def _existing_archive_updates(archive_dir: Path, excluded: set[Path] | None = None) -> list[tuple[Path, str]]:
+def _existing_archive_updates(archives: list[Path], excluded: set[Path] | None = None) -> list[tuple[Path, str]]:
     """Return required postprocessing updates for existing archives."""
-    if not archive_dir.is_dir():
-        return []
-
     excluded = excluded or set()
     updates: list[tuple[Path, str]] = []
-    for path in sorted(archive_dir.glob("*.md")):
+    for path in archives:
         if path in excluded:
             continue
         text = path.read_text(encoding="utf-8")
@@ -595,8 +563,9 @@ def plan_archives(
 
     parsed = parse_changelog(text)
 
+    existing = [] if rebuild else _markdown_files(archive_dir)
     if not parsed.version_blocks:
-        return [] if rebuild else _existing_archive_updates(archive_dir)
+        return _existing_archive_updates(existing)
 
     groups = group_by_minor(parsed.version_blocks)
     minor_keys = list(groups.keys())
@@ -614,7 +583,7 @@ def plan_archives(
     active_minor = minor_keys[0]
 
     # Render every minor except the active one before publishing any output.
-    archived_minors = [] if rebuild else [path.stem for path in archive_dir.glob("*.md") if MINOR_ARCHIVE.fullmatch(path.name)]
+    archived_minors = [path.stem for path in existing if MINOR_ARCHIVE.fullmatch(path.name)]
     planned_writes: list[tuple[Path, str]] = []
     relocation = _archive_dir_link_prefix(changelog_path.parent, archive_dir, warn_outside=False)
 
@@ -652,7 +621,7 @@ def plan_archives(
         archived_minors.append(minor)
 
     if not archived_minors:
-        return [] if rebuild else _existing_archive_updates(archive_dir)
+        return _existing_archive_updates(existing)
 
     archive_dir_rel = _archive_dir_link_prefix(archive_dir, changelog_path.parent)
 
@@ -668,8 +637,7 @@ def plan_archives(
 
     planned_writes.append((changelog_path, root_text))
     planned_targets = {path for path, _text in planned_writes}
-    if not rebuild:
-        planned_writes.extend(_existing_archive_updates(archive_dir, planned_targets))
+    planned_writes.extend(_existing_archive_updates(existing, planned_targets))
     return planned_writes
 
 

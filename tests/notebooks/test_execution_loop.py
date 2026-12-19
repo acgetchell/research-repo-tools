@@ -5,13 +5,13 @@ import threading
 import warnings
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
-from unittest.mock import Mock
 
 import nbformat
 import pytest
 import zmq
 
 from research_repo_tools import notebooks
+from tests.doubles import Recorder, raises
 
 
 @pytest.mark.parametrize(
@@ -130,7 +130,7 @@ def test_caller_warning_policy_reaches_execution_worker(tmp_path, monkeypatch):
 
 
 def test_failed_submission_does_not_create_a_loop(tmp_path, monkeypatch):
-    runner = Mock(side_effect=AssertionError("rejected submission created an event-loop runner"))
+    runner = Recorder(raises(AssertionError("rejected submission created an event-loop runner")))
 
     def rejected(*args, **kwargs):
         raise RuntimeError("worker submission rejected")
@@ -139,5 +139,5 @@ def test_failed_submission_does_not_create_a_loop(tmp_path, monkeypatch):
     monkeypatch.setattr(ThreadPoolExecutor, "submit", rejected)
     with pytest.raises(RuntimeError, match="worker submission rejected"):
         notebooks._execute(nbformat.v4.new_notebook(), cwd=tmp_path, timeout=1, env={}, progress=[])
-    runner.assert_not_called()
+    assert not runner.calls
     assert not any(thread.name.startswith("notebook-execution") for thread in threading.enumerate())

@@ -177,6 +177,8 @@ def _require_merged_release(root: Path, tag: str, commit: str) -> None:
             case {"base": {"ref": "main", "repo": {"full_name": base}}, "head": {"ref": head, "repo": {"full_name": source}}}:
                 if base == source == REPOSITORY and head in (f"release/{tag}", f"fix/recover-{tag}"):
                     matches += 1
+            case _:
+                continue
     if matches != 1:
         raise ValueError(f"expected one merged release or recovery PR into main for remote release tag {tag} at {commit}")
 
@@ -292,15 +294,15 @@ def _workflow(root: Path, args: argparse.Namespace) -> None:
 
 def main() -> int:
     """Run one maintainer handoff and print its comment URL or target path."""
+    from research_repo_tools.release_workflow import add_commands
+
     parser = CommandParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("draft").add_argument("tag")
-    from research_repo_tools.release_workflow import add_commands
-
-    add_commands(commands)
     commands.add_parser("evidence").add_argument("issue", nargs="?")
     cli._publish_arguments(commands.add_parser("publish", allow_abbrev=False))
     commands.add_parser("target-path").add_argument("tag")
+    add_commands(commands)
     args = parser.parse_args()
     root = Path(os.environ.get("RRT_RELEASE_CHECKOUT", ".")).resolve()
     try:

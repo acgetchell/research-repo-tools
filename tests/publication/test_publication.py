@@ -2,7 +2,6 @@
 
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 
@@ -19,6 +18,7 @@ from research_repo_tools.publication import (
     replace_section,
 )
 from research_repo_tools.publication_config import load_publication
+from tests.doubles import Recorder, attribute, expected_call, substitute
 from tests.fixtures.publication import DOCUMENT, LAYOUT, MARKERS, comparison, make_fixture
 
 
@@ -112,7 +112,7 @@ def test_late_failure_rolls_back_document_and_figure(tmp_path: Path, second_exis
             raise OSError("injected figure failure")
         original_replace(source, destination)
 
-    with patch.object(files, "_replace_path", side_effect=fail_svg), pytest.raises(OSError, match="injected figure failure"):
+    with attribute(files, "_replace_path", fail_svg), pytest.raises(OSError, match="injected figure failure"):
         publish_publication(plan)
     assert (tmp_path / "README.md").read_bytes() == DOCUMENT
     if second_exists:
@@ -283,7 +283,7 @@ def test_recovery_files_are_reported_if_rollback_also_fails(tmp_path: Path) -> N
             raise OSError("injected replacement failure")
         original_replace(source, destination)
 
-    with patch.object(files, "_replace_path", side_effect=fail), pytest.raises(ExceptionGroup) as caught:
+    with attribute(files, "_replace_path", fail), pytest.raises(ExceptionGroup) as caught:
         publish_publication(plan)
     recovery = caught.value.exceptions[1]
     assert isinstance(recovery, files.RecoveryError)
@@ -300,9 +300,9 @@ def test_svg_rejects_xml_noncharacters() -> None:
 def test_tagged_source_expectations_are_separate_from_asset_checks(tmp_path: Path) -> None:
     config = make_fixture(tmp_path).replace('release = "v1.1.0"', 'release = "v1.1.0"\nverify-tag = true')
     (tmp_path / "publication.toml").write_text(config, encoding="utf-8", newline="\n")
-    with patch("research_repo_tools.publication.verify_tagged_files") as verify:
+    with substitute("research_repo_tools.publication.verify_tagged_files", Recorder()) as verify:
         plan = load_publication(tmp_path, "publication.toml")
-    verify.assert_called_once_with(tmp_path.resolve(), "v1.1.0", {}, revision="b" * 40)
+    assert verify.calls == [expected_call(tmp_path.resolve(), "v1.1.0", {}, revision="b" * 40)]
     assert plan.git_checks == (GitCheck("v1.1.0", revision="b" * 40),)
 
 

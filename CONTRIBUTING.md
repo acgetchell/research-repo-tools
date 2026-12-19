@@ -67,7 +67,7 @@ including changelog and release recipes.
 | `just check-dist` | Check isolated installations of existing build artifacts |
 | `just check-dist-changelog` | Test real changelog CLI generation from existing wheel and sdist installations |
 | `just check-setup` | Exercise real setup on disposable GitHub-hosted runners only |
-| `just ci` | Run checks, tests, builds, and installation checks for final review |
+| `just ci` | Run checks, tests, builds, and installation checks before a PR push |
 | `just clean [ARGS...]` | Preview obsolete tool installs and retained coverage; pass `--apply` to remove them |
 | `just clean-coverage [--dry-run \| --apply]` | Preview/remove retained coverage shards and runs; preserve current reports |
 | `just coverage [PYTEST_ARGS...]` | Run tests with branch and subprocess coverage and write `coverage/cobertura.xml` |
@@ -127,9 +127,9 @@ When reviewing GitHub Actions pin updates, reconcile the distributed
 with the maintained workflows. `just workflow-check` checks both template workflows.
 Root and consumer `just release-check TAG` use the same final metadata/notes contract.
 
-Use `just check` while iterating, with targeted regressions when
-a behavioral change needs verification. Run `just ci` once the
-work is ready for final review.
+Run focused regressions during development and `just check` before review.
+Reserve `just security` and `just ci` for the stable changes before each PR
+push or an explicit request.
 When pytest fails during `just coverage` or `just ci`, the coverage runner retains
 its raw data and a JUnit failure report at `coverage/failed-*/pytest.xml`, then
 prints the retained directory after the coverage summary. The command still
@@ -472,8 +472,8 @@ checkout tests and the isolated consumers before changing package checks.
 
 Python's [startup flags](https://docs.python.org/3.15/using/cmdline.html#cmdoption-I)
 and Just's [Windows path rules](https://just.systems/man/en/paths-on-windows.html)
-define these behaviors. Use `just check` while iterating and `just ci` for final
-local validation. Inspect all required native package jobs for the current
+define these behaviors. Use `just check` before review and `just ci` before
+a PR push. Inspect all required native package jobs for the current
 commit, including their distribution installations and setup checks, before
 reporting merge readiness. Keep validation results in review notes or CI logs;
 this guide records current practices rather than a history of failures.

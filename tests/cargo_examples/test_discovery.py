@@ -5,12 +5,12 @@ import json
 import subprocess
 from pathlib import Path
 from typing import Any
-from unittest.mock import Mock
 
 import pytest
 
 from research_repo_tools import cargo_examples
 from research_repo_tools.cargo_examples import discover_examples, run_examples
+from tests.doubles import Recorder, expected_call, returns, scripted
 
 
 @pytest.fixture
@@ -49,11 +49,11 @@ def response(value: object) -> subprocess.CompletedProcess[str]:
 )
 def test_malformed_metadata_fails_closed(tmp_path, metadata, monkeypatch, field, value, diagnostic):
     metadata[field] = value
-    runner = Mock(return_value=response(metadata))
+    runner = Recorder(returns(response(metadata)))
     monkeypatch.setattr(cargo_examples, "run_command", runner)
     with pytest.raises(ValueError, match=diagnostic):
         discover_examples(tmp_path)
-    runner.assert_called_once_with("cargo", ["metadata", "--locked", "--no-deps", "--format-version=1"], cwd=tmp_path, timeout=300)
+    assert runner.calls == [expected_call("cargo", ["metadata", "--locked", "--no-deps", "--format-version=1"], cwd=tmp_path, timeout=300)]
 
 
 @pytest.mark.parametrize(
@@ -67,7 +67,7 @@ def test_malformed_metadata_fails_closed(tmp_path, metadata, monkeypatch, field,
     ],
 )
 def test_invalid_json_never_becomes_empty_success(tmp_path, monkeypatch, stdout, diagnostic):
-    monkeypatch.setattr(cargo_examples, "run_command", Mock(return_value=subprocess.CompletedProcess(["cargo"], 0, stdout, "")))
+    monkeypatch.setattr(cargo_examples, "run_command", Recorder(returns(subprocess.CompletedProcess(["cargo"], 0, stdout, ""))))
     with pytest.raises(ValueError, match=diagnostic):
         discover_examples(tmp_path)
 
@@ -88,7 +88,7 @@ def test_invalid_json_never_becomes_empty_success(tmp_path, monkeypatch, stdout,
 )
 def test_malformed_example_fails_closed(tmp_path, metadata, monkeypatch, field, value, diagnostic):
     metadata["packages"][0]["targets"][0][field] = value
-    monkeypatch.setattr(cargo_examples, "run_command", Mock(return_value=response(metadata)))
+    monkeypatch.setattr(cargo_examples, "run_command", Recorder(returns(response(metadata))))
     with pytest.raises(ValueError, match=diagnostic):
         discover_examples(tmp_path)
 
@@ -97,7 +97,7 @@ def test_empty_duplicate_and_library_only_discovery_are_rejected(tmp_path, metad
     targets = metadata["packages"][0]["targets"]
     for inventory in ([], [targets[0], targets[0]], [targets[2]]):
         metadata["packages"][0]["targets"] = inventory
-        monkeypatch.setattr(cargo_examples, "run_command", Mock(return_value=response(metadata)))
+        monkeypatch.setattr(cargo_examples, "run_command", Recorder(returns(response(metadata))))
         with pytest.raises(ValueError, match="nonempty, unique"):
             discover_examples(tmp_path)
 
@@ -107,7 +107,7 @@ def test_workspace_selection_is_explicit_and_deterministic(tmp_path, metadata, m
     second.update(id="second-id", name="second")
     metadata["packages"].append(second)
     metadata["workspace_members"].append("second-id")
-    monkeypatch.setattr(cargo_examples, "run_command", Mock(return_value=response(metadata)))
+    monkeypatch.setattr(cargo_examples, "run_command", Recorder(returns(response(metadata))))
     with pytest.raises(ValueError, match="select exactly one"):
         discover_examples(tmp_path)
     result = discover_examples(tmp_path, package="second")
@@ -141,11 +141,11 @@ def test_workspace_selection_is_explicit_and_deterministic(tmp_path, metadata, m
 )
 def test_invalid_policy_fails_before_any_command(tmp_path, monkeypatch, configuration, diagnostic):
     (tmp_path / "examples.toml").write_text(configuration, encoding="utf-8", newline="\n")
-    runner = Mock()
+    runner = Recorder()
     monkeypatch.setattr(cargo_examples, "run_command", runner)
     with pytest.raises(ValueError, match=diagnostic):
         run_examples(tmp_path, "examples.toml")
-    runner.assert_not_called()
+    assert not runner.calls
 
 
 @pytest.mark.parametrize(
@@ -159,18 +159,18 @@ def test_invalid_policy_fails_before_any_command(tmp_path, monkeypatch, configur
 )
 def test_unknown_or_empty_selection_fails_before_build(tmp_path, metadata, monkeypatch, selection, diagnostic):
     (tmp_path / "examples.toml").write_text("schema=1\n" + selection, encoding="utf-8", newline="\n")
-    runner = Mock(return_value=response(metadata))
+    runner = Recorder(returns(response(metadata)))
     monkeypatch.setattr(cargo_examples, "run_command", runner)
     with pytest.raises(ValueError, match=diagnostic):
         run_examples(tmp_path, "examples.toml")
-    runner.assert_called_once()
+    assert len(runner.calls) == 1
 
 
 @pytest.mark.parametrize("failure", [subprocess.CalledProcessError(17, ["cargo"], b"partial", b"error"), subprocess.TimeoutExpired(["cargo"], 1)])
 def test_discovery_and_build_errors_are_preserved(tmp_path, metadata, monkeypatch, failure):
     (tmp_path / "examples.toml").write_text("schema=1", encoding="utf-8", newline="\n")
     for replies in ([failure], [response(metadata), failure]):
-        monkeypatch.setattr(cargo_examples, "run_command", Mock(side_effect=replies))
+        monkeypatch.setattr(cargo_examples, "run_command", Recorder(scripted(replies)))
         with pytest.raises(type(failure)) as raised:
             run_examples(tmp_path, "examples.toml")
         assert raised.value is failure
@@ -208,12 +208,12 @@ def test_missing_or_malformed_build_artifacts_never_run(tmp_path, metadata, monk
         stdout = "not-json"
     if mode == "duplicate":
         stdout += "\n" + stdout
-    monkeypatch.setattr(cargo_examples, "run_command", Mock(side_effect=[response(metadata), subprocess.CompletedProcess(["cargo"], 0, stdout, "")]))
-    execute = Mock()
+    monkeypatch.setattr(cargo_examples, "run_command", Recorder(scripted([response(metadata), subprocess.CompletedProcess(["cargo"], 0, stdout, "")])))
+    execute = Recorder()
     monkeypatch.setattr(cargo_examples, "run_command_live", execute)
     with pytest.raises(ValueError, match=diagnostic):
         run_examples(tmp_path, "examples.toml")
-    execute.assert_not_called()
+    assert not execute.calls
 
 
 @pytest.mark.parametrize("separator", ["\u0085", "\u2028", "\u2029"])
@@ -228,9 +228,9 @@ def test_unicode_separators_inside_cargo_json_are_not_record_boundaries(tmp_path
     }
     stdout = json.dumps(artifact, ensure_ascii=False) + '\n{"reason":"build-finished","success":true}\n'
     assert separator in stdout and stdout.count("\n") == 2
-    monkeypatch.setattr(cargo_examples, "run_command", Mock(side_effect=[response(metadata), subprocess.CompletedProcess(["cargo"], 0, stdout, "")]))
-    execute = Mock()
+    monkeypatch.setattr(cargo_examples, "run_command", Recorder(scripted([response(metadata), subprocess.CompletedProcess(["cargo"], 0, stdout, "")])))
+    execute = Recorder()
     monkeypatch.setattr(cargo_examples, "run_command_live", execute)
     run_examples(tmp_path, "examples.toml")
-    assert execute.call_args.args[0] == executable
-    execute.assert_called_once()
+    assert execute.calls[-1].args[0] == executable
+    assert len(execute.calls) == 1

@@ -12,15 +12,17 @@ import sys
 import tempfile
 import tomllib
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import patch
 
 import pytest
 
 from research_repo_tools.cli import entrypoint, main
 from research_repo_tools.config import load
 from research_repo_tools.toml_source import string_literal
+from tests.doubles import Recorder, attribute, raises, returns, substitute, temporary_mapping
 from tests.fixture_environment import git_environment
+from tests.fixtures import deny_scan, snapshot
 
 ASSETS = ("performance", "assets", "--repository", "owner/repo", "--asset-template", "{tag}")
 MEASURE = ("performance", "measure", "policy.toml")
@@ -32,6 +34,18 @@ def template(name: str) -> str:
     with contextlib.redirect_stdout(output):
         assert main(["templates", name]) == 0
     return output.getvalue()
+
+
+def assert_usage_error(arguments, capsys, message):
+    """Check the parser diagnostic and prove the rejected command never ran."""
+    with substitute("research_repo_tools.cli.run", Recorder()) as dispatch, pytest.raises(SystemExit) as raised:
+        main(arguments)
+    assert raised.value.code == 2
+    streams = capsys.readouterr()
+    assert streams.out == ""
+    assert "usage:" in streams.err
+    assert message in streams.err
+    assert not dispatch.calls
 
 
 class TestCommandStreams:
@@ -66,6 +80,12 @@ class TestCommandStreams:
         ("field", "arguments"),
         [
             ("--root", ["--root", "", "templates", "justfile"]),
+            *(("paths", ["actions", action, "--policy", "policy", "ci.yml", ""]) for action in ("allowlist", "check", "update")),
+            ("baseline", ["performance", "compare", "", "current"]),
+            ("current", ["performance", "compare", "baseline", ""]),
+            ("--cwd", ["notebooks", "execute", "a.ipynb", "--cwd", ""]),
+            ("--output-dir", ["notebooks", "execute", "a.ipynb", "--output-dir", ""]),
+            ("--report", ["coverage", "report", "--report", ""]),
             ("--output", ["templates", "justfile", "--output", ""]),
             ("--uv-executable", ["deps", "check-uv", "--uv-executable", ""]),
             ("tag", ["release", "check", ""]),
@@ -79,13 +99,38 @@ class TestCommandStreams:
         ],
     )
     def test_explicit_empty_selectors_fail_before_dispatch(self, tmp_path, field, arguments, capsys):
-        with patch("research_repo_tools.cli.run") as dispatch, pytest.raises(SystemExit) as raised:
-            main(["--root", str(tmp_path), *arguments])
-        assert raised.value.code == 2
+        assert_usage_error(["--root", str(tmp_path), *arguments], capsys, f"argument {field}: expected a nonempty value")
+
+    @pytest.mark.parametrize("command", ["actions", "changelog", "command-time"])
+    def test_incomplete_directory_inventories_fail_before_success_or_publication(self, command, tmp_path, capsys):
+        root = tmp_path.resolve()
+        blocked = root / ("docs/archives/changelog" if command == "changelog" else "inputs/nested")
+        blocked.mkdir(parents=True)
+        if command == "actions":
+            (root / "policy.toml").write_bytes(b'[actions]\n[consistency]\nactions=["example/action"]\n')
+            for directory, pin in ((blocked.parent, "a"), (blocked, "b")):
+                (directory / "ci.yml").write_bytes(f"jobs:\n  test:\n    steps:\n      - uses: example/action@{pin * 40} # v1.0.0\n".encode())
+            args = ["actions", "check", "--policy", "policy.toml", "inputs"]
+        elif command == "changelog":
+            (root / "CHANGELOG.md").write_bytes(b"# Changelog\n\n## [Unreleased]\n\n- Change.\n")
+            (blocked / "1.0.md").write_bytes(b"# Archive\n\n## [2.0.0]\n\n- Wrong series.\n")
+            args = ["changelog", "check"]
+        else:
+            for directory in (blocked.parent, blocked):
+                (directory / "source.py").write_bytes(b"pass\n")
+            (root / "plan.toml").write_bytes(
+                (
+                    'schema=1\nsources=["inputs/**/*.py"]\nwarmups=0\nrepeats=1\n[[cases]]\nid="example"\n'
+                    f'command=[{string_literal(sys.executable)}, "-I", "-B", "-c", "pass"]\n'
+                ).encode()
+            )
+            args = ["performance", "command-time", "plan.toml", "--output", "report.json"]
+        with deny_scan(blocked):
+            assert main(["--root", str(root), *args]) == 1
         streams = capsys.readouterr()
         assert streams.out == ""
-        assert f"argument {field}: expected a nonempty value" in streams.err
-        dispatch.assert_not_called()
+        assert "denied inventory" in streams.err and blocked.name in streams.err
+        assert not (root / "report.json").exists()
 
     def test_closed_output_pipe_exits_without_an_interpreter_traceback(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -108,73 +153,46 @@ class TestCommandStreams:
         with (
             tempfile.TemporaryFile() as original,
             os.fdopen(os.dup(original.fileno()), "wb") as writer,
-            patch.object(sys, "stdout", wraps=writer) as output,
+            attribute(sys, "stdout", SimpleNamespace(fileno=writer.fileno, flush=raises(OSError(errno.EINVAL, "output pipe closed")))),
             contextlib.redirect_stderr(io.StringIO()) as error,
-            patch("research_repo_tools.cli.main", return_value=0),
+            substitute("research_repo_tools.cli.main", returns(0)),
         ):
-            output.flush.side_effect = OSError(errno.EINVAL, "output pipe closed")
             assert entrypoint() == 1
             assert "output pipe closed" in error.getvalue()
             writer.write(b"pending output")
             writer.flush()
             assert os.fstat(original.fileno()).st_size == 0
 
-    def test_malformed_default_configuration_identifies_its_path_before_export(self, subtests):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            manifest = root / "pyproject.toml"
+    @pytest.mark.parametrize("contents", [None, b"[broken", b"title='\xff'"], ids=["directory", "invalid TOML", "invalid UTF-8"])
+    def test_malformed_default_configuration_identifies_its_path_before_export(self, tmp_path, capsys, contents):
+        manifest = tmp_path / "pyproject.toml"
+        if contents is None:
             manifest.mkdir()
-            for shape in ("directory", "invalid TOML", "invalid UTF-8"):
-                if shape == "invalid TOML":
-                    manifest.rmdir()
-                    manifest.write_bytes(b"[broken")
-                elif shape == "invalid UTF-8":
-                    manifest.write_bytes(b"title='\xff'")
-                with subtests.test(shape=shape), contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
-                    assert main(["--root", directory, "templates", "justfile", "--output", "justfile"]) == 1
-                    assert out.getvalue() == ""
-                    assert str(manifest) in err.getvalue()
-                    assert not (root / "justfile").exists()
+        else:
+            manifest.write_bytes(contents)
+        assert main(["--root", str(tmp_path), "templates", "justfile", "--output", "justfile"]) == 1
+        streams = capsys.readouterr()
+        assert streams.out == ""
+        assert str(manifest) in streams.err
+        assert not (tmp_path / "justfile").exists()
 
-    def test_config_load_preserves_toml_error_location_and_file(self):
-        with tempfile.TemporaryDirectory() as directory:
-            manifest = Path(directory) / "pyproject.toml"
-            content = "title = 'café'\n[broken"
-            manifest.write_bytes(content.encode("utf-8"))
-            with pytest.raises(tomllib.TOMLDecodeError) as failure:
-                load(root=manifest.parent)
-            assert failure.value.doc == content
-            assert (failure.value.pos, failure.value.lineno, failure.value.colno) == (len(content), 2, 8)
-            assert str(manifest) in str(failure.value)
+    def test_config_load_preserves_toml_error_location_and_file(self, tmp_path):
+        manifest = tmp_path / "pyproject.toml"
+        content = "title = 'café'\n[broken"
+        manifest.write_bytes(content.encode("utf-8"))
+        with pytest.raises(tomllib.TOMLDecodeError) as failure:
+            load(root=tmp_path)
+        assert failure.value.doc == content
+        assert (failure.value.pos, failure.value.lineno, failure.value.colno) == (len(content), 2, 8)
+        assert str(manifest) in str(failure.value)
 
     @pytest.mark.parametrize("run_id", ["abc", "0"])
     def test_benchmark_recovery_rejects_invalid_run_ids_before_dispatch(self, run_id, capsys):
-        with patch("research_repo_tools.cli.run") as dispatch, pytest.raises(SystemExit) as raised:
-            main(["release", "workflow", "benchmarks", "v1.0.0", "--resume-fetch", run_id])
-        assert raised.value.code == 2
-        output = capsys.readouterr()
-        assert "expected a positive GitHub ID" in output.err
-        assert output.out == ""
-        dispatch.assert_not_called()
+        assert_usage_error(["release", "workflow", "benchmarks", "v1.0.0", "--resume-fetch", run_id], capsys, "expected a positive GitHub ID")
 
-    def test_shortened_approval_flags_fail_before_dispatch(self, subtests):
-        for args in (
-            ["release", "publish", "v1.0.0", "--app"],
-            ["notebooks", "reset", "--ap"],
-            ["toolchain", "clean", "--ap"],
-        ):
-            with (
-                subtests.test(args=args),
-                patch("research_repo_tools.cli.run") as dispatch,
-                contextlib.redirect_stdout(io.StringIO()) as output,
-                contextlib.redirect_stderr(io.StringIO()) as error,
-                pytest.raises(SystemExit) as raised,
-            ):
-                main(args)
-            assert raised.value.code == 2
-            assert "usage:" in error.getvalue()
-            assert output.getvalue() == ""
-            dispatch.assert_not_called()
+    @pytest.mark.parametrize("args", [["release", "publish", "v1.0.0", "--app"], ["notebooks", "reset", "--ap"], ["toolchain", "clean", "--ap"]])
+    def test_shortened_approval_flags_fail_before_dispatch(self, args, capsys):
+        assert_usage_error(args, capsys, args[-1])
 
     def test_json_stdout_uses_utf8_and_lf_independently_of_console_settings(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -214,7 +232,7 @@ class TestCommandStreams:
     def test_interruption_propagates_without_changing_caller_streams(self):
         with (
             io.TextIOWrapper(io.BytesIO(), encoding="ascii", errors="strict", newline="\n") as error,
-            patch("research_repo_tools.cli.run", side_effect=KeyboardInterrupt),
+            substitute("research_repo_tools.cli.run", raises(KeyboardInterrupt())),
             contextlib.redirect_stdout(io.StringIO()) as output,
             contextlib.redirect_stderr(error),
         ):
@@ -227,7 +245,7 @@ class TestCommandStreams:
     def test_non_ascii_failure_remains_readable_on_a_restricted_stream(self):
         with (
             io.TextIOWrapper(io.BytesIO(), encoding="ascii", errors="strict", newline="\n") as error,
-            patch("research_repo_tools.cli.run", side_effect=OSError("cannot write café/測定")),
+            substitute("research_repo_tools.cli.run", raises(OSError("cannot write café/測定"))),
             contextlib.redirect_stderr(error),
         ):
             assert main(["templates", "justfile"]) == 1
@@ -237,30 +255,46 @@ class TestCommandStreams:
 
 
 class TestCoverage:
-    def test_unknown_xml_encoding_reports_the_filename_without_a_traceback(self):
-        with tempfile.TemporaryDirectory() as directory:
-            report = Path(directory) / "broken.xml"
-            report.write_bytes(b'<?xml version="1.0" encoding="unknown-codec"?><coverage/>')
-            with contextlib.redirect_stdout(io.StringIO()) as output, contextlib.redirect_stderr(io.StringIO()) as error:
-                assert main(["--root", directory, "coverage", "report", "--report", report.name]) == 1
-            assert output.getvalue() == ""
-            assert report.name in error.getvalue()
-            assert "unknown-codec" in error.getvalue()
-            assert "Traceback" not in error.getvalue()
+    @pytest.mark.parametrize(
+        ("filename", "hits", "field"),
+        [
+            ("", 'hits="1"', "filename"),
+            ('filename=""', 'hits="1"', "filename"),
+            ('filename="src/a.rs"', "", "src/a.rs:7"),
+            ('filename="src/a.rs"', 'hits="1_0"', "src/a.rs:7"),
+            ('filename="src/a.rs"', 'hits="+1"', "src/a.rs:7"),
+        ],
+    )
+    def test_incomplete_or_malformed_coverage_fails_without_printing_results(self, filename, hits, field, tmp_path, capsys):
+        (tmp_path / "report.xml").write_bytes(
+            (
+                '<coverage><class filename="good"><lines><line number="1" hits="1"/></lines></class>'
+                f'<class {filename}><lines><line number="7" {hits}/></lines></class></coverage>'
+            ).encode()
+        )
+        assert main(["--root", str(tmp_path), "coverage", "report", "--report", "report.xml"]) == 1
+        streams = capsys.readouterr()
+        assert streams.out == "" and field in streams.err
 
-    def test_prefix_starting_with_dash_survives_cli_forwarding(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            report = root / "coverage.xml"
-            payload = b'<coverage><class filename="-generated/a.rs"><lines><line number="1" hits="1"/></lines></class></coverage>'
-            report.write_bytes(payload)
-            output, error = io.StringIO(), io.StringIO()
-            with contextlib.redirect_stdout(output), contextlib.redirect_stderr(error):
-                status = main(["--root", str(root), "coverage", "report", "--report", "coverage.xml", "--prefix=-generated"])
-            assert status == 0
-            assert output.getvalue() == "100.00%  -generated/a.rs\n"
-            assert error.getvalue() == ""
-            assert report.read_bytes() == payload
+    def test_unknown_xml_encoding_reports_the_filename_without_a_traceback(self, tmp_path, capsys):
+        report = tmp_path / "broken.xml"
+        report.write_bytes(b'<?xml version="1.0" encoding="unknown-codec"?><coverage/>')
+        assert main(["--root", str(tmp_path), "coverage", "report", "--report", report.name]) == 1
+        streams = capsys.readouterr()
+        assert streams.out == ""
+        assert report.name in streams.err
+        assert "unknown-codec" in streams.err
+        assert "Traceback" not in streams.err
+
+    def test_prefix_starting_with_dash_selects_matching_files(self, tmp_path, capsys):
+        report = tmp_path / "coverage.xml"
+        payload = b'<coverage><class filename="-generated/a.rs"><lines><line number="1" hits="1"/></lines></class></coverage>'
+        report.write_bytes(payload)
+        assert main(["--root", str(tmp_path), "coverage", "report", "--report", report.name, "--prefix=-generated"]) == 0
+        streams = capsys.readouterr()
+        assert streams.out == "100.00%  -generated/a.rs\n"
+        assert streams.err == ""
+        assert report.read_bytes() == payload
 
 
 class TestPythonPolicy:
@@ -304,7 +338,7 @@ class TestPythonPolicy:
             return cast(subprocess.CompletedProcess[bytes], result)
 
         action = {"ruff": "check", "ty": "typecheck"}.get(tool, tool)
-        with patch("subprocess.run", side_effect=inventory_or_native), contextlib.redirect_stderr(io.StringIO()):
+        with substitute("subprocess.run", inventory_or_native), contextlib.redirect_stderr(io.StringIO()):
             return main(["--root", str(self.root), "python", action])
 
     def test_complete_inventory_and_precise_exceptions(self, subtests) -> None:
@@ -375,11 +409,11 @@ class TestPythonPolicy:
     def test_native_fix_settings_cannot_modify_checked_source(self) -> None:
         self.write("ruff.toml", 'fix=true\nfix-only=true\nforce-exclude=true\nexclude=["*.py"]\n[lint]\nselect=["F401"]\n')
         self.write("café space.py", "import os\r\n\r\nvalue = 1\r\n")
-        before = {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
+        before = snapshot(self.root)
         assert self.check("check") == 1
         assert "F401" in "\n".join(self.diagnostics)
         assert self.check("typecheck") == 0
-        assert before == {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
+        assert before == snapshot(self.root)
         assert not (self.root / ".ruff_cache").exists()
         assert self.check("fix") == 0
         assert (self.root / "café space.py").read_bytes() == b"value = 1\r\n"
@@ -414,7 +448,7 @@ class TestPythonPolicy:
         self.write("justfile", recipes)
         just = shutil.which("just")
         assert just is not None
-        result = subprocess.run([str(just), "--dry-run", "ci"], cwd=self.root, capture_output=True, text=True, check=True)
+        result = subprocess.run([str(just), "--dry-run", "ci"], timeout=60, cwd=self.root, capture_output=True, text=True, check=True)
         for command in (
             "research-repo-tools python check",
             "semgrep check-fixtures",
@@ -426,13 +460,13 @@ class TestPythonPolicy:
 @pytest.mark.skipif(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", reason="Git mutations disabled by agent policy")
 class TestGitDiscovery:
     def test_tracked_and_new_nonignored_python_files_are_selected(self, resources) -> None:
-        resources.enter_context(patch.dict(os.environ, git_environment(), clear=True))
+        resources.enter_context(temporary_mapping(os.environ, git_environment(), clear=True))
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            subprocess.run(["git", "init", "--quiet"], cwd=root, check=True)
+            subprocess.run(["git", "init", "--quiet"], timeout=60, cwd=root, check=True)
             (root / ".gitignore").write_bytes(b"ignored.py\n")
             (root / "tracked.py").write_bytes(b"")
-            subprocess.run(["git", "add", "tracked.py"], cwd=root, check=True)
+            subprocess.run(["git", "add", "tracked.py"], timeout=60, cwd=root, check=True)
             (root / "nested").mkdir()
             (root / "nested/new.py").write_bytes(b"")
             (root / "ignored.py").write_bytes(b"")
@@ -451,8 +485,8 @@ class TestSelectionPreflight:
             (root / "source").write_bytes(b"original")
             git_result = subprocess.CompletedProcess([], 0, b"", b"")
             with (
-                patch("research_repo_tools.performance_release.run_git_bytes", return_value=git_result),
-                patch("research_repo_tools.validation.run_command") as run,
+                substitute("research_repo_tools.performance_release.run_git_bytes", returns(git_result)),
+                substitute("research_repo_tools.validation.run_command", Recorder()) as run,
             ):
                 for stage in ("ordinary", "slow"):
                     path = receipts / f"{stage}.json"
@@ -479,7 +513,7 @@ class TestSelectionPreflight:
                             with contextlib.redirect_stderr(io.StringIO()) as error:
                                 assert main(["--root", str(root), "validation", "release-tests", configuration.relative_to(root).as_posix(), "ordinary"]) == 1
                             assert re.search("duplicate target|inputs must exclude|contains unrelated data", error.getvalue()) is not None
-                            run.assert_not_called()
+                            assert not run.calls
                             assert configuration.read_bytes() == declaration
                             assert (path.read_bytes() if path.exists() else None) == before
                             assert not peer.exists()
@@ -498,17 +532,17 @@ class TestSelectionPreflight:
             settings.write_bytes(declaration)
             args = ["--root", str(root), "validation", "release-tests", "checks.toml", "ordinary"]
             with (
-                patch("research_repo_tools.performance_release.run_git_bytes", return_value=subprocess.CompletedProcess([], 0, b"", b"")),
-                patch("research_repo_tools.validation.resolve_revision", return_value="a" * 40),
+                substitute("research_repo_tools.performance_release.run_git_bytes", returns(subprocess.CompletedProcess([], 0, b"", b""))),
+                substitute("research_repo_tools.validation.resolve_revision", returns("a" * 40)),
             ):
                 assert main(args) == 0
                 receipt = root / "target/rrt-release-tests/ordinary.json"
                 passed = receipt.read_bytes()
                 settings.write_bytes(b"prerequisites=42\n" + declaration)
                 errors = io.StringIO()
-                with patch("research_repo_tools.validation.run_command") as run, contextlib.redirect_stderr(errors):
+                with substitute("research_repo_tools.validation.run_command", Recorder()) as run, contextlib.redirect_stderr(errors):
                     assert main(args) == 1
-                run.assert_not_called()
+                assert not run.calls
                 assert "prerequisites" in errors.getvalue()
                 assert receipt.read_bytes() == passed
 
@@ -539,8 +573,8 @@ class TestSelectionPreflight:
                     (root / "version").write_bytes(version)
                     (root / "calls").write_bytes(b"")
                     with (
-                        patch("research_repo_tools.performance_release.run_git_bytes", return_value=subprocess.CompletedProcess([], 0, b"", b"")),
-                        patch("research_repo_tools.validation.resolve_revision", return_value="a" * 40),
+                        substitute("research_repo_tools.performance_release.run_git_bytes", returns(subprocess.CompletedProcess([], 0, b"", b""))),
+                        substitute("research_repo_tools.validation.resolve_revision", returns("a" * 40)),
                         contextlib.redirect_stderr(io.StringIO()) as errors,
                     ):
                         assert main(args) == 1
@@ -568,8 +602,8 @@ class TestSelectionPreflight:
             )
             args = ["--root", str(root), "validation", "release-tests", "checks.toml", "ordinary", "--reuse"]
             with (
-                patch("research_repo_tools.performance_release.run_git_bytes", return_value=subprocess.CompletedProcess([], 0, b"", b"")),
-                patch("research_repo_tools.validation.resolve_revision", return_value="a" * 40),
+                substitute("research_repo_tools.performance_release.run_git_bytes", returns(subprocess.CompletedProcess([], 0, b"", b""))),
+                substitute("research_repo_tools.validation.resolve_revision", returns("a" * 40)),
             ):
                 assert main(args) == 0
                 assert main(args) == 0
@@ -608,7 +642,10 @@ class TestSelectionPreflight:
                 return subprocess.CompletedProcess(args, 0, "", "")
 
             args = ["--root", str(root), "validation", "cargo-package", "--package", "example", "--output", "retained"]
-            with patch.dict(os.environ, CARGO_BUILD_BUILD_DIR=str(root / "unrelated")), patch("research_repo_tools.validation.run_command", side_effect=cargo):
+            with (
+                temporary_mapping(os.environ, {"CARGO_BUILD_BUILD_DIR": str(root / "unrelated")}),
+                substitute("research_repo_tools.validation.run_command", cargo),
+            ):
                 assert main(args) == 0
                 assert calls == [False, True]
                 assert (output / name).read_bytes() == b"original"
@@ -618,26 +655,24 @@ class TestSelectionPreflight:
                 assert "inconsistent archive bytes" in error.getvalue()
                 assert (output / name).read_bytes() == b"original"
 
-    def test_empty_selection_cannot_hide_an_invalid_batch_timeout(self):
-        with tempfile.TemporaryDirectory() as directory, patch("research_repo_tools.selection.select_files", return_value=()) as select:
-            with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
-                assert main(["--root", directory, "files", "run", "--timeout", "nan", "--", "lint"]) == 1
-            assert "timeout" in err.getvalue()
-            assert out.getvalue() == ""
-            select.assert_not_called()
+    def test_empty_selection_cannot_hide_an_invalid_batch_timeout(self, tmp_path, capsys):
+        with substitute("research_repo_tools.selection.select_files", Recorder(returns(()))) as select:
+            assert main(["--root", str(tmp_path), "files", "run", "--timeout", "nan", "--", "lint"]) == 1
+        streams = capsys.readouterr()
+        assert "timeout" in streams.err
+        assert streams.out == ""
+        assert not select.calls
 
-    def test_one_shot_include_and_exclude_patterns_reach_selection(self) -> None:
+    def test_one_shot_include_and_exclude_patterns_reach_selection(self, tmp_path) -> None:
         from research_repo_tools.selection import select_files
 
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            for name in ("keep.py", "skip.py"):
-                (root / name).write_bytes(b"")
-            result = subprocess.CompletedProcess([], 0, b"keep.py\0skip.py\0", b"")
-            with patch("research_repo_tools.selection.run_git_bytes", return_value=result) as git:
-                selected = select_files(root, include=iter(["*.py"]), exclude=iter(["skip.py"]))
-            assert git.call_args.args[0][-2:] == ["--", "*.py"]
-            assert selected == ("keep.py",)
+        for name in ("keep.py", "skip.py"):
+            (tmp_path / name).write_bytes(b"")
+        result = subprocess.CompletedProcess([], 0, b"keep.py\0skip.py\0", b"")
+        with substitute("research_repo_tools.selection.run_git_bytes", Recorder(returns(result))) as git:
+            selected = select_files(tmp_path, include=iter(["*.py"]), exclude=iter(["skip.py"]))
+        assert git.calls[-1].args[0][-2:] == ["--", "*.py"]
+        assert selected == ("keep.py",)
 
     def test_batching_rejects_scalar_filenames_and_preserves_iterable_names(self, subtests) -> None:
         from research_repo_tools.selection import argument_batches
@@ -672,9 +707,9 @@ class TestSelectionPreflight:
                     status = main(["--root", str(root), "files", "list", "--include", "*.py"])
                 return status, output.getvalue(), error.getvalue()
 
-            with patch("subprocess.run", side_effect=inventory):
+            with substitute("subprocess.run", inventory):
                 assert select() == (0, "first/data.py\nsecond/data.py\n", "")
-                with patch.object(Path, "stat", stat):
+                with attribute(Path, "stat", stat):
                     status, output, error = select()
                     assert status == 1
                     assert output == ""
@@ -688,7 +723,7 @@ class TestOfflineAudit:
         # Real pinned scanner, offline; this is not evidence of online audits.
         scanner = shutil.which("zizmor")
         assert scanner is not None
-        version = subprocess.run([str(scanner), "--version"], capture_output=True, text=True, check=True).stdout.split()[1]
+        version = subprocess.run([str(scanner), "--version"], timeout=60, capture_output=True, text=True, check=True).stdout.split()[1]
         with tempfile.TemporaryDirectory(prefix="audit consumer ") as directory:
             root = Path(directory)
             (root / "pyproject.toml").write_text(
@@ -700,14 +735,24 @@ class TestOfflineAudit:
                 b"name: Test\non: pull_request\npermissions: {}\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n"
                 b"      - run: echo '${{ github.event.pull_request.title }}'\n"
             )
-            command = [sys.executable, "-m", "research_repo_tools", "--root", directory, "zizmor", "check", "--offline"]
-            plain = subprocess.run(command, capture_output=True, check=False)
-            assert plain.returncode != 0
+            command = [sys.executable, "-I", "-B", "-X", "utf8", "-m", "research_repo_tools", "--root", directory, "zizmor", "check", "--offline"]
+            plain = subprocess.run(command, timeout=60, capture_output=True, check=False)
+            assert plain.returncode == 14, plain.stderr
             assert b"template-injection" in plain.stdout
             assert b"offline audits only" in plain.stderr
-            sarif = subprocess.run([*command, "--format", "sarif"], capture_output=True, check=True)
+            sarif = subprocess.run([*command, "--format", "sarif"], timeout=60, capture_output=True, check=True)
             report = json.loads(sarif.stdout)
             assert report["version"] == "2.1.0"
-            assert report["runs"][0]["results"]
+            locations = [
+                location["physicalLocation"]
+                for run in report["runs"]
+                for result in run["results"]
+                if result["ruleId"] == "zizmor/template-injection"
+                for location in result["locations"]
+            ]
+            assert any(
+                location["artifactLocation"]["uri"].replace("\\", "/") == "workflows/unsafe.yml" and location["region"]["startLine"] == 8
+                for location in locations
+            ), locations
             assert b"offline audits only" in sarif.stderr
             assert "required online" in template("VALIDATING_WORKFLOWS.md")

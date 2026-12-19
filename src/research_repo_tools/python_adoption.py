@@ -58,13 +58,11 @@ class PythonAdoptionPlan:
                 relative_path(name)
                 if not isinstance(payload, bytes) and not (context == "originals" and payload is None):
                     raise ValueError(f"adoption {context} require exact bytes")
-                names.append(name.casefold())
-            if len(names) != len(set(names)):
-                raise ValueError(f"adoption {context} contain duplicate paths")
+                names.append(name)
+            files.require_distinct_paths(names, f"adoption {context}")
         for name in self.inventory:
             relative_path(name)
-        if len(self.inventory) != len(set(name.casefold() for name in self.inventory)):
-            raise ValueError("adoption inventory contains duplicate paths")
+        files.require_distinct_paths(self.inventory, "adoption inventory")
         originals = dict(self.originals)
         if set(self.inventory) - originals.keys() or any(originals[name] is None for name in self.inventory):
             raise ValueError("adoption inventory requires captured source bytes")
@@ -116,8 +114,8 @@ def _sync(uv: str, root: Path, request: str, groups: tuple[str, ...], *, check: 
     return run_safe_command(uv, arguments, cwd=root, env=_environment(root, environment), timeout=3600, check=not check)
 
 
-def _manifest(text: str, authority: python_baseline.PythonBaseline, old_selector: str, *, inherit_python: bool = True, inherit_tools: bool = False) -> str:
-    """Render adopted pins and constraints while preserving local group policy."""
+def _manifest(text: str, authority: python_baseline.PythonBaseline, old_selector: str, *, inherit_python: bool, inherit_tools: bool) -> tuple[str, str]:
+    """Render the adopted manifest and its matching interpreter selector."""
     from research_repo_tools import semgrep_tool
 
     text = semgrep_tool.adopt_manifest(text)
@@ -135,6 +133,7 @@ def _manifest(text: str, authority: python_baseline.PythonBaseline, old_selector
     group_constraints = _table(uv.get("dependency-groups", {}), "tool.uv.dependency-groups")
     names = group_names(group_constraints)
     text = set_value(text, "project", "requires-python", string_literal(requirement))
+    selector = _selector_requirement(selected)
     for declared in groups:
         group = names.get(canonicalize_name(declared), declared)
         existing = group_constraints.get(group, {})
@@ -144,7 +143,6 @@ def _manifest(text: str, authority: python_baseline.PythonBaseline, old_selector
         if not isinstance(local, str):
             raise ValueError(f"tool.uv.dependency-groups.{group}.requires-python must be a version specifier string")
         constraint = SpecifierSet(local) & SpecifierSet(authority.requirement)
-        selector = _selector_requirement(selected)
         if (constraint & SpecifierSet(requirement) & SpecifierSet(selector)).is_unsatisfiable():
             raise ValueError(f"tool.uv.dependency-groups.{group}.requires-python conflicts with shared Python; review compatibility before adoption")
         encoded_constraint = string_literal(str(constraint))
@@ -156,7 +154,7 @@ def _manifest(text: str, authority: python_baseline.PythonBaseline, old_selector
                 continue
         text = set_value(text, "tool.uv.dependency-groups", group, f"{{ requires-python = {encoded_constraint} }}")
     if not inherit_python and selected == old_selector:
-        return text
+        return text, selected
     # Retire redundant target mirrors while preserving intentional lower targets
     # and all rule/fixture exceptions. Ruff and ty infer from project metadata.
     for table, key, old in (("tool.ruff", "target-version", "py" + old_selector.replace(".", "")), ("tool.ty.environment", "python-version", old_selector)):
@@ -168,7 +166,7 @@ def _manifest(text: str, authority: python_baseline.PythonBaseline, old_selector
             lines = StringIO(text, newline="\n").readlines()
             del lines[line - 1]
             text = "".join(lines)
-    return text
+    return text, selected
 
 
 def _selector_requirement(selected: str) -> str:
@@ -186,6 +184,10 @@ def _development_selector(old: str, requirement: str, authority: python_baseline
     return authority.selected
 
 
+def _inventory(root: Path) -> tuple[str, ...]:
+    return select_files(root, exclude=(".venv/**", "target/**", "dist/**", "build/**", "node_modules/**"))
+
+
 def plan_python_adoption(settings: config.Config) -> PythonAdoptionPlan:
     """Resolve and validate a private candidate; leave source files/environment intact.
 
@@ -194,14 +196,13 @@ def plan_python_adoption(settings: config.Config) -> PythonAdoptionPlan:
     """
     root = settings.root
     authority = python_baseline.baseline()
-    manifest = root / "pyproject.toml"
-    original = manifest.read_bytes()
-    selector = root / ".python-version"
-    old_selector = selector.read_text(encoding="utf-8").strip() if selector.exists() else ""
-    text = _manifest(
-        original.decode("utf-8"),
+    manifest = (root / "pyproject.toml").read_bytes()
+    selector = files._read_if_present(root / ".python-version")
+    selector_bytes = selector or b""
+    text, selected = _manifest(
+        manifest.decode("utf-8"),
         authority,
-        old_selector,
+        selector_bytes.decode("utf-8").strip(),
         inherit_python=settings.toolchain.inherit_python,
         inherit_tools=settings.toolchain.inherit_python_tools,
     )
@@ -215,23 +216,27 @@ def plan_python_adoption(settings: config.Config) -> PythonAdoptionPlan:
             | ({notebook_group} if notebook_group is not None else set())
         )
     )
-    tracked = select_files(root, exclude=(".venv/**", "target/**", "dist/**", "build/**", "node_modules/**"))
+    # Reject malformed declarations before Git runs, then reuse the bytes
+    # used to plan the migration as the guards for publication.
+    tracked = _inventory(root)
     if "pyproject.toml" not in tracked:
         raise ValueError("adoption requires a tracked or nonignored pyproject.toml")
-    originals = tuple((name, (root / name).read_bytes() if (root / name).exists() else None) for name in sorted(set(tracked) | {".python-version", "uv.lock"}))
-    newline = b"\r\n" if selector.exists() and b"\r\n" in selector.read_bytes() else b"\n"
+    originals = {"pyproject.toml": manifest, ".python-version": selector}
+    for name in sorted(set(tracked) | {"uv.lock"}):
+        if name not in originals:
+            originals[name] = files._read_if_present(root / name)
+    newline = b"\r\n" if b"\r\n" in selector_bytes else b"\n"
     replacements = {"pyproject.toml": text.encode("utf-8")}
     if settings.toolchain.inherit_rust:
         replacements.update(
-            toolchain_config.rust_adoption_changes(dict(originals), toolchain_config.shared_rust_channel(), inherit_msrv=settings.toolchain.inherit_rust_msrv)
+            toolchain_config.rust_adoption_changes(originals, toolchain_config.shared_rust_channel(), inherit_msrv=settings.toolchain.inherit_rust_msrv)
         )
-    selected = _development_selector(old_selector, document["project"]["requires-python"], authority, inherit_python=settings.toolchain.inherit_python)
     replacements[".python-version"] = selected.encode("ascii") + newline
     uv = get_safe_executable("uv")
     with tempfile.TemporaryDirectory(prefix="research-python-adoption-") as directory:
         candidate = Path(directory).resolve() / root.name
         candidate.mkdir()
-        for name, payload in originals:
+        for name, payload in originals.items():
             if payload is not None:
                 path = candidate / name
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -256,7 +261,7 @@ def plan_python_adoption(settings: config.Config) -> PythonAdoptionPlan:
     return PythonAdoptionPlan(
         root,
         authority,
-        originals,
+        tuple(sorted(originals.items())),
         tracked,
         tuple(replacements.items()),
         replace(tools, root=root),
@@ -330,20 +335,20 @@ def apply_python_adoption(plan: PythonAdoptionPlan) -> None:
     This does not promise a crash-atomic transaction or concurrent-writer lock.
     """
     root = plan.root
-    current = select_files(root, exclude=(".venv/**", "target/**", "dist/**", "build/**", "node_modules/**"))
-    if current != plan.inventory:
+    if _inventory(root) != plan.inventory:
         raise ValueError("source inventory changed since the adoption plan; prepare a fresh plan")
     for name, original in plan.originals:
         path = root / name
-        if path.is_symlink() or (path.read_bytes() if path.exists() else None) != original:
+        if path.is_symlink() or files._read_if_present(path) != original:
             raise ValueError(f"{name}: source changed since the adoption plan; prepare a fresh plan")
     environment = root / ".venv"
-    if environment.is_symlink() or environment.is_junction() or environment.exists() and not (environment / "pyvenv.cfg").is_file():
+    existing = files._entry_stat(environment) is not None
+    if environment.is_symlink() or environment.is_junction() or existing and not (environment / "pyvenv.cfg").is_file():
         raise ValueError("adoption requires .venv to be absent or a regular project virtual environment")
     if Path(sys.prefix).resolve().is_relative_to(environment.resolve()):
         raise ValueError("run adoption through standalone uvx outside the consumer environment, especially on Windows")
     uv = get_safe_executable("uv")
-    if not plan.changed_paths and environment.exists() and (plan.notebook_group is None or _kernel_is_current(root)):
+    if not plan.changed_paths and existing and (plan.notebook_group is None or _kernel_is_current(root)):
         if _sync(uv, root, plan.tools.python_request, plan.groups, check=True).returncode == 0:
             _check_tools(root, plan.inherit_tools)
             return
@@ -378,31 +383,25 @@ def apply_python_adoption(plan: PythonAdoptionPlan) -> None:
 @contextmanager
 def _rebuild_environment(environment: Path) -> Generator[None]:
     """Build at the final path while retaining the exact previous environment."""
-    backup = environment.with_name(f"{environment.name}.rrt-backup-{secrets.token_hex(8)}")
-    saved = False
-    started = False
+    backup = environment.with_name(f"{environment.name}.rrt-backup-{secrets.token_hex(8)}") if files._entry_stat(environment) is not None else None
     try:
-        if environment.exists():
+        if backup is not None:
             environment.rename(backup)
-            saved = True
-        started = True
         yield
     except BaseException as error:
-        # An interrupt may arrive between a successful rename and its return.
-        saved = saved or backup.exists()
         try:
-            if started or saved:
-                if environment.exists():
+            # A failed rename can leave the original at either path. Only
+            # remove an existing environment once its backup is confirmed.
+            if backup is None or files._entry_stat(backup) is not None:
+                if files._entry_stat(environment) is not None:
                     shutil.rmtree(environment)
-                if saved:
+                if backup is not None:
                     backup.rename(environment)
         except BaseException as recovery:
-            if not (saved and not backup.exists() and environment.is_dir()):
-                raise BaseExceptionGroup(
-                    "Python environment recovery required", [error, files.RecoveryError(environment, backup if saved else None, recovery)]
-                ) from None
+            if not (backup is not None and files._confirmed_absent(backup) and environment.is_dir()):
+                raise BaseExceptionGroup("Python environment recovery required", [error, files.RecoveryError(environment, backup, recovery)]) from None
         raise
-    if saved:
+    if backup is not None:
         try:
             shutil.rmtree(backup)
         except OSError:

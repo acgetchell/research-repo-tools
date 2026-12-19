@@ -84,11 +84,11 @@ class TestImports:
 
     def test_handler_optional_dependency_failure_keeps_normal_cli_diagnostic(self) -> None:
         result = self.child(
-            "import contextlib,io,json,tempfile; from unittest.mock import patch; from pathlib import Path; "
+            "import contextlib,io,json,tempfile,sys; from pathlib import Path; "
             "from research_repo_tools.cli import main; "
             "d=tempfile.TemporaryDirectory(); p=Path(d.name)/'paper.pdf'; p.write_bytes(b'%PDF'); "
             "s=io.StringIO(); "
-            "\nwith patch.dict('sys.modules',{'pypdf':None}),contextlib.redirect_stderr(s):\n"
+            "\nsys.modules['pypdf']=None\nwith contextlib.redirect_stderr(s):\n"
             " status=main(['--root',d.name,'papers','check',p.name])\n"
             "print(json.dumps(dict(status=status,error=s.getvalue())))"
         )

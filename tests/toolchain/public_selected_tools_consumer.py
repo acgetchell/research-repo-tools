@@ -14,7 +14,6 @@ import tomllib
 from collections import Counter
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 import yaml
@@ -22,6 +21,15 @@ import yaml
 from research_repo_tools import changelog, cli, config, prebuilt_tools, python_tools, registry, toolchain, toolchain_config
 from research_repo_tools.release_assets import GitHubRelease
 from research_repo_tools.toolchain_config import RUSTUP_VERSION, BinaryTool, executable
+
+if __name__ == "__main__":
+    # Python -I omits the test tree when the workflow runs this file by path.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from tests.doubles import Recorder, attribute, raises, returns, substitute, temporary_mapping
+
+if __name__ == "__main__":
+    sys.path.pop(0)
 
 
 def test_flat_table_edits_treat_dots_as_part_of_the_table_name():
@@ -112,7 +120,7 @@ class SelectedTools:
             assert any(path == executable(path.parent, name) for name in ("rustup", "rustc", "cargo", "zizmor", "gitleaks")), f"unselected probe: {command}"
             return subprocess.CompletedProcess([], 0, "wrong version" if self.fail == "probe" else path.read_text(encoding="utf-8"), "")
         if args[:2] == ["release", "workflow"] and Path(command).stem == "research-repo-tools":
-            with patch.dict(os.environ, kwargs["env"], clear=True):
+            with temporary_mapping(os.environ, kwargs["env"], clear=True):
                 status = cli.main(args)
             return subprocess.CompletedProcess([], status, "", "")
         if path == executable(self.runtime.rustup.parent, "cargo") and args[0] in {"fetch", "package", "publish"}:
@@ -146,13 +154,13 @@ class SelectedTools:
         raise AssertionError(f"unexpected or unrelated command: {command} {args}")
 
     def patches(self, stack):
-        stack.enter_context(patch.object(toolchain, "run_safe_command", self.run))
-        stack.enter_context(patch.object(prebuilt_tools, "run_safe_command", self.run))
-        stack.enter_context(patch.object(prebuilt_tools, "install", self.binary_install))
-        stack.enter_context(patch.object(toolchain.Runtime, "_install_rustup", lambda runtime: self.manager(runtime)))
+        stack.enter_context(attribute(toolchain, "run_safe_command", self.run))
+        stack.enter_context(attribute(prebuilt_tools, "run_safe_command", self.run))
+        stack.enter_context(attribute(prebuilt_tools, "install", self.binary_install))
+        stack.enter_context(attribute(toolchain.Runtime, "_install_rustup", lambda runtime: self.manager(runtime)))
         for name in ("uv_status", "python_status", "shell_status"):
-            stack.enter_context(patch.object(toolchain.Runtime, name, side_effect=AssertionError(f"selected operation probed {name}")))
-        stack.enter_context(patch.object(python_tools, "check", side_effect=AssertionError("selected operation checked unrelated Python tools")))
+            stack.enter_context(attribute(toolchain.Runtime, name, raises(AssertionError(f"selected operation probed {name}"))))
+        stack.enter_context(attribute(python_tools, "check", raises(AssertionError("selected operation checked unrelated Python tools"))))
 
 
 def catalog(root):
@@ -177,7 +185,7 @@ class TestSelectedTools:
         catalog(self.root)
         self.before = {p: p.read_bytes() for p in self.root.iterdir()}
         resources.enter_context(
-            patch.dict(
+            temporary_mapping(
                 os.environ,
                 {
                     "RESEARCH_REPO_TOOLS_HOME": str(self.root / "managed home"),
@@ -260,7 +268,7 @@ class TestSelectedTools:
         with (self.root / "pyproject.toml").open("ab") as manifest:
             manifest.write(b"\n[tool.research-repo-tools.toolchain]\ninherit-rust=true\n")
         for name, status in (("gitleaks", 0), ("cargo", 1)):
-            with subtests.test(name=name), patch.object(toolchain_config, "shared_rust_channel", return_value="1.98.1"):
+            with subtests.test(name=name), attribute(toolchain_config, "shared_rust_channel", returns("1.98.1")):
                 assert self.invoke("sync", [name]) == 0
                 with contextlib.redirect_stdout(io.StringIO()) as out:
                     assert cli.main(["--root", str(self.root), "toolchain", "check", "--tool", name, "--json"]) == status
@@ -273,7 +281,7 @@ class TestSelectedTools:
         cargo = self.root / "Cargo.toml"
         assert self.invoke("sync", ["cargo"]) == 0
         args = ["--root", str(self.root), "toolchain", "check", "--tool", "cargo", "--json"]
-        with patch.object(toolchain_config, "shared_rust_channel", return_value="1.98.0"):
+        with attribute(toolchain_config, "shared_rust_channel", returns("1.98.0")):
             cargo.write_bytes(b'[package]\nrust-version="1.78"\n')
             with contextlib.redirect_stdout(io.StringIO()) as out:
                 assert cli.main(args) == 1
@@ -299,7 +307,7 @@ class TestSelectedTools:
 
     def test_command_vector_is_validated_before_managed_tool_probes(self, subtests):
         runtime = toolchain.Runtime(self.tools.plan, tools=["cargo"])
-        with patch.object(runtime, "inspect") as inspect:
+        with attribute(runtime, "inspect", Recorder()) as inspect:
             for command in (["cargo", "deny"], ("cargo", "deny"), ("--", "cargo", "upgrade")):
                 with subtests.test(command=command), pytest.raises(ValueError, match="requires an exact"):
                     toolchain.run_command(runtime, command)
@@ -307,7 +315,7 @@ class TestSelectedTools:
                 toolchain.run_command(runtime, "cargo")
             with pytest.raises(TypeError, match="without NUL"):
                 toolchain.run_command(runtime, ("cargo", "bad\0arg"))
-            inspect.assert_not_called()
+            assert not inspect.calls
 
     def test_api_sync_and_export_preserve_unicode_paths_with_ascii_diagnostics(self, subtests):
         runtime = toolchain.Runtime(self.tools.plan, tools=["zizmor", "gitleaks"])
@@ -345,7 +353,7 @@ class TestSelectedTools:
 
     def test_invalid_selections_reject_before_discovery_or_effects(self, subtests):
         for names in ([], "zizmor", [""], ["zizmor", "zizmor"], ["unknown"], ["cargo-upgrade"], ["zizmor", "missing"], [None], {"zizmor"}, iter(())):
-            with subtests.test(names=names), patch.object(toolchain, "host_target", side_effect=AssertionError("discovery before validation")):
+            with subtests.test(names=names), attribute(toolchain, "host_target", raises(AssertionError("discovery before validation"))):
                 with pytest.raises(ValueError):
                     toolchain.Runtime(self.tools.plan, tools=names)  # ty: ignore[invalid-argument-type]
         cargo = self.tools.plan.cargo
@@ -377,7 +385,7 @@ class TestSelectedTools:
                 assert self.invoke("export", [name], "--file", str(output)) == 1
                 assert output.read_bytes() == b"RETAINED=yes\r\n"
         self.tools.fail = None
-        with patch.dict(os.environ, {"PATH": os.environ["PATH"] + "\nunsafe=value"}):
+        with temporary_mapping(os.environ, {"PATH": os.environ["PATH"] + "\nunsafe=value"}):
             assert self.invoke("export", ["gitleaks"], "--file", str(output)) == 1
         assert output.read_bytes() == b"RETAINED=yes\r\n"
         directory = self.root / "directory"
@@ -493,23 +501,23 @@ def cargo_workflow_fixture(arguments):
         fixture.patches(stack)
         # Bootstrap is inert here. Installed dependency provenance has its own
         # consumer suite; this fixture owns shell composition and tool selection.
-        stack.enter_context(patch("research_repo_tools.dependency_provenance.check_release_dependencies", side_effect=check_dependencies))
-        stack.enter_context(patch("research_repo_tools.release_publishing.run_git_command", return_value=subprocess.CompletedProcess([], 0, sha, "")))
+        stack.enter_context(substitute("research_repo_tools.dependency_provenance.check_release_dependencies", check_dependencies))
+        stack.enter_context(substitute("research_repo_tools.release_publishing.run_git_command", returns(subprocess.CompletedProcess([], 0, sha, ""))))
         workflow_file = root / "tooling/release-workflow.toml"
         policy = workflow_file.read_bytes() if workflow_file.is_file() else None
-        stack.enter_context(patch("research_repo_tools.release_workflow._released_workflow_policy", return_value=policy))
-        stack.enter_context(patch("research_repo_tools.release_publishing.require_release_checkout"))
-        stack.enter_context(patch("research_repo_tools.release_publishing._remote_commit", return_value=sha))
-        stack.enter_context(patch("research_repo_tools.release_publishing._api", side_effect=lambda root, repo, endpoint, **kw: remote[endpoint]))
-        stack.enter_context(patch("research_repo_tools.release_publishing.lookup_release", return_value=release))
-        stack.enter_context(patch.object(registry, "_json", side_effect=registry_read))
-        stack.enter_context(patch("research_repo_tools.release_assets._release_by_id", return_value=release))
-        stack.enter_context(patch("research_repo_tools.release_assets._remote_commit", return_value=sha))
+        stack.enter_context(substitute("research_repo_tools.release_workflow._released_workflow_policy", returns(policy)))
+        stack.enter_context(substitute("research_repo_tools.release_publishing.require_release_checkout", returns(None)))
+        stack.enter_context(substitute("research_repo_tools.release_publishing._remote_commit", returns(sha)))
+        stack.enter_context(substitute("research_repo_tools.release_publishing._api", lambda root, repo, endpoint, **kw: remote[endpoint]))
+        stack.enter_context(substitute("research_repo_tools.release_publishing.lookup_release", returns(release)))
+        stack.enter_context(attribute(registry, "_json", registry_read))
+        stack.enter_context(substitute("research_repo_tools.release_assets._release_by_id", returns(release)))
+        stack.enter_context(substitute("research_repo_tools.release_assets._remote_commit", returns(sha)))
         # The installed published-event suite exercises workflow, jobs, artifact,
         # receipt and their races. This suite exercises the runner commands.
-        stack.enter_context(patch("research_repo_tools.registry_dispatch._receive_event", return_value=({}, lambda: None)))
-        stack.enter_context(patch("research_repo_tools.registry_dispatch._native_files", return_value={"sample-1.2.3.crate": retained_crate}))
-        stack.enter_context(patch("research_repo_tools.dependency_builds.prepare_dependency_builds", return_value=()))
+        stack.enter_context(substitute("research_repo_tools.registry_dispatch._receive_event", returns(({}, lambda: None))))
+        stack.enter_context(substitute("research_repo_tools.registry_dispatch._native_files", returns({"sample-1.2.3.crate": retained_crate})))
+        stack.enter_context(substitute("research_repo_tools.dependency_builds.prepare_dependency_builds", returns(())))
         sys.argv = ["research_repo_tools", *request]
         runpy.run_module("research_repo_tools", run_name="__main__")
 
@@ -631,7 +639,7 @@ class TestCargoWorkflowShell:
             native_paths = {"PATH", "HOME", "USERPROFILE", "TMP", "TEMP", "TMPDIR", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"}
             native_env = {name: value for name, value in env.items() if name.upper() in native_paths or name.upper().startswith(("GIT_", "CARGO_"))}
             (base / "native-cargo.json").write_bytes(json.dumps({"cargo": get_safe_executable("cargo"), "environment": native_env}).encode())
-            resources.enter_context(patch.dict(os.environ, env, clear=True))
+            resources.enter_context(temporary_mapping(os.environ, env, clear=True))
 
             def run(cwd, *command):
                 result = subprocess.run(command, cwd=cwd, env=env, capture_output=True, text=True, encoding="utf-8", errors="backslashreplace", timeout=120)
@@ -724,14 +732,14 @@ class TestCargoWorkflowShell:
             )
             settings = config.load(root=checkout)
             with (
-                patch("research_repo_tools.release_publishing._remote_commit", return_value=commit),
-                patch("research_repo_tools.release_publishing.lookup_release", return_value=release) as observe,
+                substitute("research_repo_tools.release_publishing._remote_commit", returns(commit)),
+                substitute("research_repo_tools.release_publishing.lookup_release", Recorder(returns(release))) as observe,
             ):
                 _compare_crate(settings, "v1.2.3", outputs)
-                observe.return_value = replace(release, assets=(), asset_states=())
+                observe.action = returns(replace(release, assets=(), asset_states=()))
                 with pytest.raises(ValueError, match="requires an uploaded"):
                     _compare_crate(settings, "v1.2.3", outputs)
-                observe.return_value = release
+                observe.action = returns(release)
                 archive.write_bytes(original + b"changed")
                 with pytest.raises(ValueError, match="dry-run SHA-256"):
                     _compare_crate(settings, "v1.2.3", outputs)

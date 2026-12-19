@@ -15,6 +15,7 @@ from research_repo_tools import changelog, cli, config
 from research_repo_tools import release_assets as assets
 from research_repo_tools import release_publishing as publishing
 from research_repo_tools.release_assets import GitHubRelease
+from tests.doubles import Recorder, expected_call, returns
 
 SHA = "a" * 40
 CHECKS = (publishing.RequiredCheck("native package", 15368),)
@@ -321,16 +322,15 @@ def test_invalid_benchmark_verifier_policy_stops_the_release_workflow(consumer, 
 
 @pytest.mark.parametrize("mode,size", [(b"120000", 5), (b"100644", 65537)])
 def test_released_workflow_policy_rejects_links_and_oversized_blobs_before_reading(consumer, monkeypatch, mode, size):
-    from unittest.mock import Mock
 
     from research_repo_tools.release_workflow import _configuration
 
     settings, _, _ = consumer
-    listing = Mock(return_value=b" ".join([mode, b"blob", str(size).encode(), b"a" * 40]) + b"\n")
+    listing = Recorder(returns(b" ".join([mode, b"blob", str(size).encode(), b"a" * 40]) + b"\n"))
     monkeypatch.setattr("research_repo_tools.source_exports._git", listing)
     with pytest.raises(ValueError, match="released workflow policy must be a regular file"):
         _configuration(settings, commit=SHA)
-    listing.assert_called_once()
+    assert len(listing.calls) == 1
 
 
 def test_staging_uses_the_released_asset_policy_with_a_local_only_benchmark(consumer, monkeypatch):
@@ -355,7 +355,6 @@ def test_staging_uses_the_released_asset_policy_with_a_local_only_benchmark(cons
 
 
 def test_registry_verification_excludes_the_rendered_benchmark_from_python_distributions(consumer, monkeypatch):
-    from unittest.mock import Mock
 
     from research_repo_tools import registry, release_workflow
 
@@ -367,10 +366,10 @@ def test_registry_verification_excludes_the_rendered_benchmark_from_python_distr
     inventory = {**distributions, "sample-1.2.3-benchmarks.tar.gz": "c" * 64}
     monkeypatch.setattr(release_workflow, "_published", lambda *_: inventory)
     monkeypatch.setattr(release_workflow, "verify_publication", lambda *args, **kwargs: None)
-    verify = Mock()
+    verify = Recorder()
     monkeypatch.setattr(registry, "verify_published_distributions", verify)
     release_workflow._verify(settings, target, settings.root, attempts=1, interval=0)
-    verify.assert_called_once_with("sample", "1.2.3", distributions)
+    assert verify.calls == [expected_call("sample", "1.2.3", distributions)]
 
 
 def test_workflow_template_keeps_authentication_and_native_upload_in_approved_job():

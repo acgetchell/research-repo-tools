@@ -12,7 +12,6 @@ import zipfile
 from contextlib import redirect_stderr, redirect_stdout
 from itertools import product
 from pathlib import Path
-from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -22,6 +21,7 @@ from research_repo_tools import cli, config, dependencies, python_updates
 from research_repo_tools.changelog import template
 from research_repo_tools.process import run_command_live
 from research_repo_tools.toml_source import string_literal
+from tests.doubles import Recorder, attribute, raises, returns, temporary_mapping
 from tests.fixture_environment import justfile_with_uv_launcher, uv_environment
 from tests.fixtures.wheels import fixture_wheel
 
@@ -90,9 +90,7 @@ class TestPythonUpdates:
             newline="\n",
         )
         (self.project / ".python-version").write_text("3.15\n", encoding="utf-8", newline="\n")
-        self.environment = patch.dict(os.environ, self.env, clear=True)
-        self.environment.start()
-        resources.callback(self.environment.stop)
+        resources.enter_context(temporary_mapping(os.environ, self.env, clear=True))
 
     def uv(self, *args: str):
         result = subprocess.run(
@@ -113,7 +111,7 @@ class TestPythonUpdates:
 
     def test_preserve_matches_normalized_pin_names(self):
         original = self.manifest.read_bytes()
-        with patch.object(dependencies, "resolve_latest_pins", side_effect=AssertionError("preserved pin reached the resolver")):
+        with attribute(dependencies, "resolve_latest_pins", raises(AssertionError("preserved pin reached the resolver"))):
             assert dependencies.update_dev_pins(self.manifest, preserve=frozenset({"Fixture_Tool"})) == {}
         assert self.manifest.read_bytes() == original
         assert not (self.project / "uv.lock").exists()
@@ -190,10 +188,7 @@ class TestPythonUpdates:
         subdirectory = f',subdirectory="{directory}"' if directory != "." else ""
         source += f'[tool.uv.sources]\nfixed-tool={{git="{url}",rev="{commit}"{subdirectory}}}\n'
         self.manifest.write_text(source, encoding="utf-8", newline="\n")
-        self.environment.stop()
-        self.environment = patch.dict(os.environ, self.env, clear=True)
-        self.environment.start()
-        resources.callback(self.environment.stop)
+        resources.enter_context(temporary_mapping(os.environ, self.env, clear=True))
         return url, commit
 
     def assert_git_identity(self, identity, directory="."):
@@ -242,7 +237,7 @@ class TestPythonUpdates:
     def aggregate_recipe(self):
         launcher = self.root / "template launcher.py"
         launcher.write_text(
-            "import os, sys\nfrom unittest.mock import patch\n"
+            "import os, sys\n"
             "from research_repo_tools import cli, python_updates\n"
             "args = sys.argv[1:]\n"
             "if 'update-uv' in args and os.environ.get('FIXTURE_HOMEBREW_AHEAD'):\n"
@@ -251,12 +246,12 @@ class TestPythonUpdates:
             "    def installed(program, arguments, **kwargs):\n"
             "        assert arguments == ['--version'], 'unexpected package-manager mutation'\n"
             "        return CompletedProcess(arguments, 0, 'uv ' + os.environ['FIXTURE_HOMEBREW_AHEAD'] + ' (Homebrew)')\n"
-            "    with patch.object(uv_update, 'run_safe_command', installed):\n"
-            "        sys.exit(cli.main(['deps', 'update-uv']))\n"
+            "    uv_update.run_safe_command = installed\n"
+            "    sys.exit(cli.main(['deps', 'update-uv']))\n"
             "if 'update-python' in args:\n"
-            "    with patch.object(python_updates.toolchain.Runtime, 'inspect', return_value=[]), "
-            "patch.object(python_updates.toolchain.Runtime, 'project_environment', return_value=dict(os.environ)):\n"
-            "        sys.exit(cli.main(args[args.index('research-repo-tools') + 1:]))\n"
+            "    python_updates.toolchain.Runtime.inspect = lambda self: []\n"
+            "    python_updates.toolchain.Runtime.project_environment = lambda self: dict(os.environ)\n"
+            "    sys.exit(cli.main(args[args.index('research-repo-tools') + 1:]))\n"
             "if 'osv' in args:\n"
             "    import tomllib\n"
             "    from pathlib import Path\n"
@@ -310,7 +305,7 @@ class TestPythonUpdates:
                 failures.append(error)
                 raise
 
-        with patch.object(dependencies, "run_safe_command", side_effect=capture_failure):
+        with attribute(dependencies, "run_safe_command", capture_failure):
             code, diagnostic = self.all_projects()
         assert code == 1
         assert "command failed with exit status 1" in diagnostic
@@ -334,7 +329,7 @@ class TestPythonUpdates:
                 raise subprocess.CalledProcessError(23, [command, *args], stderr="injected Git-source synchronization failure")
             return result
 
-        with patch.object(python_updates, "run_command_live", side_effect=sync_then_fail):
+        with attribute(python_updates, "run_command_live", sync_then_fail):
             code, diagnostic = self.all_projects()
         assert code == 1
         assert injected
@@ -439,7 +434,7 @@ class TestPythonUpdates:
                     "utf-8"
                 )
                 lock.write_bytes(payload)
-                with patch.object(dependencies, "resolve_latest_pins", side_effect=AssertionError("invalid lock reached resolution")):
+                with attribute(dependencies, "resolve_latest_pins", raises(AssertionError("invalid lock reached resolution"))):
                     with pytest.raises(ValueError, match="valid version 1 uv.lock"):
                         dependencies.update_dev_pins(self.manifest, env=self.env)
                 assert self.manifest.read_bytes() == original
@@ -480,8 +475,8 @@ class TestPythonUpdates:
         # Tool discovery is independent of resolution. Use the real uv lock and
         # sync processes, with no external managed Rust tools needed by wheels.
         with (
-            patch.object(python_updates.toolchain.Runtime, "inspect", return_value=[]),
-            patch.object(python_updates.toolchain.Runtime, "project_environment", return_value=self.env),
+            attribute(python_updates.toolchain.Runtime, "inspect", returns([])),
+            attribute(python_updates.toolchain.Runtime, "project_environment", returns(self.env)),
             redirect_stdout(output),
             redirect_stderr(errors),
         ):
@@ -532,7 +527,7 @@ class TestPythonUpdates:
                 original = target.read_bytes()
                 candidate = original + (source + "\n").encode()
                 target.write_bytes(candidate)
-                with patch.object(python_updates, "run_command_live", side_effect=AssertionError("started uv")):
+                with attribute(python_updates, "run_command_live", raises(AssertionError("started uv"))):
                     result, errors = self.all_projects()
                 assert result == 1
                 assert f"{target.relative_to(self.project).as_posix()}:" in errors
@@ -565,7 +560,7 @@ class TestPythonUpdates:
         original = b'[project]\nname="nested"\nversion="1"\nrequires-python=">=3.15"\n[dependency-groups]\ndev=["example>=1"]\n'
         manifest.write_bytes(original)
         (self.project / "uv.toml").write_bytes(b'override-dependencies=["example @ https://example.invalid/example.whl"]\n')
-        with patch.object(dependencies, "run_safe_command", side_effect=AssertionError("unexpected uv invocation")):
+        with attribute(dependencies, "run_safe_command", raises(AssertionError("unexpected uv invocation"))):
             with pytest.raises(ValueError, match=r"uv\.toml: tool\.uv\.override-dependencies: example: Python pin updates do not support direct"):
                 dependencies.update_dev_pins(manifest)
             assert manifest.read_bytes() == original
@@ -582,7 +577,7 @@ class TestPythonUpdates:
             with subtests.test(requirement=requirement):
                 declaration = f'[[dependency-metadata]]\nname="extension"\nrequires-dist=["backend @ {requirement}"]\n'.encode()
                 path.write_bytes(declaration)
-                with patch.object(python_updates.dependencies, "update_project_groups", side_effect=AssertionError("started resolution")):
+                with attribute(python_updates.dependencies, "update_project_groups", raises(AssertionError("started resolution"))):
                     result, error = self.all_projects()
                 assert result == 1
                 assert "uv.toml:" in error
@@ -599,7 +594,7 @@ class TestPythonUpdates:
         )
         rust = self.project / "rust-toolchain.toml"
         rust.write_bytes(pin.replace(b"1.98.1", b"1.98.0"))
-        with patch.object(python_updates.toolchain.Runtime, "sync"):
+        with attribute(python_updates.toolchain.Runtime, "sync", returns(None)):
             result, errors = self.all_projects()
         assert result == 0, errors
         assert rust.read_bytes() == pin
@@ -613,7 +608,7 @@ class TestPythonUpdates:
         self.manifest.write_bytes(alternative)
         assert tomllib.loads(alternative.decode())["dependency-groups"]["dev"] == ["fixture-tool==1.0"]
         rust.write_bytes(pin.replace(b"1.98.1", b"1.98.0"))
-        with patch.object(python_updates.toolchain.Runtime, "sync"):
+        with attribute(python_updates.toolchain.Runtime, "sync", returns(None)):
             result, errors = self.all_projects()
         assert result == 0, errors
         assert rust.read_bytes() == pin
@@ -676,10 +671,10 @@ class TestPythonUpdates:
             return result
 
         with (
-            patch.object(python_updates.toolchain.Runtime, "sync", side_effect=lambda: cargo.write_bytes(cargo_edit) if failure == "cargo-edit" else None),
-            patch.object(python_updates.files, "replace_many", publish_then_edit),
-            patch.object(python_updates, "run_command_live", uv_command),
-            patch.object(Path, "read_bytes", read_manifest),
+            attribute(python_updates.toolchain.Runtime, "sync", staticmethod(lambda: cargo.write_bytes(cargo_edit) if failure == "cargo-edit" else None)),
+            attribute(python_updates.files, "replace_many", publish_then_edit),
+            attribute(python_updates, "run_command_live", uv_command),
+            attribute(Path, "read_bytes", read_manifest),
         ):
             result, errors = self.all_projects()
         assert result == 1
@@ -733,7 +728,7 @@ class TestPythonUpdates:
         )
         rust = self.project / "rust-toolchain.toml"
         rust.write_bytes(pin.replace(b"1.98.1", b"1.98.0"))
-        with patch.object(python_updates.toolchain.Runtime, "sync"):
+        with attribute(python_updates.toolchain.Runtime, "sync", returns(None)):
             result, errors = self.all_projects()
         assert result == 0, errors
         assert rust.read_bytes() == pin
@@ -765,7 +760,7 @@ class TestPythonUpdates:
                 member.write_bytes(b'[project]\nname="supplier"\nversion="0.1"\nrequires-python=">=3.15"\n' + declaration + b"\n")
                 rust.write_bytes(pin.replace(b"1.98.1", b"1.98.0"))
                 self.uv("lock")
-                with patch.object(python_updates.toolchain.Runtime, "sync"):
+                with attribute(python_updates.toolchain.Runtime, "sync", returns(None)):
                     result, errors = self.all_projects()
                 assert result == 0, errors
                 assert rust.read_bytes() == pin
@@ -809,11 +804,11 @@ class TestPythonUpdates:
             raise ValueError("interrupted workspace selection")
 
         with (
-            patch.object(python_updates.toolchain.Runtime, "inspect", return_value=()),
-            patch.object(python_updates.toolchain.Runtime, "sync"),
-            patch.object(python_updates.toolchain.Runtime, "project_environment", return_value=self.env),
+            attribute(python_updates.toolchain.Runtime, "inspect", returns(())),
+            attribute(python_updates.toolchain.Runtime, "sync", returns(None)),
+            attribute(python_updates.toolchain.Runtime, "project_environment", returns(self.env)),
         ):
-            with patch.object(python_updates.dependencies, "parse_resolution", side_effect=interrupted), redirect_stderr(io.StringIO()) as errors:
+            with attribute(python_updates.dependencies, "parse_resolution", interrupted), redirect_stderr(io.StringIO()) as errors:
                 assert cli.main(command) == 1
                 assert "interrupted workspace selection" in errors.getvalue()
             assert {path: path.read_bytes() for path in original} == original
@@ -973,8 +968,8 @@ class TestPythonUpdates:
         selected = self.project / "tools.toml"
         selected.write_bytes(b'[deps]\npython-projects=["tooling/scanner"]\n[toolchain.binaries]\ngitleaks="1.0.0"\n')
         with (
-            patch.object(python_updates.toolchain.Runtime, "inspect", return_value=[]),
-            patch.object(python_updates.toolchain.Runtime, "project_environment", return_value=self.env),
+            attribute(python_updates.toolchain.Runtime, "inspect", returns([])),
+            attribute(python_updates.toolchain.Runtime, "project_environment", returns(self.env)),
             redirect_stdout(io.StringIO()) as output,
             redirect_stderr(io.StringIO()) as errors,
         ):
@@ -1062,11 +1057,11 @@ class TestPythonUpdates:
         original = b'dependency-groups = { dev = ["fixture-tool==1.0"] } # keep\r\n'
         self.manifest.write_bytes(original)
         with (
-            patch.object(dependencies, "run_safe_command") as resolver,
+            attribute(dependencies, "run_safe_command", Recorder()) as resolver,
             pytest.raises(ValueError, match=r"\[dependency-groups\]\.dev.*standalone assignment.*inline tables"),
         ):
             dependencies.update_project_groups(self.manifest, uv="uv", env=self.env, toolchain=config.ToolchainSettings())
-        resolver.assert_not_called()
+        assert not resolver.calls
         assert self.manifest.read_bytes() == original
         assert not (self.project / "uv.lock").exists()
 
@@ -1079,9 +1074,9 @@ class TestPythonUpdates:
         )
         self.manifest.write_bytes(text.encode())
         assert dependencies.parse_project(text)[1] == []
-        with patch.object(dependencies, "run_safe_command") as resolver:
+        with attribute(dependencies, "run_safe_command", Recorder()) as resolver:
             assert dependencies.update_project_groups(self.manifest, uv="uv", env=self.env, toolchain=config.ToolchainSettings()) == {}
-        resolver.assert_not_called()
+        assert not resolver.calls
         assert self.manifest.read_bytes() == text.encode()
 
     def test_all_projects_upgrade_keeps_independent_requirements_and_environments(self):
@@ -1119,7 +1114,7 @@ class TestPythonUpdates:
                 raise subprocess.CalledProcessError(23, [command, *args], stderr="injected late synchronization failure")
             return result
 
-        with patch.object(python_updates, "run_command_live", side_effect=sync_then_fail):
+        with attribute(python_updates, "run_command_live", sync_then_fail):
             code, diagnostic = self.all_projects()
         assert code == 1
         assert "injected late synchronization failure" in diagnostic

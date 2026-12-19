@@ -9,11 +9,11 @@ import warnings
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
 
 import pytest
 
 from research_repo_tools.cli import main
+from tests.doubles import Recorder, attribute, raises, substitute
 from tests.fixtures.notebooks import code
 
 
@@ -32,7 +32,7 @@ class Consumer:
     def run_cli(self, action, *options):
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            status = main(["--root", str(self.root), "notebooks", action, self.path.name, *options])
+            status = main(["--root", str(self.root), "notebooks", action, str(self.path.relative_to(self.root)), *options])
         return status, out.getvalue(), err.getvalue()
 
     def configure(self, advice):
@@ -44,6 +44,14 @@ class Consumer:
 
 
 class TestExecutionPreflight(Consumer):
+    @pytest.mark.parametrize("failure", [ModuleNotFoundError("No module named 'inner'", name="inner"), ImportError("missing symbol")])
+    def test_broken_dependency_preserves_import_diagnostic(self, failure):
+        with substitute("research_repo_tools.notebooks.import_module", raises(failure)):
+            status, out, err = self.run_cli("check")
+        assert status == 1 and out == ""
+        assert "nbformat" in err and str(failure) in err
+        assert "notebooks sync" not in err
+
     def test_installed_notebook_extra_resolves_node_annotations(self, subtests):
         from typing import get_type_hints
 
@@ -67,9 +75,9 @@ class TestExecutionPreflight(Consumer):
         originals = {path: path.read_bytes() for path in entries if path.is_file()}
         out, err = io.StringIO(), io.StringIO()
         with (
-            patch("research_repo_tools.notebooks.runtime", side_effect=AssertionError("runtime inspected before preflight")) as runtime,
-            patch("research_repo_tools.notebooks._execute", side_effect=AssertionError("kernel started before preflight")) as execute,
-            patch("research_repo_tools.files.replace_many", side_effect=AssertionError("files published before preflight")) as publish,
+            substitute("research_repo_tools.notebooks.runtime", Recorder(raises(AssertionError("runtime inspected before preflight")))) as runtime,
+            substitute("research_repo_tools.notebooks._execute", Recorder(raises(AssertionError("kernel started before preflight")))) as execute,
+            substitute("research_repo_tools.files.replace_many", Recorder(raises(AssertionError("files published before preflight")))) as publish,
             contextlib.redirect_stdout(out),
             contextlib.redirect_stderr(err),
         ):
@@ -77,9 +85,9 @@ class TestExecutionPreflight(Consumer):
         assert status == 1
         assert out.getvalue() == ""
         assert message in err.getvalue()
-        runtime.assert_not_called()
-        execute.assert_not_called()
-        publish.assert_not_called()
+        assert not runtime.calls
+        assert not execute.calls
+        assert not publish.calls
         assert set(self.root.rglob("*")) == entries
         assert {path: path.read_bytes() for path in originals} == originals
 
@@ -98,7 +106,7 @@ class TestExecutionPreflight(Consumer):
             return original_publish(updates, **kwargs)
 
         errors = io.StringIO()
-        with patch.object(files, "replace_many", side_effect=publish), contextlib.redirect_stderr(errors):
+        with attribute(files, "replace_many", publish), contextlib.redirect_stderr(errors):
             status = main(["--root", str(self.root), "notebooks", "clear", str(self.path)])
         assert status == 1, errors.getvalue()
         assert "changed before publication" in errors.getvalue()
@@ -191,7 +199,7 @@ class TestInspection(Consumer):
         from research_repo_tools import notebooks
 
         outputs = json.loads('"typo"')
-        with patch.object(notebooks, "selected", side_effect=AssertionError("must reject policy before reading notebooks")):
+        with attribute(notebooks, "selected", raises(AssertionError("must reject policy before reading notebooks"))):
             with pytest.raises(ValueError, match="notebooks.outputs must be clear or preserve"):
                 notebooks.check([self.path], outputs=outputs)
 
@@ -312,6 +320,7 @@ class TestInspection(Consumer):
         self.write([code()])
         status, out, err = self.run_cli("inspect", "missing.ipynb", "--json")
         assert (status, out) == (1, "")
+        assert "missing.ipynb" in err
 
     def test_duplicate_keys_never_expose_private_payloads(self, subtests):
         for field in ("source", "metadata", "outputs"):
@@ -372,13 +381,13 @@ class TestAdvice(Consumer):
         cell["metadata"] = {"private marker": "\ud800"}
         original = self.write([cell])
         out, err = io.StringIO(), io.StringIO()
-        with patch("research_repo_tools.notebooks._execute") as execute, contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        with substitute("research_repo_tools.notebooks._execute", Recorder()) as execute, contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             status = main(["--root", str(self.root), "notebooks", "execute", str(self.path)])
         assert status == 1
         assert out.getvalue() == ""
         assert "unpaired Unicode surrogate" in err.getvalue()
         assert "private marker" not in err.getvalue()
-        execute.assert_not_called()
+        assert not execute.calls
         assert not (self.root / "target").exists()
         assert self.path.read_bytes() == original
 
@@ -604,14 +613,14 @@ class TestInstallPolicy(Consumer):
                         "    -1,\n    None,\n    None,\n    None,\n    None,\n    None,\n    True,\n"
                         f"    {shell},\n" + ("    check=True,\n    timeout=10,\n" if function == "run" else "") + ")"
                     )
-                    with subtests.test(windows=windows, function=function, shell=shell), patch("research_repo_tools.notebook_policy._WINDOWS", windows):
+                    with subtests.test(windows=windows, function=function, shell=shell), substitute("research_repo_tools.notebook_policy._WINDOWS", windows):
                         original = self.write([code(source, "positional-shell")])
                         status, _out, err = self.run_cli("lint")
                         assert ("dependency-install" in err) == bool(shell)
                         assert status == int(shell), err
                         assert self.path.read_bytes() == original
             source = 'import subprocess\n\nsubprocess.Popen("echo safe & pip install never-executed", shell=1)'
-            with subtests.test(windows=windows, keyword=True), patch("research_repo_tools.notebook_policy._WINDOWS", windows):
+            with subtests.test(windows=windows, keyword=True), substitute("research_repo_tools.notebook_policy._WINDOWS", windows):
                 original = self.write([code(source, "truthy-shell")])
                 status, _out, err = self.run_cli("lint")
                 assert status == 1, err
@@ -631,7 +640,7 @@ class TestInstallPolicy(Consumer):
                 ('import subprocess\n\nsubprocess.run("pip install never-executed", check=True, timeout=10)', windows),
             )
             for source, expected in cases:
-                with subtests.test(windows=windows, source=source), patch("research_repo_tools.notebook_policy._WINDOWS", windows):
+                with subtests.test(windows=windows, source=source), substitute("research_repo_tools.notebook_policy._WINDOWS", windows):
                     original = self.write([code(source, "native-command-grammar")])
                     status, _out, err = self.run_cli("lint")
                     assert ("dependency-install" in err) == expected
@@ -646,7 +655,7 @@ class TestInstallPolicy(Consumer):
             (True, "import os\nos.system('echo \"^\" & pip install never-executed')", True),
         )
         for windows, source, expected in cases:
-            with subtests.test(windows=windows, source=source), patch("research_repo_tools.notebook_policy._WINDOWS", windows):
+            with subtests.test(windows=windows, source=source), substitute("research_repo_tools.notebook_policy._WINDOWS", windows):
                 original = self.write([code(source, "shell-boundaries")])
                 status, _out, err = self.run_cli("lint")
                 assert ("dependency-install" in err) == expected
@@ -705,7 +714,7 @@ class TestInstallPolicy(Consumer):
         source = 'import subprocess\n\nsubprocess.run(["echo", "&&", "pip", "install", "never-executed"], shell=True, check=True, timeout=10)'
         original = self.write([code(source, "shell-vector")])
         for windows in (False, True):
-            with subtests.test(windows=windows), patch("research_repo_tools.notebook_policy._WINDOWS", windows):
+            with subtests.test(windows=windows), substitute("research_repo_tools.notebook_policy._WINDOWS", windows):
                 status, _out, err = self.run_cli("lint")
                 if windows:
                     assert status == 1

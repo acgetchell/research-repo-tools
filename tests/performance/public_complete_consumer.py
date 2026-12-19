@@ -21,7 +21,6 @@ from pathlib import Path
 from stat import S_ISFIFO
 from types import SimpleNamespace
 from typing import override
-from unittest.mock import patch
 from urllib.parse import unquote
 
 import pytest
@@ -71,7 +70,9 @@ from research_repo_tools.run_presentation import (
 )
 from research_repo_tools.run_reports import load_latest_run, load_run_report_plan
 from research_repo_tools.text_lines import inspect_lines
+from tests.doubles import Recorder, attribute, raises, returns, substitute, temporary_mapping
 from tests.fixture_environment import git_environment
+from tests.fixtures import snapshot
 from tests.fixtures.measurements import BENCHMARK, GATE, fixture, measured
 
 # A small renderer-1 report fixture, independent of the current renderer. Its
@@ -349,7 +350,7 @@ source="tag"
 class TestCompleteConsumer:
     def test_measurement_commands_preserve_the_interpreter_path(self):
         python = r"C:\build tools\🧪\python.exe"
-        with tempfile.TemporaryDirectory() as directory, patch.object(sys, "executable", python):
+        with tempfile.TemporaryDirectory() as directory, attribute(sys, "executable", python):
             plan = fixture(Path(directory))
         for phase in (plan.baseline, plan.current):
             assert (phase.command[0], phase.gate[0]) == (python, python)
@@ -405,7 +406,7 @@ class TestCompleteConsumer:
             root = Path(directory)
             plan = fixture(root)
             plan = replace(plan, measurement=replace(plan.measurement, minimum_release="v1.0.0"))
-            before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+            before = snapshot(root)
             # Missing paths prove rejection precedes checkout resolution, snapshots,
             # worktrees, captured-harness writes, discovery, gates and timing.
             absent = root / "absent"
@@ -418,7 +419,7 @@ class TestCompleteConsumer:
                         measure_prepared_pair(absent / "baseline", absent / "current", plan, pair)
             with pytest.raises(ValueError, match="requires v1.0.0 or newer"):
                 measure_checkout(absent, plan.measurement, "v0.9.9", mode="tag")
-            assert {path: path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
+            assert snapshot(root) == before
 
     def test_installed_cli_minimum_release_leaves_outputs_and_git_untouched(self, subtests):
         with tempfile.TemporaryDirectory() as directory:
@@ -426,7 +427,7 @@ class TestCompleteConsumer:
             fixture(root)
             configuration = root / "benchmark.toml"
             configuration.write_bytes(b'minimum-release="v1.0.0"\n' + configuration.read_bytes())
-            before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+            before = snapshot(root)
             for current, baseline in (("v1.1.0", "v0.9.9"), ("v0.9.9", "v1.0.0")):
                 with subtests.test(current=current, baseline=baseline):
                     result = subprocess.run(
@@ -457,7 +458,7 @@ class TestCompleteConsumer:
                     assert b"requires v1.0.0 or newer" in result.stderr
                     assert not (root / ".git").exists()
                     assert not (root / "output").exists()
-                    assert {path: path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
+                    assert snapshot(root) == before
 
     def test_report_policy_cannot_alias_mutable_outputs(self, subtests):
         with tempfile.TemporaryDirectory() as directory:
@@ -483,10 +484,10 @@ class TestCompleteConsumer:
                         encoding="utf-8",
                         newline="\n",
                     )
-                    before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+                    before = snapshot(root)
                     with pytest.raises(ValueError, match="duplicate|alias"):
                         load_run_report_plan(root, "report.toml", payload="run.json", manifest="manifest.json")
-                    assert {path: path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
+                    assert snapshot(root) == before
 
     @pytest.mark.skipif(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", reason="Git mutations disabled by local policy")
     def test_installed_cli_declarative_measure_save_retain_render_publish(self, resources):
@@ -497,7 +498,7 @@ class TestCompleteConsumer:
 
     def _declarative_workflow(self, resources, *, native):
         if native:
-            resources.enter_context(patch.dict(os.environ, git_environment(), clear=True))
+            resources.enter_context(temporary_mapping(os.environ, git_environment(), clear=True))
         with tempfile.TemporaryDirectory(prefix="consumer café ") as directory:
             root = Path(directory).resolve() / "consumer"
             fixture(root)
@@ -620,7 +621,7 @@ source="tag"
                 (old / "src/point.txt").write_bytes(b"10")
                 plan = load_measurement(root, "benchmark.toml")
                 assert isinstance(plan, CommonHarnessPlan)
-                with patch("research_repo_tools.measurement.resolve_revision", side_effect=lambda path, _: baseline if path == old else current):
+                with substitute("research_repo_tools.measurement.resolve_revision", lambda path, _: baseline if path == old else current):
                     retained = measure_prepared_pair(old, new, plan, ReleasePair("v1.1.0", "v1.0.0"))
                 publish_evidence(retained, root / "scratch/run.json", root / "scratch/evidence.json")
             cli("verify", "scratch/run.json", "scratch/evidence.json", "--measurement", "benchmark.toml")
@@ -751,10 +752,10 @@ raw-files=["benchmark.json", "estimates.json", "sample.json", "tukey.json"]
                     local = replace(evidence, sources=tuple(sources.items()))
                     assert validate_run_evidence(local) == validate_run_evidence(evidence)
                     publish_evidence(local, root / "run.json", root / "manifest.json")
-                    before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+                    before = snapshot(root)
                     with pytest.raises(ValueError, match="cannot be promoted"):
                         load_run_report_plan(root, "report.toml", payload="run.json", manifest="manifest.json")
-                    assert {path: path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
+                    assert snapshot(root) == before
 
     def test_historical_same_release_identical_source_run_remains_readable(self):
         evidence = retained_fixture()
@@ -795,7 +796,7 @@ raw-files=["benchmark.json", "estimates.json", "sample.json", "tukey.json"]
                 )
                 phases[phase] = replace(selected, policy=DiscoveryPolicy(discovery, sampling=UniformCount(3)))
             plan = replace(plan, **phases, series=(*plan.series, DiscoveredSeries("all library", "current", ("*",), ("reference*",))))
-            with patch("research_repo_tools.measurement.resolve_revision", return_value="a" * 40):
+            with substitute("research_repo_tools.measurement.resolve_revision", returns("a" * 40)):
                 evidence = measure_prepared_pair(baseline, current, plan, ReleasePair("v1.1.0", "v1.0.0"))
             run = validate_run_policy(evidence, plan)
             assert run.series[-1].rows == (("library / 2", "library / 2"),)
@@ -866,9 +867,9 @@ raw-files=["benchmark.json", "estimates.json", "sample.json", "tukey.json"]
                 (root / "README.md").write_bytes(b"# Fixture\n<!-- BEGIN -->\nold\n<!-- END -->\n".replace(b"\n", newline))
                 (root / "format.toml").write_bytes(b'[global]\nenable = ["MD013", "MD051", "MD057"]\n[MD013]\nline-length = 160\n')
                 (root / "publication.toml").write_text(config.replace("schema=2", 'schema=2\nformatter="format.toml"'), encoding="utf-8", newline="\n")
-                before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+                before = snapshot(root)
                 plan = load_publication(root, "publication.toml")
-                assert {path: path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
+                assert snapshot(root) == before
                 assert not (root / "exports").exists()
                 assert not (root / "figures").exists()
                 publish_publication(plan)
@@ -885,19 +886,21 @@ raw-files=["benchmark.json", "estimates.json", "sample.json", "tukey.json"]
             (root / "README.md").write_bytes(b"# Fixture\r\n<!-- BEGIN -->\r\nold\r\n<!-- END -->\r\n")
             (root / "format.toml").write_bytes(b"[global]\n")
             (root / "publication.toml").write_text(config.replace("schema=2", 'schema=2\nformatter="format.toml"'), encoding="utf-8", newline="\n")
-            before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
-            with patch("research_repo_tools.postprocess_changelog.format_markdown", side_effect=RuntimeError("formatter failed")):
+            before = snapshot(root)
+            with substitute("research_repo_tools.postprocess_changelog.format_markdown", raises(RuntimeError("formatter failed"))):
                 with pytest.raises(RuntimeError, match="formatter failed"):
                     load_publication(root, "publication.toml")
-            assert {path: path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
-            with patch("research_repo_tools.postprocess_changelog.format_markdown", side_effect=lambda text, *_, **__: text.replace("\r\n", "\n")) as formatter:
+            assert snapshot(root) == before
+            with substitute(
+                "research_repo_tools.postprocess_changelog.format_markdown", Recorder(lambda text, *_, **__: text.replace("\r\n", "\n"))
+            ) as formatter:
                 plan = load_publication(root, "publication.toml")
-            formatter.assert_called_once()
+            assert len(formatter.calls) == 1
             assert b"\r" not in dict(plan.outputs)["README.md"]
             (root / "format.toml").write_bytes(b"[global]\nline-length=80\n")
             with pytest.raises(ValueError, match="changed"):
                 publish_publication(plan)
-            assert (root / "README.md").read_bytes() == before[root / "README.md"]
+            assert (root / "README.md").read_bytes() == before["README.md"]
 
     def test_readme_generated_links_fit_raw_line_limit_without_changing_destinations(self):
         with tempfile.TemporaryDirectory(prefix="publication café ") as directory:
@@ -918,11 +921,11 @@ raw-files=["benchmark.json", "estimates.json", "sample.json", "tukey.json"]
             )
             (root / "publication.toml").write_text(config, encoding="utf-8", newline="\n")
             before = {path: path.read_bytes() for path in (root / "history").rglob("*") if path.is_file()}
-            with patch("research_repo_tools.publication.verify_tagged_files", return_value="b" * 40) as tags:
+            with substitute("research_repo_tools.publication.verify_tagged_files", Recorder(returns("b" * 40))) as tags:
                 plan = load_publication(root, "publication.toml")
                 publish_publication(plan)
                 assert publish_publication(load_publication(root, "publication.toml")) == ()
-            assert tags.called
+            assert bool(tags.calls)
             assert plan.git_checks[-1].tag == "v1.1.0"
             document = (root / "README.md").read_bytes()
             assert document.startswith(prefix)
@@ -957,7 +960,7 @@ raw-files=["benchmark.json", "estimates.json", "sample.json", "tukey.json"]
                 (root / "README.md").write_bytes(replacement)
                 return plan_publication(*args, **kwargs)
 
-            with patch("research_repo_tools.publication_config.plan_publication", side_effect=changed_document):
+            with substitute("research_repo_tools.publication_config.plan_publication", changed_document):
                 with pytest.raises(ValueError, match="document changed"):
                     load_publication(root, "publication.toml")
             assert (root / "README.md").read_bytes() == replacement
@@ -1181,10 +1184,10 @@ ratio-suffix="×"
                 if archive:
                     (root / "run.json").unlink()
                     (root / "envelope.json").unlink()
-                before = {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()}
+                before = snapshot(root)
                 plan = load_publication(root, "publication.toml")
                 assert "README.md: SHA-256" in preview_publication(plan)
-                assert before == {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()}
+                assert before == snapshot(root)
                 assert len(publish_publication(plan)) == 3
                 document = (root / "README.md").read_bytes()
                 assert b"| Dimension |" in document
@@ -1215,10 +1218,10 @@ ratio-suffix="×"
             for field in invalid:
                 with subtests.test(field=field):
                     (root / "publication.toml").write_text(config + "\n[table]\n" + field + "\n", encoding="utf-8", newline="\n")
-                    before = {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()}
+                    before = snapshot(root)
                     with pytest.raises(ValueError):
                         load_publication(root, "publication.toml")
-                    assert before == {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()}
+                    assert before == snapshot(root)
 
     def test_presentation_multiple_coordinates_order_and_missing_cells(self):
         original = retained_fixture()
@@ -1316,10 +1319,10 @@ ratio-suffix="×"
                 root = Path(directory).resolve()
                 config = presentation_fixture(root)
                 (root / "publication.toml").write_text(config.replace(old, new), encoding="utf-8", newline="\n")
-                before = {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()}
+                before = snapshot(root)
                 with pytest.raises((ValueError, FileNotFoundError)):
                     load_publication(root, "publication.toml")
-                assert before == {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()}
+                assert before == snapshot(root)
                 assert not (root / "figures").exists()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
@@ -1337,10 +1340,10 @@ ratio-suffix="×"
                     raise OSError("injected publication failure")
                 return real_replace(source, destination)
 
-            before = {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()}
-            with patch("research_repo_tools.files.os.replace", side_effect=fail_second), pytest.raises(OSError):
+            before = snapshot(root)
+            with substitute("research_repo_tools.files.os.replace", fail_second), pytest.raises(OSError):
                 publish_publication(plan)
-            assert before == {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()}
+            assert before == snapshot(root)
 
     def test_presentation_retained_selection_detects_changed_pointer_and_reserves_history(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1396,7 +1399,7 @@ ratio-suffix="×"
                 publish_evidence(replace(evidence, sources=tuple(sources.items())), root / "run.json", root / "envelope.json")
                 config = 'repository="example/project"\ntag-policy="prepare"\ncurrent-sources=["source.rs"]\ncurrent-harness=["harness.rs"]\n' + config
                 (root / "publication.toml").write_text(config, encoding="utf-8", newline="\n")
-                with patch("research_repo_tools.publication.run_git_bytes", return_value=subprocess.CompletedProcess([], 1, b"", b"")):
+                with substitute("research_repo_tools.publication.run_git_bytes", returns(subprocess.CompletedProcess([], 1, b"", b""))):
                     plan = load_publication(root, "publication.toml")
                     assert plan.git_checks[-1].tag == "v1.1.0"
                     document = dict(plan.outputs)["README.md"]
@@ -1431,8 +1434,8 @@ ratio-suffix="×"
                     (root / name).write_bytes(b"original source\r\n")
                     plan = load_publication(root, "publication.toml")
                 with (
-                    patch("research_repo_tools.publication.run_git_bytes", return_value=subprocess.CompletedProcess([], 0, b"", b"")),
-                    patch("research_repo_tools.publication.verify_tagged_files", side_effect=ValueError("tag bytes differ")),
+                    substitute("research_repo_tools.publication.run_git_bytes", returns(subprocess.CompletedProcess([], 0, b"", b""))),
+                    substitute("research_repo_tools.publication.verify_tagged_files", raises(ValueError("tag bytes differ"))),
                     pytest.raises(ValueError, match="tag bytes differ"),
                 ):
                     publish_publication(plan)
@@ -1528,15 +1531,18 @@ ratio-suffix="×"
                 )
                 if matching == "missing":
                     plan = replace(plan, current=replace(plan.current, policy=CompletePolicy(("library / 2", "reference / 2"), sampling=UniformCount(3))))
-                with patch("research_repo_tools.measurement.resolve_revision", return_value="a" * 40):
+                with substitute("research_repo_tools.measurement.resolve_revision", returns("a" * 40)):
                     if matching is True:
                         evidence = measure_prepared_pair(baseline, current, plan, ReleasePair("v1.1.0", "v1.0.0"))
                         validate_run_evidence(evidence)
                         assert dict(evidence.sources[0][1].context)["discovery-inventory"] == dict(evidence.sources[1][1].context)["discovery-inventory"]
                     else:
-                        with patch("research_repo_tools.common_measurement.run_command_live") as live, pytest.raises(ValueError, match="before timing"):
+                        with (
+                            substitute("research_repo_tools.common_measurement.run_command_live", Recorder()) as live,
+                            pytest.raises(ValueError, match="before timing"),
+                        ):
                             measure_prepared_pair(baseline, current, plan, ReleasePair("v1.1.0", "v1.0.0"))
-                        live.assert_not_called()
+                        assert not live.calls
 
     def test_mixed_case_phase_path_reaches_probes_discovery_gates_and_measurement(self):
         with tempfile.TemporaryDirectory(prefix="phase path café ") as directory:
@@ -1568,7 +1574,10 @@ ratio-suffix="×"
                     policy=discovery,
                 )
             plan = replace(plan, measurement=replace(plan.measurement, probes=(("python", (python.name, "--version")),)), **phases)
-            with patch("research_repo_tools.measurement.resolve_revision", return_value="a" * 40), patch.dict(os.environ, {"PATH": str(root / "absent")}):
+            with (
+                substitute("research_repo_tools.measurement.resolve_revision", returns("a" * 40)),
+                temporary_mapping(os.environ, {"PATH": str(root / "absent")}),
+            ):
                 evidence = measure_prepared_pair(baseline, current, plan, ReleasePair("v1.1.0", "v1.0.0"))
             run = validate_run_evidence(evidence)
             assert isinstance(run, CompleteRun)
@@ -1612,7 +1621,7 @@ if '--list' in sys.argv:
             assert isinstance(plan.baseline.policy, DiscoveryPolicy)
             shutil.copytree(current, baseline)
             (baseline / "src/point.txt").write_bytes(b"10")
-            with patch("research_repo_tools.measurement.resolve_revision", return_value="a" * 40):
+            with substitute("research_repo_tools.measurement.resolve_revision", returns("a" * 40)):
                 evidence = measure_prepared_pair(baseline, current, plan, ReleasePair("v1.1.0", "v1.0.0"))
             run = validate_run_evidence(evidence)
             assert isinstance(run, CompleteRun)
@@ -1644,12 +1653,12 @@ if '--list' in sys.argv:
                 policy = DiscoveryPolicy(DiscoveryPlan((DiscoveryCommand("suite", (sys.executable, "-c", code)),)), sampling=UniformCount(3))
                 plan = replace(plan, baseline=replace(plan.baseline, policy=policy))
                 with (
-                    patch("research_repo_tools.measurement.resolve_revision", return_value="a" * 40),
-                    patch("research_repo_tools.common_measurement.run_command_live") as live,
+                    substitute("research_repo_tools.measurement.resolve_revision", returns("a" * 40)),
+                    substitute("research_repo_tools.common_measurement.run_command_live", Recorder()) as live,
                     pytest.raises(ValueError, match="omits series IDs|discovery produced timing output"),
                 ):
                     measure_prepared_pair(baseline, current, plan, ReleasePair("v1.1.0", "v1.0.0"))
-                live.assert_not_called()
+                assert not live.calls
                 if failure == "leaked output":
                     assert (baseline / "target/criterion").is_dir()
 
@@ -1657,7 +1666,7 @@ if '--list' in sys.argv:
         # Replace only the process module's provider; global OS identity is intact.
         for reported in ("arm64", "unavailable", "unknown"):
             provider = SimpleNamespace(system=lambda: "Windows", machine=lambda: "arm64", processor=lambda: "arm64")
-            with patch.object(process, "platform", provider), patch.dict(process.os.environ, {"PROCESSOR_IDENTIFIER": reported}):
+            with attribute(process, "platform", provider), temporary_mapping(process.os.environ, {"PROCESSOR_IDENTIFIER": reported}):
                 assert process.cpu_description() == "unavailable"
 
     def test_common_harness_samples_reference_phase_and_exact_bytes(self):
@@ -1693,7 +1702,7 @@ if '--list' in sys.argv:
                 validate_run_evidence(unknown_evidence)
 
     def test_recorded_provenance_unknowns_escaping_redaction_and_offline_determinism(self, subtests):
-        with patch("research_repo_tools.common_measurement.capture_provenance", side_effect=AssertionError("retained setup must not probe")):
+        with substitute("research_repo_tools.common_measurement.capture_provenance", raises(AssertionError("retained setup must not probe"))):
             evidence = retained_fixture()
         run = validate_run_evidence(evidence)
         assert isinstance(run, CompleteRun)
@@ -1734,9 +1743,9 @@ if '--list' in sys.argv:
         evidence = replace(evidence, sources=tuple(sources))
         original = serialize_evidence(evidence)
         with (
-            patch("research_repo_tools.host_metadata.capture_host", side_effect=AssertionError("must not capture publisher")),
-            patch("research_repo_tools.measurement.capture_provenance", side_effect=AssertionError("must not probe")),
-            patch.dict(os.environ, {"API_TOKEN": "publisher-secret"}),
+            substitute("research_repo_tools.host_metadata.capture_host", raises(AssertionError("must not capture publisher"))),
+            substitute("research_repo_tools.measurement.capture_provenance", raises(AssertionError("must not probe"))),
+            temporary_mapping(os.environ, {"API_TOKEN": "publisher-secret"}),
         ):
             report = render_run(evidence).decode()
             assert render_run(evidence).decode() == report
@@ -1805,7 +1814,7 @@ if '--list' in sys.argv:
             assert "../../history/caf%C3%A9%20retained%20%28%2396%29/" in (root / "reports/deep/café report.md").read_text(encoding="utf-8")
             (root / "new.json").unlink()
             (root / "manifest.json").unlink()
-            with patch("research_repo_tools.host_metadata.capture_host", side_effect=AssertionError("offline must not probe")):
+            with substitute("research_repo_tools.host_metadata.capture_host", raises(AssertionError("offline must not probe"))):
                 assert not load_run_report_plan(root, "report.toml").changed_paths
             index = json.loads((archive / "index.json").read_bytes())
             assert index["schema"] == "research-repo-tools/run-index/v2"
@@ -1848,7 +1857,7 @@ if '--list' in sys.argv:
             root = Path(directory)
             publish_evidence(evidence, root / "run.json", root / "evidence.json")
             (root / "report.toml").write_bytes(b'schema=2\ncurrent="docs/current.md"\narchive="docs/history"\ntitle="Timing"\n')
-            with patch("research_repo_tools.host_metadata.capture_host", side_effect=AssertionError("offline must not probe")):
+            with substitute("research_repo_tools.host_metadata.capture_host", raises(AssertionError("offline must not probe"))):
                 publish_publication(load_run_report_plan(root, "report.toml", payload="run.json", manifest="evidence.json"))
                 assert not load_run_report_plan(root, "report.toml").changed_paths
             retained = root / "docs/history/runs" / run_identity(evidence)
@@ -1966,10 +1975,10 @@ if '--list' in sys.argv:
             for archive, current in (("history", "history/RUNS/current.md"), ("history", "HISTORY/runs/current.md"), ("café", "cafe\u0301/runs/current.md")):
                 with subtests.test(archive=archive, current=current):
                     (root / "report.toml").write_bytes(f'schema=2\ncurrent="{current}"\narchive="{archive}"\ntitle="Timing"\n'.encode("utf-8"))
-                    before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+                    before = snapshot(root)
                     with pytest.raises(ValueError, match="overlapping target paths"):
                         load_run_report_plan(root, "report.toml", payload="new.json", manifest="manifest.json")
-                    assert {path: path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
+                    assert snapshot(root) == before
                     assert not (root / archive / "runs").exists()
 
     def test_cli_render_file_links_external_evidence_and_stdout_is_unlinked(self, subtests):
@@ -1982,7 +1991,7 @@ if '--list' in sys.argv:
             consumer.mkdir()
             base = ["--root", str(consumer), "performance", "render", str(payload), str(manifest)]
             for name in ("reports/deep/report.md", str(root / "external/report.md")):
-                with subtests.test(output=name), patch("research_repo_tools.host_metadata.capture_host", side_effect=AssertionError("offline must not probe")):
+                with subtests.test(output=name), substitute("research_repo_tools.host_metadata.capture_host", raises(AssertionError("offline must not probe"))):
                     assert main([*base, "--output", name]) == 0
                     output = Path(name) if Path(name).is_absolute() else consumer / name
                     report = output.read_text(encoding="utf-8")
@@ -1996,7 +2005,7 @@ if '--list' in sys.argv:
             assert "publication paths not supplied" in stream.getvalue()
             # Model commonpath's native Windows different-drive rejection at
             # the owning seam; global OS identity and real paths stay intact.
-            with patch("research_repo_tools.performance.commonpath", side_effect=ValueError("different drives")):
+            with substitute("research_repo_tools.performance.commonpath", raises(ValueError("different drives"))):
                 assert main([*base, "--output", "unlinked.md"]) == 0
             assert "publication paths not supplied" in (consumer / "unlinked.md").read_text(encoding="utf-8")
 
@@ -2025,7 +2034,7 @@ if '--list' in sys.argv:
                 (root / "history/latest.json").write_bytes(deterministic_json({"schema": "research-repo-tools/latest-run/v1", "run": entry}))
                 (root / "report.toml").write_bytes(b'schema=2\ncurrent="current.md"\narchive="history"\ntitle="Timing"\n')
                 before = {path: path.read_bytes() for path in retained.iterdir()}
-                with patch("research_repo_tools.host_metadata.capture_host", side_effect=AssertionError("offline must not probe")):
+                with substitute("research_repo_tools.host_metadata.capture_host", raises(AssertionError("offline must not probe"))):
                     assert load_latest_run(root, "history") == evidence
                     publish_publication(load_run_report_plan(root, "report.toml"))
                     assert not load_run_report_plan(root, "report.toml").changed_paths
@@ -2065,7 +2074,7 @@ if '--list' in sys.argv:
             return validated
 
         selection = {"payload": payload, "manifest": manifest} if explicit else {}
-        with patch.object(reports, "_history", side_effect=replace_after_history_check), pytest.raises(ValueError, match="validated input changed"):
+        with attribute(reports, "_history", replace_after_history_check), pytest.raises(ValueError, match="validated input changed"):
             load_run_report_plan(tmp_path, "report.toml", **selection)
 
     def test_cli_measure_promote_repeat_runs_offline_and_corrupt_pointer(self):
@@ -2085,8 +2094,8 @@ if '--list' in sys.argv:
 
             base = ["--root", str(root), "performance"]
             with (
-                patch("research_repo_tools.measurement.temporary_worktree", worktree),
-                patch("research_repo_tools.measurement.resolve_revision", return_value="a" * 40),
+                substitute("research_repo_tools.measurement.temporary_worktree", worktree),
+                substitute("research_repo_tools.measurement.resolve_revision", returns("a" * 40)),
             ):
                 assert (
                     main(
@@ -2122,7 +2131,7 @@ if '--list' in sys.argv:
             assert len(list((root / "docs/runs/runs").iterdir())) == 2
             assert first_files == {path: path.read_bytes() for path in first_files}
             shutil.rmtree(root / "target")
-            with patch("research_repo_tools.host_metadata.capture_host", side_effect=AssertionError("offline must not probe")):
+            with substitute("research_repo_tools.host_metadata.capture_host", raises(AssertionError("offline must not probe"))):
                 assert main([*base, "promote", "report.toml", "--check"]) == 0
                 assert load_latest_run(root, "docs/runs") == second
             with redirect_stderr(io.StringIO()):
@@ -2206,8 +2215,8 @@ if '--list' in sys.argv:
                         "interrupt": "gate verification interrupted",
                     }
                     with (
-                        patch("research_repo_tools.measurement.resolve_revision", return_value="a" * 40),
-                        patch("research_repo_tools.common_measurement.run_command_live", wraps=process.run_command_live) as native,
+                        substitute("research_repo_tools.measurement.resolve_revision", returns("a" * 40)),
+                        substitute("research_repo_tools.common_measurement.run_command_live", Recorder(process.run_command_live)) as native,
                     ):
                         if outcome == "success":
                             evidence = measure_prepared_pair(baseline, current, plan, ReleasePair("v1.1.0", "v1.0.0"), verify=verify, progress=reporter)
@@ -2215,7 +2224,7 @@ if '--list' in sys.argv:
                         else:
                             with pytest.raises(KeyboardInterrupt if outcome == "interrupt" else ValueError, match=errors[outcome]):
                                 measure_prepared_pair(baseline, current, plan, ReleasePair("v1.1.0", "v1.0.0"), verify=verify, progress=reporter)
-                            assert not any(call.args[1] == ("bench.py",) for call in native.call_args_list)
+                            assert not any(call.args[1] == ("bench.py",) for call in native.calls)
                     events = [json.loads(line) for line in output.getvalue().splitlines()]
                     gates = [event for event in events if event["state"] == "gate" and event["event"] != "budget"]
                     terminal = "finished" if outcome == "success" else "interrupted" if outcome == "interrupt" else "failed"
@@ -2249,7 +2258,7 @@ if '--list' in sys.argv:
                 else:
                     (baseline / "target/criterion/partial").mkdir(parents=True)
                 with (
-                    patch("research_repo_tools.measurement.resolve_revision", return_value="a" * 40),
+                    substitute("research_repo_tools.measurement.resolve_revision", returns("a" * 40)),
                     pytest.raises((ValueError, subprocess.CalledProcessError)) as raised,
                 ):
                     measure_prepared_pair(baseline, current, plan, ReleasePair("v1.1.0", "v1.0.0"))
@@ -2273,7 +2282,7 @@ if '--list' in sys.argv:
                     baseline=replace(plan.baseline, environment=(("OMP_NUM_THREADS", "1"),)),
                     current=replace(plan.current, environment=(("OMP_NUM_THREADS", "1" if matching else "2"),)),
                 )
-                with patch("research_repo_tools.measurement.resolve_revision", return_value="a" * 40):
+                with substitute("research_repo_tools.measurement.resolve_revision", returns("a" * 40)):
                     if matching:
                         evidence = measure_prepared_pair(baseline, current, plan, ReleasePair("v1.1.0", "v1.0.0"))
                         validate_run_evidence(evidence)
@@ -2281,9 +2290,12 @@ if '--list' in sys.argv:
                             assert json.loads(dict(source.context)["environment"]) == {"OMP_NUM_THREADS": "1"}
                             assert dict(source.context)["gate-status"] == "passed"
                     else:
-                        with patch("research_repo_tools.common_measurement.run_command_live") as run, pytest.raises(ValueError, match="before timing"):
+                        with (
+                            substitute("research_repo_tools.common_measurement.run_command_live", Recorder()) as run,
+                            pytest.raises(ValueError, match="before timing"),
+                        ):
                             measure_prepared_pair(baseline, current, plan, ReleasePair("v1.1.0", "v1.0.0"))
-                        run.assert_not_called()
+                        assert not run.calls
                         assert not (current / "target").exists()
                         assert not (baseline / "target").exists()
 
@@ -2312,7 +2324,7 @@ if '--list' in sys.argv:
     def test_supplemental_names_fail_before_tree_access(self, subtests):
         policy = CompletePolicy(("case",), sampling=UniformCount(3))
         for names in (("../escape.json",), ("benchmark.json",), ("Extra.json", "extra.json"), ("café.json", "cafe\u0301.json")):
-            with subtests.test(names=names), patch.object(Path, "walk", side_effect=AssertionError("unexpected tree access")):
+            with subtests.test(names=names), attribute(Path, "walk", raises(AssertionError("unexpected tree access"))):
                 with pytest.raises(ValueError):
                     collect_complete_sample(Path.cwd(), "new", policy, raw_files=names)
 
@@ -2345,7 +2357,7 @@ if '--list' in sys.argv:
             def is_file(path, *args, **kwargs):
                 return False if path == extra else original_is_file(path, *args, **kwargs)
 
-            with patch.object(Path, "is_file", is_file), patch.object(Path, "read_bytes", side_effect=AssertionError("read before file-kind validation")):
+            with attribute(Path, "is_file", is_file), attribute(Path, "read_bytes", raises(AssertionError("read before file-kind validation"))):
                 with pytest.raises(ValueError, match="regular JSON files"):
                     collect_complete_sample(root, "new", policy, raw_files=("tukey.json",))
             extra.write_bytes(b"not JSON")
@@ -2353,7 +2365,7 @@ if '--list' in sys.argv:
                 collect_complete_sample(root, "new", policy, raw_files=("tukey.json",))
             extra.unlink()
             extra.mkdir()
-            with patch.object(Path, "read_bytes", side_effect=AssertionError("read before file-kind validation")):
+            with attribute(Path, "read_bytes", raises(AssertionError("read before file-kind validation"))):
                 with pytest.raises(ValueError, match="regular JSON files"):
                     collect_complete_sample(root, "new", policy, raw_files=("tukey.json",))
 
@@ -2398,7 +2410,7 @@ else:
             (root / "Cargo.toml").write_bytes(native)
             (root / "profile.toml").write_bytes(b'schema=1\ncargo-manifest="Cargo.toml"\n[probes]\n')
             unknown = HostMetadata(None, None, None, None, None, None)
-            with patch("research_repo_tools.host_metadata.capture_host", return_value=unknown):
+            with substitute("research_repo_tools.host_metadata.capture_host", returns(unknown)):
                 payload = capture_profile(root, "profile.toml")
                 assert capture_profile(root, "profile.toml") == payload
             declaration = json.loads(payload)["declarations"]["cargo-manifest"]
@@ -2416,7 +2428,7 @@ else:
 
     def test_host_unknowns_profile_native_declarations_and_cli_output(self):
         unknown = HostMetadata(None, None, None, None, None, None, (("missing", None),))
-        with patch("research_repo_tools.host_metadata.capture_host", side_effect=AssertionError("must not recapture")):
+        with substitute("research_repo_tools.host_metadata.capture_host", raises(AssertionError("must not recapture"))):
             assert parse_host(serialize_host(unknown)) == unknown
         with tempfile.TemporaryDirectory(prefix="profiling café ") as directory:
             root = Path(directory).resolve()
@@ -2447,7 +2459,7 @@ else:
             fixture(root)
             configuration = (root / "profile.toml").read_text(encoding="utf-8").replace("schema=1", 'schema=1\nmeasurement="benchmark.toml"\nrelease="v1.1.0"')
             (root / "profile.toml").write_text(configuration, encoding="utf-8", newline="\n")
-            with patch("research_repo_tools.measurement.resolve_revision", return_value="a" * 40):
+            with substitute("research_repo_tools.measurement.resolve_revision", returns("a" * 40)):
                 captured = json.loads(capture_profile(root, "profile.toml"))
                 assert captured["source"]["revision"] == "a" * 40
                 assert captured["source"]["context"]["mode"] == "profiling"
@@ -2531,8 +2543,15 @@ class TestHeterogeneousConsumer:
             parsed = fixture(current)
             plan = CommonHarnessPlan(parsed.measurement, parsed.baseline, parsed.current, parsed.series)
             assert plan.schema == 2
+            for schema in (2, 3):
+                legacy = replace(plan, schema=schema)
+                assert legacy.backend == "worktree" and legacy.measurement.workloads == ()
+                with pytest.raises(ValueError, match="schema 4"):
+                    replace(legacy, backend="export")
+                with pytest.raises(ValueError, match="schema 4"):
+                    replace(legacy, measurement=replace(legacy.measurement, workloads=("input.json",)))
             shutil.copytree(current, baseline)
-            with patch("research_repo_tools.measurement.resolve_revision", return_value="a" * 40):
+            with substitute("research_repo_tools.measurement.resolve_revision", returns("a" * 40)):
                 evidence = measure_prepared_pair(baseline, current, plan, ReleasePair("v1.1.0", "v1.0.0"))
             assert evidence.payload_schema == RUN_SCHEMA
             assert validate_run_evidence(evidence).schema == RUN_SCHEMA
@@ -2748,11 +2767,11 @@ class TestHeterogeneousConsumer:
                 from research_repo_tools.common_measurement import run_command_live
 
                 with (
-                    patch("research_repo_tools.measurement.resolve_revision", return_value="a" * 40),
-                    patch("research_repo_tools.common_measurement.run_command_live", wraps=run_command_live) as live,
+                    substitute("research_repo_tools.measurement.resolve_revision", returns("a" * 40)),
+                    substitute("research_repo_tools.common_measurement.run_command_live", Recorder(run_command_live)) as live,
                 ):
                     evidence = measure_prepared_pair(baseline, current, plan, ReleasePair("v1.1.0", "v1.0.0"))
-                assert [call.args[1][0] for call in live.call_args_list] == ["gate.py", "gate.py", "bench.py", "bench.py"]
+                assert [call.args[1][0] for call in live.calls] == ["gate.py", "gate.py", "bench.py", "bench.py"]
                 assert evidence.payload_schema == RUN_SCHEMA_V2
                 run = validate_run_evidence(evidence)
                 assert isinstance(run, CompleteRun)
@@ -2770,7 +2789,7 @@ class TestHeterogeneousConsumer:
                 before = {path: path.read_bytes() for path in (root / "history/runs").rglob("*") if path.is_file()}
                 shutil.rmtree(current / "target")
                 shutil.rmtree(baseline / "target")
-                with patch("research_repo_tools.host_metadata.capture_host", side_effect=AssertionError("offline must not probe")):
+                with substitute("research_repo_tools.host_metadata.capture_host", raises(AssertionError("offline must not probe"))):
                     assert main([*base, "promote", "report.toml", "--check"]) == 0
                     assert load_latest_run(root, "history") == evidence
                 assert before == {path: path.read_bytes() for path in before}
@@ -2794,7 +2813,7 @@ class TestHeterogeneousConsumer:
                 ),
                 retained_fixture().sources,
             )
-            with patch("research_repo_tools.performance_acquisition.measure_pair", return_value=retained) as measure:
+            with substitute("research_repo_tools.performance_acquisition.measure_pair", Recorder(returns(retained))) as measure:
                 assert (
                     main(
                         [
@@ -2814,7 +2833,7 @@ class TestHeterogeneousConsumer:
                     )
                     == 0
                 )
-            assert measure.call_args.args[1] == plan
+            assert measure.calls[-1].args[1] == plan
             assert parse_evidence((root / "run.json").read_bytes(), (root / "envelope.json").read_bytes()) == retained
 
     def test_schema3_configuration_rejects_incomplete_or_ambiguous_maps_before_commands(self, subtests):
@@ -2833,9 +2852,13 @@ class TestHeterogeneousConsumer:
                 config.replace('"library / 2" = 10', '"library / 2" = 10, "library / 2" = 10'),
             ):
                 (root / "benchmark.toml").write_text(changed, encoding="utf-8", newline="\n")
-                with subtests.test(config=changed), patch("research_repo_tools.common_measurement.run_command_live") as live, pytest.raises(ValueError):
+                with (
+                    subtests.test(config=changed),
+                    substitute("research_repo_tools.common_measurement.run_command_live", Recorder()) as live,
+                    pytest.raises(ValueError),
+                ):
                     load_measurement(root, "benchmark.toml")
-                live.assert_not_called()
+                assert not live.calls
 
     def test_discovered_count_coverage_and_required_policy_compatibility_precede_gates(self, subtests):
         for failure in ("missing", "extra", "compatibility"):
@@ -2858,12 +2881,12 @@ class TestHeterogeneousConsumer:
                     )
                 shutil.copytree(current, baseline)
                 with (
-                    patch("research_repo_tools.measurement.resolve_revision", return_value="a" * 40),
-                    patch("research_repo_tools.common_measurement.run_command_live") as live,
+                    substitute("research_repo_tools.measurement.resolve_revision", returns("a" * 40)),
+                    substitute("research_repo_tools.common_measurement.run_command_live", Recorder()) as live,
                 ):
                     with pytest.raises(ValueError, match="sample count inventory differs" if failure != "compatibility" else "before timing"):
                         measure_prepared_pair(baseline, current, plan, ReleasePair("v1.1.0", "v1.0.0"))
-                live.assert_not_called()
+                assert not live.calls
                 assert not (current / "target/criterion").exists()
                 assert not (baseline / "target/criterion").exists()
 
@@ -2876,7 +2899,7 @@ class TestHeterogeneousConsumer:
                 shutil.copytree(current, baseline)
                 (root / phase / "src/point.txt").write_bytes(b"-1")
                 with (
-                    patch("research_repo_tools.measurement.resolve_revision", return_value="a" * 40),
+                    substitute("research_repo_tools.measurement.resolve_revision", returns("a" * 40)),
                     pytest.raises(ValueError, match=f"{phase} preflight gate failed"),
                 ):
                     measure_prepared_pair(baseline, current, plan, ReleasePair("v1.1.0", "v1.0.0"))

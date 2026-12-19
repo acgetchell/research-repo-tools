@@ -10,7 +10,7 @@ import json
 import re
 import tomllib
 import urllib.error
-from dataclasses import InitVar, asdict, dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, Protocol, override
 from urllib.parse import quote, unquote, urlsplit
@@ -287,13 +287,16 @@ class Artifact:
     url: str
     sha256: str
     size: int | None
-    index_source: InitVar[IndexedRelease | None] = None
+    index_source: IndexedRelease | None = None
 
     def matches_lock(self, url: str, digest: str, size: int | None) -> bool:
         """Match the URL, digest and any byte counts supplied by both sources."""
         return self.url == url and self.sha256 == digest and (size is None or self.size in (size, None))
 
-    def __post_init__(self, index_source: IndexedRelease | None) -> None:
+    def __post_init__(self) -> None:
+        index_source = self.index_source
+        if index_source is not None and not isinstance(index_source, IndexedRelease):
+            raise TypeError("artifact index source must be an IndexedRelease")
         if "/" in relative_path(self.filename):
             raise ValueError("artifact requires a plain filename")
         if _SHA256.fullmatch(string(self.sha256, "artifact SHA-256")) is None or (
@@ -334,8 +337,10 @@ class VerifiedSource:
 
 def _verified(source: Source, version: str, artifacts: tuple[Artifact, ...]) -> VerifiedSource:
     artifacts = tuple(sorted(artifacts, key=lambda item: item.filename))
+    # The selector already binds the index. Keep the original artifact wire format.
+    records = [{"filename": item.filename, "url": item.url, "sha256": item.sha256, "size": item.size} for item in artifacts]
     identity = json.dumps(
-        {"source": asdict(source), "version": version, "artifacts": [asdict(item) for item in artifacts]},
+        {"source": asdict(source), "version": version, "artifacts": records},
         sort_keys=True,
         separators=(",", ":"),
     ).encode("utf-8")

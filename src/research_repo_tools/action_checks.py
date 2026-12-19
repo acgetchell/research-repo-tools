@@ -4,7 +4,7 @@ from collections.abc import Iterable
 from pathlib import Path
 
 from research_repo_tools.action_policy import TAG, ActionPolicy, load_policy
-from research_repo_tools.workflow_uses import SHA, Use, references, version_comment, workflow_paths
+from research_repo_tools.workflow_uses import SHA, Use, decode_workflow, references, version_comment, workflow_paths
 
 
 def check(root: Path, policy: Path, inputs: list[str]) -> int:
@@ -19,7 +19,7 @@ def check(root: Path, policy: Path, inputs: list[str]) -> int:
         paths = workflow_paths(root, inputs)
     except ValueError as error:
         raise ValueError(f"{error}; checking {', '.join(sorted(selected))} in configured scope: {scope}") from error
-    validate_pins(policy, declaration, selected, scope, ((path, path.read_bytes().decode("utf-8-sig")) for path in paths))
+    validate_pins(policy, declaration, selected, scope, ((path, decode_workflow(path, path.read_bytes())) for path in paths))
     print(f"Actions pin consistency passed: {len(selected)} identities in {len(paths)} files; offline, no files changed.")
     return 0
 

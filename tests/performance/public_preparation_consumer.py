@@ -7,12 +7,11 @@ import re
 import subprocess
 import sys
 import tempfile
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
-from types import MappingProxyType
-from unittest.mock import patch
+from types import MappingProxyType, SimpleNamespace
 
 import pytest
 
@@ -33,6 +32,7 @@ from research_repo_tools.publication import publish_publication
 from research_repo_tools.release_discovery import PublishedRelease
 from research_repo_tools.release_pairs import ExplicitPair
 from research_repo_tools.toml_source import string_literal
+from tests.doubles import Recorder, attribute, expected_call, raises, returns, substitute, temporary_mapping
 
 CURRENT = "b" * 40
 BASELINE = "a" * 40
@@ -181,18 +181,19 @@ class TestPreparation:
             )
             metadata = f'<a href="{url}#sha256={digest}">{filename}</a>'.encode()
             environment = {key: value for key, value in os.environ.items() if not key.upper().startswith("UV_")}
-            with patch.dict(os.environ, environment, clear=True), patch("research_repo_tools._registry_requests._OPENER.open") as lookup:
-                page = index + "/torch/"
-                response = lookup.return_value.__enter__.return_value
-                response.status, response.url, response.length = 200, page, 0
-                response.read.return_value = metadata
+            page = index + "/torch/"
+            response = SimpleNamespace(status=200, url=page, length=0, read=Recorder(returns(metadata)))
+            with (
+                temporary_mapping(os.environ, environment, clear=True),
+                substitute("research_repo_tools._registry_requests._OPENER.open", Recorder(returns(nullcontext(response)))) as lookup,
+            ):
                 assert main(["--root", str(root), "performance", "prepare", "release.toml", "--release-intent"]) == 0
                 assert load_preparation(root, settings).current_revision == CURRENT
-                lookup.assert_called_once()
-                (request,) = lookup.call_args.args
+                assert len(lookup.calls) == 1
+                (request,) = lookup.calls[-1].args
                 assert (request.get_method(), request.full_url) == ("GET", page)
                 assert request.get_header("Accept") == "application/vnd.pypi.simple.v1+json, application/vnd.pypi.simple.v1+html;q=0.9, text/html;q=0.8"
-                response.read.assert_called_once_with(1024 * 1024 + 1)
+                assert response.read.calls == [expected_call(1024 * 1024 + 1)]
 
     def test_suite_selection_enforces_active_floors_with_availability_boundaries(self, subtests):
         with tempfile.TemporaryDirectory() as temporary:
@@ -212,8 +213,8 @@ class TestPreparation:
                     with subtests.test(scheduled=scheduled, bounds=bounds, current=current, baseline=baseline):
                         suite_fixture(root, bounds=bounds, scheduled=scheduled)
                         with (
-                            patch("research_repo_tools.source_exports.capture_source", side_effect=AssertionError("selection captured source")),
-                            patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("selection measured")),
+                            substitute("research_repo_tools.source_exports.capture_source", raises(AssertionError("selection captured source"))),
+                            substitute("research_repo_tools.common_measurement.run_command_live", raises(AssertionError("selection measured"))),
                         ):
                             if accepted:
                                 pair, working = select_measurement_pair(root, "measurement.toml", selection=ExplicitPair(current, baseline))
@@ -254,11 +255,10 @@ class TestPreparation:
                 errors = io.StringIO()
                 output = io.StringIO()
                 with (
-                    patch(
-                        "research_repo_tools.performance_release.published_releases",
-                        return_value=(PublishedRelease("v0.9.0", datetime(2024, 1, 1, tzinfo=UTC)),),
+                    substitute(
+                        "research_repo_tools.performance_release.published_releases", returns((PublishedRelease("v0.9.0", datetime(2024, 1, 1, tzinfo=UTC)),))
                     ),
-                    patch("research_repo_tools.common_measurement.run_command_live", side_effect=AssertionError("preparation measured")),
+                    substitute("research_repo_tools.common_measurement.run_command_live", raises(AssertionError("preparation measured"))),
                     redirect_stderr(errors),
                     redirect_stdout(output),
                 ):
@@ -273,7 +273,7 @@ class TestPreparation:
 
         environment = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
         environment.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
-        resources.enter_context(patch.dict(os.environ, environment, clear=True))
+        resources.enter_context(temporary_mapping(os.environ, environment, clear=True))
         with tempfile.TemporaryDirectory(prefix="native préparation ") as temporary:
             root = Path(temporary).resolve()
             settings = fixture(root)
@@ -304,8 +304,8 @@ class TestPreparation:
             git("tag", "v1.0.0")
             head = git("--no-pager", "rev-parse", "HEAD").decode().strip()
             before = {path: path.read_bytes() for path in (root / ".git").rglob("*") if path.is_file()}
-            with patch(
-                "research_repo_tools.performance_release.published_releases", return_value=(PublishedRelease("v1.0.0", datetime(2024, 1, 1, tzinfo=UTC)),)
+            with substitute(
+                "research_repo_tools.performance_release.published_releases", returns((PublishedRelease("v1.0.0", datetime(2024, 1, 1, tzinfo=UTC)),))
             ):
                 record = prepare_performance(root, settings)
             assert (record.current_revision, record.baseline_revision) == (head, head)
@@ -327,16 +327,16 @@ class TestPreparation:
                 return subprocess.CompletedProcess(args, 1, b"")
             return subprocess.CompletedProcess(args, 0, b"")
 
-        resources.enter_context(patch("research_repo_tools.performance_release.run_git_bytes", side_effect=git))
-        resources.enter_context(patch("research_repo_tools.performance_release.resolve_revision", side_effect=lambda root, ref: self.refs[ref]))
+        resources.enter_context(substitute("research_repo_tools.performance_release.run_git_bytes", git))
+        resources.enter_context(substitute("research_repo_tools.performance_release.resolve_revision", lambda root, ref: self.refs[ref]))
         resources.enter_context(
-            patch("research_repo_tools.performance_release.published_releases", return_value=(PublishedRelease("v1.0.0", datetime(2024, 1, 1, tzinfo=UTC)),))
+            substitute("research_repo_tools.performance_release.published_releases", returns((PublishedRelease("v1.0.0", datetime(2024, 1, 1, tzinfo=UTC)),)))
         )
 
     def test_release_preparation_guards_retained_inputs_before_fetch_and_discovery(self, resources, subtests):
         from research_repo_tools.release_backup import acquisition_directory
 
-        resources.enter_context(patch.dict(os.environ))
+        resources.enter_context(temporary_mapping(os.environ, {}))
         os.environ.pop("RRT_RELEASE_ACQUISITION", None)
         self.models(resources)
         with tempfile.TemporaryDirectory() as temporary:
@@ -354,8 +354,8 @@ class TestPreparation:
                         path.mkdir(parents=True)
                     else:
                         path.write_bytes(b"original retained evidence")
-                    with patch(
-                        "research_repo_tools.performance_release.select_measurement_pair", side_effect=AssertionError("rediscovered existing acquisition")
+                    with substitute(
+                        "research_repo_tools.performance_release.select_measurement_pair", raises(AssertionError("rediscovered existing acquisition"))
                     ):
                         self.calls.clear()
                         with pytest.raises(ValueError, match="existing acquisition"):
@@ -374,15 +374,19 @@ class TestPreparation:
             settings = fixture(root)
             retained = evidence(root)
             with (
-                patch("research_repo_tools.performance_acquisition.measure_pair", side_effect=AssertionError("preparation measured")),
-                patch("research_repo_tools.publication.publish_publication", side_effect=AssertionError("preparation published")),
+                substitute("research_repo_tools.performance_acquisition.measure_pair", raises(AssertionError("preparation measured"))),
+                substitute("research_repo_tools.publication.publish_publication", raises(AssertionError("preparation published"))),
             ):
                 record = prepare_performance(root, settings)
             assert record.identities == {"current": ("v1.1.0", CURRENT), "baseline": ("v1.0.0", BASELINE)}
             # Parsing in a separate interpreter proves the handoff needs no shell state.
             script = "from pathlib import Path; from research_repo_tools.performance_release import parse_preparation; import sys; r=parse_preparation(Path(sys.argv[1]).read_bytes()); print(r.current_revision, r.baseline_revision)"
             result = subprocess.run(
-                [sys.executable, "-I", "-X", "utf8", "-c", script, str(root / settings.preparation)], check=True, capture_output=True, encoding="utf-8"
+                [sys.executable, "-I", "-X", "utf8", "-c", script, str(root / settings.preparation)],
+                timeout=60,
+                check=True,
+                capture_output=True,
+                encoding="utf-8",
             )
             assert result.stdout.strip() == f"{CURRENT} {BASELINE}"
             captures = []
@@ -391,15 +395,15 @@ class TestPreparation:
                 captures.append(((root / settings.payload).read_bytes(), (root / settings.manifest).read_bytes()))
                 assert not (root / "history").exists()
 
-            with patch("research_repo_tools.performance_acquisition.measure_pair", return_value=retained) as acquire:
+            with substitute("research_repo_tools.performance_acquisition.measure_pair", Recorder(returns(retained))) as acquire:
                 measure_release(root, settings, allow_git_mutations=True, before_promotion=capture)
-                assert acquire.call_count == 1
+                assert len(acquire.calls) == 1
             assert captures == [serialize_evidence(retained)]
             original_readme = (root / "README.md").read_bytes()
             files = {path: path.read_bytes() for folder in ("history", "scratch") for path in (root / folder).rglob("*") if path.is_file()}
             with (
-                patch("research_repo_tools.performance_acquisition.measure_pair", side_effect=AssertionError("README measured")),
-                patch("research_repo_tools.performance_release.published_releases", side_effect=AssertionError("README fetched provider state")),
+                substitute("research_repo_tools.performance_acquisition.measure_pair", raises(AssertionError("README measured"))),
+                substitute("research_repo_tools.performance_release.published_releases", raises(AssertionError("README fetched provider state"))),
             ):
                 (root / "README.md").write_bytes(b"missing markers")
                 with pytest.raises(ValueError):
@@ -419,7 +423,7 @@ class TestPreparation:
 
     def test_candidate_runs_ordinary_then_slow_then_acquisition_and_reuses_exact_success(self, resources):
         self.models(resources)
-        resources.enter_context(patch("research_repo_tools.validation.resolve_revision", side_effect=lambda root, ref: self.refs[ref]))
+        resources.enter_context(substitute("research_repo_tools.validation.resolve_revision", lambda root, ref: self.refs[ref]))
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
             settings = fixture(root)
@@ -429,22 +433,22 @@ class TestPreparation:
             validate = ["--root", str(root), "validation", "release-tests", "checks.toml"]
             acquire = ["--root", str(root), "performance", "release", "release.toml", "--allow-git-mutations"]
             log = root / "calls"
-            with patch("research_repo_tools.performance_acquisition.measure_pair", return_value=evidence(root)) as measure:
-                with patch.dict(os.environ, {"FAIL_STAGE": "unit"}):
+            with substitute("research_repo_tools.performance_acquisition.measure_pair", Recorder(returns(evidence(root)))) as measure:
+                with temporary_mapping(os.environ, {"FAIL_STAGE": "unit"}):
                     assert main(acquire) == 1
                     assert log.read_bytes() == b"unit\n"
-                    measure.assert_not_called()
+                    assert not measure.calls
                 assert main([*validate, "ordinary"]) == 0
                 assert log.read_bytes() == b"unit\nunit\n"
-                with patch.dict(os.environ, {"FAIL_STAGE": "stress"}):
+                with temporary_mapping(os.environ, {"FAIL_STAGE": "stress"}):
                     assert main(acquire) == 1
                     assert log.read_bytes() == b"unit\nunit\nstress\n"
-                    measure.assert_not_called()
+                    assert not measure.calls
                 assert main([*validate, "slow"]) == 0
                 before = log.read_bytes()
                 assert main(acquire) == 0
                 assert log.read_bytes() == before
-                measure.assert_called_once()
+                assert len(measure.calls) == 1
                 (root / "source.py").write_bytes(b"# changed input\n")
                 assert main([*validate, "slow", "--reuse"]) == 0
                 assert log.read_bytes() == before + b"unit\nstress\n"
@@ -457,9 +461,9 @@ class TestPreparation:
 
     def test_acquisition_retains_only_the_source_environment_and_tools_that_passed(self, resources, subtests):
         self.models(resources)
-        resources.enter_context(patch("research_repo_tools.validation.resolve_revision", side_effect=lambda root, ref: self.refs[ref]))
+        resources.enter_context(substitute("research_repo_tools.validation.resolve_revision", lambda root, ref: self.refs[ref]))
         for change in ("input", "environment", "probe"):
-            with subtests.test(change=change), tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, RRT_TEST_FEATURE="original"):
+            with subtests.test(change=change), tempfile.TemporaryDirectory() as temporary, temporary_mapping(os.environ, {"RRT_TEST_FEATURE": "original"}):
                 root = Path(temporary).resolve()
                 fixture(root)
                 add_correctness_fixture(root)
@@ -477,11 +481,11 @@ class TestPreparation:
                     return evidence(root)
 
                 with (
-                    patch("research_repo_tools.performance_acquisition.measure_pair", side_effect=measure) as acquisition,
+                    substitute("research_repo_tools.performance_acquisition.measure_pair", Recorder(measure)) as acquisition,
                     pytest.raises(ValueError, match="correctness inputs changed"),
                 ):
                     measure_release(root, settings, allow_git_mutations=True)
-                acquisition.assert_called_once()
+                assert len(acquisition.calls) == 1
                 assert not (root / settings.payload).exists()
                 assert not (root / settings.manifest).exists()
                 assert not (root / "report.md").exists()
@@ -539,7 +543,7 @@ class TestPreparation:
 
     def test_generated_report_cannot_replace_the_correctness_declaration(self, resources):
         self.models(resources)
-        resources.enter_context(patch("research_repo_tools.validation.resolve_revision", side_effect=lambda root, ref: self.refs[ref]))
+        resources.enter_context(substitute("research_repo_tools.validation.resolve_revision", lambda root, ref: self.refs[ref]))
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
             fixture(root)
@@ -554,7 +558,7 @@ class TestPreparation:
             settings = load_performance_release(root, "release.toml")
             prepare_performance(root, settings)
             with (
-                patch("research_repo_tools.performance_acquisition.measure_pair", return_value=evidence(root)),
+                substitute("research_repo_tools.performance_acquisition.measure_pair", returns(evidence(root))),
                 pytest.raises(ValueError, match="duplicate target"),
             ):
                 measure_release(root, settings, allow_git_mutations=True)
@@ -562,7 +566,7 @@ class TestPreparation:
             retained = {root / name: (root / name).read_bytes() for name in (settings.payload, settings.manifest)}
             assert not (root / "report.md").exists()
             retry = ["--root", str(root), "performance", "promote", "release.toml", "--from-release"]
-            with patch("research_repo_tools.performance_acquisition.measure_pair", side_effect=AssertionError("retry reacquired")):
+            with substitute("research_repo_tools.performance_acquisition.measure_pair", raises(AssertionError("retry reacquired"))):
                 assert main(retry) == 1
                 assert declaration.read_bytes() == original
                 assert not (root / "report.md").exists()
@@ -577,7 +581,7 @@ class TestPreparation:
         from research_repo_tools.performance_release import _release_report_plan
 
         self.models(resources)
-        resources.enter_context(patch("research_repo_tools.validation.resolve_revision", side_effect=lambda root, ref: self.refs[ref]))
+        resources.enter_context(substitute("research_repo_tools.validation.resolve_revision", lambda root, ref: self.refs[ref]))
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
             fixture(root)
@@ -591,7 +595,7 @@ class TestPreparation:
             def interrupt():
                 raise RuntimeError("retry promotion")
 
-            with patch("research_repo_tools.performance_acquisition.measure_pair", return_value=evidence(root)) as acquire:
+            with substitute("research_repo_tools.performance_acquisition.measure_pair", Recorder(returns(evidence(root)))) as acquire:
                 with pytest.raises(RuntimeError, match="retry promotion"):
                     measure_release(root, settings, allow_git_mutations=True, before_promotion=interrupt)
                 saved = _release_report_plan(root, settings)
@@ -614,7 +618,7 @@ class TestPreparation:
                             path.write_bytes((policy if path == declaration else b"") + b"# changed during probe\n")
                             return result
 
-                        with patch.object(validation, "run_command", side_effect=change_during_probe), pytest.raises(ValueError, match=message):
+                        with attribute(validation, "run_command", change_during_probe), pytest.raises(ValueError, match=message):
                             _release_report_plan(root, settings)
                         assert not (root / "report.md").exists()
                         if path == declaration:
@@ -626,19 +630,19 @@ class TestPreparation:
                 manifest.write_bytes(serialize_evidence(evidence(root))[1])
                 with pytest.raises(ValueError, match="acquisition gates"):
                     _release_report_plan(root, settings)
-                acquire.assert_called_once()
+                assert len(acquire.calls) == 1
                 assert (root / "calls").read_bytes() == b"unit\nstress\n"
 
     def test_saved_readme_plan_observes_changes_to_the_correctness_declaration(self, resources):
         self.models(resources)
-        resources.enter_context(patch("research_repo_tools.validation.resolve_revision", side_effect=lambda root, ref: self.refs[ref]))
+        resources.enter_context(substitute("research_repo_tools.validation.resolve_revision", lambda root, ref: self.refs[ref]))
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
             fixture(root)
             add_correctness_fixture(root)
             settings = load_performance_release(root, "release.toml")
             prepare_performance(root, settings)
-            with patch("research_repo_tools.performance_acquisition.measure_pair", return_value=evidence(root)):
+            with substitute("research_repo_tools.performance_acquisition.measure_pair", returns(evidence(root))):
                 measure_release(root, settings, allow_git_mutations=True)
             plan = load_readme_plan(root, settings)
             readme = root / "README.md"
@@ -681,7 +685,7 @@ class TestPreparation:
 
         environment = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
         environment.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
-        resources.enter_context(patch.dict(os.environ, environment, clear=True))
+        resources.enter_context(temporary_mapping(os.environ, environment, clear=True))
         with tempfile.TemporaryDirectory(prefix="local sha256 ") as temporary:
             root = Path(temporary).resolve()
             fixture(root)
@@ -706,9 +710,9 @@ class TestPreparation:
             source.write_bytes(original)
             measured = evidence(root)
             measured = replace(measured, sources=tuple((phase, replace(value, revision=record.current_revision)) for phase, value in measured.sources))
-            with patch("research_repo_tools.performance_acquisition.measure_pair", return_value=measured) as acquisition:
+            with substitute("research_repo_tools.performance_acquisition.measure_pair", Recorder(returns(measured))) as acquisition:
                 measure_release(root, settings, allow_git_mutations=True)
-            acquisition.assert_called_once()
+            assert len(acquisition.calls) == 1
             assert (root / "calls").read_bytes() == b"unit\nstress\n"
             receipt = json.loads((root / "target/rrt-release-tests/slow.json").read_bytes())
             assert receipt.pop("suite") == "slow"
@@ -734,15 +738,15 @@ class TestPreparation:
                 assert not (root / "history").exists()
                 raise OSError("trusted receipt storage unavailable")
 
-            with patch("research_repo_tools.performance_acquisition.measure_pair", return_value=retained) as acquire:
+            with substitute("research_repo_tools.performance_acquisition.measure_pair", Recorder(returns(retained))) as acquire:
                 with pytest.raises(OSError, match="trusted receipt storage unavailable"):
                     measure_release(root, settings, allow_git_mutations=True, before_promotion=capture)
-                acquire.assert_called_once()
+                assert len(acquire.calls) == 1
             assert captures == [raw]
             assert {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()} == original | raw
             with (
-                patch("research_repo_tools.performance_acquisition.measure_pair", side_effect=AssertionError("retry reacquired")),
-                patch("research_repo_tools.performance_release.published_releases", side_effect=AssertionError("retry queried provider")),
+                substitute("research_repo_tools.performance_acquisition.measure_pair", raises(AssertionError("retry reacquired"))),
+                substitute("research_repo_tools.performance_release.published_releases", raises(AssertionError("retry queried provider"))),
             ):
                 retry = load_report_plan(root, settings.report, payload=settings.payload, manifest=settings.manifest)
                 publish_publication(retry)
@@ -763,7 +767,7 @@ class TestPreparation:
                 PublishedRelease("v1.0.1", datetime(2024, 1, 2, tzinfo=UTC)),
             )
             self.refs["v1.0.1"] = "e" * 40
-            with patch("research_repo_tools.performance_release.published_releases", return_value=published):
+            with substitute("research_repo_tools.performance_release.published_releases", returns(published)):
                 record = prepare_performance(root, settings)
                 assert not record.working_tree
                 assert record.current_revision == "c" * 40
@@ -771,10 +775,10 @@ class TestPreparation:
                 pair, working = select_measurement_pair(root, settings.measurement)
                 assert (pair, working) == (record.pair, record.working_tree)
             explicit = replace(settings, selection=ExplicitPair("v1.1.0", "v1.0.0"))
-            with patch("research_repo_tools.performance_release.published_releases", side_effect=AssertionError("explicit pair queried provider")):
+            with substitute("research_repo_tools.performance_release.published_releases", raises(AssertionError("explicit pair queried provider"))):
                 assert prepare_performance(root, explicit).current_revision == "c" * 40
             for releases in ((), (PublishedRelease("v1.1.0", datetime(2024, 1, 1, tzinfo=UTC)),)):
-                with patch("research_repo_tools.performance_release.published_releases", return_value=releases), pytest.raises(ValueError):
+                with substitute("research_repo_tools.performance_release.published_releases", returns(releases)), pytest.raises(ValueError):
                     prepare_performance(root, settings)
             with pytest.raises(ValueError, match="requires v1.0.0"):
                 prepare_performance(root, replace(explicit, selection=ExplicitPair("v1.1.0", "v0.9.0")))
@@ -808,22 +812,22 @@ class TestPreparation:
                 self.refs[ref] = prior
             # A tag created since preparation must agree with prospective HEAD.
             with (
-                patch("research_repo_tools.performance_release.run_git_bytes", return_value=subprocess.CompletedProcess([], 0, b"")),
+                substitute("research_repo_tools.performance_release.run_git_bytes", returns(subprocess.CompletedProcess([], 0, b""))),
                 pytest.raises(ValueError, match="prospective tag"),
             ):
                 load_preparation(root, settings)
-            with patch("research_repo_tools.performance_release.published_releases", side_effect=ValueError("provider failed")), pytest.raises(ValueError):
+            with substitute("research_repo_tools.performance_release.published_releases", raises(ValueError("provider failed"))), pytest.raises(ValueError):
                 prepare_performance(root, settings)
             assert (root / settings.preparation).read_bytes() == original
             with pytest.raises(ValueError, match="allow-git-mutations"):
                 prepare_performance(root, settings, fetch_tags=True)
             assert not any("fetch" in command for command in self.calls)
             with (
-                patch("research_repo_tools.performance_release.run_git_bytes", return_value=subprocess.CompletedProcess([], 1, b"")),
+                substitute("research_repo_tools.performance_release.run_git_bytes", returns(subprocess.CompletedProcess([], 1, b""))),
                 pytest.raises(ValueError, match="ignored"),
             ):
                 prepare_performance(root, settings)
-            with patch("research_repo_tools.files._replace_path", side_effect=OSError("replacement denied")), pytest.raises(OSError):
+            with substitute("research_repo_tools.files._replace_path", raises(OSError("replacement denied"))), pytest.raises(OSError):
                 prepare_performance(root, settings)
             assert (root / settings.preparation).read_bytes() == original
 
@@ -835,7 +839,7 @@ class TestPreparation:
             args = ["--root", str(root), "performance"]
             with redirect_stdout(io.StringIO()):
                 assert main([*args, "prepare", "release.toml"]) == 0
-            with patch("research_repo_tools.performance_acquisition.measure_pair", return_value=evidence(root)):
+            with substitute("research_repo_tools.performance_acquisition.measure_pair", returns(evidence(root))):
                 measure_release(root, settings, allow_git_mutations=True)
             plan = load_readme_plan(root, settings)
             before = (root / "README.md").read_bytes()

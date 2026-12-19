@@ -4,7 +4,7 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
-from research_repo_tools.workflow_uses import SHA, identity, references, workflow_paths
+from research_repo_tools.workflow_uses import SHA, decode_workflow, identity, references, workflow_paths
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,7 +60,7 @@ def check(root: Path, policy: Path, inputs: list[str]) -> int:
     allowed = load_policy(policy)
     diagnostics = []
     for path in workflow_paths(root, inputs):
-        for use in references(path, path.read_bytes().decode("utf-8-sig")):
+        for use in references(path, decode_workflow(path, path.read_bytes())):
             if use.external is None:
                 continue
             action, ref = use.external

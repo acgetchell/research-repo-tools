@@ -12,7 +12,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from research_repo_tools.files import _path_keys, _PathKey, _paths_alias, _validate_distinct_paths, replace_many
+from research_repo_tools.files import _path_keys, _PathKey, _paths_alias, _staged_new_files, _write_targets, replace_many
 
 __all__ = [
     "Compatibility",
@@ -315,7 +315,7 @@ def publish_evidence(
 ) -> None:
     """Publish verified evidence and pre-rendered reports in one transaction.
 
-    Immutable targets may be absent or already contain identical bytes. All
+    Immutable targets are created exclusively or reused byte for byte. All
     targets must be distinct, including aliases, and immutable paths must be
     among them. Consumers validate their payload schema and render reports before
     calling. Shares replace_many's rollback, recovery, and concurrency contract.
@@ -326,13 +326,25 @@ def publish_evidence(
     if reports is not None:
         writes.extend(reports.items())
     protected_paths = tuple(immutable)
-    paths = _validate_distinct_paths(tuple(path for path, _ in writes))
+    paths = _write_targets(writes)
     if any(not any(_paths_alias(path, target) for target in paths) for path in protected_paths):
         raise ValueError("immutable paths must be publication targets")
-    for (path, data), resolved in zip(writes, paths, strict=True):
-        if any(_paths_alias(resolved, protected) for protected in protected_paths) and path.exists() and path.read_bytes() != data:
+    new, updates = {}, {}
+    for path, (_, data) in zip(paths, writes, strict=True):
+        if not any(_paths_alias(path, protected) for protected in protected_paths):
+            updates[path] = data
+        elif not path.exists():
+            new[path] = data
+        elif path.read_bytes() != data:
             raise ValueError(f"immutable evidence already exists with different bytes: {path}")
-    replace_many(dict(writes), verify=verify)
+
+    with _staged_new_files(new, verify=verify) as publish:
+        # Stage mutable replacements before any exclusive creation. If a
+        # replacement fails, the outer context also rolls back our creations.
+        if updates:
+            replace_many(updates, verify=publish)
+        else:
+            publish()
 
 
 def fingerprint_files(root: Path, paths: Iterable[Path]) -> str:

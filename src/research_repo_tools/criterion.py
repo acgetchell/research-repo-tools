@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Literal
 
 from research_repo_tools.evidence import _load_json, _object, _string, deterministic_json
+from research_repo_tools.files import _walk_error
 
 __all__ = [
     "COMPARISON_SCHEMA",
@@ -274,10 +275,7 @@ def collect_sample(criterion_dir: Path, sample: str, *, statistic: Statistic = "
         raise FileNotFoundError(f"Criterion directory does not exist: {criterion_dir}")
     estimates = []
 
-    def walk_error(error: OSError) -> None:
-        raise error
-
-    for directory, directories, files in criterion_dir.walk(on_error=walk_error):
+    for directory, directories, files in criterion_dir.walk(on_error=_walk_error):
         for name in (*directories, *files):
             if (directory / name).is_symlink() or (directory / name).is_junction():
                 raise ValueError(f"Criterion tree contains a symlink or junction: {directory / name}")

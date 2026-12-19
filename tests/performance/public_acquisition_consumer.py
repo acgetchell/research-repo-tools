@@ -15,7 +15,6 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Never, assert_type
-from unittest.mock import patch
 
 import pytest
 
@@ -32,6 +31,7 @@ from research_repo_tools.release_pairs import ReleasePair
 from research_repo_tools.run_reports import load_latest_run
 from research_repo_tools.source_exports import capture_source, export_source
 from research_repo_tools.toml_source import string_literal
+from tests.doubles import raises, returns, substitute, temporary_mapping
 from tests.fixtures import snapshot
 from tests.fixtures.suite_acquisition import git_model
 
@@ -160,7 +160,7 @@ class TestAcquisitionConsumer:
             fixture(baseline, "baseline", disjoint=True)
             fixture(current, "current", disjoint=True)
             plan = replace(declaration(current, disjoint=True), backend="worktree")
-            with patch("research_repo_tools.measurement.resolve_revision", side_effect=lambda path, _: ("a" if path == baseline else "b") * 40):
+            with substitute("research_repo_tools.measurement.resolve_revision", lambda path, _: ("a" if path == baseline else "b") * 40):
                 evidence = measure_prepared_pair(baseline, current, plan, ReleasePair("v1.1.0", "v1.0.0"))
             assert (baseline / "bench-baseline-only").read_bytes() == b"original"
             assert b"EXPECTED = b'baseline'" in (baseline / "bench.py").read_bytes()
@@ -209,9 +209,9 @@ class TestAcquisitionConsumer:
 
             args = ["--root", str(root), "performance"]
             with (
-                patch("research_repo_tools.source_exports._git", side_effect=git),
-                patch("research_repo_tools.source_exports.select_files", side_effect=selected),
-                patch("research_repo_tools.measurement.resolve_revision", side_effect=AssertionError("export must use captured source revisions")),
+                substitute("research_repo_tools.source_exports._git", git),
+                substitute("research_repo_tools.source_exports.select_files", selected),
+                substitute("research_repo_tools.measurement.resolve_revision", raises(AssertionError("export must use captured source revisions"))),
             ):
                 assert (
                     main([*args, "measure", "measurement.toml", "v1.1.0", "v1.0.0", "--payload", "target/run.json", "--manifest", "target/evidence.json"]) == 0
@@ -230,9 +230,9 @@ class TestAcquisitionConsumer:
 
                 with (
                     subtests.test(changed_input=name),
-                    patch("research_repo_tools.source_exports._git", side_effect=git),
-                    patch("research_repo_tools.performance_acquisition.measure_pair", return_value=retained),
-                    patch("research_repo_tools.files._stage_writes", side_effect=stage_then_change),
+                    substitute("research_repo_tools.source_exports._git", git),
+                    substitute("research_repo_tools.performance_acquisition.measure_pair", returns(retained)),
+                    substitute("research_repo_tools.files._stage_writes", stage_then_change),
                 ):
                     command = [*args, "measure", "measurement.toml", "v1.1.0", "v1.0.0", "--payload", "new/run.json", "--manifest", "new/evidence.json"]
                     assert main([*command, "--progress", "none"]) == 1
@@ -343,8 +343,8 @@ class TestAcquisitionConsumer:
             plan = replace(declaration(current, harness_mode="common"), backend="worktree")
             host = HostMetadata("OS", "arch", "CPU", 4, 8, 1024, (("python", "fixture-python"),))
             with (
-                patch("research_repo_tools.measurement.resolve_revision", return_value="a" * 40),
-                patch("research_repo_tools.measurement.capture_host", return_value=host),
+                substitute("research_repo_tools.measurement.resolve_revision", returns("a" * 40)),
+                substitute("research_repo_tools.measurement.capture_host", returns(host)),
             ):
                 evidence = measure_prepared_pair(baseline, current, plan, ReleasePair("v1.1.0", "v1.0.0"))
             assert not (baseline / "bench-baseline-only").exists()
@@ -372,7 +372,7 @@ class TestAcquisitionConsumer:
                 plan = replace(declaration(current), backend="worktree")
                 with (current / "bench.py").open("a", encoding="utf-8", newline="\n") as stream:
                     stream.write("\n" + change)
-                with patch("research_repo_tools.measurement.resolve_revision", return_value="a" * 40), pytest.raises(ValueError):
+                with substitute("research_repo_tools.measurement.resolve_revision", returns("a" * 40)), pytest.raises(ValueError):
                     measure_prepared_pair(baseline, current, plan, ReleasePair("v1.1.0", "v1.0.0"))
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -383,7 +383,7 @@ class TestAcquisitionConsumer:
             target = baseline / "target/criterion/case/10/new/tukey.json"
             with (current / "bench.py").open("a", encoding="utf-8", newline="\n") as stream:
                 stream.write("\nif sys.argv[1] == 'measure': Path(" + repr(str(target)) + ").write_bytes(b'[]')\n")
-            with patch("research_repo_tools.measurement.resolve_revision", return_value="a" * 40), pytest.raises(ValueError, match="observations changed"):
+            with substitute("research_repo_tools.measurement.resolve_revision", returns("a" * 40)), pytest.raises(ValueError, match="observations changed"):
                 measure_prepared_pair(baseline, current, plan, ReleasePair("v1.1.0", "v1.0.0"))
 
     def test_saved_tukey_mismatch_rejects_successful_timer(self) -> None:
@@ -395,7 +395,7 @@ class TestAcquisitionConsumer:
             plan = replace(declaration(current), backend="worktree")
             with (current / "bench.py").open("a", encoding="utf-8", newline="\n") as stream:
                 stream.write("\nif sys.argv[1] == 'measure':\n    Path('target/criterion/case/10/saved/tukey.json').write_bytes(b'[]')\n")
-            with patch("research_repo_tools.measurement.resolve_revision", return_value="a" * 40), pytest.raises(ValueError, match="differs from fresh"):
+            with substitute("research_repo_tools.measurement.resolve_revision", returns("a" * 40)), pytest.raises(ValueError, match="differs from fresh"):
                 measure_prepared_pair(baseline, current, plan, ReleasePair("v1.1.0", "v1.0.0"))
 
     @pytest.mark.skipif(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", reason="Git mutations disabled before fixture setup")
@@ -406,7 +406,7 @@ class TestAcquisitionConsumer:
             empty = directory / "empty"
             empty.mkdir()
             resources.enter_context(
-                patch.dict(
+                temporary_mapping(
                     os.environ,
                     {
                         "GIT_DIR": str(directory / "wrong-repository"),
@@ -434,11 +434,11 @@ class TestAcquisitionConsumer:
                 GIT_CONFIG_KEY_3="core.autocrlf",
                 GIT_CONFIG_VALUE_3="false",
             )
-            resources.enter_context(patch.dict(os.environ, environment, clear=True))
+            resources.enter_context(temporary_mapping(os.environ, environment, clear=True))
             fixture(root, "baseline")
 
             def git(*args: str) -> bytes:
-                return subprocess.run(["git", "--no-pager", *args], cwd=root, env=environment, check=True, capture_output=True).stdout
+                return subprocess.run(["git", "--no-pager", *args], timeout=60, cwd=root, env=environment, check=True, capture_output=True).stdout
 
             git("init")
             git("config", "user.name", "Fixture")
@@ -464,7 +464,7 @@ class TestAcquisitionConsumer:
             before = snapshot(root)
             # Production export capture must ignore ambient Git redirection too.
             resources.enter_context(
-                patch.dict(
+                temporary_mapping(
                     os.environ,
                     {
                         "GIT_DIR": str(directory / "wrong-repository"),
@@ -475,8 +475,8 @@ class TestAcquisitionConsumer:
             )
             args = ["--root", str(root), "performance"]
             assert main([*args, "measure", "measurement.toml", "v1.1.0", "v1.0.0", "--payload", "results/run.json", "--manifest", "results/evidence.json"]) == 0
-            with patch(
-                "research_repo_tools.performance_release.published_releases", return_value=(PublishedRelease("v1.0.0", datetime(2026, 1, 1, tzinfo=UTC)),)
+            with substitute(
+                "research_repo_tools.performance_release.published_releases", returns((PublishedRelease("v1.0.0", datetime(2026, 1, 1, tzinfo=UTC)),))
             ):
                 assert (
                     main(

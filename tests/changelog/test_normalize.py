@@ -5,7 +5,6 @@ import stat
 import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Never
-from unittest.mock import patch
 
 import pytest
 
@@ -28,6 +27,7 @@ from research_repo_tools.postprocess_changelog import (
     postprocess,
     postprocess_text,
 )
+from tests.doubles import attribute, raises, substitute
 
 _OWNER_REPO = "example/consumer"
 _PR_URL = f"https://github.com/{_OWNER_REPO}/pull"
@@ -409,7 +409,7 @@ class TestReflowLine:
         assert link in result
 
     def test_preserves_multi_backtick_code_span(self) -> None:
-        span = "``call(`inner`, value)``"
+        span = "``expected_call(`inner`, value)``"
         line = f"- Use {span} when documenting the generated command and all of its arguments"
         result = _reflow_line(line, max_width=45)
         assert span in result
@@ -1003,15 +1003,20 @@ class TestCodeBlockLanguage:
         result = f.read_text(encoding="utf-8")
         assert long_code in result
 
-    def test_no_reflow_or_heading_rewrite_inside_tilde_block(self, tmp_path: Path) -> None:
-        long_code = "## " + "code " * 50
+    @pytest.mark.parametrize(
+        "prefix",
+        [
+            pytest.param("# Changelog\n\n## [1.0.0]\n\n### Fixed\n\n- Parent entry\n\n", id="with-release"),
+            pytest.param("", id="without-release"),
+        ],
+    )
+    def test_no_reflow_or_heading_rewrite_inside_tilde_block(self, tmp_path: Path, prefix: str) -> None:
+        long_code = "## " + ("code " * 50).rstrip()
         f = tmp_path / "CHANGELOG.md"
-        f.write_text(
-            f"# Changelog\n\n## [1.0.0]\n\n### Fixed\n\n- Parent entry\n\n~~~markdown\n{long_code.rstrip()}\n~~~\n## Outside\n", encoding="utf-8", newline="\n"
-        )
+        f.write_text(f"{prefix}~~~markdown\n{long_code}\n~~~\n## Outside\n", encoding="utf-8", newline="\n")
         postprocess(f)
         result = f.read_text(encoding="utf-8")
-        assert long_code.rstrip() in result
+        assert long_code in result
         assert "~~~markdown" in result
         assert "#### Outside" in result
 
@@ -1020,16 +1025,6 @@ class TestCodeBlockLanguage:
         f.write_text("```text\ncode\n```\nfollowing prose\n", encoding="utf-8", newline="\n")
         postprocess(f)
         assert f.read_text(encoding="utf-8") == "```text\ncode\n```\n\nfollowing prose\n"
-
-    def test_no_reflow_or_heading_rewrite_inside_tilde_block_without_release(self, tmp_path: Path) -> None:
-        long_code = "## " + "code " * 50
-        f = tmp_path / "CHANGELOG.md"
-        f.write_text(f"~~~markdown\n{long_code.rstrip()}\n~~~\n## Outside\n", encoding="utf-8", newline="\n")
-        postprocess(f)
-        result = f.read_text(encoding="utf-8")
-        assert long_code.rstrip() in result
-        assert "~~~markdown" in result
-        assert "#### Outside" in result
 
 
 class TestIntegration:
@@ -1166,7 +1161,7 @@ class TestPostprocess:
         f = tmp_path / "CHANGELOG.md"
         original = "# Changelog\n\n- Existing entry\n\n"
         f.write_text(original, encoding="utf-8", newline="\n")
-        with patch.object(type(f), "replace", side_effect=OSError("injected replace failure")), pytest.raises(OSError, match="injected replace failure"):
+        with attribute(type(f), "replace", raises(OSError("injected replace failure"))), pytest.raises(OSError, match="injected replace failure"):
             postprocess(f)
         assert f.read_text(encoding="utf-8") == original
         assert tuple(tmp_path.iterdir()) == (f,)
@@ -1179,7 +1174,7 @@ class TestPostprocess:
         rules.write_text("[global]\nline-length = 160\n", newline="\n")
         failure = subprocess.CalledProcessError(1, ["rumdl"], stderr="unfixable Markdown")
         with (
-            patch("research_repo_tools.postprocess_changelog.run_safe_command", side_effect=failure),
+            substitute("research_repo_tools.postprocess_changelog.run_safe_command", raises(failure)),
             pytest.raises(postprocess_changelog.MarkdownFormatError, match="unfixable Markdown"),
         ):
             postprocess(f, formatter=rules)
@@ -1189,7 +1184,7 @@ class TestPostprocess:
     def test_main_reports_atomic_replace_failure_without_traceback(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
         changelog = tmp_path / "CHANGELOG.md"
         changelog.write_text("# Changelog\n", encoding="utf-8", newline="\n")
-        with patch("research_repo_tools.postprocess_changelog.postprocess", side_effect=OSError("injected replace failure")):
+        with substitute("research_repo_tools.postprocess_changelog.postprocess", raises(OSError("injected replace failure"))):
             result = postprocess_changelog.main([str(changelog)])
         captured = capsys.readouterr()
         assert result == 1

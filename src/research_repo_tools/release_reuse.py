@@ -14,7 +14,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, overload
 from urllib.parse import quote
 
 from research_repo_tools.evidence import deterministic_json
@@ -346,6 +346,68 @@ def _relationship(
     return source
 
 
+@dataclass(frozen=True, slots=True)
+class _ExplicitCandidate:
+    pull_request: int
+    run_id: int
+    attempt: int
+
+    def __init__(self, pull_request: object, run_id: object, attempt: object) -> None:
+        object.__setattr__(self, "pull_request", _positive(pull_request))
+        object.__setattr__(self, "run_id", _positive(run_id))
+        object.__setattr__(self, "attempt", _positive(attempt))
+
+
+@dataclass(frozen=True, slots=True)
+class _FrozenSelection:
+    candidate: _ExplicitCandidate
+    record: bytes
+
+
+type _ReuseSelection = _ExplicitCandidate | _FrozenSelection
+
+
+def _parse_selection(release_commit: str, pull_request: int | None, run_id: int | None, attempt: int | None, expected: bytes | None) -> _ReuseSelection:
+    if expected is None:
+        return _ExplicitCandidate(pull_request, run_id, attempt)
+    if any(value is not None for value in (pull_request, run_id, attempt)):
+        raise ValueError("approval revalidation cannot select a different reuse candidate")
+    pinned = _object(parse_release_json(expected))
+    if pinned.get("schema") != SELECTION or pinned.get("release_commit") != release_commit:
+        raise ValueError("approved reuse target differs")
+    identity = _object(pinned.get("run"))
+    candidate = _ExplicitCandidate(pinned.get("pull_request"), identity.get("id"), identity.get("run_attempt"))
+    return _FrozenSelection(candidate, deterministic_json(pinned))
+
+
+@overload
+def verify_ci_reuse(
+    policy: ReusePolicy,
+    release_commit: str,
+    read: Callable[[str], Any],
+    *,
+    pull_request: int,
+    run_id: int,
+    attempt: int,
+    expected: None = None,
+    now: datetime | None = None,
+) -> bytes: ...
+
+
+@overload
+def verify_ci_reuse(
+    policy: ReusePolicy,
+    release_commit: str,
+    read: Callable[[str], Any],
+    *,
+    expected: bytes,
+    pull_request: None = None,
+    run_id: None = None,
+    attempt: None = None,
+    now: datetime | None = None,
+) -> bytes: ...
+
+
 def verify_ci_reuse(
     policy: ReusePolicy,
     release_commit: str,
@@ -364,15 +426,13 @@ def verify_ci_reuse(
     Rejection never silently selects older evidence or dispatches a workflow.
     """
     _digest(release_commit, 40)
-    pinned = _object(parse_release_json(expected)) if expected is not None else None
-    if pinned is not None:
-        if any(value is not None for value in (pull_request, run_id, attempt)):
-            raise ValueError("approval revalidation cannot select a different reuse candidate")
-        if pinned.get("schema") != SELECTION or pinned.get("release_commit") != release_commit:
-            raise ValueError("approved reuse target differs")
-        identity = _object(pinned.get("run"))
-        pull_request, run_id, attempt = _positive(pinned.get("pull_request")), _positive(identity.get("id")), _positive(identity.get("run_attempt"))
-    pull_request, run_id, attempt = _positive(pull_request), _positive(run_id), _positive(attempt)
+    selection = _parse_selection(release_commit, pull_request, run_id, attempt, expected)
+    return _verify_selection(policy, release_commit, read, selection, now)
+
+
+def _verify_selection(policy: ReusePolicy, release_commit: str, read: Callable[[str], Any], selection: _ReuseSelection, now: datetime | None) -> bytes:
+    candidate = selection.candidate if isinstance(selection, _FrozenSelection) else selection
+    pull_request, run_id, attempt = candidate.pull_request, candidate.run_id, candidate.attempt
     instant = now if now is not None else datetime.now(UTC)
     if instant.tzinfo is None or instant.utcoffset() is None:
         raise ValueError("reuse clock requires a timezone")
@@ -434,6 +494,6 @@ def verify_ci_reuse(
             **selected,
         }
     )
-    if pinned is not None and deterministic_json(pinned) != record:
+    if isinstance(selection, _FrozenSelection) and selection.record != record:
         raise ValueError("approved reuse evidence changed; inspect before making a new selection")
     return record

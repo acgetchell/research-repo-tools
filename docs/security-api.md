@@ -207,7 +207,8 @@ the old generation unchanged; empty output removes stale files. CLI `sarif split
 --output DIRECTORY` uses the configured policy. Choose a dedicated report directory.
 The SARIF and Semgrep commands protect the consumer root, Git metadata, and the
 active configuration from replacement by reports or their sidecar files.
-Optional `--github-output PATH`
-calls `ci.export_environment` after publication, exporting `SARIF_DIRECTORY`,
-`SARIF_HAS_UPLOADABLE_RUNS` and `SARIF_RUN_COUNT`. That append is a separate
-operation: failure reports nonzero after the SARIF directory has committed.
+With `--github-output PATH`, the command checks the parent directory and
+verifies read/write access to an existing command file before publishing.
+After publication, `ci.export_environment` appends `SARIF_DIRECTORY`,
+`SARIF_HAS_UPLOADABLE_RUNS` and `SARIF_RUN_COUNT`. An I/O failure during
+that separate append returns nonzero and leaves the published reports in place.

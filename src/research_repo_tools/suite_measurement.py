@@ -14,7 +14,7 @@ from typing import Any
 
 from research_repo_tools.benchmark_series import BenchmarkSeries, SeriesBaseline, SeriesPair
 from research_repo_tools.common_measurement import CompleteMeasurementPlan, DiscoveryPolicy, _plan_document, _prepare_phases, parse_plan
-from research_repo_tools.complete_runs import CompletePolicy, CompleteSample, _integer, serialize_policy
+from research_repo_tools.complete_runs import CompletePolicy, CompleteSample, _integer, _sample_document, serialize_policy
 from research_repo_tools.evidence import Evidence, Provenance, _object, _string, deterministic_json, sha256
 from research_repo_tools.files import portable_spelling
 from research_repo_tools.measurement import MeasurementConfig, _strings
@@ -334,7 +334,7 @@ def _measure_suites(
     on_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> Evidence:
     """Resolve availability before native commands and resume whole complete units."""
-    from research_repo_tools.suite_runs import FIRST_RELEASE_RUN_SCHEMA, SUITE_RUN_SCHEMA, parse_suite_run, sample_document, validate_unit
+    from research_repo_tools.suite_runs import FIRST_RELEASE_RUN_SCHEMA, SUITE_RUN_SCHEMA, parse_suite_run, validate_unit
 
     if resume and checkpoint is None:
         raise ValueError("resume requires an explicit checkpoint path")
@@ -467,7 +467,7 @@ def _measure_suites(
                             "phase": phase,
                             "started_ns": start,
                             "finished_ns": end,
-                            "sample": sample_document(sample),
+                            "sample": _sample_document(sample),
                             "source": _source_record(source),
                         }
                     )
@@ -562,7 +562,7 @@ def _measure_suites(
                     "started_ns": started,
                     "finished_ns": time.time_ns(),
                     "observations": {
-                        phase: {"sample": sample_document(sample), "source": _source_record(dict(sources)[phase])} for phase, sample in measurements
+                        phase: {"sample": _sample_document(sample), "source": _source_record(dict(sources)[phase])} for phase, sample in measurements
                     },
                 }
                 validate_unit(unit, suite, decisions[suite.name], prepared.get(suite.name, ({}, {}))[1])

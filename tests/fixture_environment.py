@@ -8,6 +8,15 @@ from collections.abc import Mapping
 from pathlib import Path
 
 
+def copy_consumer_support(destination: Path) -> None:
+    """Give isolated consumers the shared test package and its fixture imports."""
+    source = Path(__file__).resolve().parent
+    destination.mkdir(parents=True)
+    for name in ("__init__.py", "conftest.py", "doubles.py", "fixture_environment.py"):
+        shutil.copyfile(source / name, destination / name)
+    shutil.copytree(source / "fixtures", destination / "fixtures", ignore=shutil.ignore_patterns("__pycache__"))
+
+
 def pytest_environment() -> dict[str, str]:
     """Keep a nested test run independent of the caller's pytest selection and plugins."""
     return {name: value for name, value in os.environ.items() if not name.upper().startswith("PYTEST_")}

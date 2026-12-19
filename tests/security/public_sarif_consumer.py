@@ -9,12 +9,12 @@ import tempfile
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
 
 import pytest
 
 from research_repo_tools import config, sarif
 from research_repo_tools.cli import main
+from tests.doubles import attribute, returns, substitute
 from tests.fixtures import snapshot
 
 
@@ -179,10 +179,10 @@ class TestSarifConsumer:
                     source.parent.mkdir(parents=True)
                     source.write_bytes(json.dumps(value).encode())
                     (output / "old.sarif").write_bytes(b"previous\r\n")
-                    before = {path.relative_to(output): path.read_bytes() for path in output.rglob("*") if path.is_file()}
+                    before = snapshot(output)
                     with pytest.raises(ValueError, match="source must be outside"):
                         sarif.split(source, output, sarif.SarifPolicy({"Scanner": ()}))
-                    assert before == {path.relative_to(output): path.read_bytes() for path in output.rglob("*") if path.is_file()}
+                    assert before == snapshot(output)
 
     def test_publication_status_survives_a_strict_legacy_terminal_encoding(self):
         with tempfile.TemporaryDirectory(prefix="sarif 漢字 ") as directory:
@@ -191,7 +191,7 @@ class TestSarifConsumer:
             settings = config.parse({"sarif": {"drivers": {"Scanner": ["project."]}}}, root=root)
             buffer = io.BytesIO()
             with io.TextIOWrapper(buffer, encoding="cp1252", errors="strict", newline="\n") as output:
-                with patch("research_repo_tools.cli.config.load", return_value=settings), redirect_stdout(output):
+                with substitute("research_repo_tools.cli.config.load", returns(settings)), redirect_stdout(output):
                     assert main(["sarif", "split", "input.sarif", "--output", "reports"]) == 0
                 output.flush()
                 assert b"\\u6f22\\u5b57" in buffer.getvalue()
@@ -332,8 +332,37 @@ class TestSarifConsumer:
             assert main(["--root", str(root), "sarif", "split", "input.sarif", "--github-output", "outputs", "--output", "reports"]) == 0
             assert (root / "outputs").read_bytes() == f"SARIF_DIRECTORY={root / 'reports'}\nSARIF_HAS_UPLOADABLE_RUNS=true\nSARIF_RUN_COUNT=1\n".encode()
             assert len(list((root / "reports").glob("*.sarif"))) == 1
-            with patch("research_repo_tools.cli.config.load", return_value=config.parse({}, root=root)):
+            with substitute("research_repo_tools.cli.config.load", returns(config.parse({}, root=root))):
                 assert main(["sarif", "split", "input.sarif", "--output", "reports"]) == 1
+
+    @pytest.mark.parametrize("failure", ["missing-parent", "denied-parent", "denied-file"])
+    def test_command_file_preflight_preserves_previous_reports(self, tmp_path, capsys, monkeypatch, failure):
+        (tmp_path / "pyproject.toml").write_bytes(b'[tool.research-repo-tools.sarif.drivers]\nScanner=["project."]\n')
+        (tmp_path / "input.sarif").write_bytes(json.dumps(document()).encode())
+        destination = tmp_path / "reports"
+        destination.mkdir()
+        (destination / "old.sarif").write_bytes(b"previous generation")
+        command_file = tmp_path.resolve() / "sidecar/outputs"
+        if failure != "missing-parent":
+            command_file.parent.mkdir()
+        if failure == "denied-parent":
+            access = os.access
+            monkeypatch.setattr(os, "access", lambda path, mode: path != command_file.parent and access(path, mode))
+        elif failure == "denied-file":
+            command_file.write_bytes(b"prior=value\n")
+            original = Path.open
+
+            def deny_write(path, mode="r", *args, **kwargs):
+                if path == command_file and "+" in mode:
+                    raise PermissionError(f"access denied to {command_file}")
+                return original(path, mode, *args, **kwargs)
+
+            monkeypatch.setattr(Path, "open", deny_write)
+        before = snapshot(tmp_path)
+        assert main(["--root", str(tmp_path), "sarif", "split", "input.sarif", "--output", "reports", "--github-output", str(command_file)]) == 1
+        streams = capsys.readouterr()
+        assert streams.out == "" and command_file.name in streams.err
+        assert snapshot(tmp_path) == before
 
     def test_cli_command_file_hardlinks_to_outputs_fail_before_publishing(self, subtests):
         for member in ("old.sarif", "nested/old.sarif"):
@@ -353,14 +382,12 @@ class TestSarifConsumer:
                 assert retained.samefile(previous)
                 settings = config.parse({"sarif": {"drivers": {"Scanner": ["project."]}}}, root=root)
                 errors, output = io.StringIO(), io.StringIO()
-                with patch("research_repo_tools.cli.config.load", return_value=settings), redirect_stdout(output), redirect_stderr(errors):
+                with substitute("research_repo_tools.cli.config.load", returns(settings)), redirect_stdout(output), redirect_stderr(errors):
                     assert main(["--root", str(root), "sarif", "split", str(source), "--output", str(destination), "--github-output", str(command_file)]) == 1
                 assert "must not alias an output file" in errors.getvalue()
                 assert output.getvalue() == ""
                 assert source.read_bytes() == original
-                assert {path.relative_to(destination).as_posix(): path.read_bytes() for path in destination.rglob("*") if path.is_file()} == {
-                    member: b"old generation"
-                }
+                assert snapshot(destination) == {member: b"old generation"}
                 for alias in (command_file, retained):
                     assert alias.samefile(previous)
                     assert alias.read_bytes() == b"old generation"
@@ -402,12 +429,12 @@ class TestSarifConsumer:
                     return original_samefile(path, other)
 
                 faults = {
-                    "scan": patch.object(os, "scandir", scandir),
-                    "stat": patch.object(os, "stat", stat),
-                    "samefile": patch.object(Path, "samefile", samefile),
+                    "scan": attribute(os, "scandir", scandir),
+                    "stat": attribute(os, "stat", stat),
+                    "samefile": attribute(Path, "samefile", samefile),
                 }
                 errors, output = io.StringIO(), io.StringIO()
-                with faults[failure], patch("research_repo_tools.cli.config.load", return_value=settings), redirect_stdout(output), redirect_stderr(errors):
+                with faults[failure], substitute("research_repo_tools.cli.config.load", returns(settings)), redirect_stdout(output), redirect_stderr(errors):
                     assert main(["--root", str(root), "sarif", "split", str(source), "--output", str(destination), "--github-output", str(command_file)]) == 1
                 assert failure in inspections
                 assert "cannot inspect output" in errors.getvalue()
@@ -454,7 +481,7 @@ class TestSarifConsumer:
                     link_identity = (alias, alias.readlink(), target)
                     command_file = alias / "outputs" if "parent" in kind else alias
                 errors = io.StringIO()
-                with patch("research_repo_tools.cli.config.load", return_value=settings), redirect_stdout(io.StringIO()), redirect_stderr(errors):
+                with substitute("research_repo_tools.cli.config.load", returns(settings)), redirect_stdout(io.StringIO()), redirect_stderr(errors):
                     assert main(["--root", str(root), "sarif", "split", str(source), "--output", str(destination), "--github-output", str(command_file)]) == 1
                 assert re.search(r"duplicate target paths|overlapping target paths|must be outside|must not alias the source", errors.getvalue()) is not None
                 if link_identity is not None:

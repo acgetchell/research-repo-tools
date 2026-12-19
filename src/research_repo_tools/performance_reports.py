@@ -5,7 +5,7 @@ from pathlib import Path
 
 from research_repo_tools.criterion import COMPARISON_SCHEMA, _markdown_text, parse_comparison, render_comparison, serialize_comparison_csv
 from research_repo_tools.evidence import Evidence, parse_evidence, serialize_evidence
-from research_repo_tools.files import _paths_alias, _validate_distinct_paths
+from research_repo_tools.files import _markdown_files, _paths_alias, _read_if_present, _validate_distinct_paths
 from research_repo_tools.publication import PublicationPlan, _path, _publication_name, _relative_link, plan_outputs
 from research_repo_tools.publication_config import _table
 from research_repo_tools.release_pairs import ReleasePair
@@ -106,7 +106,7 @@ def load_report_plan(root: Path, configuration: str, *, payload: str | None = No
     _publication_name(archive)
     current_path = _path(root, current)
     inputs = {configuration: config_bytes}
-    prior = current_path.read_bytes() if current_path.exists() else None
+    prior = _read_if_present(current_path)
     prior_pair = parse_report_pair(prior) if prior is not None else None
     if (payload is None) != (manifest is None):
         raise ValueError("promotion requires both payload and manifest")
@@ -138,14 +138,13 @@ def load_report_plan(root: Path, configuration: str, *, payload: str | None = No
     immutable = []
     archive_path = root / archive
     archived = []
-    if archive_path.exists():
-        if archive_path.is_symlink() or not archive_path.is_dir():
-            raise ValueError("report archive must be a regular directory")
-        for path in sorted(archive_path.glob("*.md")):
-            if path.name != "README.md" and not _paths_alias(path, current_path):
-                name = path.relative_to(root).as_posix()
-                inputs[name] = _path(root, name).read_bytes()
-                archived.append(name)
+    if archive_path.is_symlink() or (archive_path.exists() and not archive_path.is_dir()):
+        raise ValueError("report archive must be a regular directory")
+    for path in _markdown_files(archive_path):
+        if path.name != "README.md" and not _paths_alias(path, current_path):
+            name = path.relative_to(root).as_posix()
+            inputs[name] = _path(root, name).read_bytes()
+            archived.append(name)
     historical_report = f"{archive}/{pair.stem}.md"
     if historical_report in archived:
         immutable.extend(targets)

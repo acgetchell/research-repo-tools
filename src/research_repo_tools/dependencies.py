@@ -19,7 +19,7 @@ from packaging.version import InvalidVersion, Version
 from research_repo_tools import config, python_locks, python_resolution
 from research_repo_tools._diagnostics import CommandParser, workflow_diagnostic
 from research_repo_tools.dependency_policy import project_manifests
-from research_repo_tools.files import preserve_files, replace_if_unchanged
+from research_repo_tools.files import _read_if_present, preserve_files, replace_if_unchanged
 from research_repo_tools.process import ExecutableNotFoundError, format_exception_diagnostics, run_safe_command
 from research_repo_tools.toml_source import replace_array_strings
 
@@ -144,15 +144,26 @@ def _group_requirements(
     return [python_resolution.constrain_group(raw, constraint) for raw in result]
 
 
+def _preserved_names(toolchain: config.ToolchainSettings, preserve: frozenset[str]) -> set[str]:
+    """Keep caller-selected pins and inherited tools fixed in both update paths."""
+    from research_repo_tools import python_tools
+
+    fixed: set[str] = {canonicalize_name(name) for name in preserve}
+    if toolchain.inherit_python_tools:
+        fixed.update(python_tools.TOOLS)
+    if toolchain.inherit_python_tools or toolchain.inherit_python:
+        fixed.add(python_tools.PACKAGE)
+    return fixed
+
+
 def parse_project(text: str, *, toolchain: config.ToolchainSettings | None = None, preserve: frozenset[str] = frozenset()) -> tuple[SpecifierSet, list[DevPin]]:
     """Parse Python constraints and exact direct development-tool pins."""
     data = tomllib.loads(text)
     from research_repo_tools import python_baseline, python_tools
 
     project = _required_table(data, "project")
-    pins = list(_group_pins(_required_table(data, "dependency-groups"), "dev").values())
-    fixed_sources = python_resolution.fixed_source_names(data) | {canonicalize_name(name) for name in preserve}
-    pins = [pin for pin in pins if canonicalize_name(pin.name) not in fixed_sources]
+    pins = _group_pins(_required_table(data, "dependency-groups"), "dev").values()
+    fixed = python_resolution.fixed_source_names(data)
     if toolchain is None:
         tool = config._table(data.get("tool", {}), "tool")
         settings = config._table(tool.get("research-repo-tools", {}), "tool.research-repo-tools")
@@ -160,22 +171,19 @@ def parse_project(text: str, *, toolchain: config.ToolchainSettings | None = Non
     constraints = _python_constraints(project)
     if toolchain.inherit_python_tools:
         python_tools.check_declarations(data)
-        pins = [pin for pin in pins if canonicalize_name(pin.name) not in python_tools.TOOLS | {python_tools.PACKAGE}]
-    elif toolchain.inherit_python:
-        pins = [pin for pin in pins if canonicalize_name(pin.name) != python_tools.PACKAGE]
     if toolchain.inherit_python_tools or toolchain.inherit_python:
         # Resolve development tools over their group support, keeping the public
         # package's potentially broader runtime promise unchanged in its manifest.
         constraints &= SpecifierSet(python_baseline.baseline().requirement)
         if constraints.is_unsatisfiable():
             raise ValueError("public Python runtime requirement excludes the shared development toolchain")
-    return constraints, pins
+    fixed.update(_preserved_names(toolchain, preserve))
+    return constraints, [pin for pin in pins if canonicalize_name(pin.name) not in fixed]
 
 
 def parse_resolution(output: str, pins: list[DevPin]) -> list[DevPin]:
     """Extract one resolver-selected version for every direct development tool."""
-    requested = {canonicalize_name(pin.name): pin.name for pin in pins}
-    resolved: dict[str, set[str]] = {name: set() for name in requested}
+    resolved: dict[str, set[str]] = {canonicalize_name(pin.name): set() for pin in pins}
 
     for raw_line in output.splitlines():
         match = RESOLVED_REQUIREMENT.fullmatch(raw_line.strip())
@@ -216,21 +224,22 @@ def _resolution_requirements(text: str, pins: list[DevPin]) -> list[str]:
         msg = "project.dependencies must be an array"
         raise TypeError(msg)
 
-    requirements: list[str] = []
+    runtime: list[str] = []
     for dependency in dependencies:
         if not isinstance(dependency, str):
             msg = "project.dependencies entries must be strings"
             raise TypeError(msg)
-        requirements.append(dependency)
+        runtime.append(dependency)
 
     groups = _required_table(data, "dependency-groups")
     python_constraints = python_resolution.group_constraints(data)
-    runtime_count = len(requirements)
+    requirements: list[str] = []
     dev = groups.get("dev")
     if not isinstance(dev, list):
         msg = "dependency-groups.dev must be an array"
         raise TypeError(msg)
     managed = {canonicalize_name(pin.name): pin for pin in pins}
+    project_name = canonicalize_name(str(project.get("name", "")))
     for raw_requirement in dev:
         if isinstance(raw_requirement, dict):
             requirements.extend(_group_requirements(groups, raw_requirement["include-group"], ("dev",), python_constraints=python_constraints))
@@ -243,7 +252,8 @@ def _resolution_requirements(text: str, pins: list[DevPin]) -> list[str]:
         except InvalidRequirement as error:
             msg = f"dependency-groups.dev contains an invalid requirement: {raw_requirement!r}"
             raise ValueError(msg) from error
-        if canonicalize_name(str(project.get("name", ""))) == canonicalize_name(requirement.name) and requirement.extras:
+        name = canonicalize_name(requirement.name)
+        if project_name == name and requirement.extras:
             # The maintainer's dev group selects its own optional tool profile.
             # Resolve those local pins, not a different published self dependency.
             extras = _required_table(project, "optional-dependencies")
@@ -253,13 +263,13 @@ def _resolution_requirements(text: str, pins: list[DevPin]) -> list[str]:
                     raise ValueError(f"project.optional-dependencies.{extra} must be a requirement array")
                 requirements.extend(entries)
             continue
-        pin = managed.get(canonicalize_name(requirement.name))
+        pin = managed.get(name)
         if pin is not None and _exact_pin_version(requirement) == pin.version:
             requirements.append(f"{pin.name}>={pin.version}")
         else:
             requirements.append(raw_requirement)
-    requirements[runtime_count:] = [python_resolution.constrain_group(raw, python_constraints.get("dev", "")) for raw in requirements[runtime_count:]]
-    return requirements
+    dev_constraint = python_constraints.get("dev", "")
+    return runtime + [python_resolution.constrain_group(raw, dev_constraint) for raw in requirements]
 
 
 def resolve_latest_pins(
@@ -403,7 +413,7 @@ def update_dev_pins(
     text = manifest.read_text(encoding="utf-8")
     requires_python, current = parse_project(text, toolchain=toolchain, preserve=preserve)
     python_resolution.policy(text, manifest.parent, repository=policy_root)
-    python_locks.versions(uv_lock.read_bytes() if uv_lock.exists() else None)
+    python_locks.versions(_read_if_present(uv_lock))
     if not current:
         return {}
     latest = resolve_latest_pins(current, requires_python, manifest.parent, uv=uv, env=env)
@@ -423,24 +433,20 @@ def update_project_groups(
     """Advance root group pins together within the enclosing project update transaction."""
     from research_repo_tools import dependency_inventory, python_tools
 
-    workspace_sources: set[str] = set()
+    shared = _preserved_names(toolchain, preserve)
     documents = {}
     for path in dict.fromkeys((manifest, *members)):
         original = path.read_bytes()
         text = original.decode("utf-8")
         document = tomllib.loads(text)
         groups = config._table(document.get("dependency-groups", {}), "dependency-groups")
-        local_sources = python_resolution.fixed_source_names(document)
+        fixed = shared | python_resolution.fixed_source_names(document)
         if path == manifest:
-            workspace_sources = local_sources
-        fixed = workspace_sources | local_sources | {canonicalize_name(name) for name in preserve}
+            # Members inherit root sources, while pin ownership is local to each manifest.
+            shared = fixed.copy()
         if owners is not None:
             fixed.update(owners[path])
-        if toolchain.inherit_python_tools:
-            fixed.update(python_tools.TOOLS)
-        if toolchain.inherit_python or toolchain.inherit_python_tools:
-            fixed.add(python_tools.PACKAGE)
-        fields = {}
+        selected = {}
         supplier = canonicalize_name(document.get("project", {}).get("name", "")) == python_tools.PACKAGE
         for table, key, requirements, _ in dependency_inventory.requirement_fields(document):
             if table == "dependency-groups":
@@ -451,8 +457,9 @@ def update_project_groups(
                 excluded = fixed
             else:
                 continue
-            fields[table, key] = {raw: pin for raw, pin in pins.items() if canonicalize_name(pin.name) not in excluded}
-        selected = {key: pins for key, pins in fields.items() if pins}
+            eligible = {raw: pin for raw, pin in pins.items() if canonicalize_name(pin.name) not in excluded}
+            if eligible:
+                selected[table, key] = eligible
         if selected:
             candidate = text
             for (table, key), pins in selected.items():
@@ -515,10 +522,12 @@ def _apply_dev_pins(
     preserve: frozenset[str],
     policy: DependencyPolicy | None,
 ) -> dict[str, tuple[str, str]]:
+    changes = {}
     for old, new in zip(current, latest, strict=True):
         if canonicalize_name(old.name) != canonicalize_name(new.name) or Version(new.version) < Version(old.version):
             raise ValueError(f"refusing invalid upgrade selection for {old.name}: {old.version} -> {new.version}")
-    changes = {old.name: (old.version, new.version) for old, new in zip(current, latest, strict=True) if old.version != new.version}
+        if old.version != new.version:
+            changes[old.name] = (old.version, new.version)
     if not changes:
         return changes
 

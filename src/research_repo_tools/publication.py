@@ -12,7 +12,7 @@ from urllib.parse import quote
 
 from research_repo_tools.criterion import Comparison, ComparisonSet, Unit, _format_estimate, _markdown_text, _unit
 from research_repo_tools.evidence import _string, _string_pairs, sha256
-from research_repo_tools.files import _text_diff, _validate_distinct_paths, replace_many
+from research_repo_tools.files import _glob_paths, _read_if_present, _text_diff, _validate_distinct_paths, replace_many
 from research_repo_tools.process import run_git_bytes
 from research_repo_tools.release_policy import FixedValue, ReleaseRule, _relative_path, relative_path
 
@@ -227,7 +227,7 @@ def _inventory(root: Path, patterns: tuple[str, ...], *, case_sensitive: bool = 
         # Validate traversal before allowing glob expansion; wildcard components
         # intentionally remain patterns until the selected paths are validated.
         _relative_path(pattern, patterns=True)
-        found = list(root.glob(pattern, case_sensitive=case_sensitive))
+        found = list(_glob_paths(root, pattern, case_sensitive=case_sensitive))
         if not found:
             raise ValueError(f"source pattern has no matches: {pattern}")
         for path in found:
@@ -375,6 +375,12 @@ class PublicationPlan:
         return tuple(self.root / name for name, data in self.outputs if original[name] != data)
 
 
+def _snapshot_files(root: Path, names: tuple[str, ...]) -> dict[str, bytes | None]:
+    # Reject aliases and duplicates before building the mapping. Recheck links at each read.
+    _validate_distinct_paths(tuple(_path(root, name) for name in names))
+    return {name: _read_if_present(_path(root, name)) for name in names}
+
+
 def plan_outputs(root: Path, outputs: Mapping[str, bytes], *, inputs: Mapping[str, bytes], immutable: Iterable[str] = ()) -> PublicationPlan:
     """Snapshot a fully rendered multi-output publication without writing files.
 
@@ -392,12 +398,8 @@ def plan_outputs(root: Path, outputs: Mapping[str, bytes], *, inputs: Mapping[st
     protected_names = tuple(immutable)
     if set(protected_names) - outputs.keys():
         raise ValueError("immutable files must be publication outputs")
-    names = tuple(dict.fromkeys([*inputs, *outputs]))
-    _validate_distinct_paths(tuple(_path(root, name) for name in names))
-    originals = {}
-    for name in names:
-        path = _path(root, name)
-        originals[name] = path.read_bytes() if path.exists() else None
+    names = tuple(dict.fromkeys((*inputs, *outputs)))
+    originals = _snapshot_files(root, names)
     for name, expected in inputs.items():
         if originals[name] != expected or (name in outputs and outputs[name] != expected):
             raise ValueError(f"validated input changed or would be overwritten: {name}")
@@ -441,16 +443,10 @@ def plan_publication(
         if set(check.paths) - inputs.keys():
             raise ValueError("glob checks require every selected path in validated inputs")
     figure_bytes: dict[str, bytes] = {} if figures is None else dict(figures)
-    writes = [(document, None), *figure_bytes.items()]
+    writes = (document, *figure_bytes)
     for check in run_checks:
-        _validate_distinct_paths((root / check.archive, *(_path(root, name) for name, _ in writes)))
-    # Check sequences before making a dictionary: never collapse duplicate paths.
-    names = [name for name, _ in writes] + list(inputs)
-    _validate_distinct_paths(tuple(_path(root, name) for name in names))
-    originals: dict[str, bytes | None] = {}
-    for name in names:
-        path = _path(root, name)
-        originals[name] = path.read_bytes() if path.exists() else None
+        _validate_distinct_paths((root / check.archive, *(_path(root, name) for name in writes)))
+    originals = _snapshot_files(root, (*writes, *inputs))
     for name, expected in inputs.items():
         if not isinstance(expected, bytes):
             raise TypeError("validated publication inputs must be bytes")
@@ -494,9 +490,7 @@ def plan_publication(
 def _verify_snapshots(plan: PublicationPlan) -> None:
     _validate_distinct_paths(tuple(_path(plan.root, name) for name, _ in plan.originals))
     for name, expected in plan.originals:
-        path = _path(plan.root, name)
-        actual = path.read_bytes() if path.exists() else None
-        if actual != expected:
+        if _read_if_present(_path(plan.root, name)) != expected:
             raise ValueError(f"publication input or output changed after planning: {name}")
     if plan.correctness_check is not None:
         from research_repo_tools.validation import verify_acquired_correctness

@@ -43,23 +43,23 @@ def run(args: argparse.Namespace, settings: Config) -> int:
     from research_repo_tools.runtime_policy import MAX_POLICY_BYTES, _build_evidence_names, parse_runtime_policy, runtime_requirements, verify_runtime
     from research_repo_tools.runtime_policy_build import install_runtime, record_runtime_policy, resolve_runtime
 
-    def path(value: Path) -> Path:
-        return settings.path(str(value))
-
     if args.operation == "resolve":
-        print(resolve_runtime(path(args.directory), tuple(args.require)))
+        print(resolve_runtime(settings.path(args.directory), tuple(args.require)))
     elif args.operation == "record":
         policy = record_runtime_policy(
-            path(args.project), path(args.output), build_directory=None if args.build_store is None else path(args.build_store), consumer=args.consumer
+            settings.path(args.project),
+            settings.path(args.output),
+            build_directory=None if args.build_store is None else settings.path(args.build_store),
+            consumer=args.consumer,
         )
         print(f"Recorded runtime policy SHA-256: {policy.digest}")
     else:
-        policy_path = path(args.policy)
+        policy_path = settings.path(args.policy)
         policy = parse_runtime_policy(read_regular(policy_path, MAX_POLICY_BYTES), expected_sha256=args.sha256)
         if args.operation == "install":
-            print(install_runtime(policy, path(args.directory), artifacts=policy_path.parent))
+            print(install_runtime(policy, settings.path(args.directory), artifacts=policy_path.parent))
         elif args.operation == "requirements":
-            output = path(args.output)
+            output = settings.path(args.output)
             retained = set()
             for item in json.loads(policy.payload)["packages"]:
                 retained.add(item["filename"])
@@ -69,6 +69,6 @@ def run(args: argparse.Namespace, settings: Config) -> int:
             _validate_distinct_paths((policy_path, *(policy_path.parent / name for name in sorted(retained)), output))
             replace_many({output: runtime_requirements(policy)})
         else:
-            names = verify_runtime(policy, environment=path(args.environment), artifacts=policy_path.parent)
+            names = verify_runtime(policy, environment=settings.path(args.environment), artifacts=policy_path.parent)
             print(f"Verified {len(names)} runtime distributions against {policy.digest}.")
     return 0

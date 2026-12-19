@@ -6,7 +6,6 @@ import json
 import os
 import tempfile
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 
@@ -14,6 +13,7 @@ from research_repo_tools.cli import main
 from research_repo_tools.config import load, parse
 from research_repo_tools.notebook_workflows import launch, reset
 from research_repo_tools.process import run_command
+from tests.doubles import temporary_mapping
 from tests.fixture_environment import uv_environment
 from tests.fixtures.notebooks import fixture_git
 
@@ -100,7 +100,7 @@ class TestLaunch(Consumer):
             raise
         original_link = alias.readlink()
         assert alias.samefile(target)
-        with patch.dict(os.environ, {"UV_PROJECT_ENVIRONMENT": "alias"}):
+        with temporary_mapping(os.environ, {"UV_PROJECT_ENVIRONMENT": "alias"}):
             with pytest.raises(ValueError, match="symlink or junction"):
                 launch(parse({}, root=self.root))
         assert alias.is_symlink()
@@ -112,7 +112,7 @@ class TestLaunch(Consumer):
 
     def test_launch_rejects_external_project_environments_before_sync(self, subtests):
         for environment in (str(self.root.parent / "outside-env"), str(self.root)):
-            with subtests.test(environment=environment), patch.dict(os.environ, {"UV_PROJECT_ENVIRONMENT": environment}):
+            with subtests.test(environment=environment), temporary_mapping(os.environ, {"UV_PROJECT_ENVIRONMENT": environment}):
                 with pytest.raises(ValueError, match="below the consumer root"):
                     launch(parse({}, root=self.root))
         assert not (self.root / "target").exists()
@@ -122,7 +122,7 @@ class TestLaunch(Consumer):
         cache.mkdir()
         sentinel = cache / "tool"
         sentinel.write_bytes(b"managed tool")
-        with patch.dict(os.environ, {"RESEARCH_REPO_TOOLS_HOME": str(cache)}):
+        with temporary_mapping(os.environ, {"RESEARCH_REPO_TOOLS_HOME": str(cache)}):
             with pytest.raises(ValueError, match="protected project path"):
                 launch(parse({}, root=self.root), scratch_dir="managed-tools")
         assert sentinel.read_bytes() == b"managed tool"
@@ -160,7 +160,7 @@ class TestLaunch(Consumer):
         selected.parent.mkdir()
         selected.write_bytes(b"original notebook\r\n")
         selection_argument = "--ServerApp.default_url=/lab/tree/notebooks/analysis%20%E5%88%86%E6%9E%90%20%23%25.ipynb"
-        with patch.dict(os.environ, {**env, "UV_PROJECT": "/unrelated-project", "IPYTHONDIR": "parent-ipython"}, clear=True):
+        with temporary_mapping(os.environ, {**env, "UV_PROJECT": "/unrelated-project", "IPYTHONDIR": "parent-ipython"}, clear=True):
             before = dict(os.environ)
             assert launch(load(root=self.root)) == 0
             assert dict(os.environ) == before
@@ -177,7 +177,7 @@ class TestLaunch(Consumer):
             assert launch(load(root=self.root), notebook=selected) == 0
             observed = json.loads((self.root / "launch-report.json").read_text(encoding="utf-8"))
             assert selection_argument in observed["args"]
-            with patch.dict(os.environ, {"RRT_LAB_EXIT": "7"}):
+            with temporary_mapping(os.environ, {"RRT_LAB_EXIT": "7"}):
                 status, _out, err = self.run_cli("launch", str(selected.relative_to(self.root)), "--no-browser")
             assert (status, err) == (7, "")
             observed = json.loads((self.root / "launch-report.json").read_text(encoding="utf-8"))

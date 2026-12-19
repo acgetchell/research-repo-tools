@@ -9,7 +9,7 @@ from research_repo_tools.complete_runs import CompletePolicy, CompleteSample, Pe
 from research_repo_tools.criterion import _positive, _statistic, _unit
 from research_repo_tools.criterion_inventory import CriterionInventory, parse_inventory
 from research_repo_tools.evidence import _load_json, _object, _string, _string_pairs
-from research_repo_tools.files import portable_spelling
+from research_repo_tools.files import portable_spelling, require_distinct_paths
 from research_repo_tools.measurement import _strings
 from research_repo_tools.publication import _path, _publication_name
 from research_repo_tools.publication_config import _table
@@ -86,11 +86,7 @@ class SavedSamplePlan:
             _publication_name(path)
         if len(dict(paths)) != len(paths) or not dict(paths).keys() <= set(self.policy.expected):
             raise ValueError("storage paths must name unique expected IDs")
-        keys = {tuple(portable_spelling(part) for part in path.split("/")) for _, path in paths}
-        if len(keys) != len(paths):
-            raise ValueError("storage paths must not contain duplicate paths (including case/Unicode aliases)")
-        if any(key[:end] in keys for key in keys for end in range(1, len(key))):
-            raise ValueError("storage paths must not contain overlapping paths")
+        require_distinct_paths(tuple(path for _, path in paths), "storage paths")
         object.__setattr__(self, "storage_paths", tuple(sorted(paths)))
 
 

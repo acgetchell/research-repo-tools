@@ -11,7 +11,6 @@ import zipfile
 from functools import partial
 from pathlib import Path
 from typing import Any, cast
-from unittest.mock import patch
 
 import pytest
 
@@ -29,6 +28,7 @@ from research_repo_tools.release_validation import (
     validate_run,
     verify_run_attempt,
 )
+from tests.doubles import Recorder, attribute, expected_call, raises, returns, scripted, substitute, temporary_mapping
 
 COMMIT = "a" * 40
 POLICY = ValidationPolicy("example/package", ".github/workflows/package.yml", "Package", (("build", ("Build",)), ("native", ("Install wheel and sdist",))))
@@ -156,7 +156,7 @@ class TestValidationConsumer:
             def sleep(seconds):
                 clock[0] += seconds
 
-            with patch("time.monotonic", side_effect=lambda: clock[0]), patch("time.sleep", side_effect=sleep):
+            with substitute("time.monotonic", lambda: clock[0]), substitute("time.sleep", sleep):
                 selected = verify_run_attempt(policy, COMMIT, read, deadline=20, interval=2)
             assert selected == {"workflow": 13 + index, "run": 100 + index, "attempt": 2, "check_suite": 300 + index, "jobs": {"gate": 40}, "provider": 15368}
             records.append((policy, read, selected))
@@ -187,7 +187,7 @@ class TestValidationConsumer:
         with pytest.raises(ValueError, match="nonempty job name"):
             verify_run_attempt(policy, COMMIT, read, expected=selected)
         jobs.pop()
-        with patch.dict(current, event="workflow_dispatch", conclusion="failure"):
+        with temporary_mapping(current, {"event": "workflow_dispatch", "conclusion": "failure"}):
             with pytest.raises(ValueError, match="Rerun ALL jobs of the original Package run") as failure:
                 verify_run_attempt(replace(policy, event="workflow_dispatch"), COMMIT, read, run_attempt=(current["id"], 2))
             assert "main-push" not in str(failure.value)
@@ -203,7 +203,8 @@ class TestValidationConsumer:
             (check, {"app": {"id": 99}}),
             (check, {"check_suite": {"id": 99}}),
         ):
-            with subtests.test(change=change), patch.dict(record, change), pytest.raises(ValueError):
+            assert isinstance(record, dict)
+            with subtests.test(change=change), temporary_mapping(record, change), pytest.raises(ValueError):
                 verify_run_attempt(policy, COMMIT, read, expected=selected)
 
         def expire_during_check(endpoint):
@@ -211,7 +212,7 @@ class TestValidationConsumer:
                 clock[0] = 20
             return read(endpoint)
 
-        with patch("time.monotonic", side_effect=lambda: clock[0]), pytest.raises(ValueError, match="deadline expired"):
+        with substitute("time.monotonic", lambda: clock[0]), pytest.raises(ValueError, match="deadline expired"):
             verify_run_attempt(policy, COMMIT, expire_during_check, expected=selected, deadline=20)
 
         with pytest.raises(ValueError, match="differ from the retained selection"):
@@ -226,7 +227,7 @@ class TestValidationConsumer:
                     current[field] = 999
                 return read(endpoint)
 
-            with subtests.test(field=field), patch.dict(current), pytest.raises(ValueError, match=diagnostic):
+            with subtests.test(field=field), temporary_mapping(current, {}), pytest.raises(ValueError, match=diagnostic):
                 verify_run_attempt(policy, COMMIT, advance_during_check, expected=selected)
 
     @pytest.mark.parametrize("direct", [False, True], ids=["verification", "api"])
@@ -250,16 +251,16 @@ class TestValidationConsumer:
         monkeypatch.setattr("time.sleep", sleep)
         reader = partial(api, repository=POLICY.repository)
         policy = RunAttemptPolicy(POLICY, 7, 13, 15368)
-        with patch("subprocess.run", side_effect=unavailable), pytest.raises(ValueError, match="deadline expired"):
+        with substitute("subprocess.run", unavailable), pytest.raises(ValueError, match="deadline expired"):
             if direct:
                 reader("actions/workflows/package.yml", deadline=12.5)
             else:
                 verify_run_attempt(policy, COMMIT, reader, deadline=12.5)
         assert timeouts == [2.5, 1.0]
         assert sleeps == [1, 0.5]
-        with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, stdout="{}")) as transport:
+        with substitute("subprocess.run", Recorder(returns(subprocess.CompletedProcess([], 0, stdout="{}")))) as transport:
             assert reader("actions/workflows/package.yml") == {}
-            assert transport.call_args.kwargs["timeout"] == 120
+            assert transport.calls[-1].kwargs["timeout"] == 120
 
     def test_nested_verification_keeps_the_outer_deadline_and_original_transport_error(self):
         policy = RunAttemptPolicy(POLICY, 7, 13, 15368)
@@ -269,14 +270,14 @@ class TestValidationConsumer:
             return verify_run_attempt(policy, COMMIT, partial(api, repository=POLICY.repository), deadline=100)
 
         with (
-            patch("time.monotonic", return_value=10),
-            patch("subprocess.run", side_effect=refusal) as transport,
+            substitute("time.monotonic", returns(10)),
+            substitute("subprocess.run", Recorder(raises(refusal))) as transport,
             pytest.raises(subprocess.CalledProcessError) as caught,
         ):
             verify_run_attempt(policy, COMMIT, nested, deadline=12)
         assert caught.value is refusal
-        transport.assert_called_once()
-        assert transport.call_args.kwargs["timeout"] == 2
+        assert len(transport.calls) == 1
+        assert transport.calls[-1].kwargs["timeout"] == 2
 
     def test_malformed_artifact_detail_has_a_provider_diagnostic(self, subtests):
         for detail in (None, [], "unavailable"):
@@ -366,13 +367,13 @@ class TestValidationConsumer:
                 ("actions/runs?per_page=100&page=2", f"repos/{repository}/actions/runs?per_page=100&page=2"),
             ):
                 with subtests.test(repository=repository, endpoint=endpoint):
-                    with patch("research_repo_tools.release_validation.subprocess.run") as execute:
-                        execute.return_value = subprocess.CompletedProcess([], 0, stdout='{"id": 7}')
+                    response = subprocess.CompletedProcess([], 0, stdout='{"id": 7}')
+                    with substitute("research_repo_tools.release_validation.subprocess.run", Recorder(returns(response))) as execute:
                         result = api(endpoint) if repository == "acgetchell/research-repo-tools" else api(endpoint, repository=repository)
                         assert result == {"id": 7}
-                        execute.assert_called_once_with(
-                            ["gh", "api", expected_path], cwd=None, check=True, capture_output=True, text=True, encoding="utf-8", timeout=120
-                        )
+                        assert execute.calls == [
+                            expected_call(["gh", "api", expected_path], cwd=None, check=True, capture_output=True, text=True, encoding="utf-8", timeout=120)
+                        ]
 
     def test_gh_resolves_relative_path_entries_before_using_the_upload_directory(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -385,24 +386,28 @@ class TestValidationConsumer:
             executable.touch(mode=0o700)
             with (
                 contextlib.chdir(root),
-                patch.dict(os.environ, PATH=binaries.name, PATHEXT=".exe"),
-                patch("research_repo_tools.release_validation.subprocess.run") as execute,
+                temporary_mapping(os.environ, {"PATH": binaries.name, "PATHEXT": ".exe"}),
+                substitute(
+                    "research_repo_tools.release_validation.subprocess.run", Recorder(returns(subprocess.CompletedProcess([], 0, stdout="uploaded")))
+                ) as execute,
             ):
-                gh("release", "upload", "v1.0.0", "dist/fixture.whl", cwd=snapshot)
-                execute.assert_called_once_with(
-                    [str(executable), "release", "upload", "v1.0.0", "dist/fixture.whl"],
-                    cwd=snapshot,
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    timeout=120,
-                )
-                execute.reset_mock()
+                assert gh("release", "upload", "v1.0.0", "dist/fixture.whl", cwd=snapshot) == "uploaded"
+                assert execute.calls == [
+                    expected_call(
+                        [str(executable), "release", "upload", "v1.0.0", "dist/fixture.whl"],
+                        cwd=snapshot,
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        timeout=120,
+                    )
+                ]
+                execute.calls.clear()
                 executable.unlink()
                 with pytest.raises(FileNotFoundError):
                     gh("release", "upload", "v1.0.0", "dist/fixture.whl", cwd=snapshot)
-                execute.assert_not_called()
+                assert not execute.calls
 
     def test_selection_never_uses_dispatch_pr_or_another_commit(self, subtests):
         for field, value in (
@@ -468,7 +473,7 @@ class TestValidationConsumer:
 
         with (
             tempfile.TemporaryDirectory(prefix="validation café-") as temporary,
-            patch("research_repo_tools.release_validation.subprocess.run", side_effect=execute),
+            substitute("research_repo_tools.release_validation.subprocess.run", execute),
         ):
             destination = Path(temporary) / "dist"
             download_artifact(POLICY.repository, artifact, destination, tuple(contents))
@@ -489,7 +494,7 @@ class TestValidationConsumer:
                     raise OSError("injected artifact publication failure")
                 return replace(source, target)
 
-            with patch.object(files.os, "replace", side_effect=fail_second):
+            with attribute(files.os, "replace", fail_second):
                 with pytest.raises(OSError, match="injected artifact publication"):
                     download_artifact(POLICY.repository, artifact, failed, tuple(contents))
             assert not failed.exists()
@@ -506,7 +511,7 @@ class TestValidationConsumer:
                 archive.writestr(name, data)
         payload = stream.getvalue()
         artifact = {"id": 42, "digest": f"sha256:{hashlib.sha256(payload).hexdigest()}", "size_in_bytes": len(payload)}
-        transport = resources.enter_context(patch("research_repo_tools.release_validation._download_zip", return_value=payload))
+        transport = resources.enter_context(substitute("research_repo_tools.release_validation._download_zip", Recorder(returns(payload))))
 
         def record():
             download_artifact(POLICY.repository, artifact, destination, tuple(contents), backup=backup)
@@ -537,7 +542,7 @@ class TestValidationConsumer:
                 publish_zip(source, target)
                 raise InterruptedError("interrupted after publishing ZIP")
 
-            with subtests.test(competing=competing), patch.object(files.os, operation, side_effect=interrupted_publish):
+            with subtests.test(competing=competing), attribute(files.os, operation, interrupted_publish):
                 with pytest.raises(FileExistsError if competing else InterruptedError):
                     record()
                 assert not destination.exists()
@@ -560,12 +565,12 @@ class TestValidationConsumer:
                 raise PermissionError("ZIP rollback failed")
             return unlink(path, *args, **kwargs)
 
-        with patch.object(files, "_replace_path", side_effect=fail_member):
+        with attribute(files, "_replace_path", fail_member):
             with pytest.raises(OSError, match="second member failed"):
                 record()
             assert not destination.exists()
             assert list(backup.directory.iterdir()) == []
-            with patch.object(Path, "unlink", fail_zip_rollback), pytest.raises(ExceptionGroup) as failure:
+            with attribute(Path, "unlink", fail_zip_rollback), pytest.raises(ExceptionGroup) as failure:
                 record()
             original, recovery = failure.value.exceptions
             assert str(original) == "second member failed"
@@ -579,14 +584,17 @@ class TestValidationConsumer:
         record()
         assert saved.read_bytes() == payload
         assert {p.name: p.read_bytes() for p in destination.iterdir()} == contents
-        transport.side_effect = AssertionError("replay fetched a new ZIP")
+        transport.action = raises(AssertionError("replay fetched a new ZIP"))
         replay = root / "replay"
         download_artifact(POLICY.repository, artifact, replay, tuple(contents), backup=ArtifactBackup(backup.directory, replay=True))
         assert {p.name: p.read_bytes() for p in replay.iterdir()} == contents
 
     def test_nonportable_names_fail_before_transport(self, subtests):
         for names in (("../escape",), ("CON.txt",), ("name.",), ("Case", "case"), ("a/b",), ("x:y",)):
-            with subtests.test(names=names), patch("research_repo_tools.release_validation.subprocess.run", side_effect=AssertionError("unexpected transport")):
+            with (
+                subtests.test(names=names),
+                substitute("research_repo_tools.release_validation.subprocess.run", raises(AssertionError("unexpected transport"))),
+            ):
                 with pytest.raises(ValueError, match="portable plain filenames"):
                     download_artifact(POLICY.repository, {"id": 42}, Path("unused"), names)
 
@@ -612,14 +620,14 @@ class TestValidationConsumer:
 
         with (
             tempfile.TemporaryDirectory() as directory,
-            patch("research_repo_tools.release_validation.subprocess.run", side_effect=execute),
-            patch("research_repo_tools.release_validation.time.sleep") as sleep,
+            substitute("research_repo_tools.release_validation.subprocess.run", execute),
+            substitute("research_repo_tools.release_validation.time.sleep", Recorder()) as sleep,
         ):
             destination = Path(directory) / "dist"
             download_artifact(POLICY.repository, artifact, destination, ("wheel.whl",))
             assert (destination / "wheel.whl").read_bytes() == b"exact\r\n\xff\x00bytes"
             assert attempts == 3
-            assert [call.args for call in sleep.call_args_list] == [(1,), (2,)]
+            assert [call.args for call in sleep.calls] == [(1,), (2,)]
 
     def test_run_metadata_retries_tls_reads_and_preserves_permanent_failures(self):
         from research_repo_tools.release_validation import api
@@ -627,19 +635,22 @@ class TestValidationConsumer:
         endpoint = "actions/runs/42"
         timeout = subprocess.CalledProcessError(1, "gh", stderr="net/http: TLS handshake timeout")
         forbidden = subprocess.CalledProcessError(1, "gh", stderr="gh: HTTP 403")
-        with patch("research_repo_tools.release_validation.subprocess.run") as run, patch("research_repo_tools.release_validation.time.sleep") as sleep:
-            run.side_effect = [timeout, subprocess.CompletedProcess([], 0, '{"id":42}')]
+        with (
+            substitute("research_repo_tools.release_validation.subprocess.run", Recorder()) as run,
+            substitute("research_repo_tools.release_validation.time.sleep", Recorder()) as sleep,
+        ):
+            run.action = scripted([timeout, subprocess.CompletedProcess([], 0, '{"id":42}')])
             assert api(endpoint) == {"id": 42}
-            sleep.assert_called_once_with(1)
-            run.side_effect = timeout
+            assert sleep.calls == [expected_call(1)]
+            run.action = raises(timeout)
             with pytest.raises(subprocess.CalledProcessError) as exhausted:
                 api(endpoint)
             assert endpoint in exhausted.value.__notes__[-1]
-            assert run.call_count == 5
-            run.side_effect = forbidden
+            assert len(run.calls) == 5
+            run.action = raises(forbidden)
             with pytest.raises(subprocess.CalledProcessError):
                 api(endpoint)
-            assert run.call_count == 6
+            assert len(run.calls) == 6
 
     def test_download_retry_exhaustion_and_permanent_errors_never_publish(self, subtests):
         artifact = {"id": 42, "digest": f"sha256:{'0' * 64}", "size_in_bytes": 100}
@@ -647,14 +658,16 @@ class TestValidationConsumer:
             with (
                 subtests.test(diagnostic=diagnostic),
                 tempfile.TemporaryDirectory() as directory,
-                patch("research_repo_tools.release_validation.subprocess.run", side_effect=subprocess.CalledProcessError(1, "gh", stderr=diagnostic)) as run,
-                patch("research_repo_tools.release_validation.time.sleep") as sleep,
+                substitute(
+                    "research_repo_tools.release_validation.subprocess.run", Recorder(raises(subprocess.CalledProcessError(1, "gh", stderr=diagnostic)))
+                ) as run,
+                substitute("research_repo_tools.release_validation.time.sleep", Recorder()) as sleep,
             ):
                 destination = Path(directory) / "dist"
                 with pytest.raises(subprocess.CalledProcessError):
                     download_artifact(POLICY.repository, artifact, destination, ("wheel.whl",))
-                assert run.call_count == attempts
-                assert sleep.call_count == attempts - 1
+                assert len(run.calls) == attempts
+                assert len(sleep.calls) == attempts - 1
                 assert not destination.exists()
 
     def test_original_zip_member_names_cannot_hide_nul_suffixes(self):
@@ -673,7 +686,7 @@ class TestValidationConsumer:
             kwargs["stdout"].write(payload)
             return subprocess.CompletedProcess(args, 0)
 
-        with tempfile.TemporaryDirectory() as directory, patch("research_repo_tools.release_validation.subprocess.run", side_effect=execute):
+        with tempfile.TemporaryDirectory() as directory, substitute("research_repo_tools.release_validation.subprocess.run", execute):
             destination = Path(directory) / "artifact"
             with pytest.raises(ValueError, match="exactly"):
                 download_artifact(POLICY.repository, artifact, destination, ("wanted.json",))

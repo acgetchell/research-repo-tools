@@ -2,11 +2,11 @@
 
 import tempfile
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 
 from research_repo_tools._stdout_forwarder import forward
+from tests.doubles import attribute
 
 
 @pytest.mark.parametrize("endpoint", [0, 3, 11])
@@ -30,7 +30,7 @@ def test_visible_notification_does_not_require_a_read_open(tmp_path, endpoint):
             raise PermissionError("visible notification still has a conflicting publisher handle")
         return original_open(path, *args, **kwargs)
 
-    with tempfile.TemporaryFile() as output, patch.object(Path, "open", guard):
+    with tempfile.TemporaryFile() as output, attribute(Path, "open", guard):
         forward(spool, done, output.fileno())
         output.seek(0)
         assert output.read() == payload[:endpoint]

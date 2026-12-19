@@ -65,6 +65,8 @@ def _reader(payload: bytes):
         from pypdf import PdfReader
         from pypdf.errors import PyPdfError
     except ImportError as error:
+        if not isinstance(error, ModuleNotFoundError) or error.name != "pypdf":
+            raise ValueError(f"Failed to import pypdf: {error}") from error
         raise ValueError("PDF operations require research-repo-tools[papers]; install the optional extra in the consumer's locked group") from error
     try:
         reader = PdfReader(BytesIO(payload), strict=True)

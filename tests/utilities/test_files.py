@@ -7,6 +7,47 @@ from pathlib import Path
 import pytest
 
 from research_repo_tools import files
+from tests.doubles import deny_stat_once
+
+
+@pytest.mark.parametrize("external", [False, True])
+def test_backup_lookup_failure_stops_mutation(tmp_path, monkeypatch, external):
+    target = tmp_path.resolve() / "first"
+    target.write_bytes(b"old")
+    prepare = files._validate_targets if external else files._stage_bytes
+
+    def deny_after_preparation(*args, **kwargs):
+        result = prepare(*args, **kwargs)
+        deny_stat_once(monkeypatch, target)
+        return result
+
+    monkeypatch.setattr(files, "_validate_targets" if external else "_stage_bytes", deny_after_preparation)
+    if external:
+        with pytest.raises(PermissionError, match="metadata unavailable"), files.preserve_files([target]):
+            pytest.fail("external update started without a backup")
+    else:
+        with pytest.raises(PermissionError, match="metadata unavailable"):
+            files.replace_many({target: b"new"})
+    assert target.read_bytes() == b"old"
+    assert list(tmp_path.iterdir()) == [target]
+
+
+def test_rejected_snapshot_never_rolls_back_an_unattempted_write(tmp_path, monkeypatch):
+    target = tmp_path.resolve() / "file"
+    target.write_bytes(b"user edit")
+    before = target.stat()
+    stage = files._stage_bytes
+
+    def inaccessible_stage(path, payload):
+        staged = stage(path, payload)
+        deny_stat_once(monkeypatch, staged)
+        return staged
+
+    monkeypatch.setattr(files, "_stage_bytes", inaccessible_stage)
+    with pytest.raises(ValueError, match="file changed"):
+        files.replace_many({target: b"new"}, expected={target: b"stale"})
+    assert target.read_bytes() == b"user edit"
+    assert os.path.samestat(before, target.stat())
 
 
 def test_all_candidates_and_backups_are_staged_before_any_replacement(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -14,6 +55,8 @@ def test_all_candidates_and_backups_are_staged_before_any_replacement(tmp_path: 
     first.write_bytes(b"old\r\n\xff")
     first.chmod(0o640)
     original_mode = stat.S_IMODE(first.stat().st_mode)
+    if os.name != "nt":
+        assert original_mode == 0o640
     original = files._replace_path
 
     def publish(source: Path, target: Path) -> None:
@@ -28,15 +71,6 @@ def test_all_candidates_and_backups_are_staged_before_any_replacement(tmp_path: 
     assert second.read_bytes() == b"new\x00data"
     assert stat.S_IMODE(first.stat().st_mode) == original_mode
     assert not list(tmp_path.rglob("*.bak"))
-
-
-@pytest.mark.skipif(os.name == "nt", reason="exact POSIX permission bits are not supported on Windows")
-def test_publication_preserves_posix_permissions(tmp_path: Path) -> None:
-    path = tmp_path / "private"
-    path.write_bytes(b"original")
-    path.chmod(0o640)
-    files.replace(path, b"updated")
-    assert stat.S_IMODE(path.stat().st_mode) == 0o640
 
 
 def test_guarded_publication_rejects_retargeted_symlink(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -72,7 +106,7 @@ def test_external_update_cannot_begin_if_any_backup_fails(tmp_path: Path, monkey
         path.write_bytes(b"original\r\n")
     original = files._stage_backup
 
-    def fail_second_backup(path: Path) -> Path:
+    def fail_second_backup(path: Path) -> Path | None:
         if path == second:
             raise OSError("backup storage unavailable")
         return original(path)

@@ -115,6 +115,8 @@ def _call_sites(body: list[ast.stmt]) -> tuple[bool, dict[ast.AST, tuple[str, tu
                             continue
                     indices[node] = (table.id, slot)
                     table_uses.add(table)
+                case _:
+                    continue
     # A sequence passed elsewhere or mutated could contain different callees.
     # Leave such references to the existing conservative deferred-body check.
     assigned = {name for name, _ in definitions.values()}

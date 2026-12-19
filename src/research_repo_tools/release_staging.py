@@ -10,7 +10,7 @@ from research_repo_tools.archives import ArchiveLimits
 from research_repo_tools.dependency_progress import DependencyProgress, report, reporting
 from research_repo_tools.evidence import _digest, _load_json, _object, deterministic_json, sha256
 from research_repo_tools.files import _directory_target, _validate_distinct_paths, publish_directory, replace_many
-from research_repo_tools.process import format_exception_diagnostics
+from research_repo_tools.process import _COMMAND_ERRORS, format_exception_diagnostics
 from research_repo_tools.release_assets import (
     GitHubRelease,
     ReleaseTarget,
@@ -160,8 +160,7 @@ def receive_release_assets(
         release = _observe_release_target(root, target, checkout=None)
         if complete_inventory:
             _require_reviewed_inventory(release, expected)
-        states = dict(release.asset_states)
-        if expected - set(release.assets) or any(states.get(identifier) != "uploaded" for _, identifier, _, _ in expected):
+        if expected - release.uploaded_assets:
             raise ValueError("original staged asset identity changed")
         if _directory_target(output) != destination:
             raise ValueError("staged asset destination changed")
@@ -326,7 +325,7 @@ def _stage(
             retain("staging", selected=(path,))
             report("verified", "asset", checked=index + 1, total=len(assets), detail=name)
         return retain("complete", final=True)
-    except Exception as error:
+    except _COMMAND_ERRORS as error:
         raise ValueError(
             f"asset staging interrupted: {redact_release_diagnostic(format_exception_diagnostics(error))}; "
             "preserve the journal and original files, inspect the reported provider state, "

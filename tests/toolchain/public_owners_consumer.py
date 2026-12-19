@@ -8,12 +8,12 @@ import tempfile
 import tomllib
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 
 from research_repo_tools import cli, config, tool_pins, toolchain, toolchain_clean, toolchain_config, uv_update
 from research_repo_tools.toml_source import string_literal
+from tests.doubles import attribute, returns, temporary_mapping
 from tests.fixtures import directory_alias
 
 
@@ -31,7 +31,9 @@ class TestOwnersConsumer:
         (root / ".python-version").write_bytes(b"3.15\n")
         tools = root / "uv tools"
         tools.mkdir()
-        resources.enter_context(patch.dict(os.environ, {"RESEARCH_REPO_TOOLS_HOME": str(root / "managed"), "VIRTUAL_ENV": "", "UV_PROJECT_ENVIRONMENT": ""}))
+        resources.enter_context(
+            temporary_mapping(os.environ, {"RESEARCH_REPO_TOOLS_HOME": str(root / "managed"), "VIRTUAL_ENV": "", "UV_PROJECT_ENVIRONMENT": ""})
+        )
         settings = config.load(root=root)
         runtime = toolchain.Runtime(toolchain_config.load(settings))
         systems = {"apple-darwin": "macos", "unknown-linux-gnu": "linux", "pc-windows-msvc": "windows"}
@@ -52,8 +54,8 @@ class TestOwnersConsumer:
             assert args[:2] in (["python", "list"], ["tool", "dir"])
             return subprocess.CompletedProcess([], 0, json.dumps(entries) if args[:2] == ["python", "list"] else str(tools), "")
 
-        resources.enter_context(patch.object(toolchain.Runtime, "uv_status", return_value=toolchain.Status("uv", "0.13.7", "0.13.7", "mock-uv", True)))
-        resources.enter_context(patch.object(toolchain_clean, "run_safe_command", side_effect=inventory))
+        resources.enter_context(attribute(toolchain.Runtime, "uv_status", returns(toolchain.Status("uv", "0.13.7", "0.13.7", "mock-uv", True))))
+        resources.enter_context(attribute(toolchain_clean, "run_safe_command", inventory))
         environment = root / ".venv"
         environment.mkdir()
         return settings, environment / "pyvenv.cfg", paths
@@ -113,9 +115,9 @@ class TestOwnersConsumer:
                     return subprocess.CompletedProcess([], 0, outputs[tuple(args)], "")
 
                 with (
-                    patch.dict(os.environ, {"AXOUPDATER_CONFIG_PATH": str(root)}),
-                    patch.object(uv_update, "resolve_executable", return_value=binary),
-                    patch.object(uv_update, "run_safe_command", side_effect=run),
+                    temporary_mapping(os.environ, {"AXOUPDATER_CONFIG_PATH": str(root)}),
+                    attribute(uv_update, "resolve_executable", returns(binary)),
+                    attribute(uv_update, "run_safe_command", run),
                 ):
                     status, preview, error = self.invoke(root, "deps", "update-uv", "--dry-run")
                     assert status == 0, error
@@ -167,10 +169,10 @@ class TestOwnersConsumer:
                 return subprocess.CompletedProcess([command, *args], 0, output, "")
 
             with (
-                patch.object(uv_update, "resolve_executable", return_value=binary),
-                patch.object(uv_update, "run_safe_command", side_effect=run),
-                patch.object(tool_pins, "run_safe_command", side_effect=run),
-                patch.dict(os.environ, {"UV_PYTHON": "unrelated interpreter", "AXOUPDATER_CONFIG_PATH": str(root / "standalone")}),
+                attribute(uv_update, "resolve_executable", returns(binary)),
+                attribute(uv_update, "run_safe_command", run),
+                attribute(tool_pins, "run_safe_command", run),
+                temporary_mapping(os.environ, {"UV_PYTHON": "unrelated interpreter", "AXOUPDATER_CONFIG_PATH": str(root / "standalone")}),
             ):
                 configuration.write_bytes(b"HoMe = interpreter\r\nhome = other interpreter\r\n")
                 status, _, error = self.invoke(root, "deps", "update-uv", "--dry-run")
@@ -217,8 +219,8 @@ class TestOwnersConsumer:
                 return subprocess.CompletedProcess([], 0, outputs[(command, *args)], "")
 
             with (
-                patch.object(tool_pins, "run_safe_command", side_effect=run),
-                patch.object(tool_pins.shutil, "which", return_value=str(binary)),
+                attribute(tool_pins, "run_safe_command", run),
+                attribute(tool_pins.shutil, "which", returns(str(binary))),
             ):
                 status, output, error = self.invoke(root, "deps", "update-tools", "--dry-run")
                 assert status == 0, error
@@ -275,7 +277,7 @@ class TestOwnersConsumer:
                     }
                     return subprocess.CompletedProcess([], 0, outputs[(command, *args)], "")
 
-                with patch.object(tool_pins, "run_safe_command", side_effect=run), patch.object(tool_pins.shutil, "which", return_value=str(binary)):
+                with attribute(tool_pins, "run_safe_command", run), attribute(tool_pins.shutil, "which", returns(str(binary))):
                     status, _, error = self.invoke(root, "deps", "update-tools", "--dry-run")
                     assert status == (0 if valid else 1), error
                     assert justfile.read_bytes() == before

@@ -7,11 +7,11 @@ import subprocess
 import sys
 from collections import ChainMap
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 
-from tests.fixture_environment import _windows_workflow_bash, cargo_environment, git_environment, pytest_environment, rust_channel
+from tests.doubles import temporary_mapping
+from tests.fixture_environment import _windows_workflow_bash, cargo_environment, copy_consumer_support, git_environment, pytest_environment, rust_channel
 from tests.fixtures import directory_alias
 
 
@@ -108,7 +108,7 @@ def test_native_cargo_fixtures_ignore_conflicting_ambient_settings(tmp_path: Pat
         "RUSTC_BOOTSTRAP": "1",
         "RUSTUP_TOOLCHAIN": "nonexistent-ambient-toolchain",
     }
-    with patch.dict(os.environ, poisoned):
+    with temporary_mapping(os.environ, poisoned):
         assert cargo_environment(tmp_path / "fixture-cargo")["RUSTUP_TOOLCHAIN"] == rust_channel()
     path = Path(__file__).resolve().parents[1] / suite
     run_fixture_cases(tmp_path, poisoned, f"{path}::{class_name}::{method}")
@@ -166,15 +166,14 @@ def test_isolated_consumer_sanitizes_before_first_git_call(tmp_path: Path, copie
     tests = Path(__file__).resolve().parents[1]
     suite = tests / "validation/public_validation_consumer.py"
     if copied:
+        copy_consumer_support(tmp_path / "tests")
         copied_suite = tmp_path / "tests/validation" / suite.name
-        copied_suite.parent.mkdir(parents=True)
-        (tmp_path / "tests/__init__.py").touch()
+        copied_suite.parent.mkdir()
         shutil.copyfile(suite, copied_suite)
-        shutil.copyfile(tests / "fixture_environment.py", tmp_path / "tests/fixture_environment.py")
         suite = copied_suite
     child = """import os, runpy, sys
 from pathlib import Path
-from unittest.mock import patch
+import pytest
 suite = Path(sys.argv[1]).resolve()
 sys.path.insert(0, str(suite.parents[2]))
 from tests import fixture_environment
@@ -192,10 +191,13 @@ def intercept(command, **kwargs):
     assert os.environ['GIT_CONFIG_VALUE_0'] == os.devnull
     assert os.environ['RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS'] == '1'
     raise Intercepted
-with patch.dict(os.environ, dict.fromkeys(('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR'), 'external')):
+with pytest.MonkeyPatch.context() as scope:
+    for name in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR'):
+        scope.setenv(name, 'external')
     before = dict(os.environ)
     from contextlib import ExitStack
-    with ExitStack() as resources, patch('subprocess.run', side_effect=intercept):
+    scope.setattr('subprocess.run', intercept)
+    with ExitStack() as resources:
             try:
                 case.test_tracked_and_new_nonignored_python_files_are_selected(resources)
             except Intercepted:

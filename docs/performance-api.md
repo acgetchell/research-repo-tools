@@ -128,9 +128,10 @@ Publication validates the envelope and every target before replacement. The payl
 sidecar, and all report paths must be distinct and non-overlapping, including aliases.
 Case and Unicode normalization collisions are rejected on every platform, including
 for missing files or parents. Rendering uses the same rules to protect retained inputs.
-Every immutable path must be a publication target and may be absent or contain
-identical bytes. This allows repeat promotion but refuses conflicting archive
-content before any writes. Consumers pre-validate payload semantics, compatibility,
+Every immutable path must be a publication target. Publication reuses identical
+files in place and rejects conflicting archive content before writing. If another
+writer creates a missing immutable target during staging, publication preserves
+that file and rolls back its own creations. Consumers pre-validate payload semantics, compatibility,
 and all report/index bytes, then publish the whole group in one call.
 The operation shares [file-publication rollback](files-api.md#python-file-publication-api),
 including `RecoveryError` backups when restoration fails. It requires exclusive

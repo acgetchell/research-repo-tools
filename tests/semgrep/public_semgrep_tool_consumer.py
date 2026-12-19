@@ -9,13 +9,13 @@ import tempfile
 import tomllib
 from importlib.metadata import version
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 from packaging.markers import default_environment
 from packaging.requirements import Requirement
 
 from research_repo_tools import cli, python_baseline, semgrep_tool
+from tests.doubles import Recorder, attribute, raises, returns, temporary_mapping
 
 
 class TestSemgrepTool:
@@ -80,7 +80,7 @@ class TestSemgrepTool:
             "UV_OFFLINE": "1",
             "SSL_CERT_FILE": str(self.root / "cert.pem"),
         }
-        with patch.dict(os.environ, injected | preserved), patch.object(semgrep_tool, "run_command_bytes", side_effect=self.native):
+        with temporary_mapping(os.environ, injected | preserved), attribute(semgrep_tool, "run_command_bytes", self.native):
             before = dict(os.environ)
             assert semgrep_tool.verify(self.root).path == self.binary
             assert dict(os.environ) == before
@@ -96,7 +96,7 @@ class TestSemgrepTool:
     def test_explicit_python_interpreter_is_used_for_the_metadata_query(self):
         self.python = self.root / ("python.exe" if os.name == "nt" else "python")
         shutil.copy2(sys.executable, self.python)
-        with patch.object(semgrep_tool, "run_command_bytes", side_effect=self.native):
+        with attribute(semgrep_tool, "run_command_bytes", self.native):
             assert semgrep_tool.verify(self.root, python=self.python).path == self.binary
         assert len(self.calls) == 2
         assert self.calls[0][0] == self.python
@@ -108,7 +108,7 @@ class TestSemgrepTool:
     def test_validate_reports_missing_rules_before_starting_scanner(self, policy, error, capsys):
         settings = self.root / "rrt.toml"
         settings.write_bytes(policy)
-        with patch.object(semgrep_tool, "verify", side_effect=AssertionError("unexpected scanner verification")):
+        with attribute(semgrep_tool, "verify", raises(AssertionError("unexpected scanner verification"))):
             assert cli.main(["--root", str(self.root), "--config", str(settings), "semgrep", "validate"]) == 1
         assert error in capsys.readouterr().err
 
@@ -118,11 +118,11 @@ class TestSemgrepTool:
         settings = self.root / "rrt.toml"
         settings.write_bytes(b'[semgrep]\nconfig="rules.yaml"\ntimeout=23\n')
         with (
-            patch.object(semgrep_tool, "verify", return_value=semgrep_tool.VerifiedScanner(self.binary, self.actual)),
-            patch.object(semgrep_tool, "run_command_live", return_value=subprocess.CompletedProcess([], 37)) as live,
+            attribute(semgrep_tool, "verify", returns(semgrep_tool.VerifiedScanner(self.binary, self.actual))),
+            attribute(semgrep_tool, "run_command_live", Recorder(returns(subprocess.CompletedProcess([], 37)))) as live,
         ):
             assert cli.main(["--root", str(self.root), "--config", str(settings), "semgrep", "validate"]) == 37
-        executable, args = live.call_args.args
+        executable, args = live.calls[-1].args
         assert [executable, *args] == [
             self.binary,
             "scan",
@@ -133,22 +133,22 @@ class TestSemgrepTool:
             "--config",
             str(rules),
         ]
-        options = live.call_args.kwargs
+        options = live.calls[-1].kwargs
         assert options["cwd"] == self.root and options["timeout"] == 23 and options["check"] is False
         assert Path(options["env"]["PATH"].split(os.pathsep)[0]) == self.binary.parent
         assert not Path(options["env"]["SEMGREP_SETTINGS_FILE"]).parent.exists()
 
     def test_missing_python_interpreter_fails_before_running_commands(self):
-        with patch.object(semgrep_tool, "run_command_bytes") as run:
+        with attribute(semgrep_tool, "run_command_bytes", Recorder()) as run:
             with pytest.raises(RuntimeError, match="Semgrep scanner verification failed"):
                 semgrep_tool.verify(self.root, python=self.root / "absent-python")
-        run.assert_not_called()
+        assert not run.calls
 
     def test_returned_executable_has_one_canonical_cache_identity(self):
         alias = self.root / "alias"
         alias.mkdir()
         self.metadata["path"] = str(alias / ".." / self.binary.name)
-        with patch.object(semgrep_tool, "run_command_bytes", side_effect=self.native):
+        with attribute(semgrep_tool, "run_command_bytes", self.native):
             assert semgrep_tool.verify(self.root).path == self.binary
 
     def test_wrong_package_python_path_and_executable_version_fail_without_fallback(self, subtests):
@@ -162,7 +162,7 @@ class TestSemgrepTool:
             {"path": str(self.root / "absent")},
             {"path": str(self.root)},
         ):
-            with subtests.test(changed=changed), patch.object(semgrep_tool, "run_command_bytes", side_effect=self.native):
+            with subtests.test(changed=changed), attribute(semgrep_tool, "run_command_bytes", self.native):
                 self.calls.clear()
                 self.metadata = valid | changed
                 with pytest.raises(RuntimeError, match="Semgrep scanner verification failed"):
@@ -170,7 +170,7 @@ class TestSemgrepTool:
                 assert len(self.calls) == 1
         self.metadata = valid
         self.actual = "0.0.0"
-        with patch.object(semgrep_tool, "run_command_bytes", side_effect=self.native):
+        with attribute(semgrep_tool, "run_command_bytes", self.native):
             with pytest.raises(RuntimeError, match="executable reported '0.0.0'"):
                 semgrep_tool.verify(self.root)
 
@@ -186,7 +186,7 @@ class TestSemgrepTool:
             b"resolution-markers=[\"sys_platform != 'darwin' or platform_machine != 'x86_64'\"]\n"
         )
         original = lock.read_bytes()
-        with patch.dict(os.environ, {"UV_PROJECT": "redirect"}), patch.object(semgrep_tool, "run_command_bytes", side_effect=self.native):
+        with temporary_mapping(os.environ, {"UV_PROJECT": "redirect"}), attribute(semgrep_tool, "run_command_bytes", self.native):
             assert semgrep_tool.verify(self.root) == semgrep_tool.VerifiedScanner(self.binary, "1.189.1")
             assert [args[0] for _, args, _ in self.calls] == ["-I", "lock", "--disable-version-check"]
             assert lock.read_bytes() == original
@@ -203,8 +203,8 @@ class TestSemgrepTool:
         for error in (subprocess.CalledProcessError(2, ["uv"], stderr=b"offline PRIVATE_TOKEN"), subprocess.TimeoutExpired("uv", 300)):
             with (
                 subtests.test(error=error),
-                patch.dict(os.environ, {"GH_TOKEN": "PRIVATE_TOKEN"}),
-                patch.object(semgrep_tool, "run_command_bytes", side_effect=error),
+                temporary_mapping(os.environ, {"GH_TOKEN": "PRIVATE_TOKEN"}),
+                attribute(semgrep_tool, "run_command_bytes", raises(error)),
             ):
                 with pytest.raises(RuntimeError, match="Semgrep scanner verification failed") as raised:
                     semgrep_tool.verify(self.root)

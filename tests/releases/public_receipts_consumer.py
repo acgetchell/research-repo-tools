@@ -8,7 +8,6 @@ import json
 import tempfile
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 
@@ -17,6 +16,7 @@ from research_repo_tools.published_event import PublishedEventPolicy, PublishedE
 from research_repo_tools.release_assets import serialize_release_target
 from research_repo_tools.release_receipts import DiscoverOriginal, FrozenReceipt, OriginalRun, TagSource, retrieve_draft_receipt
 from research_repo_tools.release_validation import ValidationPolicy
+from tests.doubles import attribute, raises, substitute, temporary_mapping
 from tests.fixtures import directory_alias
 from tests.fixtures.receipts import COMMIT, POLICY, SOURCE, Provider
 
@@ -27,7 +27,7 @@ class TestDraftReceipts:
         self.provider = Provider()
 
     def retrieve(self, *, selection=DiscoverOriginal(), policy=POLICY):
-        with patch("research_repo_tools.release_validation.subprocess.run", side_effect=self.provider.execute):
+        with substitute("research_repo_tools.release_validation.subprocess.run", self.provider.execute):
             return retrieve_draft_receipt(policy, SOURCE, self.provider.read, selection=selection)
 
     def test_original_dotted_tag_annotated_source_and_frozen_retry(self):
@@ -63,10 +63,10 @@ class TestDraftReceipts:
 
     def test_published_event_confirms_the_original_artifact_and_hosted_steps(self, resources, subtests):
         provider, policy, selection, receipt = self.published()
-        resources.enter_context(patch("research_repo_tools.release_validation.subprocess.run", side_effect=provider.execute))
+        resources.enter_context(substitute("research_repo_tools.release_validation.subprocess.run", provider.execute))
         assert verify_published_event(policy, provider.target, selection, provider.read) == receipt
         for field, change in (("workflow_id", 17), ("event", "workflow_dispatch"), ("run_attempt", 2), ("display_title", POLICY.workflow_name)):
-            with subtests.test(field=field), patch.dict(provider.run, {field: change}), pytest.raises(ValueError, match="published event run"):
+            with subtests.test(field=field), temporary_mapping(provider.run, {field: change}), pytest.raises(ValueError, match="published event run"):
                 verify_published_event(policy, provider.target, selection, provider.read)
         failures = [
             (provider.workflow, {"name": "Other publisher"}, "workflow identity"),
@@ -77,7 +77,7 @@ class TestDraftReceipts:
             (provider.jobs[1], {"steps": []}, "required step"),
         ]
         for record, change, diagnostic in failures:
-            with subtests.test(change=change), patch.dict(record, change), pytest.raises(ValueError, match=diagnostic):
+            with subtests.test(change=change), temporary_mapping(record, change), pytest.raises(ValueError, match=diagnostic):
                 verify_published_event(policy, provider.target, selection, provider.read)
         provider.workflow_text = b"on: {release: {types: [edited, published]}}\n"
         with pytest.raises(ValueError, match="published release event"):
@@ -114,7 +114,7 @@ class TestDraftReceipts:
         else:
             provider.retain({"published-release.json": json.dumps(dict(receipt, release_id=True)).encode()})
             selection = replace(selection, digest=provider.artifact["digest"])
-        with patch("research_repo_tools.release_validation.subprocess.run", side_effect=provider.execute), pytest.raises(ValueError, match=diagnostic):
+        with substitute("research_repo_tools.release_validation.subprocess.run", provider.execute), pytest.raises(ValueError, match=diagnostic):
             verify_published_event(policy, provider.target, selection, provider.read)
         assert len(provider.downloads) == 1
 
@@ -128,7 +128,7 @@ class TestDraftReceipts:
             return result
 
         with (
-            patch("research_repo_tools.release_validation.subprocess.run", side_effect=provider.execute),
+            substitute("research_repo_tools.release_validation.subprocess.run", provider.execute),
             pytest.raises(ValueError, match="published event run"),
         ):
             verify_published_event(policy, provider.target, selection, read)
@@ -350,7 +350,7 @@ class TestDraftReceipts:
             FrozenReceipt(b"{}")
         with pytest.raises(ValueError):
             replace(POLICY, required_steps=())
-        with patch.object(self.provider, "read", side_effect=OSError("provider unavailable")), pytest.raises(OSError, match="provider unavailable"):
+        with attribute(self.provider, "read", raises(OSError("provider unavailable"))), pytest.raises(OSError, match="provider unavailable"):
             self.retrieve()
         assert self.provider.downloads == []
 
@@ -370,7 +370,7 @@ class TestDraftReceipts:
             errors = io.StringIO()
             with (
                 directory_alias(root, alias),
-                patch("research_repo_tools.release_interfaces.api", side_effect=AssertionError("unexpected provider request")),
+                substitute("research_repo_tools.release_interfaces.api", raises(AssertionError("unexpected provider request"))),
                 contextlib.redirect_stderr(errors),
             ):
                 assert (
@@ -399,8 +399,8 @@ class TestDraftReceipts:
             relative_output = str(Path("..") / output.name)
             arguments = ["--root", str(root), "release", "assets", "retrieve", "receipt.toml", "--tag", SOURCE.tag, "--commit", COMMIT]
             with (
-                patch("research_repo_tools.release_interfaces.api", side_effect=lambda endpoint, **kwargs: self.provider.read(endpoint)),
-                patch("research_repo_tools.release_validation.subprocess.run", side_effect=self.provider.execute),
+                substitute("research_repo_tools.release_interfaces.api", lambda endpoint, **kwargs: self.provider.read(endpoint)),
+                substitute("research_repo_tools.release_validation.subprocess.run", self.provider.execute),
                 contextlib.redirect_stdout(io.StringIO()),
                 contextlib.redirect_stderr(io.StringIO()),
             ):

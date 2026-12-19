@@ -12,7 +12,6 @@ import tempfile
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 
@@ -20,6 +19,9 @@ from research_repo_tools import action_updates, cli, files
 from research_repo_tools.action_policy import ActionPolicy, ReviewedActionRelease, load_policy
 from research_repo_tools.changelog import template
 from research_repo_tools.process import get_safe_executable, resolve_executable
+from tests.doubles import Recorder, attribute, raises, returns, substitute
+from tests.fixture_environment import uv_environment
+from tests.fixtures import snapshot
 
 OLD = "1" * 40
 NEW = "2" * 40
@@ -44,6 +46,18 @@ class TestActionsConsumer:
         self.update_policy = self.root / "updates.toml"
         self.update_policy.write_bytes(b'[actions]\n"approved/action" = "latest"\n')
 
+    @pytest.mark.parametrize("action", ["allowlist", "check", "update"])
+    def test_invalid_workflow_encoding_names_the_file_before_resolution(self, action):
+        self.update_policy.write_bytes(b'[actions]\n"approved/action"="latest"\n[consistency]\nactions=["approved/action"]\n')
+        policy = self.policy if action == "allowlist" else self.update_policy
+        invalid = self.root / "invalid.yml"
+        invalid.write_bytes(b"jobs: \xff")
+        with attribute(action_updates, "resolve", raises(AssertionError("unexpected remote resolution"))):
+            status, out, err = self.invoke(action, "--policy", str(policy), "ci.yml", invalid.name)
+        assert (status, out) == (1, "")
+        assert invalid.name in err and "UTF-8" in err
+        assert invalid.read_bytes() == b"jobs: \xff"
+
     def test_reviewed_release_pins_subpaths_and_refuses_a_moved_upstream_tag(self):
         actions = ("approved/action/init", "approved/action/analyze")
         declaration = "[actions]\n" + "".join(f'"{action}" = "v1.0.0"\n' for action in actions)
@@ -64,7 +78,7 @@ class TestActionsConsumer:
             if refs != original:
                 assert "differs from the reviewed release" in error
         self.workflow.write_bytes(original)
-        with patch.object(action_updates, "resolve", return_value=(NEW, "v1.0.0")):
+        with attribute(action_updates, "resolve", returns((NEW, "v1.0.0"))):
             code, _, error = self.invoke("update", "--policy", str(self.update_policy), "ci.yml")
         assert code == 1
         assert "upstream resolution differs" in error
@@ -142,10 +156,10 @@ class TestActionsConsumer:
             assert result.returncode == status, (result.stdout, result.stderr)
             return result.stderr if status else result.stdout
 
-        def snapshot():
+        def selected_bytes():
             return tuple(path.read_bytes() for path in (self.workflow, composite, self.update_policy))
 
-        before = snapshot()
+        before = selected_bytes()
         diagnostic = run("check", status=1)
         assert "inconsistent astral-sh/setup-uv" in diagnostic and "differs from the reviewed release" in diagnostic
         candidates = ("--candidate", f"{setup}@v10.4.1={NEW}", "--candidate", f"{codeql}@v4.39.5")
@@ -153,15 +167,15 @@ class TestActionsConsumer:
         plan = next(line.removeprefix("Plan ID: ") for line in preview.splitlines() if line.startswith("Plan ID: "))
         for path in ("ci.yml", "composites/setup/action.yml", "updates.toml"):
             assert f"+++ b/{path}" in preview
-        assert snapshot() == before
+        assert selected_bytes() == before
         apply = (*candidates, "--apply-plan", plan)
         response(f"{setup}/releases/latest", {"draft": False, "prerelease": False, "tag_name": "v10.4.2"})
         response(f"{codeql}/git/tags/{annotated}", {"object": {"type": "commit", "sha": OLD}})
         assert "already names v4.39.5 with a different commit" in run("update", *apply, status=1)
-        assert snapshot() == before
+        assert selected_bytes() == before
         response(f"{codeql}/git/tags/{annotated}", {"object": {"type": "commit", "sha": codeql_sha}})
         run("update", *apply)
-        assert snapshot() == (
+        assert selected_bytes() == (
             workflow.replace(f"@{OLD} # v4.39.3".encode(), f"@{codeql_sha} # v4.39.5".encode()),
             original_composite.replace(old_setup.encode(), new_setup.encode()),
             declaration.replace(b"v4.39.3", b"v4.39.5").replace(OLD.encode(), codeql_sha.encode()),
@@ -218,17 +232,17 @@ class TestActionsConsumer:
                 "    - uses: ./local\r\n    - uses: '$/.github/actions/setup'\r\n    - uses: docker://image:latest\r\n"
             ).encode("utf-8")
         )
-        before = {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
+        before = snapshot(self.root)
         # No subprocess (including gh), sockets, or pin resolution may be used.
         with (
-            patch.object(subprocess, "Popen", side_effect=AssertionError("offline check launched a process")),
-            patch("socket.socket", side_effect=AssertionError("offline check opened a socket")),
-            patch.object(action_updates, "resolve", side_effect=AssertionError("offline check resolved latest")),
+            attribute(subprocess, "Popen", raises(AssertionError("offline check launched a process"))),
+            substitute("socket.socket", raises(AssertionError("offline check opened a socket"))),
+            attribute(action_updates, "resolve", raises(AssertionError("offline check resolved latest"))),
         ):
             status, output, error = self.invoke("check", "--policy", str(self.update_policy), "ci.yml", "composites", str(composite))
         assert status == 0, error
         assert "1 identities in 2 files" in output
-        assert {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()} == before
+        assert snapshot(self.root) == before
 
     def test_workflow_only_bump_reports_stale_composite_and_each_kind_of_drift(self, subtests):
         self.consistency_policy()
@@ -284,7 +298,7 @@ class TestActionsConsumer:
         alias = self.root / "nested" / ".."
         assert str(alias) != str(alias.resolve())
         assert alias.samefile(self.root)
-        with patch.object(self, "root", alias):
+        with attribute(self, "root", alias):
             self.test_missing_identity_names_the_declared_scan_scope(subtests)
 
     def test_invalid_policy_identities_name_the_file_and_section(self, subtests):
@@ -303,7 +317,8 @@ class TestActionsConsumer:
                     assert "expected exact owner/repo" in error
                     assert "Traceback" not in error
 
-    def test_packaged_check_uses_provisioned_environment_without_sync(self):
+    def test_packaged_check_uses_provisioned_environment_without_sync(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("UV_WORKING_DIR", str(tmp_path))
         self.consistency_policy()
         workflows = self.root / ".github" / "workflows"
         workflows.mkdir(parents=True)
@@ -315,18 +330,18 @@ class TestActionsConsumer:
             b'[project]\nname="offline-consumer"\nversion="0.0.0"\nrequires-python=">=3.15"\n'
             b'[dependency-groups]\ntooling=["rrt-offline-fixture-unavailable==0.0.0"]\n[tool.uv]\npackage=false\n'
         )
-        before = {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
+        before = snapshot(self.root)
         with tempfile.TemporaryDirectory() as cache:
             env = {
-                **os.environ,
+                **uv_environment(Path(cache)),
                 "PYTHONDONTWRITEBYTECODE": "1",
-                "UV_CACHE_DIR": cache,
                 "UV_OFFLINE": "1",
                 "UV_PROJECT_ENVIRONMENT": sys.prefix,
                 "UV_PYTHON_DOWNLOADS": "never",
             }
             result = subprocess.run(
                 [get_safe_executable("just"), "--justfile", str(self.root / "justfile"), "actions-check"],
+                timeout=60,
                 cwd=self.root,
                 env=env,
                 capture_output=True,
@@ -336,7 +351,7 @@ class TestActionsConsumer:
             )
         assert result.returncode == 0, result.stderr
         assert "Actions pin consistency passed" in result.stdout
-        assert {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()} == before
+        assert snapshot(self.root) == before
 
     def test_malformed_selected_pins_report_file_and_line(self, subtests):
         self.consistency_policy()
@@ -377,6 +392,7 @@ class TestActionsConsumer:
                 for recipe, command in (("actions-check", "check"), ("update-actions", "update")):
                     result = subprocess.run(
                         [get_safe_executable("just"), "--justfile", str(justfile), "--dry-run", recipe],
+                        timeout=60,
                         cwd=self.root,
                         capture_output=True,
                         text=True,
@@ -506,7 +522,7 @@ class TestActionsConsumer:
                 composite.write_bytes(original)
                 before_workflow = self.workflow.read_bytes()
                 args = ("update", "--policy", str(self.update_policy), str(self.workflow), str(directory.parent))
-                with patch.object(action_updates, "resolve", return_value=(NEW, "v2.0.0")):
+                with attribute(action_updates, "resolve", returns((NEW, "v2.0.0"))):
                     assert self.invoke(*args, "--dry-run")[0] == 0
                     assert self.invoke(*args, "--check")[0] == 1
                     assert composite.read_bytes() == original
@@ -536,7 +552,7 @@ class TestActionsConsumer:
             with subtests.test(scalar=scalar):
                 before = f"runs:\n  using: composite\n  steps:\n    - uses: {scalar}\n".encode()
                 composite.write_bytes(before)
-                with patch.object(action_updates, "resolve", return_value=(NEW, "v2.0.0")):
+                with attribute(action_updates, "resolve", returns((NEW, "v2.0.0"))):
                     status, output, error = self.invoke("update", "--policy", str(self.update_policy), str(self.workflow), str(composite))
                 assert status == 1, error
                 assert "action.yml:" in error
@@ -559,7 +575,7 @@ class TestActionsConsumer:
 
         before = self.workflow.read_bytes()
         args = ("update", "--policy", str(self.update_policy), str(self.workflow))
-        with patch.object(action_updates, "run_safe_command", side_effect=run):
+        with attribute(action_updates, "run_safe_command", run):
             assert self.invoke(*args, "--dry-run")[0] == 0
             assert self.invoke(*args, "--check")[0] == 1
             assert self.workflow.read_bytes() == before
@@ -579,7 +595,7 @@ class TestActionsConsumer:
         args = ("update", "--policy", str(self.update_policy), str(self.workflow), "--check")
         for content, status in [(b"1.2.2 sha\n", 1), (b"1.2.3 sha\n", 0)]:
             data = {"encoding": "base64", "content": base64.b64encode(content).decode()}
-            with patch.object(action_updates, "run_safe_command", return_value=subprocess.CompletedProcess([], 0, json.dumps(data), "")):
+            with attribute(action_updates, "run_safe_command", returns(subprocess.CompletedProcess([], 0, json.dumps(data), ""))):
                 result, _, error = self.invoke(*args)
             assert result == status, error
             if status:
@@ -594,11 +610,11 @@ class TestActionsConsumer:
             "[" * 2000 + "0" + "]" * 2000,
         ):
             with subtests.test(payload=payload[:80]):
-                with patch.object(action_updates, "run_safe_command", return_value=subprocess.CompletedProcess([], 0, payload, "")) as command:
+                with attribute(action_updates, "run_safe_command", Recorder(returns(subprocess.CompletedProcess([], 0, payload, "")))) as command:
                     status, output, error = self.invoke("update", "--policy", str(self.update_policy), str(self.workflow))
                 assert status == 1
                 assert "GitHub API returned invalid JSON" in error
-                assert command.call_count == 1
+                assert len(command.calls) == 1
                 assert "Applied" not in output
                 assert self.workflow.read_bytes() == before
 
@@ -629,8 +645,8 @@ class TestActionsConsumer:
             return staged
 
         with (
-            patch.object(action_updates, "resolve", return_value=(NEW, "v2.0.0")),
-            patch.object(files, "_stage_bytes", side_effect=edit_during_staging),
+            attribute(action_updates, "resolve", returns((NEW, "v2.0.0"))),
+            attribute(files, "_stage_bytes", edit_during_staging),
         ):
             status, output, error = self.invoke("update", "--policy", str(self.update_policy), str(self.workflow), str(other))
         assert status == 1

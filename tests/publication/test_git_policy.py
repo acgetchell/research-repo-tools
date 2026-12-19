@@ -14,7 +14,6 @@ def test_standalone_git_fixture_selection(setting: str | None, tmp_path: Path) -
     # Check both collection and the actual skip without executing Git in the default case.
     script = """
 import os, sys
-from unittest.mock import patch
 import pytest
 skip = sys.argv[2] == "skip-git"
 assert os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == ("1" if skip else None)
@@ -38,7 +37,8 @@ def checked_run(command, *args, **kwargs):
     if isinstance(command, (list, tuple)) and Path(command[0]).stem.lower() == "git":
         raise AssertionError("Git fixture executed")
     return real_run(command, *args, **kwargs)
-with patch("subprocess.run", side_effect=checked_run):
+with pytest.MonkeyPatch.context() as scope:
+    scope.setattr(subprocess, "run", checked_run)
     raise SystemExit(pytest.main(args, plugins=[Observed()]))
 """
     suite = Path(__file__).with_name("public_publication_consumer.py")

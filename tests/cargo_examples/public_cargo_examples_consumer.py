@@ -6,12 +6,12 @@ import sys
 import tempfile
 import threading
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 
 from research_repo_tools.cargo_examples import discover_examples, run_examples
 from research_repo_tools.process import run_command
+from tests.doubles import Recorder, substitute, temporary_mapping
 from tests.fixture_environment import cargo_environment
 
 
@@ -364,7 +364,7 @@ class TestNativeCargo:
             'fn main() { assert!(!cfg!(feature="ordinary")); assert!(cfg!(feature="gated")); std::fs::write("gated-ran","yes").unwrap(); println!("gated"); }',
         )
         # The fixture owns its Cargo configuration and has no registry dependencies.
-        resources.enter_context(patch.dict(os.environ, cargo_environment(self.root.parent / "cargo-home"), clear=True))
+        resources.enter_context(temporary_mapping(os.environ, cargo_environment(self.root.parent / "cargo-home"), clear=True))
         run_command("cargo", ["generate-lockfile", "--offline"], cwd=self.root)
 
     def write(self, name: str, text: str) -> None:
@@ -373,9 +373,9 @@ class TestNativeCargo:
         path.write_text(text, encoding="utf-8", newline="\n")
 
     def run_and_capture_builds(self) -> list[list[str]]:
-        with patch("subprocess.run", wraps=subprocess.run) as execute:
+        with substitute("subprocess.run", Recorder(subprocess.run)) as execute:
             run_examples(self.root, "examples.toml")
-        commands = (call.args[0] for call in execute.call_args_list)
+        commands = (call.args[0] for call in execute.calls)
         return [command for command in commands if command[1:2] == ["build"]]
 
     def test_native_discovery_feature_builds_and_actual_artifact_paths(self) -> None:

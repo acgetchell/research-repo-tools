@@ -29,7 +29,7 @@ from research_repo_tools.evidence import (
     serialize_evidence,
     sha256,
 )
-from research_repo_tools.files import _validate_distinct_paths, portable_spelling, replace_many
+from research_repo_tools.files import _read_if_present, _validate_distinct_paths, portable_spelling, replace_many
 from research_repo_tools.publication import PublicationPlan, _path, plan_outputs
 from research_repo_tools.release_assets import ReleaseTarget, _repository, _sha, _stable_tag, require_release_checkout
 from research_repo_tools.release_discovery import require_first_release_history
@@ -507,7 +507,7 @@ def _retain_candidate_release(
     def original(path: Path) -> bytes | None:
         if any(item.is_symlink() or item.is_junction() for item in (path, *path.parents)) or (path.exists() and not path.is_file()):
             raise ValueError("candidate retention requires regular destinations without links")
-        return path.read_bytes() if path.exists() else None
+        return _read_if_present(path)
 
     originals = {path: original(path) for path in paths}
 
@@ -522,9 +522,12 @@ def _retain_candidate_release(
         if any(before is not None and before != outputs[path] for path, before in originals.items()):
             raise ValueError("candidate retention already contains different evidence; preserve the original selection")
 
-        def guard() -> None:
+        def verify_originals() -> None:
             if any(original(path) != before for path, before in originals.items()):
                 raise ValueError("candidate retention changed during verification")
+
+        def guard() -> None:
+            verify_originals()
             if verify_inputs is not None:
                 verify_inputs()
             verify()
@@ -532,8 +535,7 @@ def _retain_candidate_release(
                 verify_acceptance(accepted)
             if verify_inputs is not None:
                 verify_inputs()
-            if any(original(path) != before for path, before in originals.items()):
-                raise ValueError("candidate retention changed during verification")
+            verify_originals()
 
         replace_many(outputs, verify=guard)
 

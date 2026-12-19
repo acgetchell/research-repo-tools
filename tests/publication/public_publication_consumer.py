@@ -10,7 +10,6 @@ import xml.etree.ElementTree as ET
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
-from unittest.mock import patch
 
 import pytest
 
@@ -34,7 +33,9 @@ from research_repo_tools.publication import (
 from research_repo_tools.publication_config import load_publication
 from research_repo_tools.release_policy import FixedValue
 from research_repo_tools.releases import ReleaseRule
+from tests.doubles import attribute, returns, substitute, temporary_mapping
 from tests.fixture_environment import git_environment
+from tests.fixtures import snapshot
 from tests.fixtures.publication import DOCUMENT, LAYOUT, MARKERS, comparison, make_fixture
 
 
@@ -52,6 +53,28 @@ def fixture_git(root: Path, *args: str, input: bytes | None = None) -> bytes:
 
 
 class TestPublicationConsumer:
+    def test_recursive_inventory_includes_direct_and_nested_matches_only_under_the_selected_prefix(self, tmp_path, monkeypatch):
+        root = tmp_path.resolve()
+        (root / "README.md").write_bytes(DOCUMENT)
+        (root / "other").mkdir()
+        inputs = {"src/a.rs": b"direct", "src/sub/deep/b.rs": b"nested"}
+        for name, payload in inputs.items():
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(payload)
+        original = os.scandir
+
+        def scan(path):
+            if not isinstance(path, int) and Path(path) == root / "other":
+                raise AssertionError("unrelated subtree was scanned")
+            return original(path)
+
+        check = GlobCheck(("src/**/[ab].rs",), tuple(inputs))
+        with monkeypatch.context() as guard:
+            guard.setattr(os, "scandir", scan)
+            plan = plan_publication(root, "README.md", MARKERS, "Timings", inputs=inputs, glob_checks=(check,))
+            assert publish_publication(plan) == (root / "README.md",)
+
     def test_publication_globs_use_portable_case_sensitive_spelling(self, tmp_path):
         root = tmp_path.resolve()
         (root / "README.md").write_bytes(DOCUMENT)
@@ -127,7 +150,7 @@ class TestPublicationConsumer:
                 root = Path(temporary).resolve()
                 make_fixture(root)
                 plan = load_publication(root, "publication.toml")
-                before = {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()}
+                before = snapshot(root)
                 stage = publication_files._stage_writes
 
                 def stage_then_edit(writes):
@@ -135,11 +158,11 @@ class TestPublicationConsumer:
                     (root / changed).write_bytes(b"intervening edit\r\n\x00\xff")
                     return staged
 
-                with patch.object(publication_files, "_stage_writes", side_effect=stage_then_edit):
+                with attribute(publication_files, "_stage_writes", stage_then_edit):
                     with pytest.raises(ValueError, match="changed after planning"):
                         publish_publication(plan)
-                before[Path(changed)] = b"intervening edit\r\n\x00\xff"
-                assert {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
+                before[changed] = b"intervening edit\r\n\x00\xff"
+                assert snapshot(root) == before
                 assert (root / "figures").exists() == (changed == "figures/timing.svg")
 
     def test_formatter_receives_candidate_contents_and_binary_target_inventory(self) -> None:
@@ -172,7 +195,7 @@ class TestPublicationConsumer:
                 assert "[Guide](new/Guide.MD#new-heading)" in documents[str(root / "README.md")]
                 return subprocess.CompletedProcess(args, 0, "", "")
 
-            with patch("research_repo_tools.postprocess_changelog.run_safe_command", side_effect=formatter):
+            with substitute("research_repo_tools.postprocess_changelog.run_safe_command", formatter):
                 plan = plan_publication(
                     root,
                     "README.md",
@@ -200,7 +223,7 @@ class TestPublicationConsumer:
                 (root / "existing.md").write_bytes(b"# Existing\n")
                 policy = b'[global]\nenable = ["MD051", "MD057"]\n'
                 (root / "format.toml").write_bytes(policy)
-                before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+                before = snapshot(root)
 
                 def prepare():
                     return plan_publication(
@@ -219,7 +242,7 @@ class TestPublicationConsumer:
                 else:
                     with pytest.raises(MarkdownFormatError, match="MD051|MD057"):
                         prepare()
-                assert {path: path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
+                assert snapshot(root) == before
 
     def test_long_custom_links_preserve_destination_and_short_links(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -295,7 +318,7 @@ class TestPublicationConsumer:
                         + current.replace("c" * 64, harness_digest, 1)
                     )
                     (root / "publication.toml").write_text(config, encoding="utf-8", newline="\n")
-                    with patch("research_repo_tools.publication.run_git_bytes", return_value=subprocess.CompletedProcess([], 1, b"", b"")):
+                    with substitute("research_repo_tools.publication.run_git_bytes", returns(subprocess.CompletedProcess([], 1, b"", b""))):
                         plan = load_publication(root, "publication.toml")
                         measured, added = root / directory / "measured.rs", root / directory / "added.rs"
                         if mutation == "add":
@@ -306,10 +329,10 @@ class TestPublicationConsumer:
                             measured.rename(added)
                         else:
                             measured.write_bytes(b"edited source\n")
-                        before = {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()}
+                        before = snapshot(root)
                         with pytest.raises(ValueError):
                             publish_publication(plan)
-                        assert {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
+                        assert snapshot(root) == before
                         assert not (root / "figures").exists()
                         measured.write_bytes(b"measured bytes\r\n")
                         added.unlink(missing_ok=True)
@@ -325,7 +348,7 @@ class TestPublicationConsumer:
             "GIT_CONFIG_KEY_1": "tag.gpgsign",
             "GIT_CONFIG_VALUE_1": "true",
         }
-        with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, {**git_environment(), **inherited}, clear=True):
+        with tempfile.TemporaryDirectory() as temporary, temporary_mapping(os.environ, {**git_environment(), **inherited}, clear=True):
             root = Path(temporary)
             for key in ("commit.gpgsign", "tag.gpgsign"):
                 original = subprocess.run(["git", "--no-pager", "config", "--get", key], cwd=root, check=True, capture_output=True, timeout=30)
@@ -345,11 +368,11 @@ class TestPublicationConsumer:
                 for newline in ("\n", "\r\n"):
                     with subtests.test(encoding=encoding, newline=newline):
                         with io.BytesIO() as buffer, io.TextIOWrapper(buffer, encoding=encoding, newline=newline) as stdout:
-                            with patch("sys.stdout", stdout):
+                            with substitute("sys.stdout", stdout):
                                 assert main(command) == 0
                             stdout.flush()
                             assert buffer.getvalue() == expected
-            with io.StringIO() as stdout, patch("sys.stdout", stdout):
+            with io.StringIO() as stdout, substitute("sys.stdout", stdout):
                 assert main(command) == 0
                 assert stdout.getvalue() == expected.decode("utf-8")
             assert (root / "README.md").read_bytes() == DOCUMENT
@@ -452,7 +475,7 @@ class TestPublicationConsumer:
 )
 class TestGitPublicationConsumer:
     def test_git_verifies_stored_bytes_without_filters_or_text_conversion(self, resources) -> None:
-        resources.enter_context(patch.dict(os.environ, git_environment(), clear=True))
+        resources.enter_context(temporary_mapping(os.environ, git_environment(), clear=True))
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
 
@@ -492,8 +515,8 @@ class TestGitPublicationConsumer:
             (root / "asset.bin").write_bytes(b"substitute content\n")
             git("add", "asset.bin")
             git("commit", "--quiet", "-m", "substitute object fixture")
-            substitute = git("rev-parse", "HEAD").decode("ascii")
-            git("replace", revision, substitute)
+            substitute_id = git("rev-parse", "HEAD").decode("ascii")
+            git("replace", revision, substitute_id)
             assert verify_tagged_files(root, "v1.1.0", {"asset.bin": payload}, revision=revision) == revision
             with pytest.raises(ValueError, match="exact publication artifact"):
                 verify_tagged_files(root, "v1.1.0", {"asset.bin": b"substitute content\n"})
@@ -507,7 +530,7 @@ class TestGitPublicationConsumer:
             assert (root / "README.md").read_bytes() == DOCUMENT
 
     def test_tagged_links_require_the_generated_artifacts_at_the_tag(self, resources) -> None:
-        resources.enter_context(patch.dict(os.environ, git_environment(), clear=True))
+        resources.enter_context(temporary_mapping(os.environ, git_environment(), clear=True))
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             configuration = make_fixture(root)

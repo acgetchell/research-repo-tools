@@ -8,7 +8,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
-from typing import Any, Never, overload
+from typing import Any, Literal, Never, overload
 
 from research_repo_tools.benchmark_series import SeriesBaseline
 from research_repo_tools.complete_runs import (
@@ -41,6 +41,7 @@ from research_repo_tools.criterion_inventory import (
     serialize_inventory,
 )
 from research_repo_tools.evidence import Evidence, Provenance, _digest, _load_json, _object, _string, compare_provenance, fingerprint_files
+from research_repo_tools.files import _glob_paths
 from research_repo_tools.measurement import MeasurementConfig, _strings, capture_provenance
 from research_repo_tools.performance_progress import ProgressReporter
 from research_repo_tools.prepared_measurement import executable_digest, executable_identity, private_environment
@@ -132,6 +133,27 @@ class MeasurementPhase:
 
 
 @dataclass(frozen=True, slots=True)
+class _LegacyAcquisition:
+    """Implicit common harness and worktrees, with schema-owned sampling rules."""
+
+    schema: Literal[2, 3]
+
+
+@dataclass(frozen=True, slots=True)
+class _ExplicitAcquisition:
+    """Schema 4 binds the measured workloads and raw evidence to a specific backend."""
+
+    backend: Literal["export", "worktree"]
+    harness_mode: Literal["common", "independent"]
+    workloads: tuple[str, ...]
+    raw_files: tuple[str, ...]
+    saved_sample: str | None
+
+
+type _Acquisition = _LegacyAcquisition | _ExplicitAcquisition
+
+
+@dataclass(frozen=True, slots=True)
 class CompleteMeasurementPlan:
     """A two-phase acquisition plan with its harness mode, collection backend, and reported series."""
 
@@ -145,28 +167,39 @@ class CompleteMeasurementPlan:
     raw_files: tuple[str, ...] = field(default=("tukey.json",), kw_only=True)
     saved_sample: str | None = field(default=None, kw_only=True)
     sample_names: FreshOnly | FreshAndSaved = field(init=False, repr=False, compare=False)
+    acquisition: _Acquisition = field(init=False, repr=False, compare=False)
+
+    def _acquisition(self) -> _Acquisition:
+        if type(self.schema) is not int or self.schema not in (2, 3, 4):
+            raise ValueError("common measurement schema must be integer 2, 3, or 4")
+        if self.schema == 2 or self.schema == 3:
+            if self.harness_mode != "common":
+                raise ValueError("independent harness mode requires measurement schema 4")
+            if any(phase.sources is not None for phase in (self.baseline, self.current)):
+                raise ValueError("phase source declarations require measurement schema 4")
+            if self.raw_files or self.saved_sample is not None:
+                raise ValueError("raw files and saved samples require measurement schema 4")
+            if self.backend != "worktree" or self.measurement.workloads:
+                raise ValueError("explicit backend or workloads require measurement schema 4")
+            return _LegacyAcquisition(self.schema)
+        if self.harness_mode not in ("common", "independent") or self.backend not in ("export", "worktree"):
+            raise ValueError("invalid harness mode or source backend")
+        if not self.measurement.workloads:
+            raise ValueError("measurement schema 4 requires nonempty workloads")
+        from research_repo_tools.criterion_baselines import _raw_files
+
+        raw_files = tuple(self.raw_files)
+        _raw_files(("benchmark.json", "estimates.json", "sample.json", *raw_files))
+        return _ExplicitAcquisition(self.backend, self.harness_mode, self.measurement.workloads, tuple(sorted(raw_files)), self.saved_sample)
 
     def __post_init__(self) -> None:
         if not isinstance(self.measurement, MeasurementConfig) or any(not isinstance(phase, MeasurementPhase) for phase in (self.baseline, self.current)):  # ty: ignore[redundant-condition-strict]  Runtime boundary also protects untyped callers.
             raise TypeError("common plan requires measurement settings and two phases")
-        if type(self.schema) is not int or self.schema not in (2, 3, 4):
-            raise ValueError("common measurement schema must be integer 2, 3, or 4")
-        if self.harness_mode not in {"common", "independent"} or self.backend not in {"export", "worktree"}:
-            raise ValueError("invalid harness mode or source backend")
-        if self.schema != 4 and self.harness_mode != "common":
-            raise ValueError("independent harness mode requires measurement schema 4")
-        if self.schema != 4 and any(phase.sources is not None for phase in (self.baseline, self.current)):
-            raise ValueError("phase source declarations require measurement schema 4")
-        if self.schema != 4 and (self.raw_files or self.saved_sample is not None):
-            raise ValueError("raw files and saved samples require measurement schema 4")
-        from research_repo_tools.criterion_baselines import _raw_files
-
-        _raw_files(("benchmark.json", "estimates.json", "sample.json", *self.raw_files))
-        object.__setattr__(self, "raw_files", tuple(sorted(self.raw_files)))
+        acquisition = self._acquisition()
+        object.__setattr__(self, "acquisition", acquisition)
+        object.__setattr__(self, "raw_files", acquisition.raw_files if isinstance(acquisition, _ExplicitAcquisition) else ())
         names = FreshOnly(self.measurement.sample) if self.saved_sample is None else FreshAndSaved(self.measurement.sample, self.saved_sample)
         object.__setattr__(self, "sample_names", names)
-        if self.schema == 4 and not self.measurement.workloads:
-            raise ValueError("measurement schema 4 requires nonempty workloads")
         if "harness_sha256" not in self.measurement.compatible:
             raise ValueError("common plan must require harness_sha256 compatibility")
         if not self.measurement.probes:
@@ -175,7 +208,7 @@ class CompleteMeasurementPlan:
             *(f"context.tool.{name}" for name, _ in self.measurement.probes),
             *(f"context.dependency.{name}" for name, _ in self.measurement.dependencies),
         }
-        if self.schema == 4:
+        if isinstance(acquisition, _ExplicitAcquisition):
             required.add("context.harness-modes")
         if not required <= set(self.measurement.compatible):
             raise ValueError("common plan requires compatibility for all declared tools and dependencies")
@@ -188,7 +221,11 @@ class CompleteMeasurementPlan:
             if isinstance(policy, CompletePolicy) and isinstance(series, RunSeries) and any(full_id not in policy.expected for _, full_id in series.rows):
                 raise ValueError("series refers to an unexpected benchmark")
         left, right = self.baseline.policy, self.current.policy
-        if self.schema == 2 and (not isinstance(left.sampling, UniformCount) or left.sampling != right.sampling):
+        if (
+            isinstance(acquisition, _LegacyAcquisition)
+            and acquisition.schema == 2
+            and (not isinstance(left.sampling, UniformCount) or left.sampling != right.sampling)
+        ):
             raise ValueError("schema-2 phases must share a uniform sample count")
         if (left.statistics, left.confidence_level, left.unit) != (right.statistics, right.confidence_level, right.unit):
             raise ValueError("phases must share statistics, confidence and unit")
@@ -351,7 +388,7 @@ def parse_plan(document: dict[str, Any]) -> CompleteMeasurementPlan:
 def _declaration(plan: CompleteMeasurementPlan) -> str:
     """Bind acquisition settings absent from older provenance to the measured run."""
     config = plan.measurement
-    if plan.schema == 4:
+    if isinstance(plan.acquisition, _ExplicitAcquisition):
         return json.dumps(_plan_document(plan), sort_keys=True, ensure_ascii=False)
     return json.dumps(
         {
@@ -418,9 +455,9 @@ def _validate_policy(evidence: Evidence, plan: CompleteMeasurementPlan, run: Com
     if run.harness_mode != plan.harness_mode or run.schema != _RUN_SCHEMA_BY_PLAN[plan.schema]:
         raise ValueError("retained acquisition mode/schema differs from measurement policy")
     if release:
-        from research_repo_tools.complete_runs import ratio_incompatibilities
+        from research_repo_tools.complete_runs import _ratio_incompatibilities
 
-        reasons = ratio_incompatibilities(evidence)
+        reasons = _ratio_incompatibilities(evidence, run)
         if reasons:
             raise ValueError(f"release comparison is ineligible: {reasons}")
     if set(run.compatible) != set(plan.measurement.compatible):
@@ -429,7 +466,7 @@ def _validate_policy(evidence: Evidence, plan: CompleteMeasurementPlan, run: Com
     pair = ReleasePair(dict(sources["current"].context)["release"], dict(sources["baseline"].context)["release"])
     if pair.current == pair.baseline and sources["current"].source_sha256 == sources["baseline"].source_sha256:
         raise ValueError("same-release comparisons require distinct source identities")
-    if plan.schema == 4 and pair.current == pair.baseline and dict(sources["current"].context).get("mode") != "working-tree":
+    if isinstance(plan.acquisition, _ExplicitAcquisition) and pair.current == pair.baseline and dict(sources["current"].context).get("mode") != "working-tree":
         raise ValueError("same-release acquisitions require a working-tree current source")
     if release and pair.current == pair.baseline:
         raise ValueError("same-release local comparisons cannot be promoted as release comparisons")
@@ -443,17 +480,33 @@ def _validate_policy(evidence: Evidence, plan: CompleteMeasurementPlan, run: Com
 
 def _validate_phase_sample(plan: CompleteMeasurementPlan, phase: str, sample: CompleteSample, source: Provenance) -> CompletePolicy:
     """Validate one available side without inventing an unavailable peer."""
+    expected_policy = _phase_policy(plan, phase, source)
+    if isinstance(plan.acquisition, _ExplicitAcquisition):
+        context = dict(source.context)
+        if any(tuple(name for name, _ in case.raw_files) != plan.raw_files for case in sample.cases):
+            raise ValueError("retained raw files differ from acquisition declaration")
+        if context.get("saved-sample") != (plan.saved_sample or "none"):
+            raise ValueError("retained saved verification differs from acquisition declaration")
+    if sample.policy != expected_policy:
+        raise ValueError(f"{phase} sampling policy differs from measurement policy")
+    for series in plan.series:
+        if series.phase != phase:
+            continue
+        resolved = series.resolve(sample.policy.expected) if isinstance(series, DiscoveredSeries) else series
+        if any(full_id not in sample.policy.expected for _, full_id in resolved.rows):
+            raise ValueError(f"{phase} series refers to an unmeasured benchmark")
+    return expected_policy
+
+
+def _phase_policy(plan: CompleteMeasurementPlan, phase: str, source: Provenance) -> CompletePolicy:
+    """Resolve acquisition identity, commands and policy before accepting any phase output."""
     if phase not in ("baseline", "current"):
         raise ValueError("measurement phase must be baseline or current")
     selected = plan.baseline if phase == "baseline" else plan.current
     policy = selected.policy
     context = dict(source.context)
-    if plan.schema == 4:
+    if isinstance(plan.acquisition, _ExplicitAcquisition):
         _validate_phase_identity(source, plan, phase)
-        if any(tuple(name for name, _ in case.raw_files) != plan.raw_files for case in sample.cases):
-            raise ValueError("retained raw files differ from acquisition declaration")
-        if context.get("saved-sample") != (plan.saved_sample or "none"):
-            raise ValueError("retained saved verification differs from acquisition declaration")
     if context.get("measurement-declaration") != _declaration(plan):
         raise ValueError(f"{phase} acquisition declaration differs from measurement policy or is missing")
     if isinstance(policy, DiscoveryPolicy):
@@ -465,14 +518,6 @@ def _validate_phase_sample(plan: CompleteMeasurementPlan, phase: str, sample: Co
         expected_policy = policy.resolve(inventory.expected)
     else:
         expected_policy = policy
-    if sample.policy != expected_policy:
-        raise ValueError(f"{phase} sampling policy differs from measurement policy")
-    for series in plan.series:
-        if series.phase != phase:
-            continue
-        resolved = series.resolve(sample.policy.expected) if isinstance(series, DiscoveredSeries) else series
-        if any(full_id not in sample.policy.expected for _, full_id in resolved.rows):
-            raise ValueError(f"{phase} series refers to an unmeasured benchmark")
     for key, value in (("command", list(selected.command)), ("gate-command", list(selected.gate)), ("environment", dict(selected.environment))):
         if json.loads(context[key]) != value:
             raise ValueError(f"{phase} {key} differs from measurement policy")
@@ -520,7 +565,7 @@ def _prepare_phases(
         raise ValueError("measurement checkouts must be distinct and nonoverlapping")
     checked_executables = checked_executables or {}
     compilation = compilation or {}
-    if plan.schema == 4 and (plan.backend == "export") != (captured_sources is not None):
+    if isinstance(plan.acquisition, _ExplicitAcquisition) and (plan.backend == "export") != (captured_sources is not None):
         raise ValueError("prepared sources must match the declared export/worktree backend")
     if captured_sources is not None:
         captured_sources = dict(captured_sources)
@@ -549,7 +594,7 @@ def _prepare_phases(
     for root in roots.values() if plan.harness_mode == "common" else ():
         # Remove obsolete harness files matched by the same declared patterns.
         for pattern in plan.harness:
-            for path in root.glob(pattern, case_sensitive=os.name != "nt"):
+            for path in _glob_paths(root, pattern):
                 name = path.relative_to(root).as_posix()
                 _path(root, name)
                 if name not in captured:
@@ -560,7 +605,7 @@ def _prepare_phases(
             path.write_bytes(data)
             path.chmod(mode)
     effective = {}
-    if plan.schema == 4:
+    if isinstance(plan.acquisition, _ExplicitAcquisition):
         for phase, root in roots.items():
             names = set(_inventory(root, (*plan.phase_sources(phase), *plan.harness, *plan.measurement.workloads)))
             if captured_sources is not None:
@@ -765,7 +810,11 @@ def _prepare_phases(
             samples.append((phase, collect_complete_sample(criterion, plan.sample_names.fresh, policies[phase], raw_files=plan.raw_files)))
             unchanged(phase)
             source = declared[phase]
-            context = {**dict(source.context), "gate-status": "passed", **({"saved-sample": plan.saved_sample or "none"} if plan.schema == 4 else {})}
+            context = {
+                **dict(source.context),
+                "gate-status": "passed",
+                **({"saved-sample": plan.saved_sample or "none"} if isinstance(plan.acquisition, _ExplicitAcquisition) else {}),
+            }
             sources.append((phase, Provenance(source.revision, source.source_sha256, source.harness_sha256, tuple(context.items()))))
             in_progress = None
             if on_phase_sample is not None:
@@ -843,15 +892,18 @@ def measure_prepared_pair(
 
 def _plan_document(plan: CompleteMeasurementPlan) -> dict[str, Any]:
     """Serialize the measurement declaration with its phase-specific workload policies and report series."""
+    acquisition = plan.acquisition
+    if not isinstance(acquisition, _ExplicitAcquisition):
+        raise ValueError("explicit acquisition declaration requires measurement schema 4")
     config = plan.measurement
     document: dict[str, Any] = {
         "schema": 4,
-        "harness-mode": plan.harness_mode,
-        "backend": plan.backend,
+        "harness-mode": acquisition.harness_mode,
+        "backend": acquisition.backend,
         "sources": config.sources,
         "harness": config.harness,
-        "workloads": config.workloads,
-        "raw-files": plan.raw_files,
+        "workloads": acquisition.workloads,
+        "raw-files": acquisition.raw_files,
         "criterion-dir": config.criterion_dir,
         "sample": config.sample,
         "timeout": config.timeout,
@@ -867,8 +919,8 @@ def _plan_document(plan: CompleteMeasurementPlan) -> dict[str, Any]:
     }
     if config.minimum_release is not None:
         document["minimum-release"] = config.minimum_release
-    if plan.saved_sample is not None:
-        document["saved-sample"] = plan.saved_sample
+    if acquisition.saved_sample is not None:
+        document["saved-sample"] = acquisition.saved_sample
     for phase in ("baseline", "current"):
         selected = getattr(plan, phase)
         policy = selected.policy
@@ -908,7 +960,7 @@ def validate_acquisition(evidence: Evidence, run: CompleteRun) -> None:
     if declarations[0] is None or declarations[0] != declarations[1]:
         raise ValueError("complete acquisition requires matching phase declarations")
     plan = parse_plan(_object(_load_json(declarations[0].encode("utf-8"), "acquisition declaration"), "acquisition declaration"))
-    if plan.schema != 4:
+    if not isinstance(plan.acquisition, _ExplicitAcquisition):
         raise ValueError("v3 evidence requires a schema-4 acquisition declaration")
     _validate_policy(evidence, plan, run)
 

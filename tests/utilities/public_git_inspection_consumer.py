@@ -8,17 +8,17 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 
 from research_repo_tools.git_inspect import git_diff_paths_bytes, git_status_bytes
 from research_repo_tools.process import run_git_bytes
+from tests.doubles import Recorder, raises, returns, substitute
 
 
 class TestInspectionBoundary:
     def test_invalid_arguments_fail_before_launch(self, subtests) -> None:
-        with patch("subprocess.run", side_effect=AssertionError("must not launch")):
+        with substitute("subprocess.run", raises(AssertionError("must not launch"))):
             for query in (git_status_bytes, git_diff_paths_bytes):
                 for paths in ("file", b"file", [Path("file")]):
                     with subtests.test(query=query, paths=paths), pytest.raises(TypeError):
@@ -48,10 +48,10 @@ class TestInspectionBoundary:
         before = dict(environment)
         output = b"literal\xff\r\n\0"
         result = subprocess.CompletedProcess(["git"], 1, b"-\t-\t" + output, b"warning\xff\r\n")
-        with patch("research_repo_tools.git_inspect.run_git_bytes", return_value=result) as execute:
+        with substitute("research_repo_tools.git_inspect.run_git_bytes", Recorder(returns(result))) as execute:
             selected = git_diff_paths_bytes(paths=["--output=literal"], env=environment, timeout=7)
-        arguments = execute.call_args.args[0]
-        supplied = execute.call_args.kwargs["env"]
+        arguments = execute.calls[-1].args[0]
+        supplied = execute.calls[-1].kwargs["env"]
         assert environment == before
         assert "HOME" not in supplied
         for key in ("GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"):
@@ -61,19 +61,19 @@ class TestInspectionBoundary:
         assert "diff.autoRefreshIndex=false" in arguments
         assert "core.fsmonitor=false" in arguments
         assert arguments[-2:] == ["--", "--output=literal"]
-        assert execute.call_args.kwargs["timeout"] == 7
+        assert execute.calls[-1].kwargs["timeout"] == 7
         assert selected.returncode == 1
         assert selected.stdout == output
         assert selected.stderr == b"warning\xff\r\n"
 
     def test_stat_only_exit_and_malformed_numstat_are_not_silent_differences(self) -> None:
         result = subprocess.CompletedProcess(["git"], 1, b"", b"")
-        with patch("research_repo_tools.git_inspect.run_git_bytes", return_value=result):
+        with substitute("research_repo_tools.git_inspect.run_git_bytes", returns(result)):
             selected = git_diff_paths_bytes()
         assert (selected.returncode, selected.stdout) == (0, b"")
         for output in (b"malformed\0", b"0\t0\t\0"):
             result = subprocess.CompletedProcess(["git"], 0, output, b"")
-            with patch("research_repo_tools.git_inspect.run_git_bytes", return_value=result), pytest.raises(ValueError, match="numstat"):
+            with substitute("research_repo_tools.git_inspect.run_git_bytes", returns(result)), pytest.raises(ValueError, match="numstat"):
                 git_diff_paths_bytes()
 
     def test_fatal_results_and_timeouts_keep_original_diagnostics(self, subtests) -> None:
@@ -83,13 +83,13 @@ class TestInspectionBoundary:
                 result = subprocess.CompletedProcess(["git", "query"], code, b"partial\xff", b"fatal\xff\r\n")
                 with (
                     subtests.test(query=query, code=code),
-                    patch("research_repo_tools.git_inspect.run_git_bytes", return_value=result),
+                    substitute("research_repo_tools.git_inspect.run_git_bytes", returns(result)),
                     pytest.raises(subprocess.CalledProcessError) as raised,
                 ):
                     query()
                 assert (raised.value.returncode, raised.value.stdout, raised.value.stderr) == (code, result.stdout, result.stderr)
             error = subprocess.TimeoutExpired(["git", "query"], 7, output=b"partial\xff", stderr=b"waiting\r\n")
-            with patch("research_repo_tools.git_inspect.run_git_bytes", side_effect=error), pytest.raises(subprocess.TimeoutExpired) as raised:
+            with substitute("research_repo_tools.git_inspect.run_git_bytes", raises(error)), pytest.raises(subprocess.TimeoutExpired) as raised:
                 query(timeout=7)
             assert raised.value is error
 

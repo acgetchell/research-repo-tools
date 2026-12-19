@@ -9,12 +9,12 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 
 from research_repo_tools.command_timing import COMMAND_TIMING_SCHEMA, measure_commands, publish_command_timing, summarize_commands, validate_command_timing
 from research_repo_tools.process import run_command
+from tests.doubles import attribute, raises, returns, scripted, substitute, temporary_mapping
 
 
 class TestCommandTiming:
@@ -78,8 +78,8 @@ class TestCommandTiming:
         assert list(raw) == sorted(raw)
         assert payload == (json.dumps(raw, ensure_ascii=False, allow_nan=False, sort_keys=True, indent=2) + "\n").encode()
         with (
-            patch.object(Path, "stat", side_effect=AssertionError("offline reader touched filesystem")),
-            patch.object(Path, "resolve", side_effect=AssertionError("offline reader resolved source paths")),
+            attribute(Path, "stat", raises(AssertionError("offline reader touched filesystem"))),
+            attribute(Path, "resolve", raises(AssertionError("offline reader resolved source paths"))),
         ):
             assert "a-first\t3\t" in summarize_commands(payload)
         # Independent numeric oracle for summary; warmups/preflight are excluded.
@@ -160,7 +160,7 @@ class TestCommandTiming:
             return child
 
         try:
-            with patch("subprocess.Popen", side_effect=record_child), pytest.raises(subprocess.TimeoutExpired):
+            with substitute("subprocess.Popen", record_child), pytest.raises(subprocess.TimeoutExpired):
                 publish_command_timing(self.root, "timing.toml", "result.json")
             (child,) = children
             assert child.args[4:6] == [str(self.script), "prepare"]
@@ -252,14 +252,14 @@ class TestCommandTiming:
             raw["runner"]["executable"] = executable
             for receipt in raw["commands"].values():
                 receipt["executable"] = executable
-            with patch.object(Path, "stat", side_effect=AssertionError("offline path validation touched filesystem")):
+            with attribute(Path, "stat", raises(AssertionError("offline path validation touched filesystem"))):
                 assert "a-first\t1\t" in summarize_commands(json.dumps(raw).encode())
                 for record, key, label in (
                     (raw, "root", "root"),
                     (raw["runner"], "executable", "runner executable"),
                     (raw["commands"]["case/a-first"], "executable", "resolved executable"),
                 ):
-                    with subtests.test(platform=platform_name, field=label), patch.dict(record, {key: foreign_path}):
+                    with subtests.test(platform=platform_name, field=label), temporary_mapping(record, {key: foreign_path}):
                         with pytest.raises(ValueError, match=f"{label} must be a retained absolute native path"):
                             validate_command_timing(json.dumps(raw).encode())
                 if platform_name != "win32":
@@ -272,7 +272,7 @@ class TestCommandTiming:
 
         for readings in ((10, 10), (10, 9), (10, float("nan")), (10, float("inf"))):
             with subtests.test(readings=readings):
-                with patch.object(timing.time, "perf_counter_ns", side_effect=readings):
+                with attribute(timing.time, "perf_counter_ns", scripted(readings)):
                     with pytest.raises(ValueError):
                         publish_command_timing(self.root, "timing.toml", "result.json")
                 assert not (self.root / "result.json").exists()
@@ -285,7 +285,7 @@ class TestCommandTiming:
             target.write_bytes(b"other complete run\r\n")
 
         with (
-            patch("research_repo_tools.command_timing._acquire", return_value=(b"this run", competing_writer)),
+            substitute("research_repo_tools.command_timing._acquire", returns((b"this run", competing_writer))),
             pytest.raises(FileExistsError),
         ):
             publish_command_timing(self.root, "timing.toml", "result.json")
@@ -375,9 +375,9 @@ class TestCommandTiming:
                     return receipt
 
                 with (
-                    patch.object(timing, "run_command_live", side_effect=mutate),
-                    patch.object(publication_files, "_stage_bytes", side_effect=stage),
-                    patch.object(timing, "_file", side_effect=file_receipt if changed == "executable" else recorded_file),
+                    attribute(timing, "run_command_live", mutate),
+                    attribute(publication_files, "_stage_bytes", stage),
+                    attribute(timing, "_file", (file_receipt if changed == "executable" else recorded_file)),
                 ):
                     with pytest.raises(ValueError):
                         publish_command_timing(self.root, "timing.toml", "result.json")
@@ -403,7 +403,7 @@ class TestCommandTiming:
             return candidate
 
         with (
-            patch.object(publication_files, "_stage_bytes", side_effect=shadow_after_staging),
+            attribute(publication_files, "_stage_bytes", shadow_after_staging),
             pytest.raises(ValueError, match="executable changed.*preflight/0"),
         ):
             publish_command_timing(self.root, "timing.toml", "result.json")

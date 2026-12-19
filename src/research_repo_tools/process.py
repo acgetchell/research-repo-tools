@@ -45,6 +45,9 @@ class ExecutableNotFoundError(Exception):
     """Raised when a required executable is not found in PATH."""
 
 
+_COMMAND_ERRORS = (ExecutableNotFoundError, OSError, ValueError, TypeError, RuntimeError, subprocess.SubprocessError)
+
+
 def _windows_environment(environment: Mapping[str, str]) -> dict[str, str]:
     """Apply Windows environment-name rules to ordinary supplied mappings."""
     return {key.upper(): value for key, value in environment.items()}
@@ -325,38 +328,19 @@ def get_safe_executable(command: str) -> str:
 
 
 def _build_run_kwargs(function_name: str, **kwargs: Any) -> RunKwargs:
-    """Build secure kwargs for subprocess.run with consistent hardening.
-
-    Args:
-        function_name: Name of the calling function (for error messages)
-        **kwargs: User-provided kwargs to validate and merge
-
-    Returns:
-        Validated and hardened kwargs dict for subprocess.run
-
-    Raises:
-        ValueError: If insecure parameters are provided
-    """
-    # Disallow shell=True to preserve security guarantees
+    """Apply command defaults and force text mode for captured streams."""
     if kwargs.get("shell"):
-        msg = f"shell=True is not allowed in {function_name}"
-        raise ValueError(msg)
-    # Disallow overriding the program to execute
+        raise ValueError(f"shell=True is not allowed in {function_name}")
     if "executable" in kwargs:
-        msg = f"Overriding 'executable' is not allowed in {function_name}"
-        raise ValueError(msg)
-    # Captured streams always contain text.
-    kwargs.pop("text", None)
-    run_kwargs = {
+        raise ValueError(f"Overriding 'executable' is not allowed in {function_name}")
+    return {
         "capture_output": True,
+        "check": True,
+        "encoding": "utf-8",
+        "timeout": DEFAULT_COMMAND_TIMEOUT_SECONDS,
+        **kwargs,
         "text": True,
-        "check": True,  # Secure default
-        **kwargs,  # Allow overriding other safe defaults
     }
-    # Prefer deterministic UTF-8 unless caller overrides
-    run_kwargs.setdefault("encoding", "utf-8")
-    run_kwargs.setdefault("timeout", DEFAULT_COMMAND_TIMEOUT_SECONDS)
-    return run_kwargs
 
 
 def _text_command_args(executable: str, args: Sequence[str]) -> list[str]:
@@ -526,44 +510,6 @@ def cpu_description(*, cwd: Path | None = None, env: Mapping[str, str] | None = 
     return model
 
 
-def get_git_commit_hash(cwd: Path | None = None) -> str:
-    """Get the current git commit hash."""
-    result = run_git_command(["rev-parse", "HEAD"], cwd=cwd)
-    return result.stdout.strip()
-
-
-def get_git_remote_url(remote: str = "origin", cwd: Path | None = None) -> str:
-    """Get the URL of a git remote."""
-    result = run_git_command(["remote", "get-url", remote], cwd=cwd)
-    return result.stdout.strip()
-
-
-def check_git_repo() -> bool:
-    """Return true when the current directory is inside a git repository."""
-    try:
-        run_git_command(["rev-parse", "--git-dir"])
-    except (
-        ExecutableNotFoundError,
-        subprocess.CalledProcessError,
-    ):
-        return False
-    else:
-        return True
-
-
-def check_git_history() -> bool:
-    """Return true when the current git repository has at least one commit."""
-    try:
-        run_git_command(["log", "--oneline", "-n", "1"])
-    except (
-        ExecutableNotFoundError,
-        subprocess.CalledProcessError,
-    ):
-        return False
-    else:
-        return True
-
-
 @overload
 def run_git_command_with_input(
     args: Sequence[str], input_data: str | bytes, cwd: Path | None = None, *, capture_output: Literal[True] = True, **kwargs: Any
@@ -637,20 +583,3 @@ def run_git_bytes(
     or read-only policy are added; the caller owns the requested operation.
     """
     return run_command_bytes("git", args, cwd=cwd, env=env, input=input, timeout=timeout, check=check)
-
-
-class ProjectRootNotFoundError(Exception):
-    """Raised when project root directory cannot be located."""
-
-
-def find_project_root(start: Path | None = None) -> Path:
-    """Find the nearest project root by walking upward to ``Cargo.toml``."""
-    project_root = (start or Path.cwd()).resolve()
-    if project_root.is_file():
-        project_root = project_root.parent
-    while project_root != project_root.parent:
-        if (project_root / "Cargo.toml").is_file():
-            return project_root
-        project_root = project_root.parent
-    msg = "Could not locate Cargo.toml to determine project root"
-    raise ProjectRootNotFoundError(msg)

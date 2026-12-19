@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from research_repo_tools.criterion_inventory import _overlay_environment
+from research_repo_tools.files import _walk_error
 from research_repo_tools.process import resolve_executable
 from research_repo_tools.publication import _path, _publication_name
 
@@ -69,7 +70,3 @@ def retained_size(root: Path, budget: int) -> int | None:
             if size > budget:
                 return None
     return size
-
-
-def _walk_error(error: OSError) -> None:
-    raise error

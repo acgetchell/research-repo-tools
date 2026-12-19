@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from research_repo_tools.evidence import _load_json, _object, deterministic_json, sha256
-from research_repo_tools.files import _remove_created_directories, _sibling_temporary_stem, replace_many
+from research_repo_tools.files import _publish_new_file, _remove_created_directories, _sibling_temporary_stem, replace_many
 
 __all__ = ["Checkpoint", "GatedCheckpoint", "open_checkpoint"]
 
@@ -137,9 +137,11 @@ class Checkpoint:
         if name not in self.units:
             raise ValueError("unknown checkpoint unit")
         path = self.root / f"unit-{name}.json"
-        if path.exists():
-            raise ValueError("checkpoint unit is immutable")
-        replace_many({path: deterministic_json({"sha256": sha256(deterministic_json(unit)), "unit": unit})})
+        data = deterministic_json({"sha256": sha256(deterministic_json(unit)), "unit": unit})
+        try:
+            _publish_new_file(path, data)
+        except FileExistsError as error:
+            raise ValueError("checkpoint unit is immutable") from error
 
 
 @contextmanager

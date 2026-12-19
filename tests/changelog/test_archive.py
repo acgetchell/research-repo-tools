@@ -15,13 +15,11 @@ from research_repo_tools.archive_changelog import (
     _format_link_defs,
     _minor_key,
     _version_sort_key,
-    _write_text_atomic,
     archive_changelog,
     build_root,
     group_by_minor,
     main,
     parse_changelog,
-    write_archive,
 )
 from research_repo_tools.changelog import notes
 from research_repo_tools.config import Config
@@ -198,43 +196,6 @@ class TestExtractLinkDefs:
         assert "## [Unreleased]" in cleaned
 
 
-class TestWriteArchive:
-    def test_writes_archive_file(self, tmp_path: Path) -> None:
-        parsed = parse_changelog(_full_changelog())
-        groups = group_by_minor(parsed.version_blocks)
-        path = write_archive(tmp_path, "0.6", groups["0.6"])
-        assert path.name == "0.6.md"
-        content = path.read_text(encoding="utf-8")
-        assert content.startswith("# Changelog - 0.6.x\n")
-        assert "## [0.6.2]" in content
-        assert "## [0.6.1]" in content
-        assert content.endswith("\n")
-
-    def test_creates_directory(self, tmp_path: Path) -> None:
-        nested = tmp_path / "a" / "b"
-        write_archive(nested, "0.2", [("0.2.0", _V020)])
-        assert (nested / "0.2.md").is_file()
-
-    def test_includes_relevant_link_defs(self, tmp_path: Path) -> None:
-        _, link_defs = _extract_link_defs(_full_changelog_with_links())
-        parsed = parse_changelog(_full_changelog())
-        groups = group_by_minor(parsed.version_blocks)
-        path = write_archive(tmp_path, "0.6", groups["0.6"], link_defs)
-        content = path.read_text(encoding="utf-8")
-        assert "[0.6.2]:" in content
-        assert "[0.6.1]:" in content
-        assert "[0.7.2]:" not in content
-        assert "[unreleased]:" not in content
-        assert "[0.2.0]:" not in content
-
-    def test_postprocesses_archived_blocks(self, tmp_path: Path) -> None:
-        block = "## [0.5.0] - 2025-01-01\n\n### Fixed\n\n- Fix remove_item collection consistency [#124](https://github.com/example/consumer/pull/124)\n  [`da473c8`](https://github.com/example/consumer/commit/da473c8deadbeef)\n\n  This commit addresses three critical issues:\n\n  1. **Fix remove_item to maintain collection consistency**\n\n    - Added logic to clear dangling item references\n"
-        path = write_archive(tmp_path, "0.5", [("0.5.0", block)])
-        content = path.read_text(encoding="utf-8")
-        assert "\n  - Added logic to clear dangling item references\n" in content
-        assert "\n    - Added logic to clear dangling item references\n" not in content
-
-
 class TestBuildRoot:
     def test_includes_active_and_archives(self) -> None:
         parsed = parse_changelog(_full_changelog())
@@ -275,8 +236,20 @@ class TestArchiveChangelog:
         assert (archive_dir / "0.6.md").is_file()
         assert (archive_dir / "0.2.md").is_file()
         a06 = (archive_dir / "0.6.md").read_text(encoding="utf-8")
+        assert a06.startswith("# Changelog - 0.6.x\n")
         assert "## [0.6.2]" in a06
         assert "## [0.6.1]" in a06
+        assert a06.endswith("\n")
+
+    def test_postprocesses_archived_blocks(self, tmp_path: Path) -> None:
+        block = "## [0.5.0] - 2025-01-01\n\n### Fixed\n\n- Fix remove_item collection consistency [#124](https://github.com/example/consumer/pull/124)\n  [`da473c8`](https://github.com/example/consumer/commit/da473c8deadbeef)\n\n  This commit addresses three critical issues:\n\n  1. **Fix remove_item to maintain collection consistency**\n\n    - Added logic to clear dangling item references\n"
+        changelog = tmp_path / "CHANGELOG.md"
+        changelog.write_text(_PREAMBLE + _V072 + block, encoding="utf-8", newline="\n")
+        archive_dir = tmp_path / "archive"
+        archive_changelog(changelog, archive_dir)
+        content = (archive_dir / "0.5.md").read_text(encoding="utf-8")
+        assert "\n  - Added logic to clear dangling item references\n" in content
+        assert "\n    - Added logic to clear dangling item references\n" not in content
 
     def test_archive_dir_outside_changelog_tree_uses_relative_link(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
         changelog_dir = tmp_path / "repo"
@@ -332,36 +305,20 @@ class TestArchiveChangelog:
         assert "\n## Duplicate Item Handling" not in content
         assert "#### Duplicate Item Handling" in content
 
-    def test_atomic_replace_failure_preserves_original_and_cleans_temporary_file(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    @pytest.mark.parametrize("operation", ["_stage_backup", "_replace_path"])
+    def test_failed_write_preserves_original_and_cleans_staged_files(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str) -> None:
         path = tmp_path / "CHANGELOG.md"
-        original = "# Changelog\n\nOriginal content.\n"
-        path.write_text(original, encoding="utf-8", newline="\n")
+        original = b"# Changelog\n\nOriginal content.\n"
+        path.write_bytes(original)
 
-        def reject_replace(_source: Path, _destination: Path) -> None:
-            msg = "simulated publication failure"
-            raise OSError(msg)
+        def fail(*_paths: Path) -> None:
+            raise OSError(f"simulated failure in {operation}")
 
-        monkeypatch.setattr(file_module, "_replace_path", reject_replace)
-        with pytest.raises(OSError, match="simulated publication failure"):
-            _write_text_atomic(path, "# Changelog\n\nReplacement content.\n")
-        assert path.read_text(encoding="utf-8") == original
-        assert list(tmp_path.glob(".CHANGELOG.md.*.tmp")) == []
-
-    def test_backup_staging_failure_preserves_original_and_cleans_staged_file(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        path = tmp_path / "CHANGELOG.md"
-        original = "# Changelog\n\nOriginal content.\n"
-        path.write_text(original, encoding="utf-8", newline="\n")
-
-        def reject_backup(_path: Path) -> Path:
-            msg = "simulated backup failure"
-            raise OSError(msg)
-
-        monkeypatch.setattr(file_module, "_stage_backup", reject_backup)
-        with pytest.raises(OSError, match="simulated backup failure"):
-            _write_text_atomic(path, "# Changelog\n\nReplacement content.\n")
-        assert path.read_text(encoding="utf-8") == original
-        assert list(tmp_path.glob(".CHANGELOG.md.*.tmp")) == []
-        assert list(tmp_path.glob(".CHANGELOG.md.*.bak")) == []
+        monkeypatch.setattr(file_module, operation, fail)
+        with pytest.raises(OSError, match=f"simulated failure in {operation}"):
+            file_module._write_texts_transactionally([(path, "# Changelog\n\nReplacement content.\n")])
+        assert path.read_bytes() == original
+        assert set(tmp_path.iterdir()) == {path}
 
     @pytest.mark.skipif(os.name == "nt", reason="Windows does not expose POSIX owner/group/other permission bits")
     @pytest.mark.parametrize("requested_umask", [0, 63])
@@ -369,7 +326,7 @@ class TestArchiveChangelog:
         path = tmp_path / "new.md"
         previous_umask = os.umask(requested_umask)
         try:
-            _write_text_atomic(path, "Private until the caller decides otherwise.\n")
+            file_module._write_texts_transactionally([(path, "Private until the caller decides otherwise.\n")])
         finally:
             os.umask(previous_umask)
         assert stat.S_IMODE(path.stat().st_mode) == 384
@@ -514,6 +471,7 @@ class TestArchiveChangelog:
         assert "[0.6.1]:" in a06
         assert "[0.7.2]:" not in a06
         assert "[unreleased]:" not in a06
+        assert "[0.2.0]:" not in a06
         a02 = (archive_dir / "0.2.md").read_text(encoding="utf-8")
         assert "[0.2.0]:" in a02
         assert "[0.7.2]:" not in a02
@@ -731,7 +689,7 @@ class TestArchiveChangelog:
 
         monkeypatch.setattr(file_module, "_stage_bytes", fail_second_stage)
         with pytest.raises(OSError, match="simulated second staging failure"):
-            archive_changelog_module._write_texts_transactionally([(first, "first\n"), (second, "second\n")])
+            file_module._write_texts_transactionally([(first, "first\n"), (second, "second\n")])
         assert not first.exists()
         assert not second.exists()
         assert not list(tmp_path.glob(".*.tmp"))

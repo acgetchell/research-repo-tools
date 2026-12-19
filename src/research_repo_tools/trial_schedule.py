@@ -1,7 +1,7 @@
 """Predeclared acquisition order, independent of release chronology."""
 
 import hashlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import assert_never, final
 
 from research_repo_tools.complete_runs import _integer
@@ -57,6 +57,7 @@ class TrialSchedule:
 
     trials: int = 2
     order: TrialOrder = AlternatingOrder()
+    phases: tuple[tuple[str, str], ...] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if type(self.trials) is not int or not 1 <= self.trials <= 1000:
@@ -66,11 +67,9 @@ class TrialSchedule:
         if not isinstance(self.order, SequentialOrder) and (self.trials < 2 or self.trials % 2):
             raise ValueError("counterbalancing requires an even number of trials")
 
-    @property
-    def phases(self) -> tuple[tuple[str, str], ...]:
-        """Return the deterministic baseline/current order for every trial."""
-        ordering = self.order
-        match ordering:
+        # Replay and reporting both use the same immutable order. Replacement
+        # recomputes it from the new declaration, just like construction.
+        match self.order:
             case AlternatingOrder():
                 reverse = {i for i in range(self.trials) if i % 2}
             case SequentialOrder():
@@ -79,8 +78,8 @@ class TrialSchedule:
                 ranked = sorted(range(self.trials), key=lambda i: (hashlib.sha256(f"rrt-schedule-v1:{seed}:{i}".encode("ascii")).digest(), i))
                 reverse = set(ranked[: self.trials // 2])
             case _:
-                assert_never(ordering)
-        return tuple(("current", "baseline") if i in reverse else ("baseline", "current") for i in range(self.trials))
+                assert_never(self.order)
+        object.__setattr__(self, "phases", tuple(("current", "baseline") if i in reverse else ("baseline", "current") for i in range(self.trials)))
 
     def document(self) -> dict[str, object]:
         """Record the ordering rule, seed, and derived phase order for each trial."""

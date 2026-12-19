@@ -14,7 +14,6 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
 
 import pytest
 
@@ -32,6 +31,8 @@ from research_repo_tools.release_publishing import (
 )
 from research_repo_tools.release_reuse import ReusePolicy, create_reuse_manifest, parse_reuse_policy, verify_ci_reuse
 from research_repo_tools.release_validation import ValidationPolicy
+from tests.doubles import Recorder, raises, returns, scripted, substitute, temporary_mapping
+from tests.fixtures.release_evidence import encode
 
 HEAD = "a" * 40
 CHECKOUT = "b" * 40
@@ -54,10 +55,6 @@ POLICY = ReusePolicy(
     tuple((name, tuple(CONTRACT.items())) for name, _ in VALIDATION.required_steps),
     ("sign", ("Seal", "Sign", "Upload")),
 )
-
-
-def encode(value):
-    return (json.dumps(value, sort_keys=True) + "\n").encode("utf-8")
 
 
 class Provider:
@@ -182,11 +179,11 @@ class Provider:
         # Native receipts are independent literal observations above. The signing
         # checkout boundary is modeled here; real Git coverage is separate.
         with (
-            patch(
+            substitute(
                 "research_repo_tools.release_reuse.run_git_command",
-                side_effect=lambda args, **kwargs: subprocess.CompletedProcess([], 0, (TREE if args[-1] == "HEAD^{tree}" else CHECKOUT) + "\n"),
+                lambda args, **kwargs: subprocess.CompletedProcess([], 0, (TREE if args[-1] == "HEAD^{tree}" else CHECKOUT) + "\n"),
             ),
-            patch("research_repo_tools.release_reuse.require_release_checkout"),
+            substitute("research_repo_tools.release_reuse.require_release_checkout", returns(None)),
         ):
             payload = create_reuse_manifest(POLICY, Path("unused"), 9, 123, 2, self.receipts, self.read)
         self.files = {"reuse.json": payload, "reuse.sigstore.json": b"inert signature bundle"}
@@ -213,7 +210,7 @@ class Provider:
 class TestReuseConsumer:
     @pytest.mark.parametrize(("assets", "error"), [(["sample", 1], "filename string"), (["sample", "sample"], "duplicate required assets")])
     def test_invalid_required_assets_fail_before_any_remote_read(self, tmp_path, assets, error):
-        with patch("research_repo_tools.release_publishing._verify_publication", side_effect=AssertionError("unexpected remote read")):
+        with substitute("research_repo_tools.release_publishing._verify_publication", raises(AssertionError("unexpected remote read"))):
             with pytest.raises(ValueError, match=error):
                 verify_publication_visibility(tmp_path, "example/project", "v1.0.0", registry="pypi", package="sample", required_assets=assets)
 
@@ -232,7 +229,7 @@ class TestReuseConsumer:
             parse_publishing(
                 {"package": "sample", "repository": "example/project", "required-checks": [{"name": "native", "app-id": 15368}], "required-assets": "bin"}
             )
-        with patch("research_repo_tools.release_publishing._verify_publication", side_effect=AssertionError("invalid names must fail before remote reads")):
+        with substitute("research_repo_tools.release_publishing._verify_publication", raises(AssertionError("invalid names must fail before remote reads"))):
             with pytest.raises(ValueError, match="array of filenames"):
                 verify_publication_visibility(tmp_path, "example/project", "v1.0.0", registry="pypi", package="sample", required_assets=scalar)
 
@@ -255,10 +252,24 @@ class TestReuseConsumer:
         return result
 
     def verify(self, provider, **kwargs):
-        with patch("research_repo_tools.release_validation.subprocess.run", provider.execute):
+        with substitute("research_repo_tools.release_validation.subprocess.run", provider.execute):
             if "expected" in kwargs:
                 return verify_ci_reuse(POLICY, RELEASE, provider.read, now=NOW, **kwargs)
             return verify_ci_reuse(POLICY, RELEASE, provider.read, now=NOW, pull_request=9, run_id=123, attempt=2, **kwargs)
+
+    def test_reuse_rejects_partial_or_mixed_selections_before_reading(self, subtests):
+        def unexpected_read(endpoint):
+            pytest.fail(f"unexpected CI lookup for {endpoint}")
+
+        def untyped_selection(**fields):
+            return verify_ci_reuse(POLICY, RELEASE, unexpected_read, **fields)
+
+        explicit = {"pull_request": 9, "run_id": 123, "attempt": 2}
+        for key, value in explicit.items():
+            with subtests.test(missing=key), pytest.raises(ValueError, match="positive CI reuse identity"):
+                untyped_selection(**{name: item for name, item in explicit.items() if name != key})
+            with subtests.test(mixed=key), pytest.raises(ValueError, match="cannot select"):
+                untyped_selection(expected=b"{}", **{key: value})
 
     def test_custom_run_name_is_distinct_from_the_static_workflow(self):
         provider = self.provider()
@@ -294,7 +305,7 @@ class TestReuseConsumer:
         contracts[0][1][0][1] = "0" * 64
         contracts[0][1].clear()
         contracts.clear()
-        with patch("research_repo_tools.release_validation.subprocess.run", provider.execute):
+        with substitute("research_repo_tools.release_validation.subprocess.run", provider.execute):
             actual = verify_ci_reuse(policy, RELEASE, provider.read, now=NOW, expected=expected)
         assert actual == expected
         assert policy.contracts == POLICY.contracts
@@ -555,27 +566,27 @@ class TestReuseConsumer:
             )
             (state / "transfer.json").write_bytes(transfer)
             (state / "reviewed.sha256").write_bytes(hashlib.sha256(transfer).hexdigest().encode("ascii") + b"\n")
-            with patch.dict(os.environ):
+            with temporary_mapping(os.environ, {}):
                 os.environ.pop("RRT_RELEASE_REUSE_EVIDENCE", None)
                 args = cli.parser().parse_args(["release", "workflow", "publish", target.tag, "--approve"])
             prepared = (target, {asset_name: payload})
             with (
-                patch(
+                substitute(
                     "research_repo_tools.release_publishing.run_git_command",
-                    side_effect=lambda args, **kwargs: subprocess.CompletedProcess([], 0, "" if "status" in args else RELEASE),
+                    lambda args, **kwargs: subprocess.CompletedProcess([], 0, "" if "status" in args else RELEASE),
                 ),
-                patch(
+                substitute(
                     "research_repo_tools.release_assets.run_command_bytes",
-                    side_effect=lambda command, args, **kwargs: subprocess.CompletedProcess([], 0, RELEASE.encode("ascii") if "rev-parse" in args else b""),
+                    lambda command, args, **kwargs: subprocess.CompletedProcess([], 0, RELEASE.encode("ascii") if "rev-parse" in args else b""),
                 ),
-                patch("research_repo_tools.release_publishing._remote_commit", return_value=RELEASE),
-                patch("research_repo_tools.release_publishing._api", read),
-                patch("research_repo_tools.release_workflow.run_git_command", return_value=subprocess.CompletedProcess([], 0, RELEASE)),
-                patch("research_repo_tools.release_workflow._released_workflow_policy", return_value=None),
-                patch("research_repo_tools.release_workflow.publish_reviewed_transfer") as publish,
-                patch("research_repo_tools.release_publishing.lookup_release", return_value=release) as lookup,
-                patch("research_repo_tools.release_validation.subprocess.run", provider.execute),
-                patch("research_repo_tools.release_publishing.verify_ci_reuse", side_effect=lambda *args, **kwargs: verify_ci_reuse(*args, now=NOW, **kwargs)),
+                substitute("research_repo_tools.release_publishing._remote_commit", returns(RELEASE)),
+                substitute("research_repo_tools.release_publishing._api", read),
+                substitute("research_repo_tools.release_workflow.run_git_command", returns(subprocess.CompletedProcess([], 0, RELEASE))),
+                substitute("research_repo_tools.release_workflow._released_workflow_policy", returns(None)),
+                substitute("research_repo_tools.release_workflow.publish_reviewed_transfer", Recorder()) as publish,
+                substitute("research_repo_tools.release_publishing.lookup_release", Recorder(returns(release))) as lookup,
+                substitute("research_repo_tools.release_validation.subprocess.run", provider.execute),
+                substitute("research_repo_tools.release_publishing.verify_ci_reuse", lambda *args, **kwargs: verify_ci_reuse(*args, now=NOW, **kwargs)),
                 contextlib.redirect_stdout(io.StringIO()),
             ):
                 with pytest.raises(ValueError, match="linux.*missing"):
@@ -583,7 +594,7 @@ class TestReuseConsumer:
                 assert check_reviewed_release(settings, "v1.2.3", reuse_evidence=saved) == release
                 with pytest.raises(ValueError, match="linux.*missing"):
                     release_workflow.run_workflow(settings, args, prepared=prepared)
-                publish.assert_not_called()
+                assert not publish.calls
                 exact.append({**exact[0], "id": 801, "name": "linux", "conclusion": "failure"})
                 with pytest.raises(ValueError, match="linux.*unsuccessful"):
                     check_reviewed_release(settings, "v1.2.3", reuse_evidence=saved)
@@ -592,16 +603,16 @@ class TestReuseConsumer:
                 with pytest.raises(ValueError, match="release-package.*unsuccessful"):
                     check_reviewed_release(settings, "v1.2.3", reuse_evidence=saved)
                 exact[0]["conclusion"] = "success"
-                lookup.return_value = replace(release, assets=())
+                lookup.action = returns(replace(release, assets=()))
                 with pytest.raises(ValueError, match="asset"):
                     check_reviewed_release(settings, "v1.2.3", reuse_evidence=saved)
                 # The unchanged exact-commit path remains a successful fallback.
-                lookup.return_value = release
+                lookup.action = returns(release)
                 exact.extend({**exact[0], "id": 801 + i, "name": name} for i, name in enumerate(("linux", "macos", "windows")))
                 assert check_reviewed_release(settings, "v1.2.3") == release
                 release_workflow.run_workflow(settings, args, prepared=prepared)
-                publish.assert_called_once()
-                assert publish.call_args.kwargs["reuse_evidence"] == saved
+                assert len(publish.calls) == 1
+                assert publish.calls[-1].kwargs["reuse_evidence"] == saved
 
     def test_publication_rechecks_the_same_selection_before_any_mutation(self):
         provider = self.provider()
@@ -610,15 +621,17 @@ class TestReuseConsumer:
         with tempfile.TemporaryDirectory() as temporary:
             settings = self.settings(Path(temporary))
             with (
-                patch("research_repo_tools.release_publishing.run_git_command", return_value=subprocess.CompletedProcess([], 0, RELEASE)),
-                patch("research_repo_tools.release_publishing._check_release_source", side_effect=[RELEASE, ValueError("approved reuse changed")]) as gate,
-                patch("research_repo_tools.release_publishing.lookup_release", return_value=draft),
-                patch("research_repo_tools.release_publishing._publish_release") as publish,
+                substitute("research_repo_tools.release_publishing.run_git_command", returns(subprocess.CompletedProcess([], 0, RELEASE))),
+                substitute(
+                    "research_repo_tools.release_publishing._check_release_source", Recorder(scripted([RELEASE, ValueError("approved reuse changed")]))
+                ) as gate,
+                substitute("research_repo_tools.release_publishing.lookup_release", returns(draft)),
+                substitute("research_repo_tools.release_publishing._publish_release", Recorder()) as publish,
             ):
                 with pytest.raises(ValueError, match="approved reuse changed"):
                     publish_reviewed_release(settings, "v1.2.3", reuse_evidence=saved)
-                assert [call.kwargs["reuse_evidence"] for call in gate.call_args_list] == [saved, saved]
-                publish.assert_not_called()
+                assert [call.kwargs["reuse_evidence"] for call in gate.calls] == [saved, saved]
+                assert not publish.calls
 
     def test_cli_saves_explicit_selection_without_overwrite_and_passes_it_to_publication(self):
         provider = self.provider()
@@ -630,22 +643,22 @@ class TestReuseConsumer:
             output = Path(temporary) / "approval.json"
             args = ["release", "reuse", RELEASE, "--attempt", "2", "--output", str(output), "--pull-request", "9", "--run-id", "123"]
             with (
-                patch("research_repo_tools.cli.config.load", return_value=settings),
-                patch("research_repo_tools.release_reuse.verify_ci_reuse", return_value=saved) as verify,
+                substitute("research_repo_tools.cli.config.load", returns(settings)),
+                substitute("research_repo_tools.release_reuse.verify_ci_reuse", Recorder(returns(saved))) as verify,
                 contextlib.redirect_stdout(io.StringIO()),
                 contextlib.redirect_stderr(io.StringIO()),
             ):
                 assert cli.main(args) == 0
                 assert output.read_bytes() == saved
-                assert verify.call_args.kwargs == {"pull_request": 9, "run_id": 123, "attempt": 2}
+                assert verify.calls[-1].kwargs == {"pull_request": 9, "run_id": 123, "attempt": 2}
                 assert cli.main(args) != 0
                 assert output.read_bytes() == saved
-                verify.assert_called_once()
-                with patch("research_repo_tools.release_publishing.publish_reviewed_release") as publish:
+                assert len(verify.calls) == 1
+                with substitute("research_repo_tools.release_publishing.publish_reviewed_release", Recorder()) as publish:
                     assert cli.main(["release", "publish", "v1.2.3", "--approve", "--reuse-evidence", str(output)]) == 0
-                    assert publish.call_args.kwargs == {"reuse_evidence": saved}
+                    assert publish.calls[-1].kwargs == {"reuse_evidence": saved}
                 output.unlink()
-                verify.side_effect = ValueError("evidence rejected")
+                verify.action = raises(ValueError("evidence rejected"))
                 assert cli.main(args) == 1
                 assert not output.exists()
 
@@ -663,13 +676,13 @@ class TestReuseConsumer:
                 raise
             original_link = output.readlink()
             with (
-                patch("research_repo_tools.cli.config.load", return_value=self.settings(root)),
-                patch("research_repo_tools.release_reuse.verify_ci_reuse", return_value=b"approval") as verify,
+                substitute("research_repo_tools.cli.config.load", returns(self.settings(root))),
+                substitute("research_repo_tools.release_reuse.verify_ci_reuse", Recorder(returns(b"approval"))) as verify,
                 contextlib.redirect_stderr(io.StringIO()) as errors,
             ):
                 assert cli.main(["release", "reuse", RELEASE, "--attempt", "2", "--output", str(output), "--pull-request", "9", "--run-id", "123"]) == 1
             assert "already exists" in errors.getvalue()
-            verify.assert_not_called()
+            assert not verify.calls
             assert output.is_symlink()
             assert output.readlink() == original_link
             assert not target.exists()
@@ -705,15 +718,15 @@ class TestReuseConsumer:
                 with (
                     subtests.test(output=output),
                     contextlib.chdir(root),
-                    patch("research_repo_tools.cli.config.load", return_value=settings),
-                    patch("research_repo_tools.release_reuse.verify_ci_reuse", return_value=b"approval") as verify,
+                    substitute("research_repo_tools.cli.config.load", returns(settings)),
+                    substitute("research_repo_tools.release_reuse.verify_ci_reuse", Recorder(returns(b"approval"))) as verify,
                     contextlib.redirect_stdout(io.StringIO()) as stdout,
                     contextlib.redirect_stderr(io.StringIO()) as stderr,
                 ):
                     assert cli.main(["release", "reuse", RELEASE, "--attempt", "2", "--output", str(output), "--pull-request", "9", "--run-id", "123"]) == 1
                     assert "outside the reviewed checkout" in stderr.getvalue()
                     assert stdout.getvalue() == ""
-                    verify.assert_not_called()
+                    assert not verify.calls
                     assert {path.name: path.read_bytes() for path in root.iterdir()} == before
             assert alias.samefile(root)
 
@@ -728,8 +741,8 @@ class TestReuseConsumer:
             output = root / "approval.json"
             with (
                 contextlib.chdir(caller),
-                patch("research_repo_tools.cli.config.load", return_value=settings),
-                patch("research_repo_tools.release_reuse.verify_ci_reuse", return_value=saved),
+                substitute("research_repo_tools.cli.config.load", returns(settings)),
+                substitute("research_repo_tools.release_reuse.verify_ci_reuse", returns(saved)),
                 contextlib.redirect_stdout(io.StringIO()),
             ):
                 assert (
@@ -755,9 +768,9 @@ class TestReuseConsumer:
                 assert output.read_bytes() == saved
                 # A conflicting caller-relative file must never be read.
                 (caller.parent / "approval.json").write_bytes(b"wrong approval")
-                with patch("research_repo_tools.release_publishing.publish_reviewed_release") as publish:
+                with substitute("research_repo_tools.release_publishing.publish_reviewed_release", Recorder()) as publish:
                     assert cli.main(["--root", str(checkout), "release", "publish", "v1.2.3", "--approve", "--reuse-evidence", "../approval.json"]) == 0
-                    assert publish.call_args.kwargs == {"reuse_evidence": saved}
+                    assert publish.calls[-1].kwargs == {"reuse_evidence": saved}
 
     @pytest.mark.skipif(os.environ.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") == "1", reason="disposable Git mutations explicitly disabled")
     def test_manifest_observes_real_clean_merge_checkout_without_changing_index(self):
@@ -765,7 +778,7 @@ class TestReuseConsumer:
         environment.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
         with (
             tempfile.TemporaryDirectory(prefix="reuse git café ") as temporary,
-            patch.dict(os.environ, environment, clear=True),
+            temporary_mapping(os.environ, environment, clear=True),
         ):
             root = Path(temporary)
 

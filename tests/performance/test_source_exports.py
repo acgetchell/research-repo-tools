@@ -2,12 +2,12 @@
 
 import hashlib
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 
 from research_repo_tools import source_exports
 from research_repo_tools.source_exports import capture_source, export_source
+from tests.doubles import attribute, raises, scripted
 
 
 def repository(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, files: dict[str, bytes]) -> None:
@@ -54,7 +54,7 @@ def test_dirty_export_exact_bytes_deletions_new_files_and_cleanup(tmp_path: Path
 
 def test_capture_detects_ref_race(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     repository(tmp_path, monkeypatch, {"source": b"bytes"})
-    with patch.object(source_exports, "_resolve", side_effect=["a" * 40, "b" * 40]), pytest.raises(ValueError, match="during capture"):
+    with attribute(source_exports, "_resolve", scripted(["a" * 40, "b" * 40])), pytest.raises(ValueError, match="during capture"):
         capture_source(tmp_path)
 
 
@@ -69,7 +69,7 @@ def test_export_failure_cleanup_reports_recovery(tmp_path: Path, monkeypatch: py
     repository(tmp_path, monkeypatch, {"source": b"bytes"})
     source = capture_source(tmp_path)
     destination = tmp_path / "export"
-    with patch.object(source_exports.shutil, "rmtree", side_effect=OSError("blocked")), pytest.raises(RuntimeError, match="retained source"):
+    with attribute(source_exports.shutil, "rmtree", raises(OSError("blocked"))), pytest.raises(RuntimeError, match="retained source"):
         with export_source(source, destination):
             pass
     assert (destination / "source").read_bytes() == b"bytes"
@@ -141,7 +141,7 @@ def test_transaction_rechecks_inputs_after_staging_and_preserves_outputs(tmp_pat
         if source.read_bytes() != b"old input":
             raise ValueError("source changed")
 
-    with patch.object(files, "_stage_writes", side_effect=changed), pytest.raises(ValueError, match="source changed"):
+    with attribute(files, "_stage_writes", changed), pytest.raises(ValueError, match="source changed"):
         files.replace_many({output: b"new output"}, verify=verify)
     assert output.read_bytes() == b"old output"
     assert sorted(path.name for path in tmp_path.iterdir()) == ["output", "source"]

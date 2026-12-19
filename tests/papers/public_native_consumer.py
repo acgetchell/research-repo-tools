@@ -10,7 +10,6 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 
@@ -18,6 +17,7 @@ from research_repo_tools import tectonic
 from research_repo_tools.cli import main
 from research_repo_tools.process import ExecutableNotFoundError
 from research_repo_tools.tectonic import discover_environment
+from tests.doubles import attribute, returns, temporary_mapping
 
 
 class TestNativeDiscovery:
@@ -31,7 +31,7 @@ class TestNativeDiscovery:
         assignments = {"PKG_CONFIG_PATH": "/tmp/café/分析's metadata", "TECTONIC_DEP_BACKEND": "pkg-config"}
         buffer = io.BytesIO()
         with io.TextIOWrapper(buffer, encoding="ascii", errors="strict", newline="\n") as output:
-            with patch.object(tectonic, "discover_environment", return_value=assignments), contextlib.redirect_stdout(output):
+            with attribute(tectonic, "discover_environment", returns(assignments)), contextlib.redirect_stdout(output):
                 assert main(["tectonic", "discover", "--format", "shell"]) == 0
             output.flush()
             payload = buffer.getvalue()
@@ -67,7 +67,7 @@ class TestNativeDiscovery:
         assert env == snapshot
         assert "TECTONIC_DEP_BACKEND" in assignments
         command_file = self.root / "github environment"
-        with patch.dict(os.environ, env, clear=True):
+        with temporary_mapping(os.environ, env, clear=True):
             process_snapshot = dict(os.environ)
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
@@ -86,7 +86,7 @@ class TestNativeDiscovery:
             calls.append((command, args, kwargs["env"]))
             return subprocess.CompletedProcess([command, *args], 1 if args[-1] in {"graphite2", "zlib"} else 0, "", "")
 
-        with patch.object(tectonic, "run_command", side_effect=probe):
+        with attribute(tectonic, "run_command", probe):
             with pytest.raises(ValueError, match="graphite2, zlib"):
                 discover_environment(environment=env, system="Linux")
         assert [args for _, args, _ in calls] == [
@@ -129,8 +129,8 @@ class TestNativeDiscovery:
             shim = prefix / (tool + (".exe" if os.name == "nt" else ""))
             shim.write_bytes(b"fixture")
             shim.chmod(0o755)
-        with patch.object(tectonic, "run_command", side_effect=probe), patch.dict(os.environ, PATH=str(prefix)):
-            with patch.object(os, "defpath", str(self.root / "empty search path")):
+        with attribute(tectonic, "run_command", probe), temporary_mapping(os.environ, {"PATH": str(prefix)}):
+            with attribute(os, "defpath", str(self.root / "empty search path")):
                 discover_environment(environment={}, system="Darwin", prefixes=(prefix,))
             assert [name for name, _ in calls] == ["pkg-config"] * 5
             calls.clear()

@@ -122,8 +122,14 @@ import research_repo_tools
 source = pathlib.Path(sys.argv[1]) / "src" / "research_repo_tools"
 installed = pathlib.Path(research_repo_tools.__file__).parent
 assert (source / "__init__.py").is_file(), f"source package is missing: {source}"
-expected = {path.relative_to(source).as_posix() for path in source.rglob("*.py") if path.is_file()}
-present = {path.relative_to(installed).as_posix() for path in installed.rglob("*.py") if path.is_file()}
+def fail(error):
+    raise error
+def modules(root):
+    return {(folder / name).relative_to(root).as_posix()
+            for folder, _, files in root.walk(on_error=fail)
+            for name in files if pathlib.Path(name).match("*.py") and (folder / name).is_file()}
+expected = modules(source)
+present = modules(installed)
 assert not (missing := sorted(expected - present)), f"installed distribution is missing modules: {missing}"
 for module in pkgutil.walk_packages(research_repo_tools.__path__, research_repo_tools.__name__ + "."):
     importlib.import_module(module.name)
@@ -433,6 +439,22 @@ def check_git_calibration(consumer: Path, sdist: Path, suite: Path, uv: str, pyt
     )
 
 
+def verify_consumer_inventory(source: Path, completed: set[str]) -> None:
+    """Require a successful installed run of every public module for each artifact."""
+
+    def fail(error: OSError) -> None:
+        raise error
+
+    expected = {
+        (folder / name).relative_to(source).as_posix()
+        for folder, _, files in source.walk(on_error=fail)
+        for name in files
+        if Path(name).match("public_*_consumer.py") and (folder / name).is_file()
+    }
+    if expected != completed:
+        raise ValueError(f"installed consumer suite inventory differs: missing={sorted(expected - completed)}, extra={sorted(completed - expected)}")
+
+
 def check(dist: Path, *, changelog_only: bool = False) -> None:
     """Install wheel and sdist into separate environments and verify the installed consumer commands."""
     if not __debug__:
@@ -501,12 +523,9 @@ def check(dist: Path, *, changelog_only: bool = False) -> None:
             consumer.mkdir()
             # Only the copied test tree is available to standalone fixture imports.
             tests = consumer / "consumer suites" / "tests"
-            tests.mkdir(parents=True)
+            fixture_environment["copy_consumer_support"](tests)
             # A single selected module must still discover the shared tests/conftest.py.
             (tests.parent / "pytest.ini").write_bytes(b"[pytest]\ncollect_imported_tests = false\nverbosity_subtests = 0\n")
-            for support_file in ("__init__.py", "conftest.py", "fixture_environment.py"):
-                shutil.copyfile(ROOT / "tests" / support_file, tests / support_file)
-            shutil.copytree(ROOT / "tests/fixtures", tests / "fixtures", ignore=shutil.ignore_patterns("__pycache__"))
             shutil.copyfile(ROOT / "rust-toolchain.toml", tests.parent / "rust-toolchain.toml")
             environment = consumer / "environment"
             run([uv, "venv", "--python", "3.15", str(environment)], cwd=consumer, env=env)
@@ -515,6 +534,8 @@ def check(dist: Path, *, changelog_only: bool = False) -> None:
             run([uv, "pip", "install", "--python", str(python), str(artifact)], cwd=consumer, env=env)
             local_env = ChainMap({"PATH": str(scripts) + os.pathsep + env.get("PATH", "")}, env)
 
+            completed: set[str] = set()
+
             def copy_suite(relative: str) -> Path:
                 source = ROOT / "tests" / relative
                 target = tests / relative
@@ -522,27 +543,27 @@ def check(dist: Path, *, changelog_only: bool = False) -> None:
                 target.write_bytes(source.read_bytes())
                 return target
 
+            def exercise(relative: str, *cases: str, interpreter: Path = python, cwd: Path = consumer, environment: Mapping[str, str] = local_env) -> None:
+                suite = tests / relative
+                if relative not in completed:
+                    copy_suite(relative)
+                run_consumer_suite(interpreter, [str(suite), *cases], cwd=cwd, env=environment)
+                completed.add(relative)
+
             if not changelog_only:
                 smoke = consumer / "import smoke"
                 smoke.mkdir()
                 run_isolated(python, ["-c", BASE_SMOKE, str(ROOT)], cwd=smoke, env=local_env)
             run([uv, "pip", "install", "--python", str(python), pytest_requirement], cwd=consumer, env=env)
             if changelog_only:
-                publishing_suite = copy_suite("releases/public_publishing_consumer.py")
-                run_consumer_suite(
-                    python,
-                    [str(publishing_suite), "TestPublishingConsumer::test_installed_cli_generation_with_real_external_generator"],
-                    cwd=consumer,
-                    env=local_env,
-                )
+                exercise("releases/public_publishing_consumer.py", "TestPublishingConsumer::test_installed_cli_generation_with_real_external_generator")
                 print(f"PASS: installed {name} changelog CLI with real git-cliff")
                 return
             if artifact == sdist and env.get("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS") != "1":
                 check_git_calibration(consumer, sdist, copy_suite("performance/public_calibration_consumer.py"), uv, python, env, version, pytest_requirement)
-            import_suite = copy_suite("validation/public_import_consumer.py")
-            run_consumer_suite(python, [str(import_suite)], cwd=consumer, env=local_env)
-            notebook_suite = copy_suite("notebooks/public_notebook_consumer.py")
-            run_consumer_suite(python, [str(notebook_suite), *NOTEBOOK_BASE_TESTS], cwd=consumer, env=local_env)
+            exercise("validation/public_import_consumer.py")
+            notebook_suite = "notebooks/public_notebook_consumer.py"
+            exercise(notebook_suite, *NOTEBOOK_BASE_TESTS)
             # Run the same consumer suite against each installed artifact, using
             # the copied test tree and the package installed in this consumer.
             shutil.copytree(ROOT / "tests/dependencies/fixtures", tests / "dependencies/fixtures")
@@ -586,10 +607,9 @@ def check(dist: Path, *, changelog_only: bool = False) -> None:
                 "performance/public_rendering_consumer.py",
                 "performance/public_acquisition_consumer.py",
             ):
-                run_consumer_suite(python, [str(copy_suite(suite))], cwd=consumer, env=local_env)
-            acquisition_suite = copy_suite("performance/public_suite_acquisition_consumer.py")
+                exercise(suite)
             for test_class in ACQUISITION_TEST_CLASSES:
-                run_consumer_suite(python, [str(acquisition_suite), test_class], cwd=consumer, env=local_env)
+                exercise("performance/public_suite_acquisition_consumer.py", test_class)
             for suite in (
                 "performance/public_criterion_consumer.py",
                 "performance/public_suites_consumer.py",
@@ -599,7 +619,7 @@ def check(dist: Path, *, changelog_only: bool = False) -> None:
                 "semgrep/public_scan_consumer.py",
                 "semgrep/public_semgrep_tool_consumer.py",
             ):
-                run_consumer_suite(python, [str(copy_suite(suite))], cwd=consumer, env=local_env)
+                exercise(suite)
             # Exercise a real locked update using the installed wheel or sdist.
             installed_constraints = run_isolated(
                 python,
@@ -607,6 +627,7 @@ def check(dist: Path, *, changelog_only: bool = False) -> None:
                 cwd=consumer,
                 env=local_env,
             )
+            scanner_suite = "semgrep/public_native_semgrep_consumer.py"
             check_semgrep_update(
                 consumer / "scanner consumer",
                 artifact,
@@ -614,22 +635,23 @@ def check(dist: Path, *, changelog_only: bool = False) -> None:
                 uv,
                 env,
                 json.loads(installed_constraints),
-                copy_suite("semgrep/public_native_semgrep_consumer.py"),
+                copy_suite(scanner_suite),
                 pytest_requirement,
             )
+            completed.add(scanner_suite)
             for suite in (
                 "toolchain/public_toolchain_consumer.py",
                 "toolchain/public_selected_tools_consumer.py",
                 "validation/public_text_consumer.py",
                 "papers/public_native_consumer.py",
             ):
-                run_consumer_suite(python, [str(copy_suite(suite))], cwd=consumer, env=local_env)
+                exercise(suite)
             # Date/discovery APIs work in base installs; PDF operations fail
             # clearly until the opt-in extra from the same distribution resolves.
-            paper_suite = copy_suite("papers/public_paper_consumer.py")
-            run_consumer_suite(python, [str(paper_suite), *PAPER_BASE_TESTS], cwd=consumer, env=local_env)
+            paper_suite = "papers/public_paper_consumer.py"
+            exercise(paper_suite, *PAPER_BASE_TESTS)
             run([uv, "pip", "install", "--python", str(python), f"{artifact}[papers]"], cwd=consumer, env=env)
-            run_consumer_suite(python, [str(paper_suite), *PAPER_EXTRA_TESTS], cwd=consumer, env=local_env)
+            exercise(paper_suite, *PAPER_EXTRA_TESTS)
             command = scripts / ("research-repo-tools.exe" if os.name == "nt" else "research-repo-tools")
             assert run([str(command), "--version"], cwd=consumer, env=local_env).strip() == version
             help_text = run([str(command), "--help"], cwd=consumer, env=local_env)
@@ -669,13 +691,10 @@ def check(dist: Path, *, changelog_only: bool = False) -> None:
             # and a real project kernel without touching the user's kernels.
             run([str(just), "notebook-sync"], cwd=recipe_consumer, env=env)
             recipe_python = recipe_consumer / ".venv" / scripts.name / python.name
-            run_consumer_suite(recipe_python, [str(notebook_suite), *NOTEBOOK_EXTRA_TESTS], cwd=recipe_consumer, env=env)
-            testing_suite = copy_suite("notebooks/public_testing_consumer.py")
-            run_consumer_suite(recipe_python, [str(testing_suite)], cwd=recipe_consumer, env=env)
-            validation_suite = copy_suite("validation/public_validation_consumer.py")
+            exercise(notebook_suite, *NOTEBOOK_EXTRA_TESTS, interpreter=recipe_python, cwd=recipe_consumer, environment=env)
+            exercise("notebooks/public_testing_consumer.py", interpreter=recipe_python, cwd=recipe_consumer, environment=env)
             validation_env = ChainMap({"PATH": str(recipe_python.parent) + os.pathsep + env.get("PATH", "")}, env)
-            run_consumer_suite(recipe_python, [str(validation_suite)], cwd=recipe_consumer, env=validation_env)
-            tools_suite = copy_suite("validation/public_python_tools_consumer.py")
+            exercise("validation/public_validation_consumer.py", interpreter=recipe_python, cwd=recipe_consumer, environment=validation_env)
             registry = consumer / "registry"
             registry.mkdir()
             if artifact == wheel:
@@ -692,10 +711,9 @@ def check(dist: Path, *, changelog_only: bool = False) -> None:
                     "UV_PYTHON_INSTALL_DIR": str(consumer / "profile python"),
                 }
             )
-            run_consumer_suite(recipe_python, [str(tools_suite)], cwd=recipe_consumer, env=profile_env)
+            exercise("validation/public_python_tools_consumer.py", interpreter=recipe_python, cwd=recipe_consumer, environment=profile_env)
             copy_suite("toolchain/adoption_support.py")
-            minimum_suite = copy_suite("toolchain/public_python_minimum_consumer.py")
-            run_consumer_suite(python, [str(minimum_suite)], cwd=consumer, env=profile_env.new_child({"RRT_TEST_NOTEBOOK_PYTHON": str(recipe_python)}))
+            exercise("toolchain/public_python_minimum_consumer.py", environment=profile_env.new_child({"RRT_TEST_NOTEBOOK_PYTHON": str(recipe_python)}))
             notebook = recipe_consumer / "notebooks" / "smoke.ipynb"
             notebook.parent.mkdir()
             notebook.write_text(
@@ -779,15 +797,12 @@ def check(dist: Path, *, changelog_only: bool = False) -> None:
             check_update_bootstrap(setup_consumer, uv, just, setup_env)
             update_consumer = consumer / "update consumer"
             check_python_update(update_consumer, artifact, registry / wheel.name, version, uv, just, env)
-            run_consumer_suite(
-                python,
-                [
-                    str(copy_suite("dependencies/public_builds_consumer.py")),
-                    "TestSourceBuilds::test_two_python_projects_use_independent_locks_environments_and_receipts",
-                ],
-                cwd=consumer,
-                env=local_env.new_child({"RRT_TEST_NESTED_PYTHON_STORE": str(update_consumer / "managed Python")}),
+            exercise(
+                "dependencies/public_builds_consumer.py",
+                "TestSourceBuilds::test_two_python_projects_use_independent_locks_environments_and_receipts",
+                environment=local_env.new_child({"RRT_TEST_NESTED_PYTHON_STORE": str(update_consumer / "managed Python")}),
             )
+            verify_consumer_inventory(ROOT / "tests", completed)
             print(f"PASS: installed {name} outside checkout; bundled just")
 
         check_artifacts((wheel, sdist), check_artifact, temporary, env)

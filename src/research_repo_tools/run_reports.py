@@ -6,7 +6,7 @@ from typing import Literal
 
 from research_repo_tools.complete_runs import _render_run_v1, _render_run_v2, _render_wrapped_report, render_run, run_identity, validate_run_evidence
 from research_repo_tools.evidence import Evidence, _load_json, _object, _string, deterministic_json, parse_evidence, serialize_evidence
-from research_repo_tools.files import _validate_distinct_paths
+from research_repo_tools.files import _read_if_present, _validate_distinct_paths
 from research_repo_tools.markdown import _GeneratedLinks
 from research_repo_tools.publication import PublicationPlan, _path, _publication_name, plan_outputs
 from research_repo_tools.release_pairs import FirstRelease, ReleasePair
@@ -239,11 +239,12 @@ def load_run_report_plan(root: Path, configuration: str, *, payload: str | None 
     # Mutable pointer/index observations are checked against the planner's
     # snapshot; immutable evidence remains a validated input and output.
     observed = {}
-    for name in (current, f"{archive}/index.json", f"{archive}/latest.json", f"{archive}/README.md"):
+    for name in mutable:
         path = _path(root, name)
-        observed[name] = history.get(name, path.read_bytes() if path.exists() else None)
+        observed[name] = history[name] if name in history else _read_if_present(path)
         inputs.pop(name, None)
     plan = plan_outputs(root, outputs, inputs=inputs, immutable=targets)
-    if any(dict(plan.originals)[name] != prior for name, prior in observed.items()):
+    originals = dict(plan.originals)
+    if any(originals[name] != prior for name, prior in observed.items()):
         raise ValueError("retained selection changed during promotion planning")
     return plan

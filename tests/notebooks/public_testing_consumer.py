@@ -12,14 +12,21 @@ import warnings
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import override
-from unittest.mock import AsyncMock, patch
 
 import psutil
 import pytest
 
 from research_repo_tools.notebook_testing import isolated_project
 from research_repo_tools.process import run_command
+from tests.doubles import attribute, substitute, temporary_mapping
 from tests.fixtures import directory_alias
+
+
+def async_failure(error):
+    async def fail(*args, **kwargs):
+        raise error
+
+    return fail
 
 
 class TestNotebookProject:
@@ -78,7 +85,7 @@ class TestNotebookProject:
         inputs = self.source / "work/input.bin"
         inputs.parent.mkdir()
         inputs.write_bytes(b"exact\r\n\x00\xff")
-        with patch.dict(os.environ, {"RRT_TEST_REMOVE": "parent-value", "UV_PROJECT_ENVIRONMENT": "unrelated-environment"}):
+        with temporary_mapping(os.environ, {"RRT_TEST_REMOVE": "parent-value", "UV_PROJECT_ENVIRONMENT": "unrelated-environment"}):
             before = dict(os.environ)
             with self.project([self.relative, Path("work/input.bin")]) as project:
                 workspace = project.root.parent
@@ -120,10 +127,10 @@ class TestNotebookProject:
         assert (self.source / self.relative).read_bytes() == original
         assert {name: (self.source / name).read_bytes() for name in self.metadata} == self.metadata
 
-    def test_failed_execution_and_exceptional_cleanup_preserve_parent(self):
+    def test_failed_execution_and_exceptional_cleanup_preserve_parent(self, capsys):
         original = self.write_notebook(
             "import os\nfrom pathlib import Path\nPath('kernel.pid').write_bytes(str(os.getpid()).encode('ascii'))\n"
-            "raise ValueError('consumer assertion failed')\n"
+            "# PRIVATE_SOURCE\nprint('PRIVATE_' + 'OUTPUT')\nraise ValueError('consumer assertion failed')\n"
         )
         before = dict(os.environ)
         workspace = None
@@ -135,7 +142,11 @@ class TestNotebookProject:
                 assert result.report["failed_cell"] == {"index": 1, "id": "integration-cell"}
                 assert "consumer assertion failed" in result.report["error"]["message"]
                 assert json.loads(result.report_path.read_bytes()) == result.report
-                assert result.notebook_path.is_file()
+                stderr = capsys.readouterr().err
+                assert "consumer assertion failed" in stderr
+                for marker in ("PRIVATE_SOURCE", "PRIVATE_OUTPUT"):
+                    assert marker in result.notebook_path.read_text(encoding="utf-8")
+                    assert marker not in stderr and marker not in json.dumps(result.report)
                 assert not psutil.pid_exists(int((project.root / "kernel.pid").read_bytes())), "kernel process survived cell error"
                 assert list(project.artifacts.glob("research-notebook-*")) == []
                 raise RuntimeError("test failure")
@@ -195,7 +206,7 @@ class TestNotebookProject:
             raise RuntimeError("failure after native kernel launch")
 
         with self.project() as project:
-            with patch.object(AsyncKernelManager, "start_kernel", fail_after_start):
+            with attribute(AsyncKernelManager, "start_kernel", fail_after_start):
                 result = project.execute(self.relative)
             assert result.returncode == 1
             assert result.report["error"]["message"] == "failure after native kernel launch"
@@ -214,8 +225,8 @@ class TestNotebookProject:
         cleanup = OSError("kernel cleanup failure")
         with self.project() as project:
             with (
-                patch("nbclient.NotebookClient.async_execute", AsyncMock(side_effect=startup)),
-                patch("nbclient.NotebookClient._async_cleanup_kernel", AsyncMock(side_effect=cleanup)),
+                substitute("nbclient.NotebookClient.async_execute", async_failure(startup)),
+                substitute("nbclient.NotebookClient._async_cleanup_kernel", async_failure(cleanup)),
             ):
                 result = project.execute(self.relative)
             assert result.returncode == 1
@@ -232,7 +243,7 @@ class TestNotebookProject:
 
         last_statement = "raise ValueError('original cell failure')" if cell_fails else "print('cell completed')"
         original = self.write_notebook(
-            f"import os\nfrom pathlib import Path\nPath('kernel.pid').write_bytes(str(os.getpid()).encode('ascii'))\n{last_statement}\n"
+            f"import os\nfrom pathlib import Path\nPath('kernel.pid').write_bytes(str(os.getpid()).encode('ascii'))\n# PRIVATE_SOURCE\n{last_statement}\n"
         )
         native_cleanup = NotebookClient._async_cleanup_kernel
         cleanups = []
@@ -243,12 +254,13 @@ class TestNotebookProject:
             raise OSError("failure after native kernel cleanup")
 
         with self.project() as project:
-            with patch.object(NotebookClient, "_async_cleanup_kernel", cleanup):
+            with attribute(NotebookClient, "_async_cleanup_kernel", cleanup):
                 result = project.execute(self.relative)
             assert result.returncode == 1
             assert result.report["status"] == "failed"
             assert json.loads(result.report_path.read_bytes()) == result.report
             assert "failure after native kernel cleanup" in result.report["error"]["message"]
+            assert "PRIVATE_SOURCE" not in result.report["error"]["message"]
             assert cleanups == [True]
             if cell_fails:
                 assert result.report["failed_cell"] == {"index": 1, "id": "integration-cell"}
@@ -268,8 +280,8 @@ class TestNotebookProject:
         cleanup = OSError("kernel cleanup failure")
         with self.project() as project:
             with (
-                patch("nbclient.NotebookClient.async_execute", AsyncMock(side_effect=cancellation)),
-                patch("nbclient.NotebookClient._async_cleanup_kernel", AsyncMock(side_effect=cleanup)),
+                substitute("nbclient.NotebookClient.async_execute", async_failure(cancellation)),
+                substitute("nbclient.NotebookClient._async_cleanup_kernel", async_failure(cleanup)),
                 pytest.raises(BaseExceptionGroup) as caught,
             ):
                 project.execute(self.relative)
@@ -300,9 +312,9 @@ class TestNotebookProject:
 
         with self.project() as project:
             with (
-                patch("research_repo_tools.notebooks.ThreadPoolExecutor", InterruptedSubmission),
-                patch("nbclient.NotebookClient.async_execute", AsyncMock(side_effect=execute)),
-                patch("nbclient.NotebookClient._async_cleanup_kernel", AsyncMock(side_effect=cleanup)),
+                substitute("research_repo_tools.notebooks.ThreadPoolExecutor", InterruptedSubmission),
+                substitute("nbclient.NotebookClient.async_execute", staticmethod(execute)),
+                substitute("nbclient.NotebookClient._async_cleanup_kernel", async_failure(cleanup)),
                 pytest.raises(BaseExceptionGroup) as caught,
             ):
                 project.execute(self.relative)
@@ -343,8 +355,8 @@ class TestNotebookProject:
         with self.project() as project:
             workspace = project.root.parent
             with (
-                patch.object(AsyncKernelManager, "start_kernel", signal_after_start),
-                patch("research_repo_tools.notebooks.ThreadPoolExecutor", InterruptedSubmission),
+                attribute(AsyncKernelManager, "start_kernel", signal_after_start),
+                substitute("research_repo_tools.notebooks.ThreadPoolExecutor", InterruptedSubmission),
                 pytest.raises(KeyboardInterrupt),
             ):
                 project.execute(self.relative)

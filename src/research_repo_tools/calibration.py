@@ -136,7 +136,7 @@ def _collect(root: Path, study: Study, schedule: list[Pair], env: dict[str, str]
                     started=started,
                     elapsed_ns=elapsed,
                     effective_settings=effective,
-                    sample=json.loads(deterministic_json(_sample_document(sample))),
+                    sample=_sample_document(sample),
                 )
             )
     return observations

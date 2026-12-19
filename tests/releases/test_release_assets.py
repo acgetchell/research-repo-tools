@@ -839,7 +839,9 @@ def test_maintainer_draft_revalidates_without_replacing_original(tmp_path, monke
     old_commit = "b" * 40
     foreign_pr = release_pr(COMMIT)
     foreign_pr["head"]["repo"] = {"full_name": "fork/research-repo-tools"}
-    prs = [release_pr(old_commit), foreign_pr, release_pr(COMMIT)]
+    other_base = release_pr(COMMIT)
+    other_base["base"]["ref"] = "staging"
+    prs = [release_pr(old_commit), foreign_pr, other_base, release_pr(COMMIT)]
 
     def transport(tool, args, *, cwd):
         assert tool == "gh" and cwd == root

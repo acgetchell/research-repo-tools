@@ -27,6 +27,7 @@ def test_documented_actions_recipe_forwards_preview_flags(tmp_path, preview):
     justfile.write_text(example, encoding="utf-8", newline="\n")
     result = subprocess.run(
         [get_safe_executable("just"), "--justfile", str(justfile), "update-actions", preview],
+        timeout=60,
         cwd=tmp_path,
         capture_output=True,
         text=True,

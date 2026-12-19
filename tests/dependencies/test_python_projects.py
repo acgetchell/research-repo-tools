@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from research_repo_tools import cli, python_updates
+from tests.doubles import deny_stat_once
 
 
 def manifest(project: Path, *, projects: tuple[str, ...] = ()) -> Path:
@@ -164,37 +165,57 @@ def test_update_isolates_environments_and_stops_on_failure(tmp_path, monkeypatch
     assert calls == (expected if failure is None else expected[: expected.index(failure) + 1])
 
 
-@pytest.mark.parametrize("existing_environment", [False, True])
-def test_sync_failure_cleans_new_environment_or_reports_failed_recovery(tmp_path, monkeypatch, capsys, existing_environment):
+@pytest.mark.parametrize("scenario", ["new", "existing", "inaccessible", "interrupted"])
+def test_sync_failure_cleans_new_environment_or_reports_failed_recovery(tmp_path, monkeypatch, capsys, scenario):
     path = manifest(tmp_path)
     lock = tmp_path / "uv.lock"
     lock.write_bytes(b"version=1\npackage=[]\n")
     original = path.read_bytes(), lock.read_bytes()
     environment = tmp_path / ".venv"
-    if existing_environment:
+    if scenario != "new":
         environment.mkdir()
         (environment / "pyvenv.cfg").write_bytes(b"original environment\n")
     monkeypatch.setattr(python_updates.toolchain.Runtime, "inspect", lambda self: [])
     monkeypatch.setattr(python_updates.toolchain.Runtime, "project_environment", lambda self: {})
     monkeypatch.setattr(python_updates.dependencies, "update_project_groups", lambda *args, **kwargs: {})
     syncs = []
+    interruption = KeyboardInterrupt("stopped during restore")
 
     def run(command, args, **kwargs):
         if args[0] == "lock":
             lock.write_bytes(b"version=1\npackage=[]\n# candidate\n")
         else:
             syncs.append(args)
+            if scenario == "interrupted" and len(syncs) == 2:
+                raise interruption
             environment.mkdir(exist_ok=True)
             (environment / "partial.txt").write_bytes(b"partial installation\n")
             raise subprocess.CalledProcessError(23, [command, *args], stderr="injected sync failure")
 
     monkeypatch.setattr(python_updates, "run_command_live", run)
-    assert cli.main(["--root", str(tmp_path), "deps", "update-python", "--all-projects"]) == 1
+    args = ["--root", str(tmp_path), "deps", "update-python", "--all-projects"]
+    if scenario == "inaccessible":
+        deny_stat_once(monkeypatch, environment)
+    if scenario == "interrupted":
+        with pytest.raises(BaseExceptionGroup) as caught:
+            cli.main(args)
+        primary, recovery = caught.value.exceptions
+        assert isinstance(primary, subprocess.CalledProcessError) and primary.stderr == "injected sync failure"
+        assert recovery is interruption
+        assert f"failed to restore Python environment {environment}" in recovery.__notes__
+    else:
+        assert cli.main(args) == 1
     assert (path.read_bytes(), lock.read_bytes()) == original
-    assert len(syncs) == (2 if existing_environment else 1)
-    assert environment.exists() == existing_environment
+    assert len(syncs) == {"inaccessible": 0, "new": 1, "existing": 2, "interrupted": 2}[scenario]
+    if scenario == "new":
+        assert not environment.exists()
+    else:
+        assert (environment / "pyvenv.cfg").read_bytes() == b"original environment\n"
     errors = capsys.readouterr().err
-    assert "injected sync failure" in errors
-    if existing_environment:
+    if scenario == "inaccessible":
+        assert "metadata unavailable" in errors
+    elif scenario != "interrupted":
+        assert "injected sync failure" in errors
+    if scenario == "existing":
         assert "failed to restore Python environment" in errors
         assert str(environment) in errors

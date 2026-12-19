@@ -8,6 +8,8 @@ from typing import NamedTuple
 import yaml
 from yaml.nodes import MappingNode, Node, ScalarNode, SequenceNode
 
+from research_repo_tools.files import _glob_paths
+
 IDENTITY = re.compile(r"[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*")
 SHA = re.compile(r"[a-fA-F0-9]{40}")
 
@@ -177,6 +179,14 @@ def references(path: Path, text: str) -> tuple[Use, ...]:
     return tuple(uses)
 
 
+def decode_workflow(path: Path, payload: bytes) -> str:
+    """Decode without changing the BOM or line endings used by YAML source spans."""
+    try:
+        return payload.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ValueError(f"{path}: invalid UTF-8 at byte {error.start}") from error
+
+
 def workflow_paths(root: Path, inputs: list[str]) -> tuple[Path, ...]:
     """Expand explicit workflow/composite directories to YAML, rejecting leaf symlinks."""
     paths: set[Path] = set()
@@ -187,15 +197,17 @@ def workflow_paths(root: Path, inputs: list[str]) -> tuple[Path, ...]:
             raise ValueError(f"workflow input must not be a symlink: {path}")
         path = path.resolve()
         if path.is_dir():
-            selected = [item for item in path.rglob("*") if item.suffix in {".yml", ".yaml"}]
-            if any(item.is_symlink() for item in selected):
-                raise ValueError(f"workflow directory contains symlinked YAML: {path}")
-            selected = [item for item in selected if item.is_file()]
+            for item in _glob_paths(path, "**/*"):
+                if item.suffix not in {".yml", ".yaml"}:
+                    continue
+                if item.is_symlink():
+                    raise ValueError(f"workflow directory contains symlinked YAML: {item}")
+                if item.is_file():
+                    paths.add(item)
         elif path.is_file():
-            selected = [path]
+            paths.add(path)
         else:
             raise ValueError(f"workflow input does not exist: {path}")
-        paths.update(selected)
     if not paths:
         raise ValueError("no workflow YAML files selected")
     return tuple(sorted(paths))

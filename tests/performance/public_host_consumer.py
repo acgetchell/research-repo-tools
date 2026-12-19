@@ -12,20 +12,19 @@ import tempfile
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, call, patch
 
 import pytest
 
 from research_repo_tools import _windows_hardware as windows
 from research_repo_tools import host_metadata, process
 from research_repo_tools.host_metadata import HostMetadata, _hardware_counts, _probe, capture_host
+from tests.doubles import Recorder, attribute, expected_call, raises, returns, scripted, substitute, temporary_mapping
 
 
-def test_capture_observes_the_os_without_an_implicit_process(tmp_path):
+def test_capture_observes_the_os_without_an_implicit_process(tmp_path, monkeypatch):
     # platform.platform() can use both uname and file even after a successful CPU probe.
-    provider = Mock(wraps=platform)
-    provider.platform.side_effect = AssertionError("unexpected implicit OS probe")
-    with patch.object(host_metadata, "platform", provider), patch.object(host_metadata, "cpu_description", return_value="Fixture CPU"):
+    monkeypatch.setattr(platform, "platform", raises(AssertionError("unexpected implicit OS probe")))
+    with attribute(host_metadata, "cpu_description", returns("Fixture CPU")):
         host = capture_host(tmp_path)
     assert host.cpu == "Fixture CPU"
     assert host.os is not None and host.os.startswith(("macOS-", "Darwin-", "Linux-", "Windows-"))
@@ -35,15 +34,13 @@ def test_capture_observes_the_os_without_an_implicit_process(tmp_path):
     ("libc", "expected"), [(("glibc", "2.40"), "Linux-6.12-arm64-with-glibc2.40"), (("", ""), "Linux-6.12-arm64"), (OSError(), "Linux-6.12")]
 )
 def test_linux_host_description_survives_unavailable_libc_metadata(tmp_path, libc, expected):
-    provider = Mock()
-    provider.release.return_value = "6.12"
-    provider.libc_ver.side_effect = [libc]
+    provider = SimpleNamespace(release=lambda: "6.12", libc_ver=scripted([libc]))
     with (
-        patch.object(host_metadata, "platform", provider),
-        patch.object(host_metadata, "sys", SimpleNamespace(platform="linux")),
-        patch.object(host_metadata, "_host_system_machine", return_value=("Linux", "arm64")),
-        patch.object(host_metadata, "_hardware_counts", return_value=(2, 4, 8192)),
-        patch.object(host_metadata, "cpu_description", return_value="Fixture CPU"),
+        attribute(host_metadata, "platform", provider),
+        attribute(host_metadata, "sys", SimpleNamespace(platform="linux")),
+        attribute(host_metadata, "_host_system_machine", returns(("Linux", "arm64"))),
+        attribute(host_metadata, "_hardware_counts", returns((2, 4, 8192))),
+        attribute(host_metadata, "cpu_description", returns("Fixture CPU")),
     ):
         host = capture_host(tmp_path)
     assert (host.os, host.cpu, host.architecture) == (expected, "Fixture CPU", "arm64")
@@ -55,14 +52,14 @@ def test_cpu_fallback_uses_the_selected_directory_environment_and_timeout(tmp_pa
     result = fallback if isinstance(fallback, subprocess.TimeoutExpired) else subprocess.CompletedProcess(["uname"], 0, stdout=fallback)
     env = {"PATH": "probe-tools"}
     with (
-        patch.object(process, "_host_system_machine", return_value=("Darwin", "arm64")),
-        patch.object(process, "run_command", side_effect=[initial, result]) as probe,
+        attribute(process, "_host_system_machine", returns(("Darwin", "arm64"))),
+        attribute(process, "run_command", Recorder(scripted([initial, result]))) as probe,
     ):
         cpu = process.cpu_description(cwd=tmp_path, env=env, timeout=1)
     assert cpu == ("Fixture CPU (arm64)" if fallback == "Fixture CPU" else "unavailable")
-    assert probe.call_args_list == [
-        call("sysctl", ["-n", "machdep.cpu.brand_string"], cwd=tmp_path, env=env, timeout=1),
-        call("uname", ["-p"], cwd=tmp_path, env=env, timeout=1),
+    assert probe.calls == [
+        expected_call("sysctl", ["-n", "machdep.cpu.brand_string"], cwd=tmp_path, env=env, timeout=1),
+        expected_call("uname", ["-p"], cwd=tmp_path, env=env, timeout=1),
     ]
 
 
@@ -79,10 +76,10 @@ def test_tool_inventory_rejects_a_string_in_place_of_a_name_version_pair():
 def test_windows_host_uses_native_os_version_and_host_architecture(tmp_path):
     windows_sys = SimpleNamespace(platform="win32", getwindowsversion=lambda: SimpleNamespace(platform_version=(10, 0, 26100)))
     with (
-        patch.object(process, "sys", windows_sys),
-        patch.object(host_metadata, "sys", windows_sys),
-        patch.dict(os.environ, {"PROCESSOR_ARCHITEW6432": "ARM64", "PROCESSOR_ARCHITECTURE": "AMD64", "PROCESSOR_IDENTIFIER": "ambient"}),
-        patch.object(host_metadata, "_hardware_counts", return_value=(None, None, None)),
+        attribute(process, "sys", windows_sys),
+        attribute(host_metadata, "sys", windows_sys),
+        temporary_mapping(os.environ, {"PROCESSOR_ARCHITEW6432": "ARM64", "PROCESSOR_ARCHITECTURE": "AMD64", "PROCESSOR_IDENTIFIER": "ambient"}),
+        attribute(host_metadata, "_hardware_counts", returns((None, None, None))),
     ):
         host = capture_host(tmp_path, env={"processor_identifier": "Selected CPU"})
         assert (host.os, host.architecture, host.cpu) == ("Windows-10.0.26100", "ARM64", "Selected CPU (ARM64)")
@@ -119,9 +116,9 @@ def kernel(payload: bytes, *, threads: int = 128, memory: int = 2**36):
         return 1
 
     return SimpleNamespace(
-        GetLogicalProcessorInformationEx=Mock(side_effect=topology),
-        GetActiveProcessorCount=Mock(side_effect=active),
-        GlobalMemoryStatusEx=Mock(side_effect=status),
+        GetLogicalProcessorInformationEx=Recorder(topology),
+        GetActiveProcessorCount=Recorder(active),
+        GlobalMemoryStatusEx=Recorder(status),
     )
 
 
@@ -130,13 +127,13 @@ class TestWindowsHardware:
         first = kernel(record(48) * 64 + record(64) * 8)
         second = kernel(record(44) * 2, threads=4, memory=2**33)
         with (
-            patch.object(windows, "_kernel32", side_effect=[first, second]),
-            patch("research_repo_tools.host_metadata._probe", side_effect=AssertionError("native observations must not launch a shell")),
+            attribute(windows, "_kernel32", scripted([first, second])),
+            substitute("research_repo_tools.host_metadata._probe", raises(AssertionError("native observations must not launch a shell"))),
         ):
             assert _hardware_counts("Windows", Path.cwd(), {}, 1) == (72, 128, 2**36)
             assert _hardware_counts("Windows", Path.cwd(), {}, 1) == (2, 4, 2**33)
-        assert first.GetLogicalProcessorInformationEx.call_count == 2
-        assert second.GetLogicalProcessorInformationEx.call_count == 2
+        assert len(first.GetLogicalProcessorInformationEx.calls) == 2
+        assert len(second.GetLogicalProcessorInformationEx.calls) == 2
 
     def test_invalid_topology_never_publishes_partial_core_counts(self, subtests):
         for payload in (
@@ -147,12 +144,12 @@ class TestWindowsHardware:
             struct.pack("<II", 0, 4096) + bytes(40),
             struct.pack("<II", 1, 48) + bytes(40),
         ):
-            with subtests.test(payload=payload), patch.object(windows, "_kernel32", return_value=kernel(payload)):
+            with subtests.test(payload=payload), attribute(windows, "_kernel32", returns(kernel(payload))):
                 assert windows.counts() == (None, 128, 2**36)
 
     def test_topology_growth_retries_without_reading_failed_buffer(self):
         native = kernel(record() * 3)
-        query = native.GetLogicalProcessorInformationEx.side_effect
+        query = native.GetLogicalProcessorInformationEx.action
         calls = 0
 
         def growing(relationship, buffer, length):
@@ -163,8 +160,8 @@ class TestWindowsHardware:
                 return 0
             return query(relationship, buffer, length)
 
-        native.GetLogicalProcessorInformationEx.side_effect = growing
-        with patch.object(windows, "_kernel32", return_value=native):
+        native.GetLogicalProcessorInformationEx.action = growing
+        with attribute(windows, "_kernel32", returns(native)):
             assert windows.counts() == (3, 128, 2**36)
         assert calls == 3
 
@@ -177,22 +174,22 @@ class TestWindowsHardware:
                 value.contents.value = 2**31 if mode == "oversized" else value.contents.value + 48
                 return int(mode == "invalid-success" and buffer is not None)
 
-            native.GetLogicalProcessorInformationEx.side_effect = failed if mode != "failure" else lambda *args: 0
-            native.GetActiveProcessorCount.side_effect = lambda group: 0
-            native.GlobalMemoryStatusEx.side_effect = lambda pointer: 0
-            with subtests.test(mode=mode), patch.object(windows, "_kernel32", return_value=native):
+            native.GetLogicalProcessorInformationEx.action = failed if mode != "failure" else lambda *args: 0
+            native.GetActiveProcessorCount.action = lambda group: 0
+            native.GlobalMemoryStatusEx.action = lambda pointer: 0
+            with subtests.test(mode=mode), attribute(windows, "_kernel32", returns(native)):
                 assert windows.counts() == (None, None, None)
-            assert native.GetLogicalProcessorInformationEx.call_count <= 4
+            assert len(native.GetLogicalProcessorInformationEx.calls) <= 4
         for error in (OSError("unavailable"), AttributeError("missing API")):
-            with subtests.test(error=error), patch.object(windows, "_kernel32", side_effect=error):
+            with subtests.test(error=error), attribute(windows, "_kernel32", raises(error)):
                 assert windows.counts() == (None, None, None)
 
     def test_missing_native_fields_remain_unknown_without_starting_a_shell(self, subtests):
         for native in ((None, None, None), (4, None, 4096), (None, 128, None)):
             with (
                 subtests.test(native=native),
-                patch.object(windows, "counts", return_value=native),
-                patch("research_repo_tools.host_metadata._probe", side_effect=AssertionError("missing counts must not start PowerShell")),
+                attribute(windows, "counts", returns(native)),
+                substitute("research_repo_tools.host_metadata._probe", raises(AssertionError("missing counts must not start PowerShell"))),
             ):
                 assert _hardware_counts("Windows", Path.cwd(), {}, 1) == (native[0], native[1] or os.cpu_count(), native[2])
 
@@ -209,7 +206,7 @@ class TestWindowsHardware:
             cores, threads, memory = native
             assert cores is not None and threads is not None and memory is not None
             assert cores <= threads
-            with patch("research_repo_tools.host_metadata._probe", side_effect=AssertionError("native capture must not launch PowerShell")):
+            with substitute("research_repo_tools.host_metadata._probe", raises(AssertionError("native capture must not launch PowerShell"))):
                 host = capture_host(root)
             assert (host.physical_cores, host.logical_threads, host.memory_bytes) == native
             # One historical query per artifact provides native timing evidence;

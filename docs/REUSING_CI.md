@@ -178,11 +178,12 @@ research-repo-tools release publish TAG --approve --target "$state/draft/target.
   --reuse-evidence "$state/reviewed-ci.json"
 ```
 
-The equivalent API is `verify_ci_reuse(policy, release_commit, read, *,
-pull_request=None, run_id=None, attempt=None, expected=None, now=None)`. Initial
-selection requires all three identity arguments. Approval revalidation takes
-only the saved bytes in `expected`; it cannot select another candidate. `now` is
-an aware clock for deterministic integrations/tests; production gates use UTC.
+For initial selection, call `verify_ci_reuse(policy, release_commit, read,
+pull_request=number, run_id=run, attempt=attempt)`. Approval revalidation uses
+`verify_ci_reuse(policy, release_commit, read, expected=saved_bytes)`.
+The type checker and runtime reject partial and mixed selections. Both forms
+accept an optional timezone-aware `now` for deterministic tests. Production
+gates use UTC.
 The returned selection binds policy, tested/release commits, tree, PR, run/attempt,
 job IDs, immutable artifact and manifest digest.
 

@@ -12,7 +12,7 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import quote
 
 from research_repo_tools.config import Config
-from research_repo_tools.files import _paths_alias, _validate_distinct_paths
+from research_repo_tools.files import _paths_alias, _validate_distinct_paths, _walk_error
 from research_repo_tools.notebooks import KERNEL, _jupyter_directories, project_environment, runtime
 from research_repo_tools.process import format_exception_diagnostics, run_command_live, run_git_bytes
 from research_repo_tools.toolchain_config import home
@@ -184,10 +184,6 @@ def _records(output: bytes, *, tree: bool = False) -> tuple[tuple[str, str, str]
             raise ValueError(f"Git returned an unsafe notebook path: {spelling!r}")
         records.append((spelling, mode, kind))
     return tuple(records)
-
-
-def _walk_error(error: OSError) -> None:
-    raise error
 
 
 def _reject_source_alias(path: Path, sources: Sequence[Path]) -> None:

@@ -106,12 +106,6 @@ def fixture_rule_ids(path: Path, source: dict[str, dict[str, Any]], namespace: s
     return names
 
 
-def build_fixture_config(path: Path, configuration: Path, *, namespace: str = "") -> str:
-    """Build a minimal standalone config without relying on YAML indentation."""
-    source = rules(configuration)
-    return cast(str, yaml.safe_dump({"rules": [source[name] for name in fixture_rule_ids(path, source, namespace)]}, sort_keys=False))
-
-
 @dataclass(frozen=True, slots=True)
 class _SpanCase:
     source: Path

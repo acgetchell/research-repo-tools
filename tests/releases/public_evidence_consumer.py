@@ -27,8 +27,7 @@ from email.message import Message
 from pathlib import Path
 from subprocess import run as run_subprocess
 from types import MappingProxyType
-from typing import Any
-from unittest.mock import patch
+from typing import Any, override
 
 import pytest
 import yaml
@@ -61,8 +60,9 @@ from research_repo_tools.release_validation import (
     verify_attestation,
     verify_distributions,
 )
+from tests.doubles import Recorder, attribute, expected_call, raises, returns, scripted, substitute, temporary_mapping
 from tests.fixture_environment import uv_environment
-from tests.fixtures import directory_alias, release_evidence
+from tests.fixtures import directory_alias, release_evidence, snapshot
 from tests.fixtures.release_evidence import (
     COMMIT,
     SOURCE,
@@ -227,17 +227,17 @@ class TestEvidenceConsumer:
                 GITHUB_SHA=COMMIT,
             )
             with (
-                patch.dict(os.environ, env),
-                patch.object(cargo_handoff, "_tools", return_value=TOOLS),
-                patch("research_repo_tools.release_interfaces.require_release_checkout"),
-                patch.object(cargo_handoff, "api", side_effect=lambda endpoint, **kw: provider.read(endpoint)),
-                patch("research_repo_tools.dependency_provenance.check_release_dependencies") as published,
+                temporary_mapping(os.environ, env),
+                attribute(cargo_handoff, "_tools", returns(TOOLS)),
+                substitute("research_repo_tools.release_interfaces.require_release_checkout", returns(None)),
+                attribute(cargo_handoff, "api", lambda endpoint, **kw: provider.read(endpoint)),
+                substitute("research_repo_tools.dependency_provenance.check_release_dependencies", Recorder()) as published,
             ):
-                with patch.object(cargo_handoff, "check_development_dependency", return_value=object()):
+                with attribute(cargo_handoff, "check_development_dependency", returns(object())):
                     assert cli.main(command) == 0
                     assert outputs.read_bytes() == b"eligible=false\n"
                     assert not output.exists()
-                    published.assert_not_called()
+                    assert not published.calls
                 outputs.unlink()
                 config_at_checkout = config.load(root=checkout)
                 for destination, actions_output in ((checkout / "handoff", outputs), (validated, outputs), (validated / "nested", outputs)):
@@ -276,7 +276,7 @@ class TestEvidenceConsumer:
                 original_policy = policy_file.read_bytes()
                 for actions_output in (archive, alias, policy_file, output / "actions-output"):
                     for event_name in ("push", "pull_request"):
-                        with subtests.test(actions_output=actions_output, event=event_name), patch.dict(os.environ, GITHUB_EVENT_NAME=event_name):
+                        with subtests.test(actions_output=actions_output, event=event_name), temporary_mapping(os.environ, {"GITHUB_EVENT_NAME": event_name}):
                             with pytest.raises(ValueError, match="separate Actions output file"):
                                 cargo_handoff.prepare_cargo_handoff(config_at_checkout, validated, output, actions_output)
                             assert archive.read_bytes() == payload
@@ -293,7 +293,7 @@ class TestEvidenceConsumer:
                             stream.write(b"\n")
                         return evidence
 
-                    with subtests.test(changed=changed), patch.object(cargo_handoff, "create_evidence_manifest", side_effect=change_after_validation):
+                    with subtests.test(changed=changed), attribute(cargo_handoff, "create_evidence_manifest", change_after_validation):
                         with pytest.raises(ValueError, match=diagnostic):
                             cargo_handoff.prepare_cargo_handoff(config_at_checkout, validated, output, outputs)
                         assert not output.exists()
@@ -301,7 +301,7 @@ class TestEvidenceConsumer:
                     (validated / package).write_bytes(payload)
                     policy_file.write_bytes(original_policy)
                 assert cli.main(command) == 0
-                assert published.call_args.kwargs["packages"] == ("research-repo-tools",)
+                assert published.calls[-1].kwargs["packages"] == ("research-repo-tools",)
                 assert outputs.read_bytes() == b"eligible=true\npackage=sample-1.2.3.crate\n"
                 frozen = (output / "validation.json").read_bytes()
                 assert (output / package).read_bytes() == payload
@@ -330,7 +330,7 @@ class TestEvidenceConsumer:
                     (failed / "recovery").write_bytes(b"retained")
                     raise OSError("handoff write interrupted")
 
-                with patch.object(cargo_handoff, "replace_many", side_effect=interrupted), pytest.raises(OSError, match="handoff write interrupted"):
+                with attribute(cargo_handoff, "replace_many", interrupted), pytest.raises(OSError, match="handoff write interrupted"):
                     cargo_handoff.prepare_cargo_handoff(config.load(root=checkout), validated, failed, outputs)
                 assert (failed / "recovery").read_bytes() == b"retained"
             steps = yaml.safe_load(template("cargo-ci.yml", owner="example", repository="package"))["jobs"]["release-evidence"]["steps"]
@@ -431,7 +431,7 @@ class TestEvidenceConsumer:
         return provider
 
     def verify(self, provider, **kwargs):
-        with patch("research_repo_tools.release_validation.subprocess.run", provider.execute):
+        with substitute("research_repo_tools.release_validation.subprocess.run", provider.execute):
             return verify_release_evidence(provider.policy, "1.2.3", COMMIT, provider.read, **kwargs)
 
     def test_signed_source_and_exact_approval_handoff(self):
@@ -577,7 +577,7 @@ class TestEvidenceConsumer:
                     self.verify(provider)
 
     def test_signature_verification_failure_is_never_accepted(self):
-        with patch("research_repo_tools.release_validation.subprocess.run", side_effect=subprocess.CalledProcessError(1, ["gh"])):
+        with substitute("research_repo_tools.release_validation.subprocess.run", raises(subprocess.CalledProcessError(1, ["gh"]))):
             with pytest.raises(subprocess.CalledProcessError):
                 verify_attestation(Path("subject"), Path("bundle"), COMMIT, VALIDATION.workflow, "refs/heads/main", 123, 2, repository=VALIDATION.repository)
 
@@ -590,7 +590,7 @@ class TestEvidenceConsumer:
             ({**expected, "steps": [{"accepted": 1}]}, False),
         ):
             result = [{"verificationResult": {"signature": {"certificate": certificate}, "statement": {"predicate": observed}}}]
-            with subtests.test(observed=observed), patch("research_repo_tools.release_validation.gh", return_value=json.dumps(result)):
+            with subtests.test(observed=observed), substitute("research_repo_tools.release_validation.gh", returns(json.dumps(result))):
 
                 def verify():
                     verify_attestation(
@@ -620,7 +620,7 @@ class TestEvidenceConsumer:
                 provider.jobs[2]["id"] = 99
             return result
 
-        with patch("research_repo_tools.release_validation.subprocess.run", execute):
+        with substitute("research_repo_tools.release_validation.subprocess.run", execute):
             with pytest.raises(ValueError, match="changed during"):
                 verify_release_evidence(SOURCE, "1.2.3", COMMIT, provider.read)
 
@@ -667,13 +667,13 @@ class TestEvidenceConsumer:
                     with pytest.raises(ValueError):
                         verify_cargo_archive(path, "sample", "1.2.3", COMMIT)
             path.write_bytes(crate())
-            with patch("research_repo_tools.release_evidence.MAX_CRATE_MEMBERS", 2):
+            with substitute("research_repo_tools.release_evidence.MAX_CRATE_MEMBERS", 2):
                 with pytest.raises(ValueError, match="inventory exceeds"):
                     verify_cargo_archive(path, "sample", "1.2.3", COMMIT)
-            with patch("research_repo_tools.release_evidence.MAX_METADATA_BYTES", 1):
+            with substitute("research_repo_tools.release_evidence.MAX_METADATA_BYTES", 1):
                 with pytest.raises(ValueError, match="metadata exceeds"):
                     verify_cargo_archive(path, "sample", "1.2.3", COMMIT)
-            with patch("research_repo_tools.release_evidence.MAX_CRATE_BYTES", 4096):
+            with substitute("research_repo_tools.release_evidence.MAX_CRATE_BYTES", 4096):
                 with pytest.raises(ValueError, match="expanded size"):
                     verify_cargo_archive(path, "sample", "1.2.3", COMMIT)
 
@@ -780,8 +780,10 @@ class TestEvidenceConsumer:
             return subprocess.CompletedProcess(args, 0, b"" if "status" in args else COMMIT.encode(), b"")
 
         with (
-            patch.dict(os.environ, {"GIT_DIR": "elsewhere", "git_work_tree": "elsewhere", "Git_Index_File": "elsewhere", "CHECKOUT_FIXTURE": "preserved"}),
-            patch("research_repo_tools.release_assets.run_command_bytes", execute),
+            temporary_mapping(
+                os.environ, {"GIT_DIR": "elsewhere", "git_work_tree": "elsewhere", "Git_Index_File": "elsewhere", "CHECKOUT_FIXTURE": "preserved"}
+            ),
+            substitute("research_repo_tools.release_assets.run_command_bytes", execute),
         ):
             require_release_checkout(Path("source"), COMMIT)
         prefix = ["--no-pager", "--no-optional-locks", "--no-replace-objects", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"]
@@ -802,7 +804,7 @@ class TestEvidenceConsumer:
         ]
         for outputs in ((COMMIT, "?? dirty", COMMIT), (COMMIT, "", "b" * 40)):
             responses = [subprocess.CompletedProcess([], 0, value.encode(), b"") for value in (outputs[0], "", "", *outputs[1:])]
-            with patch("research_repo_tools.release_assets.run_command_bytes", side_effect=responses):
+            with substitute("research_repo_tools.release_assets.run_command_bytes", scripted(responses)):
                 with pytest.raises(ValueError, match="observed release checkout"):
                     require_release_checkout(Path("source"), COMMIT)
 
@@ -829,7 +831,7 @@ class TestEvidenceConsumer:
                         output = b""
                     return subprocess.CompletedProcess(args, 0, output, b"")
 
-                with subtests.test(hidden=hidden), patch("subprocess.run", git):
+                with subtests.test(hidden=hidden), substitute("subprocess.run", git):
                     if hidden is None:
                         assert observe(root) == ("v0.2.3", COMMIT)
                     else:
@@ -846,8 +848,8 @@ class TestEvidenceConsumer:
             for path in ("", "bin", str(root / "bin")):
                 with (
                     subtests.test(path=path),
-                    patch.dict(os.environ, {"PATH": path}),
-                    patch("subprocess.run", side_effect=AssertionError("untrusted executable launched")),
+                    temporary_mapping(os.environ, {"PATH": path}),
+                    substitute("subprocess.run", raises(AssertionError("untrusted executable launched"))),
                 ):
                     with pytest.raises(ValueError, match="absolute PATH entry outside the checkout"):
                         require_release_checkout(root, COMMIT)
@@ -908,7 +910,7 @@ class TestEvidenceInterfaces:
         from research_repo_tools import config
         from research_repo_tools.release_backup import accept_native_evidence, evidence_directory, require_tag_evidence
 
-        resources.enter_context(patch("research_repo_tools.release_workflow._released_workflow_policy", return_value=None))
+        resources.enter_context(substitute("research_repo_tools.release_workflow._released_workflow_policy", returns(None)))
         policy = replace(CARGO, signing_job=SOURCE.signing_job)
         tooling = self.checkout / "tooling"
         tooling.mkdir()
@@ -931,10 +933,10 @@ class TestEvidenceInterfaces:
         directory = evidence_directory(self.checkout, "example/package", "v1.2.3", COMMIT)
         tag = "v1.2.3"
         with (
-            patch("research_repo_tools.measurement.resolve_revision", return_value=COMMIT),
-            patch("research_repo_tools.release_interfaces.require_release_checkout") as checkout,
-            patch("research_repo_tools.release_validation.api", side_effect=lambda endpoint, **kwargs: provider.read(endpoint)),
-            patch("research_repo_tools.release_validation.subprocess.run", provider.execute),
+            substitute("research_repo_tools.measurement.resolve_revision", returns(COMMIT)),
+            substitute("research_repo_tools.release_interfaces.require_release_checkout", Recorder()) as checkout,
+            substitute("research_repo_tools.release_validation.api", lambda endpoint, **kwargs: provider.read(endpoint)),
+            substitute("research_repo_tools.release_validation.subprocess.run", provider.execute),
         ):
             interface_policy(tooling, SOURCE).replace(tooling / "release-evidence.toml")
             with pytest.raises(ValueError, match="signed cargo-archive evidence"):
@@ -958,7 +960,7 @@ class TestEvidenceInterfaces:
                     override_policy.mkdir()
                 return provider.read(endpoint)
 
-            with patch("research_repo_tools.release_validation.api", side_effect=replace_policy), pytest.raises(ValueError, match="unsupported-kind"):
+            with substitute("research_repo_tools.release_validation.api", replace_policy), pytest.raises(ValueError, match="unsupported-kind"):
                 accept_native_evidence(settings)
             assert not directory.exists()
             override_policy.rmdir()
@@ -969,7 +971,7 @@ class TestEvidenceInterfaces:
                 directory.mkdir(exist_ok=True)
                 return provider.read(endpoint)
 
-            with patch("research_repo_tools.release_validation.api", side_effect=reserve_destination), pytest.raises(ValueError, match="selection.json"):
+            with substitute("research_repo_tools.release_validation.api", reserve_destination), pytest.raises(ValueError, match="selection.json"):
                 cli.run(accept, settings)
             assert list(directory.iterdir()) == []
             directory.rmdir()
@@ -980,7 +982,7 @@ class TestEvidenceInterfaces:
                 raise FileExistsError("competing evidence directory won the rename")
 
             omitted = shutil.ignore_patterns("acceptance.json")
-            with patch.object(Path, "rename", competing_rename), pytest.raises(ValueError) as conflict:
+            with attribute(Path, "rename", competing_rename), pytest.raises(ValueError) as conflict:
                 cli.run(accept, settings)
             assert "competing evidence directory won the rename" in str(conflict.value)
             assert f"incomplete or invalid accepted release evidence: {directory / 'acceptance.json'}" in str(conflict.value)
@@ -988,7 +990,7 @@ class TestEvidenceInterfaces:
             directory.rename(self.root / "incomplete competing evidence")
 
             omitted = None
-            with patch.object(Path, "rename", competing_rename), contextlib.redirect_stdout(io.StringIO()):
+            with attribute(Path, "rename", competing_rename), contextlib.redirect_stdout(io.StringIO()):
                 assert cli.run(accept, settings) == 0
             enrolled = {path.name: path.read_bytes() for path in directory.iterdir()}
             assert enrolled["42.zip"] == provider.payload
@@ -1004,9 +1006,9 @@ class TestEvidenceInterfaces:
             assert files == {archive.name: archive.read_bytes()}
             assert require_tag_evidence(settings, tag, COMMIT) == COMMIT
             assert not any(command[-1].endswith("/zip") for command in provider.commands)
-            checkout.assert_called_with(self.checkout, COMMIT)
+            assert checkout.calls[-1] == expected_call(self.checkout, COMMIT)
             assert not any("git/ref/tags/" in endpoint for endpoint in provider.requests)
-            with patch.dict(provider.artifact, {"expired": True}), pytest.raises(ValueError, match="expired"):
+            with temporary_mapping(provider.artifact, {"expired": True}), pytest.raises(ValueError, match="expired"):
                 accept_native_evidence(settings)
             provider.run["run_attempt"] = 3
             with pytest.raises(ValueError, match="attempt changed"):
@@ -1136,9 +1138,12 @@ class TestEvidenceInterfaces:
             root=self.checkout,
         )
         args = cli.parser().parse_args(["release", "evidence", "accept", "typo.toml"])
-        with patch("research_repo_tools.release_backup.accept_distribution_evidence") as verify, pytest.raises(ValueError, match="omit the policy path"):
+        with (
+            substitute("research_repo_tools.release_backup.accept_distribution_evidence", Recorder()) as verify,
+            pytest.raises(ValueError, match="omit the policy path"),
+        ):
             cli.run(args, settings)
-        verify.assert_not_called()
+        assert not verify.calls
 
     def test_release_recipe_runs_locked_tooling_outside_checkout_with_real_uv(self):
         # Probe the real Just and uv boundary with offline wheels; the
@@ -1220,12 +1225,12 @@ class TestEvidenceInterfaces:
                 provider.run.update(status="completed" if polls == 3 else "in_progress", conclusion="success" if polls == 3 else None)
             return provider.read(endpoint)
 
-        before = {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
+        before = snapshot(self.root)
         output = io.StringIO()
         with (
-            patch("research_repo_tools.release_interfaces.api", side_effect=read),
-            patch("research_repo_tools.dependency_provenance.check_release_dependencies", side_effect=AssertionError("waiting must not run setup")),
-            patch("subprocess.run", side_effect=AssertionError("waiting must not execute commands beyond the supplied read transport")),
+            substitute("research_repo_tools.release_interfaces.api", read),
+            substitute("research_repo_tools.dependency_provenance.check_release_dependencies", raises(AssertionError("waiting must not run setup"))),
+            substitute("subprocess.run", raises(AssertionError("waiting must not execute commands beyond the supplied read transport"))),
             contextlib.redirect_stdout(output),
             contextlib.redirect_stderr(io.StringIO()) as errors,
         ):
@@ -1239,7 +1244,7 @@ class TestEvidenceInterfaces:
         assert "Waiting for exact main validation" in errors.getvalue()
         assert "Waiting" not in output.getvalue()
         assert all(endpoint.startswith("actions/workflows/") for endpoint in provider.requests)
-        assert {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()} == before
+        assert snapshot(self.root) == before
         assert provider.commands == []
 
     def test_cli_wait_rejects_failed_wrong_context_pending_and_changed_policy(self, subtests):
@@ -1287,9 +1292,9 @@ class TestEvidenceInterfaces:
                     return result
 
                 with (
-                    patch("research_repo_tools.release_interfaces.api", side_effect=read),
-                    patch("research_repo_tools.dependency_provenance.check_release_dependencies", side_effect=AssertionError("waiting must not run setup")),
-                    patch("subprocess.run", side_effect=AssertionError("waiting must not execute commands beyond the supplied read transport")),
+                    substitute("research_repo_tools.release_interfaces.api", read),
+                    substitute("research_repo_tools.dependency_provenance.check_release_dependencies", raises(AssertionError("waiting must not run setup"))),
+                    substitute("subprocess.run", raises(AssertionError("waiting must not execute commands beyond the supplied read transport"))),
                     contextlib.redirect_stdout(io.StringIO()) as output,
                     contextlib.redirect_stderr(io.StringIO()) as errors,
                 ):
@@ -1322,15 +1327,15 @@ class TestEvidenceInterfaces:
         provider = Provider(SOURCE)
         provider.retain(create_evidence_manifest(SOURCE, "1.2.3", COMMIT, 123, 2, provider.read))
         with (
-            patch("research_repo_tools.release_interfaces.api", side_effect=lambda endpoint, **kwargs: provider.read(endpoint)),
-            patch("research_repo_tools.dependency_provenance.check_release_dependencies", wraps=check_release_dependencies) as dependencies,
-            patch("research_repo_tools.release_interfaces.require_release_checkout") as observe,
-            patch("research_repo_tools.release_validation.subprocess.run", provider.execute),
+            substitute("research_repo_tools.release_interfaces.api", lambda endpoint, **kwargs: provider.read(endpoint)),
+            substitute("research_repo_tools.dependency_provenance.check_release_dependencies", Recorder(check_release_dependencies)) as dependencies,
+            substitute("research_repo_tools.release_interfaces.require_release_checkout", Recorder()) as observe,
+            substitute("research_repo_tools.release_validation.subprocess.run", provider.execute),
             contextlib.redirect_stdout(io.StringIO()),
         ):
             assert cli.main(["--root", str(self.root), *self.args]) == 0
-            assert observe.call_count >= 3
-            dependencies.assert_called_once()
+            assert len(observe.calls) >= 3
+            assert len(dependencies.calls) == 1
             original = self.output.read_bytes()
             command = self.command_file.read_bytes()
             identity_line = next(line for line in command.splitlines() if line.startswith(b"identity="))
@@ -1340,7 +1345,7 @@ class TestEvidenceInterfaces:
             args[args.index("--output") + 1] = str(self.root / "revalidated.json")
             with contextlib.redirect_stderr(io.StringIO()):
                 assert cli.main(["--root", str(self.root), *args]) == 1
-            assert dependencies.call_count == 2
+            assert len(dependencies.calls) == 2
             assert not (self.root / "revalidated.json").exists()
             assert self.output.read_bytes() == original
             assert self.command_file.read_bytes() == command
@@ -1353,9 +1358,9 @@ class TestEvidenceInterfaces:
             provider.requests.clear()
             with (
                 subtests.test(presentation=presentation),
-                patch("research_repo_tools.release_interfaces.api", side_effect=lambda endpoint, **kwargs: provider.read(endpoint)),
-                patch("research_repo_tools.release_interfaces.require_release_checkout"),
-                patch("research_repo_tools.release_validation.subprocess.run", provider.execute),
+                substitute("research_repo_tools.release_interfaces.api", lambda endpoint, **kwargs: provider.read(endpoint)),
+                substitute("research_repo_tools.release_interfaces.require_release_checkout", returns(None)),
+                substitute("research_repo_tools.release_validation.subprocess.run", provider.execute),
                 contextlib.redirect_stdout(io.StringIO()) as output,
                 contextlib.redirect_stderr(io.StringIO()) as diagnostic,
             ):
@@ -1372,11 +1377,11 @@ class TestEvidenceInterfaces:
         provider = Provider(SOURCE)
         provider.retain(create_evidence_manifest(SOURCE, "1.2.3", COMMIT, 123, 2, provider.read))
         with (
-            patch("research_repo_tools.release_interfaces.api", side_effect=lambda endpoint, **kwargs: provider.read(endpoint)),
-            patch("research_repo_tools.release_interfaces.require_release_checkout"),
+            substitute("research_repo_tools.release_interfaces.api", lambda endpoint, **kwargs: provider.read(endpoint)),
+            substitute("research_repo_tools.release_interfaces.require_release_checkout", returns(None)),
             # This transport accepts only inert artifact/signature operations;
             # any build, test, acquisition or unexpected process is a failure.
-            patch("research_repo_tools.release_validation.subprocess.run", provider.execute),
+            substitute("research_repo_tools.release_validation.subprocess.run", provider.execute),
         ):
             records = []
             commands = []
@@ -1420,7 +1425,7 @@ class TestEvidenceInterfaces:
 
         provider = Provider(SOURCE)
         provider.retain(create_evidence_manifest(SOURCE, "1.2.3", COMMIT, 123, 2, provider.read))
-        prior = {path.relative_to(self.root): path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
+        prior = snapshot(self.root)
         attempted = []
 
         def fail_command(source, destination):
@@ -1432,12 +1437,12 @@ class TestEvidenceInterfaces:
             _replace_path(source, destination)
 
         with (
-            patch("research_repo_tools.release_interfaces.api", side_effect=lambda endpoint, **kwargs: provider.read(endpoint)),
-            patch("research_repo_tools.release_interfaces.require_release_checkout"),
-            patch("research_repo_tools.release_validation.subprocess.run", provider.execute),
+            substitute("research_repo_tools.release_interfaces.api", lambda endpoint, **kwargs: provider.read(endpoint)),
+            substitute("research_repo_tools.release_interfaces.require_release_checkout", returns(None)),
+            substitute("research_repo_tools.release_validation.subprocess.run", provider.execute),
         ):
             with (
-                patch("research_repo_tools.files._replace_path", side_effect=fail_command),
+                substitute("research_repo_tools.files._replace_path", fail_command),
                 contextlib.redirect_stdout(io.StringIO()) as output,
                 contextlib.redirect_stderr(io.StringIO()) as diagnostic,
             ):
@@ -1445,7 +1450,7 @@ class TestEvidenceInterfaces:
             assert attempted == [self.output, self.command_file]
             assert output.getvalue() == ""
             assert "Actions output replacement denied" in diagnostic.getvalue()
-            assert {path.relative_to(self.root): path.read_bytes() for path in self.root.rglob("*") if path.is_file()} == prior
+            assert snapshot(self.root) == prior
             with contextlib.redirect_stdout(io.StringIO()) as output, contextlib.redirect_stderr(io.StringIO()) as diagnostic:
                 assert cli.main(["--root", str(self.root), *self.args, "--format", "summary"]) == 0
             assert "Release evidence verified" in output.getvalue()
@@ -1453,7 +1458,7 @@ class TestEvidenceInterfaces:
             selected = self.output.read_bytes()
             assert json.loads(selected)["run"]["run_attempt"] == 2
             command = self.command_file.read_bytes()
-            assert command.startswith(prior[self.command_file.relative_to(self.root)])
+            assert command.startswith(prior[self.command_file.relative_to(self.root).as_posix()])
             identity_lines = [line.split(b"=", 1)[1] for line in command.splitlines() if line.startswith(b"identity=")]
             assert [json.loads(line) for line in identity_lines] == [json.loads(selected)]
 
@@ -1463,7 +1468,7 @@ class TestEvidenceInterfaces:
             archive = Path(temporary) / "sample.crate"
             archive.write_bytes(crate())
             provider.retain(create_evidence_manifest(CARGO, "1.2.3", COMMIT, 123, 2, provider.read, archive=archive, tools=TOOLS), archive.read_bytes())
-            with patch("research_repo_tools.release_validation.subprocess.run", provider.execute):
+            with substitute("research_repo_tools.release_validation.subprocess.run", provider.execute):
                 selected = verify_release_evidence(CARGO, "1.2.3", COMMIT, provider.read)
             summary = render_release_summary(json.loads(selected))
             assert "Package evidence: passed (cargo-archive)" in summary
@@ -1486,10 +1491,10 @@ class TestEvidenceInterfaces:
             "GITHUB_RUN_ATTEMPT": "2",
         }
         with (
-            patch("research_repo_tools.release_interfaces.api", side_effect=lambda endpoint, **kwargs: provider.read(endpoint)),
-            patch("research_repo_tools.release_interfaces.require_release_checkout"),
-            patch("research_repo_tools.release_validation.subprocess.run", provider.execute),
-            patch.dict(os.environ, environment),
+            substitute("research_repo_tools.release_interfaces.api", lambda endpoint, **kwargs: provider.read(endpoint)),
+            substitute("research_repo_tools.release_interfaces.require_release_checkout", returns(None)),
+            substitute("research_repo_tools.release_validation.subprocess.run", provider.execute),
+            temporary_mapping(os.environ, environment),
         ):
             for operation in ("create", "verify"):
                 args = [*self.args, "--format", "json"]
@@ -1562,9 +1567,9 @@ class TestEvidenceInterfaces:
                         io.BytesIO() as errors,
                         io.TextIOWrapper(output, encoding="cp1252", errors="strict", newline="\r\n") as stdout,
                         io.TextIOWrapper(errors, encoding="cp1252", errors="strict", newline="\r\n") as stderr,
-                        patch("sys.stdout", stdout),
-                        patch("sys.stderr", stderr),
-                        patch("sys.argv", ["release_assets.py", "evidence", "--format", "json" if presentation == "json" else "summary"]),
+                        substitute("sys.stdout", stdout),
+                        substitute("sys.stderr", stderr),
+                        substitute("sys.argv", ["release_assets.py", "evidence", "--format", "json" if presentation == "json" else "summary"]),
                     ):
                         inspections = []
 
@@ -1574,7 +1579,7 @@ class TestEvidenceInterfaces:
                                 raise OSError(13, "access denied", "測定.json")
                             return result
 
-                        with patch.dict(entry.__globals__, {"inspect_evidence": inspect}):
+                        with temporary_mapping(entry.__globals__, {"inspect_evidence": inspect}):
                             assert entry() == (1 if presentation == "failure" else 0)
                         stdout.flush()
                         stderr.flush()
@@ -1630,21 +1635,34 @@ class TestEvidenceInterfaces:
             "GITHUB_RUN_ATTEMPT": "2",
         }
         with (
-            patch("research_repo_tools.release_interfaces.api", side_effect=lambda endpoint, **kwargs: provider.read(endpoint)),
-            patch("research_repo_tools.release_interfaces.require_release_checkout"),
+            substitute("research_repo_tools.release_interfaces.api", lambda endpoint, **kwargs: provider.read(endpoint)),
+            substitute("research_repo_tools.release_interfaces.require_release_checkout", returns(None)),
             contextlib.redirect_stdout(io.StringIO()),
             contextlib.redirect_stderr(io.StringIO()),
         ):
-            with patch.dict(os.environ, {**environment, "GITHUB_EVENT_NAME": "pull_request"}):
+            with temporary_mapping(os.environ, {**environment, "GITHUB_EVENT_NAME": "pull_request"}):
                 assert cli.main(["--root", str(self.root), *args]) == 1
             assert not self.output.exists()
-            with patch.dict(os.environ, environment):
+            with temporary_mapping(os.environ, environment):
                 assert cli.main(["--root", str(self.root), *args]) == 0
             assert self.output.read_bytes() == create_evidence_manifest(SOURCE, "1.2.3", COMMIT, 123, 2, provider.read)
             (self.checkout / "Cargo.toml").write_bytes(b'[package]\nname="wrong"\nversion="1.2.3"\n')
             with contextlib.redirect_stderr(io.StringIO()) as diagnostics:
                 assert cli.main(["--root", str(self.root), *self.args]) == 1
             assert "observed checkout package/version differs from release assertions" in diagnostics.getvalue()
+
+    def test_cli_reports_only_expected_members_of_mixed_verifier_failure(self, capsys):
+        bug = AssertionError("broken verifier")
+        failure = ExceptionGroup("verification", [ValueError("unsupported config ghp_test_secret"), bug])
+        with substitute("research_repo_tools.release_interfaces.run_evidence", raises(failure)), pytest.raises(ExceptionGroup) as caught:
+            cli.main(["--root", str(self.root), *self.args, "--format", "summary"])
+        assert caught.value.exceptions == (bug,)
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert captured.err.count("unsupported config <redacted-token>") == 1
+        assert "Release evidence was not accepted" in captured.err
+        assert "ghp_test_secret" not in captured.err and "broken verifier" not in captured.err
+        assert not self.output.exists()
 
     def test_cli_preserves_nested_recovery_diagnostics_and_redacts_secrets(self):
         failure = ExceptionGroup(
@@ -1655,7 +1673,7 @@ class TestEvidenceInterfaces:
             ],
         )
         with (
-            patch("research_repo_tools.release_interfaces.run_evidence", side_effect=failure),
+            substitute("research_repo_tools.release_interfaces.run_evidence", raises(failure)),
             contextlib.redirect_stderr(io.StringIO()) as diagnostics,
         ):
             assert cli.main(["--root", str(self.root), *self.args]) == 1
@@ -1679,7 +1697,7 @@ class TestEvidenceInterfaces:
             _replace_path(source, destination)
 
         archive = self.root / "retained.crate"
-        with patch("research_repo_tools.files._replace_path", side_effect=fail_command), pytest.raises(OSError):
+        with substitute("research_repo_tools.files._replace_path", fail_command), pytest.raises(OSError):
             write_release_outputs(self.output, b"original", github_output=self.command_file, values={"identity": "value"}, additional={archive: b"verified"})
         assert not archive.exists()
         assert self.output.read_bytes() == b"original"
@@ -1691,7 +1709,7 @@ class TestEvidenceInterfaces:
                 raise PermissionError("unwritable command file")
             return opening(path, mode, *args, **kwargs)
 
-        with patch.object(Path, "open", unwritable), pytest.raises(PermissionError):
+        with attribute(Path, "open", unwritable), pytest.raises(PermissionError):
             write_release_outputs(self.output, b"original", github_output=self.command_file, values={"identity": "value"})
         with pytest.raises(ValueError, match="different evidence"):
             write_release_outputs(self.output, b"changed")
@@ -1787,7 +1805,7 @@ class TestPythonDistributionEvidence:
         policy = replace(PYTHON, distributions=replace(PYTHON.distributions, index_url=None))
         provider = self.provider(policy)
         selected = self.verify(provider, distributions=self.dist)
-        with patch("research_repo_tools.release_validation.subprocess.run", provider.execute):
+        with substitute("research_repo_tools.release_validation.subprocess.run", provider.execute):
             approved = approve_python_publication(
                 policy, "1.2.3", COMMIT, provider.read, selection=selected, authority=authority, distributions=self.dist, approve=True
             )
@@ -1801,7 +1819,7 @@ class TestPythonDistributionEvidence:
                 (self.dist / "unexpected.whl").write_bytes(b"changed while checking registry")
 
             with (
-                patch("research_repo_tools.python_publication.verify_published_distributions", side_effect=changed_registry),
+                substitute("research_repo_tools.python_publication.verify_published_distributions", changed_registry),
                 pytest.raises(ValueError, match="exactly these distributions"),
             ):
                 verify_python_publication(
@@ -1835,7 +1853,7 @@ class TestPythonDistributionEvidence:
                     with subtests.test(candidate=candidate), contextlib.redirect_stdout(io.StringIO()) as status:
                         _present_evidence(payload, "status", candidate=candidate)
                     assert "destination undecided" in status.getvalue()
-                with patch("research_repo_tools.release_validation.subprocess.run", provider.execute):
+                with substitute("research_repo_tools.release_validation.subprocess.run", provider.execute):
                     with pytest.raises(ValueError, match="explicit approval"):
                         approve_python_publication(policy, "1.2.3", COMMIT, provider.read, selection=selected, authority=authority, distributions=self.dist)
                     approved = approve_python_publication(
@@ -1896,9 +1914,9 @@ class TestPythonDistributionEvidence:
             str(selection),
         ]
         with (
-            patch("research_repo_tools.release_interfaces.api", side_effect=lambda endpoint, **kwargs: provider.read(endpoint)),
-            patch("research_repo_tools.release_validation.subprocess.run", provider.execute),
-            patch("research_repo_tools.python_publication.verify_published_distributions", return_value=self.hashes) as registry_check,
+            substitute("research_repo_tools.release_interfaces.api", lambda endpoint, **kwargs: provider.read(endpoint)),
+            substitute("research_repo_tools.release_validation.subprocess.run", provider.execute),
+            substitute("research_repo_tools.python_publication.verify_published_distributions", Recorder(returns(self.hashes))) as registry_check,
             contextlib.redirect_stdout(io.StringIO()),
         ):
             assert cli.main(["--root", str(self.root), "release", "evidence", "approve-python", *common, "--approve", "--output", str(approved)]) == 0
@@ -1908,13 +1926,13 @@ class TestPythonDistributionEvidence:
                 )
                 == 0
             )
-            registry_check.assert_not_called()
+            assert not registry_check.calls
             assert approved.read_bytes() == verified.read_bytes()
             assert (
                 cli.main(["--root", str(self.root), "release", "evidence", "published-python", *common, "--approval", str(approved), "--output", str(verified)])
                 == 0
             )
-            registry_check.assert_called_once_with(policy.package, "1.2.3", self.hashes, index_url="https://test.pypi.org")
+            assert registry_check.calls == [expected_call(policy.package, "1.2.3", self.hashes, index_url="https://test.pypi.org")]
             original = approved.read_bytes()
             authority.write_bytes(authority.read_bytes().replace(b"test.pypi.org", b"pypi.org"))
             with contextlib.redirect_stderr(io.StringIO()) as errors:
@@ -1944,8 +1962,16 @@ class TestPythonDistributionEvidence:
         temporary = tempfile.TemporaryDirectory(prefix="python evidence café ")
         resources.callback(temporary.cleanup)
         self.now = datetime(2026, 1, 15, 12, tzinfo=UTC)
-        self.clock = resources.enter_context(patch("research_repo_tools.release_evidence.datetime", wraps=datetime))
-        self.clock.now.return_value = self.now
+        self.current_time = self.now
+        case = self
+
+        class Clock(datetime):
+            @classmethod
+            @override
+            def now(cls, tz=None):
+                return case.current_time.astimezone(tz)
+
+        resources.enter_context(substitute("research_repo_tools.release_evidence.datetime", Clock))
         self.root = Path(temporary.name)
         self.dist = self.root / "dist"
         self.dist.mkdir()
@@ -1969,14 +1995,14 @@ class TestPythonDistributionEvidence:
         return provider
 
     def verify(self, provider, **kwargs):
-        with patch("research_repo_tools.release_validation.subprocess.run", provider.execute):
+        with substitute("research_repo_tools.release_validation.subprocess.run", provider.execute):
             return verify_release_evidence(provider.policy, "1.2.3", COMMIT, provider.read, **kwargs)
 
     def test_pre_tag_python_backup_yields_exact_files_for_canonical_project_name(self, resources, subtests):
         from research_repo_tools import config
         from research_repo_tools.release_backup import accept_native_evidence
 
-        resources.enter_context(patch("research_repo_tools.release_workflow._released_workflow_policy", return_value=None))
+        resources.enter_context(substitute("research_repo_tools.release_workflow._released_workflow_policy", returns(None)))
         checkout = self.root.resolve() / "checkout"
         tooling = checkout / "tooling"
         tooling.mkdir(parents=True)
@@ -2000,10 +2026,10 @@ class TestPythonDistributionEvidence:
             root=checkout,
         )
         with (
-            patch("research_repo_tools.measurement.resolve_revision", return_value=COMMIT),
-            patch("research_repo_tools.release_interfaces.require_release_checkout"),
-            patch("research_repo_tools.release_validation.api", side_effect=lambda endpoint, **kwargs: provider.read(endpoint)),
-            patch("research_repo_tools.release_validation.subprocess.run", provider.execute),
+            substitute("research_repo_tools.measurement.resolve_revision", returns(COMMIT)),
+            substitute("research_repo_tools.release_interfaces.require_release_checkout", returns(None)),
+            substitute("research_repo_tools.release_validation.api", lambda endpoint, **kwargs: provider.read(endpoint)),
+            substitute("research_repo_tools.release_validation.subprocess.run", provider.execute),
         ):
             for destination in (None, "https://test.pypi.org"):
                 other = replace(policy, distributions=replace(PYTHON.distributions, index_url=destination))
@@ -2066,7 +2092,7 @@ class TestPythonDistributionEvidence:
         def exists_in_archive(path, *, follow_symlinks=True):
             return path not in outer_markers and exists(path, follow_symlinks=follow_symlinks)
 
-        resources.enter_context(patch.object(Path, "exists", exists_in_archive))
+        resources.enter_context(attribute(Path, "exists", exists_in_archive))
         assert read_package_info(member, kind="cargo") == PackageInfo("app", "1.2.3")
         with pytest.raises(ValueError, match="repository-contained"):
             read_package_info(member, kind="cargo", checkout=member.parent)
@@ -2091,7 +2117,7 @@ class TestPythonDistributionEvidence:
                 assert manifest.is_dir()
             with (
                 subtests.test(kind=kind),
-                patch.object(Path, "open", side_effect=AssertionError("nonregular manifest reached the parser")),
+                attribute(Path, "open", raises(AssertionError("nonregular manifest reached the parser"))),
                 pytest.raises(ValueError, match="regular file"),
             ):
                 read_package_info(package, kind=kind, checkout=self.root)
@@ -2195,7 +2221,7 @@ class TestPythonDistributionEvidence:
         with pytest.raises(ValueError, match="artifact size exceeds"):
             release_validation.artifact_identity(provider.artifact, provider.run, provider.artifact["name"])
         with (
-            patch("research_repo_tools.release_validation.subprocess.run", side_effect=AssertionError("oversized default artifact was downloaded")),
+            substitute("research_repo_tools.release_validation.subprocess.run", raises(AssertionError("oversized default artifact was downloaded"))),
             pytest.raises(ValueError, match="artifact size exceeds"),
         ):
             release_validation.download_artifact(policy.validation.repository, provider.artifact, self.root / "oversized", tuple(provider.files))
@@ -2355,7 +2381,7 @@ class TestPythonDistributionEvidence:
         assert json.loads(selection)["freshness"]["run_created_at"] == cutoff.isoformat()
         assert _verified_upload_deadline(json.loads(selection)) == (self.now - datetime(1970, 1, 1, tzinfo=UTC)) // timedelta(microseconds=1)
         provider.commands.clear()
-        self.clock.now.return_value = self.now + timedelta(microseconds=1)
+        self.current_time = self.now + timedelta(microseconds=1)
         with pytest.raises(ValueError, match="stale, expired or has inconsistent timestamps"):
             self.verify(provider, expected=selection)
         assert provider.commands == []
@@ -2537,7 +2563,7 @@ class TestPythonDistributionEvidence:
                 payload = (self.files if downloads is None else downloads)[url.rsplit("/", 1)[1]]
             return Response(payload, url)
 
-        return patch("research_repo_tools._registry_requests._OPENER.open", open_url)
+        return substitute("research_repo_tools._registry_requests._OPENER.open", open_url)
 
     def test_published_bytes_are_distinct_from_version_presence(self, subtests):
         for version in ("1.2.3", "1.2.3.0"):
@@ -2576,8 +2602,8 @@ class TestPythonDistributionEvidence:
         body = io.BytesIO(b"registry temporarily unavailable")
         error = urllib.error.HTTPError("https://files.example.org/package.whl", 503, "unavailable", Message(), body)
         with (
-            patch("research_repo_tools.registry._json", return_value=self.registry()),
-            patch("research_repo_tools._registry_requests._OPENER.open", side_effect=error),
+            substitute("research_repo_tools.registry._json", returns(self.registry())),
+            substitute("research_repo_tools._registry_requests._OPENER.open", raises(error)),
             pytest.raises(ValueError, match="download failed") as caught,
         ):
             verify_published_distributions(PYTHON.package, "1.2.3", self.hashes, index_url="https://test.pypi.org")
@@ -2593,9 +2619,9 @@ class TestPythonDistributionEvidence:
             assert remaining() > 0
             return payloads[url]
 
-        with patch("research_repo_tools._registry_requests._request", side_effect=request) as read:
+        with substitute("research_repo_tools._registry_requests._request", Recorder(request)) as read:
             assert verify_published_distributions(PYTHON.package, "1.2.3", self.hashes, index_url="https://PYPI.ORG:443") == self.hashes
-        assert [call.args[0] for call in read.call_args_list] == list(payloads)
+        assert [call.args[0] for call in read.calls] == list(payloads)
 
     def test_registry_redirects_never_request_the_target_or_read_its_body(self, subtests):
         class RedirectResponse(urllib.response.addinfourl):
@@ -2616,20 +2642,20 @@ class TestPythonDistributionEvidence:
                             return RedirectResponse(body, headers, request.full_url, code)
 
                         with (
-                            patch.object(urllib.request.HTTPSHandler, "https_open", transport),
-                            patch.object(urllib.request.HTTPHandler, "http_open", transport),
-                            patch.object(body, "read", wraps=body.read) as read,
-                            patch.object(body, "read1", wraps=body.read1) as read_chunk,
+                            attribute(urllib.request.HTTPSHandler, "https_open", transport),
+                            attribute(urllib.request.HTTPHandler, "http_open", transport),
+                            attribute(body, "read", Recorder(body.read)) as read,
+                            attribute(body, "read1", Recorder(body.read1)) as read_chunk,
                         ):
                             with pytest.raises(ValueError, match="download failed|registry lookup failed with HTTP"):
                                 if operation == "download":
-                                    with patch("research_repo_tools.registry._json", return_value=self.registry("files.pythonhosted.org")):
+                                    with substitute("research_repo_tools.registry._json", returns(self.registry("files.pythonhosted.org"))):
                                         verify_published_distributions(PYTHON.package, "1.2.3", self.hashes)
                                 else:
                                     lookup_version(operation, "example-app", "1.2.3")
                             assert len(requests) == 1
-                            read.assert_not_called()
-                            read_chunk.assert_not_called()
+                            assert not read.calls
+                            assert not read_chunk.calls
                             assert body.closed
 
     def test_installed_cli_create_verify_approval_and_published_in_mixed_workspace(self):
@@ -2650,10 +2676,10 @@ class TestPythonDistributionEvidence:
             "GITHUB_RUN_ATTEMPT": "2",
         }
         with (
-            patch("research_repo_tools.release_interfaces.api", side_effect=lambda endpoint, **kwargs: provider.read(endpoint)),
-            patch("research_repo_tools.release_interfaces.require_release_checkout") as observed,
-            patch("research_repo_tools.release_validation.subprocess.run", provider.execute),
-            patch.dict(os.environ, environment),
+            substitute("research_repo_tools.release_interfaces.api", lambda endpoint, **kwargs: provider.read(endpoint)),
+            substitute("research_repo_tools.release_interfaces.require_release_checkout", Recorder()) as observed,
+            substitute("research_repo_tools.release_validation.subprocess.run", provider.execute),
+            temporary_mapping(os.environ, environment),
             contextlib.redirect_stdout(io.StringIO()),
         ):
 
@@ -2667,7 +2693,7 @@ class TestPythonDistributionEvidence:
             assert (self.root / "approved.json").read_bytes() == (self.root / "selection.json").read_bytes()
             with self.registry_transport(self.registry()):
                 assert invoke("published", "published.json", "--expected", "approved.json") == 0
-            observed.assert_called_with(checkout.resolve(), COMMIT)
+            assert observed.calls[-1] == expected_call(checkout.resolve(), COMMIT)
             provider.run["run_attempt"] = 3
             with contextlib.redirect_stderr(io.StringIO()) as diagnostics:
                 assert invoke("verify", "rejected.json", "--expected", "selection.json") == 1
@@ -2685,7 +2711,7 @@ class TestReleaseCheckoutConsumer:
         self.root = Path(temporary.name).resolve()
         env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
         env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
-        resources.enter_context(patch.dict(os.environ, env, clear=True))
+        resources.enter_context(temporary_mapping(os.environ, env, clear=True))
         self.git("init", "--template=")
         self.path = self.root / "tracked café.txt"
         self.path.write_bytes(b"original\n")
@@ -2768,7 +2794,7 @@ class TestReleaseCheckoutConsumer:
             for directory in (self.root, child):
                 (directory / "git-hijacked").unlink(missing_ok=True)
             assert self.git("status", "--porcelain", "--ignore-submodules=none").stdout == b""
-            with subtests.test(prefix=prefix), patch.dict(os.environ, {"PATH": prefix + os.pathsep + original_path}):
+            with subtests.test(prefix=prefix), temporary_mapping(os.environ, {"PATH": prefix + os.pathsep + original_path}):
                 self.observe()
                 assert standalone(self.root) == ("v0.2.5", self.commit)
                 assert not (self.root / "git-hijacked").exists()
@@ -2792,7 +2818,7 @@ class TestReleaseCheckoutConsumer:
             assert alternate_commit != self.commit
             assert self.git("status", "--porcelain", cwd=alternate).stdout == b""
             overrides = {"GIT_DIR": str(alternate / ".git"), "GIT_WORK_TREE": str(alternate), "GIT_INDEX_FILE": str(alternate / ".git/index")}
-            with patch.dict(os.environ, overrides):
+            with temporary_mapping(os.environ, overrides):
                 # Prove the inherited environment would select the other repository.
                 assert self.git("rev-parse", "HEAD").stdout.decode("ascii").strip() == alternate_commit
                 self.observe()
@@ -2871,12 +2897,12 @@ class TestAuthenticatedDraftWorkflow:
         assert self.draft.provider.posts[0]["name"] == "v1.2.3"
         assert self.draft.provider.posts[0]["body"] == json.loads(self.draft.payload)["notes"]
         before = {p.name: p.read_bytes() for p in self.draft.state.iterdir()}
-        with patch.dict(os.environ, {"GITHUB_RUN_ID": "999"}):
+        with temporary_mapping(os.environ, {"GITHUB_RUN_ID": "999"}):
             assert self.draft.prepare(executing_run_id=999) == target
         assert {p.name: p.read_bytes() for p in self.draft.state.iterdir()} == before
         assert len(self.draft.provider.posts) == 1
         self.draft.provider.release = None
-        with patch.dict(os.environ, {"GITHUB_RUN_ID": "999"}), pytest.raises(ValueError):
+        with temporary_mapping(os.environ, {"GITHUB_RUN_ID": "999"}), pytest.raises(ValueError):
             self.draft.prepare(executing_run_id=999)
         assert len(self.draft.provider.posts) == 1
 
@@ -2991,8 +3017,8 @@ steps=["Prepare draft","Retain journal"]
         self.configure_stage_controller(registry="crates-io")
         draft.settings = config.load(draft.checkout / "pyproject.toml", root=draft.checkout)
         with (
-            patch("research_repo_tools.measurement.resolve_revision", return_value=COMMIT),
-            patch("research_repo_tools.release_workflow._released_workflow_policy", return_value=None),
+            substitute("research_repo_tools.measurement.resolve_revision", returns(COMMIT)),
+            substitute("research_repo_tools.release_workflow._released_workflow_policy", returns(None)),
         ):
             evidence, selection = accept_native_evidence(draft.settings)
         draft.payload = plan_release_draft(draft.settings, draft.configuration, draft.source, event="push")
@@ -3043,7 +3069,7 @@ steps=["Prepare draft","Retain journal"]
         assert self.draft.provider.release == original
         assert self.draft.provider.posts == []
         assert json.loads((self.draft.state / "draft-receipt.json").read_bytes())["state"] == "captured"
-        with patch.dict(os.environ, {"GITHUB_RUN_ID": "999"}):
+        with temporary_mapping(os.environ, {"GITHUB_RUN_ID": "999"}):
             assert self.draft.prepare(executing_run_id=999) == target
         assert self.draft.provider.posts == []
 
@@ -3057,9 +3083,9 @@ steps=["Prepare draft","Retain journal"]
             self.draft.provider.listing = None
 
         self.draft.provider.on_create = temporarily_hidden
-        with patch("research_repo_tools.release_drafts.time.sleep", side_effect=visible) as wait:
+        with substitute("research_repo_tools.release_drafts.time.sleep", Recorder(visible)) as wait:
             assert self.draft.prepare().release_id == 91
-        wait.assert_called_once_with(1)
+        assert wait.calls == [expected_call(1)]
         assert len(self.draft.provider.posts) == 1
         assert ["api", "repos/example/package/releases/91"] in self.draft.provider.calls
         assert (self.draft.state / "handoff.json").read_bytes() == self.draft.payload
@@ -3067,11 +3093,11 @@ steps=["Prepare draft","Retain journal"]
 
     def test_tag_writer_fails_closed_when_captured_draft_cannot_be_confirmed(self, subtests):
         self.draft.provider.on_create = lambda: setattr(self.draft.provider, "listing", [[]])
-        with patch("research_repo_tools.release_drafts.time.sleep") as wait:
+        with substitute("research_repo_tools.release_drafts.time.sleep", Recorder()) as wait:
             with pytest.raises(DraftPreparationUnknownError) as failed:
                 self.draft.prepare()
             assert "draft disappeared" in str(failed.value.__cause__)
-            assert [call.args for call in wait.call_args_list] == [(1,), (2,)]
+            assert [call.args for call in wait.calls] == [(1,), (2,)]
             receipt_path = self.draft.state / "draft-receipt.json"
             before = receipt_path.read_bytes()
             assert json.loads(before)["release_id"] == 91
@@ -3085,7 +3111,7 @@ steps=["Prepare draft","Retain journal"]
                     assert len(self.draft.provider.posts) == 1
 
     def test_missing_journal_new_run_and_ambiguous_creation_never_create_replacement(self):
-        with patch.dict(os.environ, {"GITHUB_RUN_ID": "999"}), pytest.raises(ValueError, match="original handoff and journal"):
+        with temporary_mapping(os.environ, {"GITHUB_RUN_ID": "999"}), pytest.raises(ValueError, match="original handoff and journal"):
             self.draft.prepare(executing_run_id=999)
         assert not self.draft.state.exists()
 
@@ -3097,9 +3123,9 @@ steps=["Prepare draft","Retain journal"]
             self.draft.prepare()
         assert json.loads((self.draft.state / "draft-receipt.json").read_bytes())["state"] == "pending"
         self.draft.provider.on_create = lambda: None
-        with patch.dict(os.environ, {"GITHUB_RUN_ID": "999"}), pytest.raises(DraftPreparationUnknownError):
+        with temporary_mapping(os.environ, {"GITHUB_RUN_ID": "999"}), pytest.raises(DraftPreparationUnknownError):
             self.draft.prepare(executing_run_id=999)
-        with patch.dict(os.environ, {"GITHUB_RUN_ID": "999"}):
+        with temporary_mapping(os.environ, {"GITHUB_RUN_ID": "999"}):
             assert self.draft.prepare(executing_run_id=999, recover_release_id=91).release_id == 91
         (self.draft.state / "draft-receipt.json").unlink()
         with pytest.raises(ValueError, match="journal is missing"):
@@ -3107,7 +3133,7 @@ steps=["Prepare draft","Retain journal"]
         assert len(self.draft.provider.posts) == 1
 
     def test_execution_arguments_cannot_impersonate_original_run_without_journal(self):
-        with patch.dict(os.environ, {"GITHUB_RUN_ID": "999"}), pytest.raises(ValueError, match="executing run.*differs"):
+        with temporary_mapping(os.environ, {"GITHUB_RUN_ID": "999"}), pytest.raises(ValueError, match="executing run.*differs"):
             self.draft.prepare()
         assert self.draft.provider.posts == []
         assert not self.draft.state.exists()
@@ -3130,7 +3156,7 @@ steps=["Prepare draft","Retain journal"]
                 original = copy.deepcopy(self.draft.provider.recovery_run)
                 self.draft.provider.recovery_run.update(changes)
                 try:
-                    with patch.dict(os.environ, {"GITHUB_RUN_ID": "999", **environment}), pytest.raises(ValueError):
+                    with temporary_mapping(os.environ, {"GITHUB_RUN_ID": "999", **environment}), pytest.raises(ValueError):
                         self.draft.prepare(executing_run_id=999)
                     assert len(self.draft.provider.posts) == 1
                     assert {path.name: path.read_bytes() for path in self.draft.state.iterdir()} == before
@@ -3172,7 +3198,7 @@ steps=["Prepare draft","Retain journal"]
             self.draft.provider.release["body"] = "changed after preparation"
             return replace_many(updates, verify=verify)
 
-        with patch("research_repo_tools.draft_workflow.replace_many", side_effect=drift), pytest.raises(ValueError, match="body"):
+        with substitute("research_repo_tools.draft_workflow.replace_many", drift), pytest.raises(ValueError, match="body"):
             self.draft.prepare()
         assert len(self.draft.provider.posts) == 1
         assert json.loads((self.draft.state / "draft-receipt.json").read_bytes())["release_id"] == 91
@@ -3211,7 +3237,7 @@ steps=["Prepare draft","Retain journal"]
         errors = io.StringIO()
         with (
             directory_alias(self.draft.checkout, alias),
-            patch("research_repo_tools.draft_workflow.plan_release_draft", side_effect=AssertionError("planning must not begin")),
+            substitute("research_repo_tools.draft_workflow.plan_release_draft", raises(AssertionError("planning must not begin"))),
             contextlib.redirect_stderr(errors),
         ):
             assert (
@@ -3337,7 +3363,7 @@ steps=["Prepare draft","Retain journal"]
             ("tag_run", {"head_repository": {"full_name": "fork/package", "id": 8}}),
             ("tag_workflow", {"state": "disabled_manually"}),
         ):
-            with subtests.test(field=field, changes=changes), patch.dict(getattr(self.draft.provider, field), changes):
+            with subtests.test(field=field, changes=changes), temporary_mapping(getattr(self.draft.provider, field), changes):
                 with pytest.raises(ValueError):
                     self.draft.prepare()
                 assert self.draft.provider.posts == []
@@ -3366,9 +3392,9 @@ class TestDraftPreparation:
         self.root = Path(temporary.name)
         self.receipt = self.root / "receipt.json"
         self.provider = DraftProvider()
-        resources.enter_context(patch("research_repo_tools.release_validation.subprocess.run", self.provider.execute))
-        resources.enter_context(patch("research_repo_tools.release_drafts.api", side_effect=lambda endpoint, **kw: self.provider.read(endpoint)))
-        resources.enter_context(patch("research_repo_tools.release_assets.run_command_bytes", self.provider.gh))
+        resources.enter_context(substitute("research_repo_tools.release_validation.subprocess.run", self.provider.execute))
+        resources.enter_context(substitute("research_repo_tools.release_drafts.api", lambda endpoint, **kw: self.provider.read(endpoint)))
+        resources.enter_context(substitute("research_repo_tools.release_assets.run_command_bytes", self.provider.gh))
         self.selection = verify_release_evidence(SOURCE, "1.2.3", COMMIT, self.provider.read)
         self.notes = self.provider.draft()["body"].encode("utf-8")
 
@@ -3510,8 +3536,8 @@ class TestDraftPreparation:
                 if name == "missing":
                     provider.repack()
                 with (
-                    patch("research_repo_tools.release_drafts.api", side_effect=lambda endpoint, **kw: provider.read(endpoint)),
-                    patch("research_repo_tools.release_validation.subprocess.run", provider.execute),
+                    substitute("research_repo_tools.release_drafts.api", lambda endpoint, **kw: provider.read(endpoint)),
+                    substitute("research_repo_tools.release_validation.subprocess.run", provider.execute),
                 ):
                     with pytest.raises(ValueError):
                         self.prepare()
@@ -3596,7 +3622,7 @@ class TestDraftPreparation:
                 assert len(self.provider.posts) == count
 
     def test_failed_id_capture_preserves_pending_receipt_and_never_reposts(self):
-        with patch("research_repo_tools.release_drafts.replace_many", side_effect=OSError("receipt replacement failed")):
+        with substitute("research_repo_tools.release_drafts.replace_many", raises(OSError("receipt replacement failed"))):
             with pytest.raises(DraftPreparationUnknownError):
                 self.prepare()
         assert json.loads(self.receipt.read_bytes())["state"] == "pending"
@@ -3692,10 +3718,10 @@ class TestDraftPreparation:
         def fail_receipt_sync(path, payload):
             # Evidence extraction also fsyncs files. Inject only at the journal
             # boundary so the fixture reaches the intended failure precondition.
-            with patch("research_repo_tools.release_drafts.os.fsync", side_effect=OSError("sync failed")):
+            with substitute("research_repo_tools.release_drafts.os.fsync", raises(OSError("sync failed"))):
                 _reserve(path, payload)
 
-        with patch("research_repo_tools.release_drafts._reserve", side_effect=fail_receipt_sync):
+        with substitute("research_repo_tools.release_drafts._reserve", fail_receipt_sync):
             with pytest.raises(OSError):
                 self.prepare()
         assert self.provider.posts == []
