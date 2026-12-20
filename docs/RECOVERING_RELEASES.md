@@ -155,13 +155,14 @@ Follow the [evidence renewal procedure](#artifact-retention-and-recovery-window)
 ## Reconcile the tag push
 
 ```bash
-git rev-parse HEAD
-git show-ref --verify "refs/tags/$TAG"
+git --no-pager --no-replace-objects rev-parse HEAD
+git --no-pager --no-replace-objects show-ref --verify --dereference "refs/tags/$TAG"
 git ls-remote origin "refs/tags/$TAG" "refs/tags/$TAG^{}"
 ```
 
 If the local tag is absent and GitHub also confirms absence, resume [tag creation](RELEASING.md#25-create-the-annotated-tag).
-For a local annotated tag, use `git show --no-patch "$TAG"` to inspect the annotation and peeled commit.
+Check the tag object on the first line of `show-ref` and the reviewed commit on the line ending in `^{}`. Inspect the annotation with
+`git --no-pager --no-replace-objects show --no-patch "refs/tags/$TAG"`. Stop before pushing if either line is missing or the target differs.
 If the local tag matches the reviewed commit and the remote is absent, rerun `just release-evidence`. After it succeeds, resume the
 [explicit tag push](RELEASING.md#26-push-the-annotated-tag).
 When the local and remote tag objects and peeled commits match, [wait for draft preparation](RELEASING.md#27-wait-for-draft-preparation).

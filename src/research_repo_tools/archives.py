@@ -8,12 +8,11 @@ import stat
 import tarfile
 import tempfile
 import zipfile
-import zlib
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import IO
 
-from research_repo_tools._archive_paths import ArchivePaths
+from research_repo_tools._archive_paths import ArchivePaths, archive_errors
 from research_repo_tools._http import open_https
 from research_repo_tools.evidence import _digest, verify_sha256
 from research_repo_tools.files import replace_many
@@ -22,21 +21,7 @@ from research_repo_tools.process import _positive_timeout
 __all__ = ["ArchiveLimits", "download_asset", "extract_archive"]
 LOGGER = logging.getLogger(__name__)
 
-_ARCHIVE_ERRORS: tuple[type[Exception], ...] = (tarfile.TarError, zipfile.BadZipFile, EOFError, zlib.error)
-# These standard-library decoders can be omitted from a Python build. Match
-# tarfile's optional support without making unrelated commands require them.
-try:
-    from lzma import LZMAError
-except ImportError:
-    pass
-else:
-    _ARCHIVE_ERRORS += (LZMAError,)
-try:
-    from compression.zstd import ZstdError
-except ImportError:
-    pass
-else:
-    _ARCHIVE_ERRORS += (ZstdError,)
+_ARCHIVE_ERRORS = archive_errors()
 
 
 @dataclass(frozen=True, slots=True)

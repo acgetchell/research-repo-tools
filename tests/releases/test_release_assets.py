@@ -1601,15 +1601,23 @@ def test_standard_library_entry_point_loads_without_installed_package(tmp_path):
         b'[project]\nname="must-not-install"\nversion="0.0.0"\ndependencies=["rrt-deliberately-unresolvable-fixture==0.0.0"]\n'
     )
     commands = set()
-    for filename, job_name in (("ci.yml", "release-evidence"), ("prepare-release.yml", "stage"), ("publish.yml", "verify")):
+    for filename, job_name, expected in (
+        ("ci.yml", "release-evidence", ["seal"]),
+        ("prepare-release.yml", "stage", ["promote", "stage"]),
+        ("verify-release.yml", "published-release", ["verify"]),
+    ):
         workflow = yaml.load((ROOT / ".github/workflows" / filename).read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
         steps = workflow["jobs"][job_name]["steps"]
         provision = next(index for index, step in enumerate(steps) if step.get("run") == "uv python install")
+        subcommands = []
         for index, step in enumerate(steps):
             arguments = shlex.split(step.get("run", ""))
             if "scripts/release_assets.py" in arguments:
                 assert provision < index
-                commands.add(tuple(arguments[: arguments.index("scripts/release_assets.py")]))
+                script = arguments.index("scripts/release_assets.py")
+                commands.add(tuple(arguments[:script]))
+                subcommands.append(arguments[script + 1])
+        assert subcommands == expected, (filename, job_name)
     assert len(commands) == 1
     prefix = list(commands.pop())
     assert prefix[:2] == ["uv", "run"]
@@ -1653,6 +1661,19 @@ def test_standard_library_entry_point_loads_without_installed_package(tmp_path):
     assert "UNTRUSTED-SITE-STARTUP" not in result.stdout
     assert not (tmp_path / ".venv").exists()
     assert not (tmp_path / "uv.lock").exists()
+
+
+def test_main_push_attempts_preserve_evidence_independent_of_coverage_upload():
+    ci = yaml.load((ROOT / ".github/workflows/ci.yml").read_bytes(), Loader=yaml.BaseLoader)
+    group = ci["concurrency"]["group"]
+    assert "github.event_name == 'pull_request'" in group and "github.run_id" in group
+    assert ci["concurrency"]["cancel-in-progress"] == "${{ github.event_name == 'pull_request' }}"
+    workflow = ci["jobs"]["codecov"]["uses"]
+    assert workflow == "$/.github/workflows/codecov.yml"
+    codecov = yaml.load((ROOT / workflow.removeprefix("$/")).read_bytes(), Loader=yaml.BaseLoader)
+    (upload,) = (step for step in codecov["jobs"]["upload"]["steps"] if step.get("uses", "").startswith("codecov/codecov-action@"))
+    assert upload["continue-on-error"] == "${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}"
+    assert upload["with"]["fail_ci_if_error"] == "true"
 
 
 def test_workflows_preserve_native_gates_and_promote_without_rebuilding():

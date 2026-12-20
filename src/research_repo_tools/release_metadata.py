@@ -263,20 +263,28 @@ def read_package_info(root: Path, *, kind: Literal["auto", "cargo", "python"] = 
 
 def configured_metadata_policy(config: Config) -> ReleasePolicy:
     """Use the configured native package location for release metadata; changelogs stay at the Git root."""
+    return _configured_metadata_selection(config)[0]
+
+
+def _configured_metadata_selection(config: Config) -> tuple[ReleasePolicy, tuple[str, ...]]:
+    """Keep the optional selector paths with the policy so plans can detect newly created selectors."""
     if config.publishing is None:
-        return config.release
+        return config.release, ()
     from research_repo_tools.release_interfaces import _native_policy_bytes, _parse_evidence_policy
-    from research_repo_tools.release_workflow import _NATIVE, _configuration
+    from research_repo_tools.release_workflow import _NATIVE, _WORKFLOW, _configuration
 
     options = _configuration(config)
+    native_path = options.get("native-policy", _NATIVE)
+    selectors = (_WORKFLOW, native_path)
     try:
-        payload = _native_policy_bytes(config.root, options.get("native-policy", _NATIVE))
+        payload = _native_policy_bytes(config.root, native_path)
     except FileNotFoundError:
         if "native-policy" in options:
             raise
-        return config.release
+        return config.release, selectors
     native = _parse_evidence_policy(payload)
-    return replace(config.release, package_path="" if native.path_in_vcs == "." else native.path_in_vcs, package_kind=native.package_kind)
+    policy = replace(config.release, package_path="" if native.path_in_vcs == "." else native.path_in_vcs, package_kind=native.package_kind)
+    return policy, selectors
 
 
 def package_version_reference(
@@ -787,10 +795,10 @@ def release_python_references(root: Path, package_root: Path, kind: Literal["aut
 def _version_references(root: Path, package: PackageInfo, policy: ReleasePolicy | None = None, *, allow_unreleased: bool = False) -> list[VersionReference]:
     """Collect all current-release references that should match the package manifest."""
     changelog_path = root / "CHANGELOG.md"
-    package_root = root / policy.package_path if policy else root
+    package_root = root / policy.package_path if policy is not None else root
     cargo = (policy is None or policy.package_kind != "python") and (package_root / "Cargo.toml").is_file()
     references: list[VersionReference] = cargo_lock_references(package_root, package, checkout=root) if cargo else []
-    references.extend(release_python_references(root, package_root, policy.package_kind if policy else "auto"))
+    references.extend(release_python_references(root, package_root, policy.package_kind if policy is not None else "auto"))
     parsed = _parsed_changelog(changelog_path)
     if not allow_unreleased or parsed.release_headings or parsed.unreleased is None:
         references.append(_changelog_reference(changelog_path))
@@ -806,7 +814,7 @@ def _version_references(root: Path, package: PackageInfo, policy: ReleasePolicy 
 
 def find_version_mismatches(root: Path, *, policy: ReleasePolicy | None = None, allow_unreleased: bool = False) -> list[VersionMismatch]:
     """Return release-version references that differ from the package manifest."""
-    package = read_package_info(root / policy.package_path, kind=policy.package_kind, checkout=root) if policy else read_package_info(root)
+    package = read_package_info(root / policy.package_path, kind=policy.package_kind, checkout=root) if policy is not None else read_package_info(root)
     return [
         VersionMismatch(reference=reference, package=package)
         for reference in _version_references(root, package, policy, allow_unreleased=allow_unreleased)

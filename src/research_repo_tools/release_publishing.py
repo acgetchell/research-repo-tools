@@ -554,7 +554,7 @@ def _publish_checked_draft(
     try:
         _release_assertions(config, published, tag, draft=False)
         check_inventory(published)
-    except ValueError as error:
+    except (OSError, ValueError) as error:
         raise ReleasePublicationUnknownError(
             f"publication outcome unknown for {target.repository} release {target.release_id}: response did not confirm declared release assertions; inspect before retrying"
         ) from error

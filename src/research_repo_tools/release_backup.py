@@ -13,7 +13,7 @@ from research_repo_tools import release_validation
 from research_repo_tools._git_checkout import _in_checkout
 from research_repo_tools.config import Config
 from research_repo_tools.evidence import deterministic_json
-from research_repo_tools.files import _directory_target, _sync_directory_tree, _validate_distinct_paths
+from research_repo_tools.files import _directory_target, _regular_or_missing, _sync_directory_tree, _validate_distinct_paths
 from research_repo_tools.release_validation import ArtifactBackup, parse_release_json
 
 
@@ -210,6 +210,21 @@ def accept_native_evidence(
     if collect_files is not None:
         collect_files.update(verified_files)
     return directory, selection
+
+
+def require_candidate_acceptance(settings: Config, tag: str, commit: str, acceptance: Path) -> None:
+    """Assert the reviewed candidate path without replaying or writing evidence during preview."""
+    from research_repo_tools.release_workflow import _configuration
+
+    if settings.publishing is None:
+        raise ValueError("--acceptance requires a configured publishing repository")
+    repository = settings.publishing.repository
+    expected = evidence_directory(settings.root, repository, tag, commit).parent / "acceptance.json"
+    requested = settings.path(acceptance)
+    if not _regular_or_missing(requested) or not requested.is_file() or requested.resolve(strict=True) != expected or not requested.samefile(expected):
+        raise ValueError(f"--acceptance must name the reviewed candidate acceptance at {expected}")
+    if repository == release_validation.REPOSITORY or "benchmark-asset" not in _configuration(settings, commit=commit):
+        raise ValueError("--acceptance requires a configured benchmark candidate for this release")
 
 
 def require_tag_evidence(settings: Config, tag: str, commit: str | None) -> str:

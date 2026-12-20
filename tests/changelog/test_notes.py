@@ -146,16 +146,32 @@ def test_reference_examples_in_multiline_code_stay_literal_during_notes_and_arch
     from research_repo_tools.markdown import relocate_links
 
     body = "One `RRTREFERENCE literal\n[guide]: guide.md\nexample`.\nSee [guide] and [manual]."
-    text = body + "\n[manual]: manual.md\n"
+    text = body + "\n\n[manual]: manual.md\n"
     (consumer.root / "CHANGELOG.md").write_bytes(("# Changelog\n\n## [1.2.0]\n\n" + text).encode())
     assert changelog.notes(consumer, "v1.2.0")[0] == body + "\n\n[manual]: manual.md\n"
-    assert relocate_links(text, "../..") == body + "\n[manual]: ../../manual.md\n"
+    assert relocate_links(text, "../..") == body + "\n\n[manual]: ../../manual.md\n"
 
 
-def test_legacy_definition_immediately_after_prose_is_emitted_with_the_notes(consumer):
+def test_reference_definition_requires_a_paragraph_boundary(consumer):
+    from markdown_it import MarkdownIt
+
+    from research_repo_tools.markdown import reference_blocks, relocate_links
+
     path = consumer.root / "CHANGELOG.md"
-    path.write_bytes(b'# Changelog\n\n## [1.2.0]\n\n- See [guide].\n[guide]: guide.md "Guide"\n')
-    assert changelog.notes(consumer, "v1.2.0")[0] == '- See [guide].\n\n[guide]: guide.md "Guide"\n'
+    heading = "# Changelog\n\n## [1.2.0]\n\n"
+    paragraph = '- See [guide].\n[guide]: guide.md "Guide"\n'
+    parser = MarkdownIt("commonmark")
+    assert "<a " not in parser.render(paragraph)
+    path.write_bytes((heading + paragraph).encode())
+    assert reference_blocks(paragraph) == []
+    assert relocate_links(paragraph, "../..") == paragraph
+    assert changelog.notes(consumer, "v1.2.0")[0] == paragraph
+
+    separated = '- See [guide].\n\n[guide]: guide.md "Guide"\n'
+    path.write_bytes((heading + separated).encode())
+    notes = changelog.notes(consumer, "v1.2.0")[0]
+    assert notes == separated
+    assert '<a href="guide.md" title="Guide">guide</a>' in parser.render(notes)
 
 
 def test_full_check_rejects_release_after_archives_index(consumer):

@@ -249,7 +249,8 @@ Keep `../release-handoffs/research-repo-tools/<tag>/<commit>/evidence/` intact w
 just tag "$TAG"
 ```
 
-Inspect the annotation and confirm its peeled commit is the reviewed merge SHA.
+The command rechecks the saved evidence, creates the local annotated tag and verifies its peeled commit.
+Compare the printed SHA and annotation with the reviewed release. Stop if the command fails.
 
 [Check the local tag](RECOVERING_RELEASES.md#reconcile-the-tag-push).
 

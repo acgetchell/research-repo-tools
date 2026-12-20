@@ -18,6 +18,7 @@ from research_repo_tools.cli import main
 from research_repo_tools.files import RecoveryError
 from research_repo_tools.measurement import resolve_revision
 from research_repo_tools.release_assets import ReleaseTarget
+from research_repo_tools.release_metadata import workspace_member_manifests
 from research_repo_tools.release_tags import resolve_semver_tag, validate_semver
 from research_repo_tools.releases import (
     FixedValue,
@@ -133,6 +134,101 @@ class TestReleaseConsumer:
             target.write_bytes(text.replace("\n", "\r\n").encode())
         # Rules use end-of-line anchors; tolerate the preserved CRLF bytes.
         self.policy = replace(self.policy, rules=tuple(replace(rule, pattern=rule.pattern.replace("$", r"\r?$")) for rule in self.policy.rules))
+
+    @pytest.mark.parametrize("explicit,redirect", [(False, "native"), (True, "native"), (False, "workflow"), (False, "custom"), (False, "adapter")])
+    def test_nested_release_selection_survives_discovery_and_planning(self, tmp_path, explicit, redirect):
+        class ExplicitPolicy(ReleasePolicy):
+            def __bool__(self):
+                return False
+
+        (tmp_path / "crate").mkdir()
+        (tmp_path / "crate/Cargo.toml").write_bytes(b'[package]\nname="sample"\nversion="1.2.3"\n')
+        (tmp_path / "CHANGELOG.md").write_bytes(b"# Changelog\n\n## [1.2.3] - 2026-09-01\n\n- Previous.\n")
+        (tmp_path / "pyproject.toml").write_bytes(
+            b'[tool.research-repo-tools.publishing]\nregistry="crates-io"\npackage="sample"\nrepository="example/project"\n'
+            b'required-checks=[{name="native",app-id=15368}]\n'
+        )
+        (tmp_path / "tooling").mkdir()
+        workflow = tmp_path / "tooling/release-workflow.toml"
+        native = tmp_path / "tooling/release-evidence.toml"
+        custom = tmp_path / "tooling/alternate.toml"
+        selection = b'schema=1\nnative-policy="tooling/alternate.toml"\n'
+        if redirect == "custom":
+            workflow.write_bytes(selection)
+            native = custom
+        native.write_bytes(
+            b'schema=1\nrepository="example/project"\npackage="sample"\nworkflow=".github/workflows/ci.yml"\nworkflow-name="CI"\n'
+            b'artifact-prefix="crate-"\nguarantee="cargo-archive"\npackage-kind="cargo"\npath-in-vcs="crate"\n'
+            b'jobs=[{name="native",steps=["Test"]}]\n'
+        )
+        selected = ExplicitPolicy(package_path="crate", package_kind="cargo") if explicit else None
+        assert discover_release(tmp_path, policy=selected).package.name == "sample"
+        candidate = plan_release(tmp_path, "v1.2.4", previous_tag="v1.2.3", policy=selected)
+        assert [edit.path.as_posix() for edit in candidate.edits] == ["crate/Cargo.toml"]
+        assert b"1.2.4" in candidate.edits[0].after
+
+        (tmp_path / "other").mkdir()
+        manifest = tmp_path / "crate/Cargo.toml"
+        (tmp_path / "other/Cargo.toml").write_bytes(manifest.read_bytes())
+        redirected = native.read_bytes().replace(b'path-in-vcs="crate"', b'path-in-vcs="other"')
+        if redirect == "adapter":
+            before = snapshot(tmp_path)
+            adapter = ReleaseAdapter(prepare=lambda *_: {"tooling/release-evidence.toml": redirected})
+            with pytest.raises(ReleaseValidationError, match="configured release package"):
+                plan_release(tmp_path, "v1.2.4", previous_tag="v1.2.3", adapter=adapter)
+            assert snapshot(tmp_path) == before
+            return
+        if redirect == "workflow":
+            custom.write_bytes(redirected)
+            workflow.write_bytes(selection)
+        else:
+            native.write_bytes(redirected)
+        assert discover_release(tmp_path).policy.package_path == "other"
+        if explicit:
+            apply_release(candidate)
+            assert manifest.read_bytes() == candidate.edits[0].after
+            assert (tmp_path / "other/Cargo.toml").read_bytes() == candidate.edits[0].before
+        else:
+            before = snapshot(tmp_path)
+            with pytest.raises(StaleReleasePlanError):
+                apply_release(candidate)
+            assert snapshot(tmp_path) == before
+
+    @pytest.mark.parametrize("name", ["pyproject.toml", "CITATION.cff"])
+    def test_adapter_cannot_undo_the_release_target(self, tmp_path, name):
+        (tmp_path / "pyproject.toml").write_bytes(b'[project]\nname="sample"\nversion="1.2.3"\n')
+        (tmp_path / "CHANGELOG.md").write_bytes(b"# Changelog\n\n## [1.2.3] - 2026-09-01\n\n- Previous.\n")
+        if name == "CITATION.cff":
+            (tmp_path / name).write_bytes(b"cff-version: 1.2.0\nversion: 1.2.3\ndate-released: 2026-09-01\n")
+        original = snapshot(tmp_path)
+        restored = (tmp_path / name).read_bytes()
+        if name == "CITATION.cff":
+            restored = restored.replace(b"1.2.3", b"1.2.4")
+        adapter = ReleaseAdapter(prepare=lambda *_: {name: restored})
+        with pytest.raises(ReleaseValidationError, match="expected"):
+            plan_release(tmp_path, "v1.2.4", previous_tag="v1.2.3", release_date="2026-10-01", adapter=adapter)
+        assert snapshot(tmp_path) == original
+
+    def test_workspace_expansion_rejects_a_partially_unreadable_inventory(self, tmp_path, monkeypatch):
+        (tmp_path / "Cargo.toml").write_bytes(b'[package]\nname="root"\nversion="1.2.3"\n[workspace]\nmembers=["groups/*/packages/*"]\n')
+        (tmp_path / "CHANGELOG.md").write_bytes(b"# Changelog\n\n## [1.2.3] - 2026-09-01\n\n- Previous.\n")
+        for group in ("first", "second"):
+            package = tmp_path / "groups" / group / "packages" / group
+            package.mkdir(parents=True)
+            (package / "Cargo.toml").write_bytes(f'[package]\nname="{group}"\nversion="1.2.3"\n'.encode())
+        blocked = tmp_path / "groups/second/packages"
+        assert blocked / "second/Cargo.toml" in workspace_member_manifests(tmp_path, checkout=tmp_path)
+        scan = os.scandir
+
+        def fail_one_branch(path):
+            if path == blocked or path == str(blocked):
+                raise PermissionError("workspace directory unavailable")
+            return scan(path)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "scandir", fail_one_branch)
+            with pytest.raises(PermissionError, match="workspace directory unavailable"):
+                workspace_member_manifests(tmp_path, checkout=tmp_path)
 
     def test_selected_cargo_member_updates_its_version_source_and_shared_lock(self, subtests) -> None:
         for inherited in (False, True):

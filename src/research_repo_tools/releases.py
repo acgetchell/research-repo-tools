@@ -108,6 +108,7 @@ class ReleaseDiscovery:
     files: tuple[Path, ...]
     references: tuple[VersionReference, ...]
     policy: ReleasePolicy
+    policy_inputs: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,8 +182,11 @@ def _safe_file(root: Path, path: Path) -> Path:
     return path
 
 
-def _inventory(root: Path, policy: ReleasePolicy, inputs: tuple[str, ...]) -> tuple[Path, ...]:
+def _inventory(root: Path, policy: ReleasePolicy, inputs: tuple[str, ...], policy_inputs: tuple[str, ...]) -> tuple[Path, ...]:
     paths = {root / name for name in _CORE_FILES if (root / name).exists() or (root / name).is_symlink()}
+    for name in policy_inputs:
+        if (selector := metadata._optional_metadata_file(root / name, root)) is not None:
+            paths.add(selector)
     package_root = root / policy.package_path
     paths.update(package_root / name for name in ("Cargo.toml", "Cargo.lock", "pyproject.toml", "uv.lock") if (package_root / name).exists())
     paths.update(metadata._iter_markdown_files(root, policy))
@@ -212,8 +216,10 @@ def discover_release(
 ) -> ReleaseDiscovery:
     """Discover the shared and explicitly selected release files without a network call."""
     root = root.resolve()
-    policy = load(root=root).release if policy is None else policy
-    paths = _inventory(root, policy, adapter.input_files if adapter is not None else ())
+    policy_inputs: tuple[str, ...] = ()
+    if policy is None:
+        policy, policy_inputs = metadata._configured_metadata_selection(load(root=root))
+    paths = _inventory(root, policy, adapter.input_files if adapter is not None else (), policy_inputs)
     package = metadata.read_package_info(root / policy.package_path, kind=policy.package_kind, checkout=root)
     references = tuple(metadata._version_references(root, package, policy, allow_unreleased=allow_unreleased))
     captures: dict[str, list[tuple[int, int]]] = {}
@@ -225,7 +231,7 @@ def discover_release(
         spans.sort()
         if any(left[1] > right[0] for left, right in pairwise(spans)):
             raise ValueError(f"{path}: overlapping release rule captures")
-    return ReleaseDiscovery(root, package, paths, references, policy)
+    return ReleaseDiscovery(root, package, paths, references, policy, policy_inputs)
 
 
 def _expected(rule: ReleaseRule, context: ReleaseContext) -> str:
@@ -462,8 +468,24 @@ def plan_release(
                 (staged / path).write_bytes(payload)
         # Re-discover after edits so required files, selectors, and shared metadata
         # cannot be made invalid by an otherwise successful adapter callback.
-        discover_release(staged, policy=policy, adapter=adapter, allow_unreleased=first_release and not policy.final_changelog)
-        problems = _problems(staged, policy, context, preparing=True) + _validate_adapter(staged, context, adapter)
+        if discovery.policy_inputs:
+            selected, selectors = metadata._configured_metadata_selection(load(root=staged))
+            if selectors != discovery.policy_inputs or (selected.package_path, selected.package_kind) != (policy.package_path, policy.package_kind):
+                raise ReleaseValidationError(["prepared metadata changed the configured release package"])
+        candidate = discover_release(staged, policy=policy, adapter=adapter, allow_unreleased=first_release and not policy.final_changelog)
+        problems = list(_problems(staged, policy, context, preparing=True))
+        # Internal consistency alone cannot detect an adapter restoring an older release.
+        if candidate.package.version != context.version:
+            problems.append(f"package version {candidate.package.version}, expected {context.version}")
+        citation = staged / "CITATION.cff"
+        dates = (
+            metadata._citation_date_reference(citation) if citation.is_file() else None,
+            metadata._changelog_date_reference(staged / "CHANGELOG.md", context.version),
+        )
+        for reference in dates:
+            if reference is not None and reference.value != context.release_date:
+                problems.append(f"{reference.path.name}:{reference.line}: found {reference.value}, expected {context.release_date}")
+        problems.extend(_validate_adapter(staged, context, adapter))
         if problems:
             raise ReleaseValidationError(problems)
         files = tuple(ReleaseEdit(path, original, (staged / path).read_bytes()) for path, original in originals.items())
@@ -478,7 +500,7 @@ def apply_release(plan: ReleasePlan) -> ReleaseResult:
     """
     root = plan.discovery.root
     try:
-        inventory = _inventory(root, plan.discovery.policy, plan.adapter_inputs)
+        inventory = _inventory(root, plan.discovery.policy, plan.adapter_inputs, plan.discovery.policy_inputs)
         changed = [edit.path for edit in plan.files if _safe_file(root, root / edit.path).read_bytes() != edit.before]
     except (OSError, ValueError) as error:
         raise StaleReleasePlanError(f"release inputs are no longer available; prepare a fresh plan: {error}") from error

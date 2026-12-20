@@ -5,6 +5,7 @@ import io
 import re
 import shlex
 import subprocess
+import sys
 import tempfile
 import textwrap
 import tomllib
@@ -16,12 +17,13 @@ from functools import cache
 from importlib.resources import files
 from pathlib import Path
 
-from research_repo_tools.process import format_exception_diagnostics, run_command_bytes, run_git_command, run_git_command_with_input, run_safe_command
+from research_repo_tools.process import _COMMAND_ERRORS, format_exception_diagnostics, run_command_bytes, run_git_command, run_safe_command
 from research_repo_tools.release_tags import _GITHUB_REPO_COMPONENT_RE, _GITHUB_TAG_ANNOTATION_LIMIT, SEMVER_PATTERN, _heading_to_anchor, validate_semver
 lazy from research_repo_tools import archive_changelog as archive
 lazy from research_repo_tools import changelog_issues, changelog_notes
 lazy from research_repo_tools.config import Config
 lazy from research_repo_tools.files import _markdown_files, preserve_files, replace_many
+lazy from research_repo_tools.measurement import resolve_revision
 lazy from research_repo_tools.postprocess_changelog import check_markdown, fix_markdown, postprocess_text
 
 TEMPLATES = (
@@ -428,19 +430,65 @@ def check(config: Config) -> None:
             seen[version] = source
 
 
-def tag(config: Config, version: str, *, commit: str | None = None, force: bool = False, dry_run: bool = False) -> str:
-    """Create an annotated local tag after validating metadata, date, and notes.
+class _TagVerificationError(ValueError):
+    """The ref may have changed. Inspect it before attempting another mutation."""
 
-    Never pushes or publishes a release. --force uses Git's ref replacement;
-    the previous tag is not deleted before the replacement object exists.
+
+def _create_tag(root: Path, version: str, commit: str, body: str, *, force: bool) -> None:
+    from research_repo_tools._git_checkout import READ_ONLY_OPTIONS, git_context
+    from research_repo_tools.git_inspect import _resolve_commit
+
+    git, environment = git_context(root)
+    environment["GIT_NO_LAZY_FETCH"] = "1"
+    args = ["tag", "-a", version, "-F", "-", "--cleanup=verbatim", commit]
+    if force:
+        args.insert(1, "-f")
+
+    def read(query: list[str]) -> bytes:
+        return run_command_bytes(git, [*READ_ONLY_OPTIONS, *query], cwd=root, env=environment).stdout
+
+    ref = f"refs/tags/{version}"
+    guidance = f"Stop before pushing. Inspect the local ref in {root} with\ngit --no-pager --no-replace-objects show-ref --verify --dereference {ref}"
+    try:
+        run_command_bytes(git, [*READ_ONLY_OPTIONS, *args], input=body.encode("utf-8"), cwd=root, env=environment)
+    except (OSError, subprocess.SubprocessError) as error:
+        # No exit status proves that Git left the ref untouched.
+        reason = "timed out" if isinstance(error, subprocess.TimeoutExpired) else "failed"
+        raise _TagVerificationError(f"Tag creation {reason}. The write may have completed. {format_exception_diagnostics(error)}\n{guidance}") from error
+    try:
+        observed = _resolve_commit(ref, read, require_annotated=True)
+        if observed != commit:
+            raise ValueError(f"{ref} peels to {observed}")
+    except _COMMAND_ERRORS as error:
+        raise _TagVerificationError(
+            f"Git reported success but could not verify the annotated tag {ref} at {commit}. {format_exception_diagnostics(error)}\n{guidance}"
+        ) from error
+
+
+def tag(config: Config, version: str, *, commit: str | None = None, acceptance: Path | None = None, force: bool = False, dry_run: bool = False) -> str:
+    """Return the annotation and create a verified local tag unless previewing.
+
+    A relative ``acceptance`` path starts at the project root and must name the
+    reviewed benchmark candidate for this tag and commit. A dry run checks
+    that selection but skips saved evidence replay and writes no tag.
+
+    With ``force=True``, Git replaces the ref without deleting the previous
+    tag first. If creation or verification fails, inspect the local ref before
+    retrying or pushing. This function never pushes or publishes a release.
     """
     validate_semver(version)
     from research_repo_tools._git_checkout import READ_ONLY_OPTIONS, git_context
     from research_repo_tools.dependency_provenance import check_release_dependencies
     from research_repo_tools.release_assets import require_release_checkout
 
-    if commit is not None:
+    if commit is not None or acceptance is not None:
+        if commit is None:
+            commit = resolve_revision(config.root, "HEAD")
         require_release_checkout(config.root, commit)
+        if acceptance is not None:
+            from research_repo_tools.release_backup import require_candidate_acceptance
+
+            require_candidate_acceptance(config, version, commit, acceptance)
     check(config)
     from research_repo_tools.release_metadata import configured_metadata_policy, read_package_info
 
@@ -492,14 +540,9 @@ def tag(config: Config, version: str, *, commit: str | None = None, force: bool 
             commit = require_tag_evidence(config, version, commit)
         if commit is not None:
             require_release_checkout(config.root, commit)
-        args = ["tag", "-a", version, "-F", "-", "--cleanup=verbatim"]
-        if force:
-            args.insert(1, "-f")
-        if commit is None:
-            run_git_command_with_input(args, input_data=body, cwd=config.root)
         else:
-            git, environment = git_context(config.root)
-            run_command_bytes(git, [*READ_ONLY_OPTIONS, *args, commit], input=body.encode("utf-8"), cwd=config.root, env=environment)
+            commit = resolve_revision(config.root, "HEAD")
+        _create_tag(config.root, version, commit, body, force=force)
     return body
 
 
@@ -508,6 +551,8 @@ def tag_with_preflight(
     version: str,
     *,
     commit: str | None = None,
+    acceptance: Path | None = None,
+    isolated_runtime: bool = False,
     force: bool = False,
     dry_run: bool = False,
     explicit_root: bool = False,
@@ -515,20 +560,26 @@ def tag_with_preflight(
 ) -> tuple[str, str]:
     """Check final metadata and create or preview a tag, returning its reviewed commit and annotation.
 
-    Recovery commands retain the caller's project, configuration, and preview or force options.
-    A metadata correction requires a newly reviewed commit. A tag operation failure can retry the original one.
+    Recovery commands retain the caller's project, configuration, acceptance and runtime.
+    After a reported write, a failed readback requires inspection before any retry.
     """
     from research_repo_tools.release_metadata import check as check_metadata
     from research_repo_tools.release_metadata import configured_metadata_policy
 
     if commit is None:
-        commit = run_git_command(["rev-parse", "HEAD"], cwd=config.root).stdout.strip()
+        commit = resolve_revision(config.root, "HEAD")
 
     def retry_command(revision: str) -> str:
         """Render a POSIX-shell retry against the same configuration and revision."""
-        tag_args = [version, "--commit", revision]
-        if explicit_root or config_file is not None:
-            command = ["research-repo-tools", "--root", str(config.root)]
+        tag_args = [version]
+        if isolated_runtime:
+            tag_args.append("--isolated-runtime")
+        tag_args.extend(("--commit", revision))
+        if acceptance is not None:
+            tag_args.extend(("--acceptance", str(acceptance)))
+        if isolated_runtime or explicit_root or config_file is not None:
+            command = [sys.executable, "-I", "-m", "research_repo_tools"] if isolated_runtime else ["research-repo-tools"]
+            command.extend(("--root", str(config.root)))
             if config_file is not None:
                 command.extend(("--config", str(config_file.absolute())))
             command.extend(("changelog", "tag", *tag_args))
@@ -541,13 +592,16 @@ def tag_with_preflight(
         return shlex.join(command)
 
     if check_metadata(config.root, policy=replace(configured_metadata_policy(config), final_changelog=True), quiet=dry_run):
+        reminder = "If the SHA changes, review its candidate and update --acceptance too. " if acceptance is not None else ""
         raise ValueError(
             f"tagging preflight failed for {version} at {commit}. Correct the reported metadata. "
             "If tracked files change, commit and review the correction. Replace REVIEWED_COMMIT with the reviewed SHA. "
-            f"Retry in a POSIX shell with\n{retry_command('REVIEWED_COMMIT')}"
+            f"{reminder}Retry in a POSIX shell with\n{retry_command('REVIEWED_COMMIT')}"
         )
     try:
-        body = tag(config, version, commit=commit, force=force, dry_run=dry_run)
+        body = tag(config, version, commit=commit, acceptance=acceptance, force=force, dry_run=dry_run)
+    except _TagVerificationError:
+        raise
     except (ValueError, OSError, subprocess.SubprocessError) as error:
         raise ValueError(
             f"{version} at {commit}: {format_exception_diagnostics(error)}\nTag preflight must pass before creation. Resume in a POSIX shell with\n{retry_command(commit)}"

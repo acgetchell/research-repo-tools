@@ -14,6 +14,23 @@ from tests.fixture_environment import justfile_with_uv_launcher
 
 
 class TestDependencyRecipes:
+    def test_dependency_source_selects_tooling_without_default_groups(self, tmp_path: Path) -> None:
+        recorder = tmp_path / "record arguments.py"
+        recorder.write_bytes(b"import json, sys\nprint(json.dumps(sys.argv[1:]))\n")
+        recipe = justfile_with_uv_launcher(template("justfile"), sys.executable, str(recorder))
+        (tmp_path / "justfile").write_bytes(recipe.encode())
+        (tmp_path / "pyproject.toml").write_bytes(b"[tool.uv]\ndefault-groups = []\n")
+        result = subprocess.run(
+            [resolve_executable("just"), "dependency-source", "example", "--apply"],
+            cwd=tmp_path,
+            capture_output=True,
+            encoding="utf-8",
+            check=True,
+            timeout=30,
+        )
+        expected = ["run", "--locked", "--only-group", "tooling", "--inexact", "research-repo-tools"]
+        assert json.loads(result.stdout) == [*expected, "deps", "source", "example", "--apply"]
+
     def test_windows_launcher_paths_remain_shell_arguments_in_the_packaged_template(self):
         python = r"C:\Users\Runner\tool space\python.exe"
         launcher = r"C:\Users\Runner\café examples\template launcher.py"

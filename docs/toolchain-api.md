@@ -144,6 +144,12 @@ assertions, expected selections, output paths, and Actions run identifiers.
 The option scopes managed tool selection to the release command and leaves
 ordinary `toolchain run` behavior available for development.
 
+The packaged `tag` and `tag-preview` recipes use the same runtime. An external controller can invoke
+`python -I -m research_repo_tools --root ROOT changelog tag TAG --isolated-runtime`
+with optional `--acceptance PATH`, `--commit SHA`, `--dry-run` and `--force`.
+The controller uses the managed Cargo cache selected by the pinned Rust toolchain.
+Python-only consumers need no Rust installation.
+
 `research_repo_tools.release_runtime.isolated_release_runtime(settings, *, checkout=None, policy=None, artifacts=None)`
 is a context manager for a single-threaded release entry point. It selects
 declared managed tool directories, the external interpreter directory, and

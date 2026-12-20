@@ -334,7 +334,8 @@ class TestSuiteAcquisition(AcquisitionCase):
                         case "input":
                             (baseline / "input-shared.json").write_bytes(b"[0, 1]\r\n")
                         case "flags":
-                            os.environ["CARGO_ENCODED_RUSTFLAGS"] = "-Copt-level=3"
+                            key = "CARGO_ENCODED_RUSTFLAGS"
+                            os.environ[key] = "-Copt-level=2" if os.environ.get(key) == "-Copt-level=3" else "-Copt-level=3"
 
                 with observe_exports(exports.append), pytest.raises(ValueError, match=diagnostic):
                     measure_pair(self.root, selected, PAIR, progress=ProgressReporter(mode="none", observer=tamper))
@@ -2808,6 +2809,38 @@ sys.exit(status)
         (checkpoint / "events.jsonl").write_bytes(original)
         evidence = measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, resume=True, progress=self.quiet)
         validate_run_policy(evidence, selected, release=True)
+
+    def test_integer_timing_budget_survives_scheduled_evidence_replay(self):
+        base = plan(self.log, ("shared",))
+        suite = replace(base.suites[0], nominal_seconds_per_case=5)
+        selected = replace(base, suites=(suite,), schedule=TrialSchedule(1, SequentialOrder()))
+        evidence = measure_pair(self.root, selected, PAIR, progress=self.quiet)
+        validate_run_policy(evidence, selected, release=True)
+
+    def test_backward_clock_between_trials_preserves_resumable_prefix(self):
+        selected = replace(plan(self.log, ("shared",)), schedule=TrialSchedule(2, AlternatingOrder()))
+        checkpoint = self.root / "between-trials"
+        now = [time.time_ns()]
+        append = Checkpoint.append_event
+        persisted = []
+
+        def step_after_first_trial(journal, event):
+            append(journal, event)
+            persisted.append(event)
+            if event["kind"] == "segment-end":
+                now[0] = 1
+
+        with (
+            attribute(Checkpoint, "append_event", step_after_first_trial),
+            substitute("research_repo_tools.scheduled_runs.time.time_ns", lambda: now[0]),
+            pytest.raises(ValueError, match="recovery event intervals overlap or are reordered"),
+        ):
+            measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, progress=self.quiet)
+        assert {event["trial"] for event in persisted} == {1}
+        assert self.log.read_text().count(" measure ") == 2
+        evidence = measure_pair(self.root, selected, PAIR, checkpoint=checkpoint, resume=True, progress=self.quiet)
+        validate_run_policy(evidence, selected, release=True)
+        assert self.log.read_text().count(" measure ") == 4
 
     def test_scheduled_backward_clock_never_persists_reordered_events(self):
         selected = replace(plan(self.log, ("shared",)), schedule=TrialSchedule(1, SequentialOrder()))

@@ -29,7 +29,6 @@ from research_repo_tools.postprocess_changelog import (
 )
 from research_repo_tools.process import format_exception_diagnostics
 from research_repo_tools.release_tags import SEMVER_PATTERN
-from research_repo_tools.text_lines import _physical_lines
 
 # Includes malformed version-like headings so they cannot become silent prose.
 _VERSION_HEADING_CANDIDATE_RE = re.compile(r"^##\s+(?:\[|v?[0-9])")
@@ -346,13 +345,10 @@ def _format_link_defs(link_defs: dict[str, str], labels: set[str]) -> str:
 def _append_link_defs(text: str, footer: dict[str, str] | None) -> str:
     """Supply a real CommonMark definition for each retained reference that still needs one."""
     blocks = reference_blocks(text)
-    legacy = {block.start: block for block in blocks if block.legacy}
     supplied = reference_blocks("\n\n".join((footer or {}).values()))
     definitions = checked_references([*supplied, *blocks])
-    # A legacy line is prose to CommonMark; its own label cannot justify a footer.
-    body = "\n".join(line for row, line in enumerate(_physical_lines(text)) if row not in legacy) if legacy else text
-    required = referenced_labels(body, definitions)
-    required.difference_update(block.label for block in blocks if not block.legacy)
+    required = referenced_labels(text, definitions)
+    required.difference_update(block.label for block in blocks)
     footer_text = _format_link_defs({label: block.standalone for label, block in definitions.items()}, required)
     return text.rstrip("\n") + "\n\n" + footer_text + "\n" if footer_text else text
 

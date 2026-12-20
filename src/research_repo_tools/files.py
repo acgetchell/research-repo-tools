@@ -122,12 +122,22 @@ def require_distinct_paths(paths: Sequence[str], context: str) -> None:
 def _workspace_matches(root: Path, relative: Path) -> list[Path]:
     """Match Cargo and uv workspace wildcards case-sensitively and look up literal components natively."""
     matches = [root]
-    for component in relative.parts:
-        if glob.has_magic(component):
-            matches = [path for parent in matches for path in parent.glob(component, case_sensitive=True)]
-        else:
-            matches = [parent / component for parent in matches]
-    return sorted(path for path in matches if path.exists(follow_symlinks=False))
+    for index, component in enumerate(relative.parts):
+        selected: list[Path] = []
+        for parent in matches:
+            candidates = _glob_paths(parent, component, case_sensitive=True) if glob.has_magic(component) else (parent / component,)
+            for path in candidates:
+                if index + 1 == len(relative.parts) and component != "**":
+                    if _entry_stat(path) is not None:
+                        selected.append(path)
+                    continue
+                try:
+                    if stat.S_ISDIR(path.stat().st_mode):
+                        selected.append(path)
+                except FileNotFoundError:
+                    continue
+        matches = selected
+    return sorted(matches)
 
 
 def _text_diff(before: bytes | None, after: bytes, *, fromfile: str, tofile: str) -> str:

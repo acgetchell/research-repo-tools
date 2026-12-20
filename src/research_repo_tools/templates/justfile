@@ -80,7 +80,7 @@ default: help
 
 # Preview a configured Python/Cargo source transition; pass --apply to publish it.
 dependency-source name *args:
-    uv run --locked research-repo-tools deps source "$@"
+    uv run --locked --only-group tooling --inexact research-repo-tools deps source "$@"
 
 # Check raw lines, list inputs, or batch a validator over tracked/nonignored files.
 files +args:
@@ -350,13 +350,13 @@ shared-python-plan version:
 shared-python-update version:
     uv run --no-config --no-project --isolated --managed-python --script python-bootstrap.py "$1" --apply
 
-# Create a local annotated release tag after checking final metadata.
+# Create and verify the local annotated tag against the reviewed commit.
 tag tag *args:
-    {{ release_controller }} {{ release_tooling }}changelog tag "$@"
+    {{ release_controller }} changelog tag "$@" --isolated-runtime
 
 # Preview the release annotation without changing Git state.
 tag-preview tag *args:
-    {{ release_controller }} {{ release_tooling }}changelog tag "$@" --dry-run
+    {{ release_controller }} changelog tag "$@" --dry-run --isolated-runtime
 
 # Discover/export existing native dependencies; never install host packages.
 tectonic +args:

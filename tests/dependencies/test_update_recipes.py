@@ -65,6 +65,16 @@ def invoke(justfile, recipe):
     return result, [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
 
+def test_dependency_source_selects_tooling_without_default_groups(recipes):
+    justfile, consumer = recipes
+    (justfile.parent / "pyproject.toml").write_bytes(b"[tool.uv]\ndefault-groups = []\n")
+    result = process.run_safe_command("just", ["dependency-source", "example", "--apply"], cwd=justfile.parent)
+    assert result.returncode == 0
+    call = json.loads((justfile.parent / "calls.jsonl").read_text(encoding="utf-8"))
+    group = ["--only-group", "tooling", "--inexact"] if consumer else []
+    assert call == ["run", "--locked", *group, "research-repo-tools", "deps", "source", "example", "--apply"]
+
+
 def commands(consumer, cargo):
     prefix = ["run", "--locked", *(["--only-group", "tooling", "--inexact"] if consumer else []), "research-repo-tools"]
     uv = [["run", "--no-config", "--no-sync", "--no-python-downloads", "research-repo-tools", "deps", "update-uv"]]

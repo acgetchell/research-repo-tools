@@ -140,24 +140,18 @@ _SQUASH_HEADING_KINDS = {
 _TOP_LEVEL_LIST_MARKERS = ("- ", "* ", "• ")
 
 
-def _backtick_span_end(text: str, start: int) -> int | None:
-    """Return the end of a code span whose closing run matches its opener."""
-    delimiter_length = 1
-    while start + delimiter_length < len(text) and text[start + delimiter_length] == "`":
-        delimiter_length += 1
-
-    position = start + delimiter_length
+def _backtick_span_end(text: str, start: int) -> int:
+    """Consume a matched code span or the entire unmatched opening run."""
+    opener_end = _delimiter_run_end(text, start, "`")
+    position = opener_end
     while position < len(text):
         run_start = text.find("`", position)
         if run_start < 0:
-            return None
-        run_end = run_start + 1
-        while run_end < len(text) and text[run_end] == "`":
-            run_end += 1
-        if run_end - run_start == delimiter_length:
-            return run_end
-        position = run_end
-    return None
+            break
+        position = _delimiter_run_end(text, run_start, "`")
+        if position - run_start == opener_end - start:
+            return position
+    return opener_end
 
 
 def _delimiter_run_end(text: str, start: int, delimiter: str) -> int:
@@ -196,10 +190,8 @@ def _asterisk_emphasis_span_end(text: str, start: int) -> int | None:
     position = opener_end
     while position < len(text):
         if text[position] == "`":
-            code_span_end = _backtick_span_end(text, position)
-            if code_span_end is not None:
-                position = code_span_end
-                continue
+            position = _backtick_span_end(text, position)
+            continue
         if text[position] != "*":
             position += 1
             continue
@@ -212,13 +204,16 @@ def _asterisk_emphasis_span_end(text: str, start: int) -> int | None:
 
 
 def _balanced_delimiter_end(text: str, start: int, opening: str, closing: str) -> int | None:
-    """Return the end of a balanced delimiter pair, honoring escapes."""
+    """Balance delimiters, honoring escapes and code spans inside link text."""
     depth = 1
     position = start + 1
     while position < len(text):
         character = text[position]
         if character == "\\" and position + 1 < len(text):
             position += 2
+            continue
+        if opening == "[" and character == "`":
+            position = _backtick_span_end(text, position)
             continue
         if character == opening:
             depth += 1
@@ -738,8 +733,8 @@ def _normalize_entry_heading(line: str) -> str:
     return _body_heading(line, _ENTRY_ATX_HEADING_RE)
 
 
-def _code_span_wildcard_identifiers(line: str) -> str:
-    """Wrap bare wildcard identifiers outside code and emphasis spans."""
+def _code_span_wildcard_identifiers(text: str) -> str:
+    """Wrap bare wildcard identifiers in one Markdown inline block."""
 
     def code_span(match: re.Match[str]) -> str:
         return f"`{match.group(1)}`"
@@ -747,31 +742,62 @@ def _code_span_wildcard_identifiers(line: str) -> str:
     result: list[str] = []
     plain_start = 0
     position = 0
-    while position < len(line):
+    while position < len(text):
         span_end: int | None = None
-        if line[position] == "`":
-            span_end = _backtick_span_end(line, position)
-        elif line[position] == "*":
-            span_end = _asterisk_emphasis_span_end(line, position)
+        if text[position] == "\\":
+            position += 2
+            continue
+        if text[position] == "`":
+            span_end = _backtick_span_end(text, position)
+        elif text[position] == "*":
+            span_end = _asterisk_emphasis_span_end(text, position)
+        elif text[position] == "[":
+            # A bracketed label can be a shortcut reference. Inline link
+            # text still gets normal prose formatting before its destination.
+            label_end = _balanced_delimiter_end(text, position, "[", "]")
+            if label_end is not None and not text.startswith("(", label_end):
+                span_end = label_end
+        elif text.startswith("](", position):
+            span_end = _balanced_delimiter_end(text, position + 1, "(", ")")
+        elif text[position] == "<" and (link := _AUTOLINK_RE.match(text, position)):
+            span_end = link.end()
 
         if span_end is None:
             position += 1
             continue
 
-        result.append(_WILDCARD_IDENTIFIER_RE.sub(code_span, line[plain_start:position]))
-        result.append(line[position:span_end])
+        result.append(_WILDCARD_IDENTIFIER_RE.sub(code_span, text[plain_start:position]))
+        result.append(text[position:span_end])
         position = span_end
         plain_start = position
 
-    result.append(_WILDCARD_IDENTIFIER_RE.sub(code_span, line[plain_start:]))
+    result.append(_WILDCARD_IDENTIFIER_RE.sub(code_span, text[plain_start:]))
     return "".join(result)
 
 
-def normalize_entry_headings_text(text: str) -> str:
-    """Demote entry-local headings without applying broader changelog cleanup."""
+def _normalize_wildcards(text: str) -> str:
+    """Keep soft breaks within labels and exclude definitions and literal blocks."""
+    from markdown_it import MarkdownIt
+
+    if not _WILDCARD_IDENTIFIER_RE.search(text):
+        return text
     lines = text.split("\n")
+    table_lines = _table_line_indices(lines)
+    for token in MarkdownIt("commonmark").parse(text):
+        if token.type != "inline" or token.map is None:
+            continue
+        start, end = token.map
+        if table_lines.isdisjoint(range(start, end)):
+            block = "\n".join(lines[start:end])
+            lines[start:end] = _code_span_wildcard_identifiers(block).split("\n")
+    return "\n".join(lines)
+
+
+def normalize_entry_headings_text(text: str) -> str:
+    """Demote entry-local headings and wrap bare wildcard names in archived prose."""
+    lines = _normalize_wildcards(text).split("\n")
     for index, line in _changelog_prose(lines):
-        lines[index] = _code_span_wildcard_identifiers(_normalize_entry_heading(line))
+        lines[index] = _normalize_entry_heading(line)
     return "\n".join(lines)
 
 
@@ -868,8 +894,6 @@ def _normalize_body_line(
 
     if is_isolated_body_heading:
         line = _normalize_squash_heading(line)
-
-    line = _code_span_wildcard_identifiers(line)
 
     if _needs_blank_before(line, result):
         result.append("")
@@ -1137,10 +1161,8 @@ def _normalize_inline_prose(text: str) -> str:
                 end = min(position + 2, len(text))
             elif text[position] == "`":
                 end = _backtick_span_end(text, position)
-                # Code spans cannot cross paragraph boundaries. Keep an
-                # unmatched delimiter run together instead of reopening it
-                # at its second backtick and consuming a later code span.
-                if end is None or re.search(r"\n[ \t]*\n", text[position:end]):
+                # A code span cannot cross a paragraph boundary.
+                if re.search(r"\n[ \t]*\n", text[position:end]):
                     end = _delimiter_run_end(text, position, "`")
             elif text.startswith("](", position):
                 end = _balanced_delimiter_end(text, position + 1, "(", ")")
@@ -1379,6 +1401,9 @@ def postprocess_text(text: str, *, keep_heading_targets: bool = False) -> str:
         # Capture reference-based navigation before literal-block protection
         # temporarily removes multiline definitions from the document.
         keep_heading_targets = _has_local_fragment_link(text.split("\n"))
+    # Parse inline ranges before placeholders can turn an adjacent definition
+    # into a continuation of an ordinary paragraph.
+    text = _normalize_wildcards(text)
     text, code_blocks = _protect_literal_blocks(text)
     text = _strip_dependabot_metadata(text)
     text = _normalize_inline_prose(text)

@@ -571,28 +571,47 @@ class TestPublication(ConsumerCase):
         assert first.read_bytes() == b"one"
         assert second.read_bytes() == b"two"
 
-    def test_symlinks_and_resolved_parent_aliases(self) -> None:
+    @pytest.mark.parametrize("relative", [False, True], ids=["absolute", "relative"])
+    def test_symlinks_and_resolved_parent_aliases(self, relative: bool) -> None:
         target, link = self.root / "original", self.root / "link"
         target.write_bytes(b"original")
         try:
-            link.symlink_to(target)
+            link.symlink_to(target.name if relative else target)
         except OSError as error:
             if getattr(error, "winerror", None) == 1314:
                 pytest.skip(f"native symlink privilege unavailable: {error}")
             raise
+        original_link = os.readlink(link)
+        assert link.samefile(target)
         with pytest.raises(ValueError, match="symlink"):
             replace_many({link: b"candidate"})
+        assert link.is_symlink()
+        assert os.readlink(link) == original_link
+        assert link.samefile(target)
+        assert target.read_bytes() == b"original"
         link.unlink()
-        link.symlink_to(self.root / "absent")
+        link.symlink_to("absent" if relative else self.root / "absent")
+        dangling_link = os.readlink(link)
         with pytest.raises(ValueError, match="symlink"):
             replace_many({link: b"candidate"})
+        assert link.is_symlink()
+        assert os.readlink(link) == dangling_link
+        assert not (self.root / "absent").exists()
         parent_link = self.root / "directory-link"
-        parent_link.symlink_to(self.root, target_is_directory=True)
+        parent_link.symlink_to("." if relative else self.root, target_is_directory=True)
+        original_parent = os.readlink(parent_link)
+        assert parent_link.samefile(self.root)
         with pytest.raises(ValueError, match="duplicate"):
             replace_many({target: b"one", parent_link / target.name: b"two"})
+        assert parent_link.is_symlink()
+        assert os.readlink(parent_link) == original_parent
+        assert parent_link.samefile(self.root)
+        assert target.read_bytes() == b"original"
         replace_many({parent_link / target.name: b"changed"})
         assert target.read_bytes() == b"changed"
         assert parent_link.is_symlink()
+        assert os.readlink(parent_link) == original_parent
+        assert parent_link.samefile(self.root)
 
     def test_staging_failure_keeps_original_and_cleans_up(self) -> None:
         target = self.root / "existing"

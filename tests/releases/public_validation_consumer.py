@@ -60,6 +60,35 @@ def workflow_reader(candidate):
 
 
 class TestValidationConsumer:
+    @pytest.mark.parametrize("compression", [zipfile.ZIP_LZMA, zipfile.ZIP_ZSTANDARD])
+    def test_corrupt_compressed_member_has_an_artifact_diagnostic(self, tmp_path, compression):
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", compression=compression) as archive:
+            archive.writestr("wanted.json", b'{"value": 1}')
+        with zipfile.ZipFile(buffer) as archive:
+            member = archive.getinfo("wanted.json")
+            assert member.orig_filename == "wanted.json" and not member.extra
+            assert archive.read(member) == b'{"value": 1}'
+        # The fixed local header is 30 bytes. ZIP LZMA includes a four-byte
+        # version and properties-size prefix before its decoder properties.
+        start = member.header_offset + 30 + len(member.filename)
+        damaged = bytearray(buffer.getvalue())
+        damaged[start + (4 if compression == zipfile.ZIP_LZMA else 0)] = 0xFF
+        payload = bytes(damaged)
+        artifact = {"id": 42, "size_in_bytes": len(payload), "digest": f"sha256:{hashlib.sha256(payload).hexdigest()}"}
+        destination = tmp_path / "candidate"
+        with substitute("research_repo_tools.release_validation._download_zip", returns(payload)), pytest.raises(ValueError, match="artifact ZIP"):
+            download_artifact(POLICY.repository, artifact, destination, ("wanted.json",))
+        assert not destination.exists()
+
+    def test_malformed_artifact_has_a_release_diagnostic_before_publication(self, tmp_path):
+        payload = b"not a zip"
+        artifact = {"id": 42, "size_in_bytes": len(payload), "digest": f"sha256:{hashlib.sha256(payload).hexdigest()}"}
+        destination = tmp_path / "candidate"
+        with substitute("research_repo_tools.release_validation._download_zip", returns(payload)), pytest.raises(ValueError, match="artifact ZIP"):
+            download_artifact(POLICY.repository, artifact, destination, ("wanted.json",))
+        assert not destination.exists()
+
     def test_run_attempt_requires_a_validation_policy_at_construction(self):
         with pytest.raises(TypeError, match="validation must be a ValidationPolicy"):
             RunAttemptPolicy(cast(Any, None), 7, 13, 15368)
