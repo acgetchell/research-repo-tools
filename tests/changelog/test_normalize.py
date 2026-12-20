@@ -94,6 +94,14 @@ def test_wildcards_in_link_destinations_are_preserved() -> None:
 
 
 @pytest.mark.parametrize("normalize", [postprocess_text, normalize_entry_headings_text])
+def test_wildcard_in_prose_immediately_before_a_table(normalize) -> None:
+    table = "| Pattern |\n| --- |\n| bar* |\n"
+    result = normalize(f"Use foo*\n{table}")
+    assert result == f"Use `foo*`\n{table}"
+    assert normalize(result) == result
+
+
+@pytest.mark.parametrize("normalize", [postprocess_text, normalize_entry_headings_text])
 def test_wildcard_inside_link_code_with_a_closing_bracket(normalize) -> None:
     from markdown_it import MarkdownIt
 

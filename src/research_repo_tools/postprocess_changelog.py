@@ -787,9 +787,14 @@ def _normalize_wildcards(text: str) -> str:
         if token.type != "inline" or token.map is None:
             continue
         start, end = token.map
-        if table_lines.isdisjoint(range(start, end)):
-            block = "\n".join(lines[start:end])
-            lines[start:end] = _code_span_wildcard_identifiers(block).split("\n")
+        # CommonMark can group a pipe table with the prose immediately above it.
+        for row in range(start, end + 1):
+            if row != end and row not in table_lines:
+                continue
+            if start < row:
+                block = "\n".join(lines[start:row])
+                lines[start:row] = _code_span_wildcard_identifiers(block).split("\n")
+            start = row + 1
     return "\n".join(lines)
 
 
