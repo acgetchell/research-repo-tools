@@ -790,7 +790,7 @@ def _changelog_blocks(text: str, *, escape_html: bool) -> list[Token]:
 
 
 def _normalize_wildcards(text: str, *, escape_html: bool = False) -> str:
-    """Keep soft breaks within labels and exclude definitions and literal blocks."""
+    """Format LF-normalized prose while preserving multiline labels and literal blocks."""
     if not _WILDCARD_IDENTIFIER_RE.search(text):
         return text
     lines = text.split("\n")
@@ -809,10 +809,14 @@ def _normalize_wildcards(text: str, *, escape_html: bool = False) -> str:
 
 def normalize_entry_headings_text(text: str) -> str:
     """Demote entry-local headings and wrap bare wildcard names in archived prose."""
-    lines = _normalize_wildcards(text).split("\n")
+    # CommonMark counts CR, LF and CRLF as single breaks. Keep each original
+    # separator while both formatting passes work on the same physical lines.
+    parts = re.split(r"(\r\n?|\n)", text)
+    lines = _normalize_wildcards("\n".join(parts[::2])).split("\n")
     for index, line in _changelog_prose(lines):
         lines[index] = _normalize_entry_heading(line)
-    return "\n".join(lines)
+    parts[::2] = lines
+    return "".join(parts)
 
 
 def _normalize_horizontal_rule(line: str, result: list[str]) -> str:

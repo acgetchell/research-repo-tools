@@ -93,6 +93,18 @@ def test_wildcards_in_link_destinations_are_preserved() -> None:
     assert postprocess_text(result) == result
 
 
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("Use foo*\r\rUse bar*\r", "Use `foo*`\r\rUse `bar*`\r"),
+        ("## Use foo*\r\n\rUse bar*\n\nLast baz*", "#### Use `foo*`\r\n\rUse `bar*`\n\nLast `baz*`"),
+    ],
+)
+def test_archive_wildcards_preserve_physical_line_endings(source: str, expected: str) -> None:
+    assert normalize_entry_headings_text(source) == expected
+    assert normalize_entry_headings_text(expected) == expected
+
+
 @pytest.mark.parametrize("normalize", [postprocess_text, normalize_entry_headings_text])
 def test_wildcard_next_to_unmatched_backticks(normalize) -> None:
     source = "`foo*"
