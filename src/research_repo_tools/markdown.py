@@ -11,8 +11,6 @@ from urllib.parse import quote, unquote
 
 from research_repo_tools.postprocess_changelog import (
     MAX_LINE_WIDTH,
-    _backtick_span_end,
-    _balanced_delimiter_end,
     _reflow_line,
     heading_anchors,
 )
@@ -20,6 +18,7 @@ from research_repo_tools.text_lines import _physical_lines
 
 if TYPE_CHECKING:
     from markdown_it.token import Token
+    from markdown_it.utils import EnvType
 
 
 class _GeneratedLinks:
@@ -131,7 +130,7 @@ def checked_references(blocks: Iterable[ReferenceDefinition], required: set[str]
     return selected
 
 
-def _reference_tokens(text: str) -> tuple[list[Token], list[Token]]:
+def _reference_tokens(text: str, env: EnvType | None = None) -> tuple[list[Token], list[Token]]:
     """Read CommonMark blocks and their reference definitions in document context."""
     from markdown_it import MarkdownIt
     from markdown_it.rules_block import StateBlock, reference
@@ -146,7 +145,7 @@ def _reference_tokens(text: str) -> tuple[list[Token], list[Token]]:
 
     parser = MarkdownIt("commonmark", {"inline_definitions": True})
     parser.block.ruler.at("reference", capture_source)
-    tokens = parser.parse(text)
+    tokens = parser.parse(text, env)
     return tokens, [token for token in tokens if token.type == "definition"]
 
 
@@ -249,11 +248,13 @@ def existing_archive_link_targets(text: str, source: Path) -> set[str]:
 def _map_link_destinations(text: str, destination: Callable[[str], str]) -> str:
     from html import escape
 
+    from markdown_it import MarkdownIt
     from markdown_it.common.normalize_url import normalizeLink
     from markdown_it.helpers import parseLinkDestination
+    from markdown_it.rules_inline import StateInline, image, link
 
     def target(value: str) -> str:
-        start = len(value) - len(value.lstrip(" \t"))
+        start = len(value) - len(value.lstrip(" \t\r\n"))
         parsed = parseLinkDestination(value, start, len(value))
         if not parsed.ok:
             return value
@@ -275,7 +276,8 @@ def _map_link_destinations(text: str, destination: Callable[[str], str]) -> str:
     # CommonMark block parsing distinguishes nested/continued list content
     # from indented code. Its line maps count physical CR, LF and CRLF only.
     lines = re.split(r"(?<=\n)|(?<=\r)(?!\n)", text)
-    tokens, definitions = _reference_tokens(text)
+    env = {}
+    tokens, definitions = _reference_tokens(text, env)
     # Rebase only the destination of a definition. Labels and titles may span
     # lines and contain text that resembles another Markdown link.
     for token in definitions:
@@ -294,8 +296,24 @@ def _map_link_destinations(text: str, destination: Callable[[str], str]) -> str:
         line = lines[row]
         lines[row] = line[:column] + target(line[column:])
 
-    # Scan whole inline blocks so code spans can cross soft breaks. Copy
-    # everything between them verbatim, including fenced and indented code.
+    # Let CommonMark choose the real links. A link may contain an image but
+    # cannot contain another link. Image alt text has its own inline state.
+    parser = MarkdownIt("commonmark")
+
+    def capture(rule: Callable[[StateInline, bool], bool]) -> Callable[[StateInline, bool], bool]:
+        def record(state: StateInline, silent: bool) -> bool:
+            opener = state.pos + (rule is image)
+            if not rule(state, silent):
+                return False
+            if not silent and state is current and state.src[state.pos - 1] == ")":
+                label_end = state.md.helpers.parseLinkLabel(state, opener, rule is link)
+                spans.append((label_end + 2, state.pos - 1))
+            return True
+
+        return record
+
+    parser.inline.ruler.at("link", capture(link))
+    parser.inline.ruler.at("image", capture(image))
     output = []
     cursor = 0
     for token in tokens:
@@ -305,28 +323,16 @@ def _map_link_destinations(text: str, destination: Callable[[str], str]) -> str:
         output.extend(lines[cursor:start])
         block = "".join(lines[start:end])
         cursor = end
-        pieces = []
+        # Keep source offsets for CRLF while parsing soft breaks as LF.
+        source = block.replace("\r\n", " \n").replace("\r", "\n")
+        current = StateInline(source, parser, env, [])
+        spans: list[tuple[int, int]] = []
+        parser.inline.tokenize(current)
         position = 0
-        while position < len(block):
-            if block[position] == "\\" and position + 1 < len(block):
-                pieces.append(block[position : position + 2])
-                position += 2
-                continue
-            if block[position] == "`":
-                end = _backtick_span_end(block, position)
-                pieces.append(block[position:end])
-                position = end
-                continue
-            if block[position] == "[":
-                label = _balanced_delimiter_end(block, position, "[", "]")
-                if label is not None and label < len(block) and block[label] == "(":
-                    end = _balanced_delimiter_end(block, label, "(", ")")
-                    if end is not None:
-                        pieces.append(block[position : label + 1] + target(block[label + 1 : end - 1]) + ")")
-                        position = end
-                        continue
-            pieces.append(block[position])
-            position += 1
-        output.append("".join(pieces))
+        for left, right in spans:
+            output.append(block[position:left])
+            output.append(target(block[left:right]))
+            position = right
+        output.append(block[position:])
     output.extend(lines[cursor:])
     return "".join(output)

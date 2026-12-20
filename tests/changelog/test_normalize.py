@@ -94,6 +94,39 @@ def test_wildcards_in_link_destinations_are_preserved() -> None:
 
 
 @pytest.mark.parametrize("normalize", [postprocess_text, normalize_entry_headings_text])
+def test_wildcard_next_to_unmatched_backticks(normalize) -> None:
+    source = "`foo*"
+    assert normalize(source).removesuffix("\n") == source
+    assert normalize(source + "\n\nUse bar*\n") == source + "\n\nUse `bar*`\n"
+
+
+@pytest.mark.parametrize("normalize", [postprocess_text, normalize_entry_headings_text])
+def test_wildcard_after_a_fenced_table_example(normalize) -> None:
+    example = "~~~text\n| Pattern |\n| --- |\n~~~\n"
+    result = normalize(example + "Use foo*\n")
+    assert result.startswith(example)
+    assert result.endswith("Use `foo*`\n")
+    assert normalize(result) == result
+
+
+def test_code_delimiters_cannot_span_paragraphs_to_hide_angle_escaping() -> None:
+    source = "`start\n\n<Old> and `end\n"
+    assert postprocess_text(source) == "`start\n\n&lt;Old&gt; and `end\n"
+
+
+@pytest.mark.parametrize("normalize", [postprocess_text, normalize_entry_headings_text])
+def test_wildcards_beside_emphasis_with_code_and_an_autolink(normalize) -> None:
+    protected = "*Use `value* name` inside* and <https://example.org/?q=foo*>"
+    assert normalize(f"{protected} with bar*\n") == f"{protected} with `bar*`\n"
+
+
+def test_wildcard_in_prose_exposed_by_angle_escaping() -> None:
+    result = postprocess_text("<Old>\nfoo*\n")
+    assert result == "&lt;Old&gt;\n`foo*`\n"
+    assert postprocess_text(result) == result
+
+
+@pytest.mark.parametrize("normalize", [postprocess_text, normalize_entry_headings_text])
 def test_wildcard_in_prose_immediately_before_a_table(normalize) -> None:
     table = "| Pattern |\n| --- |\n| bar* |\n"
     result = normalize(f"Use foo*\n{table}")

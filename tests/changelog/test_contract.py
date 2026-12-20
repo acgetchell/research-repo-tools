@@ -208,6 +208,24 @@ def test_markdown_relocation_preserves_url_titles_escapes_and_code() -> None:
     assert relocate_links(text, "../../..") == expected
 
 
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("[outer\n[inner](one.md)](two.md)", "[outer\n[inner](../one.md)](two.md)"),
+        ("[outer\nlabel](two.md)", "[outer\nlabel](../two.md)"),
+        ("[outer\n![inner](one.svg)](two.md)", "[outer\n![inner](../one.svg)](../two.md)"),
+        ("[outer\n[inner][doc]](two.md)\n\n[doc]: one.md", "[outer\n[inner][doc]](two.md)\n\n[doc]: ../one.md"),
+    ],
+)
+def test_relocate_only_rendered_links_in_multiline_labels(source: str, expected: str) -> None:
+    from markdown_it import MarkdownIt
+
+    parser = MarkdownIt("commonmark")
+    rendered = parser.render(source)
+    assert parser.render(expected) == rendered.replace('href="', 'href="../').replace('src="', 'src="../')
+    assert relocate_links(source, "..") == expected
+
+
 @pytest.mark.parametrize("prefix", ["A `` delimiter", "An escaped \\` delimiter"])
 def test_literal_backticks_do_not_consume_the_next_code_span(prefix: str) -> None:
     from markdown_it import MarkdownIt

@@ -1200,6 +1200,7 @@ class TestPublishingConsumer:
         )
         assert preview.returncode == 0, preview.stderr
         assert preview.stdout == "- Reviewed notes.\n"
+        assert changelog.tag(config.load(root=root), tag, acceptance=Path(relative), dry_run=True) == preview.stdout
         assert snapshot(state) == before and not git("tag", "--list")
         assert not calls
         reject(relative, "saved evidence expired")
@@ -1209,6 +1210,19 @@ class TestPublishingConsumer:
         assert git("rev-parse", f"refs/tags/{tag}^{{commit}}") == commit
         assert calls == [root, root]
         assert os.environ["CARGO_HOME"] == ambient
+
+    def test_tag_rejects_a_named_record_without_a_benchmark_workflow(self, git_mutations_allowed, capsys):
+        root = self.root.resolve() / "checkout"
+        tag_checkout(root, publishing=True)
+        (root / "tooling/release-workflow.toml").write_bytes(b"schema=1\n")
+        commit_fixture_tree(root, "publish without a benchmark")
+        commit = fixture_git_text(root, "rev-parse", "HEAD")
+        acceptance = root.parent / "release-handoffs/example/project/v1.2.3" / commit / "acceptance.json"
+        acceptance.parent.mkdir(parents=True)
+        acceptance.write_bytes(b"reviewed candidate")
+        assert cli.main(["--root", str(root), "changelog", "tag", "v1.2.3", "--acceptance", str(acceptance)]) == 1
+        assert "--acceptance requires a configured benchmark candidate" in capsys.readouterr().err
+        assert not fixture_git_text(root, "tag", "--list")
 
     def test_nonpublishing_tag_rejects_an_unverifiable_acceptance_and_still_supports_plain_tagging(self, git_mutations_allowed, capsys):
         root = self.root / "checkout"

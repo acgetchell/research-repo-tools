@@ -13,11 +13,14 @@ import tempfile
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from research_repo_tools._diagnostics import CommandParser, workflow_diagnostic
 from research_repo_tools.files import replace_many
 from research_repo_tools.process import ExecutableNotFoundError, run_safe_command
+
+if TYPE_CHECKING:
+    from markdown_it.token import Token
 
 # Markdown line-length limit used by this project.
 MAX_LINE_WIDTH = 160
@@ -749,6 +752,10 @@ def _code_span_wildcard_identifiers(text: str) -> str:
             continue
         if text[position] == "`":
             span_end = _backtick_span_end(text, position)
+            if span_end == _delimiter_run_end(text, position, "`"):
+                # An unmatched delimiter is still the preceding character in prose.
+                position = span_end
+                continue
         elif text[position] == "*":
             span_end = _asterisk_emphasis_span_end(text, position)
         elif text[position] == "[":
@@ -775,26 +782,28 @@ def _code_span_wildcard_identifiers(text: str) -> str:
     return "".join(result)
 
 
-def _normalize_wildcards(text: str) -> str:
-    """Keep soft breaks within labels and exclude definitions and literal blocks."""
+def _changelog_blocks(text: str, *, escape_html: bool) -> list[Token]:
+    """Parse source ranges with pipe tables, treating escaped HTML as prose."""
     from markdown_it import MarkdownIt
 
+    return MarkdownIt("commonmark", {"html": not escape_html}).enable("table").disable("inline").parse(text)
+
+
+def _normalize_wildcards(text: str, *, escape_html: bool = False) -> str:
+    """Keep soft breaks within labels and exclude definitions and literal blocks."""
     if not _WILDCARD_IDENTIFIER_RE.search(text):
         return text
     lines = text.split("\n")
-    table_lines = _table_line_indices(lines)
-    for token in MarkdownIt("commonmark").parse(text):
-        if token.type != "inline" or token.map is None:
-            continue
-        start, end = token.map
-        # CommonMark can group a pipe table with the prose immediately above it.
-        for row in range(start, end + 1):
-            if row != end and row not in table_lines:
-                continue
-            if start < row:
-                block = "\n".join(lines[start:row])
-                lines[start:row] = _code_span_wildcard_identifiers(block).split("\n")
-            start = row + 1
+    in_table = False
+    for token in _changelog_blocks(text, escape_html=escape_html):
+        if token.type == "table_open":
+            in_table = True
+        elif token.type == "table_close":
+            in_table = False
+        elif not in_table and token.type == "inline" and token.map is not None:
+            start, end = token.map
+            block = "\n".join(lines[start:end])
+            lines[start:end] = _code_span_wildcard_identifiers(block).split("\n")
     return "\n".join(lines)
 
 
@@ -1093,54 +1102,16 @@ def _move_code_line(line: str, shift: int) -> str:
     return ""
 
 
-def _table_cells(line: str) -> list[str]:
-    """Split pipe-table cells, respecting escaped pipes and optional borders."""
-    cells: list[str] = []
-    start = position = 0
-    while position < len(line):
-        if line[position] == "\\":
-            position += 2
-            continue
-        if line[position] == "|":
-            cells.append(line[start:position].strip())
-            start = position + 1
-        position += 1
-    cells.append(line[start:].strip())
-    if len(cells) == 1:
-        return []
-    if cells[0] == "":
-        cells.pop(0)
-    if cells and cells[-1] == "":
-        cells.pop()
-    return cells
-
-
 def _table_line_indices(lines: list[str]) -> set[int]:
-    """Recognize pipe tables before applying prose-only transformations."""
-    preserved: set[int] = set()
-    index = 0
-    while index + 1 < len(lines):
-        header = _table_cells(lines[index])
-        separator = _table_cells(lines[index + 1])
-        if not header or len(header) != len(separator) or not all(re.fullmatch(r":?-+:?", cell) for cell in separator):
-            index += 1
-            continue
-        preserved.update((index, index + 1))
-        index += 2
-        # Rows may omit cells and even all pipes. A blank or a new Markdown
-        # block ends the table; prose reflow must never split an existing row.
-        while index < len(lines) and lines[index].strip():
-            row = lines[index].strip()
-            if (
-                _ATX_HEADING_RE.match(row)
-                or row.startswith(">")
-                or re.match(r"(?:[-+*]|[0-9]{1,9}[.)])(?:\s|$)", row)
-                or re.fullmatch(r"(?:-\s*){3,}|(?:_\s*){3,}|(?:\*\s*){3,}", row)
-            ):
-                break
-            preserved.add(index)
-            index += 1
-    return preserved
+    """Use the same table boundaries for prose normalization and reflow."""
+    if not any("|" in line for line in lines):
+        return set()
+    return {
+        index
+        for token in _changelog_blocks("\n".join(lines), escape_html=True)
+        if token.type == "table_open" and token.map is not None
+        for index in range(*token.map)
+    }
 
 
 def _normalize_inline_prose(text: str) -> str:
@@ -1408,7 +1379,7 @@ def postprocess_text(text: str, *, keep_heading_targets: bool = False) -> str:
         keep_heading_targets = _has_local_fragment_link(text.split("\n"))
     # Parse inline ranges before placeholders can turn an adjacent definition
     # into a continuation of an ordinary paragraph.
-    text = _normalize_wildcards(text)
+    text = _normalize_wildcards(text, escape_html=True)
     text, code_blocks = _protect_literal_blocks(text)
     text = _strip_dependabot_metadata(text)
     text = _normalize_inline_prose(text)

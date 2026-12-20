@@ -209,6 +209,13 @@ class TestReleaseConsumer:
             plan_release(tmp_path, "v1.2.4", previous_tag="v1.2.3", release_date="2026-10-01", adapter=adapter)
         assert snapshot(tmp_path) == original
 
+    @pytest.mark.parametrize("pattern", ["absent", "absent/crates/*"])
+    def test_missing_workspace_member_names_the_unmatched_pattern(self, tmp_path, pattern):
+        (tmp_path / "Cargo.toml").write_bytes(f'[workspace]\nmembers=["{pattern}"]\n'.encode())
+        with pytest.raises(ValueError, match="workspace member not found") as error:
+            workspace_member_manifests(tmp_path, checkout=tmp_path)
+        assert pattern in str(error.value)
+
     def test_workspace_expansion_rejects_a_partially_unreadable_inventory(self, tmp_path, monkeypatch):
         (tmp_path / "Cargo.toml").write_bytes(b'[package]\nname="root"\nversion="1.2.3"\n[workspace]\nmembers=["groups/*/packages/*"]\n')
         (tmp_path / "CHANGELOG.md").write_bytes(b"# Changelog\n\n## [1.2.3] - 2026-09-01\n\n- Previous.\n")
