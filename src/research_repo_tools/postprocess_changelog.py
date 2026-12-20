@@ -13,11 +13,14 @@ import tempfile
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from research_repo_tools._diagnostics import CommandParser, workflow_diagnostic
 from research_repo_tools.files import replace_many
 from research_repo_tools.process import ExecutableNotFoundError, run_safe_command
+
+if TYPE_CHECKING:
+    from markdown_it.token import Token
 
 # Markdown line-length limit used by this project.
 MAX_LINE_WIDTH = 160
@@ -140,24 +143,18 @@ _SQUASH_HEADING_KINDS = {
 _TOP_LEVEL_LIST_MARKERS = ("- ", "* ", "• ")
 
 
-def _backtick_span_end(text: str, start: int) -> int | None:
-    """Return the end of a code span whose closing run matches its opener."""
-    delimiter_length = 1
-    while start + delimiter_length < len(text) and text[start + delimiter_length] == "`":
-        delimiter_length += 1
-
-    position = start + delimiter_length
+def _backtick_span_end(text: str, start: int) -> int:
+    """Consume a matched code span or the entire unmatched opening run."""
+    opener_end = _delimiter_run_end(text, start, "`")
+    position = opener_end
     while position < len(text):
         run_start = text.find("`", position)
         if run_start < 0:
-            return None
-        run_end = run_start + 1
-        while run_end < len(text) and text[run_end] == "`":
-            run_end += 1
-        if run_end - run_start == delimiter_length:
-            return run_end
-        position = run_end
-    return None
+            break
+        position = _delimiter_run_end(text, run_start, "`")
+        if position - run_start == opener_end - start:
+            return position
+    return opener_end
 
 
 def _delimiter_run_end(text: str, start: int, delimiter: str) -> int:
@@ -196,10 +193,8 @@ def _asterisk_emphasis_span_end(text: str, start: int) -> int | None:
     position = opener_end
     while position < len(text):
         if text[position] == "`":
-            code_span_end = _backtick_span_end(text, position)
-            if code_span_end is not None:
-                position = code_span_end
-                continue
+            position = _backtick_span_end(text, position)
+            continue
         if text[position] != "*":
             position += 1
             continue
@@ -212,13 +207,16 @@ def _asterisk_emphasis_span_end(text: str, start: int) -> int | None:
 
 
 def _balanced_delimiter_end(text: str, start: int, opening: str, closing: str) -> int | None:
-    """Return the end of a balanced delimiter pair, honoring escapes."""
+    """Balance delimiters, honoring escapes and code spans inside link text."""
     depth = 1
     position = start + 1
     while position < len(text):
         character = text[position]
         if character == "\\" and position + 1 < len(text):
             position += 2
+            continue
+        if opening == "[" and character == "`":
+            position = _backtick_span_end(text, position)
             continue
         if character == opening:
             depth += 1
@@ -738,8 +736,8 @@ def _normalize_entry_heading(line: str) -> str:
     return _body_heading(line, _ENTRY_ATX_HEADING_RE)
 
 
-def _code_span_wildcard_identifiers(line: str) -> str:
-    """Wrap bare wildcard identifiers outside code and emphasis spans."""
+def _code_span_wildcard_identifiers(text: str) -> str:
+    """Wrap bare wildcard identifiers in one Markdown inline block."""
 
     def code_span(match: re.Match[str]) -> str:
         return f"`{match.group(1)}`"
@@ -747,32 +745,78 @@ def _code_span_wildcard_identifiers(line: str) -> str:
     result: list[str] = []
     plain_start = 0
     position = 0
-    while position < len(line):
+    while position < len(text):
         span_end: int | None = None
-        if line[position] == "`":
-            span_end = _backtick_span_end(line, position)
-        elif line[position] == "*":
-            span_end = _asterisk_emphasis_span_end(line, position)
+        if text[position] == "\\":
+            position += 2
+            continue
+        if text[position] == "`":
+            span_end = _backtick_span_end(text, position)
+            if span_end == _delimiter_run_end(text, position, "`"):
+                # An unmatched delimiter is still the preceding character in prose.
+                position = span_end
+                continue
+        elif text[position] == "*":
+            span_end = _asterisk_emphasis_span_end(text, position)
+        elif text[position] == "[":
+            # A bracketed label can be a shortcut reference. Inline link
+            # text still gets normal prose formatting before its destination.
+            label_end = _balanced_delimiter_end(text, position, "[", "]")
+            if label_end is not None and not text.startswith("(", label_end):
+                span_end = label_end
+        elif text.startswith("](", position):
+            span_end = _balanced_delimiter_end(text, position + 1, "(", ")")
+        elif text[position] == "<" and (link := _AUTOLINK_RE.match(text, position)):
+            span_end = link.end()
 
         if span_end is None:
             position += 1
             continue
 
-        result.append(_WILDCARD_IDENTIFIER_RE.sub(code_span, line[plain_start:position]))
-        result.append(line[position:span_end])
+        result.append(_WILDCARD_IDENTIFIER_RE.sub(code_span, text[plain_start:position]))
+        result.append(text[position:span_end])
         position = span_end
         plain_start = position
 
-    result.append(_WILDCARD_IDENTIFIER_RE.sub(code_span, line[plain_start:]))
+    result.append(_WILDCARD_IDENTIFIER_RE.sub(code_span, text[plain_start:]))
     return "".join(result)
 
 
-def normalize_entry_headings_text(text: str) -> str:
-    """Demote entry-local headings without applying broader changelog cleanup."""
+def _changelog_blocks(text: str, *, escape_html: bool) -> list[Token]:
+    """Parse source ranges with pipe tables, treating escaped HTML as prose."""
+    from markdown_it import MarkdownIt
+
+    return MarkdownIt("commonmark", {"html": not escape_html}).enable("table").disable("inline").parse(text)
+
+
+def _normalize_wildcards(text: str, *, escape_html: bool = False) -> str:
+    """Format LF-normalized prose while preserving multiline labels and literal blocks."""
+    if not _WILDCARD_IDENTIFIER_RE.search(text):
+        return text
     lines = text.split("\n")
-    for index, line in _changelog_prose(lines):
-        lines[index] = _code_span_wildcard_identifiers(_normalize_entry_heading(line))
+    in_table = False
+    for token in _changelog_blocks(text, escape_html=escape_html):
+        if token.type == "table_open":
+            in_table = True
+        elif token.type == "table_close":
+            in_table = False
+        elif not in_table and token.type == "inline" and token.map is not None:
+            start, end = token.map
+            block = "\n".join(lines[start:end])
+            lines[start:end] = _code_span_wildcard_identifiers(block).split("\n")
     return "\n".join(lines)
+
+
+def normalize_entry_headings_text(text: str) -> str:
+    """Demote entry-local headings and wrap bare wildcard names in archived prose."""
+    # CommonMark counts CR, LF and CRLF as single breaks. Keep each original
+    # separator while both formatting passes work on the same physical lines.
+    parts = re.split(r"(\r\n?|\n)", text)
+    lines = _normalize_wildcards("\n".join(parts[::2])).split("\n")
+    for index, line in _changelog_prose(lines):
+        lines[index] = _normalize_entry_heading(line)
+    parts[::2] = lines
+    return "".join(parts)
 
 
 def _normalize_horizontal_rule(line: str, result: list[str]) -> str:
@@ -868,8 +912,6 @@ def _normalize_body_line(
 
     if is_isolated_body_heading:
         line = _normalize_squash_heading(line)
-
-    line = _code_span_wildcard_identifiers(line)
 
     if _needs_blank_before(line, result):
         result.append("")
@@ -1064,54 +1106,16 @@ def _move_code_line(line: str, shift: int) -> str:
     return ""
 
 
-def _table_cells(line: str) -> list[str]:
-    """Split pipe-table cells, respecting escaped pipes and optional borders."""
-    cells: list[str] = []
-    start = position = 0
-    while position < len(line):
-        if line[position] == "\\":
-            position += 2
-            continue
-        if line[position] == "|":
-            cells.append(line[start:position].strip())
-            start = position + 1
-        position += 1
-    cells.append(line[start:].strip())
-    if len(cells) == 1:
-        return []
-    if cells[0] == "":
-        cells.pop(0)
-    if cells and cells[-1] == "":
-        cells.pop()
-    return cells
-
-
 def _table_line_indices(lines: list[str]) -> set[int]:
-    """Recognize pipe tables before applying prose-only transformations."""
-    preserved: set[int] = set()
-    index = 0
-    while index + 1 < len(lines):
-        header = _table_cells(lines[index])
-        separator = _table_cells(lines[index + 1])
-        if not header or len(header) != len(separator) or not all(re.fullmatch(r":?-+:?", cell) for cell in separator):
-            index += 1
-            continue
-        preserved.update((index, index + 1))
-        index += 2
-        # Rows may omit cells and even all pipes. A blank or a new Markdown
-        # block ends the table; prose reflow must never split an existing row.
-        while index < len(lines) and lines[index].strip():
-            row = lines[index].strip()
-            if (
-                _ATX_HEADING_RE.match(row)
-                or row.startswith(">")
-                or re.match(r"(?:[-+*]|[0-9]{1,9}[.)])(?:\s|$)", row)
-                or re.fullmatch(r"(?:-\s*){3,}|(?:_\s*){3,}|(?:\*\s*){3,}", row)
-            ):
-                break
-            preserved.add(index)
-            index += 1
-    return preserved
+    """Use the same table boundaries for prose normalization and reflow."""
+    if not any("|" in line for line in lines):
+        return set()
+    return {
+        index
+        for token in _changelog_blocks("\n".join(lines), escape_html=True)
+        if token.type == "table_open" and token.map is not None
+        for index in range(*token.map)
+    }
 
 
 def _normalize_inline_prose(text: str) -> str:
@@ -1137,10 +1141,8 @@ def _normalize_inline_prose(text: str) -> str:
                 end = min(position + 2, len(text))
             elif text[position] == "`":
                 end = _backtick_span_end(text, position)
-                # Code spans cannot cross paragraph boundaries. Keep an
-                # unmatched delimiter run together instead of reopening it
-                # at its second backtick and consuming a later code span.
-                if end is None or re.search(r"\n[ \t]*\n", text[position:end]):
+                # A code span cannot cross a paragraph boundary.
+                if re.search(r"\n[ \t]*\n", text[position:end]):
                     end = _delimiter_run_end(text, position, "`")
             elif text.startswith("](", position):
                 end = _balanced_delimiter_end(text, position + 1, "(", ")")
@@ -1379,6 +1381,9 @@ def postprocess_text(text: str, *, keep_heading_targets: bool = False) -> str:
         # Capture reference-based navigation before literal-block protection
         # temporarily removes multiline definitions from the document.
         keep_heading_targets = _has_local_fragment_link(text.split("\n"))
+    # Parse inline ranges before placeholders can turn an adjacent definition
+    # into a continuation of an ordinary paragraph.
+    text = _normalize_wildcards(text, escape_html=True)
     text, code_blocks = _protect_literal_blocks(text)
     text = _strip_dependabot_metadata(text)
     text = _normalize_inline_prose(text)

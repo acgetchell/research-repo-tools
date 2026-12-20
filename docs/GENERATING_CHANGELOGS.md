@@ -31,8 +31,8 @@ Run `just help` for the complete command list and arguments.
 | `just changelog-rebuild [--apply]` | Preview the complete rebuild diff or explicitly apply it |
 | `just changelog-release TAG [DATE]` | Generate and archive with a citation-owned or explicit ISO date |
 | `just release-notes TAG` | Print notes from the root file or an archive |
-| `just tag TAG [--commit SHA] [--force]` | Create the validated annotated tag and print its target and annotation |
-| `just tag-preview TAG [--commit SHA] [--force]` | Run the tag checks and print the proposed annotation |
+| `just tag TAG [--acceptance PATH] [--commit SHA] [--force]` | Create the annotated tag, verify its target and print its annotation |
+| `just tag-preview TAG [--acceptance PATH] [--commit SHA] [--force]` | Check the candidate and print the proposed annotation |
 
 For a prospective-release preview, use
 `just changelog-preview --tag v1.2.0`.
@@ -197,6 +197,10 @@ and build labels and inline/reference release links are supported. Fenced
 example headings do not create release blocks. Version digits must be ASCII.
 Generation and release metadata use the same parsed headings and date locations.
 Body and archive-introduction reference definitions are retained with their text.
+Start a reference definition block with a blank line after prose, including
+inside lists and blockquotes. CommonMark treats a definition directly after
+prose as part of that paragraph. When updating older changelogs, separate the
+block before generating release notes or moving entries into archives.
 Cross-volume paths that cannot form portable links
 fail before publication rather than embedding developer-specific absolute paths.
 
@@ -239,11 +243,24 @@ publication retain strict validation; `changelog tag` performs the full changelo
 check as well as checking package version and release date before any tag mutation. By default
 the date must be today's UTC date; `release.date-policy = "declared"` explicitly
 permits historical release dates. Oversized annotations link to the complete
-notes. Pass the full reviewed commit SHA to `--commit` to require a clean
-checkout at that commit. A successful `--dry-run` writes only the annotation
-to stdout. For an [unpublished replacement](RECOVERING_RELEASES.md#9-replace-the-local-tag),
-pass the same `--commit` and `--force` arguments to the preview and the actual
-tag recipe. The tag recipe replaces the local ref in one Git operation.
+notes. The CLI requires a clean checkout and defaults to `HEAD`. Pass the full
+reviewed commit SHA to `--commit` to pin that choice.
+
+The packaged recipes run `changelog tag` with [`--isolated-runtime`](toolchain-api.md#isolated-release-runtime-api).
+Both `just tag-preview` and `just tag` need Git, GitHub CLI (`gh`) and the declared
+uv version on absolute PATH entries outside the checkout, even for a local preview.
+Publishing projects automatically recheck saved release evidence before creating a tag.
+For a benchmark-backed release, `--acceptance PATH` also asserts the exact `acceptance.json`
+in the repository, tag and commit directory printed by `just release-status`. Relative paths
+start at the consumer root. A copy, a link or the native backup under `evidence/acceptance.json`
+cannot supply that assertion. Restore the original candidate before retrying.
+
+Preview checks a supplied path and prints only the annotation. It leaves the evidence and Git refs
+unchanged. Use the same arguments for preview and creation, including `--force` for an
+[unpublished replacement](RECOVERING_RELEASES.md#9-replace-the-local-tag).
+After writing the local ref, the CLI checks the tag object and peeled commit with Git replacements
+disabled. If the write times out or verification fails, [inspect the local ref](RECOVERING_RELEASES.md#reconcile-the-tag-push)
+before any further action. Pushing is a separate step.
 
 Regression tests live under `tests/changelog/`, including real Git and git-cliff
 scenarios using minimal disposable repositories.

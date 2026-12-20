@@ -89,8 +89,8 @@ arguments in lexicographic order.
 | `just setup` | Install and verify declared tools, then synchronize the Python environment |
 | `just shared-python-plan VERSION` | Preview mandatory Python-minimum and optional tool-profile adoption outside the old environment |
 | `just shared-python-update VERSION` | Apply the migration and recreate the locked environment and notebook kernel |
-| `just tag TAG [--commit SHA] [--force]` | Verify the target and release prerequisites, then report the created local tag and annotation |
-| `just tag-preview TAG [--commit SHA] [--force]` | Check the reviewed commit and preview the annotation, including for an unpublished replacement |
+| `just tag TAG [--acceptance PATH] [--commit SHA] [--force]` | Recheck evidence, create the local annotated tag and verify its target |
+| `just tag-preview TAG [--acceptance PATH] [--commit SHA] [--force]` | Check the reviewed commit and any named candidate path, then preview the annotation |
 | `just tectonic COMMAND...` | Discover or export existing native dependency environments |
 | `just templates ARGS...` | Export a packaged configuration or workflow template |
 | `just test-all [--reuse]` | Run the ordinary correctness suite or reuse a matching passing receipt |

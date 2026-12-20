@@ -26,7 +26,7 @@ import yaml
 from research_repo_tools import _registry_requests, changelog, cli, config, registry, release_metadata, toolchain, toolchain_config, update_release
 from research_repo_tools.just_inspect import dry_run, inspect_justfile
 from research_repo_tools.process import get_safe_executable
-from research_repo_tools.release_assets import GitHubRelease, ReleaseAsset, ReleaseTarget, serialize_release_target
+from research_repo_tools.release_assets import GitHubRelease, ReleaseAsset, ReleasePublicationUnknownError, ReleaseTarget, serialize_release_target
 from research_repo_tools.release_publishing import (
     RequiredCheck,
     ReviewedRelease,
@@ -38,8 +38,37 @@ from research_repo_tools.release_publishing import (
     verify_publication,
 )
 from tests.doubles import Recorder, attribute, expected_call, raises, returns, scripted, substitute, temporary_mapping
-from tests.fixture_environment import git_environment
-from tests.fixtures import commit_fixture_tree, configure_fixture_git, fixture_git_text, http_response
+from tests.fixture_environment import git_environment, rust_channel
+from tests.fixtures import commit_fixture_tree, configure_fixture_git, fixture_git_text, http_response, snapshot
+
+
+def tag_checkout(root: Path, *, cargo: bool = False, publishing: bool = False) -> str:
+    """Prepare a clean candidate and a distinct earlier commit for tag readback."""
+    root.mkdir()
+    fixture_git_text(root, "init", "--quiet", "--template=")
+    fixture_git_text(root, "config", "core.hooksPath", ".no-hooks")
+    configure_fixture_git(root)
+    fixture_git_text(root, "commit", "--allow-empty", "-m", "previous")
+    manifest = '[project]\nname="sample"\nversion="1.2.3"\nrequires-python=">=3.15"\n[tool.research-repo-tools.release]\ndate-policy="declared"\n'
+    if publishing:
+        uv = subprocess.run([get_safe_executable("uv"), "--version"], check=True, capture_output=True, timeout=30).stdout.decode().split()[1]
+        registry = "crates-io" if cargo else "pypi"
+        manifest += (
+            f'[tool.uv]\nrequired-version="=={uv}"\n[tool.research-repo-tools.publishing]\nregistry="{registry}"\n'
+            'package="sample"\nrepository="example/project"\nrequired-checks=[{name="native",app-id=15368}]\n'
+        )
+        (root / ".python-version").write_bytes(b"3.15\n")
+        (root / "tooling").mkdir()
+        (root / "tooling/release-workflow.toml").write_bytes(b'schema=1\nbenchmark-asset="results.tar.gz"\nbenchmark-workflow="results.yml"\n')
+        (root / "justfile").write_bytes(changelog.template("justfile").encode())
+    if cargo:
+        (root / "Cargo.toml").write_bytes(b'[package]\nname="sample"\nversion="1.2.3"\n')
+        (root / "Cargo.lock").write_bytes(b'version=4\n[[package]]\nname="sample"\nversion="1.2.3"\n')
+        (root / "rust-toolchain.toml").write_bytes(f'[toolchain]\nchannel="{rust_channel()}"\n'.encode())
+    (root / "pyproject.toml").write_bytes(manifest.encode())
+    (root / "CHANGELOG.md").write_bytes(b"# Changelog\n\n## [1.2.3] - 2026-09-01\n\n- Reviewed notes.\n")
+    commit_fixture_tree(root, "candidate")
+    return fixture_git_text(root, "rev-parse", "HEAD")
 
 
 class TestPublishingConsumer:
@@ -158,6 +187,22 @@ class TestPublishingConsumer:
             assert not publish.calls
             publish_reviewed_release(settings, "v1.2.3", target=target)
             assert publish.calls == [expected_call(settings.root, target)]
+
+            def publish_then_lose_notes(*_args):
+                (self.root / "notes-unavailable").touch()
+                return replace(draft, draft=False, immutable=True)
+
+            def read_notes(*_args, **_kwargs):
+                if (self.root / "notes-unavailable").exists():
+                    raise OSError("notes unavailable")
+                return "notes\n", self.root / "CHANGELOG.md", "heading"
+
+            with (
+                substitute("research_repo_tools.changelog.notes", read_notes),
+                substitute("research_repo_tools.release_publishing._publish_release", publish_then_lose_notes),
+                pytest.raises(ReleasePublicationUnknownError, match="inspect before retrying"),
+            ):
+                publish_reviewed_release(settings, "v1.2.3", target=target)
             lookup.action = returns(replace(draft, identifier=10, draft=False, immutable=True))
             with pytest.raises(ValueError):
                 check_reviewed_release(settings, "v1.2.3", event=ReviewedRelease("v1.2.3", sha, 10), target=target)
@@ -1063,8 +1108,9 @@ class TestPublishingConsumer:
             for recipe in ["tag", "tag-preview"]:
                 with subtests.test(recipe=recipe, cargo=cargo):
                     output = dry_run(self.root, recipe, ["v1.2.3", "--commit", "a" * 40]).stderr
-                    assert 'changelog tag "$@"' in output
-                    assert ("toolchain run --tool cargo" in output) == cargo
+                    assert 'python -I -m research_repo_tools changelog tag "$@"' in output
+                    assert "--isolated-runtime" in output
+                    assert "toolchain run" not in output
                     assert ("--dry-run" in output) == (recipe == "tag-preview")
         (self.root / "Cargo.toml").unlink()
         manifest = self.root / "crates" / "app" / "Cargo.toml"
@@ -1072,7 +1118,7 @@ class TestPublishingConsumer:
         manifest.write_bytes(b"[workspace]\nmembers=[]\n")
         recipe = self.root / "justfile"
         recipe.write_bytes(recipe.read_bytes().replace(b'release_cargo := path_exists("Cargo.toml")', b'release_cargo := "true"'))
-        assert "toolchain run --tool cargo" in dry_run(self.root, "tag", ["v1.2.3"]).stderr
+        assert 'python -I -m research_repo_tools changelog tag "$@" --isolated-runtime' in dry_run(self.root, "tag", ["v1.2.3"]).stderr
         assert "toolchain run --tool cargo" in dry_run(self.root, "release-dependencies", []).stderr
         for arguments in [["v1.2.3"], ["v1.2.3", "--previous-release", "v1.2.2", "--date", "2026-09-01", "--dry-run"]]:
             with subtests.test(arguments=arguments):
@@ -1089,6 +1135,179 @@ class TestPublishingConsumer:
         ):
             status = cli.main(["--root", str(self.root), "changelog", "tag", "v1.2.3", "--commit", "a" * 40, "--dry-run"])
         assert (status, output.getvalue(), errors.getvalue()) == (0, notes, "")
+
+    @pytest.mark.parametrize("cargo", [False, True], ids=["python", "cargo"])
+    def test_isolated_tag_asserts_the_reviewed_candidate_before_replaying_evidence(self, cargo, git_mutations_allowed, monkeypatch, capsys):
+        from research_repo_tools import release_backup, release_runtime
+
+        root = self.root.resolve() / "reviewer's checkout"
+        commit = tag_checkout(root, cargo=cargo, publishing=True)
+        git = partial(fixture_git_text, root)
+        tag = "v1.2.3"
+        state = self.root.resolve() / "release-handoffs" / "example" / "project" / tag / commit
+        acceptance = state / "acceptance.json"
+        relative = os.path.relpath(acceptance, root)
+        managed = self.root.resolve() / "managed tools"
+        monkeypatch.setenv("RESEARCH_REPO_TOOLS_HOME", str(managed))
+        ambient = str(self.root.resolve() / "ambient cargo")
+        monkeypatch.setenv("CARGO_HOME", ambient)
+        isolated = SimpleNamespace(flags=SimpleNamespace(isolated=1), executable=sys.executable, prefix=sys.prefix, platform=sys.platform)
+        monkeypatch.setattr(release_runtime, "sys", isolated)
+        calls = []
+
+        def replay(settings, *, require_saved):
+            assert require_saved
+            assert settings.root == root
+            runtime = toolchain.Runtime(toolchain_config.load(settings))
+            assert os.environ["CARGO_HOME"] == (str(runtime.manager / "cargo") if cargo else ambient)
+            calls.append(settings.root)
+            if len(calls) == 1:
+                raise ValueError("saved evidence expired")
+            return state / "evidence", b"selection"
+
+        monkeypatch.setattr(release_backup, "accept_native_evidence", replay)
+        command = ["--root", str(root), "changelog", "tag", tag, "--isolated-runtime"]
+
+        def reject(path, reason, reviewed=commit):
+            arguments = [*command, "--commit", reviewed, "--acceptance", str(path)]
+            assert cli.main(arguments) == 1
+            captured = capsys.readouterr()
+            assert reason in captured.err
+            assert "Created local annotated tag" not in captured.out
+            assert shlex.split(captured.err.splitlines()[-1]) == [sys.executable, "-I", "-m", "research_repo_tools", *arguments]
+            assert git("tag", "--list") == ""
+            assert os.environ["CARGO_HOME"] == ambient
+
+        reject(relative, str(acceptance))
+        assert not state.exists()
+        state.mkdir(parents=True)
+        acceptance.write_bytes(b"reviewed candidate")
+        previous = git("rev-parse", "HEAD^")
+        for copy in (state / "evidence" / acceptance.name, state.with_name(previous) / acceptance.name):
+            copy.parent.mkdir()
+            copy.write_bytes(acceptance.read_bytes())
+            assert copy.read_bytes() == acceptance.read_bytes() and not copy.samefile(acceptance)
+            reject(copy, str(acceptance))
+        reject(relative, "differs from the captured commit", previous)
+        before = snapshot(state)
+        launcher = shlex.join([Path(sys.executable).as_posix(), "-I", "-X", "utf8", "-m", "research_repo_tools"])
+        preview = subprocess.run(
+            [get_safe_executable("just"), "--set", "release_controller", launcher, "tag-preview", tag, "--acceptance", relative],
+            cwd=root,
+            capture_output=True,
+            encoding="utf-8",
+            timeout=60,
+        )
+        assert preview.returncode == 0, preview.stderr
+        assert preview.stdout == "- Reviewed notes.\n"
+        assert changelog.tag(config.load(root=root), tag, acceptance=Path(relative), dry_run=True) == preview.stdout
+        assert snapshot(state) == before and not git("tag", "--list")
+        assert not calls
+        reject(relative, "saved evidence expired")
+        assert cli.main([*command, "--acceptance", relative]) == 0
+        assert f"Created local annotated tag {tag} at {commit}" in capsys.readouterr().out
+        assert git("cat-file", "-t", f"refs/tags/{tag}") == "tag"
+        assert git("rev-parse", f"refs/tags/{tag}^{{commit}}") == commit
+        assert calls == [root, root]
+        assert os.environ["CARGO_HOME"] == ambient
+
+    def test_tag_rejects_a_named_record_without_a_benchmark_workflow(self, git_mutations_allowed, capsys):
+        root = self.root.resolve() / "checkout"
+        tag_checkout(root, publishing=True)
+        (root / "tooling/release-workflow.toml").write_bytes(b"schema=1\n")
+        commit_fixture_tree(root, "publish without a benchmark")
+        commit = fixture_git_text(root, "rev-parse", "HEAD")
+        acceptance = root.parent / "release-handoffs/example/project/v1.2.3" / commit / "acceptance.json"
+        acceptance.parent.mkdir(parents=True)
+        acceptance.write_bytes(b"reviewed candidate")
+        assert cli.main(["--root", str(root), "changelog", "tag", "v1.2.3", "--acceptance", str(acceptance)]) == 1
+        assert "--acceptance requires a configured benchmark candidate" in capsys.readouterr().err
+        assert not fixture_git_text(root, "tag", "--list")
+
+    def test_nonpublishing_tag_rejects_an_unverifiable_acceptance_and_still_supports_plain_tagging(self, git_mutations_allowed, capsys):
+        root = self.root / "checkout"
+        commit = tag_checkout(root)
+        command = ["--root", str(root), "changelog", "tag", "v1.2.3"]
+        assert cli.main([*command, "--acceptance", "acceptance.json"]) == 1
+        assert "--acceptance requires a configured publishing repository" in capsys.readouterr().err
+        assert not fixture_git_text(root, "tag", "--list")
+        assert cli.main(command) == 0
+        assert fixture_git_text(root, "cat-file", "-t", "refs/tags/v1.2.3") == "tag"
+        assert fixture_git_text(root, "rev-parse", "refs/tags/v1.2.3^{commit}") == commit
+
+    @pytest.mark.parametrize("result", ["missing", "lightweight", "wrong target"])
+    def test_successful_tag_write_requires_an_annotated_local_ref_at_the_reviewed_commit(self, result, git_mutations_allowed, monkeypatch, capsys):
+        root = self.root / "checkout"
+        commit = tag_checkout(root)
+        git = partial(fixture_git_text, root)
+        tag = "v1.2.3"
+        ref = f"refs/tags/{tag}"
+        run = changelog.run_command_bytes
+        writes = []
+
+        def simulate_write(program, args, **kwargs):
+            if "tag" not in args or "-a" not in args:
+                return run(program, args, **kwargs)
+            writes.append(args)
+            if result == "missing":
+                git("branch", ref, commit)
+            elif result == "lightweight":
+                git("tag", tag, commit)
+            else:
+                git("tag", "-a", tag, "-m", "wrong", "HEAD^")
+                git("tag", "-a", "replacement", "-m", "substitute", commit)
+                git("replace", ref, "refs/tags/replacement")
+                assert git("rev-parse", f"{ref}^{{commit}}") == commit
+                assert git("--no-replace-objects", "rev-parse", f"{ref}^{{commit}}") != commit
+            return subprocess.CompletedProcess(args, 0, b"", b"")
+
+        monkeypatch.setattr(changelog, "run_command_bytes", simulate_write)
+        status = cli.main(["--root", str(root), "changelog", "tag", tag, "--commit", commit, "--force"])
+        captured = capsys.readouterr()
+        assert len(writes) == 1
+        assert status == 1, captured
+        assert "Created local annotated tag" not in captured.out and "Reviewed notes" not in captured.out
+        assert "Stop before pushing" in captured.err and commit in captured.err
+        assert f"git --no-pager --no-replace-objects show-ref --verify --dereference {ref}" in captured.err
+        assert "Resume in a POSIX shell" not in captured.err
+        assert (tag in git("tag", "--list").splitlines()) == (result != "missing")
+
+    @pytest.mark.parametrize("failure", ["timeout", "signal", "windows-interrupt", "io", "ref-moved"])
+    def test_uncertain_force_tag_requires_inspection_before_retry(self, monkeypatch, capsys, failure):
+        commit = "a" * 40
+        (self.root / "pyproject.toml").write_bytes(b'[project]\nname="sample"\nversion="1.2.3"\n[tool.research-repo-tools.release]\ndate-policy="declared"\n')
+        (self.root / "CHANGELOG.md").write_bytes(b"# Changelog\n\n## [1.2.3] - 2026-09-01\n\n- Ready.\n")
+        writes = []
+        objects = iter([b"b" * 40, b"c" * 40])
+
+        def git(_executable, arguments, **_kwargs):
+            assert "--no-replace-objects" in arguments
+            output = b""
+            if "tag" in arguments:
+                writes.append(arguments)
+                if failure == "timeout":
+                    raise subprocess.TimeoutExpired(arguments, 10)
+                if failure == "signal":
+                    raise subprocess.CalledProcessError(-15, arguments)
+                if failure == "windows-interrupt":
+                    raise subprocess.CalledProcessError(0xC000013A, arguments)
+                if failure == "io":
+                    raise OSError("lost contact with Git")
+            elif "--hash" in arguments:
+                output = next(objects)
+            elif "cat-file" in arguments:
+                output = b"tag"
+            elif "rev-parse" in arguments:
+                output = commit.encode()
+            return subprocess.CompletedProcess(arguments, 0, output, b"")
+
+        monkeypatch.setattr(changelog, "run_command_bytes", git)
+        with substitute("research_repo_tools.release_assets.require_release_checkout", returns(None)):
+            assert cli.main(["--root", str(self.root), "changelog", "tag", "v1.2.3", "--commit", commit, "--force"]) == 1
+        diagnostic = capsys.readouterr().err
+        assert len(writes) == 1 and "-f" in writes[0]
+        assert "Inspect the local ref" in diagnostic and "refs/tags/v1.2.3" in diagnostic
+        assert "Resume in a POSIX shell" not in diagnostic
 
     def test_tag_metadata_failure_preserves_preview_and_force_in_recovery_command(self):
         policy = self.root / "reviewer's policy.toml"
@@ -1109,6 +1328,9 @@ class TestPublishingConsumer:
             assert cli.main([*globals_, *tag_args]) == 1
             recovery_args = ["REVIEWED_COMMIT" if value == commit else value for value in tag_args]
             assert shlex.split(errors.getvalue().splitlines()[-1]) == ["research-repo-tools", *globals_, *recovery_args]
+            assertion = ["--acceptance", str(self.root / "reviewer's candidate" / "acceptance.json")]
+            assert cli.main([*tag_args, *assertion]) == 1
+            assert shlex.split(errors.getvalue().splitlines()[-1]) == ["just", "tag-preview", "v1.2.3", "--commit", "REVIEWED_COMMIT", *assertion, "--force"]
         assert not tag.calls
 
     def test_tag_cli_checks_reviewed_commit_and_resumes_after_offline_preflight(self, subtests, git_mutations_allowed):

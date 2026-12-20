@@ -297,13 +297,15 @@ def measure_schedule(
                 if journal and marker not in retained:
                     journal.accept(marker, {"trial": index + 1, **({"lifecycle": LIFECYCLE_SCHEMA} if lifecycle_enabled else {})})
                 trial_events = [event for event in events if event["trial"] == index + 1]
+                if trial_events:
+                    _event_timestamp(trial_events[0], parser.previous_end)
                 recovery = replay_trial(trial_events, plan, index + 1)
                 receipts = list(recovery.receipts)
 
                 def event(item: dict[str, Any]) -> None:
                     value = {"trial": index + 1, **item}
                     # Reject a backward clock step before it can poison the journal.
-                    _event_timestamp(value, _event_timestamp(trial_events[-1]) if trial_events else 0)
+                    _event_timestamp(value, _event_timestamp(trial_events[-1]) if trial_events else parser.previous_end)
                     if journal:
                         journal.append_event(value)
                     trial_events.append(value)

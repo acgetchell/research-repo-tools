@@ -83,18 +83,24 @@ including changelog and release recipes.
 | `just publish-check` | Check the current built wheel and sdist with strict Twine validation; no build or upload |
 | `just python-check` | Check formatting, lint, and strict types for the complete Python inventory |
 | `just release-assets COMMAND...` | Prepare drafts, retrieve original receipts, verify release targets or explicitly upload attachments |
+| `just release-benchmarks TAG [ARGS...]` | Dispatch verification of the configured benchmark attachment |
 | `just release-check TAG` | Check final release metadata and generated notes |
 | `just release-dependencies` | Verify configured upstream tooling provenance before release work |
 | `just release-dependency-builds` | Build selected source dependencies and retain authenticated wheel receipts |
 | `just release-draft TAG` | Wait for preparation, then capture or revalidate the draft target and print its path |
 | `just release-evidence [ISSUE or COMMAND...]` | Save signed CI evidence locally and to a matching tracker if present, or run a shared evidence command |
 | `just release-first TAG DATE` | Prepare a first release after checking stable published history |
+| `just release-inspect TAG` | Compare the captured draft and changelog with the staged transfer |
 | `just release-notes TAG` | Print reviewed generated release notes |
-| `just release-publish TAG` | Approve a validated draft GitHub Release and trigger its registry workflow |
+| `just release-publish TAG [ARGS...]` | Publish the reviewed GitHub draft using its frozen inventory |
 | `just release-recover ACTION TAG` | Run one [unpublished-candidate recovery step](docs/RECOVERING_RELEASES.md#replace-an-unpublished-candidate): `record`, `notes`, `tag`, or `push` |
 | `just release-registry TAG --expect absent\|present` | Check exact version visibility using the configured package and registry |
 | `just release-reuse COMMIT ARGS...` | Save verified PR source-check evidence for an explicit squash release commit |
+| `just release-review TAG` | Compare the draft inventory with the accepted files and freeze its digest |
 | `just release-runtime COMMAND...` | Resolve, record, install or verify a dedicated isolated runtime |
+| `just release-stage [ARGS...]` | Stage or resume the authenticated release on its original draft |
+| `just release-status [ARGS...]` | Inspect the retained records for the release commit |
+| `just release-upload TAG [ARGS...]` | Request the protected registry deployment or resume its existing run |
 | `just release-verify TAG [ARGS...]` | Verify the exact registry version and GitHub Release/assets |
 | `just release-version-check` | Check synchronized metadata and complete dated release notes |
 | `just review [base]` | Run opt-in CodeRabbit review of branch and local changes |
@@ -222,8 +228,9 @@ Successful main-push runs retain immutable distributions and signed
 producer/validation evidence for 30 days. The [release workflows](docs/RELEASING.md)
 select that exact commit's complete main-push attempt and attach the same bytes
 with original validation and promotion provenance to a draft GitHub Release.
-Publishing that release triggers both provenance checks and the approval-gated
-PyPI upload without rebuilding or rerunning the native test matrix.
+Publishing the GitHub release triggers provenance verification. After it succeeds,
+use `just release-upload TAG` to request the approval-gated PyPI upload of those
+same distributions without rebuilding or rerunning the native test matrix.
 
 `just check` checks formatting, then lint, then strict types for every tracked and nonignored Python
 file using shared selection, including `src`, `scripts`, and `tests`. It also runs

@@ -360,7 +360,11 @@ original acquisition, candidate policy and benchmark acceptance.
 just tag "$TAG"
 ```
 
-Inspect the annotation and confirm its peeled commit is the reviewed merge SHA.
+The command rechecks the saved evidence, creates the local annotated tag and verifies its peeled commit.
+Compare the printed SHA and annotation with the reviewed release. Stop if the command fails.
+For a benchmark-backed release, you can also supply `--acceptance "$HANDOFF/acceptance.json"`
+with `HANDOFF` set to the commit directory printed by `just release-status`. The separate
+`evidence/acceptance.json` records the native CI backup.
 
 [Check the local tag](RECOVERING_RELEASES.md#reconcile-the-tag-push).
 

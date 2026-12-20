@@ -11,16 +11,14 @@ from urllib.parse import quote, unquote
 
 from research_repo_tools.postprocess_changelog import (
     MAX_LINE_WIDTH,
-    _backtick_span_end,
-    _balanced_delimiter_end,
     _reflow_line,
     heading_anchors,
 )
 from research_repo_tools.text_lines import _physical_lines
 
 if TYPE_CHECKING:
-    from markdown_it import MarkdownIt
     from markdown_it.token import Token
+    from markdown_it.utils import EnvType
 
 
 class _GeneratedLinks:
@@ -117,7 +115,6 @@ class ReferenceDefinition:
     end: int
     source: str
     standalone: str
-    legacy: bool
     top_level: bool = True
 
 
@@ -133,21 +130,8 @@ def checked_references(blocks: Iterable[ReferenceDefinition], required: set[str]
     return selected
 
 
-def _literal_reference_line(parser: MarkdownIt, token: Token, row: int) -> bool:
-    """Check a legacy definition's position in inline code or HTML using the same Markdown parser."""
-    if not any(child.type in {"code_inline", "html_inline"} for child in token.children or []):
-        return False
-    marker = "RRTREFERENCE"
-    while marker in token.content:
-        marker += "X"
-    lines = token.content.split("\n")
-    lines[row] = lines[row].replace("[", "[" + marker, 1)
-    inline = parser.parseInline("\n".join(lines))[0]
-    return any(child.type in {"code_inline", "html_inline"} and marker in child.content for child in inline.children or [])
-
-
-def _reference_tokens(text: str, lines: list[str]) -> tuple[list[Token], list[Token]]:
-    """Read CommonMark blocks and recognize the one-line references used by older changelogs."""
+def _reference_tokens(text: str, env: EnvType | None = None) -> tuple[list[Token], list[Token]]:
+    """Read CommonMark blocks and their reference definitions in document context."""
     from markdown_it import MarkdownIt
     from markdown_it.rules_block import StateBlock, reference
 
@@ -161,25 +145,8 @@ def _reference_tokens(text: str, lines: list[str]) -> tuple[list[Token], list[To
 
     parser = MarkdownIt("commonmark", {"inline_definitions": True})
     parser.block.ruler.at("reference", capture_source)
-    tokens = parser.parse(text)
-    definitions = []
-    for token in tokens:
-        if token.type == "definition" and token.map is not None:
-            definitions.append(token)
-        elif token.type == "inline" and token.map is not None:
-            # A definition immediately after prose is a lazy paragraph continuation
-            # in CommonMark. Only retry a candidate prose line, never a code block.
-            for row in range(*token.map):
-                if re.match(r"^ {0,3}\[[^\]\n]+\]:[ \t]*\S", lines[row]) and not _literal_reference_line(parser, token, row - token.map[0]):
-                    for definition in parser.parse(lines[row]):
-                        if definition.type == "definition":
-                            definition.meta["legacy"] = True
-                            definition.map = [row, row + 1]
-                            # Re-parsing one line loses its container. The inline
-                            # token sits one level below the original paragraph.
-                            definition.level = token.level - 1
-                            definitions.append(definition)
-    return tokens, definitions
+    tokens = parser.parse(text, env)
+    return tokens, [token for token in tokens if token.type == "definition"]
 
 
 def reference_blocks(text: str, *, top_level_only: bool = False) -> list[ReferenceDefinition]:
@@ -187,7 +154,7 @@ def reference_blocks(text: str, *, top_level_only: bool = False) -> list[Referen
     if "]:" not in text:
         return []
     lines = _physical_lines(text)
-    _, definitions = _reference_tokens(text, lines)
+    _, definitions = _reference_tokens(text)
     result = []
     for token in definitions:
         if token.map is not None and (not top_level_only or token.level == 0):
@@ -201,7 +168,6 @@ def reference_blocks(text: str, *, top_level_only: bool = False) -> list[Referen
                     end,
                     "\n".join(lines[start:end]),
                     token.meta["standalone"],
-                    token.meta.get("legacy", False),
                     token.level == 0,
                 )
             )
@@ -282,11 +248,13 @@ def existing_archive_link_targets(text: str, source: Path) -> set[str]:
 def _map_link_destinations(text: str, destination: Callable[[str], str]) -> str:
     from html import escape
 
+    from markdown_it import MarkdownIt
     from markdown_it.common.normalize_url import normalizeLink
     from markdown_it.helpers import parseLinkDestination
+    from markdown_it.rules_inline import StateInline, image, link
 
     def target(value: str) -> str:
-        start = len(value) - len(value.lstrip(" \t"))
+        start = len(value) - len(value.lstrip(" \t\r\n"))
         parsed = parseLinkDestination(value, start, len(value))
         if not parsed.ok:
             return value
@@ -308,15 +276,13 @@ def _map_link_destinations(text: str, destination: Callable[[str], str]) -> str:
     # CommonMark block parsing distinguishes nested/continued list content
     # from indented code. Its line maps count physical CR, LF and CRLF only.
     lines = re.split(r"(?<=\n)|(?<=\r)(?!\n)", text)
-    tokens, definitions = _reference_tokens(text, lines)
-    code_lines = {index for token in tokens if token.type in {"fence", "code_block"} and token.map is not None for index in range(*token.map)}
+    env = {}
+    tokens, definitions = _reference_tokens(text, env)
     # Rebase only the destination of a definition. Labels and titles may span
     # lines and contain text that resembles another Markdown link.
-    definition_targets: dict[int, int | None] = {}
     for token in definitions:
         if token.map is None:
             continue
-        definition_targets.update(dict.fromkeys(range(*token.map)))
         label_lines = token.meta["label"].split("\n")
         row = token.map[0] + len(label_lines) - 1
         _, separator, rest = lines[row].partition(label_lines[-1] + "]:")
@@ -327,36 +293,46 @@ def _map_link_destinations(text: str, destination: Callable[[str], str]) -> str:
         else:
             row += 1
             column = len(lines[row]) - len(lines[row].lstrip(" \t>"))
-        definition_targets[row] = column
+        line = lines[row]
+        lines[row] = line[:column] + target(line[column:])
+
+    # Let CommonMark choose the real links. A link may contain an image but
+    # cannot contain another link. Image alt text has its own inline state.
+    parser = MarkdownIt("commonmark")
+
+    def capture(rule: Callable[[StateInline, bool], bool]) -> Callable[[StateInline, bool], bool]:
+        def record(state: StateInline, silent: bool) -> bool:
+            opener = state.pos + (rule is image)
+            if not rule(state, silent):
+                return False
+            if not silent and state is current and state.src[state.pos - 1] == ")":
+                label_end = state.md.helpers.parseLinkLabel(state, opener, rule is link)
+                spans.append((label_end + 2, state.pos - 1))
+            return True
+
+        return record
+
+    parser.inline.ruler.at("link", capture(link))
+    parser.inline.ruler.at("image", capture(image))
     output = []
-    for index, line in enumerate(lines):
-        if index in code_lines:
-            output.append(line)
+    cursor = 0
+    for token in tokens:
+        if token.type != "inline" or token.map is None:
             continue
-        if index in definition_targets:
-            column = definition_targets[index]
-            output.append(line if column is None else line[:column] + target(line[column:]))
-            continue
-        pieces = []
+        start, end = token.map
+        output.extend(lines[cursor:start])
+        block = "".join(lines[start:end])
+        cursor = end
+        # Keep source offsets for CRLF while parsing soft breaks as LF.
+        source = block.replace("\r\n", " \n").replace("\r", "\n")
+        current = StateInline(source, parser, env, [])
+        spans: list[tuple[int, int]] = []
+        parser.inline.tokenize(current)
         position = 0
-        while position < len(line):
-            if line[position] == "\\" and position + 1 < len(line):
-                pieces.append(line[position : position + 2])
-                position += 2
-                continue
-            if line[position] == "`" and (end := _backtick_span_end(line, position)) is not None:
-                pieces.append(line[position:end])
-                position = end
-                continue
-            if line[position] == "[":
-                label = _balanced_delimiter_end(line, position, "[", "]")
-                if label is not None and label < len(line) and line[label] == "(":
-                    end = _balanced_delimiter_end(line, label, "(", ")")
-                    if end is not None:
-                        pieces.append(line[position : label + 1] + target(line[label + 1 : end - 1]) + ")")
-                        position = end
-                        continue
-            pieces.append(line[position])
-            position += 1
-        output.append("".join(pieces))
+        for left, right in spans:
+            output.append(block[position:left])
+            output.append(target(block[left:right]))
+            position = right
+        output.append(block[position:])
+    output.extend(lines[cursor:])
     return "".join(output)

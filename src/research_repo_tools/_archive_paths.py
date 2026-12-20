@@ -1,4 +1,4 @@
-"""Standard-library archive path checks shared with install-free release runners."""
+"""Standard-library archive checks shared with install-free release runners."""
 
 import ntpath
 import unicodedata
@@ -6,6 +6,28 @@ from pathlib import PurePosixPath
 
 # Ancestor tracking keeps the full spelling of each directory prefix.
 _MAX_MEMBER_COMPONENTS = 128
+
+
+def archive_errors() -> tuple[type[Exception], ...]:
+    """Return format and decoder errors available on this Python build."""
+    import tarfile
+    import zipfile
+    import zlib
+
+    errors: tuple[type[Exception], ...] = (tarfile.TarError, zipfile.BadZipFile, EOFError, zlib.error)
+    try:
+        from lzma import LZMAError
+    except ImportError:
+        pass
+    else:
+        errors += (LZMAError,)
+    try:
+        from compression.zstd import ZstdError
+    except ImportError:
+        pass
+    else:
+        errors += (ZstdError,)
+    return errors
 
 
 def _member_path(name: str, *, directory: bool) -> PurePosixPath:

@@ -86,6 +86,141 @@ def test_prose_escaping_preserves_code_across_section_boundaries(fence: str) -> 
     assert postprocess_text(result) == result
 
 
+def test_wildcards_in_link_destinations_are_preserved() -> None:
+    link = "[lookup](https://example.org/search?q=foo*)"
+    result = postprocess_text(f"# Changelog\n\n## [Unreleased]\n\n- {link} supports foo*\n")
+    assert f"{link} supports `foo*`" in result
+    assert postprocess_text(result) == result
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("Use foo*\r\rUse bar*\r", "Use `foo*`\r\rUse `bar*`\r"),
+        ("## Use foo*\r\n\rUse bar*\n\nLast baz*", "#### Use `foo*`\r\n\rUse `bar*`\n\nLast `baz*`"),
+    ],
+)
+def test_archive_wildcards_preserve_physical_line_endings(source: str, expected: str) -> None:
+    assert normalize_entry_headings_text(source) == expected
+    assert normalize_entry_headings_text(expected) == expected
+
+
+@pytest.mark.parametrize("normalize", [postprocess_text, normalize_entry_headings_text])
+def test_wildcard_next_to_unmatched_backticks(normalize) -> None:
+    source = "`foo*"
+    assert normalize(source).removesuffix("\n") == source
+    assert normalize(source + "\n\nUse bar*\n") == source + "\n\nUse `bar*`\n"
+
+
+@pytest.mark.parametrize("normalize", [postprocess_text, normalize_entry_headings_text])
+def test_wildcard_after_a_fenced_table_example(normalize) -> None:
+    example = "~~~text\n| Pattern |\n| --- |\n~~~\n"
+    result = normalize(example + "Use foo*\n")
+    assert result.startswith(example)
+    assert result.endswith("Use `foo*`\n")
+    assert normalize(result) == result
+
+
+def test_code_delimiters_cannot_span_paragraphs_to_hide_angle_escaping() -> None:
+    source = "`start\n\n<Old> and `end\n"
+    assert postprocess_text(source) == "`start\n\n&lt;Old&gt; and `end\n"
+
+
+@pytest.mark.parametrize("normalize", [postprocess_text, normalize_entry_headings_text])
+def test_wildcards_beside_emphasis_with_code_and_an_autolink(normalize) -> None:
+    protected = "*Use `value* name` inside* and <https://example.org/?q=foo*>"
+    assert normalize(f"{protected} with bar*\n") == f"{protected} with `bar*`\n"
+
+
+def test_wildcard_in_prose_exposed_by_angle_escaping() -> None:
+    result = postprocess_text("<Old>\nfoo*\n")
+    assert result == "&lt;Old&gt;\n`foo*`\n"
+    assert postprocess_text(result) == result
+
+
+@pytest.mark.parametrize("normalize", [postprocess_text, normalize_entry_headings_text])
+def test_wildcard_in_prose_immediately_before_a_table(normalize) -> None:
+    table = "| Pattern |\n| --- |\n| bar* |\n"
+    result = normalize(f"Use foo*\n{table}")
+    assert result == f"Use `foo*`\n{table}"
+    assert normalize(result) == result
+
+
+@pytest.mark.parametrize("normalize", [postprocess_text, normalize_entry_headings_text])
+def test_wildcard_inside_link_code_with_a_closing_bracket(normalize) -> None:
+    from markdown_it import MarkdownIt
+
+    source = "See [the command `echo ']' foo* bar`](guide) and foo*\n"
+    result = normalize(source)
+    assert result == "See [the command `echo ']' foo* bar`](guide) and `foo*`\n"
+    rendered = MarkdownIt("commonmark").render(result)
+    assert "<a href=\"guide\">the command <code>echo ']' foo* bar</code></a> and <code>foo*</code>" in rendered
+    assert normalize(result) == result
+
+
+@pytest.mark.parametrize("normalize", [postprocess_text, normalize_entry_headings_text])
+@pytest.mark.parametrize("usage", ["[lookup][foo*]", "[foo*][]", "[foo*]", "![lookup][FOO*]"])
+def test_wildcard_reference_labels_still_resolve_beside_bare_identifiers(normalize, usage: str) -> None:
+    from markdown_it import MarkdownIt
+
+    definition = "[foo*]: https://example.org/"
+    source = f"# Changelog\n\n## [Unreleased]\n\n- {usage} supports foo*\n\n{definition}\n"
+    result = normalize(source)
+    assert f"{usage} supports `foo*`" in result
+    assert definition in result
+    targets = [
+        token.attrGet("src" if token.type == "image" else "href")
+        for block in MarkdownIt("commonmark").parse(result)
+        for token in block.children or ()
+        if token.type in {"link_open", "image"}
+    ]
+    assert targets == ["https://example.org/"]
+    assert normalize(result) == result
+
+
+@pytest.mark.parametrize("normalize", [postprocess_text, normalize_entry_headings_text])
+@pytest.mark.parametrize(
+    ("usage", "definition"),
+    [("[lookup][foo*\nbar]", "[foo* bar]"), ("[foo* bar][]", "[foo*\nbar]")],
+)
+def test_wildcard_reference_across_soft_breaks(normalize, usage: str, definition: str) -> None:
+    from markdown_it import MarkdownIt
+
+    source = f"Use {usage} and foo*\n\n{definition}: https://example.org/\n"
+    parser = MarkdownIt("commonmark")
+    link = '<a href="https://example.org/">'
+    assert link in parser.render(source)
+    result = normalize(source)
+    assert result == source.replace("and foo*", "and `foo*`")
+    assert link in parser.render(result)
+    assert normalize(result) == result
+
+
+@pytest.mark.parametrize("normalize", [postprocess_text, normalize_entry_headings_text])
+def test_wildcard_query_in_reference_destination(normalize) -> None:
+    from markdown_it import MarkdownIt
+
+    definition = "[guide]: https://example.org/search?q=foo*"
+    source = f"See [guide] for foo*\n\n{definition}\n"
+    result = normalize(source)
+    assert "for `foo*`" in result
+    assert definition in result
+    assert '<a href="https://example.org/search?q=foo*">guide</a>' in MarkdownIt("commonmark").render(result)
+    assert normalize(result) == result
+
+
+@pytest.mark.parametrize("normalize", [postprocess_text, normalize_entry_headings_text])
+def test_wildcard_query_after_a_multiline_definition(normalize) -> None:
+    from markdown_it import MarkdownIt
+
+    source = "See [a] and [b].\n\n[a]:\n  /one\n[b]: https://example.org/?q=foo*\n"
+    parser = MarkdownIt("commonmark")
+    assert '<a href="/one">a</a> and <a href="https://example.org/?q=foo*">b</a>' in parser.render(source)
+    result = normalize(source)
+    assert result == source
+    assert normalize(result) == result
+
+
 def test_prose_escaping_preserves_markdown_syntax_and_literal_code() -> None:
     source = (
         "# Changelog\n\n## [Unreleased]\n\n### Added\n\n"

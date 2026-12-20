@@ -23,7 +23,6 @@ import tempfile
 import time
 import tomllib
 import zipfile
-import zlib
 from collections.abc import Callable, Iterator, Mapping, MutableMapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -33,7 +32,7 @@ from typing import Any
 from urllib.parse import quote
 
 if __package__ not in (None, ""):
-    from research_repo_tools._archive_paths import ArchivePaths
+    from research_repo_tools._archive_paths import ArchivePaths, archive_errors
     from research_repo_tools._console import console_text, write_stdout
     from research_repo_tools._diagnostics import CommandParser, format_exception_diagnostics
     from research_repo_tools._diagnostics import redact_credentials as redact_release_diagnostic
@@ -44,7 +43,8 @@ else:
     # The install-free runner loads reviewed sibling source, never site packages.
     import runpy
 
-    ArchivePaths = runpy.run_path(str(Path(__file__).with_name("_archive_paths.py")))["ArchivePaths"]
+    _archive_helpers = runpy.run_path(str(Path(__file__).with_name("_archive_paths.py")))
+    ArchivePaths, archive_errors = _archive_helpers["ArchivePaths"], _archive_helpers["archive_errors"]
     _console_helpers = runpy.run_path(str(Path(__file__).with_name("_console.py")))
     console_text, write_stdout = _console_helpers["console_text"], _console_helpers["write_stdout"]
     _diagnostic_helpers = runpy.run_path(str(Path(__file__).with_name("_diagnostics.py")))
@@ -86,6 +86,7 @@ VALIDATION_BUNDLE = "validation.sigstore.json"
 SCHEMA = "research-repo-tools/validated-distributions/v1"
 PROMOTION = "https://github.com/acgetchell/research-repo-tools/attestations/release-promotion/v1"
 MAX_BYTES = 32 * 1024 * 1024
+_IN_MEMORY_ARCHIVE_ERRORS = (*archive_errors(), NotImplementedError, OSError)
 _DEFAULT_WAIT_ATTEMPTS = 241
 _DEFAULT_WAIT_INTERVAL = 30
 _MAX_WAIT_ATTEMPTS = 721
@@ -877,17 +878,20 @@ def download_artifact(
         payload = _download_zip(repository, identifier, expected_size)
     if len(payload) != expected_size or f"sha256:{_sha(payload)}" != artifact.get("digest"):
         raise ValueError("downloaded artifact ZIP size or SHA-256 differs from immutable API identity")
-    with zipfile.ZipFile(io.BytesIO(payload)) as archive:
-        members = archive.infolist()
-        found = {member.orig_filename for member in members}
-        if len(members) != len(found) or not set(names) <= found <= set(allowed):
-            optional = f" plus any of {optional_names}" if optional_names else ""
-            raise ValueError(f"artifact must contain exactly {names}{optional}")
-        if any(member.is_dir() or member.flag_bits & 1 or stat.S_IFMT(member.external_attr >> 16) not in (0, stat.S_IFREG) for member in members):
-            raise ValueError("artifact entries must be regular, unencrypted files")
-        if any(member.file_size <= 0 for member in members) or sum(member.file_size for member in members) > expanded_limit:
-            raise ValueError("artifact expanded size exceeds the release bound")
-        contents = {member.filename: archive.read(member) for member in members}
+    try:
+        with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+            members = archive.infolist()
+            found = {member.orig_filename for member in members}
+            if len(members) != len(found) or not set(names) <= found <= set(allowed):
+                optional = f" plus any of {optional_names}" if optional_names else ""
+                raise ValueError(f"artifact must contain exactly {names}{optional}")
+            if any(member.is_dir() or member.flag_bits & 1 or stat.S_IFMT(member.external_attr >> 16) not in (0, stat.S_IFREG) for member in members):
+                raise ValueError("artifact entries must be regular, unencrypted files")
+            if any(member.file_size <= 0 for member in members) or sum(member.file_size for member in members) > expanded_limit:
+                raise ValueError("artifact expanded size exceeds the release bound")
+            contents = {member.filename: archive.read(member) for member in members}
+    except _IN_MEMORY_ARCHIVE_ERRORS as error:
+        raise ValueError(f"invalid or unsupported artifact ZIP {identifier}: {error}") from error
     recording = None
     if backup is not None and not backup.replay:
         backup.directory.stat()  # Require the private recording directory before creating the destination.
@@ -994,7 +998,7 @@ def verify_distributions(
             raise ValueError("distribution inventory exceeds the total byte bound")
         try:
             metadata = BytesParser().parsebytes(_distribution_metadata(payload, name, prefix))
-        except (OSError, EOFError, zlib.error, tarfile.TarError, zipfile.BadZipFile) as error:
+        except _IN_MEMORY_ARCHIVE_ERRORS as error:
             raise ValueError("distribution is not a readable wheel or sdist") from error
         package_names = metadata.get_all("Name", [])
         if len(package_names) != 1 or _python_package(package_names[0]) != _python_package(package) or metadata.get_all("Version") != [tag[1:]]:

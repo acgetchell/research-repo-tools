@@ -40,6 +40,10 @@ def _export_file(args: argparse.Namespace, settings: config.Config) -> Path:
     raise ValueError(f"{args.group} export requires --file or GITHUB_ENV")
 
 
+def _isolated_runtime_option(command: argparse.ArgumentParser) -> None:
+    command.add_argument("--isolated-runtime", action="store_true", help="select managed tools outside the observed checkout (requires Python -I)")
+
+
 def parser() -> argparse.ArgumentParser:
     """Build the shared CLI and its command-specific options."""
     result = CommandParser(description=__doc__)
@@ -88,11 +92,14 @@ def parser() -> argparse.ArgumentParser:
             command.add_argument("--date")
         if name == "rebuild":
             command.add_argument("--apply", action="store_true", help="publish the validated rebuild")
+        if name == "tag":
+            command.add_argument("--acceptance", type=Path, metavar="PATH", help="require the reviewed candidate acceptance.json (relative to --root)")
+            command.add_argument("--commit", help="require a clean checkout at this reviewed full commit SHA")
         if name in {"generate", "tag"}:
             command.add_argument("--dry-run", action="store_true", help="print candidate output without publishing")
         if name == "tag":
-            command.add_argument("--commit", help="require a clean checkout at this reviewed full commit SHA")
             command.add_argument("--force", action="store_true", help="replace an existing local tag")
+            _isolated_runtime_option(command)
     ci = groups.add_parser("ci", help="export validated CI environment values").add_subparsers(dest="action", required=True)
     command = ci.add_parser("export", help="append checked single-line values to GITHUB_ENV")
     command.add_argument("names", nargs="+")
@@ -192,7 +199,7 @@ def parser() -> argparse.ArgumentParser:
     for action in ("check", "fix", "typecheck"):
         python.add_parser(action).add_argument("--timeout", type=float, default=300, help="positive per-batch timeout in seconds (default: 300)")
     release_group = groups.add_parser("release", help="prepare, check, publish, and verify reviewed releases")
-    release_group.add_argument("--isolated-runtime", action="store_true", help="select managed tools outside the observed checkout; requires Python -I")
+    _isolated_runtime_option(release_group)
     release_group.add_argument(
         "--runtime-policy", type=Path, help="independently approved runtime.json beside its wheels; requires --isolated-runtime and Python -I -B"
     )
@@ -306,11 +313,11 @@ def parser() -> argparse.ArgumentParser:
     findings.add_argument("--reports", default="target/security", help="directory containing the Gitleaks report pair")
     osv = security.add_parser("osv", help="scan explicit tracked/nonignored uv.lock and Cargo.lock files")
     osv.add_argument("lockfiles", nargs="+")
-    osv.add_argument("--output", default="target/security")
+    osv.add_argument("--output", type=nonempty_argument, default="target/security")
     osv.add_argument("--scanner-config")
     secrets = security.add_parser("secrets", help="scan full Git history and current tracked/nonignored files")
     secrets.add_argument("--exclude", action="append", default=[])
-    secrets.add_argument("--output", default="target/security")
+    secrets.add_argument("--output", type=nonempty_argument, default="target/security")
     secrets.add_argument("--scanner-config")
     semgrep = groups.add_parser("semgrep", help="validate consumer rules and fixtures").add_subparsers(dest="action", required=True)
     semgrep.add_parser("check-fixtures").add_argument("--rust-docs", action="store_true")
@@ -1182,7 +1189,9 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
         commit, body = changelog.tag_with_preflight(
             settings,
             args.tag,
+            acceptance=args.acceptance,
             commit=args.commit,
+            isolated_runtime=args.isolated_runtime,
             force=args.force,
             dry_run=args.dry_run,
             explicit_root=args.root is not None,
@@ -1241,7 +1250,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 policy_path = settings.path(args.runtime_policy)
                 runtime_policy = parse_runtime_policy(read_regular(policy_path, MAX_POLICY_BYTES), expected_sha256=args.runtime_policy_sha256)
                 runtime_artifacts = policy_path.parent
-            if args.group == "release" and args.isolated_runtime:
+            if getattr(args, "isolated_runtime", False):
                 from research_repo_tools.release_runtime import isolated_release_runtime
 
                 checkout = getattr(args, "checkout", None)

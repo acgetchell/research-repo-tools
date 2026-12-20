@@ -329,6 +329,10 @@ Replace a local uv launcher with the shipped `release-run` recipe and its releas
 Keep using `just tag "$TAG"` and the regular release recipes. For a consumer-specific
 recipe use `just release-run RECIPE ...`. The launcher selects the pinned uv for
 that invocation and preserves the release controller's external environment and managed Cargo.
+For a benchmark-backed release, you can name the reviewed candidate explicitly with
+`just tag "$TAG" --commit "$SHA" --acceptance "$HANDOFF/acceptance.json"`.
+Use the commit directory printed by `just release-status` for `HANDOFF`.
+The command checks the local annotated tag and its target before reporting success. Push separately.
 
 Configure the native evidence and original draft receipt policies for your repository. Registry publication requires signed native evidence.
 Install the matching `verify-release-python.yml` or `verify-release-crates.yml` template as `.github/workflows/verify-release.yml`.

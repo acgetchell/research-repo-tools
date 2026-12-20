@@ -5,11 +5,13 @@ import shutil
 from pathlib import Path
 
 import pytest
+from markdown_it import MarkdownIt
 
 from research_repo_tools import changelog_issues
 from research_repo_tools.changelog import template
 from research_repo_tools.postprocess_changelog import postprocess_text
 from research_repo_tools.process import run_git_command, run_safe_command
+from tests.fixture_environment import git_base_environment
 
 pytestmark = pytest.mark.skipif(shutil.which("git-cliff") is None, reason="external git-cliff is required for template rendering")
 
@@ -20,8 +22,11 @@ def render(tmp_path: Path, message: str, *, dependency_bodies: str = "concise", 
     root = Path(__file__).resolve().parents[2]
     if not (root / ".git").exists() or shutil.which("git") is None:
         pytest.skip("custom commit parsing requires an existing Git checkout")
-    if run_git_command(["--no-pager", "rev-parse", "--verify", "HEAD"], cwd=root, check=False).returncode:
+    environment = git_base_environment()
+    head = run_git_command(["--no-pager", "rev-parse", "--verify", "--quiet", "HEAD"], cwd=root, env=environment, check=False)
+    if head.returncode == 1:
         pytest.skip("custom commit parsing requires an existing HEAD")
+    head.check_returncode()
     configuration = tmp_path / "cliff.toml"
     configuration.write_text(
         template("cliff.toml", owner="example", repository="consumer", dependency_bodies=dependency_bodies), encoding="utf-8", newline="\n"
@@ -31,7 +36,7 @@ def render(tmp_path: Path, message: str, *, dependency_bodies: str = "concise", 
     if with_issue_links:
         # --with-commit has no Git objects. Supply identities for the real
         # parser's records so enrichment can match each body to its own note.
-        releases = json.loads(run_safe_command("git-cliff", [*arguments, "--context"], cwd=root).stdout)
+        releases = json.loads(run_safe_command("git-cliff", [*arguments, "--context"], cwd=root, env=environment).stdout)
         notes = {}
         for index, commit in enumerate(releases[0]["commits"], start=1):
             commit["id"] = f"{index:040x}"
@@ -42,10 +47,12 @@ def render(tmp_path: Path, message: str, *, dependency_bodies: str = "concise", 
                 notes[commit["id"]] = "  Closes " + ", ".join(links) + "."
         context = tmp_path / "context.json"
         context.write_text(json.dumps(releases), encoding="utf-8", newline="\n")
-        raw = run_safe_command("git-cliff", ["--offline", "--no-exec", "--config", str(configuration), "--from-context", str(context)], cwd=root).stdout
+        raw = run_safe_command(
+            "git-cliff", ["--offline", "--no-exec", "--config", str(configuration), "--from-context", str(context)], cwd=root, env=environment
+        ).stdout
         cleaned = changelog_issues.strip_linked_directives(raw, notes, "example/consumer")
         return postprocess_text(changelog_issues.add_closing_notes(cleaned, notes, "example/consumer"))
-    return postprocess_text(run_safe_command("git-cliff", arguments, cwd=root).stdout)
+    return postprocess_text(run_safe_command("git-cliff", arguments, cwd=root, env=environment).stdout)
 
 
 @pytest.mark.parametrize(
@@ -104,10 +111,13 @@ def test_template_retains_full_breaking_descriptions(tmp_path: Path, message: st
     assert postprocess_text(result) == result
 
 
-def test_ordinary_commit_does_not_create_a_breaking_summary(tmp_path: Path) -> None:
+def test_ordinary_commit_does_not_create_a_breaking_summary(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / "absent"))
+    monkeypatch.setenv("GIT_CONFIG_PARAMETERS", "malformed")
     result = render(tmp_path, "fix: preserve result storage")
     assert "### ⚠️ Breaking Changes" not in result
     assert "### Merged Pull Requests" in result
+    assert ">Unreleased</a></h2>" in MarkdownIt("commonmark").render(result)
 
 
 @pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
@@ -283,4 +293,7 @@ def test_template_release_links(tmp_path: Path, version: str | None, previous: s
         "git-cliff", ["--offline", "--no-exec", "--config", str(configuration), "--from-context", str(context)], cwd=tmp_path, check=False
     )
     assert result.returncode == 0, result.stderr
-    assert expected in postprocess_text(result.stdout)
+    normalized = postprocess_text(result.stdout)
+    assert expected in normalized
+    label, destination = expected.removeprefix("[").split("]: ")
+    assert f'<a href="{destination}">{label}</a>' in MarkdownIt("commonmark").render(normalized)

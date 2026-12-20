@@ -24,6 +24,8 @@ jobs:
           name: coverage-ubuntu-24.04
           path: reports
       - name: Upload Linux coverage to Codecov
+        id: coverage
+        continue-on-error: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           files: reports/cobertura.xml
@@ -34,3 +36,6 @@ jobs:
           # Forks use the action's tokenless fallback; Dependabot also has a read-only token.
           use_oidc: ${{ github.actor != 'dependabot[bot]' }}
           override_branch: ${{ github.actor == 'dependabot[bot]' && format('dependabot:{0}', github.head_ref) || '' }}
+      - name: Report an unsuccessful upload on main
+        if: ${{ steps.coverage.outcome == 'failure' && steps.coverage.conclusion == 'success' }}
+        run: echo "::warning::Codecov upload failed. The Linux coverage report remains in the workflow artifacts."

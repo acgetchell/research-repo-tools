@@ -117,8 +117,13 @@ def qualify(study: Study, rows: list[Result]) -> Qualification:
     """Apply the predeclared admission rule to the verified reference inventory."""
     reference = [row for row in rows if row.protocol == "reference"]
     failures: dict[str, list[dict[str, object]]] = {family: [] for family in study.families}
-    lower_ratio = 1 + (study.settings.target - study.settings.tolerance)
-    upper_ratio = 1 + (study.settings.target + study.settings.tolerance)
+    # Round each inclusive boundary once, just as the measured ratio is rounded.
+    target, tolerance = study.settings.target, study.settings.tolerance
+    lower_ratio = math.fsum((1.0, target, -tolerance))
+    try:
+        upper_ratio = math.fsum((1.0, target, tolerance))
+    except OverflowError:
+        upper_ratio = math.inf  # Every finite ratio is below this bound.
     for row in reference:
         failed = []
         if row.ratio <= 1 or not lower_ratio <= row.ratio <= upper_ratio:
@@ -145,7 +150,7 @@ def _critical_value(confidence: float) -> float:
 
 
 def _rate(count: int, total: int, z: float) -> tuple[float | None, float, float]:
-    """Return the observed rate and Wilson bounds. An empty sample yields (None, 0.0, 1.0)."""
+    """Return the observed rate and Wilson score bounds (doi:10.2307/2276774). An empty sample yields (None, 0.0, 1.0)."""
     if not total:
         return None, 0.0, 1.0
     p = count / total

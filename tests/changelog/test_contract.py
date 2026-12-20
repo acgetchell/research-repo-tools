@@ -201,11 +201,50 @@ def test_conflicting_retained_release_fails_before_changing_files(tmp_path: Path
 
 
 def test_markdown_relocation_preserves_url_titles_escapes_and_code() -> None:
-    text = '[a](docs/a(b).md?q=1#part "title") ![image](<docs/a b.svg>)\n[x]: docs/ref.md "reference title"\n[web](https://example.com) [root](/root) [self](#part)\n`[example](docs/code.md)`\n~~~md\n[example](docs/fenced.md)\n~~~\n'
+    text = '[a](docs/a(b).md?q=1#part "title") ![image](<docs/a b.svg>)\n\n[x]: docs/ref.md "reference title"\n[web](https://example.com) [root](/root) [self](#part)\n`[example](docs/code.md)`\n~~~md\n[example](docs/fenced.md)\n~~~\n'
     expected = (
         text.replace("docs/a(b).md", "../../../docs/a(b).md").replace("docs/a b.svg", "../../../docs/a b.svg").replace("docs/ref.md", "../../../docs/ref.md")
     )
     assert relocate_links(text, "../../..") == expected
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("[outer\n[inner](one.md)](two.md)", "[outer\n[inner](../one.md)](two.md)"),
+        ("[outer\nlabel](two.md)", "[outer\nlabel](../two.md)"),
+        ("[outer\n![inner](one.svg)](two.md)", "[outer\n![inner](../one.svg)](../two.md)"),
+        ("[outer\n[inner][doc]](two.md)\n\n[doc]: one.md", "[outer\n[inner][doc]](two.md)\n\n[doc]: ../one.md"),
+    ],
+)
+def test_relocate_only_rendered_links_in_multiline_labels(source: str, expected: str) -> None:
+    from markdown_it import MarkdownIt
+
+    parser = MarkdownIt("commonmark")
+    rendered = parser.render(source)
+    assert parser.render(expected) == rendered.replace('href="', 'href="../').replace('src="', 'src="../')
+    assert relocate_links(source, "..") == expected
+
+
+@pytest.mark.parametrize("prefix", ["A `` delimiter", "An escaped \\` delimiter"])
+def test_literal_backticks_do_not_consume_the_next_code_span(prefix: str) -> None:
+    from markdown_it import MarkdownIt
+
+    source = f"{prefix}\n`[guide](doc.md) and foo* bar`"
+    assert "<code>[guide](doc.md) and foo* bar</code>" in MarkdownIt("commonmark").render(source)
+    assert relocate_links(source, "../..") == source
+    assert postprocess_changelog.normalize_entry_headings_text(source) == source
+    assert postprocess_changelog.postprocess_text(source) == source + "\n"
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
+def test_relocation_skips_multiline_code_beside_real_links(newline: str) -> None:
+    from markdown_it import MarkdownIt
+
+    literal = newline.join(["`example", "[guide](docs/guide.md)", "end`"])
+    source = f"[before](one.md) {literal} [after](two.md){newline}"
+    assert "<code>example [guide](docs/guide.md) end</code>" in MarkdownIt("commonmark").render(source)
+    assert relocate_links(source, "../..") == f"[before](../../one.md) {literal} [after](../../two.md){newline}"
 
 
 def test_reference_relocation_uses_commonmark_destinations_and_keeps_their_spelling():
@@ -231,13 +270,13 @@ def test_relocation_resolves_entity_encoded_dot_segments_beside_malformed_links(
     assert MarkdownIt("commonmark").render(result) == '<p><a href="../../../guide.md" title="Guide">guide</a> and [example](&lt;unfinished)</p>\n'
 
 
-@pytest.mark.parametrize("intro,indent,top_level", [("Intro", "", True), ("- Intro", "  ", False), ("> Intro", "  ", False)])
-def test_legacy_references_keep_their_original_container(tmp_path, intro, indent, top_level):
+@pytest.mark.parametrize("intro,indent,top_level", [("Intro\n", "", True), ("- Intro\n", "  ", False), ("> Intro\n>", "> ", False)])
+def test_reference_definitions_keep_their_original_container(tmp_path, intro, indent, top_level):
     from markdown_it import MarkdownIt
 
     tail = f"{intro}\n{indent}[guide]: docs/guide.md\n"
     (block,) = reference_blocks(tail)
-    assert block.legacy and block.top_level == top_level
+    assert block.top_level == top_level
     assert reference_blocks(tail, top_level_only=True) == ([block] if top_level else [])
     path = tmp_path / "CHANGELOG.md"
     path.write_bytes(("# Changelog\n\n## [1.1.0]\n\nNew.\n\n## [1.0.0]\n\nSee [guide].\n\n" + tail).encode())

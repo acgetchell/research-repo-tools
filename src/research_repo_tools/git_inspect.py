@@ -78,7 +78,7 @@ def _inspect(
     return result
 
 
-def _resolve_commit(reference: str, read: Callable[[list[str]], bytes]) -> str:
+def _resolve_commit(reference: str, read: Callable[[list[str]], bytes], *, require_annotated: bool = False) -> str:
     """Resolve a qualified tag, HEAD or object ID using the caller's local Git reader."""
 
     def object_id(args: list[str]) -> str:
@@ -88,8 +88,15 @@ def _resolve_commit(reference: str, read: Callable[[list[str]], bytes]) -> str:
         return revision
 
     # rev-parse alone can fall back to a branch literally named refs/tags/<tag>.
-    selected = object_id(["show-ref", "--verify", "--hash", reference]) if reference.startswith("refs/tags/") else reference
-    return object_id(["rev-parse", "--verify", f"{selected}^{{commit}}"])
+    lookup = ["show-ref", "--verify", "--hash", reference]
+    selected = object_id(lookup) if reference.startswith("refs/tags/") else reference
+    # Check and peel the same object, even if the ref moves between queries.
+    if require_annotated and read(["cat-file", "-t", selected]).strip() != b"tag":
+        raise ValueError(f"{reference} is not an annotated tag")
+    commit = object_id(["rev-parse", "--verify", f"{selected}^{{commit}}"])
+    if require_annotated and object_id(lookup) != selected:
+        raise ValueError(f"{reference} changed during verification")
+    return commit
 
 
 def _local_environment() -> dict[str, str]:

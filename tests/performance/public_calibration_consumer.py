@@ -734,8 +734,15 @@ worker.wait()
         for row in score([replace(row, drift=0.04) if row.session == "trial-1" else row for row in rows]):
             assert row["decision"] == "inconclusive"
         edge = replace(study, settings=replace(study.settings, target=0.25, tolerance=0.24999999999999997))
+        inclusive = replace(study, settings=replace(study.settings, target=0.16, tolerance=0.02))
+        # The upper boundary exceeds binary64, but the lower limit still applies.
+        large = replace(study, settings=replace(study.settings, target=1.5e308, tolerance=5e307))
         references = [row for row in rows if row.protocol == "reference"]
         for plan, ratio, expected in (
+            (large, sys.float_info.max, study.families),
+            (large, 9e307, frozenset()),
+            (inclusive, 114 / 100, study.families),
+            (inclusive, math.nextafter(114 / 100, 0), frozenset()),
             (study, 104 / 100, study.families),
             (study, 106 / 100, study.families),
             (study, math.nextafter(1.04, 0), frozenset()),

@@ -155,6 +155,12 @@ class TestToolingRuntime:
         command = self.launch.calls[-1].args[0]
         assert command[command.index("--from") + 2 :] == ["research-repo-tools", "--root", str(self.root.resolve()), *arguments]
 
+    def test_named_tag_uses_the_isolated_bootstrap_interpreter(self):
+        arguments = ("--config", "release.toml", "changelog", "tag", "v1.2.3", "--acceptance", "reviewed files/acceptance.json", "--isolated-runtime")
+        runtime.run_tooling(runtime.ReleasePin(VERSION), arguments, root=self.root, release_intent=True)
+        command = self.launch.calls[-1].args[0]
+        assert command[command.index("--from") + 2 :] == ["python", "-I", "-m", "research_repo_tools", "--root", str(self.root.resolve()), *arguments]
+
     def test_timeout_diagnostic_omits_private_child_arguments(self):
         self.launch.action = raises(subprocess.TimeoutExpired(["uvx", "private-argument"], 7200))
         with contextlib.redirect_stderr(io.StringIO()) as errors:
@@ -339,6 +345,13 @@ class TestToolingRuntime:
         with attribute(runtime.urllib.request.OpenerDirector, "open", raises(urllib.error.URLError("offline"))):
             with pytest.raises(ValueError, match="lookup failed"):
                 runtime.run_tooling(runtime.ReleasePin(VERSION), ("toolchain", "check"), root=self.root)
+        assert not self.launch.calls
+
+    def test_parseable_short_read_never_launches(self, monkeypatch):
+        # A bounded HTTPResponse.read can return bytes with a positive Content-Length remaining.
+        monkeypatch.setattr(Response, "length", 42, raising=False)
+        with pytest.raises(ValueError, match="lookup failed"):
+            runtime.run_tooling(runtime.ReleasePin(VERSION), ("toolchain", "check"), root=self.root)
         assert not self.launch.calls
 
     def test_truncated_lookup_is_a_clean_cli_failure_without_launch(self):

@@ -10,6 +10,11 @@ from tests.fixtures.notebooks import code
 KEBAB = "[a-z0-9]+(?:-[a-z0-9]+)*"
 
 
+def test_oversized_id_repetition_has_a_configuration_diagnostic(tmp_path):
+    with pytest.raises(ValueError, match="notebooks.id-pattern must be a valid regular expression"):
+        config.parse({"notebooks": {"id-pattern": "a{99999999999}"}}, root=tmp_path)
+
+
 @pytest.fixture
 def quiet_checkers(monkeypatch):
     monkeypatch.setattr(notebook_lint, "require_checkers", lambda: None)

@@ -2,6 +2,7 @@
 
 import subprocess
 import sys
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -50,6 +51,31 @@ def test_download_rejects_false_size_without_publishing(tmp_path: Path, monkeypa
     with pytest.raises(ValueError, match="size differs"):
         assets.download_release_asset(tmp_path, "owner/repo", "v1.0.0", "baseline.tar.gz", destination)
     assert not destination.exists()
+
+
+def test_asset_download_preserves_exact_bytes_at_limit(tmp_path, monkeypatch):
+    payload = b"\x00\r\n\xff" * 65536
+    popen = subprocess.Popen
+    program = "import sys; sys.stdout.buffer.write(b'\\x00\\r\\n\\xff' * 65536)"
+    monkeypatch.setattr(assets, "resolve_executable", lambda *args, **kwargs: Path(sys.executable))
+    monkeypatch.setattr(assets.subprocess, "Popen", lambda command, **kwargs: popen([sys.executable, "-I", "-c", program], **kwargs))
+    assert assets._download_once(tmp_path, "owner/repo", 3, len(payload), 10, None) == payload
+
+
+def test_asset_deadline_does_not_wait_for_descendant_stdout(tmp_path, monkeypatch):
+    launcher = (
+        "import pathlib, subprocess, sys\n"
+        "subprocess.Popen([sys.executable, '-I', '-c', 'import time; time.sleep(6)'], cwd=sys.base_prefix, stderr=subprocess.DEVNULL)\n"
+        "pathlib.Path('launched').touch()\n"
+    )
+    popen = subprocess.Popen
+    monkeypatch.setattr(assets, "resolve_executable", lambda *args, **kwargs: Path(sys.executable))
+    monkeypatch.setattr(assets.subprocess, "Popen", lambda command, **kwargs: popen([sys.executable, "-I", "-c", launcher], **kwargs))
+    start = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        assets._download_once(tmp_path, "owner/repo", 3, 10, 2, None)
+    assert (tmp_path / "launched").is_file()
+    assert time.monotonic() - start < 5
 
 
 @pytest.mark.parametrize(

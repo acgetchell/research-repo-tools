@@ -367,16 +367,16 @@ class TestCitationDates:
         archive = (directory / "0.6.md").read_text(encoding="utf-8")
         assert 'href="../Release%20%231%25.md#intro"' in MarkdownIt().render(archive)
 
-    def test_rotation_supplies_real_definitions_for_legacy_paragraph_references(self, subtests):
+    def test_rotation_keeps_reference_blocks_and_filters_unused_footer_links(self, subtests):
         from markdown_it import MarkdownIt
 
         from research_repo_tools.archive_changelog import archive_changelog
 
-        for footer in ("", "\n[guide]: docs/guide.md\n"):
+        for footer in ("\n[unused]: unused.md\n", "\n[guide]: docs/guide.md\n[unused]: unused.md\n"):
             with subtests.test(footer=footer), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 path = root / "CHANGELOG.md"
-                body = "Prose\n[guide]: docs/guide.md\n[unused]: unused.md\n\nSee [guide].\n"
+                body = "Prose\n\n[guide]: docs/guide.md\n\nSee [guide].\n"
                 path.write_bytes(("# Changelog\n\n## [1.1.0]\n\n" + body + "\n## [1.0.0]\n\n" + body + footer).encode())
                 archive_changelog(path)
                 archive = root / "docs/archives/changelog/1.0.md"

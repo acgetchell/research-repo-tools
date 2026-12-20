@@ -168,8 +168,9 @@ The root and consumer Justfiles expose `release-benchmarks TAG [--recover-run RU
 `release-evidence`, `release-first TAG DATE`, `release-inspect TAG`, `release-notes TAG`, `release-publish TAG`,
 `release-registry TAG --expect absent|present`, `release-reuse COMMIT ARGS...`,
 `release-review TAG`, `release-stage`, `release-status`, `release-upload TAG [FAILED_RUN]`,
-`release-verify TAG [ARGS...]`, `release-version-check`, `tag TAG [--commit SHA] [--force]`,
-`tag-preview TAG [--commit SHA] [--force]`, and `update-version TAG [ARGS...]`.
+`release-verify TAG [ARGS...]`, `release-version-check`, `tag TAG [--acceptance PATH] [--commit SHA] [--force]`,
+`tag-preview TAG [--acceptance PATH] [--commit SHA] [--force]`, and `update-version TAG [ARGS...]`.
+The optional acceptance names the [reviewed benchmark candidate](GENERATING_CHANGELOGS.md) for that commit.
 Registry verification defaults to seven attempts at ten-second intervals. The release
 guide describes the command order and the protected approval step.
 

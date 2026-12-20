@@ -15,7 +15,21 @@ from tests.doubles import Recorder, substitute, temporary_mapping
 from tests.fixture_environment import cargo_environment
 
 
+def wait_for_signal(path: Path, *, timeout: float = 12) -> str:
+    """Give each child its own exit path if the parent fails before signalling."""
+    return (
+        f"deadline = time.monotonic() + {timeout!r}\n"
+        f"while not pathlib.Path({str(path)!r}).exists():\n"
+        "    if time.monotonic() >= deadline: raise TimeoutError('missing probe signal')\n"
+        "    time.sleep(0.01)\n"
+    )
+
+
 class TestLiveProcess:
+    def test_missing_release_signal_terminates_the_probe(self, tmp_path):
+        result = self.probe("import pathlib,time\n" + wait_for_signal(tmp_path / "missing", timeout=0.05))
+        assert result.returncode != 0 and b"TimeoutError: missing probe signal" in result.stderr
+
     def probe(self, body: str, *, stdin: bytes | None = None) -> subprocess.CompletedProcess[bytes]:
         return subprocess.run([sys.executable, "-I", "-X", "utf8", "-c", body], input=stdin, capture_output=True, timeout=20, check=False)
 
@@ -56,7 +70,8 @@ class TestLiveProcess:
             release = root / "release"
             child = (
                 f"import pathlib,sys,time\nprint('visible',file=sys.{stream},flush=True)\n"
-                f"while not pathlib.Path(sys.argv[1]).exists(): time.sleep(0.01)\nprint('finished',file=sys.{stream},flush=True)\n"
+                + wait_for_signal(release)
+                + f"print('finished',file=sys.{stream},flush=True)\n"
             )
             for markers in ((), (b"visible", b"finished")):
                 with subtests.test(markers=markers):
@@ -86,6 +101,7 @@ class TestLiveProcess:
                             assert runner.returncode == 0, stderr
                             assert b"finished" in (stdout if stream == "stdout" else stderr)
                         finally:
+                            release.touch()
                             if runner.poll() is None:
                                 runner.kill()
                             runner.wait(timeout=5)
@@ -226,9 +242,7 @@ class TestLiveProcess:
             ready, release, closed = (root / name for name in ("ready", "release", "closed"))
             descendant = (
                 "import os,pathlib,sys,time\n"
-                f"pathlib.Path({str(ready)!r}).touch()\n"
-                f"while not pathlib.Path({str(release)!r}).exists(): time.sleep(0.01)\n"
-                f"os.close(sys.{stream}.fileno())\n"
+                f"pathlib.Path({str(ready)!r}).touch()\n" + wait_for_signal(release) + f"os.close(sys.{stream}.fileno())\n"
                 f"pathlib.Path({str(closed)!r}).touch()\n"
             )
             for mode in ("success", "failure", "timeout"):
@@ -238,8 +252,8 @@ class TestLiveProcess:
                     child = (
                         "import pathlib,subprocess,sys,time\n"
                         f"subprocess.Popen([sys.executable,'-I','-c',{descendant!r}],stdin=subprocess.DEVNULL,{other_stream}=subprocess.DEVNULL)\n"
-                        f"while not pathlib.Path({str(ready)!r}).exists(): time.sleep(0.01)\n"
-                        f"print('marker',file=sys.{stream},flush=True)\n"
+                        + wait_for_signal(ready)
+                        + f"print('marker',file=sys.{stream},flush=True)\n"
                         + ("time.sleep(30)\n" if mode == "timeout" else f"raise SystemExit({19 if mode == 'failure' else 0})\n")
                     )
                     body = (

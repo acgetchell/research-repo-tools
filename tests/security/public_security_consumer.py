@@ -21,6 +21,16 @@ from tests.fixtures import link_directory, snapshot
 
 
 class TestSharedCapabilities:
+    @pytest.mark.parametrize("arguments", [["secrets"], ["osv", "uv.lock"]])
+    def test_empty_report_directory_fails_before_scan(self, tmp_path, capsys, arguments):
+        report = tmp_path / "gitleaks-history.json"
+        report.write_bytes(b"retained")
+        with attribute(security, "scan_secrets", returns(1)), attribute(security, "scan_osv", returns(1)), pytest.raises(SystemExit) as caught:
+            main(["--root", str(tmp_path), "security", *arguments, "--output", ""])
+        assert caught.value.code == 2
+        assert "--output: expected a nonempty value" in capsys.readouterr().err
+        assert report.read_bytes() == b"retained"
+
     def test_inventory_rejects_scalar_exclusion(self):
         with tempfile.TemporaryDirectory() as directory, pytest.raises(ValueError, match="file patterns"):
             security.security_inventory(Path(directory), exclude="generated/**")

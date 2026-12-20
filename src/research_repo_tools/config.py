@@ -142,7 +142,7 @@ def notebook_id_pattern(value: object) -> re.Pattern[str] | None:
     pattern = _string(value, "notebooks.id-pattern")
     try:
         return re.compile(pattern)
-    except re.PatternError as error:
+    except (re.PatternError, OverflowError, RecursionError) as error:
         raise ValueError(f"notebooks.id-pattern must be a valid regular expression: {error}") from error
 
 

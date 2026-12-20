@@ -127,6 +127,8 @@ def _read(url: str) -> bytes:
                 raise ValueError("source response must contain bytes")
             if len(data) > _LIMIT:
                 raise ValueError("source metadata exceeds the byte limit")
+            if missing := getattr(response, "length", None):
+                raise http.client.IncompleteRead(b"", missing)
             return data
     except urllib.error.HTTPError as error:
         error.close()
@@ -256,12 +258,14 @@ def run_tooling(source: Source, arguments: tuple[str, ...], *, root: Path, relea
 
 
 def _tooling_command(arguments: tuple[str, ...]) -> list[str]:
-    """Select interpreter flags from release group options, preserving forwarded arguments."""
+    """Select interpreter flags for isolated releases and tagging, preserving forwarded arguments."""
     tokens = iter(arguments)
     for token in tokens:
         if token in {"--config", "--root"}:
             next(tokens, None)
         elif not token.startswith(("--config=", "--root=")):
+            if token == "changelog" and next(tokens, None) == "tag" and "--isolated-runtime" in tokens:
+                return ["python", "-I", "-m", "research_repo_tools"]
             if token != "release":
                 return [PACKAGE]
             break

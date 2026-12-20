@@ -63,7 +63,8 @@ class AcquisitionSuite:
         if self.nominal_seconds_per_case is not None:
             from research_repo_tools.criterion import _positive
 
-            _positive(self.nominal_seconds_per_case, "nominal seconds per case")
+            seconds = _positive(self.nominal_seconds_per_case, "nominal seconds per case")
+            object.__setattr__(self, "nominal_seconds_per_case", seconds)
 
     def available(self, release: str) -> bool:
         """Use the inclusive since/exclusive before interval for a selected release."""

@@ -113,8 +113,8 @@ def sync_changelog_date(root: Path, tag: str) -> None:
 
 def _prepare_updates(root: Path, tag: str, previous: str | None, release_date: str, *, policy: ReleasePolicy | None = None) -> dict[Path, str]:
     version = tag.removeprefix("v")
-    package_root = root / policy.package_path if policy else root
-    kind = policy.package_kind if policy else "auto"
+    package_root = root / policy.package_path if policy is not None else root
+    kind = policy.package_kind if policy is not None else "auto"
     package = read_package_info(package_root, kind=kind, checkout=root)
     allowed = frozenset({version, previous.removeprefix("v") if previous not in (None, "") else package.version})
     references = [

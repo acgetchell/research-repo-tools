@@ -3,11 +3,12 @@
 import gzip
 import hashlib
 import io
+import os
 import re
 import subprocess
 import tarfile
 import tempfile
-import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -532,34 +533,38 @@ def _download_once(root: Path, repository: str, identifier: int, limit: int, tim
         "--header",
         "Accept: application/octet-stream",
     ]
-    expired = threading.Event()
-    # stderr stays outside the captured payload, so partial failure output can
-    # never be accepted as an asset. Disk-backed stderr avoids pipe deadlocks.
+    # A descendant can keep the pipe open even after gh exits. Bound reads and
+    # the final wait by one deadline without depending on EOF for cancellation.
+    deadline = time.monotonic() + timeout
     with tempfile.TemporaryFile("w+b") as errors:
         with subprocess.Popen(command, cwd=root, env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errors) as child:
-
-            def expire() -> None:
-                expired.set()
-                child.kill()
-
-            timer = threading.Timer(timeout, expire)
-            timer.start()
             try:
                 assert child.stdout is not None
-                output = child.stdout.read(limit + 1)
-                if len(output) > limit:
-                    child.kill()
-                    raise ValueError("release asset exceeds the archive byte limit")
-                status = child.wait()
-                if expired.is_set():
-                    raise subprocess.TimeoutExpired(command, timeout)
+                descriptor = child.stdout.fileno()
+                os.set_blocking(descriptor, False)
+                output = io.BytesIO()
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(command, timeout)
+                    try:
+                        chunk = os.read(descriptor, min(1024 * 1024, limit + 1 - output.tell()))
+                    except BlockingIOError:
+                        time.sleep(min(0.001, remaining))
+                        continue
+                    except BrokenPipeError:
+                        break  # Windows pipes can report a closed writer this way.
+                    if not chunk:
+                        break
+                    output.write(chunk)
+                    if output.tell() > limit:
+                        raise ValueError("release asset exceeds the archive byte limit")
+                status = child.wait(timeout=max(0, deadline - time.monotonic()))
                 if status:
                     errors.seek(0)
                     raise subprocess.CalledProcessError(status, command, stderr=errors.read(8192))
-                return output
+                return output.getvalue()
             finally:
-                timer.cancel()
-                timer.join()
                 if child.poll() is None:
                     child.kill()
 

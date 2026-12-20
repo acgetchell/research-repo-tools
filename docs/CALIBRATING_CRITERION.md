@@ -247,7 +247,8 @@ inconclusive decision and zero sessions in each rate denominator. A pair
 detects a slowdown when the comparison-to-baseline median ratio reaches
 `1 + decision-threshold`. A family records a false alarm if **any** same-binary
 case triggers, and a detection if **every** slowed case triggers in that session.
-Each session contributes one outcome per family. The two-sided Wilson interval
+Each session contributes one outcome per family. The two-sided
+[Wilson score interval](https://doi.org/10.2307/2276774)
 for each rate uses the declared confidence and assumes independent session
 outcomes. Confidence applies separately to each rate. Selecting among several
 protocols or families gives no simultaneous coverage guarantee at that level.
