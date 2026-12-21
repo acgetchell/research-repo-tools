@@ -65,6 +65,9 @@ def open_https(request: str | urllib.request.Request, *, timeout: float, redirec
     """Open an HTTPS request with a per-socket timeout and close its response."""
     _require_https(request if isinstance(request, str) else request.full_url)
     opener = urllib.request.build_opener(redirects or HTTPSRedirect())
-    with closing_http_errors(), opener.open(request, timeout=timeout) as response:
-        _require_https(response.geturl())
-        yield cast(http.client.HTTPResponse, response)
+    try:
+        with closing_http_errors(), opener.open(request, timeout=timeout) as response:
+            _require_https(response.geturl())
+            yield cast(http.client.HTTPResponse, response)
+    except http.client.HTTPException as error:
+        raise OSError(f"HTTP response failed: {error}") from error

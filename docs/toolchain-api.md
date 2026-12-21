@@ -80,7 +80,10 @@ than the selected interpreter fail.
 `PythonAdoptionPlan` with `changed_paths`, source byte snapshots, candidate
 manifest/selector/lock bytes, selected groups and notebook-kernel intent.
 With Rust inheritance enabled, the plan also snapshots the Rust toolchain file.
-Opting in to `inherit-rust-msrv` includes the root Cargo manifest in the same preview, publication and rollback.
+Opting in to `inherit-rust-msrv` includes the root Cargo manifest and any
+[named secondary Cargo projects](UPDATING_DEPENDENCIES.md#selecting-additional-cargo-minimums)
+in the same preview, publication and rollback. A conflicting Clippy `msrv`
+or a missing `dev` include for a declared `tooling` group blocks planning.
 Planning resolves and installs a private candidate before returning.
 Construction snapshots collection inputs and requires every replacement to have
 an original byte or absence snapshot. Replacements and source inventories use
@@ -96,10 +99,12 @@ Without development mirroring it preserves compatible local selectors; obsolete
 selectors advance to the shared selection. Conflicting application or group
 ranges fail before publication. Planning may
 populate uv caches and download interpreters but does not modify consumer files
-or `.venv`. `apply_python_adoption(plan)` rejects changed source snapshots, verifies
-managed tools, publishes candidate declarations, recreates `.venv` at its final
-path and installs the configured notebook kernel. Caught failures restore prior
-files/environment; recovery failures expose retained backup paths. Run from the
+or `.venv`. `apply_python_adoption(plan)` checks the source inventory before
+and after installing managed tools. It rechecks captured file contents and
+expected absences immediately before publishing the candidate declarations.
+It then recreates `.venv` at its final path and installs the configured notebook
+kernel. Caught failures restore the prior files and environment. Recovery
+failures expose retained backup paths. Run from the
 standalone target package, outside the consumer environment. Exclude concurrent
 writers; abrupt termination is outside the rollback guarantee. External local
 path dependencies require separate migration planning.

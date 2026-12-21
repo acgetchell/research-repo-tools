@@ -1753,9 +1753,8 @@ class TestSourceWorkflows:
         manifest.write_bytes(
             (
                 '[project]\nname="consumer"\nversion="0.1.0"\nrequires-python=">=3.15"\n'
-                f'[dependency-groups]\n"{supplier_group}"=["research-repo-tools[python-tools]==1.2.3.0"]\ndev=[]\n'
-                + ("" if workspace else "tooling=[]\n")
-                + "[tool.uv]\npackage=false\ndefault-groups=[]\n"
+                f'[dependency-groups]\n"{supplier_group}"=["research-repo-tools[python-tools]==1.2.3.0"]\n'
+                'dev=[{include-group="tooling"}]\n' + ("" if workspace else "tooling=[]\n") + "[tool.uv]\npackage=false\ndefault-groups=[]\n"
                 f'[tool.uv.dependency-groups."{supplier_group}"]\nrequires-python=">=3.15.1"\n'
             ).encode()
         )
@@ -1791,8 +1790,16 @@ class TestSourceWorkflows:
         cargo = self.root / "Cargo.toml"
         original_msrv = b"[package]\r\nname='consumer'\r\nversion='1.0.0'\r\nrust-version = '1.78' # published minimum\r\n"
         cargo.write_bytes(original_msrv)
+        helper = self.root / "tools/measure/Cargo.toml"
+        helper_manifest = b"[package]\nname='measure'\nversion='1.0.0'\nrust-version='1.78' # measure\n[workspace]\n"
         if not workspace:
-            manifest.write_bytes(manifest.read_bytes() + b"[tool.research-repo-tools.toolchain]\ninherit-rust=true\ninherit-rust-msrv=true\n")
+            manifest.write_bytes(
+                manifest.read_bytes() + b'[tool.research-repo-tools.toolchain]\ninherit-rust=true\ninherit-rust-msrv=true\nrust-msrv-projects=["measure"]\n'
+            )
+            policy.write_bytes(policy.read_bytes() + b'[projects.measure]\necosystem="cargo"\ndirectory="tools/measure"\n')
+            helper.parent.mkdir(parents=True)
+            helper.write_bytes(helper_manifest)
+            helper.with_name("Cargo.lock").write_bytes(b'version=4\n[[package]]\nname="measure"\nversion="1.0.0"\n')
         wheel_payload = fixture_wheel(name, "1.3.0", "py3-none-any", resources={"rust-toolchain.toml": b'[toolchain]\nchannel="1.98.1"\n'})
         wheel_digest = hashlib.sha256(wheel_payload).hexdigest()
 
@@ -1945,6 +1952,7 @@ class TestSourceWorkflows:
                 assert rust.read_bytes() == expected
                 assert cargo.read_bytes() == (original_msrv if workspace else original_msrv.replace(b"1.78", b"1.98.1"))
                 if not workspace:
+                    assert helper.read_bytes() == helper_manifest.replace(b"1.78", b"1.98.1")
                     # First opt-in against an already pinned supplier, both with and without discovery.
                     for options in (arguments, arguments[:-2]):
                         rust.write_bytes(original_rust)
@@ -1967,6 +1975,7 @@ class TestSourceWorkflows:
                 assert member.read_bytes() == member_bytes
                 assert rust.read_bytes() == original_rust.replace(b"1.98.0", b"1.98.1")
         assert tomllib.loads(manifest.read_text(encoding="utf-8"))["dependency-groups"][supplier_group] == [f"{name}[python-tools]==1.3.0"]
+        assert tomllib.loads(manifest.read_bytes().decode())["dependency-groups"]["dev"] == [{"include-group": "tooling"}]
         assert tomllib.loads(lock.read_text(encoding="utf-8"))["package"][1]["version"] == "1.3.0"
         if workspace:
             assert tomllib.loads(member.read_bytes().decode())["project"]["dependencies"] == [f"{name}==1.3.0"]

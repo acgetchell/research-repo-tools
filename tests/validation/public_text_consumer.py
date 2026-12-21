@@ -28,6 +28,26 @@ class TestRawLines:
     def inventory(self, names: bytes):
         return attribute(selection, "run_git_bytes", returns(subprocess.CompletedProcess([], 0, names, b"")))
 
+    def test_deleted_child_is_omitted_when_a_file_replaces_its_directory(self) -> None:
+        (self.root / "pkg").write_bytes(b"replacement")
+        self.source.write_bytes(b"retained")
+        with self.inventory(b"pkg/check.py\0pkg\0source with spaces.md\0"):
+            assert selection.select_files(self.root) == ("pkg", self.source.name)
+
+    def test_inaccessible_tracked_file_is_not_treated_as_deleted(self, monkeypatch) -> None:
+        self.source.write_bytes(b"too long")
+        target = self.source.resolve(strict=True)
+        original = Path.stat
+
+        def stat(path, *, follow_symlinks=True):
+            if path == target:
+                raise PermissionError("cannot inspect tracked file")
+            return original(path, follow_symlinks=follow_symlinks)
+
+        monkeypatch.setattr(Path, "stat", stat)
+        with self.inventory(b"source with spaces.md\0"), pytest.raises(PermissionError, match="cannot inspect tracked file"):
+            check_lines(self.root, limit=4)
+
     def test_every_raw_line_and_unicode_count_without_final_newline(self) -> None:
         payload = "é🗺\r\n```\r\n12345\r\n```\r\n|abc|\r\nhttps://x\r\na\u2028b\r\ne\u0301 \tX".encode("utf-8")
         self.source.write_bytes(payload)

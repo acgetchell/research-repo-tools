@@ -1,11 +1,12 @@
 """Tracked and nonignored input selection and bounded argument-vector batches."""
 
 import os
+import stat
 import subprocess
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path, PurePosixPath
 
-from research_repo_tools.files import _validate_distinct_paths
+from research_repo_tools.files import _entry_stat, _validate_distinct_paths
 from research_repo_tools.process import _positive_timeout, resolve_executable, run_command_live, run_git_bytes
 from research_repo_tools.publication import _path
 
@@ -41,9 +42,14 @@ def select_files(root: Path, *, include: Iterable[str] = (), exclude: Iterable[s
         if any(PurePosixPath(name).full_match(pattern) for pattern in exclude):
             continue
         path = _path(root, name)
-        if not path.exists():
+        try:
+            entry = _entry_stat(path)
+        except NotADirectoryError:
+            # Git can still list a deleted child after a file replaces its parent.
             continue
-        if not path.is_file():
+        if entry is None:
+            continue
+        if not stat.S_ISREG(entry.st_mode):
             raise ValueError(f"selected input is not a regular file: {name}")
         selected.append(name)
     _validate_distinct_paths(tuple(root / name for name in selected))

@@ -22,6 +22,7 @@ from research_repo_tools import (
     python_locks,
     python_resolution,
     python_tools,
+    rust_msrv,
     toolchain,
     toolchain_config,
 )
@@ -225,17 +226,15 @@ def update(
     planned = dict(promotion.writes) if promotion is not None else {}
     targets = tuple(dict.fromkeys((*targets, *workspace, *planned)))
     rust_pin = settings.root / "rust-toolchain.toml"
-    cargo = settings.root / "Cargo.toml"
-    original_cargo = published_cargo = None
+    msrv = None
+    published_cargo: dict[Path, tuple[bytes, bytes]] = {}
     inherit_rust = settings.toolchain.inherit_rust and promote is None
     if inherit_rust:
         if rust_pin.is_symlink() or rust_pin.is_junction() or not rust_pin.is_file():
             raise ValueError("inherit-rust requires a regular rust-toolchain.toml")
         targets += (rust_pin,)
         if settings.toolchain.inherit_rust_msrv:
-            if cargo.is_symlink() or cargo.is_junction() or not cargo.is_file():
-                raise ValueError("inherit-rust-msrv requires a regular Cargo.toml")
-            original_cargo = cargo.read_bytes()
+            msrv = rust_msrv.select(settings)
     had_environment = {project: files._entry_stat(project / ".venv") is not None for project in active_projects}
     attempted_sync: list[Path] = []
     originals: Mapping[Path, bytes | None] = dict[Path, bytes | None]()
@@ -349,35 +348,54 @@ def update(
                 # uv can change manifests during lock or sync. Once verified, only
                 # our own still-current edits need rollback during Rust adoption.
                 _verify_workspace(expected_workspace)
-                verified_workspace = expected_workspace
+                # The compiler pin belongs to this update only after we publish it.
+                verified_workspace = {**expected_workspace, rust_pin: originals[rust_pin]}
                 channel = toolchain_config.shared_rust_channel(rust_package)
                 if runtime.plan.rust is None:
                     raise ValueError("inherit-rust requires a checked-in rust-toolchain.toml")
                 rust_inputs = {rust_pin.name: originals[rust_pin]}
-                if original_cargo is not None:
-                    rust_inputs[cargo.name] = original_cargo
-                updates = toolchain_config.rust_adoption_changes(rust_inputs, channel, inherit_msrv=settings.toolchain.inherit_rust_msrv)
+                if msrv is not None:
+                    # A supplier promotion can repin the source in dependency-sources.toml.
+                    rust_inputs.update({name: planned.get(settings.root / name, data) for name, data in msrv.inputs.items()})
+                updates = toolchain_config.rust_adoption_changes(rust_inputs, channel, inherit_msrv=msrv is not None, selection=msrv)
                 if rust_pin.name in updates:
                     # Cargo tools are keyed by compiler version. Install the new selection
                     # while the original declarations and environment can still be restored.
                     next_plan = replace(runtime.plan, rust=replace(runtime.plan.rust, channel=channel))
                     toolchain.Runtime(next_plan).sync()
-                if updates:
+
+                def verify_rust_inputs() -> None:
+                    for name, data in rust_inputs.items():
+                        path = settings.root / name
+                        # replace_many checks existing bytes only when it has writes.
+                        check_snapshot = not updates or data is None
+                        if not files._regular_or_missing(path) or (check_snapshot and not _matches_snapshot(path, data)):
+                            raise ValueError(f"file changed before publication: {path}")
+
+                if not updates:
+                    verify_rust_inputs()
+                else:
                     for name in updates:
-                        print(f"Updating {name} to Rust {channel}", flush=True)
+                        print(console_text(f"Updating {name} to Rust {channel}", sys.stdout), flush=True)
+                    expected = {settings.root / name: data for name, data in rust_inputs.items() if data is not None}
                     files.replace_many(
                         {settings.root / name: data for name, data in updates.items()},
-                        expected={settings.root / name: data for name, data in rust_inputs.items() if data is not None},
+                        expected=expected,
+                        verify=verify_rust_inputs,
                     )
-                    published_cargo = updates.get(cargo.name)
+                    if rust_pin.name in updates:
+                        verified_workspace[rust_pin] = updates[rust_pin.name]
+                    published_cargo = {settings.root / name: (expected[settings.root / name], data) for name, data in updates.items() if name != rust_pin.name}
             _verify_workspace(expected_workspace)
     except BaseException as error:
         # Re-sync existing environments only against their original declarations.
         # A new environment can be removed even when a later user edit is retained.
         recovery_errors: list[BaseException] = []
-        if published_cargo is not None and original_cargo is not None:
+        for cargo, (original, published) in published_cargo.items():
             try:
-                files.replace_many({cargo: original_cargo}, expected={cargo: published_cargo})
+                if not files._regular_or_missing(cargo):
+                    raise ValueError(f"file changed before rollback: {cargo}")
+                files.replace_many({cargo: original}, expected={cargo: published})
             except BaseException as recovery:
                 recovery_errors.append(recovery)
         for project in reversed(attempted_sync):

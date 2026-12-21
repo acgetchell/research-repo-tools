@@ -21,7 +21,7 @@ from research_repo_tools import python_baseline, python_locks, release_credentia
 from research_repo_tools._toml_strings import string_array
 from research_repo_tools.config import Config
 from research_repo_tools.process import ExecutableNotFoundError, resolve_executable, run_command_bytes, run_command_live
-from research_repo_tools.toml_source import set_value, uv_settings
+from research_repo_tools.toml_source import append_array_strings, set_value, uv_settings
 
 __all__ = ["VerifiedScanner", "adopt_manifest", "command", "constraints", "validate", "verify"]
 
@@ -130,13 +130,17 @@ def adopt_manifest(text: str) -> str:
     if not isinstance(existing, list) or any(not isinstance(item, str) for item in existing):
         raise ValueError("tool.uv.override-dependencies must be requirement strings")
     wanted = [Requirement(raw) for raw in constraints()]
-    for raw in existing:
-        item = Requirement(raw)
+    present = [Requirement(raw) for raw in existing]
+    for raw, item in zip(existing, present, strict=True):
         for required in wanted:
             if canonicalize_name(item.name) == canonicalize_name(required.name) and item != required:
                 raise ValueError(f"{raw} conflicts with the shared Semgrep override {required}; reconcile before adoption")
-    missing = [str(item) for item in wanted if item not in [Requirement(raw) for raw in existing]]
-    return set_value(text, "tool.uv", "override-dependencies", string_array([*existing, *missing])) if missing else text
+    missing = [str(item) for item in wanted if item not in present]
+    if not missing:
+        return text
+    if "override-dependencies" in uv:
+        return append_array_strings(text, "tool.uv", "override-dependencies", missing)
+    return set_value(text, "tool.uv", "override-dependencies", string_array(missing))
 
 
 def _check_lock(root: Path, interpreter: Path, selected: Version, markers: dict[str, str], env: dict[str, str], uv: str | Path) -> None:

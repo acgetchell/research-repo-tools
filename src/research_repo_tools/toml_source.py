@@ -244,8 +244,8 @@ def set_value(text: str, table: str, key: str, value: str) -> str:
     return result
 
 
-def replace_array_strings(text: str, table: str, key: str, replacements: dict[str, str]) -> str:
-    """Replace exact string array entries without changing comments or includes."""
+def _array_tokens(text: str, table: str, key: str) -> Iterator[tuple[int, int]]:
+    """Yield spans of direct strings, separators and the closing bracket of a validated array."""
     line = key_line(text, table, key)
     lines = StringIO(text, newline="\n").readlines()
     offset = sum(map(len, lines[: line - 1]))
@@ -258,7 +258,6 @@ def replace_array_strings(text: str, table: str, key: str, replacements: dict[st
     if text[position] != "[":
         raise ValueError(f"[{table}].{key} requires a standalone array")
     depth = 0
-    edits = []
     while position < len(text):
         char = text[position]
         if char == "#":
@@ -269,10 +268,8 @@ def replace_array_strings(text: str, table: str, key: str, replacements: dict[st
             literal = _STRING.match(text, position)
             if literal is None:
                 raise ValueError("unsupported TOML string")
-            value = tomllib.loads("value = " + literal.group())["value"]
-            if depth == 1 and value in replacements:
-                quoted = string_literal(replacements[value], prefer_literal=char == "'")
-                edits.append((position, literal.end(), quoted))
+            if depth == 1:
+                yield position, literal.end()
             position = literal.end()
             continue
         elif char in "[{":
@@ -280,8 +277,55 @@ def replace_array_strings(text: str, table: str, key: str, replacements: dict[st
         elif char in "]}":
             depth -= 1
             if depth == 0:
-                break
+                yield position, position + 1
+                return
+        elif char == "," and depth == 1:
+            yield position, position + 1
         position += 1
+    raise ValueError("unterminated array")
+
+
+def append_array_strings(text: str, table: str, key: str, values: list[str]) -> str:
+    """Extend a string array in place, keeping existing literals and comments verbatim."""
+    if not values:
+        return text
+    tokens = list(_array_tokens(text, table, key))
+    close, _ = tokens.pop()
+    trailing = bool(tokens and text[tokens[-1][0]] == ",")
+    last = tokens[-2 if trailing else -1] if tokens else None
+    encoded = [string_literal(value) for value in values]
+    line = text.rfind("\n", 0, close) + 1
+    if text[line:close].strip():
+        # The closing bracket shares a line with the array's contents.
+        offset = tokens[-1][1] if tokens else close
+        separator = (" " if trailing else ", ") if last else ""
+        addition = separator + ", ".join(encoded) + ("," if trailing else "")
+        result = text[:offset] + addition + text[offset:]
+    else:
+        newline = "\r\n" if text[:line].endswith("\r\n") else "\n"
+        indent = text[line:close] + "    "
+        if last:
+            prefix = text[text.rfind("\n", 0, last[0]) + 1 : last[0]]
+            if not prefix.strip():
+                indent = prefix
+        addition = ("," + newline).join(indent + value for value in encoded) + ("," if trailing else "") + newline
+        result = text[:line] + addition + text[line:]
+        if last and not trailing:
+            # Insert before any inline comment on the former last element.
+            result = result[: last[1]] + "," + result[last[1] :]
+    tomllib.loads(result)
+    return result
+
+
+def replace_array_strings(text: str, table: str, key: str, replacements: dict[str, str]) -> str:
+    """Replace exact string array entries without changing comments or includes."""
+    edits = []
+    for start, end in _array_tokens(text, table, key):
+        if text[start] in "\"'":
+            value = tomllib.loads("value = " + text[start:end])["value"]
+            if value in replacements:
+                quoted = string_literal(replacements[value], prefer_literal=text[start] == "'")
+                edits.append((start, end, quoted))
     for start, end, value in reversed(edits):
         text = text[:start] + value + text[end:]
     tomllib.loads(text)

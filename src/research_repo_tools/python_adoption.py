@@ -17,9 +17,10 @@ from pathlib import Path
 from packaging.specifiers import SpecifierSet
 from packaging.utils import canonicalize_name
 
-from research_repo_tools import config, files, python_baseline, python_tools, toolchain, toolchain_config
+from research_repo_tools import config, files, python_baseline, python_tools, rust_msrv, toolchain, toolchain_config
 from research_repo_tools._venv_config import environment_python
 from research_repo_tools.config import _table
+from research_repo_tools.dependencies import setup_dev_group
 from research_repo_tools.dependency_workflows import _pin_python_requirements
 from research_repo_tools.process import ExecutableNotFoundError, get_safe_executable, run_safe_command
 from research_repo_tools.python_resolution import group_names
@@ -207,13 +208,12 @@ def plan_python_adoption(settings: config.Config) -> PythonAdoptionPlan:
         inherit_tools=settings.toolchain.inherit_python_tools,
     )
     document = tomllib.loads(text)
+    dev = setup_dev_group(document)
     declared_groups = document.get("dependency-groups", {})
     notebook_group = settings.notebooks.group if settings.notebooks.group in declared_groups else None
     groups = tuple(
         sorted(
-            set(python_baseline.package_groups(document))
-            | ({"dev"} if "dev" in declared_groups else set())
-            | ({notebook_group} if notebook_group is not None else set())
+            set(python_baseline.package_groups(document)) | ({dev} if dev is not None else set()) | ({notebook_group} if notebook_group is not None else set())
         )
     )
     # Reject malformed declarations before Git runs, then reuse the bytes
@@ -222,6 +222,11 @@ def plan_python_adoption(settings: config.Config) -> PythonAdoptionPlan:
     if "pyproject.toml" not in tracked:
         raise ValueError("adoption requires a tracked or nonignored pyproject.toml")
     originals = {"pyproject.toml": manifest, ".python-version": selector}
+    msrv = None
+    if settings.toolchain.inherit_rust_msrv:
+        # Keep ignored Clippy settings and absent mirrors in the snapshot too.
+        msrv = rust_msrv.select(settings, tracked=frozenset(tracked))
+        originals.update(msrv.inputs)
     for name in sorted(set(tracked) | {"uv.lock"}):
         if name not in originals:
             originals[name] = files._read_if_present(root / name)
@@ -229,7 +234,7 @@ def plan_python_adoption(settings: config.Config) -> PythonAdoptionPlan:
     replacements = {"pyproject.toml": text.encode("utf-8")}
     if settings.toolchain.inherit_rust:
         replacements.update(
-            toolchain_config.rust_adoption_changes(originals, toolchain_config.shared_rust_channel(), inherit_msrv=settings.toolchain.inherit_rust_msrv)
+            toolchain_config.rust_adoption_changes(originals, toolchain_config.shared_rust_channel(), inherit_msrv=msrv is not None, selection=msrv)
         )
     replacements[".python-version"] = selected.encode("ascii") + newline
     uv = get_safe_executable("uv")
@@ -335,12 +340,19 @@ def apply_python_adoption(plan: PythonAdoptionPlan) -> None:
     This does not promise a crash-atomic transaction or concurrent-writer lock.
     """
     root = plan.root
-    if _inventory(root) != plan.inventory:
-        raise ValueError("source inventory changed since the adoption plan; prepare a fresh plan")
-    for name, original in plan.originals:
-        path = root / name
-        if path.is_symlink() or files._read_if_present(path) != original:
-            raise ValueError(f"{name}: source changed since the adoption plan; prepare a fresh plan")
+
+    def verify_inventory() -> None:
+        if _inventory(root) != plan.inventory:
+            raise ValueError("source inventory changed since the adoption plan; prepare a fresh plan")
+
+    def verify_sources() -> None:
+        for name, original in plan.originals:
+            path = root / name
+            if not files._regular_or_missing(path) or files._read_if_present(path) != original:
+                raise ValueError(f"{name}: source changed since the adoption plan; prepare a fresh plan")
+
+    verify_inventory()
+    verify_sources()
     environment = root / ".venv"
     existing = files._entry_stat(environment) is not None
     if environment.is_symlink() or environment.is_junction() or existing and not (environment / "pyvenv.cfg").is_file():
@@ -355,8 +367,16 @@ def apply_python_adoption(plan: PythonAdoptionPlan) -> None:
     # Versioned tool installations occur before declaration publication. Old
     # versions remain available if candidate verification or migration fails.
     toolchain.Runtime(plan.tools).sync()
-    with files.preserve_files(tuple(root / name for name, _ in plan.replacements)), _rebuild_environment(environment):
-        files.replace_many({root / name: payload for name, payload in plan.replacements})
+    # Check Git before our own temporary files appear, then check captured
+    # bytes and absences after staging, immediately before the first write.
+    verify_inventory()
+    updates = {root / name: payload for name, payload in plan.replacements}
+    published = False
+    with files.preserve_files(updates, restore_if=lambda _: published), _rebuild_environment(environment):
+        # replace_many owns rollback until it succeeds. Restoring earlier
+        # backups on a stale plan would undo the very edit we just detected.
+        files.replace_many(updates, verify=verify_sources)
+        published = True
         _sync(uv, root, plan.tools.python_request, plan.groups, environment=toolchain.Runtime(plan.tools).environment())
         _check_tools(root, plan.inherit_tools)
         if plan.notebook_group is not None:

@@ -153,6 +153,11 @@ def _index_sources(value: object) -> tuple[IndexedRelease, ...]:
 
 def parse_policy(value: object) -> DependencyPolicy:
     """Validate project ownership, source selections, and source-build policy as one declaration."""
+    return parse_named_policy(value)[0]
+
+
+def parse_named_policy(value: object) -> tuple[DependencyPolicy, dict[str, DependencyProject]]:
+    """Retain the validated project names for consumers selecting a subset of the policy."""
     data = table(value, "dependency policy")
     if set(data) - {"schema", "projects", "sources", "source-builds"} or type(data.get("schema")) is not int or data["schema"] != 1:
         raise ValueError("dependency policy requires schema = 1 and only projects/sources/source-builds")
@@ -190,7 +195,7 @@ def parse_policy(value: object) -> DependencyPolicy:
         source = parse_source({"ecosystem": project.ecosystem, **selection})
         selections.append(SourceSelection(name, project, source))
     builds = parse_build_policy(data.get("source-builds"))
-    return DependencyPolicy(tuple(projects.values()), tuple(selections), builds)
+    return DependencyPolicy(tuple(projects.values()), tuple(selections), builds), projects
 
 
 def load_policy(root: Path) -> DependencyPolicy | None:

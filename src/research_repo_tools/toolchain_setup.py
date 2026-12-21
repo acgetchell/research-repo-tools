@@ -4,7 +4,7 @@ import tomllib
 from importlib.metadata import version
 from pathlib import Path
 
-from research_repo_tools.dependencies import _group_requirements
+from research_repo_tools.dependencies import setup_dev_group
 from research_repo_tools.process import run_safe_command
 from research_repo_tools.toolchain import INSTALL_TIMEOUT, Runtime, _probe, report
 from research_repo_tools.toolchain_config import executable
@@ -21,14 +21,7 @@ def setup(runtime: Runtime) -> None:
     if not (root / "uv.lock").is_file():
         raise ValueError("setup requires a committed uv.lock; run uv lock before setup")
     document = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
-    groups = document.get("dependency-groups", {})
-    if not isinstance(groups, dict):
-        raise ValueError("dependency-groups must be a table")
-    for name in groups:
-        _group_requirements(groups, name)
-    if "tooling" in groups and {"include-group": "tooling"} not in groups.get("dev", []):
-        raise ValueError("setup requires dev to include the tooling group so the full sync retains research-repo-tools")
-    include_dev = "dev" in groups
+    dev = setup_dev_group(document)
     runtime.sync()
     uv = runtime.uv_status()
     required = version("rust-just")
@@ -58,8 +51,8 @@ def setup(runtime: Runtime) -> None:
     if not report(statuses):
         raise RuntimeError("setup prerequisites are incomplete; fix the reported failures and rerun setup")
     sync = ["sync", "--locked", "--managed-python"]
-    if include_dev:
-        sync += ["--group", "dev"]
+    if dev is not None:
+        sync += ["--group", dev]
     project_env = runtime.project_environment()
     run_safe_command(uv.path, sync, cwd=root, env=project_env, timeout=INSTALL_TIMEOUT, capture_output=False)
     print("Setup complete. Open a new terminal if PATH changed, then run just help.")

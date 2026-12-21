@@ -291,6 +291,32 @@ class TestSelectedTools:
             cargo.write_bytes(b'[package]\nrust-version="1.98.0"\n')
             assert cli.main(args) == 0
 
+    def test_selected_secondary_msrv_and_clippy_drift(self):
+        with (self.root / "pyproject.toml").open("ab") as manifest:
+            manifest.write(b'\n[tool.research-repo-tools.toolchain]\ninherit-rust=true\ninherit-rust-msrv=true\nrust-msrv-projects=["helper"]\n')
+        (self.root / "dependency-sources.toml").write_bytes(b'schema=1\n[projects.helper]\necosystem="cargo"\ndirectory="tools/check"\n')
+        (self.root / "Cargo.toml").write_bytes(b'[package]\nrust-version="1.98.0"\n')
+        cargo = self.root / "tools/check/Cargo.toml"
+        cargo.parent.mkdir(parents=True)
+        cargo.write_bytes(b'[package]\nrust-version="1.78"\n')
+        (self.root / ".clippy.toml").write_bytes(b'msrv="1.77" # explicit\n')
+        assert self.invoke("sync", ["cargo"]) == 0
+        args = ["--root", str(self.root), "toolchain", "check", "--tool", "cargo", "--json"]
+        with attribute(toolchain_config, "shared_rust_channel", returns("1.98.0")):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                assert cli.main(args) == 1
+            assert {(row["name"], row["actual"]) for row in json.loads(out.getvalue()) if not row["ok"]} == {
+                ("tools/check/Cargo.toml package.rust-version", "1.78"),
+                (".clippy.toml msrv", "1.77"),
+            }
+            cargo.write_bytes(b'[package]\nrust-version="1.98.0"\n')
+            (self.root / ".clippy.toml").write_bytes(b'msrv="1.98"\n')
+            assert cli.main(args) == 0
+            cargo.with_name("clippy.toml").mkdir()
+            with contextlib.redirect_stderr(io.StringIO()) as errors:
+                assert cli.main(args) == 1
+            assert "requires a regular tools/check/clippy.toml" in errors.getvalue()
+
     def test_api_selection_and_run_preserve_native_environment_exit_and_credentials(self, subtests):
         runtime = toolchain.Runtime(self.tools.plan, tools=["cargo"])
         runtime.sync()

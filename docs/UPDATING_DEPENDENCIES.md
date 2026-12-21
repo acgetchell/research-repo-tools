@@ -117,8 +117,14 @@ metadata for its pins. Base installations do not include these development tools
 inherit-python-tools = true
 ```
 
-Keep your current exact shared-package pin in `tooling` and include that group
-from `dev`. The same standalone adoption recipes prepare the extra, declarations,
+When `tooling` exists, setup, local Python checks, the full toolchain check
+and adoption require a direct include from `dev`. A direct package pin in
+`dev` can request additional extras at the same exact release.
+See the [Semgrep dependency group example](../README.md#validate-semgrep-rules).
+
+Projects with only a `dev` group can keep that layout. Adoption preserves
+includes while updating the supplier pins.
+The same standalone adoption recipes prepare the extra, declarations,
 lock and environment. For a published target, follow the
 [shared Python adoption procedure](#shared-python-adoption)
 to preview and apply the upgrade. Then verify the tool versions and run the Python checks.
@@ -186,7 +192,8 @@ A uv workspace resolves eligible root and member group pins together against its
 and optional consumer profiles retain their declared constraints. With `inherit-rust = true` and supplier discovery disabled,
 the installed shared package supplies the Rust channel. Consumers that also enable
 [`inherit-rust-msrv`](../README.md#inherit-the-shared-rust-compiler) update the declared
-minimum Rust version in the root `Cargo.toml` together with `rust-toolchain.toml`. If the root environment
+minimum Rust version in the root `Cargo.toml` and any [selected Cargo projects](#selecting-additional-cargo-minimums)
+together with `rust-toolchain.toml`. If the root environment
 does not include it, the updater synchronizes the root with a member that declares the supplier as a
 dependency, in a dependency group, or in an extra. Unrelated workspace members stay outside that sync.
 When groups conflict, uv checks which supplier scope can be installed alongside `dev`. For an editable
@@ -220,6 +227,26 @@ through candidate resolution, full-lock refresh and synchronization, including
 when inherited through `tooling`. They are not registry upgrade targets, even
 when the registry has the same version. Development Git pins remain prohibited
 at release acquisition, evidence and publication boundaries.
+
+### Selecting additional Cargo minimums
+
+If a separately locked crate shares the compiler and minimum Rust version,
+list its project name from `dependency-sources.toml` in `pyproject.toml`.
+See the [configuration, preview and verification commands](../README.md#inherit-the-shared-rust-compiler).
+
+The list accepts distinct secondary Cargo project names. The root is already
+included. A `cargo-owner` relationship alone leaves the helper's minimum
+unchanged. Both standalone adoption and Python dependency updates change
+existing `package.rust-version` and `workspace.package.rust-version` strings.
+A member using `rust-version.workspace = true` must inherit from a selected
+workspace. The member keeps that reference and the owner is updated once.
+
+An explicit `msrv` in `clippy.toml` or `.clippy.toml` beside a selected
+manifest must agree with the target compiler, even when Git ignores the
+Clippy file. Adoption stops on a conflict and leaves Clippy configuration
+untouched. When Clippy should follow Cargo,
+remove the duplicate setting so [Clippy reads Cargo's rust-version](https://doc.rust-lang.org/clippy/lint_configuration.html#msrv).
+Otherwise align the explicit setting before adoption.
 
 ### Automatically adopting a published supplier
 
@@ -382,7 +409,9 @@ For Semgrep adoption, request the shared package's `semgrep` extra in the root
 locked dev environment and adopt its shared compatibility overrides before
 locking. Both scanner and wrapper use the common Python 3.15 baseline. The
 shared extra declares compatible stable versions and the consumer lock selects
-the exact version.
+the exact version. Adoption appends missing entries to
+`tool.uv.override-dependencies`, preserving existing spelling, order, comments
+and line endings. Reconcile conflicting pins before applying the plan.
 
 When adopting RRT v0.3.6, the shared extra requires Semgrep 1.188.0 or later
 in the 1.x series. In the consumer's adoption PR, remove the former shared
