@@ -312,6 +312,10 @@ class TestSelectedTools:
             cargo.write_bytes(b'[package]\nrust-version="1.98.0"\n')
             (self.root / ".clippy.toml").write_bytes(b'msrv="1.98"\n')
             assert cli.main(args) == 0
+            cargo.with_name("clippy.toml").mkdir()
+            with contextlib.redirect_stderr(io.StringIO()) as errors:
+                assert cli.main(args) == 1
+            assert "requires a regular tools/check/clippy.toml" in errors.getvalue()
 
     def test_api_selection_and_run_preserve_native_environment_exit_and_credentials(self, subtests):
         runtime = toolchain.Runtime(self.tools.plan, tools=["cargo"])

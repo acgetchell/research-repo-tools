@@ -28,6 +28,12 @@ class TestRawLines:
     def inventory(self, names: bytes):
         return attribute(selection, "run_git_bytes", returns(subprocess.CompletedProcess([], 0, names, b"")))
 
+    def test_deleted_child_is_omitted_when_a_file_replaces_its_directory(self) -> None:
+        (self.root / "pkg").write_bytes(b"replacement")
+        self.source.write_bytes(b"retained")
+        with self.inventory(b"pkg/check.py\0pkg\0source with spaces.md\0"):
+            assert selection.select_files(self.root) == ("pkg", self.source.name)
+
     def test_inaccessible_tracked_file_is_not_treated_as_deleted(self, monkeypatch) -> None:
         self.source.write_bytes(b"too long")
         target = self.source.resolve(strict=True)

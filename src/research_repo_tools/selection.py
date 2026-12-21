@@ -42,7 +42,11 @@ def select_files(root: Path, *, include: Iterable[str] = (), exclude: Iterable[s
         if any(PurePosixPath(name).full_match(pattern) for pattern in exclude):
             continue
         path = _path(root, name)
-        entry = _entry_stat(path)
+        try:
+            entry = _entry_stat(path)
+        except NotADirectoryError:
+            # Git can still list a deleted child after a file replaces its parent.
+            continue
         if entry is None:
             continue
         if not stat.S_ISREG(entry.st_mode):
