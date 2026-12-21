@@ -242,8 +242,9 @@ A member using `rust-version.workspace = true` must inherit from a selected
 workspace. The member keeps that reference and the owner is updated once.
 
 An explicit `msrv` in `clippy.toml` or `.clippy.toml` beside a selected
-manifest must agree with the target compiler. Adoption stops on a conflict
-and leaves Clippy configuration untouched. When Clippy should follow Cargo,
+manifest must agree with the target compiler, even when Git ignores the
+Clippy file. Adoption stops on a conflict and leaves Clippy configuration
+untouched. When Clippy should follow Cargo,
 remove the duplicate setting so [Clippy reads Cargo's rust-version](https://doc.rust-lang.org/clippy/lint_configuration.html#msrv).
 Otherwise align the explicit setting before adoption.
 

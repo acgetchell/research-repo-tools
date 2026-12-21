@@ -99,10 +99,12 @@ Without development mirroring it preserves compatible local selectors; obsolete
 selectors advance to the shared selection. Conflicting application or group
 ranges fail before publication. Planning may
 populate uv caches and download interpreters but does not modify consumer files
-or `.venv`. `apply_python_adoption(plan)` rejects changed source snapshots, verifies
-managed tools, publishes candidate declarations, recreates `.venv` at its final
-path and installs the configured notebook kernel. Caught failures restore prior
-files/environment; recovery failures expose retained backup paths. Run from the
+or `.venv`. `apply_python_adoption(plan)` checks the source inventory before
+and after installing managed tools. It rechecks captured file contents and
+expected absences immediately before publishing the candidate declarations.
+It then recreates `.venv` at its final path and installs the configured notebook
+kernel. Caught failures restore the prior files and environment. Recovery
+failures expose retained backup paths. Run from the
 standalone target package, outside the consumer environment. Exclude concurrent
 writers; abrupt termination is outside the rollback guarantee. External local
 path dependencies require separate migration planning.

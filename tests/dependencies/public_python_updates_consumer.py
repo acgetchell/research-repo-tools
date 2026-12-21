@@ -607,8 +607,7 @@ class TestPythonUpdates:
         assert result == 0, errors
         assert rust.read_bytes() == pin
 
-    @pytest.mark.parametrize("edit", [None, "diagnostics/Cargo.toml", "diagnostics/.clippy.toml", "rust-toolchain.toml"])
-    def test_aligned_rust_inputs_are_rechecked_after_sync(self, edit):
+    def _aligned_rust_project(self) -> bytes:
         pin = self.rust_supplier_wheel()
         manifest = self.manifest.read_bytes().replace(b'tooling=["fixture-tool<3"]', b'tooling=["research-repo-tools==1.2.3"]')
         self.manifest.write_bytes(
@@ -619,6 +618,24 @@ class TestPythonUpdates:
         (self.project / "rust-toolchain.toml").write_bytes(pin)
         for name in ("Cargo.toml", "diagnostics/Cargo.toml"):
             (self.project / name).write_bytes(b"[package]\nrust-version='1.98.1'\n[workspace]\n")
+        return pin
+
+    def test_secondary_minimum_can_catch_up_without_reinstalling_rust(self):
+        pin = self._aligned_rust_project()
+        cargo = self.project / "Cargo.toml"
+        original = cargo.read_bytes()
+        helper = self.project / "diagnostics/Cargo.toml"
+        helper.write_bytes(b"[package]\r\nrust-version='1.78' # minimum\r\n[workspace]\r\n")
+        with attribute(python_updates.toolchain.Runtime, "sync", lambda _: pytest.fail("compiler is already current")):
+            result, errors = self.all_projects()
+        assert result == 0, errors
+        assert helper.read_bytes() == b"[package]\r\nrust-version='1.98.1' # minimum\r\n[workspace]\r\n"
+        assert cargo.read_bytes() == original
+        assert (self.project / "rust-toolchain.toml").read_bytes() == pin
+
+    @pytest.mark.parametrize("edit", [None, "diagnostics/Cargo.toml", "diagnostics/.clippy.toml", "rust-toolchain.toml"])
+    def test_aligned_rust_inputs_are_rechecked_after_sync(self, edit):
+        pin = self._aligned_rust_project()
         edits = {
             "diagnostics/Cargo.toml": b"[package]\nrust-version='1.78'\n[workspace]\n",
             "diagnostics/.clippy.toml": b"msrv='1.78'\n",

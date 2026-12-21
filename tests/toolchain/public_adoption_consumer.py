@@ -4,7 +4,7 @@ import tomllib
 
 import pytest
 
-from research_repo_tools import cli, python_adoption, semgrep_tool, toolchain, toolchain_config
+from research_repo_tools import cli, files, python_adoption, semgrep_tool, toolchain, toolchain_config
 from research_repo_tools.toml_source import string_literal
 from tests.doubles import returns
 from tests.fixtures import snapshot
@@ -129,9 +129,9 @@ def _write_rust_inputs(root, monkeypatch, sources):
     monkeypatch.setattr(toolchain_config, "shared_rust_channel", lambda: "1.98.0")
 
 
-@pytest.mark.parametrize("mirror", ["clippy.toml", ".clippy.toml", "helper/clippy.toml", "helper/.clippy.toml"])
-def test_adoption_rejects_non_file_clippy_inputs_before_resolution(consumer, monkeypatch, capsys, mirror):
-    root, calls = consumer
+@pytest.fixture
+def helper_project(consumer, monkeypatch):
+    root, _ = consumer
     manifest = root / "pyproject.toml"
     manifest.write_bytes(manifest.read_bytes().replace(b"inherit-python = true", b'inherit-rust=true\ninherit-rust-msrv=true\nrust-msrv-projects=["helper"]'))
     _write_rust_inputs(
@@ -144,11 +144,80 @@ def test_adoption_rejects_non_file_clippy_inputs_before_resolution(consumer, mon
             "helper/Cargo.toml": b"[package]\nrust-version='1.97'\n[workspace]\n",
         },
     )
+    return consumer
+
+
+@pytest.mark.parametrize("mirror", ["clippy.toml", ".clippy.toml", "helper/clippy.toml", "helper/.clippy.toml"])
+def test_adoption_rejects_non_file_clippy_inputs_before_resolution(helper_project, capsys, mirror):
+    root, calls = helper_project
     (root / mirror).mkdir()
     before = snapshot(root)
     assert cli.main(["--root", str(root), "toolchain", "adopt", "--dry-run"]) == 1
     assert f"requires a regular {mirror} without links" in capsys.readouterr().err
     assert not calls and (root / mirror).is_dir() and snapshot(root) == before
+
+
+@pytest.mark.parametrize("mirror", ["clippy.toml", "helper/.clippy.toml"])
+def test_adoption_checks_ignored_clippy_settings(helper_project, capsys, mirror):
+    root, calls = helper_project
+    path = root / mirror
+    path.write_bytes(b"msrv='1.78'\r\n")
+    assert mirror not in python_adoption.select_files(root)
+    before = snapshot(root)
+    command = ["--root", str(root), "toolchain", "adopt", "--apply"]
+    assert cli.main(command) == 1
+    assert f"{mirror} msrv='1.78' conflicts with Rust 1.98.0" in capsys.readouterr().err
+    assert not calls and snapshot(root) == before
+
+    aligned = b"msrv='1.98' # local\r\n"
+    path.write_bytes(aligned)
+    assert cli.main(command) == 0
+    assert path.read_bytes() == aligned
+    assert b"rust-version='1.98.0'" in (root / "helper/Cargo.toml").read_bytes()
+
+
+@pytest.mark.parametrize(
+    "name, phase",
+    [
+        ("helper/Cargo.toml", "install"),
+        ("helper/Cargo.toml", "stage"),
+        ("helper/.clippy.toml", "install"),
+        ("clippy.toml", "install"),
+        ("new.py", "install"),
+    ],
+)
+def test_adoption_preserves_edits_before_publication(helper_project, monkeypatch, capsys, name, phase):
+    root, calls = helper_project
+    (root / ".venv").mkdir()
+    (root / ".venv/pyvenv.cfg").write_bytes(b"previous interpreter\n")
+    (root / "clippy.toml").write_bytes(b"msrv='1.98'\n")
+    inventory = python_adoption.select_files(root)
+    assert "clippy.toml" not in inventory and "helper/.clippy.toml" not in inventory
+    before = snapshot(root)
+    edit = before.get(name, b"") + b"# local change\r\n"
+
+    def edit_input():
+        (root / name).write_bytes(edit)
+        if name == "new.py":
+            monkeypatch.setattr(python_adoption, "select_files", returns((*inventory, name)))
+
+    if phase == "install":
+        monkeypatch.setattr(toolchain.Runtime, "sync", lambda _: edit_input())
+    else:
+        stage = files._stage_writes
+
+        def stage_then_edit(writes):
+            result = stage(writes)
+            edit_input()
+            return result
+
+        monkeypatch.setattr(files, "_stage_writes", stage_then_edit)
+
+    assert cli.main(["--root", str(root), "toolchain", "adopt", "--apply"]) == 1
+    expected = "source inventory changed" if name == "new.py" else f"{name}: source changed"
+    assert expected in capsys.readouterr().err
+    assert snapshot(root) == {**before, name: edit}
+    assert all(cwd != root for _, _, cwd, _ in calls)
 
 
 def test_secondary_msrv_adoption_and_rollback(consumer, monkeypatch, capsys):

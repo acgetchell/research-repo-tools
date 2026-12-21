@@ -63,7 +63,7 @@ def select(settings: Config | None, inventory: Mapping[str, bytes | None] | None
     root = settings.root if settings else None
     inputs: dict[str, bytes | None] = {}
 
-    def capture(name: str) -> bytes | None:
+    def capture(name: str, *, mirror: bool = False) -> bytes | None:
         if inventory is not None:
             payload = inventory.get(name)
         else:
@@ -71,8 +71,9 @@ def select(settings: Config | None, inventory: Mapping[str, bytes | None] | None
             path = root / name
             if not files._regular_or_missing(path):
                 raise ValueError(f"inherit-rust-msrv requires a regular {name} without links")
-            # Empty directories and links need validation even if Git omitted them.
-            payload = files._read_if_present(path) if tracked is None or name in tracked else None
+            # Clippy reads local settings even when Git ignores them. Keep the
+            # inventory requirement for the policy and editable Cargo manifests.
+            payload = files._read_if_present(path) if mirror or tracked is None or name in tracked else None
         inputs[name] = payload
         return payload
 
@@ -101,7 +102,7 @@ def select(settings: Config | None, inventory: Mapping[str, bytes | None] | None
             inherited.append(name)
         for filename in ("clippy.toml", ".clippy.toml"):
             mirror = PurePosixPath(name).with_name(filename).as_posix()
-            data = capture(mirror)
+            data = capture(mirror, mirror=True)
             if data is not None:
                 document = tomllib.loads(data.decode("utf-8"))
                 if "msrv" in document:
