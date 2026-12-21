@@ -58,7 +58,7 @@ def _owners(name: str, payload: bytes) -> dict[tuple[str, str], str]:
     raise ValueError(f"inherit-rust-msrv requires a declared package.rust-version or workspace.package.rust-version in {name}")
 
 
-def select(settings: Config | None, inventory: Mapping[str, bytes | None] | None = None) -> MsrvSelection:
+def select(settings: Config | None, inventory: Mapping[str, bytes | None] | None = None, *, tracked: frozenset[str] | None = None) -> MsrvSelection:
     """Resolve project names using the consumer's policy, without discovering unrelated crates."""
     root = settings.root if settings else None
     inputs: dict[str, bytes | None] = {}
@@ -71,7 +71,8 @@ def select(settings: Config | None, inventory: Mapping[str, bytes | None] | None
             path = root / name
             if not files._regular_or_missing(path):
                 raise ValueError(f"inherit-rust-msrv requires a regular {name} without links")
-            payload = files._read_if_present(path)
+            # Empty directories and links need validation even if Git omitted them.
+            payload = files._read_if_present(path) if tracked is None or name in tracked else None
         inputs[name] = payload
         return payload
 

@@ -222,13 +222,19 @@ def plan_python_adoption(settings: config.Config) -> PythonAdoptionPlan:
     if "pyproject.toml" not in tracked:
         raise ValueError("adoption requires a tracked or nonignored pyproject.toml")
     originals = {"pyproject.toml": manifest, ".python-version": selector}
+    msrv = None
+    if settings.toolchain.inherit_rust_msrv:
+        # Capture selected inputs once, including checks for non-file Clippy paths
+        # that are absent from Git's inventory. Reuse the bytes in the candidate.
+        names = frozenset(tracked)
+        msrv = rust_msrv.select(settings, tracked=names)
+        originals.update((name, data) for name, data in msrv.inputs.items() if name in names)
     for name in sorted(set(tracked) | {"uv.lock"}):
         if name not in originals:
             originals[name] = files._read_if_present(root / name)
     newline = b"\r\n" if b"\r\n" in selector_bytes else b"\n"
     replacements = {"pyproject.toml": text.encode("utf-8")}
     if settings.toolchain.inherit_rust:
-        msrv = rust_msrv.select(settings, originals) if settings.toolchain.inherit_rust_msrv else None
         replacements.update(
             toolchain_config.rust_adoption_changes(originals, toolchain_config.shared_rust_channel(), inherit_msrv=msrv is not None, selection=msrv)
         )

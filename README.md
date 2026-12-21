@@ -184,12 +184,34 @@ the Rust version declared by your RRT pin. Run `just update` to reconcile
 `rust-toolchain.toml` and install the compiler and tools. From v0.3.7, projects
 whose minimum supported Rust version follows that compiler can also set
 `inherit-rust-msrv = true` to update the root Cargo manifest's `rust-version`.
+
 To include a separate crate declared as `[projects.diagnostic]` in
-`dependency-sources.toml`, add `rust-msrv-projects = ["diagnostic"]` alongside
-both settings. Other projects keep their own minimums.
-[Rust toolchain adoption][msrv-guide]
+`dependency-sources.toml`, use the following settings in `pyproject.toml`.
+Other projects keep their own minimums.
+
+```toml
+[tool.research-repo-tools.toolchain]
+inherit-rust = true
+inherit-rust-msrv = true
+rust-msrv-projects = ["diagnostic"]
+```
+
+Set `VERSION` to the target RRT release and preview the edits with
+`just shared-python-plan "$VERSION"`. After adoption, run `just tools-check`
+to compare the declarations with the installed supplier.
+See [workspace inheritance and Clippy conflicts][msrv-guide].
 
 ### Validate Semgrep rules
+
+To keep Semgrep out of the bootstrap environment, include `tooling` in `dev`
+and request the scanner in `dev` only. Replace both `X.Y.Z` placeholders with
+the same exact RRT release.
+
+```toml
+[dependency-groups]
+dev = [{include-group = "tooling"}, "research-repo-tools[semgrep]==X.Y.Z"]
+tooling = ["research-repo-tools[python-tools]==X.Y.Z"]
+```
 
 With v0.3.7 and the [Semgrep extra and rule fixtures][shared-rules] configured,
 select shared rules by ID alongside your repository's rule file in `pyproject.toml`.

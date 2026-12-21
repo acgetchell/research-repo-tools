@@ -211,18 +211,24 @@ class TestCoverageCleanup(ConsumerCase):
 class TestProcess(ConsumerCase):
     @pytest.mark.parametrize(("status", "check"), [(7, True), (7, False), (0, True)])
     def test_invalid_git_diagnostics_preserve_checked_failure(self, status: int, check: bool) -> None:
-        child = subprocess.CompletedProcess(["git", "--version"], status, b"partial\r\n", b"failed\xff")
-        with substitute("subprocess.run", returns(child)):
+        script = r"""import sys
+sys.stdout.buffer.write(b"partial\r\n")
+sys.stderr.buffer.write(b"failed\xff")
+sys.exit(int(sys.argv[1]))
+"""
+        args = ["-I", "-X", "utf8", "-c", script, str(status)]
+        with substitute("research_repo_tools.process.resolve_executable", returns(Path(sys.executable))):
             if check and status:
                 with pytest.raises(subprocess.CalledProcessError) as caught:
-                    run_git_command_with_input(["--version"], b"", check=check)
+                    run_git_command_with_input(args, b"", check=check)
                 assert caught.value.returncode == status
-                assert caught.value.cmd == child.args
-                assert caught.value.stdout == child.stdout
-                assert caught.value.stderr == child.stderr
+                assert caught.value.cmd == [sys.executable, *args]
+                assert caught.value.stdout == b"partial\r\n"
+                assert caught.value.stderr == b"failed\xff"
             else:
-                with pytest.raises(UnicodeDecodeError):
-                    run_git_command_with_input(["--version"], b"", check=check)
+                with pytest.raises(UnicodeDecodeError) as error:
+                    run_git_command_with_input(args, b"", check=check)
+                assert error.value.object == b"failed\xff"
 
     def test_text_commands_resolve_from_the_child_environment(self) -> None:
         empty = self.root / "empty path"

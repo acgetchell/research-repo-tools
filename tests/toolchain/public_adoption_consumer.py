@@ -129,6 +129,28 @@ def _write_rust_inputs(root, monkeypatch, sources):
     monkeypatch.setattr(toolchain_config, "shared_rust_channel", lambda: "1.98.0")
 
 
+@pytest.mark.parametrize("mirror", ["clippy.toml", ".clippy.toml", "helper/clippy.toml", "helper/.clippy.toml"])
+def test_adoption_rejects_non_file_clippy_inputs_before_resolution(consumer, monkeypatch, capsys, mirror):
+    root, calls = consumer
+    manifest = root / "pyproject.toml"
+    manifest.write_bytes(manifest.read_bytes().replace(b"inherit-python = true", b'inherit-rust=true\ninherit-rust-msrv=true\nrust-msrv-projects=["helper"]'))
+    _write_rust_inputs(
+        root,
+        monkeypatch,
+        {
+            "rust-toolchain.toml": b"[toolchain]\nchannel='1.97.0'\n",
+            "dependency-sources.toml": b'schema=1\n[projects.helper]\necosystem="cargo"\ndirectory="helper"\n',
+            "Cargo.toml": b"[package]\nrust-version='1.97'\n",
+            "helper/Cargo.toml": b"[package]\nrust-version='1.97'\n[workspace]\n",
+        },
+    )
+    (root / mirror).mkdir()
+    before = snapshot(root)
+    assert cli.main(["--root", str(root), "toolchain", "adopt", "--dry-run"]) == 1
+    assert f"requires a regular {mirror} without links" in capsys.readouterr().err
+    assert not calls and (root / mirror).is_dir() and snapshot(root) == before
+
+
 def test_secondary_msrv_adoption_and_rollback(consumer, monkeypatch, capsys):
     root, _ = consumer
     manifest = root / "pyproject.toml"

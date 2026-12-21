@@ -348,7 +348,8 @@ def update(
                 # uv can change manifests during lock or sync. Once verified, only
                 # our own still-current edits need rollback during Rust adoption.
                 _verify_workspace(expected_workspace)
-                verified_workspace = expected_workspace
+                # The compiler pin belongs to this update only after we publish it.
+                verified_workspace = {**expected_workspace, rust_pin: originals[rust_pin]}
                 channel = toolchain_config.shared_rust_channel(rust_package)
                 if runtime.plan.rust is None:
                     raise ValueError("inherit-rust requires a checked-in rust-toolchain.toml")
@@ -362,22 +363,28 @@ def update(
                     # while the original declarations and environment can still be restored.
                     next_plan = replace(runtime.plan, rust=replace(runtime.plan.rust, channel=channel))
                     toolchain.Runtime(next_plan).sync()
-                if updates:
+
+                def verify_rust_inputs() -> None:
+                    for name, data in rust_inputs.items():
+                        path = settings.root / name
+                        # replace_many checks existing bytes only when it has writes.
+                        check_snapshot = not updates or data is None
+                        if not files._regular_or_missing(path) or (check_snapshot and not _matches_snapshot(path, data)):
+                            raise ValueError(f"file changed before publication: {path}")
+
+                if not updates:
+                    verify_rust_inputs()
+                else:
                     for name in updates:
                         print(console_text(f"Updating {name} to Rust {channel}", sys.stdout), flush=True)
                     expected = {settings.root / name: data for name, data in rust_inputs.items() if data is not None}
-
-                    def verify_rust_inputs() -> None:
-                        for name, data in rust_inputs.items():
-                            path = settings.root / name
-                            if not files._regular_or_missing(path) or (data is None and path.exists()):
-                                raise ValueError(f"file changed before publication: {path}")
-
                     files.replace_many(
                         {settings.root / name: data for name, data in updates.items()},
                         expected=expected,
                         verify=verify_rust_inputs,
                     )
+                    if rust_pin.name in updates:
+                        verified_workspace[rust_pin] = updates[rust_pin.name]
                     published_cargo = {settings.root / name: (expected[settings.root / name], data) for name, data in updates.items() if name != rust_pin.name}
             _verify_workspace(expected_workspace)
     except BaseException as error:

@@ -119,14 +119,8 @@ inherit-python-tools = true
 
 When `tooling` exists, setup, local Python checks, the full toolchain check
 and adoption require a direct include from `dev`. A direct package pin in
-`dev` can request additional extras. This example keeps Semgrep out of the
-bootstrap environment. Use the same exact release in both groups.
-
-```toml
-[dependency-groups]
-dev = [{include-group = "tooling"}, "research-repo-tools[semgrep]==X.Y.Z"]
-tooling = ["research-repo-tools[python-tools]==X.Y.Z"]
-```
+`dev` can request additional extras at the same exact release.
+See the [Semgrep dependency group example](../README.md#validate-semgrep-rules).
 
 Projects with only a `dev` group can keep that layout. Adoption preserves
 includes while updating the supplier pins.
@@ -238,14 +232,7 @@ at release acquisition, evidence and publication boundaries.
 
 If a separately locked crate shares the compiler and minimum Rust version,
 list its project name from `dependency-sources.toml` in `pyproject.toml`.
-For the [standalone Cargo fixture](#verified-dependency-sources) named `roundtrip`, use
-
-```toml
-[tool.research-repo-tools.toolchain]
-inherit-rust = true
-inherit-rust-msrv = true
-rust-msrv-projects = ["roundtrip"]
-```
+See the [configuration, preview and verification commands](../README.md#inherit-the-shared-rust-compiler).
 
 The list accepts distinct secondary Cargo project names. The root is already
 included. A `cargo-owner` relationship alone leaves the helper's minimum
@@ -253,8 +240,6 @@ unchanged. Both standalone adoption and Python dependency updates change
 existing `package.rust-version` and `workspace.package.rust-version` strings.
 A member using `rust-version.workspace = true` must inherit from a selected
 workspace. The member keeps that reference and the owner is updated once.
-Use `just shared-python-plan "$VERSION"` to preview the edits and
-`just tools-check` to check each declaration against the installed supplier.
 
 An explicit `msrv` in `clippy.toml` or `.clippy.toml` beside a selected
 manifest must agree with the target compiler. Adoption stops on a conflict

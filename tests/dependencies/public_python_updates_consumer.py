@@ -607,6 +607,41 @@ class TestPythonUpdates:
         assert result == 0, errors
         assert rust.read_bytes() == pin
 
+    @pytest.mark.parametrize("edit", [None, "diagnostics/Cargo.toml", "diagnostics/.clippy.toml", "rust-toolchain.toml"])
+    def test_aligned_rust_inputs_are_rechecked_after_sync(self, edit):
+        pin = self.rust_supplier_wheel()
+        manifest = self.manifest.read_bytes().replace(b'tooling=["fixture-tool<3"]', b'tooling=["research-repo-tools==1.2.3"]')
+        self.manifest.write_bytes(
+            manifest + b'[tool.research-repo-tools.toolchain]\ninherit-rust=true\ninherit-rust-msrv=true\nrust-msrv-projects=["diagnostic"]\n'
+        )
+        (self.project / "dependency-sources.toml").write_bytes(b'schema=1\n[projects.diagnostic]\necosystem="cargo"\ndirectory="diagnostics"\n')
+        (self.project / "diagnostics").mkdir()
+        (self.project / "rust-toolchain.toml").write_bytes(pin)
+        for name in ("Cargo.toml", "diagnostics/Cargo.toml"):
+            (self.project / name).write_bytes(b"[package]\nrust-version='1.98.1'\n[workspace]\n")
+        edits = {
+            "diagnostics/Cargo.toml": b"[package]\nrust-version='1.78'\n[workspace]\n",
+            "diagnostics/.clippy.toml": b"msrv='1.78'\n",
+            "rust-toolchain.toml": pin.replace(b"1.98.1", b"1.97.0"),
+        }
+
+        def sync_then_edit(command, args, **kwargs):
+            result = run_command_live(command, args, **kwargs)
+            if args[0] == "sync" and edit is not None:
+                (self.project / edit).write_bytes(edits[edit])
+            return result
+
+        with attribute(python_updates, "run_command_live", sync_then_edit):
+            result, errors = self.all_projects()
+        if edit is None:
+            assert result == 0, errors
+            assert (self.project / "rust-toolchain.toml").read_bytes() == pin
+        else:
+            assert result == 1
+            assert "file changed before publication" in errors and str(self.project / edit) in errors
+            assert (self.project / edit).read_bytes() == edits[edit]
+            assert not (self.project / "uv.lock").exists()
+
     @pytest.mark.parametrize(
         "failure",
         [
