@@ -719,13 +719,9 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
         from research_repo_tools import toolchain, toolchain_config
 
         if args.action == "python-check":
-            from research_repo_tools.python_baseline import check_minimum
+            from research_repo_tools.python_checks import check_project
 
-            check_minimum(settings.root)
-            if settings.toolchain.inherit_python:
-                from research_repo_tools.python_baseline import check
-
-                check(settings.root)
+            check_project(settings)
             return 0
 
         if args.action == "python-tools-check":
@@ -770,6 +766,12 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
             upgrade(settings, source=args.config, dry_run=args.dry_run)
             return 0
         selected_tools = getattr(args, "tool", None)
+        if selected_tools is None and args.action == "check":
+            import tomllib
+
+            from research_repo_tools.dependencies import setup_dev_group
+
+            setup_dev_group(tomllib.loads((settings.root / "pyproject.toml").read_text(encoding="utf-8")))
         if selected_tools is None and settings.toolchain.inherit_python_tools and args.action in {"check", "export", "run"}:
             from research_repo_tools.python_tools import check
 
@@ -792,10 +794,14 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
             if actual != expected:
                 statuses.append(toolchain.Status("rust-toolchain.toml", expected, actual, str(settings.root / "rust-toolchain.toml"), False))
             if settings.toolchain.inherit_rust_msrv:
-                manifest = settings.root / "Cargo.toml"
-                for owner, version in toolchain_config.cargo_msrv_declarations(manifest.read_bytes()).items():
+                from research_repo_tools import rust_msrv
+
+                msrv = rust_msrv.select(settings)
+                for (name, owner), version in msrv.cargo.items():
                     if version != expected:
-                        statuses.append(toolchain.Status(f"Cargo.toml {owner}.rust-version", expected, version, str(manifest), False))
+                        statuses.append(toolchain.Status(f"{name} {owner}.rust-version", expected, version, str(settings.root / name), False))
+                for name, version in msrv.conflicts(expected).items():
+                    statuses.append(toolchain.Status(f"{name} msrv", expected, version, str(settings.root / name), False))
         ok = toolchain.report(statuses, json_output=getattr(args, "json", False))
         if args.action == "sync" and args.dry_run and not ok:
             print("Dry run: FAIL entries need installation or prerequisite repair; no changes made.")

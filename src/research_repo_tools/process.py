@@ -541,7 +541,7 @@ def run_git_command_with_input(
 
     Raises:
         ExecutableNotFoundError: If git is not found
-        subprocess.CalledProcessError: If command fails and check=True
+        subprocess.CalledProcessError: On checked failure, with raw streams if decoding fails
         subprocess.TimeoutExpired: If command times out
     """
     for key in ("input", "stdin"):
@@ -562,7 +562,13 @@ def run_git_command_with_input(
     def decode(value: bytes | None) -> str | None:
         return None if value is None else value.decode(encoding, errors).replace("\r\n", "\n").replace("\r", "\n")
 
-    completed = subprocess.CompletedProcess(result.args, result.returncode, decode(result.stdout), decode(result.stderr))
+    try:
+        completed = subprocess.CompletedProcess(result.args, result.returncode, decode(result.stdout), decode(result.stderr))
+    except UnicodeDecodeError:
+        # Keep the exit status and original bytes when a failed command emits non-text diagnostics.
+        if check:
+            result.check_returncode()
+        raise
     if check:
         completed.check_returncode()
     return completed

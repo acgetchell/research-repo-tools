@@ -715,7 +715,9 @@ def check(dist: Path, *, changelog_only: bool = False) -> None:
             )
             exercise("validation/public_python_tools_consumer.py", interpreter=recipe_python, cwd=recipe_consumer, environment=profile_env)
             copy_suite("toolchain/adoption_support.py")
-            exercise("toolchain/public_python_minimum_consumer.py", environment=profile_env.new_child({"RRT_TEST_NOTEBOOK_PYTHON": str(recipe_python)}))
+            adoption_env = profile_env.new_child({"RRT_TEST_NOTEBOOK_PYTHON": str(recipe_python)})
+            exercise("toolchain/public_adoption_consumer.py", environment=adoption_env)
+            exercise("toolchain/public_python_minimum_consumer.py", environment=adoption_env)
             notebook = recipe_consumer / "notebooks" / "smoke.ipynb"
             notebook.parent.mkdir()
             notebook.write_text(

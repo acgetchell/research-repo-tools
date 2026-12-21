@@ -9,7 +9,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Literal, cast
 
-from research_repo_tools._parsed_values import positive_integer
+from research_repo_tools._parsed_values import positive_integer, typed_entries
 from research_repo_tools._parsed_values import table as _table
 from research_repo_tools.paper_pdf import PdfPolicy
 from research_repo_tools.release_policy import ReleasePolicy as ReleasePolicy
@@ -23,7 +23,7 @@ FIELDS = {
     "papers": {"documents"},
     "text": {"line-limit", "include", "exclude"},
     "notebooks": {"advice", "group", "cwd", "id-pattern", "lab", "output-dir", "timeout", "outputs", "prohibit-installs", "reset"},
-    "toolchain": {"binaries", "cargo", "inherit-python", "inherit-python-tools", "inherit-rust", "inherit-rust-msrv"},
+    "toolchain": {"binaries", "cargo", "inherit-python", "inherit-python-tools", "inherit-rust", "inherit-rust-msrv", "rust-msrv-projects"},
     "deps": {"pyproject", "python-projects", "justfile", "tools", "tool-owners", "uv"},
     "sarif": {"category-prefix", "drivers"},
     "semgrep": {
@@ -193,12 +193,19 @@ class ToolchainSettings:
     inherit_python_tools: bool = False
     inherit_rust: bool = False
     inherit_rust_msrv: bool = False
+    rust_msrv_projects: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         _boolean(self.inherit_rust, "toolchain.inherit-rust")
         _boolean(self.inherit_rust_msrv, "toolchain.inherit-rust-msrv")
         if self.inherit_rust_msrv and not self.inherit_rust:
             raise ValueError("inherit-rust-msrv requires inherit-rust")
+        projects = typed_entries(self.rust_msrv_projects, str, "toolchain.rust-msrv-projects")
+        if projects and not self.inherit_rust_msrv:
+            raise ValueError("rust-msrv-projects requires inherit-rust-msrv")
+        if len(set(projects)) != len(projects) or any(not name.strip() for name in projects):
+            raise ValueError("rust-msrv-projects requires distinct, nonempty project names")
+        object.__setattr__(self, "rust_msrv_projects", projects)
         _boolean(self.inherit_python, "toolchain.inherit-python")
         _boolean(self.inherit_python_tools, "toolchain.inherit-python-tools")
         for name in ("cargo", "binaries"):
@@ -605,6 +612,7 @@ def parse(value: object, *, root: Path) -> Config:
             _strings(toolchain.get("cargo", {}), "toolchain.cargo"),
             inherit_rust=_boolean(toolchain.get("inherit-rust", False), "toolchain.inherit-rust"),
             inherit_rust_msrv=_boolean(toolchain.get("inherit-rust-msrv", False), "toolchain.inherit-rust-msrv"),
+            rust_msrv_projects=typed_entries(toolchain.get("rust-msrv-projects", []), str, "toolchain.rust-msrv-projects"),
             inherit_python=toolchain.get("inherit-python", False) is True,
             binaries=_strings(toolchain.get("binaries", {}), "toolchain.binaries"),
             inherit_python_tools=toolchain.get("inherit-python-tools", False) is True,

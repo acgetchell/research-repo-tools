@@ -608,7 +608,18 @@ class TestPythonUpdates:
         assert rust.read_bytes() == pin
 
     @pytest.mark.parametrize(
-        "failure", ["cargo-edit", "read-error", "late-cargo-edit", "late-member-edit", "late-root-edit", "late-incompatible-edit", "uv-sync-write"]
+        "failure",
+        [
+            "cargo-edit",
+            "new-clippy",
+            "read-error",
+            "late-cargo-edit",
+            "late-directory",
+            "late-member-edit",
+            "late-root-edit",
+            "late-incompatible-edit",
+            "uv-sync-write",
+        ],
     )
     def test_rejected_rust_adoption_restores_only_its_own_writes(self, failure):
         pin = self.rust_supplier_wheel()
@@ -616,7 +627,12 @@ class TestPythonUpdates:
         declaration = self.manifest.read_bytes().replace(b'{include-group="tooling"}', b'"research-repo-tools==1.2.3"')
         self.manifest.write_bytes(
             declaration + b'[tool.uv.workspace]\nmembers=["member"]\n[tool.research-repo-tools.toolchain]\ninherit-rust=true\ninherit-rust-msrv=true\n'
+            b'rust-msrv-projects=["diagnostic"]\n'
         )
+        (self.project / "dependency-sources.toml").write_bytes(b'schema=1\n[projects.diagnostic]\necosystem="cargo"\ndirectory="diagnostics"\n')
+        helper = self.project / "diagnostics/Cargo.toml"
+        helper.parent.mkdir()
+        helper.write_bytes(b"[package]\nrust-version='1.78' # minimum\n[workspace]\n")
         member = self.project / "member/pyproject.toml"
         member.parent.mkdir()
         member.write_bytes(b'[project]\nname="member"\nversion="1"\nrequires-python=">=3.15"\n')
@@ -629,7 +645,7 @@ class TestPythonUpdates:
         if existing_environment:
             self.uv("sync", "--group", "dev")
         original_lock = lock.read_bytes() if existing_environment else None
-        original = {path: path.read_bytes() for path in (self.manifest, member, rust, cargo)}
+        original = {path: path.read_bytes() for path in (self.manifest, member, rust, cargo, helper)}
         cargo_edit = original[cargo] + b"# concurrent edit\n"
         member_edit = original[member] + b"# independent member edit\r\n"
         incompatible_edit = original[member] + b'dependencies=["new-requirement==1"]\n'
@@ -637,6 +653,14 @@ class TestPythonUpdates:
         root_edit = updated_root + b"# independent root edit\r\n"
         read = Path.read_bytes
         publish = python_updates.files.replace_many
+        clippy = helper.with_name(".clippy.toml")
+
+        def edit_during_sync():
+            if failure == "cargo-edit":
+                cargo.write_bytes(cargo_edit)
+            elif failure == "new-clippy":
+                assert not clippy.exists()
+                clippy.write_bytes(b"msrv='1.78'\n")
 
         def read_manifest(path):
             if failure in {"read-error", "late-cargo-edit"} and path == member and read(cargo) != original[cargo]:
@@ -647,9 +671,15 @@ class TestPythonUpdates:
             publish(updates, **kwargs)
             if cargo in updates and rust in updates:
                 assert read(self.manifest) == updated_root != original[self.manifest]
+                assert read(helper) == original[helper].replace(b"1.78", b"1.98.1")
                 if failure == "late-cargo-edit":
                     assert read(cargo) != original[cargo]
                     cargo.write_bytes(cargo_edit)
+                elif failure == "late-directory":
+                    helper.unlink()
+                    helper.mkdir()
+                    (helper / "local").write_bytes(b"preserve me")
+                    member.write_bytes(member_edit)
                 elif failure == "late-member-edit":
                     member.write_bytes(member_edit)
                 elif failure == "late-root-edit":
@@ -665,7 +695,7 @@ class TestPythonUpdates:
             return result
 
         with (
-            attribute(python_updates.toolchain.Runtime, "sync", staticmethod(lambda: cargo.write_bytes(cargo_edit) if failure == "cargo-edit" else None)),
+            attribute(python_updates.toolchain.Runtime, "sync", staticmethod(edit_during_sync)),
             attribute(python_updates.files, "replace_many", publish_then_edit),
             attribute(python_updates, "run_command_live", uv_command),
             attribute(Path, "read_bytes", read_manifest),
@@ -674,6 +704,7 @@ class TestPythonUpdates:
         assert result == 1
         diagnostic = {
             "cargo-edit": "changed before publication",
+            "new-clippy": "changed before publication",
             "read-error": "workspace verification interrupted after Cargo publication",
             "late-cargo-edit": "workspace verification interrupted after Cargo publication",
         }
@@ -681,6 +712,9 @@ class TestPythonUpdates:
         if failure == "late-cargo-edit":
             assert "file changed before publication" in errors
             assert str(cargo) in errors
+        if failure == "new-clippy":
+            assert str(clippy) in errors
+            assert clippy.read_bytes() == b"msrv='1.78'\n"
         retained = {
             "cargo-edit": {cargo: cargo_edit},
             "late-cargo-edit": {cargo: cargo_edit},
@@ -689,6 +723,11 @@ class TestPythonUpdates:
             "late-root-edit": {self.manifest: root_edit},
         }
         expected = original | retained.get(failure, {})
+        if failure == "late-directory":
+            assert "file changed before rollback" in errors and str(helper) in errors
+            assert helper.is_dir() and (helper / "local").read_bytes() == b"preserve me"
+            del expected[helper]
+            expected[member] = member_edit
         assert {path: path.read_bytes() for path in expected} == expected
         assert (lock.read_bytes() if lock.exists() else None) == original_lock
         assert (self.project / ".venv").exists() == existing_environment

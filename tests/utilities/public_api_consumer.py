@@ -209,6 +209,21 @@ class TestCoverageCleanup(ConsumerCase):
 
 
 class TestProcess(ConsumerCase):
+    @pytest.mark.parametrize(("status", "check"), [(7, True), (7, False), (0, True)])
+    def test_invalid_git_diagnostics_preserve_checked_failure(self, status: int, check: bool) -> None:
+        child = subprocess.CompletedProcess(["git", "--version"], status, b"partial\r\n", b"failed\xff")
+        with substitute("subprocess.run", returns(child)):
+            if check and status:
+                with pytest.raises(subprocess.CalledProcessError) as caught:
+                    run_git_command_with_input(["--version"], b"", check=check)
+                assert caught.value.returncode == status
+                assert caught.value.cmd == child.args
+                assert caught.value.stdout == child.stdout
+                assert caught.value.stderr == child.stderr
+            else:
+                with pytest.raises(UnicodeDecodeError):
+                    run_git_command_with_input(["--version"], b"", check=check)
+
     def test_text_commands_resolve_from_the_child_environment(self) -> None:
         empty = self.root / "empty path"
         empty.mkdir()

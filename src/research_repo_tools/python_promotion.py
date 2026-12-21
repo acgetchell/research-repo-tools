@@ -350,6 +350,7 @@ def _workspace_python_support(graph: DependencyGraph, document: dict[str, object
 
 def plan_supplier(checkout: Path, name: str, *, project: Path, provider: SourceProvider | None = None) -> SourcePlan:
     """Resolve the newest compatible RRT release, requiring signed proof for a Git pin."""
+    from research_repo_tools.dependencies import setup_dev_group
     from research_repo_tools.dependency_provenance import _requirements
     from research_repo_tools.python_baseline import PACKAGE
 
@@ -359,6 +360,7 @@ def plan_supplier(checkout: Path, name: str, *, project: Path, provider: SourceP
     if pin.package != PACKAGE or graph.root != project:
         raise ValueError("automatic supplier adoption must select research-repo-tools in the main Python project")
     document = _captured_manifest(dict(graph.snapshot.files), graph.root / "pyproject.toml")
+    setup_dev_group(document)
     requirement = _requirements(document, PACKAGE)[0]
     declared = Version(next(iter(requirement.specifier)).version)
     if [(item.source, Version(item.version)) for item in graph.dependencies if item.source.package == PACKAGE] != [(pin, declared)]:

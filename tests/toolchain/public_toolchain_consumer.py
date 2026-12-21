@@ -1,6 +1,7 @@
 """Toolchain contracts repeated against isolated wheel and sdist installations."""
 
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -35,7 +36,7 @@ from research_repo_tools import (
 from research_repo_tools.toolchain_clean import apply_clean, plan_clean
 from research_repo_tools.toolchain_config import CargoTool, RustToolchain, Toolchain, load
 from tests.doubles import Recorder, attribute, raises, returns, scripted, substitute, temporary_mapping
-from tests.fixtures import link_directory
+from tests.fixtures import http_response, link_directory
 
 
 class TestToolchainConsumer:
@@ -305,6 +306,38 @@ class TestToolchainConsumer:
             with pytest.raises(ValueError, match="duplicate"):
                 prebuilt_tools.release_metadata("gitleaks", "latest")
 
+    @pytest.mark.parametrize(
+        "headers",
+        [
+            b"200 OK\r\nContent-Length: 200",
+            b"206 Partial Content\r\nContent-Range: bytes 0-51/200",
+        ],
+    )
+    def test_registry_rejects_partial_index_ending_on_a_complete_record(self, headers):
+        record = b'{"name":"git-cliff","vers":"2.14.1","yanked":false}\n'
+        response = http_response("https://index.crates.io/gi/t-/git-cliff", b"HTTP/1.1 " + headers + b"\r\n\r\n" + record)
+        with substitute("urllib.request.OpenerDirector.open", returns(response)), pytest.raises(ValueError, match="incomplete registry"):
+            toolchain_upgrade.latest_stable("git-cliff")
+        assert response.closed
+
+    def test_registry_accepts_exact_size_limit_and_rejects_an_extra_byte(self, monkeypatch):
+        record = b'{"name":"git-cliff","vers":"2.14.1","yanked":false}\n'
+        monkeypatch.setattr(toolchain_upgrade, "INDEX_LIMIT", len(record))
+        url = "https://index.crates.io/gi/t-/git-cliff"
+        payload = b"HTTP/1.1 200 OK\r\n\r\n" + record
+        with substitute("urllib.request.OpenerDirector.open", returns(http_response(url, payload))):
+            assert toolchain_upgrade.latest_stable("git-cliff") == "2.14.1"
+        with substitute("urllib.request.OpenerDirector.open", returns(http_response(url, payload + b"{"))):
+            with pytest.raises(ValueError, match="registry entry for git-cliff exceeds"):
+                toolchain_upgrade.latest_stable("git-cliff")
+
+    def test_truncated_chunked_download_reports_an_io_error(self):
+        response = http_response("https://index.crates.io/gi/t-/git-cliff", b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n8\r\nabc")
+        with substitute("urllib.request.OpenerDirector.open", returns(response)), pytest.raises(OSError) as caught:
+            toolchain_upgrade.latest_stable("git-cliff")
+        assert isinstance(caught.value.__cause__, http.client.IncompleteRead)
+        assert response.closed
+
     def test_registry_rejects_ambiguous_or_nonfinite_release_metadata(self, subtests):
         for payload in (
             b'{"name":"git-cliff","vers":"3.0.0","yanked":true,"yanked":false}',
@@ -312,13 +345,15 @@ class TestToolchainConsumer:
             b"[" * 2000 + b"0" + b"]" * 2000,
         ):
             with subtests.test(payload=payload[:80]):
-                with attribute(toolchain_upgrade, "open_https", returns(io.BytesIO(payload))):
+                response = http_response("https://index.crates.io/gi/t-/git-cliff", b"HTTP/1.1 200 OK\r\n\r\n" + payload)
+                with attribute(toolchain_upgrade, "open_https", returns(response)):
                     with pytest.raises(ValueError):
                         toolchain_upgrade.latest_stable("git-cliff")
 
     def test_registry_accepts_unicode_separators_in_future_fields(self):
         payload = '{"name":"git-cliff","vers":"3.0.0","yanked":false,"future":"before\u2028after"}\n'.encode()
-        with attribute(toolchain_upgrade, "open_https", returns(io.BytesIO(payload))):
+        response = http_response("https://index.crates.io/gi/t-/git-cliff", f"HTTP/1.1 200 OK\r\nContent-Length: {len(payload)}\r\n\r\n".encode() + payload)
+        with attribute(toolchain_upgrade, "open_https", returns(response)):
             assert toolchain_upgrade.latest_stable("git-cliff") == "3.0.0"
 
     def test_adoption_preserves_unicode_prose_and_removes_only_real_target_mirrors(self, subtests):
@@ -334,6 +369,7 @@ class TestToolchainConsumer:
                         + '[project]\nname="consumer"\nversion="1.0.0"\nrequires-python=">=3.13"\n'
                         + '[tool.uv]\npackage=false\nrequired-version="==0.12.19"\n'
                         + '[dependency-groups]\ntooling=["research-repo-tools==0.1.6"]\n'
+                        + 'dev=[{include-group="tooling"}]\n'
                         + "[tool.research-repo-tools.toolchain]\ninherit-python=true\n"
                         + '[tool.ruff]\ntarget-version = "py313"\nline-length=100\n'
                         + '[tool.ty.environment]\npython-version = "3.13"\n'
@@ -438,6 +474,7 @@ class TestToolchainConsumer:
                     '[project]\nname="consumer"\nversion="1.0.0"\nrequires-python=">=3.13"\n'
                     '[tool.uv]\npackage=true\nrequired-version="==0.12.19"\n'
                     f'[dependency-groups]\ntooling=["research-repo-tools=={authority.package_version}"]\n'
+                    'dev=[{include-group="tooling"}]\n'
                     "[tool.research-repo-tools.toolchain]\ninherit-python=true\n"
                     "[tool.uv.dependency-groups]"
                 ).encode()

@@ -465,6 +465,11 @@ class TestPublishingConsumer:
                 verify_publication(settings, tag)
             assert not registry_lookup.calls
 
+    def test_one_shot_required_checks_cannot_disappear_before_enforcement(self):
+        checks = iter((RequiredCheck("native", 1),))
+        with pytest.raises(ValueError, match=r"required check 'native' \(app ID 1\): missing"):
+            require_checks([{"total_count": 0, "check_runs": []}], "a" * 40, checks)
+
     def test_all_unmet_checks_have_actionable_exact_commit_diagnostics(self):
         sha = "a" * 40
         checks = tuple(RequiredCheck(name, 15368) for name in ("running", "queued", "failed", "cancelled", "missing", "ambiguous", "wrong-provider", "passed"))

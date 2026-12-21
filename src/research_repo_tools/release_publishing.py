@@ -267,13 +267,14 @@ def _require_immutable_releases(root: Path, repository: str) -> None:
         raise ValueError(message)
 
 
-def require_checks(pages: object, commit: str, checks: tuple[RequiredCheck, ...]) -> None:
+def require_checks(pages: object, commit: str, checks: Iterable[RequiredCheck]) -> None:
     """Require one completed success per name/provider on the exact release SHA.
 
     Input is gh's paginated/slurped REST check-runs response with filter=latest.
     Pending, missing, duplicated, wrong-SHA, or unsuccessful evidence rejects.
     """
     _sha(commit)
+    checks = tuple(checks)
     if not checks or any(not isinstance(check, RequiredCheck) for check in checks):  # ty: ignore[redundant-condition-strict]  Runtime boundary also protects untyped callers.
         raise ValueError("required checks must be explicit RequiredCheck values")
     if not isinstance(pages, list) or not pages:

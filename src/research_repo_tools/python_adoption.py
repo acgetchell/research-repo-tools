@@ -17,9 +17,10 @@ from pathlib import Path
 from packaging.specifiers import SpecifierSet
 from packaging.utils import canonicalize_name
 
-from research_repo_tools import config, files, python_baseline, python_tools, toolchain, toolchain_config
+from research_repo_tools import config, files, python_baseline, python_tools, rust_msrv, toolchain, toolchain_config
 from research_repo_tools._venv_config import environment_python
 from research_repo_tools.config import _table
+from research_repo_tools.dependencies import setup_dev_group
 from research_repo_tools.dependency_workflows import _pin_python_requirements
 from research_repo_tools.process import ExecutableNotFoundError, get_safe_executable, run_safe_command
 from research_repo_tools.python_resolution import group_names
@@ -207,13 +208,12 @@ def plan_python_adoption(settings: config.Config) -> PythonAdoptionPlan:
         inherit_tools=settings.toolchain.inherit_python_tools,
     )
     document = tomllib.loads(text)
+    dev = setup_dev_group(document)
     declared_groups = document.get("dependency-groups", {})
     notebook_group = settings.notebooks.group if settings.notebooks.group in declared_groups else None
     groups = tuple(
         sorted(
-            set(python_baseline.package_groups(document))
-            | ({"dev"} if "dev" in declared_groups else set())
-            | ({notebook_group} if notebook_group is not None else set())
+            set(python_baseline.package_groups(document)) | ({dev} if dev is not None else set()) | ({notebook_group} if notebook_group is not None else set())
         )
     )
     # Reject malformed declarations before Git runs, then reuse the bytes
@@ -228,8 +228,9 @@ def plan_python_adoption(settings: config.Config) -> PythonAdoptionPlan:
     newline = b"\r\n" if b"\r\n" in selector_bytes else b"\n"
     replacements = {"pyproject.toml": text.encode("utf-8")}
     if settings.toolchain.inherit_rust:
+        msrv = rust_msrv.select(settings, originals) if settings.toolchain.inherit_rust_msrv else None
         replacements.update(
-            toolchain_config.rust_adoption_changes(originals, toolchain_config.shared_rust_channel(), inherit_msrv=settings.toolchain.inherit_rust_msrv)
+            toolchain_config.rust_adoption_changes(originals, toolchain_config.shared_rust_channel(), inherit_msrv=msrv is not None, selection=msrv)
         )
     replacements[".python-version"] = selected.encode("ascii") + newline
     uv = get_safe_executable("uv")

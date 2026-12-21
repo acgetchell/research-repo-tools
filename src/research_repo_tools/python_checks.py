@@ -1,8 +1,22 @@
 """Canonical Python gates over the complete tracked/nonignored source inventory."""
 
+import tomllib
+
 from research_repo_tools import config, python_baseline
+from research_repo_tools.dependencies import setup_dev_group
 from research_repo_tools.process import _positive_timeout, resolve_executable, run_command_live
 from research_repo_tools.selection import argument_batches, select_files
+
+
+def check_project(settings: config.Config) -> None:
+    """Check Python support and setup declarations before local validation."""
+    manifest = settings.root / "pyproject.toml"
+    document = tomllib.loads(manifest.read_text(encoding="utf-8")) if manifest.is_file() else None
+    python_baseline.check_minimum(settings.root, document)
+    if settings.toolchain.inherit_python:
+        python_baseline.check(settings.root, document)
+    if document is not None:
+        setup_dev_group(document)
 
 
 def run(settings: config.Config, action: str, *, timeout: float = 300) -> int:
@@ -15,9 +29,7 @@ def run(settings: config.Config, action: str, *, timeout: float = 300) -> int:
     if action not in {"check", "fix", "typecheck"}:
         raise ValueError(f"unknown Python action: {action}")
     timeout = _positive_timeout(timeout, "Python validator timeout")
-    python_baseline.check_minimum(settings.root)
-    if settings.toolchain.inherit_python:
-        python_baseline.check(settings.root)
+    check_project(settings)
     names = select_files(settings.root, include=("*.py", "*.pyi"))
     if settings.toolchain.inherit_python_tools:
         from research_repo_tools.python_tools import check

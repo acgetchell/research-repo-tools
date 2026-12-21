@@ -183,8 +183,11 @@ Set `inherit-rust = true` under `[tool.research-repo-tools.toolchain]` to use
 the Rust version declared by your RRT pin. Run `just update` to reconcile
 `rust-toolchain.toml` and install the compiler and tools. From v0.3.7, projects
 whose minimum supported Rust version follows that compiler can also set
-`inherit-rust-msrv = true` to update Cargo's `rust-version` declaration.
-Projects supporting an older compiler can keep their existing MSRV. [Rust toolchain adoption][updates-guide]
+`inherit-rust-msrv = true` to update the root Cargo manifest's `rust-version`.
+To include a separate crate declared as `[projects.diagnostic]` in
+`dependency-sources.toml`, add `rust-msrv-projects = ["diagnostic"]` alongside
+both settings. Other projects keep their own minimums.
+[Rust toolchain adoption][msrv-guide]
 
 ### Validate Semgrep rules
 
@@ -431,6 +434,7 @@ BSD-3-Clause. See [LICENSE][license].
 [calibration-guide]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/CALIBRATING_CRITERION.md
 [performance-guide]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/RECORDING_PERFORMANCE.md
 [pypi]: https://pypi.org/project/research-repo-tools/
+[msrv-guide]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/UPDATING_DEPENDENCIES.md#selecting-additional-cargo-minimums
 [pypi-badge]: https://badgen.net/pypi/v/research-repo-tools
 [recovery-guide]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/RECOVERING_RELEASES.md
 [release]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/UPDATING_RELEASE_METADATA.md

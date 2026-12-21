@@ -1,6 +1,5 @@
 """Managed upgrades preserve declarations and old installations on failure."""
 
-import io
 import json
 import stat
 import tomllib
@@ -9,6 +8,7 @@ import pytest
 
 from research_repo_tools import cli, config, files, toolchain
 from research_repo_tools import toolchain_upgrade as upgrade
+from tests.fixtures import http_response
 
 
 @pytest.fixture
@@ -168,7 +168,7 @@ def test_registry_rejects_yanked_and_prerelease_versions_and_uses_semver_order(m
 
     def fetch(request, timeout):
         requests.append((request.full_url, timeout))
-        return io.BytesIO(payload)
+        return http_response(request.full_url, b"HTTP/1.1 200 OK\r\n\r\n" + payload)
 
     monkeypatch.setattr(upgrade, "open_https", fetch)
     assert upgrade.latest_stable("git-cliff") == "2.10.0+build.1"
@@ -203,7 +203,8 @@ def test_additional_catalog_tools_resolve_verify_and_publish(consumer, monkeypat
     ],
 )
 def test_registry_malformed_entries_fail(entry, monkeypatch):
-    monkeypatch.setattr(upgrade, "open_https", lambda *args, **kwargs: io.BytesIO(json.dumps(entry).encode()))
+    payload = b"HTTP/1.1 200 OK\r\n\r\n" + json.dumps(entry).encode()
+    monkeypatch.setattr(upgrade, "open_https", lambda request, **kwargs: http_response(request.full_url, payload))
     with pytest.raises(ValueError, match="malformed registry"):
         upgrade.latest_stable("git-cliff")
 

@@ -144,6 +144,21 @@ def _group_requirements(
     return [python_resolution.constrain_group(raw, constraint) for raw in result]
 
 
+def setup_dev_group(document: dict[str, object]) -> str | None:
+    """Validate bootstrap and full-sync groups without resolving or installing them."""
+    groups = config._table(document.get("dependency-groups", {}), "dependency-groups")
+    names = python_resolution.group_names(groups)
+    for name in groups:
+        _group_requirements(groups, name)
+    dev = names.get("dev")
+    entries = groups[dev] if dev is not None else []
+    if "tooling" in names and not (
+        isinstance(entries, list) and any(isinstance(entry, dict) and canonicalize_name(entry["include-group"]) == "tooling" for entry in entries)
+    ):
+        raise ValueError('setup requires dev to include the tooling group. Add {include-group = "tooling"} to dependency-groups.dev and refresh uv.lock')
+    return dev
+
+
 def _preserved_names(toolchain: config.ToolchainSettings, preserve: frozenset[str]) -> set[str]:
     """Keep caller-selected pins and inherited tools fixed in both update paths."""
     from research_repo_tools import python_tools

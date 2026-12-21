@@ -252,6 +252,7 @@ class TestPythonMinimumConsumer:
                 '[build-system]\nrequires=["hatchling==1.32.4"]\nbuild-backend="hatchling.build"\n'
                 '[project]\nname="minimum-consumer"\nversion="1.0.0"\nrequires-python=">=3.12,<4,!=3.15.1"\n'
                 f'[dependency-groups]\ntooling=["research-repo-tools=={authority.package_version}"]\n'
+                'dev=[{include-group="tooling"}]\n'
                 f'[tool.uv]\nrequired-version="=={uv_version}"\nfind-links=[{string_literal(registry)}]\n'
                 '[tool.hatch.build.targets.wheel]\npackages=["minimum_consumer"]\n'
                 "[tool.research-repo-tools.toolchain]\ninherit-python=false\n"

@@ -33,9 +33,14 @@ def latest_stable(package: str) -> str:
         headers={"User-Agent": "research-repo-tools (https://github.com/acgetchell/research-repo-tools)"},
     )
     with open_https(request, timeout=30) as response:
+        if response.status != 200 or response.getheader("Content-Range") is not None:
+            raise ValueError(f"incomplete registry entry for {package}")
         payload = response.read(INDEX_LIMIT + 1)
-    if len(payload) > INDEX_LIMIT:
-        raise ValueError(f"registry entry for {package} exceeds {INDEX_LIMIT} bytes")
+        if len(payload) > INDEX_LIMIT:
+            raise ValueError(f"registry entry for {package} exceeds {INDEX_LIMIT} bytes")
+        # A bounded HTTPResponse.read can return a prefix ending on a valid record.
+        if response.length is not None and response.length > 0:
+            raise ValueError(f"incomplete registry entry for {package}")
     candidates: list[str] = []
     for line in payload.splitlines():
         entry = parse_release_json(line)

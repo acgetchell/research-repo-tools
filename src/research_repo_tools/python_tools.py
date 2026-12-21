@@ -36,14 +36,14 @@ def versions() -> dict[str, str]:
 
 
 def _groups(document: dict[str, Any]) -> dict[str, list[str]]:
-    from research_repo_tools.dependencies import _group_requirements
+    from research_repo_tools.dependencies import _group_requirements, setup_dev_group
 
     groups = _table(document.get("dependency-groups", {}), "dependency-groups")
+    setup_dev_group(document)
     direct = {}
     for group, entries in groups.items():
         if not isinstance(entries, list):
             raise ValueError(f"dependency-groups.{group} must be an array")
-        _group_requirements(groups, group)
         direct[group] = [cast(str, raw) for raw in entries if isinstance(raw, str)]
     dev = _group_requirements(groups, "dev")
     if not any(canonicalize_name(Requirement(raw).name) == PACKAGE for raw in dev):
