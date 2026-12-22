@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import platform
+import shutil
 import statistics
 import subprocess
 import sys
@@ -16,6 +17,7 @@ import tempfile
 import time
 from collections import ChainMap
 from collections.abc import Iterator, Mapping
+from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 
@@ -132,7 +134,7 @@ def worker(mode: str, root: Path, inventory: Path) -> None:
     """Measure the selected Python workflow using the frozen file inventory."""
     from contextlib import contextmanager
 
-    from research_repo_tools import config, python_checks, selection
+    from research_repo_tools import selection
 
     raw = json.loads(inventory.read_text(encoding="utf-8"))
     if not isinstance(raw, list) or not raw or any(not isinstance(name, str) or not name or "\0" in name for name in raw):
@@ -144,8 +146,6 @@ def worker(mode: str, root: Path, inventory: Path) -> None:
     resolutions = 0
     invocations = 0
     native_resolve = Path.resolve
-    native_run = python_checks.run_command_live
-    native_select = python_checks.select_files
     selected = ()
     executables: set[str] = set()
 
@@ -153,17 +153,6 @@ def worker(mode: str, root: Path, inventory: Path) -> None:
         nonlocal resolutions
         resolutions += 1
         return native_resolve(path, *args, **kwargs)
-
-    def run(*args, **kwargs):
-        nonlocal invocations
-        invocations += 1
-        executables.add(str(args[0]))
-        return native_run(*args, **kwargs)
-
-    def select(*args, **kwargs):
-        nonlocal selected
-        selected = native_select(*args, **kwargs)
-        return selected
 
     @contextmanager
     def instrument(owner, name, operation):
@@ -190,6 +179,22 @@ def worker(mode: str, root: Path, inventory: Path) -> None:
             if counted != selected:
                 raise ValueError("selection changed between timing and resolution counting")
         else:
+            from research_repo_tools import config, python_checks
+
+            native_run = python_checks.run_command_live
+            native_select = python_checks.select_files
+
+            def run(*args, **kwargs):
+                nonlocal invocations
+                invocations += 1
+                executables.add(str(args[0]))
+                return native_run(*args, **kwargs)
+
+            def select(*args, **kwargs):
+                nonlocal selected
+                selected = native_select(*args, **kwargs)
+                return selected
+
             with instrument(python_checks, "run_command_live", run), instrument(python_checks, "select_files", select):
                 start = time.perf_counter()
                 status = python_checks.run(config.load(root=root), "check")
@@ -211,6 +216,26 @@ def worker(mode: str, root: Path, inventory: Path) -> None:
     )
 
 
+def probe_interpreter() -> None:
+    """Report the selected interpreter's build, active JIT and native tools."""
+    import yaml
+
+    jit = getattr(sys, "_jit", None)
+    print(
+        json.dumps(
+            {
+                "python": sys.version,
+                "executable": sys.executable,
+                "jit_available": bool(jit and jit.is_available()),
+                "jit_enabled": bool(jit and jit.is_enabled()),
+                "libyaml": yaml.__with_libyaml__,
+                "tools": {name: version(name) for name in ("packaging", "PyYAML", "ruff", "ty")},
+                "tool_paths": {name: shutil.which(name) for name in ("ruff", "ty")},
+            }
+        )
+    )
+
+
 def main() -> None:
     """Collect paired workflow timings and optionally write the raw evidence."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -220,10 +245,19 @@ def main() -> None:
     parser.add_argument("--files", type=int, default=468)
     parser.add_argument("--trials", type=int, default=9)
     parser.add_argument("--jit-pair", action="store_true", help="compare on/off within each JIT-capable build; also measure warmed selection")
+    parser.add_argument("--probe", choices=("interpreter", "source"), help=argparse.SUPPRESS)
     parser.add_argument("--worker", choices=("selection", "selection-warm", "validation"), help=argparse.SUPPRESS)
     parser.add_argument("--root", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--inventory", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.probe == "interpreter":
+        probe_interpreter()
+        return
+    if args.probe == "source":
+        import research_repo_tools
+
+        print(research_repo_tools.__file__)
+        return
     if args.worker:
         if args.root is None or args.inventory is None or not args.source or len(args.source) != 1:
             parser.error("worker requires root, inventory, and one source")
@@ -274,15 +308,7 @@ def main() -> None:
             for variant, overrides in variants.items():
                 probe_env = tools_env.new_child(overrides)
                 probe = execute(
-                    [
-                        str(python),
-                        "-c",
-                        "import json,sys,yaml,shutil; from importlib.metadata import version; j=getattr(sys,'_jit',None); "
-                        "print(json.dumps(dict(python=sys.version, executable=sys.executable, "
-                        "jit_available=bool(j and j.is_available()), jit_enabled=bool(j and j.is_enabled()), "
-                        "libyaml=yaml.__with_libyaml__, tools={n:version(n) for n in ('packaging','PyYAML','ruff','ty')}, "
-                        "tool_paths={n:shutil.which(n) for n in ('ruff','ty')})))",
-                    ],
+                    [str(python), str(script), "--probe", "interpreter"],
                     env=probe_env,
                     label=f"interpreter probe {python} JIT={variant}",
                 )
@@ -317,7 +343,7 @@ def main() -> None:
                 native_tools[name] = {"path": path, "version_output": result.stdout.strip(), "sha256": hashlib.sha256(Path(path).read_bytes()).hexdigest()}
             for source in sources:
                 probe = execute(
-                    [str(python), "-c", "import research_repo_tools; print(research_repo_tools.__file__)"],
+                    [str(python), str(script), "--probe", "source"],
                     env=source_envs[source],
                     label=f"source probe {source} with {python}",
                 )

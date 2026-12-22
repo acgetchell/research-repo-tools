@@ -26,6 +26,7 @@ from research_repo_tools.process import (
     run_safe_command,
 )
 from tests.doubles import Recorder, attribute, expected_call, returns, substitute
+from tests.fixtures.process_command import COMMAND
 
 
 @pytest.mark.parametrize("elapsed", [1.0, 11.0])
@@ -48,7 +49,7 @@ def test_live_deadline_includes_the_final_marker_chunk(monkeypatch, elapsed):
 
     monkeypatch.setattr(subprocess_utils, "time", SimpleNamespace(monotonic=lambda: now))
     monkeypatch.setattr(subprocess_utils, "open_spool", delayed_read)
-    arguments = (sys.executable, ["-I", "-c", "print('marker')"])
+    arguments = (sys.executable, ["-I", COMMAND, "arguments", "marker"])
     if elapsed > 10:
         with pytest.raises(subprocess.TimeoutExpired) as caught:
             subprocess_utils.run_command_live(*arguments, timeout=10, stdout_markers=(b"marker",))
@@ -211,7 +212,7 @@ class TestRunCargoCommand:
 class TestRunSafeCommand:
     def test_default_command_preserves_literal_arguments(self) -> None:
         args = ["hello world", "$HOME"]
-        result = run_safe_command(sys.executable, ["-c", "import sys; print(*sys.argv[1:], sep='\\n')", *args])
+        result = run_safe_command(sys.executable, [COMMAND, "arguments", *args])
         assert result.returncode == 0
         assert isinstance(result.stdout, str)
         assert result.stdout.splitlines() == args
@@ -223,11 +224,11 @@ class TestRunSafeCommand:
 
     def test_custom_capture_output_parameter(self) -> None:
         """Test overriding capture_output parameter."""
-        result = run_safe_command(sys.executable, ["-c", "import sys; print(sys.argv[1])", "no capture"], capture_output=False)
+        result = run_safe_command(sys.executable, [COMMAND, "arguments", "no capture"], capture_output=False)
         assert result.stdout is None
 
     def test_enforces_text_with_custom_options(self) -> None:
-        result = run_safe_command(sys.executable, ["-c", "print('multi param test')"], text=False, check=False, capture_output=True, timeout=10)
+        result = run_safe_command(sys.executable, [COMMAND, "arguments", "multi param test"], text=False, check=False, capture_output=True, timeout=10)
         assert isinstance(result.stdout, str)
         assert result.returncode == 0
         assert result.stdout.strip() == "multi param test"

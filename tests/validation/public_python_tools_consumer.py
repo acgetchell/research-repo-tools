@@ -4,12 +4,14 @@ import contextlib
 import io
 import subprocess
 import tempfile
+import tomllib
 from importlib.metadata import requires, version
 from pathlib import Path
 
 import pytest
 from packaging.requirements import Requirement
 
+from research_repo_tools import python_tools
 from research_repo_tools.cli import main
 from research_repo_tools.toml_source import string_literal
 from tests.doubles import raises, substitute
@@ -51,6 +53,13 @@ class TestPythonTools:
         with contextlib.redirect_stderr(diagnostics):
             status = main(["--root", str(self.root), "toolchain", "python-tools-check"])
         return status, diagnostics.getvalue()
+
+    def test_adoption_uses_one_canonical_name_for_each_extra(self) -> None:
+        alternate = self.manifest.replace("[python-tools]", "[Python.Tools,python_tools,Another_Extra]")
+        python_tools.check_declarations(tomllib.loads(alternate))
+        adopted = python_tools.adopt_manifest(alternate)
+        assert adopted == self.manifest.replace("[python-tools]", "[another-extra,python-tools]")
+        assert python_tools.adopt_manifest(adopted) == adopted
 
     def test_installed_profile_executes_exact_native_versions_without_changes(self) -> None:
         before = snapshot(self.root)

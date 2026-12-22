@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+import venv
 from importlib.metadata import version
 from pathlib import Path
 
@@ -28,6 +29,7 @@ class TestSemgrepTool:
         self.binary.write_bytes(b"fixture")
         self.binary.chmod(0o755)
         self.actual = "1.189.1"
+        self.startup_seconds = 0
         self.markers = dict(default_environment()) | {
             "python_version": python_baseline.DEVELOPMENT_PYTHON,
             "python_full_version": "3.15.1",
@@ -56,6 +58,8 @@ class TestSemgrepTool:
         else:
             assert Path(command) == self.binary
             assert args == ["--disable-version-check", "--version"]
+            if self.startup_seconds > kwargs["timeout"]:
+                raise subprocess.TimeoutExpired([str(command), *args], float(kwargs["timeout"]), stderr=b"PRIVATE_TOKEN" + b"." * 400)
             payload = (self.actual + "\r\n").encode("utf-8")
         assert kwargs["cwd"] == self.root
         return subprocess.CompletedProcess([str(command), *args], 0, payload, b"")
@@ -100,6 +104,17 @@ class TestSemgrepTool:
             assert semgrep_tool.verify(self.root, python=self.python).path == self.binary
         assert len(self.calls) == 2
         assert self.calls[0][0] == self.python
+
+    def test_bare_interpreter_reports_missing_scanner_without_packaging(self):
+        environment = self.root / "bare"
+        venv.EnvBuilder(with_pip=False).create(environment)
+        interpreter = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        with pytest.raises(RuntimeError) as raised:
+            semgrep_tool.verify(self.root, python=interpreter)
+        diagnostic = str(raised.value)
+        assert "No package metadata was found for semgrep" in diagnostic
+        assert "research-repo-tools[semgrep]" in diagnostic and "sync the locked" in diagnostic
+        assert "Traceback" not in diagnostic
 
     @pytest.mark.parametrize(
         ("policy", "error"),
@@ -154,6 +169,7 @@ class TestSemgrepTool:
     def test_wrong_package_python_path_and_executable_version_fail_without_fallback(self, subtests):
         valid = self.metadata.copy()
         for changed in (
+            {"version": None},
             {"version": "1.188.0"},
             {"version": "2.0.0"},
             {"version": "1.189.0rc1"},
@@ -165,8 +181,9 @@ class TestSemgrepTool:
             with subtests.test(changed=changed), attribute(semgrep_tool, "run_command_bytes", self.native):
                 self.calls.clear()
                 self.metadata = valid | changed
-                with pytest.raises(RuntimeError, match="Semgrep scanner verification failed"):
+                with pytest.raises(RuntimeError, match="Semgrep scanner verification failed") as raised:
                     semgrep_tool.verify(self.root)
+                assert "research-repo-tools[semgrep]" in str(raised.value)
                 assert len(self.calls) == 1
         self.metadata = valid
         self.actual = "0.0.0"
@@ -174,7 +191,7 @@ class TestSemgrepTool:
             with pytest.raises(RuntimeError, match="executable reported '0.0.0'"):
                 semgrep_tool.verify(self.root)
 
-    def test_lock_chooses_the_active_branch_and_requires_the_installed_version(self):
+    def managed_project(self):
         manifest = self.root / "pyproject.toml"
         manifest.write_bytes(b'[project]\nname="scanner"\nversion="0.1.0"\n')
         lock = self.root / "uv.lock"
@@ -185,6 +202,10 @@ class TestSemgrepTool:
             b'[[package]]\nname="semgrep"\nversion="1.189.1"\nsource={registry="https://pypi.org/simple"}\n'
             b"resolution-markers=[\"sys_platform != 'darwin' or platform_machine != 'x86_64'\"]\n"
         )
+        return lock
+
+    def test_lock_chooses_the_active_branch_and_requires_the_installed_version(self):
+        lock = self.managed_project()
         original = lock.read_bytes()
         with temporary_mapping(os.environ, {"UV_PROJECT": "redirect"}), attribute(semgrep_tool, "run_command_bytes", self.native):
             assert semgrep_tool.verify(self.root) == semgrep_tool.VerifiedScanner(self.binary, "1.189.1")
@@ -199,6 +220,56 @@ class TestSemgrepTool:
             with pytest.raises(RuntimeError, match="requires both pyproject.toml and uv.lock"):
                 semgrep_tool.verify(self.root)
 
+    @pytest.mark.parametrize(
+        ("override", "deadline", "startup", "outcome"),
+        [(None, 30, 31, "timeout"), ("1", 1, 2, "timeout"), ("300", 300, 301, "timeout"), ("90", 90, 45, "mismatch"), ("90", 90, 45, "success")],
+    )
+    def test_locked_version_probe_gates_scanning(self, override, deadline, startup, outcome, monkeypatch, capsys):
+        self.managed_project()
+        (self.root / "rules.yaml").touch()
+        settings = self.root / "rrt.toml"
+        settings.write_bytes(b'[semgrep]\nconfig="rules.yaml"\ntimeout=23\n')
+        variable = "RRT_SEMGREP_PROBE_TIMEOUT_SECONDS"
+        monkeypatch.delenv(variable, raising=False)
+        if override is not None:
+            monkeypatch.setenv(variable, override)
+        monkeypatch.setenv("GH_TOKEN", "PRIVATE_TOKEN")
+        self.startup_seconds = startup
+        if outcome == "mismatch":
+            self.actual = "1.189.0"
+        with (
+            attribute(semgrep_tool, "run_command_bytes", self.native),
+            attribute(semgrep_tool, "run_command_live", Recorder(returns(subprocess.CompletedProcess([], 0)))) as scan,
+        ):
+            status = cli.main(["--root", str(self.root), "--config", str(settings), "semgrep", "validate"])
+        diagnostic = capsys.readouterr().err
+        assert [(args[0], options["timeout"]) for _, args, options in self.calls] == [("-I", 30), ("lock", 30), ("--disable-version-check", deadline)]
+        if outcome == "success":
+            assert status == 0, diagnostic
+            (call,) = scan.calls
+            assert call.args[0] == self.binary and call.args[1][:2] == ["scan", "--validate"]
+            assert call.kwargs["timeout"] == 23
+            return
+        assert status == 1 and not scan.calls
+        assert "PRIVATE_TOKEN" not in diagnostic
+        if outcome == "timeout":
+            assert "version probe" in diagnostic and f"timed out after {deadline:.1f} seconds" in diagnostic
+            assert str(self.binary) in diagnostic and "--disable-version-check --version" in diagnostic
+            assert "startup" in diagnostic and variable in diagnostic[:400]
+            assert all(text not in diagnostic for text in ("research-repo-tools[semgrep]", "shared override", "sync the locked"))
+        else:
+            assert "expected Semgrep 1.189.1, executable reported '1.189.0'" in diagnostic
+            assert "sync the locked" in diagnostic and variable not in diagnostic
+
+    @pytest.mark.parametrize("value", ["", "0", "-1", "301", "1.5", "inf", "NaN", " 30", "１", "9" * 5000], ids=lambda value: value[:12])
+    def test_invalid_probe_timeout_fails_before_running_commands(self, value, monkeypatch):
+        monkeypatch.setenv("RRT_SEMGREP_PROBE_TIMEOUT_SECONDS", value)
+        with attribute(semgrep_tool, "run_command_bytes", Recorder()) as run:
+            with pytest.raises(RuntimeError, match="RRT_SEMGREP_PROBE_TIMEOUT_SECONDS.*1 to 300") as raised:
+                semgrep_tool.verify(self.root)
+        assert "research-repo-tools[semgrep]" not in str(raised.value)
+        assert not run.calls
+
     def test_verification_failure_and_timeout_are_actionable_and_redact_release_credentials(self, subtests):
         for error in (subprocess.CalledProcessError(2, ["uv"], stderr=b"offline PRIVATE_TOKEN"), subprocess.TimeoutExpired("uv", 300)):
             with (
@@ -209,6 +280,9 @@ class TestSemgrepTool:
                 with pytest.raises(RuntimeError, match="Semgrep scanner verification failed") as raised:
                     semgrep_tool.verify(self.root)
                 assert "PRIVATE_TOKEN" not in str(raised.value)
+                if isinstance(error, subprocess.TimeoutExpired):
+                    assert "sync the locked" not in str(raised.value)
+                    assert "RRT_SEMGREP_PROBE_TIMEOUT_SECONDS" not in str(raised.value)
 
     def test_shared_override_adoption_is_idempotent_and_preserves_unrelated_constraints(self):
         original = f'[project]\nname="example"\nrequires-python=">=3.15"\n[dependency-groups]\ndev=["research-repo-tools[semgrep]=={version("research-repo-tools")}"]\n'

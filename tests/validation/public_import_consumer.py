@@ -1,10 +1,83 @@
 """Installed 3.15 discovery, selective lazy imports, and eager/frozen operation."""
 
-import json
-import os
-import subprocess
 import sys
-from typing import Any
+
+import pytest
+
+
+def isolated_discovery():
+    from research_repo_tools import cli
+
+    assert "research_repo_tools.config" not in sys.modules
+    args = cli.parser().parse_args(["python", "check"])
+    assert args.group == "python" and args.action == "check"
+    for name in (
+        "research_repo_tools.config",
+        "research_repo_tools.measurement",
+        "research_repo_tools.release_assets",
+        "research_repo_tools.publication",
+        "nbclient",
+        "nbformat",
+        "pypdf",
+    ):
+        assert name not in sys.modules
+
+
+def isolated_eager():
+    import types
+
+    from research_repo_tools import cli
+
+    # Frozen application bundlers can force explicitly imported names.
+    assert isinstance(cli.config, types.ModuleType)
+    assert callable(cli._write_stdout)
+    args = cli.parser().parse_args(["performance", "measure", "plan.toml", "--allow-git-mutations", "--payload", "a", "--manifest", "b"])
+    assert (args.group, args.action) == ("performance", "measure")
+
+
+def isolated_missing_optional(tmp_path, monkeypatch, capsys):
+    from research_repo_tools.cli import main
+
+    (tmp_path / "paper.pdf").write_bytes(b"%PDF")
+    monkeypatch.setitem(sys.modules, "pypdf", None)
+    assert main(["--root", str(tmp_path), "papers", "check", "paper.pdf"]) == 1
+    diagnostic = capsys.readouterr().err
+    assert "research-repo-tools:" in diagnostic
+    assert "research-repo-tools[papers]" in diagnostic
+    assert "install the optional extra" in diagnostic
+    assert "Traceback" not in diagnostic
+
+
+def isolated_annotations():
+    from typing import get_type_hints
+
+    from research_repo_tools import changelog, cli, performance, performance_workflows
+    from research_repo_tools.config import Config
+
+    functions = ((changelog.generate, "config"), (cli.run, "settings"), (performance.run, "settings"), (performance_workflows.run, "settings"))
+    for function, parameter in functions:
+        assert get_type_hints(function)[parameter] is Config, function
+
+
+def isolated_signatures():
+    import importlib
+    import inspect
+
+    names = {
+        "archive_changelog": ("group_by_minor", "plan_archives"),
+        "common_measurement": ("validate_run_policy",),
+        "complete_runs": ("validate_run_evidence",),
+        "coverage": ("coverage_entries", "filter_entries"),
+        "measurement": ("load_measurement", "measure_pair"),
+        "notebooks": ("Notebook", "generated_state", "clear_node", "serialize"),
+        "release_metadata": ("main",),
+        "release_publishing": ("check_metadata", "check_reviewed_release", "publish_reviewed_release", "verify_publication"),
+    }
+    for name, functions in names.items():
+        module = importlib.import_module("research_repo_tools." + name)
+        for function in functions:
+            assert inspect.signature(getattr(module, function)).parameters, function
+    assert "nbformat" not in sys.modules and "pypdf" not in sys.modules
 
 
 class TestImports:
@@ -37,73 +110,17 @@ class TestImports:
             with subtests.test(function=function.__name__, parameter=parameter):
                 assert get_type_hints(function)[parameter] == expected
 
-    def child(self, code: str, *, frozen: str = "on") -> Any:
-        env = {key: value for key, value in os.environ.items() if key != "PYTHON_LAZY_IMPORTS"}
-        result = subprocess.run(
-            [sys.executable, "-I", "-B", "-X", "utf8", "-X", f"frozen_modules={frozen}", "-c", code],
-            env=env,
-            check=False,
-            capture_output=True,
-            encoding="utf-8",
-            timeout=30,
-        )
-        assert result.returncode == 0, result.stdout + result.stderr
-        return json.loads(result.stdout)
-
-    def test_import_and_discovery_leave_unrelated_handlers_unloaded(self) -> None:
-        result = self.child(
-            "import json,sys; import research_repo_tools.cli as c; "
-            "assert 'research_repo_tools.config' not in sys.modules; "
-            "p=c.parser(); a=p.parse_args(['python','check']); "
-            "assert a.group=='python' and a.action=='check'; "
-            "print(json.dumps(sorted(sys.modules)))"
-        )
-        for name in (
-            "research_repo_tools.config",
-            "research_repo_tools.measurement",
-            "research_repo_tools.release_assets",
-            "research_repo_tools.publication",
-            "nbclient",
-            "nbformat",
-            "pypdf",
-        ):
-            assert name not in result
-
-    def test_eager_loading_and_frozen_module_modes_preserve_command_discovery(self, subtests) -> None:
-        code = (
-            "import json,types; import research_repo_tools.cli as c; "
-            # Frozen application bundlers can force explicitly imported names;
-            # no alternate implementation or global lazy mode is needed.
-            "assert isinstance(c.config,types.ModuleType); assert callable(c._write_stdout); "
-            "p=c.parser(); a=p.parse_args(['performance','measure','plan.toml','--allow-git-mutations','--payload','a','--manifest','b']); "
-            "print(json.dumps(dict(group=a.group,action=a.action)))"
-        )
-        for mode in ("on", "off"):
-            with subtests.test(frozen=mode):
-                assert self.child(code, frozen=mode) == {"group": "performance", "action": "measure"}
-
-    def test_handler_optional_dependency_failure_keeps_normal_cli_diagnostic(self) -> None:
-        result = self.child(
-            "import contextlib,io,json,tempfile,sys; from pathlib import Path; "
-            "from research_repo_tools.cli import main; "
-            "d=tempfile.TemporaryDirectory(); p=Path(d.name)/'paper.pdf'; p.write_bytes(b'%PDF'); "
-            "s=io.StringIO(); "
-            "\nsys.modules['pypdf']=None\nwith contextlib.redirect_stderr(s):\n"
-            " status=main(['--root',d.name,'papers','check',p.name])\n"
-            "print(json.dumps(dict(status=status,error=s.getvalue())))"
-        )
-        assert result["status"] == 1
-        assert "research-repo-tools:" in result["error"]
-        assert "research-repo-tools[papers]" in result["error"]
-        assert "install the optional extra" in result["error"]
-        assert "Traceback" not in result["error"]
-
-    def test_lazy_type_imports_preserve_annotation_introspection(self) -> None:
-        result = self.child(
-            "import json; from typing import get_type_hints; "
-            "from research_repo_tools import changelog,cli,performance,performance_workflows; "
-            "from research_repo_tools.config import Config; "
-            "functions=((changelog.generate,'config'),(cli.run,'settings'),(performance.run,'settings'),(performance_workflows.run,'settings')); "
-            "print(json.dumps([get_type_hints(function)[parameter] is Config for function,parameter in functions]))"
-        )
-        assert result == [True, True, True, True]
+    @pytest.mark.parametrize(
+        ("case", "frozen"),
+        [
+            (isolated_discovery, "on"),
+            (isolated_eager, "on"),
+            (isolated_eager, "off"),
+            (isolated_missing_optional, "on"),
+            (isolated_annotations, "on"),
+            (isolated_signatures, "on"),
+        ],
+    )
+    def test_fresh_imports(self, isolated_pytest, monkeypatch, case, frozen):
+        monkeypatch.delenv("PYTHON_LAZY_IMPORTS", raising=False)
+        isolated_pytest(case, "-X", f"frozen_modules={frozen}")

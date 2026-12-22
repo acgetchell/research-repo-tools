@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from importlib.metadata import metadata
 from importlib.resources import files
 from pathlib import Path
+from typing import Any
 
 import yaml
 from packaging.requirements import Requirement
@@ -17,13 +18,25 @@ from packaging.specifiers import SpecifierSet
 from packaging.utils import canonicalize_name
 from packaging.version import Version
 
-from research_repo_tools import python_baseline, python_locks, release_credentials
+from research_repo_tools import _python_probe, python_baseline, python_locks, release_credentials
+from research_repo_tools._python_extras import requested_extras
 from research_repo_tools._toml_strings import string_array
 from research_repo_tools.config import Config
 from research_repo_tools.process import ExecutableNotFoundError, resolve_executable, run_command_bytes, run_command_live
 from research_repo_tools.toml_source import append_array_strings, set_value, uv_settings
 
 __all__ = ["VerifiedScanner", "adopt_manifest", "command", "constraints", "validate", "verify"]
+
+_PROBE_TIMEOUT_ENV = "RRT_SEMGREP_PROBE_TIMEOUT_SECONDS"
+_MAX_PROBE_TIMEOUT = 300
+
+
+def _probe_timeout() -> int:
+    """Bound executable startup independently of interpreter, lock and scan timeouts."""
+    value = os.environ.get(_PROBE_TIMEOUT_ENV, "30")
+    if not (value.isascii() and value.isdecimal() and len(value) <= 3 and 1 <= int(value) <= _MAX_PROBE_TIMEOUT):
+        raise RuntimeError(f"{_PROBE_TIMEOUT_ENV} must be a whole number of seconds from 1 to {_MAX_PROBE_TIMEOUT} (default 30)")
+    return int(value)
 
 
 def _supported_versions() -> SpecifierSet:
@@ -34,13 +47,9 @@ def _supported_versions() -> SpecifierSet:
     return selected[0].specifier
 
 
-_QUERY = """import json, os, sysconfig
-from importlib.metadata import version
-from pathlib import Path
-from packaging.markers import default_environment
-binary = Path(sysconfig.get_path("scripts")) / ("semgrep.exe" if os.name == "nt" else "semgrep")
-print(json.dumps({"path": str(binary), "version": version("semgrep"), "markers": default_environment()}))
-"""
+def _requested(document: dict[str, Any]) -> bool:
+    groups = python_baseline.package_groups(document)
+    return any("semgrep" in requested_extras(item) for entries in groups.values() for item in entries)
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,8 +131,7 @@ def adopt_manifest(text: str) -> str:
     Other overrides retain their original values and order.
     """
     document = tomllib.loads(text)
-    groups = python_baseline.package_groups(document)
-    if not any("semgrep" in item.extras for entries in groups.values() for item in entries):
+    if not _requested(document):
         return text
     uv = uv_settings(document)
     existing = uv.get("override-dependencies", [])
@@ -190,19 +198,39 @@ _UV_REDIRECTS = frozenset(
 )
 
 
+def _executable_version(binary: Path, root: Path, timeout: int) -> str:
+    args = ["--disable-version-check", "--version"]
+    with tempfile.TemporaryDirectory(prefix="research-semgrep-tool-") as directory:
+        try:
+            result = run_command_bytes(binary, args, cwd=root, env=_scanner_environment(binary, Path(directory)), timeout=timeout)
+        except subprocess.TimeoutExpired as error:
+            if timeout < _MAX_PROBE_TIMEOUT:
+                advice = f"For slow startup, increase {_PROBE_TIMEOUT_ENV} up to {_MAX_PROBE_TIMEOUT} seconds and retry."
+            else:
+                advice = f"{_PROBE_TIMEOUT_ENV} is at its maximum. Check for slow startup and retry when the host is less busy."
+            raise RuntimeError(f"Semgrep scanner verification failed: version probe timeout. {advice}\n{release_credentials.diagnostics(error)}") from error
+    return result.stdout.decode("utf-8").strip()
+
+
 def verify(root: Path, *, python: Path | None = None, uv: str | Path = "uv") -> VerifiedScanner:
     """Verify Semgrep in the selected interpreter.
 
     Never resolve/install dependencies or select a scanner-specific interpreter.
     Consumers request research-repo-tools[semgrep] in their locked dev graph.
     Absolute script discovery ignores unrelated ambient Semgrep executables.
+    RRT_SEMGREP_PROBE_TIMEOUT_SECONDS sets the executable version probe's
+    deadline only (1–300 whole seconds, default 30). Invalid settings,
+    timeouts and failed verification raise RuntimeError.
     """
+    timeout = _probe_timeout()
     root = root.absolute()
     env = _environment()
     try:
         interpreter = resolve_executable(python or Path(sys.executable), cwd=root, env=env)
-        result = run_command_bytes(interpreter, ["-I", "-X", "utf8", "-c", _QUERY], cwd=root, env=env, timeout=30)
+        result = run_command_bytes(interpreter, _python_probe.command("semgrep-metadata"), cwd=root, env=env, timeout=30)
         data = json.loads(result.stdout)
+        if isinstance(data, dict) and isinstance(data.get("error"), str):
+            raise ValueError(data["error"])
         baseline = python_baseline.DEVELOPMENT_PYTHON
         markers = data.get("markers") if isinstance(data, dict) else None
         if not isinstance(markers, dict) or markers.get("python_version") != baseline or not isinstance(markers.get("python_full_version"), str):
@@ -219,22 +247,13 @@ def verify(root: Path, *, python: Path | None = None, uv: str | Path = "uv") -> 
         if not isinstance(path, str) or not Path(path).is_absolute() or not Path(path).is_file():
             raise ValueError("the shared environment did not return an existing absolute Semgrep executable")
         binary = resolve_executable(Path(path), cwd=root, env=env).resolve()
-        with tempfile.TemporaryDirectory(prefix="research-semgrep-tool-") as directory:
-            observed = (
-                run_command_bytes(
-                    binary,
-                    ["--disable-version-check", "--version"],
-                    cwd=root,
-                    env=_scanner_environment(binary, Path(directory)),
-                    timeout=30,
-                )
-                .stdout.decode("utf-8")
-                .strip()
-            )
+        observed = _executable_version(binary, root, timeout)
         if observed != installed:
             raise ValueError(f"expected Semgrep {installed}, executable reported {observed[:200]!r}")
         return VerifiedScanner(binary, installed)
-    except (ExecutableNotFoundError, OSError, ValueError, subprocess.SubprocessError) as error:
+    except (ExecutableNotFoundError, OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError(f"Semgrep scanner verification failed: {release_credentials.diagnostics(error)}") from error
+    except ValueError as error:
         raise RuntimeError(
             f"Semgrep scanner verification failed: {release_credentials.diagnostics(error)}; "
             "request research-repo-tools[semgrep], adopt its shared override, and sync the locked dev environment"

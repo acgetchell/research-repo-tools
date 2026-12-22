@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from research_repo_tools._toml_strings import string_array, string_literal
 from research_repo_tools.cli import main
 from research_repo_tools.complete_runs import CompletePolicy, UniformCount
 from research_repo_tools.criterion_baselines import SavedSamplePlan, load_saved_sample, validate_saved_sample
@@ -28,9 +29,10 @@ from research_repo_tools.criterion_inventory import (
     serialize_inventory,
 )
 from research_repo_tools.evidence import deterministic_json
-from research_repo_tools.toml_source import string_literal
 from tests.doubles import Recorder, attribute, raises, substitute
-from tests.fixtures import snapshot
+from tests.fixtures import FIXTURES, snapshot
+from tests.fixtures.performance_benchmark import sample_files, write_sample
+from tests.fixtures.process_command import COMMAND
 
 IDS = ("flat café", "group / size 2")
 RAW_FILES = ("benchmark.json", "estimates.json", "sample.json", "tukey.json")
@@ -38,21 +40,13 @@ RAW_FILES = ("benchmark.json", "estimates.json", "sample.json", "tukey.json")
 
 def samples(root: Path) -> CompletePolicy:
     for index, identity in enumerate(IDS):
-        fresh = root / f"sanitized_{index}" / "new"
-        fresh.mkdir(parents=True)
-        data = {
-            "benchmark.json": {"full_id": identity},
-            "estimates.json": {
-                stat: {"point_estimate": 10, "confidence_interval": {"lower_bound": 8, "upper_bound": 12, "confidence_level": 0.95}}
-                for stat in ("mean", "median")
-            },
-            "sample.json": {"iters": [1, 2, 3], "times": [10, 20, 30]},
-            "tukey.json": [1, 2, 3, 4],
-        }
-        for filename, value in data.items():
-            (fresh / filename).write_bytes(json.dumps(value, ensure_ascii=False).encode("utf-8") + b"\r\n")
-        shutil.copytree(fresh, fresh.parent / "v1.2.3")
+        write_sample(root / f"sanitized_{index}", sample_files(identity, [1, 2, 3], 10, (8, 12)), saved="v1.2.3")
     return CompletePolicy(IDS, sampling=UniformCount(3))
+
+
+def isolated_core_fifo():
+    with pytest.raises(ValueError, match="regular"):
+        validate_saved_sample(Path.cwd(), "v1.2.3", CompletePolicy(IDS, sampling=UniformCount(3)))
 
 
 class TestCriterionConsumer:
@@ -121,18 +115,18 @@ sample-count=3
             with subtests.test(separator=separator), pytest.raises(ValueError):
                 parse_benchmark_list(f"prefix{separator}case: benchmark\n")
         with tempfile.TemporaryDirectory() as directory:
-            code = "import json, sys; sys.stdout.buffer.write(json.loads(sys.argv[1]).encode('utf-8'))"
             listing = "\r\n".join(f"{identity}: benchmark" for identity in identities) + "\r\n"
-            plan = DiscoveryPlan((DiscoveryCommand("unicode", (sys.executable, "-I", "-c", code, json.dumps(listing))),))
+            plan = DiscoveryPlan((DiscoveryCommand("unicode", (sys.executable, "-I", COMMAND, "stdout", listing.encode("utf-8").hex(), "1")),))
             assert discover_inventory(Path(directory), plan).expected == identities
+            listing = "".join(f"{identity}: benchmark\n" for identity in IDS)
+            command = DiscoveryCommand("list", (sys.executable, COMMAND, "stdout", listing.encode("utf-8").hex(), "1"))
+            legacy = os.environ | {"PYTHONIOENCODING": "cp1252"}
+            assert discover_inventory(Path(directory), DiscoveryPlan((command,)), env=legacy).expected == IDS
 
     def test_mixed_case_path_overlays_reach_native_children(self, subtests):
         python = Path(sys.executable)
         selected = str(python.parent)
-        code = (
-            "import os, subprocess, sys; assert os.environ['PATH'] == sys.argv[1]; "
-            "subprocess.run([sys.argv[2], '-I', '-c', 'pass'], check=True, timeout=30); print('case: benchmark')"
-        )
+        listing = (python.name, "-I", str(FIXTURES / "performance_benchmark.py"), "--list", "--path", selected, "--counts", '{"case":3}')
         with tempfile.TemporaryDirectory(prefix="path café ") as directory:
             root = Path(directory)
             inherited = {key: value for key, value in os.environ.items() if key.casefold() != "path"}
@@ -140,7 +134,7 @@ sample-count=3
                 with subtests.test(spelling=spelling):
                     environment = () if spelling == "inherited" else ((spelling, selected),)
                     base = inherited | ({"Path": selected} if spelling == "inherited" else {"PATH": str(root / "absent")})
-                    command = DiscoveryCommand("path", (python.name, "-I", "-c", code, selected, python.name), environment=environment)
+                    command = DiscoveryCommand("path", listing, environment=environment)
                     assert discover_inventory(root, DiscoveryPlan((command,)), env=base).expected == ("case",)
             ambiguous = inherited | {"PATH": selected, "Path": str(root / "absent")}
             with pytest.raises(ValueError, match="unambiguous"):
@@ -174,29 +168,18 @@ sample-count=3
                     with attribute(Path, "is_file", regular), pytest.raises(ValueError, match="regular"):
                         validate_saved_sample(root, "v1.2.3", policy)
 
-    def test_native_fifo_core_file_rejection_is_bounded(self):
+    def test_native_fifo_core_file_rejection_is_bounded(self, tmp_path, isolated_pytest):
         mkfifo = getattr(os, "mkfifo", None)
         if mkfifo is None:
             pytest.skip("native FIFO creation is unavailable")
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            samples(root)
-            target = root / "sanitized_0/v1.2.3/sample.json"
-            target.unlink()
-            mkfifo(target)
-            assert stat.S_ISFIFO(target.stat().st_mode)
-            assert not target.is_file()
-            code = (
-                "import sys\nfrom pathlib import Path\n"
-                "from research_repo_tools.complete_runs import CompletePolicy, UniformCount\n"
-                "from research_repo_tools.criterion_baselines import validate_saved_sample\n"
-                "try:\n    validate_saved_sample(Path(sys.argv[1]), 'v1.2.3', CompletePolicy(('flat café','group / size 2'), sampling=UniformCount(3)))\n"
-                "except ValueError as error:\n    assert 'regular' in str(error); sys.stdout.buffer.write(b'rejected nonregular core\\n')\n"
-                "else:\n    raise AssertionError('FIFO accepted')\n"
-            )
-            result = subprocess.run([sys.executable, "-X", "utf8", "-c", code, str(root)], capture_output=True, timeout=5, check=True)
-            assert result.stdout == b"rejected nonregular core\n"
-            assert stat.S_ISFIFO(target.stat().st_mode)
+        samples(tmp_path)
+        target = tmp_path / "sanitized_0/v1.2.3/sample.json"
+        target.unlink()
+        mkfifo(target)
+        assert stat.S_ISFIFO(target.stat().st_mode)
+        assert not target.is_file()
+        isolated_pytest(isolated_core_fifo, timeout=5)
+        assert stat.S_ISFIFO(target.stat().st_mode)
 
     def test_list_semantic_ids_noise_newlines_and_rejections(self, subtests):
         for newline in ("\n", "\r\n"):
@@ -227,30 +210,24 @@ sample-count=3
             evidence = retained / "old.json"
             evidence.write_bytes(b"old evidence\r\n")
             script = work / "list.py"
-            script.write_text(
-                "import os, sys\nfrom pathlib import Path\n"
-                "assert Path.cwd().name == 'working café'\nassert os.environ['SELECTED'] == 'suite'\n"
-                "home=Path(os.environ['CRITERION_HOME'])\n(home/'discovery.json').write_bytes(b'private')\n"
-                "sys.stdout.buffer.write('noise\\r\\ngroup / size 2: benchmark\\r\\nflat café: benchmark\\r\\n'.encode('utf-8'))\n"
-                "sys.stderr.buffer.write('warning café\\r\\n'.encode('utf-8'))\n",
-                encoding="utf-8",
-                newline="\n",
-            )
+            shutil.copyfile(FIXTURES / "performance_benchmark.py", script)
+            counts = json.dumps({"group / size 2": 3, "flat café": 3}, ensure_ascii=False)
+            listing = [sys.executable, "-I", "-X", "utf8", script.name, "--list-private", "--counts", counts]
             config = f"""schema=1
 required=["flat café"]
 [[suites]]
 name="suite"
-command=[{string_literal(sys.executable)}, "-I", "-X", "utf8", "list.py"]
+command={string_array(listing)}
 cwd="working café"
 timeout=20
-environment={{SELECTED="suite", criterion_home={string_literal(str(retained))}}}
+environment={{PHASE="working café", criterion_home={string_literal(str(retained))}}}
 """
             (root / "discovery.toml").write_text(config, encoding="utf-8", newline="\n")
             plan = load_discovery(root, "discovery.toml")
             inventory = discover_inventory(
                 root,
                 plan,
-                env=os.environ | {"SELECTED": "parent", "CRITERION_HOME": str(retained), "PYTHONUTF8": "0", "PYTHONIOENCODING": "ascii"},
+                env=os.environ | {"PHASE": "parent", "CRITERION_HOME": str(retained), "PYTHONUTF8": "0", "PYTHONIOENCODING": "ascii"},
             )
             assert inventory.expected == IDS
             assert parse_inventory(serialize_inventory(inventory)) == inventory
@@ -275,10 +252,12 @@ environment={{SELECTED="suite", criterion_home={string_literal(str(retained))}}}
     def test_discovery_failures_and_configuration_rejected_before_execution(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            command = DiscoveryCommand("suite", (sys.executable, "-c", "import sys; print('x: benchmark'); sys.exit(2)"), timeout=10)
-            with pytest.raises(subprocess.CalledProcessError):
+            command = DiscoveryCommand("suite", (sys.executable, COMMAND, "streams", "x: benchmark", "2"), timeout=10)
+            with pytest.raises(subprocess.CalledProcessError) as failure:
                 discover_inventory(root, DiscoveryPlan((command,)))
-            slow = replace(command, command=(sys.executable, "-c", "import time; time.sleep(10)"), timeout=1)
+            assert failure.value.returncode == 2
+            assert failure.value.stdout.splitlines() == [b"x: benchmark"]
+            slow = replace(command, command=(sys.executable, COMMAND, "sleep", "10"), timeout=1)
             with pytest.raises(subprocess.TimeoutExpired):
                 discover_inventory(root, DiscoveryPlan((slow,)))
             invalid = (
@@ -334,8 +313,8 @@ environment={{SELECTED="suite", criterion_home={string_literal(str(retained))}}}
             payload = fresh.read_bytes()
             destination.unlink()
             fresh.unlink()
-            producer = "import sys; from pathlib import Path; Path(sys.argv[1]).write_bytes(sys.stdin.buffer.read())"
-            subprocess.run([sys.executable, "-I", "-B", "-c", producer, fresh], input=payload, check=True, timeout=30)
+            with fresh.open("xb") as output:
+                subprocess.run([sys.executable, "-I", "-B", COMMAND, "echo"], input=payload, stdout=output, check=True, timeout=30)
             assert fresh.read_bytes() == payload
             assert not destination.exists()
             diagnostic = "missing required Criterion raw file" if filename == "tukey.json" else "incomplete Criterion sample"

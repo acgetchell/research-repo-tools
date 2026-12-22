@@ -17,7 +17,18 @@ from pathlib import Path
 from packaging.specifiers import SpecifierSet
 from packaging.utils import canonicalize_name
 
-from research_repo_tools import config, files, python_baseline, python_tools, rust_msrv, toolchain, toolchain_config
+from research_repo_tools import (
+    _python_probe,
+    config,
+    files,
+    python_baseline,
+    python_tools,
+    release_credentials,
+    rust_msrv,
+    semgrep_tool,
+    toolchain,
+    toolchain_config,
+)
 from research_repo_tools._venv_config import environment_python
 from research_repo_tools.config import _table
 from research_repo_tools.dependencies import setup_dev_group
@@ -27,6 +38,7 @@ from research_repo_tools.python_resolution import group_names
 from research_repo_tools.release_policy import relative_path
 from research_repo_tools.selection import select_files
 from research_repo_tools.toml_source import key_line, set_value, string_literal, uv_settings
+lazy from research_repo_tools import notebooks
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,8 +129,6 @@ def _sync(uv: str, root: Path, request: str, groups: tuple[str, ...], *, check: 
 
 def _manifest(text: str, authority: python_baseline.PythonBaseline, old_selector: str, *, inherit_python: bool, inherit_tools: bool) -> tuple[str, str]:
     """Render the adopted manifest and its matching interpreter selector."""
-    from research_repo_tools import semgrep_tool
-
     text = semgrep_tool.adopt_manifest(text)
     if inherit_tools:
         text = python_tools.adopt_manifest(text)
@@ -262,7 +272,7 @@ def plan_python_adoption(settings: config.Config) -> PythonAdoptionPlan:
         _check_tools(candidate, settings.toolchain.inherit_python_tools)
         if notebook_group is not None:
             python = environment_python(candidate / ".venv")
-            run_safe_command(str(python), ["-c", "import ipykernel"], cwd=candidate, env=_environment(candidate), timeout=30)
+            run_safe_command(str(python), _python_probe.command("ipykernel"), cwd=candidate, env=_environment(candidate), timeout=30)
     return PythonAdoptionPlan(
         root,
         authority,
@@ -283,24 +293,22 @@ def _check_tools(root: Path, inherited: bool) -> None:
         env["PATH"] = str(python.parent) + os.pathsep + env.get("PATH", "")
         # Use the plan's opt-in even when settings came from a separate --config
         # file. Verify with the candidate's installed package and executable PATH.
-        run_safe_command(
-            str(python),
-            ["-c", "from pathlib import Path; from research_repo_tools.python_tools import check; check(Path.cwd())"],
-            cwd=root,
-            env=env,
-            timeout=60,
-        )
+        run_safe_command(str(python), _python_probe.command("python-tools"), cwd=root, env=env, timeout=60)
     document = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
-    groups = python_baseline.package_groups(document)
-    if any("semgrep" in item.extras for entries in groups.values() for item in entries):
+    if semgrep_tool._requested(document):
         python = environment_python(root / ".venv")
-        run_safe_command(
+        result = run_safe_command(
             str(python),
-            ["-I", "-c", "from pathlib import Path; from research_repo_tools.semgrep_tool import verify; verify(Path.cwd())"],
+            _python_probe.command("semgrep"),
             cwd=root,
             env=_environment(root),
-            timeout=60,
+            check=False,
+            # Allow both 30-second preflights and interpreter startup in addition to the probe.
+            timeout=90 + semgrep_tool._probe_timeout(),
         )
+        if result.returncode:
+            detail = result.stderr.strip() or f"Semgrep verification exited with status {result.returncode}"
+            raise RuntimeError(release_credentials.redact(detail))
 
 
 def _kernel_is_current(root: Path) -> bool:
@@ -308,19 +316,11 @@ def _kernel_is_current(root: Path) -> bool:
     environment = root / ".venv"
     python = environment_python(environment)
     kernels = environment / "share/jupyter/kernels"
-    name = "research-repo-tools"
+    name = notebooks.KERNEL
     if not (kernels / name / "kernel.json").is_file():
         return False
-    probe = (
-        "import json, sys\n"
-        "from jupyter_client.kernelspec import KernelSpecManager\n"
-        "manager = KernelSpecManager(kernel_dirs=[sys.argv[1]])\n"
-        "print(json.dumps(manager.get_kernel_spec(sys.argv[2]).argv))"
-    )
     try:
-        result = run_safe_command(
-            str(python), ["-I", "-B", "-X", "utf8", "-c", probe, str(kernels), name], cwd=root, env=_environment(root), timeout=30, check=False
-        )
+        result = run_safe_command(str(python), _python_probe.command("kernel", str(kernels), name), cwd=root, env=_environment(root), timeout=30, check=False)
         if result.returncode:
             return False
         argv: object = json.loads(result.stdout)
@@ -380,24 +380,7 @@ def apply_python_adoption(plan: PythonAdoptionPlan) -> None:
         _sync(uv, root, plan.tools.python_request, plan.groups, environment=toolchain.Runtime(plan.tools).environment())
         _check_tools(root, plan.inherit_tools)
         if plan.notebook_group is not None:
-            python = environment_python(environment)
-            run_safe_command(
-                str(python),
-                [
-                    "-m",
-                    "ipykernel",
-                    "install",
-                    "--prefix",
-                    str(environment),
-                    "--name",
-                    "research-repo-tools",
-                    "--display-name",
-                    "Research project (locked Python)",
-                ],
-                cwd=root,
-                env=_environment(root),
-                timeout=60,
-            )
+            run_safe_command(str(environment_python(environment)), notebooks._kernel_install_args(environment), cwd=root, env=_environment(root), timeout=60)
 
 
 @contextmanager

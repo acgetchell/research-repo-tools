@@ -31,11 +31,12 @@ from research_repo_tools.review_protocol import (
     ReviewQuote,
     UncertainReview,
 )
-from tests.doubles import Recorder, attribute, raises, returns, scripted, substitute, temporary_mapping
+from tests.doubles import Recorder, attribute, raises, returns, scripted, temporary_mapping
 from tests.fixture_environment import git_base_environment
-from tests.fixtures import commit_fixture_tree, fixture_git, fixture_git_text
+from tests.fixtures import FIXTURES, commit_fixture_tree, fixture_git, fixture_git_text
 
 SHA = "a" * 40
+PROVIDER = str(FIXTURES / "process_stream.py")
 QUOTE = {
     "type": "action_required",
     "status": "awaiting_confirmation",
@@ -122,7 +123,6 @@ class TestReviewConsumer:
         self.exit_code = 0
         self.output: list[bytes] = []
         self.final_newline = True
-        self.script = self.area / "synthetic provider.py"
         self.stack.enter_context(attribute(review, "stream_review", self.invoke))
 
     def invoke(
@@ -131,14 +131,15 @@ class TestReviewConsumer:
         self.calls.append(args)
         selected = self.results.pop(0)
         if isinstance(selected, int):
-            source = f"raise SystemExit({selected})\n"
+            payload, status = b"", selected
         else:
             payload = event({"type": "status", "message": "café progress"}) + b"".join(event(finding) for finding in self.findings) + event(selected)
             if not self.final_newline:
                 payload = payload.removesuffix(b"\r\n")
-            source = f"import os, sys\npayload = {payload!r}\nfor byte in payload:\n    os.write(sys.stdout.fileno(), bytes([byte]))\nraise SystemExit({self.exit_code})\n"
-        self.script.write_text(source, encoding="utf-8", newline="\n")
-        return stream_review(Path(sys.executable), [str(self.script), *args], cwd=cwd, env=env, output=output, timeout=timeout)
+            status = self.exit_code
+        events = self.area / "provider events.jsonl"
+        events.write_bytes(payload)
+        return stream_review(Path(sys.executable), [PROVIDER, "events", str(events), str(status), *args], cwd=cwd, env=env, output=output, timeout=timeout)
 
     def start(self, *, base: str | None = None) -> ConsentRequired:
         result = review.start(self.root, base=base, pending_path=self.pending, output=self.output.append)
@@ -780,100 +781,49 @@ class TestAgentEvents:
             with subtests.test(key=key), pytest.raises(ValueError):
                 ReviewQuote(deterministic_json({**QUOTE, key: value})).terms()
 
-    def test_descendant_stdout_handle_preserves_review_result_and_eventual_cleanup(self, subtests) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory).resolve()
-            spools = root / "spools"
-            spools.mkdir()
-            ready, release, closed = (root / name for name in ("ready", "release", "closed"))
-            heartbeat = event({"type": "heartbeat"})
-            descendant = (
-                "import os,pathlib,time\n"
-                f"pathlib.Path({str(ready)!r}).touch()\n"
-                "deadline=time.monotonic()+20\n"
-                f"while not pathlib.Path({str(release)!r}).exists() and time.monotonic()<deadline: time.sleep(0.01)\n"
-                "os.close(1)\n"
-                f"pathlib.Path({str(closed)!r}).touch()\n"
-            )
-            for mode in ("completed", "timeout", "interrupted"):
-                with subtests.test(mode=mode):
-                    for signal in (ready, release, closed):
-                        signal.unlink(missing_ok=True)
-                    expected_output = heartbeat + (event(COMPLETE) if mode == "completed" else b"")
-                    child = (
-                        "import pathlib,subprocess,sys,tempfile,time\n"
-                        f"subprocess.Popen([sys.executable,'-I','-c',{descendant!r}],cwd=tempfile.gettempdir(),stdin=subprocess.DEVNULL,stderr=subprocess.DEVNULL)\n"
-                        f"while not pathlib.Path({str(ready)!r}).exists(): time.sleep(0.01)\n"
-                        f"sys.stdout.buffer.write({expected_output!r}); sys.stdout.buffer.flush()\n" + ("" if mode == "completed" else "time.sleep(30)\n")
-                    )
-                    body = (
-                        "import os,pathlib,sys,tempfile,time\n"
-                        "from research_repo_tools._review_stream import stream_review\n"
-                        "from research_repo_tools.review_protocol import CompletedReview,FailedReview\n"
-                        f"tempfile.tempdir={str(spools)!r}\n"
-                        "chunks=[]\n"
-                        "def output(chunk):\n"
-                        " chunks.append(chunk)\n"
-                        f" if {mode == 'interrupted'!r}: raise KeyboardInterrupt\n"
-                        "try:\n"
-                        " python=pathlib.Path(getattr(sys,'_base_executable',sys.executable))\n"
-                        f" result=stream_review(python,['-I','-c',{child!r}],cwd=pathlib.Path({str(root)!r}),env=dict(os.environ),output=output,timeout=2)\n"
-                        + (
-                            " assert isinstance(result,CompletedReview), result\n"
-                            if mode == "completed"
-                            else f" assert isinstance(result,FailedReview) and result.exit_code=={124 if mode == 'timeout' else 130}, result\n"
-                        )
-                        + f" assert pathlib.Path({str(ready)!r}).exists()\n"
-                        f" assert not pathlib.Path({str(closed)!r}).exists()\n"
-                        " sys.stdout.buffer.write(b''.join(chunks))\n"
-                        "finally:\n"
-                        f" pathlib.Path({str(release)!r}).touch()\n"
-                        " deadline=time.monotonic()+8\n"
-                        f" while not pathlib.Path({str(closed)!r}).exists() and time.monotonic()<deadline: time.sleep(0.01)\n"
-                        f" assert pathlib.Path({str(closed)!r}).exists(), 'descendant did not close stdout'\n"
-                        f" while any(pathlib.Path({str(spools)!r}).iterdir()) and time.monotonic()<deadline: time.sleep(0.01)\n"
-                    )
-                    result = subprocess.run([sys.executable, "-I", "-c", body], capture_output=True, timeout=15)
-                    assert result.returncode == 0, result.stderr
-                    assert result.stdout == expected_output
-                    assert list(spools.iterdir()) == []
+    @pytest.mark.parametrize("mode", ("completed", "timeout", "interrupted"))
+    def test_descendant_stdout_handle_preserves_review_result_and_eventual_cleanup(self, held_stream, mode) -> None:
+        expected = event({"type": "heartbeat"}) + (event(COMPLETE) if mode == "completed" else b"")
+        chunks = []
 
-    def test_timeout_and_interrupt_cleanup_real_child(self, resources) -> None:
-        children: list[subprocess.Popen[bytes] | subprocess.Popen[str]] = []
-        popen = subprocess.Popen
+        def output(chunk: bytes) -> None:
+            chunks.append(chunk)
+            if mode == "interrupted":
+                raise KeyboardInterrupt
 
-        def launch(*args, **kwargs):
-            child = popen(*args, **kwargs)
-            children.append(child)
-            return child
+        python = Path(getattr(sys, "_base_executable", sys.executable))
+        args = ["-I", PROVIDER, "descendant", str(held_stream), "stdout", mode, expected.hex()]
+        result = stream_review(python, args, cwd=held_stream, env=dict(os.environ), output=output, timeout=2)
+        if mode == "completed":
+            assert isinstance(result, CompletedReview), result
+        else:
+            assert isinstance(result, FailedReview) and result.exit_code == (124 if mode == "timeout" else 130), result
+        assert b"".join(chunks) == expected
 
-        resources.enter_context(substitute("research_repo_tools._review_stream.subprocess.Popen", launch))
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            script = root / "child.py"
-            script.write_text('import os,time\nprint(\'{"type":"heartbeat","pid":%d}\' % os.getpid(), flush=True)\ntime.sleep(60)\n', newline="\n")
-            # Windows venv Python is a launcher with a second process. This
-            # contract limits the direct child; run the stdlib-only workload
-            # in the base interpreter, as the command-timing consumers do.
-            python = Path(getattr(sys, "_base_executable", sys.executable))
-            output: list[bytes] = []
-            result = stream_review(python, [str(script)], cwd=root, env=dict(os.environ), output=output.append, timeout=1)
-            assert result == FailedReview(124, "CodeRabbit timed out; review is unavailable")
-            assert b'"heartbeat"' in b"".join(output)
-            assert json.loads(b"".join(output))["pid"] == children[-1].pid
-            assert children[-1].poll() is not None
+    def test_timeout_and_interrupt_cleanup_real_child(self, tmp_path, launched_processes) -> None:
+        heartbeat = [PROVIDER, "heartbeat"]
+        # Windows venv Python is a launcher with a second process. This
+        # contract limits the direct child; run the stdlib-only workload
+        # in the base interpreter, as the command-timing consumers do.
+        python = Path(getattr(sys, "_base_executable", sys.executable))
+        output: list[bytes] = []
+        result = stream_review(python, heartbeat, cwd=tmp_path, env=dict(os.environ), output=output.append, timeout=1)
+        assert result == FailedReview(124, "CodeRabbit timed out; review is unavailable")
+        assert b'"heartbeat"' in b"".join(output)
+        assert json.loads(b"".join(output))["pid"] == launched_processes[-1].pid
+        assert launched_processes[-1].poll() is not None
 
-            interrupted_output = bytearray()
+        interrupted_output = bytearray()
 
-            def interrupt(chunk: bytes) -> None:
-                interrupted_output.extend(chunk)
-                if b"\n" in interrupted_output:
-                    assert json.loads(interrupted_output)["pid"] == children[-1].pid
-                    raise KeyboardInterrupt
+        def interrupt(chunk: bytes) -> None:
+            interrupted_output.extend(chunk)
+            if b"\n" in interrupted_output:
+                assert json.loads(interrupted_output)["pid"] == launched_processes[-1].pid
+                raise KeyboardInterrupt
 
-            result = stream_review(python, [str(script)], cwd=root, env=dict(os.environ), output=interrupt, timeout=10)
-            assert result == FailedReview(130, "CodeRabbit review interrupted")
-            assert children[-1].poll() is not None
+        result = stream_review(python, heartbeat, cwd=tmp_path, env=dict(os.environ), output=interrupt, timeout=10)
+        assert result == FailedReview(130, "CodeRabbit review interrupted")
+        assert launched_processes[-1].poll() is not None
 
 
 @pytest.mark.usefixtures("git_mutations_allowed")

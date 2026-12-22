@@ -5,6 +5,7 @@ import http.client
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -36,7 +37,7 @@ from research_repo_tools import (
 from research_repo_tools.toolchain_clean import apply_clean, plan_clean
 from research_repo_tools.toolchain_config import CargoTool, RustToolchain, Toolchain, load
 from tests.doubles import Recorder, attribute, raises, returns, scripted, substitute, temporary_mapping
-from tests.fixtures import http_response, link_directory
+from tests.fixtures import FIXTURES, http_response, link_directory
 
 
 class TestToolchainConsumer:
@@ -98,7 +99,7 @@ class TestToolchainConsumer:
                 checked = checked_bin / (name + (".exe" if os.name == "nt" else ""))
                 checked.write_bytes(b"must never execute\n")
                 checked.chmod(0o755)
-            (root / "sitecustomize.py").write_bytes(b'raise RuntimeError("checkout startup executed")\n')
+            shutil.copyfile(FIXTURES / "must_not_run.py", root / "sitecustomize.py")
             legitimate = parent / "external tools"
             legitimate.mkdir()
             bad_entries = [checked_bin, checked_bin / ".." / checked_bin.name, Path(".")]
@@ -672,13 +673,7 @@ class TestManagedReleaseConsumer:
                 raise _SharingViolation("staged executable is in use")
             if self.failure == "probe":
                 raise subprocess.CalledProcessError(19, [command, *args], stderr="synthetic-github and synthetic-gh probe failure")
-            code = (
-                "import os, pathlib, sys; "
-                "assert 'GITHUB_TOKEN' not in os.environ and 'GH_TOKEN' not in os.environ; "
-                "version = '2.6.0' if pathlib.Path(sys.argv[1]).read_bytes() == b'checksum-verified synthetic scanner' else '0.0.0'; "
-                "print('osv-scanner version: ' + version)"
-            )
-            return process.run_command(sys.executable, ["-I", "-X", "utf8", "-c", code, command], cwd=cwd, env=env)
+            return process.run_command(sys.executable, ["-I", "-X", "utf8", str(FIXTURES / "consumer_environment.py"), "setup", command], cwd=cwd, env=env)
 
         resources.enter_context(attribute(prebuilt_tools, "open_https", metadata))
         resources.enter_context(substitute("urllib.request.build_opener", returns(AssetOpener())))

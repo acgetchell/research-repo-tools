@@ -18,6 +18,7 @@ from pathlib import Path
 
 from research_repo_tools import release_credentials
 from research_repo_tools._console import console_text
+from research_repo_tools._python_probe import isolated_args
 from research_repo_tools.evidence import _load_json
 from research_repo_tools.security import _gitleaks_records, _sarif
 from research_repo_tools.toml_source import string_literal
@@ -170,15 +171,15 @@ def verify_shell(consumer: Path, env: MutableMapping[str, str], expected_just: s
     return ChainMap({"PATH": str(user_bin) + os.pathsep + env["PATH"]}, env)
 
 
-def check_cargo_update(consumer: Path, cli: str, just: str, env: Mapping[str, str]) -> None:
-    """Exercise Cargo update recipes against a temporary native consumer."""
+def check_cargo_update(consumer: Path, cli: str, just: str, env: Mapping[str, str]) -> str:
+    """Update the native consumer and return compiler diagnostics for the SARIF probes."""
     manifest = consumer / "Cargo.toml"
     manifest.write_text(
-        '[package]\nname="native-update-consumer"\nversion="0.1.0"\nedition="2021"\n[lib]\npath="cargo_smoke.rs"\n[dependencies]\nitoa="0.4.8"\n',
+        '[package]\nname="native-update-consumer"\nversion="0.1.0"\nedition="2021"\n'
+        '[[bin]]\nname="smoke"\npath="smoke.rs"\n[features]\ndefault=["cargo-update"]\ncargo-update=[]\n[dependencies]\nitoa="0.4.8"\n',
         encoding="utf-8",
         newline="\n",
     )
-    (consumer / "cargo_smoke.rs").write_text("pub use itoa;\n", encoding="utf-8", newline="\n")
     original = tomllib.loads(manifest.read_text(encoding="utf-8"))
     cargo = [cli, "toolchain", "run", "--", "cargo"]
     run([*cargo, "generate-lockfile"], cwd=consumer, env=env)
@@ -196,54 +197,13 @@ def check_cargo_update(consumer: Path, cli: str, just: str, env: Mapping[str, st
     assert "itoa" in locked and not locked["itoa"].startswith("0.4."), "Cargo lock resolution did not advance to an incompatible release"
     # --locked rejects stale resolution, and compilation checks that the real
     # updated dependency is usable with the declared, managed Rust toolchain.
-    run([*cargo, "check", "--locked"], cwd=consumer, env=env)
+    return run([*cargo, "check", "--locked", "--message-format=json"], cwd=consumer, env=env)
 
 
-def check_clippy_sarif(consumer: Path, cli: str, env: Mapping[str, str]) -> None:
-    """Exercise the real converters, including failed input, through managed run."""
-    source = consumer / "diagnostic.rs"
-    source.write_text("fn main() { let unused = 1; }\n", encoding="utf-8", newline="\n")
-    diagnostic = {
-        "reason": "compiler-message",
-        "package_id": "path+file:///fixture#diagnostic@0.1.0",
-        "manifest_path": str(consumer / "Cargo.toml"),
-        "target": {
-            "kind": ["bin"],
-            "crate_types": ["bin"],
-            "name": "diagnostic",
-            "src_path": str(source),
-            "edition": "2021",
-            "doc": True,
-            "doctest": False,
-            "test": True,
-        },
-        "message": {
-            "message": "unused variable: `unused`",
-            "code": {"code": "unused_variables", "explanation": None},
-            "level": "warning",
-            "spans": [
-                {
-                    "file_name": "diagnostic.rs",
-                    "byte_start": 16,
-                    "byte_end": 22,
-                    "line_start": 1,
-                    "line_end": 1,
-                    "column_start": 17,
-                    "column_end": 23,
-                    "is_primary": True,
-                    "text": [{"text": "fn main() { let unused = 1; }", "highlight_start": 17, "highlight_end": 23}],
-                    "label": None,
-                    "suggested_replacement": None,
-                    "suggestion_applicability": None,
-                    "expansion": None,
-                }
-            ],
-            "children": [],
-            "rendered": "warning: unused variable: `unused`\n",
-        },
-    }
+def check_clippy_sarif(consumer: Path, cli: str, env: Mapping[str, str], diagnostics: str) -> None:
+    """Exercise both converters, including failed input, through managed run."""
     prefix = [cli, "toolchain", "run", "--"]
-    sarif = run([*prefix, "clippy-sarif"], cwd=consumer, env=env, input=json.dumps(diagnostic) + "\n")
+    sarif = run([*prefix, "clippy-sarif"], cwd=consumer, env=env, input=diagnostics)
     report = json.loads(sarif)
     assert report["version"] == "2.1.0", report
     (result,) = report["runs"][0]["results"]
@@ -406,12 +366,8 @@ def check(dist: Path) -> None:
             "rumdl",
         ):
             assert selected[name].is_relative_to(env["RESEARCH_REPO_TOOLS_HOME"]), selected[name]
-        probe = (
-            "import json, shutil, sys, research_repo_tools; "
-            "print(json.dumps({'python': sys.executable, 'base_prefix': sys.base_prefix, 'package': research_repo_tools.__file__, "
-            "**{name: shutil.which(name) for name in ('rustc', 'cargo', 'cargo-upgrade', 'git-cliff')}}))"
-        )
-        resolved = json.loads(run([cli, "toolchain", "run", "--", "python", "-c", probe], cwd=consumer, env=active))
+        probe = isolated_args(str(ROOT / "scripts/_install_probe.py"), "toolchain")
+        resolved = json.loads(run([cli, "toolchain", "run", "--", "python", *probe], cwd=consumer, env=active))
         assert Path(resolved["python"]) == selected["Python"]
         assert Path(resolved["base_prefix"]).is_relative_to(env["UV_PYTHON_INSTALL_DIR"]), resolved
         assert Path(resolved["package"]).is_relative_to(consumer), "imported the source checkout instead of the installed wheel"
@@ -420,7 +376,7 @@ def check(dist: Path) -> None:
         assert Path(resolved["git-cliff"]) == selected["git-cliff"], resolved
         assert Path(resolved["cargo-upgrade"]) == selected["cargo-edit-upgrade"], resolved
         assert run([cli, "toolchain", "run", "--", "cargo", "deny", "--version"], cwd=consumer, env=active).strip() == "cargo-deny 0.20.2"
-        (consumer / "smoke.rs").write_text('fn main() { println!("native setup works"); }\n', encoding="utf-8", newline="\n")
+        shutil.copyfile(ROOT / "tests/fixtures/rust/setup.rs", consumer / "smoke.rs")
         program = binary(consumer, "smoke")
         run([cli, "toolchain", "run", "--", "rustc", "smoke.rs", "-o", str(program)], cwd=consumer, env=active)
         assert run([str(program)], cwd=consumer, env=active).strip() == "native setup works"
@@ -443,9 +399,9 @@ def check(dist: Path) -> None:
         verify_shell(consumer, env, just_version)
         check_uv_tool_owner(consumer, uv, cli, selected["Python"], uv_version.removeprefix("=="), active)
         assert shell_state() == configured, "uv owner updates changed shell configuration"
-        check_clippy_sarif(consumer, cli, active)
         check_security_binaries(consumer, cli, active)
-        check_cargo_update(consumer, cli, just, active)
+        diagnostics = check_cargo_update(consumer, cli, just, active)
+        check_clippy_sarif(consumer, cli, active, diagnostics)
         assert declarations == {name: (consumer / name).read_bytes() for name in declarations}, "dependency update changed tool or Python declarations"
         # Exercise explicit resolution, installation, declaration publication,
         # and managed execution on every native platform. Never use user Cargo.
@@ -461,7 +417,7 @@ def check(dist: Path) -> None:
             f"cargo-edit-upgrade {cargo_pins['cargo-edit']}"
         )
         assert cargo_pins["git-cliff"] in run([cli, "toolchain", "run", "--", "git-cliff", "--version"], cwd=consumer, env=active)
-        check_clippy_sarif(consumer, cli, active)
+        check_clippy_sarif(consumer, cli, active, diagnostics)
         assert _installed_paths(tool_statuses()).keys() == selected.keys(), "upgrade changed the checked tool inventory"
         for name in (".python-version", "rust-toolchain.toml", "uv.lock"):
             assert (consumer / name).read_bytes() == declarations[name]

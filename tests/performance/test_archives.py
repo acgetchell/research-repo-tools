@@ -13,7 +13,7 @@ from research_repo_tools._archive_paths import _member_path
 from research_repo_tools._http import HTTPSRedirect
 from research_repo_tools.archives import ArchiveLimits, download_asset, extract_archive
 from research_repo_tools.evidence import sha256
-from tests.fixtures.archives import zip_asset
+from tests.fixtures.archives import zip_bytes
 
 
 def tar_asset(path: Path, entries: list[tuple[str, bytes | str]]) -> None:
@@ -59,7 +59,7 @@ def test_archive_rejects_unsafe_paths_without_partial_destination(tmp_path: Path
     if kind == "tar":
         tar_asset(asset, [("valid/first", b"valid"), (name, b"unsafe")])
     else:
-        zip_asset(asset, [("valid/first", b"valid"), (name, b"unsafe")])
+        asset.write_bytes(zip_bytes([("valid/first", b"valid"), (name, b"unsafe")]))
     with pytest.raises(ValueError, match="path"):
         extract_archive(asset, tmp_path / "output")
     assert list(tmp_path.iterdir()) == [asset]

@@ -21,6 +21,7 @@ from typing import Any, Literal
 
 from research_repo_tools import _strict_json, files, toolchain, toolchain_config
 from research_repo_tools._diagnostics import workflow_diagnostic
+from research_repo_tools._python_probe import isolated_args
 from research_repo_tools._venv_config import environment_python
 from research_repo_tools.config import Config, notebook_output_policy
 from research_repo_tools.process import run_safe_command
@@ -224,13 +225,26 @@ def runtime(settings: Config) -> toolchain.Runtime:
     return result
 
 
+def _notebook_environment(managed: toolchain.Runtime) -> dict[str, str]:
+    """Keep the consumer's project selection independent of the tooling launcher."""
+    env = managed.project_environment()
+    for key in ("PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV", "UV_ACTIVE", "UV_FROZEN", "UV_NO_SYNC", "UV_NO_PROJECT", "UV_NO_MANAGED_PYTHON", "UV_PYTHON"):
+        env.pop(key, None)
+    return env
+
+
+def _kernel_install_args(environment: Path) -> list[str]:
+    """Run the installed ipykernel even when the project contains ipykernel.py."""
+    return isolated_args("-m", "ipykernel", "install", "--prefix", str(environment), "--name", KERNEL, "--display-name", "Research project (locked Python)")
+
+
 def sync(settings: Config) -> None:
     """Synchronize the locked notebook group and install its environment-local kernel."""
     managed = runtime(settings)
     environment = project_environment(settings.root)
     if managed.plan.rust is not None and not all(status.ok for status in managed.rust_statuses()):
         raise ValueError("managed Rust is incomplete; run setup before synchronizing notebook dependencies")
-    env = managed.project_environment()
+    env = _notebook_environment(managed)
     uv = managed.uv_status().path
     run_safe_command(
         uv,
@@ -243,7 +257,7 @@ def sync(settings: Config) -> None:
     python = environment_python(environment)
     run_safe_command(
         str(python),
-        ["-m", "ipykernel", "install", "--prefix", str(environment), "--name", KERNEL, "--display-name", "Research project (locked Python)"],
+        _kernel_install_args(environment),
         cwd=settings.root,
         env=env,
         timeout=60,

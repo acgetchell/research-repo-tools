@@ -10,7 +10,8 @@ from pathlib import Path
 
 import pytest
 
-from tests.fixtures import link_directory, load_script
+from tests.fixtures import FIXTURES, link_directory, load_script
+from tests.fixtures.process_command import COMMAND
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts/measure_python_workflows.py"
 
@@ -23,7 +24,7 @@ def harness():
 def test_failed_child_reports_both_streams_and_case_context(harness):
     with pytest.raises(RuntimeError) as caught:
         harness.execute(
-            [sys.executable, "-c", "import sys; print('worker output'); print('validator problem',file=sys.stderr); sys.exit(7)"],
+            [sys.executable, COMMAND, "streams", "worker output", "validator problem", "7"],
             env=dict(os.environ),
             label="validation source=fixture interpreter=prepared JIT=off",
         )
@@ -51,7 +52,7 @@ def test_python_child_streams_match_utf8_capture_under_legacy_encoding(harness, 
     source.mkdir()
     environment = {**os.environ, "PYTHONUTF8": "0", "PYTHONIOENCODING": "cp1252:backslashreplace"}
     before = dict(environment)
-    command = [sys.executable, "-c", "import sys; print(sys.argv[1]); print(sys.argv[1], file=sys.stderr)", str(source)]
+    command = [sys.executable, COMMAND, "streams", str(source), str(source), "0"]
     # Capture bytes before decoding: Windows subprocess text readers raise
     # decoding errors in background threads instead of the calling thread.
     legacy = subprocess.run(command, env=environment, check=True, capture_output=True, timeout=30)
@@ -188,9 +189,9 @@ def experiment(harness, tmp_path, monkeypatch):
             text = json.dumps(
                 {"seconds": 0.1, "resolve_calls": 1, "validator_invocations": 3, "selected_files": 1, "validator_executables": sorted(tools.values())}
             )
-        elif "tool_paths=" in command[-1]:
+        elif command[1:] == [str(SCRIPT), "--probe", "interpreter"]:
             text = json.dumps({"python": "3.15.0", "tools": {"ruff": "1.0.0", "ty": "1.0.0"}, "tool_paths": tools})
-        elif "print(research_repo_tools.__file__)" in command[-1]:
+        elif command[1:] == [str(SCRIPT), "--probe", "source"]:
             text = str(origin)
         else:
             text = "command output\n"
@@ -235,7 +236,7 @@ def test_jit_pair_requires_identical_native_tools(harness, experiment, monkeypat
 
     def probe(command, **kwargs):
         result = execute(command, **kwargs)
-        if "tool_paths=" in command[-1]:
+        if command[1:] == [str(SCRIPT), "--probe", "interpreter"]:
             enabled = kwargs["env"]["PYTHON_JIT"] == "1"
             info = json.loads(result.stdout)
             if enabled:
@@ -265,7 +266,7 @@ def test_source_probe_cannot_silently_use_installed_package(harness, experiment,
 
     def fallback(command, **kwargs):
         result = execute(command, **kwargs)
-        if "print(research_repo_tools.__file__)" in command[-1]:
+        if command[1:] == [str(SCRIPT), "--probe", "source"]:
             return subprocess.CompletedProcess(command, 0, str(SCRIPT), "")
         return result
 
@@ -296,17 +297,16 @@ def test_complete_experiment_records_bound_source_harness_and_tools(harness, exp
 
 def test_experiment_imports_measured_source_with_a_stale_bytecode_cache(harness, experiment, monkeypatch):
     source, origin, _, execute = experiment
-    origin.write_bytes(b"revision = 'old'\n")
+    # Plant an unchecked cache that fails on import. Only the real source can pass the probe.
     cache = origin.parent / "__pycache__" / f"__init__.{sys.implementation.cache_tag}.pyc"
-    py_compile.compile(str(origin), cfile=str(cache), invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH, doraise=True)
-    origin.write_bytes(b"revision = 'new'\n")
-    command = [sys.executable, "-c", "from research_repo_tools import revision; print(revision)"]
+    py_compile.compile(str(FIXTURES / "must_not_run.py"), cfile=str(cache), invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH, doraise=True)
 
-    def revision(env):
-        return subprocess.run(command, cwd=source.parent, env=env, check=True, capture_output=True, encoding="utf-8", timeout=30).stdout.strip()
+    def probe(env):
+        return subprocess.run([sys.executable, str(SCRIPT), "--probe", "source"], cwd=source.parent, env=env, capture_output=True, encoding="utf-8", timeout=30)
 
     baseline = {k: v for k, v in os.environ.items() if not k.upper().startswith("PYTHON")}
-    assert revision({**baseline, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": str(source)}) == "old"
+    stale = probe({**baseline, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": str(source)})
+    assert stale.returncode != 0 and "Unexpected execution" in stale.stderr
     observed = set()
 
     def observe(command, **kwargs):
@@ -314,7 +314,9 @@ def test_experiment_imports_measured_source_with_a_stale_bytecode_cache(harness,
         if env.get("PYTHONPATH") == str(source):
             kind = "worker" if "--worker" in command else "cli" if "-m" in command else "probe"
             if kind not in observed:
-                assert revision(env) == "new"
+                fresh = probe(env)
+                assert fresh.returncode == 0, fresh.stderr
+                assert Path(fresh.stdout.strip()).samefile(origin)
                 observed.add(kind)
         return execute(command, **kwargs)
 

@@ -4,6 +4,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -34,10 +35,15 @@ from research_repo_tools.release_discovery import PublishedRelease
 from research_repo_tools.release_pairs import ExplicitPair
 from research_repo_tools.toml_source import string_literal
 from tests.doubles import Recorder, attribute, expected_call, raises, returns, substitute, temporary_mapping
-from tests.fixtures import commit_fixture_tree, fixture_git, fixture_git_text
+from tests.fixtures import FIXTURES, commit_fixture_tree, fixture_git, fixture_git_text
 
 CURRENT = "b" * 40
 BASELINE = "a" * 40
+
+
+def isolated_preparation():
+    record = parse_preparation(Path(os.environ["PREPARATION"]).read_bytes())
+    assert (record.current_revision, record.baseline_revision) == (CURRENT, BASELINE)
 
 
 def fixture(root):
@@ -96,17 +102,12 @@ def add_correctness_fixture(root: Path) -> None:
     with (root / "release.toml").open("ab") as stream:
         stream.write(b'correctness="checks.toml"\n')
     (root / "tool-version").write_bytes(b"fixture 1\n")
-    (root / "check.py").write_bytes(
-        b"import os, sys\nfrom pathlib import Path\nstage = sys.argv[1]\n"
-        b"if stage == 'version':\n    print(Path('tool-version').read_text(encoding='utf-8').strip())\n    sys.exit(0)\n"
-        b"with Path('calls').open('ab') as out:\n    out.write(stage.encode() + b'\\n')\n"
-        b"sys.exit(stage == os.environ.get('FAIL_STAGE'))\n"
-    )
+    shutil.copyfile(FIXTURES / "release_checks.py", root / "check.py")
     cmd = string_literal(sys.executable)
     (root / "checks.toml").write_bytes(
         (
             'schema=1\n[release-tests]\nordinary=["unit"]\nslow=["stress"]\ninputs=["source.py","check.py"]\n'
-            f'environment=["RRT_TEST_FEATURE"]\nprobes=[[{cmd},"check.py","version"]]\n'
+            f'environment=["RRT_TEST_FEATURE"]\nprobes=[[{cmd},"check.py","tool-version"]]\n'
             + "".join(f'[[checks]]\nname="{name}"\ncommand=[{cmd}, "check.py", "{name}"]\n' for name in ("unit", "stress"))
         ).encode()
     )
@@ -343,7 +344,7 @@ class TestPreparation:
                     else:
                         path.unlink()
 
-    def test_prepare_measure_readme_and_retries_preserve_measurement_bytes(self, resources):
+    def test_prepare_measure_readme_and_retries_preserve_measurement_bytes(self, resources, isolated_pytest):
         self.models(resources)
         with tempfile.TemporaryDirectory(prefix="préparation ") as temporary:
             root = Path(temporary).resolve()
@@ -356,15 +357,7 @@ class TestPreparation:
                 record = prepare_performance(root, settings)
             assert record.identities == {"current": ("v1.1.0", CURRENT), "baseline": ("v1.0.0", BASELINE)}
             # Parsing in a separate interpreter proves the handoff needs no shell state.
-            script = "from pathlib import Path; from research_repo_tools.performance_release import parse_preparation; import sys; r=parse_preparation(Path(sys.argv[1]).read_bytes()); print(r.current_revision, r.baseline_revision)"
-            result = subprocess.run(
-                [sys.executable, "-I", "-X", "utf8", "-c", script, str(root / settings.preparation)],
-                timeout=60,
-                check=True,
-                capture_output=True,
-                encoding="utf-8",
-            )
-            assert result.stdout.strip() == f"{CURRENT} {BASELINE}"
+            isolated_pytest(isolated_preparation, env={"PREPARATION": str(root / settings.preparation)}, timeout=60)
             captures = []
 
             def capture():

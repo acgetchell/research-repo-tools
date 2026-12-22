@@ -17,6 +17,7 @@ from packaging.utils import canonicalize_name
 
 from research_repo_tools._dependency_observation import retain_guard
 from research_repo_tools._git_checkout import _in_checkout
+from research_repo_tools._python_extras import extra_keys
 from research_repo_tools.dependency_policy import POLICY_FILE, DependencyProject, InputSnapshot, configuration_paths, inside, project_manifests
 from research_repo_tools.dependency_progress import report
 from research_repo_tools.dependency_sources import (
@@ -133,6 +134,7 @@ def _requirements(document: dict[str, object]) -> Iterator[Requirement]:
     uv = uv_settings(document)
     groups = table(document.get("dependency-groups", {}), "dependency-groups")
     optional = table(project.get("optional-dependencies", {}), "optional-dependencies")
+    extra_keys(optional)
     arrays = [
         project.get("dependencies", []),
         *groups.values(),

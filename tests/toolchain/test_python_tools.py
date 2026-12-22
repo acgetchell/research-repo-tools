@@ -1,13 +1,16 @@
 """Release-owned tool pins, adoption, and ordinary update ownership."""
 
+import os
 import subprocess
 import tomllib
 from importlib.metadata import version
+from pathlib import Path
 
 import pytest
 
-from research_repo_tools import config, dependencies, python_tools
+from research_repo_tools import _python_probe, config, dependencies, python_tools
 from research_repo_tools import python_adoption as adoption
+from tests.fixtures import VENV_PYTHON
 from tests.toolchain.adoption_support import consumer as consumer
 from tests.toolchain.adoption_support import snapshot
 
@@ -98,7 +101,7 @@ def test_failure_preserves_prior_files_and_environment(tools_consumer, monkeypat
             and args[0] == "sync"
             and kwargs["cwd"] == root
             or phase == "tool-verification"
-            and any("research_repo_tools.python_tools" in arg for arg in args)
+            and args == _python_probe.command("python-tools")
             and kwargs["cwd"] == root
         )
         if selected:
@@ -167,9 +170,12 @@ def test_adoption_retains_explicit_settings_through_candidate_and_apply(tools_co
     plan = adoption.plan_python_adoption(settings)
     assert [tool.name for tool in plan.tools.binaries] == ["gitleaks"]
     adoption.apply_python_adoption(plan)
-    checks = [(args, cwd) for _, args, cwd, _ in calls if any("python_tools" in arg or "python-tools-check" == arg for arg in args)]
-    assert len(checks) == 2
-    assert checks[-1][1] == root
+    candidate, installed = [call for call in calls if call[1] == _python_probe.command("python-tools")]
+    assert candidate[2] != root and installed[2] == root
+    for command, _, cwd, env in (candidate, installed):
+        python = cwd / ".venv" / VENV_PYTHON
+        assert Path(command) == python
+        assert Path(env["PATH"].split(os.pathsep, 1)[0]) == python.parent
 
 
 def test_update_uses_explicit_configuration_for_the_development_python_range(tmp_path, monkeypatch):

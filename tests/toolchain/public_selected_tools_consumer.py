@@ -642,7 +642,7 @@ class TestCargoWorkflowShell:
             index.mkdir()
             (index / "config.json").write_bytes(b'{"dl":"https://fixture.invalid/dl","api":"https://fixture.invalid/api"}')
             manifest.write_bytes(b'[package]\nname="sample"\nversion="1.2.3"\nedition="2021"\n')
-            (crate / "src/lib.rs").write_bytes(b"pub fn sample() -> u32 { 42 }\n")
+            (crate / "src/lib.rs").write_bytes(b"// published crate\n")
             from tests.fixture_environment import cargo_environment, git_environment
             from tests.fixtures import commit_fixture_tree, fixture_git_text
 

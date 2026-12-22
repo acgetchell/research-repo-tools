@@ -8,6 +8,7 @@ import pytest
 
 from research_repo_tools import selection
 from research_repo_tools.process import run_command_live
+from tests.fixtures.process_command import COMMAND
 
 
 def test_selects_existing_unique_inputs_and_excludes_fixtures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -56,12 +57,12 @@ def test_batch_failure_stops_remaining_work(tmp_path: Path, monkeypatch: pytest.
 
 
 def test_live_runner_inherits_streams_and_propagates_failure(capfd: pytest.CaptureFixture[str]) -> None:
-    result = run_command_live(sys.executable, ["-c", "import sys; print('live'); print('error', file=sys.stderr)"])
+    result = run_command_live(sys.executable, [COMMAND, "streams", "live", "error", "0"])
     assert result.stdout is None and result.stderr is None
     output = capfd.readouterr()
     assert output.out.strip() == "live" and output.err.strip() == "error"
     with pytest.raises(subprocess.CalledProcessError) as caught:
-        run_command_live(sys.executable, ["-c", "raise SystemExit(13)"])
+        run_command_live(sys.executable, [COMMAND, "exit", "13"])
     assert caught.value.returncode == 13
 
 

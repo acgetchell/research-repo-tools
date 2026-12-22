@@ -52,7 +52,8 @@ from research_repo_tools.measurement import MeasurementConfig, measure_checkout
 from research_repo_tools.publication import plan_outputs
 from tests.doubles import Recorder, attribute, expected_call, raises, returns, scripted, substitute
 from tests.fixtures import link_directory
-from tests.fixtures.archives import zip_asset
+from tests.fixtures.archives import zip_bytes
+from tests.fixtures.process_command import COMMAND
 
 
 class TestPerformanceConsumer:
@@ -345,8 +346,7 @@ class TestPerformanceConsumer:
                         member.size = len(estimates)
                         archive.addfile(member, io.BytesIO(estimates))
                 else:
-                    with zipfile.ZipFile(asset, "w") as archive:
-                        archive.writestr(name, estimates)
+                    asset.write_bytes(zip_bytes([(name, estimates)]))
                 # The extraction transaction must also fit beside a long destination.
                 output = root / ("x" * 248 + extension)
                 extract_archive(asset, output, limits=ArchiveLimits(content_bytes=1024), expected_sha256=sha256(asset.read_bytes()))
@@ -382,7 +382,7 @@ class TestPerformanceConsumer:
                 estimates.write_bytes(b'{"median":{"point_estimate":42}}')
                 (root / "source.rs").write_bytes(b"source\r\n")
                 config = MeasurementConfig(
-                    (sys.executable, "-c", "from pathlib import Path; Path('launched').write_bytes(b'launched')"),
+                    (sys.executable, COMMAND, "touch", "launched"),
                     ("source.rs",),
                     ("source.rs",),
                     criterion_dir="criterion/linked/measurement",
@@ -417,7 +417,7 @@ class TestPerformanceConsumer:
         with tempfile.TemporaryDirectory() as temporary, attribute(zipfile, "_sanitize_filename", windows_name):
             root = Path(temporary)
             asset = root / "asset.zip"
-            zip_asset(asset, [("valid/first", b"valid"), ("folder\\escape", b"unsafe")])
+            asset.write_bytes(zip_bytes([("valid/first", b"valid"), ("folder\\escape", b"unsafe")]))
             with zipfile.ZipFile(asset) as archive:
                 member = archive.infolist()[1]
                 assert member.orig_filename == "folder\\escape"

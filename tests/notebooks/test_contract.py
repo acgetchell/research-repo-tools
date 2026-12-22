@@ -1,6 +1,8 @@
 """Small synthetic notebook regressions, including real fresh-kernel execution."""
 
+import contextlib
 import hashlib
+import io
 import json
 import os
 import subprocess
@@ -11,6 +13,7 @@ import nbformat
 import pytest
 
 from research_repo_tools import cli, config, files, notebooks, toolchain
+from tests.doubles import Recorder
 
 
 def write(path, source="value = 42\n", *, cell_id="calculate", metadata=None):
@@ -133,30 +136,30 @@ def test_clear_preserves_sources_ids_attachments_and_user_metadata(tmp_path):
 
 
 @pytest.mark.parametrize("encoding,display_name", [("utf-8", "分析.ipynb"), ("cp1252", r"\u5206\u6790.ipynb")])
-def test_clear_cli_reports_success_after_one_publication_with_restricted_stdout(tmp_path, encoding, display_name):
+def test_clear_cli_reports_success_after_one_publication_with_restricted_stdout(tmp_path, encoding, display_name, monkeypatch, capsys):
     path = write(tmp_path / "分析.ipynb")
     node = json.loads(path.read_bytes())
     node["cells"][0].update(source="label = '分析 café'\n", execution_count=1, outputs=[{"output_type": "stream", "name": "stdout", "text": "old output\n"}])
     path.write_text(json.dumps(node, ensure_ascii=False), encoding="utf-8", newline="\n")
     (tmp_path / "pyproject.toml").write_text("", encoding="utf-8", newline="\n")
-    trace = tmp_path / "publications.jsonl"
-    child = """
-import json
-import sys
-from pathlib import Path
-from research_repo_tools import cli, files
+    args = ["--root", str(tmp_path), "notebooks", "clear", str(path)]
+    original = path.read_bytes()
+    expected = f"OK cleared {path.parent}{os.sep}{display_name}{os.linesep}".encode(encoding)
+    publish = Recorder(files.replace_many)
+    monkeypatch.setattr(files, "replace_many", publish)
+    with io.BytesIO() as buffer, io.TextIOWrapper(buffer, encoding=encoding, errors="strict", newline=os.linesep) as stream, contextlib.redirect_stdout(stream):
+        assert cli.main(args) == 0
+        stream.flush()
+        assert stream.errors == "strict"
+        assert buffer.getvalue() == expected
+    assert capsys.readouterr().err == ""
+    (call,) = publish.calls
+    assert call.args == ({path: path.read_bytes()},)
 
-publish = files.replace_many
-def record(updates, **kwargs):
-    with Path(sys.argv[1]).open("a", encoding="utf-8", newline="\\n") as stream:
-        stream.write(json.dumps({str(path): payload.hex() for path, payload in updates.items()}) + "\\n")
-    publish(updates, **kwargs)
-
-files.replace_many = record
-raise SystemExit(cli.main(sys.argv[2:]))
-"""
+    # Exercise Python's real stream setup on the same input through the installed CLI.
+    path.write_bytes(original)
     result = subprocess.run(
-        [sys.executable, "-c", child, str(trace), "--root", str(tmp_path), "notebooks", "clear", str(path)],
+        [sys.executable, "-m", "research_repo_tools", *args],
         capture_output=True,
         env={**os.environ, "PYTHONIOENCODING": f"{encoding}:strict", "PYTHONUTF8": "0"},
         timeout=30,
@@ -164,10 +167,8 @@ raise SystemExit(cli.main(sys.argv[2:]))
     )
     assert result.returncode == 0, result.stderr
     assert result.stderr == b""
-    assert result.stdout == f"OK cleared {path.parent}{os.sep}{display_name}{os.linesep}".encode(encoding)
-    published = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
-    assert len(published) == 1 and set(published[0]) == {str(path)}
-    assert bytes.fromhex(published[0][str(path)]) == path.read_bytes()
+    assert result.stdout == expected
+    assert call.args == ({path: path.read_bytes()},)
     node["cells"][0].update(execution_count=None, outputs=[])
     assert json.loads(path.read_bytes()) == node
     assert b"\xe5\x88\x86\xe6\x9e\x90 caf\xc3\xa9" in path.read_bytes()
@@ -286,10 +287,18 @@ def test_sync_uses_locked_groups_and_project_only_kernel(consumer, monkeypatch):
     calls = []
     for name in ("UV_PROJECT", "UV_WORKING_DIR", "UV_WORKING_DIRECTORY", "UV_ENV_FILE"):
         monkeypatch.setenv(name, "/unrelated-project")
+    monkeypatch.setenv("VIRTUAL_ENV", str(consumer.root / "isolated launcher"))
+    monkeypatch.setenv("UV_ACTIVE", "1")
+    before = dict(os.environ)
     monkeypatch.setattr(notebooks, "run_safe_command", lambda command, args, **kwargs: calls.append((command, args, kwargs)))
     notebooks.sync(consumer)
+    assert dict(os.environ) == before
     assert calls[0][1] == ["sync", "--locked", "--managed-python", "--group", "dev", "--group", "notebook"]
     assert calls[1][1] == [
+        "-I",
+        "-B",
+        "-X",
+        "utf8",
         "-m",
         "ipykernel",
         "install",
@@ -300,9 +309,10 @@ def test_sync_uses_locked_groups_and_project_only_kernel(consumer, monkeypatch):
         "--display-name",
         "Research project (locked Python)",
     ]
-    assert calls[1][2]["cwd"] == consumer.root
-    assert not {"UV_PROJECT", "UV_WORKING_DIR", "UV_WORKING_DIRECTORY", "UV_ENV_FILE"}.intersection(calls[0][2]["env"])
-    assert calls[0][2]["env"]["UV_PROJECT_ENVIRONMENT"] == sys.prefix
+    for _, _, options in calls:
+        assert options["cwd"] == consumer.root
+        assert not {"UV_PROJECT", "UV_WORKING_DIR", "UV_WORKING_DIRECTORY", "UV_ENV_FILE", "VIRTUAL_ENV", "UV_ACTIVE"}.intersection(options["env"])
+        assert options["env"]["UV_PROJECT_ENVIRONMENT"] == sys.prefix
 
 
 def test_failed_sync_never_installs_kernel(consumer, monkeypatch):
@@ -316,6 +326,21 @@ def test_failed_sync_never_installs_kernel(consumer, monkeypatch):
     with pytest.raises(subprocess.CalledProcessError):
         notebooks.sync(consumer)
     assert len(calls) == 1
+
+
+def test_failed_kernel_install_reports_the_selected_interpreter(consumer, monkeypatch, capsys):
+    selected = consumer.root / "notebook-env"
+    monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", str(selected))
+    python = selected / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+
+    def install(command, args, **kwargs):
+        if "ipykernel" in args:
+            raise subprocess.CalledProcessError(17, [command, *args])
+
+    monkeypatch.setattr(notebooks, "run_safe_command", install)
+    assert cli.main(["--root", str(consumer.root), "notebooks", "sync"]) == 1
+    diagnostic = capsys.readouterr().err
+    assert "exit status 17" in diagnostic and f"{python} -I -B -X utf8 -m ipykernel install --prefix {selected}" in diagnostic
 
 
 def test_missing_optional_dependency_has_cli_guidance(consumer, monkeypatch, capsys):

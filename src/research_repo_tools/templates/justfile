@@ -124,7 +124,7 @@ notebook-reset *args:
 
 # Synchronize the locked notebook environment and register its project kernel.
 notebook-sync:
-    uv run --locked --managed-python --only-group tooling research-repo-tools notebooks sync
+    uv run --isolated --locked --managed-python --only-group tooling research-repo-tools notebooks sync
 
 # Read explicit TeX dates, check PDF structure, or normalize a declared PDF.
 papers +args:

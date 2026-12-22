@@ -3,5 +3,5 @@ jsonschema==4.26.0
 # Patched MCP.
 mcp==1.30.0
 tomli==2.5.0
-# Semgrep pins an older wcmatch range affected by CVE-2026-132276.
-wcmatch==11.2
+# Semgrep's older wcmatch range predates the fixes for CVE-2026-132276 and CVE-2026-141598.
+wcmatch==13.0.2

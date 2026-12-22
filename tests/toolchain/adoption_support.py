@@ -8,10 +8,18 @@ from pathlib import Path
 
 import pytest
 
+from research_repo_tools import _python_probe, python_baseline, toolchain
 from research_repo_tools import python_adoption as adoption
-from research_repo_tools import python_baseline, toolchain
 from research_repo_tools.process import run_safe_command
 from tests.fixtures import snapshot as snapshot
+
+
+def kernel_probe(project: Path) -> list[str]:
+    return _python_probe.command("kernel", str(project / ".venv/share/jupyter/kernels"), "research-repo-tools")
+
+
+def installs_kernel(args: list[str]) -> bool:
+    return args[:7] == ["-I", "-B", "-X", "utf8", "-m", "ipykernel", "install"]
 
 
 @pytest.fixture
@@ -59,11 +67,11 @@ python-version = "3.13"
             environment = cwd / ".venv"
             environment.mkdir(exist_ok=True)
             (environment / "pyvenv.cfg").write_bytes(b"new managed interpreter\n")
-        elif args[:2] == ["-m", "ipykernel"]:
+        elif installs_kernel(args):
             path = cwd / ".venv/share/jupyter/kernels/research-repo-tools/kernel.json"
             path.parent.mkdir(parents=True)
             path.write_bytes(json.dumps({"argv": [str(command), "-m", "ipykernel_launcher", "-f", "{connection_file}"]}).encode())
-        elif "-c" in args and args[-1] == "research-repo-tools":
+        elif args == kernel_probe(cwd):
             # The fixture models uv sync, so borrow the real notebook environment for Jupyter's lookup.
             assert Path(command).parent.parent == cwd / ".venv"
             return run_safe_command(os.environ.get("RRT_TEST_NOTEBOOK_PYTHON", sys.executable), args, cwd=cwd, env=env, **kwargs)

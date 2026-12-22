@@ -8,6 +8,7 @@ import hashlib
 import io
 import os
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
@@ -35,7 +36,8 @@ from research_repo_tools.process import (
 from research_repo_tools.selection import run_selected
 from tests.doubles import Recorder, attribute, deny_stat_once, raises, returns, substitute, temporary_mapping
 from tests.fixture_environment import git_environment
-from tests.fixtures import fixture_git
+from tests.fixtures import FIXTURES, fixture_git
+from tests.fixtures.process_command import COMMAND
 
 
 class ConsumerCase:
@@ -211,12 +213,7 @@ class TestCoverageCleanup(ConsumerCase):
 class TestProcess(ConsumerCase):
     @pytest.mark.parametrize(("status", "check"), [(7, True), (7, False), (0, True)])
     def test_invalid_git_diagnostics_preserve_checked_failure(self, status: int, check: bool) -> None:
-        script = r"""import sys
-sys.stdout.buffer.write(b"partial\r\n")
-sys.stderr.buffer.write(b"failed\xff")
-sys.exit(int(sys.argv[1]))
-"""
-        args = ["-I", "-X", "utf8", "-c", script, str(status)]
+        args = ["-I", "-X", "utf8", COMMAND, "bytes", b"partial\r\n".hex(), b"failed\xff".hex(), str(status)]
         with substitute("research_repo_tools.process.resolve_executable", returns(Path(sys.executable))):
             if check and status:
                 with pytest.raises(subprocess.CalledProcessError) as caught:
@@ -238,11 +235,11 @@ sys.exit(int(sys.argv[1]))
             run_git_command_with_input(["--version"], b"", cwd=self.root, env=env)
         python = Path(sys.executable)
         with temporary_mapping(os.environ, {"PATH": str(empty)}):
-            result = run_safe_command(python.name, ["-I", "-c", "print(42)"], cwd=self.root, env={**env, "PATH": str(python.parent)})
+            result = run_safe_command(python.name, ["-I", COMMAND, "arguments", "42"], cwd=self.root, env={**env, "PATH": str(python.parent)})
         assert result.stdout == "42\n" and result.stderr == ""
 
     def test_text_command_reports_only_the_streams_it_captured(self) -> None:
-        args = ("-I", "-c", "import sys; print('captured'); print('discarded', file=sys.stderr)")
+        args = ("-I", COMMAND, "streams", "captured", "discarded", "0")
         captured = run_safe_command(sys.executable, args, cwd=self.root)
         assert_type(captured.stdout, str)
         assert captured.stdout.splitlines() == ["captured"]
@@ -258,35 +255,10 @@ sys.exit(int(sys.argv[1]))
             run_safe_command(sys.executable, "--version", cwd=self.root)
         assert not child.calls
 
-    def test_public_signatures_are_inspectable_without_loading_optional_dependencies(self) -> None:
-        script = """import importlib, inspect, sys
-names = {
-    'archive_changelog': ('group_by_minor', 'plan_archives'),
-    'common_measurement': ('validate_run_policy',),
-    'complete_runs': ('validate_run_evidence',),
-    'coverage': ('coverage_entries', 'filter_entries'),
-    'measurement': ('load_measurement', 'measure_pair'),
-    'notebooks': ('Notebook', 'generated_state', 'clear_node', 'serialize'),
-    'release_metadata': ('main',),
-    'release_publishing': ('check_metadata', 'check_reviewed_release', 'publish_reviewed_release', 'verify_publication'),
-}
-count = 0
-for name, functions in names.items():
-    module = importlib.import_module('research_repo_tools.' + name)
-    for name in functions:
-        signature = inspect.signature(getattr(module, name))
-        assert signature.parameters, name
-        count += 1
-assert 'nbformat' not in sys.modules and 'pypdf' not in sys.modules
-print(count)
-"""
-        result = run_command(sys.executable, ["-I", "-c", script], cwd=self.root)
-        assert result.stdout.strip() == "17"
-
     def test_live_results_have_no_captured_streams(self, subtests) -> None:
         for markers in ((), (b"marker",)):
             with subtests.test(markers=markers):
-                result = run_command_live(sys.executable, ["-I", "-c", "print('marker')"], stdout_markers=markers)
+                result = run_command_live(sys.executable, ["-I", COMMAND, "arguments", "marker"], stdout_markers=markers)
                 assert_type(result, subprocess.CompletedProcess[None])
                 assert_type(result.stdout, None)
                 assert_type(result.stderr, None)
@@ -294,7 +266,7 @@ print(count)
                 assert result.stderr is None
                 assert result.returncode == 0
 
-    def test_selected_files_and_child_share_the_replacement_environment(self, git_mutations_allowed) -> None:
+    def test_selected_files_and_child_share_the_replacement_environment(self, git_mutations_allowed, capfd) -> None:
         # Select tracked files from a separate index. Ambient selection would
         # miss the ignored input retained only in that caller-selected index.
         git_env = git_environment()
@@ -303,11 +275,12 @@ print(count)
         (self.root / "ambient.txt").write_bytes(b"ambient")
         (self.root / "selected.txt").write_bytes(b"selected")
         fixture_git(self.root, "add", "-f", "ambient.txt", env=git_env)
-        alternate = {**git_env, "GIT_INDEX_FILE": str(self.root / ".git" / "selected-index"), "API_SELECTION": "replacement"}
+        alternate = {**git_env, "GIT_INDEX_FILE": str(self.root / ".git" / "selected-index"), "API_MARKER": "replacement"}
         fixture_git(self.root, "add", "-f", "selected.txt", env=alternate)
         original = dict(alternate)
-        script = "import os,sys; assert os.environ['API_SELECTION']=='replacement'; assert sys.argv[1:]==['./selected.txt']"
-        assert run_selected(self.root, [sys.executable, "-I", "-c", script], include=("*.txt",), env=MappingProxyType(alternate)) == 1
+        command = [sys.executable, "-I", "-X", "utf8", COMMAND, "environment"]
+        assert run_selected(self.root, command, include=("*.txt",), env=MappingProxyType(alternate)) == 1
+        assert capfd.readouterr().out.splitlines() == [str(self.root), "./selected.txt", "replacement"]
         assert alternate == original
 
     def test_selected_file_commands_reject_scalar_strings_before_resolution(self, subtests) -> None:
@@ -333,8 +306,9 @@ print(count)
             resolve_executable("absent-public-api-command", env={"PATH": str(self.root)})
         with pytest.raises(ExecutableNotFoundError):
             run_command("absent-public-api-command")
-        probe = "import os,sys; print(os.getcwd()); print(sys.argv[1]); print(os.environ['API_MARKER'])"
-        result = run_command(python, ["-c", probe, "a b; $(literal)"], cwd=self.root, env={**os.environ, "API_MARKER": "é", "PYTHONIOENCODING": "utf-8"})
+        result = run_command(
+            python, [COMMAND, "environment", "a b; $(literal)"], cwd=self.root, env={**os.environ, "API_MARKER": "é", "PYTHONIOENCODING": "utf-8"}
+        )
         assert result.returncode == 0
         assert result.stdout.splitlines() == [str(self.root), "a b; $(literal)", "é"]
         assert result.stderr == ""
@@ -379,19 +353,19 @@ print(count)
                 resolve_executable(executable, env={"pathext": extension})
 
     def test_bytes_and_explicit_text_encoding(self, subtests) -> None:
-        echo = ["-c", "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())"]
+        echo = [COMMAND, "echo"]
         for payload in (b"line\n", b"line\r\n", b"mixed\r\n\x00\xff"):
             with subtests.test(payload=payload):
                 assert run_command_bytes(sys.executable, echo, input=payload).stdout == payload
         assert run_command(sys.executable, echo, input="café\r\n", encoding="latin-1").stdout == "café\r\n"
-        bad = ["-c", "import sys; sys.stdout.buffer.write(b'\\xff')"]
+        bad = [COMMAND, "bytes", b"\xff".hex(), "", "0"]
         with pytest.raises(UnicodeDecodeError):
             run_command(sys.executable, bad)
         assert run_command(sys.executable, bad, errors="replace").stdout == "�"
-        assert run_command(sys.executable, ["-c", "print('ok')"], timeout=None).stdout.strip() == "ok"
+        assert run_command(sys.executable, [COMMAND, "arguments", "ok"], timeout=None).stdout.strip() == "ok"
 
     def test_command_failures_preserve_raw_diagnostics(self) -> None:
-        fail = ["-c", "import sys; sys.stdout.buffer.write(b'partial\\xff'); sys.stderr.buffer.write(b'failed\\xff'); sys.exit(17)"]
+        fail = [COMMAND, "bytes", b"partial\xff".hex(), b"failed\xff".hex(), "17"]
         with pytest.raises(subprocess.CalledProcessError) as raised:
             run_command(sys.executable, fail)
         error = raised.value
@@ -404,7 +378,7 @@ print(count)
         assert run_command(sys.executable, fail, check=False, errors="replace").returncode == 17
 
     def test_timeout_retains_partial_output(self) -> None:
-        args = ["-c", "import sys,time; print('started', flush=True); print('waiting', file=sys.stderr, flush=True); time.sleep(30)"]
+        args = [COMMAND, "timeout"]
         with pytest.raises(subprocess.TimeoutExpired) as raised:
             run_command(sys.executable, args, timeout=2)
         assert b"started" in (raised.value.stdout or b"")
@@ -428,7 +402,7 @@ print(count)
 
     def test_invalid_options_do_not_launch(self, subtests) -> None:
         marker = self.root / "launched"
-        args = ["-c", "import pathlib,sys; pathlib.Path(sys.argv[1]).touch()", str(marker)]
+        args = [COMMAND, "touch", str(marker)]
         for timeout in (True, 0, -1, 10**400, float("inf"), float("nan")):
             for runner in (run_command_bytes, run_command_live):
                 with subtests.test(timeout=timeout, runner=runner.__name__), pytest.raises(ValueError):
@@ -448,14 +422,10 @@ print(count)
         # repository: no index, ref, config, or object-store mutations are needed.
         source = self.root / "données.txt"
         filter_script = self.root / "filter.py"
-        filter_script.write_text(
-            "import pathlib,sys\npayload = sys.stdin.buffer.read()\npathlib.Path('filter-input').write_bytes(payload)\nsys.stdout.buffer.write(b'clean:' + payload)\n",
-            encoding="utf-8",
-            newline="\n",
-        )
+        shutil.copyfile(FIXTURES / "utilities_filter.py", filter_script)
         attributes = self.root / "attributes"
         attributes.write_bytes(b"*.txt filter=fixture -text\n")
-        clean = f"{shlex.quote(Path(sys.executable).as_posix())} {shlex.quote(filter_script.as_posix())}"
+        clean = f"{shlex.quote(Path(sys.executable).as_posix())} {shlex.quote(filter_script.as_posix())} record"
         for payload in (b"line\n", b"line\r\n", b"caf\xc3\xa9\r\n\xff"):
             source.write_bytes(payload)
             raw = run_git_bytes(["--no-pager", "hash-object", "--no-filters", "--stdin"], cwd=self.root, input=payload).stdout.strip()

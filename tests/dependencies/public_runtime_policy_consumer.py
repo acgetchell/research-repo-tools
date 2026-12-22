@@ -9,7 +9,6 @@ import platform
 import sys
 import sysconfig
 import tempfile
-import zipfile
 from email.parser import Parser
 from importlib.machinery import EXTENSION_SUFFIXES
 from pathlib import Path
@@ -24,6 +23,7 @@ from research_repo_tools.runtime_policy import RuntimePolicy, parse_runtime_poli
 from research_repo_tools.runtime_policy_build import install_runtime, record_runtime_policy, resolve_runtime
 from tests.doubles import Recorder, attribute, expected_call, raises, returns, temporary_mapping
 from tests.fixtures import directory_alias, snapshot
+from tests.fixtures.archives import INERT_MODULE, write_site_packages, zip_bytes
 
 
 class Registry:
@@ -65,7 +65,7 @@ class TestRuntimePolicy:
     def install(self, name: str, version: str, *, requires: str | None = None, tag: str = "py3-none-any") -> None:
         info = f"{name}-{version}.dist-info"
         contents = {
-            f"{name}.py": b'raise RuntimeError("fixture packages must never be imported")\r\n',
+            f"{name}.py": INERT_MODULE,
             f"{info}/METADATA": (
                 f"Metadata-Version: 2.4\nName: {name}\nVersion: {version}\n" + (f"Requires-Dist: {requires}\n" if requires not in (None, "") else "")
             ).encode(),
@@ -73,14 +73,8 @@ class TestRuntimePolicy:
         }
         record = f"{info}/RECORD"
         contents[record] = "".join(f"{path},,\n" for path in (*contents, record)).encode()
-        stream = io.BytesIO()
-        with zipfile.ZipFile(stream, "w") as archive:
-            for path, payload in contents.items():
-                archive.writestr(path, payload)
-                target = self.site / path
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(payload)
-        payload = stream.getvalue()
+        write_site_packages(self.site, contents)
+        payload = zip_bytes(contents.items())
         filename = f"{name}-{version}-{tag}.whl"
         url = f"https://files.pythonhosted.org/packages/fixture/{filename}"
         self.provider.responses[url] = payload

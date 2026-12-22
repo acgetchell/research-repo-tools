@@ -9,6 +9,7 @@ from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 from packaging.version import Version
 
+from research_repo_tools._python_extras import extra_keys, extras_suffix, requested_extras
 from research_repo_tools.config import _table
 from research_repo_tools.python_baseline import PACKAGE, package_groups
 from research_repo_tools.python_resolution import constraint_requirements
@@ -62,8 +63,9 @@ def _external_constraints(document: dict[str, Any]) -> None:
     project = _table(document.get("project", {}), "project")
     uv = uv_settings(document)
     constraints = list(_requirements(project.get("dependencies", []), "project.dependencies"))
-    for name, entries in _table(project.get("optional-dependencies", {}), "project.optional-dependencies").items():
-        constraints.extend(_requirements(entries, f"project.optional-dependencies.{name}"))
+    optional = _table(project.get("optional-dependencies", {}), "project.optional-dependencies")
+    for name in extra_keys(optional).values():
+        constraints.extend(_requirements(optional[name], f"project.optional-dependencies.{name}"))
     for name in ("constraint-dependencies", "override-dependencies", "build-constraint-dependencies"):
         constraints.extend(Requirement(raw) for raw in constraint_requirements(uv, name))
     for item in constraints:
@@ -94,8 +96,7 @@ def adopt_manifest(text: str) -> str:
             item = Requirement(raw)
             name = canonicalize_name(item.name)
             if name == PACKAGE:
-                extras = ",".join(sorted(item.extras | {EXTRA}))
-                replacements[raw] = f"{item.name}[{extras}]=={version(PACKAGE)}"
+                replacements[raw] = f"{item.name}{extras_suffix(item, include=EXTRA)}=={version(PACKAGE)}"
             elif name in TOOLS:
                 specs = list(item.specifier)
                 stale_pin = len(specs) == 1 and specs[0].operator == "==" and "*" not in specs[0].version
@@ -114,7 +115,7 @@ def check_declarations(document: dict[str, Any]) -> None:
     groups = _groups(document)
     for entries in package_groups(document).values():
         for item in entries:
-            if EXTRA not in item.extras or str(item.specifier) != f"=={version(PACKAGE)}":
+            if EXTRA not in requested_extras(item) or str(item.specifier) != f"=={version(PACKAGE)}":
                 raise ValueError(f"package groups must request {PACKAGE}[{EXTRA}]=={version(PACKAGE)} (retaining other extras)")
     for group, entries in groups.items():
         for raw in entries:

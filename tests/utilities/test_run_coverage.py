@@ -1,7 +1,8 @@
 """Exercise the maintainer's coverage merge with real workers and child data."""
 
-import json
 import os
+import runpy
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -9,40 +10,95 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
-from coverage import CoverageData
+from coverage import Coverage, CoverageData
 
 from research_repo_tools import files
-from tests.fixtures import load_script
+from tests.fixtures import FIXTURES, load_script
 
 RUNNER = Path(__file__).resolve().parents[2] / "scripts/run_coverage.py"
 
 
-def test_project_coverage_measures_owned_roots_without_generated_cache_inventory(tmp_path):
-    policy = tomllib.loads((RUNNER.parent.parent / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["coverage"]["run"]
-    names = ("src/research_repo_tools/owned.py", "scripts/owned.py", "target/review-uv-cache/unrelated.py")
-    for name in names:
-        path = tmp_path / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(b"answer = 42\n")
-    child = (
-        "import json,runpy,sys; from pathlib import Path; from coverage import Coverage; "
-        "policy=json.loads(sys.argv[1]); cov=Coverage(config_file=False, source=policy['source'], omit=policy['omit']); "
-        "cov.start(); [runpy.run_path(name) for name in json.loads(sys.argv[2])]; cov.stop(); "
-        "print(json.dumps(sorted(Path(name).relative_to(Path.cwd()).as_posix() for name in cov.get_data().measured_files())))"
-    )
-    environment = {key: value for key, value in os.environ.items() if not key.upper().startswith("COVERAGE_")}
-    result = subprocess.run(
-        [sys.executable, "-I", "-X", "utf8", "-c", child, json.dumps(policy), json.dumps(names)],
-        cwd=tmp_path,
-        env=environment,
-        capture_output=True,
-        encoding="utf-8",
-        timeout=30,
-        check=False,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert result.stderr == ""
-    assert json.loads(result.stdout) == ["scripts/owned.py", "src/research_repo_tools/owned.py"]
+def test_coverage_controller_in_isolation(isolated_pytest, monkeypatch):
+    # Starting Coverage in this worker would disable its own automatic coverage.
+    for key in tuple(os.environ):
+        if key.upper().startswith("COVERAGE_"):
+            monkeypatch.delenv(key)
+    isolated_pytest(TestController, expected=5)
+
+
+def isolated_child():
+    """Run the application from a worker, leaving a shard and a selectable test status."""
+    Path(os.environ["COVERAGE_FILE"] + ".interrupted").touch()
+    subprocess.run([sys.executable, "application.py"], check=True)
+    if os.environ["RRT_TEST_WORKER_STATUS"] == "1":
+        assert False
+
+
+class TestController:
+    def isolated_project_coverage_measures_owned_roots_without_generated_cache_inventory(self, tmp_path, monkeypatch, capsys):
+        monkeypatch.chdir(tmp_path)
+        policy = tomllib.loads((RUNNER.parents[1] / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["coverage"]["run"]
+        names = ("src/research_repo_tools/owned.py", "scripts/owned.py", "target/review-uv-cache/unrelated.py")
+        for name in names:
+            path = tmp_path / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(FIXTURES / "consumer_application.py", path)
+        coverage = Coverage(config_file=False, source=policy["source"], omit=policy["omit"])
+        with coverage.collect():
+            for name in names:
+                runpy.run_path(name)
+        assert sorted(Path(name).relative_to(tmp_path).as_posix() for name in coverage.get_data().measured_files()) == [
+            "scripts/owned.py",
+            "src/research_repo_tools/owned.py",
+        ]
+        assert capsys.readouterr() == ("", "")
+
+    @pytest.mark.parametrize("damage", [b"not a coverage database\n", b"SQLite format 3\0" + b"\0" * 100])
+    @pytest.mark.parametrize("block_rename", [False, True], ids=["native", "sharing-violation-model"])
+    def isolated_corrupt_shard_preserves_prior_report_and_all_raw_measurements(self, tmp_path, damage, block_rename, monkeypatch, capsys):
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "pyproject.toml").write_bytes(b'[tool.coverage.run]\nsource=["."]\n')
+        source = tmp_path / "application.py"
+        shutil.copyfile(FIXTURES / "consumer_application.py", source)
+        report = tmp_path / "coverage" / "cobertura.xml"
+        report.parent.mkdir()
+        database = tmp_path / ".coverage"
+        before = {database: b"previous database", report: b"previous report"}
+        for path, payload in before.items():
+            path.write_bytes(payload)
+        valid = tmp_path / "complete.sqlite"
+        data = CoverageData(str(valid))
+        data.add_lines({str(source): {1}})
+        data.write()
+        raw = {".coverage.a-complete": valid.read_bytes(), ".coverage.z-broken": damage}
+        rename = os.rename
+
+        def rename_without_open_shards(source, destination, *args, **kwargs):
+            if (Path(source) / ".coverage.z-broken").is_file():
+                raise PermissionError("injected Windows sharing violation")
+            return rename(source, destination, *args, **kwargs)
+
+        def completed_tests(args, *, env, **kwargs):
+            for name, content in raw.items():
+                (Path(env["COVERAGE_FILE"]).parent / name).write_bytes(content)
+            return subprocess.CompletedProcess(args, 0)
+
+        if block_rename:
+            monkeypatch.setattr(os, "rename", rename_without_open_shards)
+        monkeypatch.setattr(subprocess, "run", completed_tests)
+        runner = runpy.run_path(str(RUNNER))
+        with pytest.raises(RuntimeError, match="Incomplete coverage.*previous report preserved") as error:
+            runner["main"]([])
+        assert capsys.readouterr().out == ""
+        assert {path: path.read_bytes() for path in before} == before
+        (retained,) = report.parent.glob("failed-*")
+        assert str(retained) in str(error.value)
+        assert {name: (retained / name).read_bytes() for name in raw} == raw
+        assert {path.name for path in retained.iterdir()} <= {*raw, ".coverage"}
+        complete = CoverageData(str(retained / ".coverage.a-complete"), read_only=True)
+        complete.read()
+        assert complete.lines(str(source)) == [1]
+        assert not list(report.parent.glob(".run-*"))
 
 
 @pytest.mark.parametrize("failure", ["render", "publish"])
@@ -56,7 +112,7 @@ def test_failed_coverage_publication_preserves_previous_pair(tmp_path, monkeypat
     for path, payload in before.items():
         path.write_bytes(payload)
 
-    class Coverage:
+    class FakeCoverage:
         def __init__(self, *, data_file):
             self.data = Path(data_file)
 
@@ -81,7 +137,7 @@ def test_failed_coverage_publication_preserves_previous_pair(tmp_path, monkeypat
             raise OSError("injected publish failure")
         return replace(source, destination)
 
-    monkeypatch.setattr(harness, "Coverage", Coverage)
+    monkeypatch.setattr(harness, "Coverage", FakeCoverage)
     monkeypatch.setattr(harness.subprocess, "run", lambda *args, **kwargs: subprocess.CompletedProcess(args[0], 0))
     if failure == "publish":
         monkeypatch.setattr(files.os, "replace", fail_report)
@@ -97,8 +153,6 @@ def test_failed_coverage_publication_preserves_previous_pair(tmp_path, monkeypat
 )
 def test_incomplete_coverage_preserves_worker_shards_and_prior_reports(tmp_path, monkeypatch, capsys, outcome, exit_code):
     """Preserve in-flight worker data and report why the child could not finish."""
-    import runpy
-
     runner = runpy.run_path(str(RUNNER))["main"]
     monkeypatch.chdir(tmp_path)
     report = tmp_path / "coverage/cobertura.xml"
@@ -127,18 +181,27 @@ def test_coverage_keeps_child_branch_data_and_reports_test_status(tmp_path, test
     (tmp_path / "pyproject.toml").write_bytes(
         b'[tool.coverage.run]\nsource=["."]\nomit=["test_*.py"]\nbranch=true\nrelative_files=true\npatch=["subprocess"]\n'
     )
-    (tmp_path / "application.py").write_bytes(b'def choice(value):\n    if value:\n        return "yes"\n    return "no"\nassert choice(True) == "yes"\n')
-    (tmp_path / "test_worker.py").write_bytes(
-        b"import os, subprocess, sys\nfrom pathlib import Path\n"
-        b"def test_child():\n"
-        b'    Path(os.environ["COVERAGE_FILE"] + ".interrupted").touch()\n'
-        b'    subprocess.run([sys.executable, "application.py"], check=True)\n' + (b"    assert False\n" if test_status else b"")
-    )
+    shutil.copyfile(FIXTURES / "consumer_application.py", tmp_path / "application.py")
     env = {key: value for key, value in os.environ.items() if not key.startswith(("COVERAGE_", "PYTEST_"))}
     env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+    env["RRT_TEST_WORKER_STATUS"] = str(test_status)
     # Nested workers must not rotate other pytest runs in the user's shared temp root.
     result = subprocess.run(
-        [sys.executable, str(RUNNER), "-p", "xdist.plugin", "-n", "2", "--dist", "worksteal", "--basetemp", str(tmp_path / "pytest-workers")],
+        [
+            sys.executable,
+            str(RUNNER),
+            "-p",
+            "xdist.plugin",
+            "-n",
+            "2",
+            "--dist",
+            "worksteal",
+            "--basetemp",
+            str(tmp_path / "pytest-workers"),
+            "-o",
+            "python_functions=isolated_*",
+            f"{__file__}::isolated_child",
+        ],
         cwd=tmp_path,
         env=env,
         capture_output=True,
@@ -157,76 +220,10 @@ def test_coverage_keeps_child_branch_data_and_reports_test_status(tmp_path, test
         assert f"Pytest failed with exit status {test_status}" in result.stderr
         assert str(retained) in result.stderr
         diagnostics = ET.parse(retained / "pytest.xml")
-        failure = diagnostics.find(".//testcase[@name='test_child']/failure")
+        failure = diagnostics.find(".//testcase[@name='isolated_child']/failure")
         assert failure is not None and "assert False" in (failure.text or "")
         assert (retained / ".coverage").read_bytes() == (tmp_path / ".coverage").read_bytes()
         assert (retained / "cobertura.xml").read_bytes() == (tmp_path / "coverage/cobertura.xml").read_bytes()
         assert list(retained.glob(".coverage.*"))
     else:
         assert list((tmp_path / "coverage").iterdir()) == [tmp_path / "coverage" / "cobertura.xml"]
-
-
-@pytest.mark.parametrize("damage", [b"not a coverage database\n", b"SQLite format 3\0" + b"\0" * 100])
-@pytest.mark.parametrize("block_rename", [False, True], ids=["native", "sharing-violation-model"])
-def test_corrupt_shard_preserves_prior_report_and_all_raw_measurements(tmp_path, damage, block_rename):
-    (tmp_path / "pyproject.toml").write_bytes(b'[tool.coverage.run]\nsource=["."]\n')
-    source = tmp_path / "application.py"
-    source.write_bytes(b"answer = 42\n")
-    report = tmp_path / "coverage" / "cobertura.xml"
-    report.parent.mkdir()
-    database = tmp_path / ".coverage"
-    before = {database: b"previous database", report: b"previous report"}
-    for path, payload in before.items():
-        path.write_bytes(payload)
-    valid = tmp_path / "complete.sqlite"
-    data = CoverageData(str(valid))
-    data.add_lines({str(source): {1}})
-    data.write()
-    raw = {".coverage.a-complete": valid.read_bytes(), ".coverage.z-broken": damage}
-    # A real Coverage() controller disables automatic coverage in its process.
-    # Keep it out of the pytest worker so this fixture cannot discard that
-    # worker's measurements for unrelated tests.
-    child = """import os, runpy, subprocess, sys
-from pathlib import Path
-runner = runpy.run_path(sys.argv[1])
-if sys.argv[3] == "True":
-    rename = os.rename
-    def rename_without_open_shards(source, destination, *args, **kwargs):
-        if (Path(source) / ".coverage.z-broken").is_file():
-            raise PermissionError("injected Windows sharing violation")
-        return rename(source, destination, *args, **kwargs)
-    os.rename = rename_without_open_shards
-def completed_tests(args, *, env, **kwargs):
-    base = Path(env["COVERAGE_FILE"])
-    base.with_name(base.name + ".a-complete").write_bytes(Path("complete.sqlite").read_bytes())
-    base.with_name(base.name + ".z-broken").write_bytes(bytes.fromhex(sys.argv[2]))
-    return subprocess.CompletedProcess(args, 0)
-subprocess.run = completed_tests
-try:
-    runner["main"]([])
-except RuntimeError as error:
-    print(error, file=sys.stderr)
-    raise SystemExit(1)
-"""
-    environment = {key: value for key, value in os.environ.items() if not key.upper().startswith("COVERAGE_")}
-    result = subprocess.run(
-        [sys.executable, "-I", "-X", "utf8", "-c", child, str(RUNNER), damage.hex(), str(block_rename)],
-        cwd=tmp_path,
-        env=environment,
-        capture_output=True,
-        encoding="utf-8",
-        timeout=30,
-        check=False,
-    )
-    assert result.returncode == 1, result.stdout + result.stderr
-    assert result.stdout == ""
-    assert "Incomplete coverage" in result.stderr and "previous report preserved" in result.stderr, result.stderr
-    assert {path: path.read_bytes() for path in before} == before
-    (retained,) = report.parent.glob("failed-*")
-    assert str(retained) in result.stderr
-    assert {name: (retained / name).read_bytes() for name in raw} == raw
-    assert {path.name for path in retained.iterdir()} <= {*raw, ".coverage"}
-    complete = CoverageData(str(retained / ".coverage.a-complete"), read_only=True)
-    complete.read()
-    assert complete.lines(str(source)) == [1]
-    assert not list(report.parent.glob(".run-*"))

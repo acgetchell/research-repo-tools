@@ -6,6 +6,7 @@ import http.client
 import io
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -41,7 +42,8 @@ from research_repo_tools import (
 from research_repo_tools._dependency_observation import DependencyOperation
 from research_repo_tools.dependency_provenance import check_development_dependency, check_release_dependencies
 from tests.doubles import Recorder, attribute, expected_call, raises, returns, scripted, substitute, temporary_mapping
-from tests.fixtures import http_response, snapshot
+from tests.fixtures import FIXTURES, http_response, probe_venv, snapshot
+from tests.fixtures.archives import write_site_packages, zip_bytes
 
 PACKAGE = "research-repo-tools"
 VERSION = "0.2.6"
@@ -58,6 +60,13 @@ class Response(io.BytesIO):
     url = FILE_URL + WHEEL
 
 
+def install_startup_hook(site: Path) -> Path:
+    hook = site / "must_not_run.py"
+    shutil.copyfile(FIXTURES / hook.name, hook)
+    (site / "consumer.pth").write_bytes(b"import must_not_run\n")
+    return hook.with_suffix(".executed")
+
+
 class TestDependencyProvenance:
     @pytest.fixture(autouse=True)
     def prepare_dependency_provenance(self, resources):
@@ -66,7 +75,6 @@ class TestDependencyProvenance:
         resources.callback(temporary.cleanup)
         self.root = Path(temporary.name)
         self.installed = self.root / "installed"
-        self.installed.mkdir()
         self.contents = {
             "research_repo_tools/__init__.py": b'__version__ = "0.2.6"\r\n# caf\xc3\xa9\n',
             "research_repo_tools/dependency_provenance.py": b"# synthetic installed checker location\n",
@@ -74,15 +82,8 @@ class TestDependencyProvenance:
             f"{DIST}/WHEEL": b"Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
         }
         self.contents[f"{DIST}/RECORD"] = "".join(f"{name},,\n" for name in (*self.contents, f"{DIST}/RECORD")).encode()
-        for name, data in self.contents.items():
-            path = self.installed / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(data)
-        stream = io.BytesIO()
-        with zipfile.ZipFile(stream, "w") as archive:
-            for name, data in self.contents.items():
-                archive.writestr(name, data)
-        self.wheel = stream.getvalue()
+        write_site_packages(self.installed, self.contents)
+        self.wheel = zip_bytes(self.contents.items())
         self.digest = hashlib.sha256(self.wheel).hexdigest()
         self.manifest = (
             '[project]\nname="consumer"\nversion="1.0.0"\nrequires-python=">=3.15"\n'
@@ -228,9 +229,7 @@ class TestDependencyProvenance:
         self.contents[f"{DIST}/WHEEL"] = wheel.read_bytes().replace(b"py3-none-any", foreign.encode())
         wheel.write_bytes(self.contents[f"{DIST}/WHEEL"])
         path = self.root / filename
-        with zipfile.ZipFile(path, "w") as archive:
-            for name, data in self.contents.items():
-                archive.writestr(name, data)
+        path.write_bytes(zip_bytes(self.contents.items()))
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         size = path.stat().st_size
         lock = self.lock.replace(WHEEL, filename).replace(self.digest, digest).replace(f"size={len(self.wheel)}", f"size={size}")
@@ -338,7 +337,7 @@ class TestDependencyProvenance:
     def test_selected_archives_authenticate_bytes_and_require_unique_evidence(self, subtests):
         archive = io.BytesIO()
         with tarfile.open(fileobj=archive, mode="w:gz") as tar:
-            contents = b'raise RuntimeError("archive verification must never run setup.py")\n'
+            contents = (FIXTURES / "must_not_run.py").read_bytes()
             member = tarfile.TarInfo(f"{PACKAGE}-{VERSION}/setup.py")
             member.size = len(contents)
             tar.addfile(member, io.BytesIO(contents))
@@ -632,11 +631,8 @@ class TestDependencyProvenance:
         self.runtime_path.append(str(path))
         for name in ("helper", PACKAGE):
             with subtests.test(name=name):
-                stream = io.BytesIO()
-                with zipfile.ZipFile(stream, "w") as archive:
-                    archive.writestr("__main__.py", b"")
-                    archive.writestr("helper-1.dist-info/METADATA", f"Name: {name}\n")
-                path.write_bytes(b"MZ launcher fixture" + stream.getvalue() + bytes(32))
+                payload = zip_bytes([("__main__.py", b""), ("helper-1.dist-info/METADATA", f"Name: {name}\n".encode())])
+                path.write_bytes(b"MZ launcher fixture" + payload + bytes(32))
                 with zipfile.ZipFile(path) as archive:
                     assert archive.read("__main__.py") == b""
                 if name == PACKAGE:
@@ -650,8 +646,7 @@ class TestDependencyProvenance:
     def test_runtime_zip_snapshot_is_independent_of_its_live_source_and_charged(self):
         path = self.root / "helpers.zip"
         self.runtime_path.append(str(path))
-        with zipfile.ZipFile(path, "w") as archive:
-            archive.writestr("helper-1.dist-info/METADATA", b"Name: helper\nVersion: 1\n")
+        path.write_bytes(zip_bytes([("helper-1.dist-info/METADATA", b"Name: helper\nVersion: 1\n")]))
         original = path.read_bytes()
         with (
             attribute(_dependency_limits, "MAX_TOTAL_CONTENT", len(original) - 1),
@@ -672,8 +667,7 @@ class TestDependencyProvenance:
 
     def test_runtime_zip_classification_propagates_read_errors_and_checks_the_last_member_deadline(self):
         site = self.root / "runtime.zip"
-        with zipfile.ZipFile(site, "w") as archive:
-            archive.writestr("helper-1.dist-info/METADATA", b"Name: helper\nVersion: 1\n")
+        site.write_bytes(zip_bytes([("helper-1.dist-info/METADATA", b"Name: helper\nVersion: 1\n")]))
         original = _dependency_probe._open_regular
 
         @contextlib.contextmanager
@@ -1169,31 +1163,19 @@ class TestDependencyProvenance:
         assert snapshot(self.root) == before
         assert not self.network.calls
 
-    def test_release_entry_points_reject_development_before_policy_io_or_effects(self, subtests):
+    @pytest.fixture
+    def candidate_command(self):
+        evidence = ["release", "evidence", "candidate", "missing.toml", "--checkout", str(self.root), "--acquisition-sha256", "b" * 64]
+        return [*evidence, "--manifest", "manifest.json", "--output", "result.json", "--payload", "payload.json", "--policy", "candidate.json"]
+
+    def test_release_entry_points_reject_development_before_policy_io_or_effects(self, subtests, candidate_command):
         self.git()
         common = ("--checkout", str(self.root), "--commit", COMMIT, "--version", "1.0.0", "--output", "result.json")
         commands = [
             ("release", "evidence", "verify", "missing.toml", *common),
             ("release", "evidence", "published", "missing.toml", *common, "--expected", "approved.json"),
             ("release", "evidence", "create", "missing.toml", *common, "--attempt", "1", "--run-id", "1"),
-            (
-                "release",
-                "evidence",
-                "candidate",
-                "missing.toml",
-                "--checkout",
-                str(self.root),
-                "--acquisition-sha256",
-                "b" * 64,
-                "--manifest",
-                "manifest.json",
-                "--output",
-                "result.json",
-                "--payload",
-                "payload.json",
-                "--policy",
-                "candidate.json",
-            ),
+            candidate_command,
             ("release", "assets", "preflight", "missing.toml", "--checkout", str(self.root), "--commit", COMMIT, "--tag", "v1.0.0", "--output", "target.json"),
         ]
         before = snapshot(self.root)
@@ -1205,27 +1187,8 @@ class TestDependencyProvenance:
         assert not self.command.calls
         assert not self.network.calls
 
-    def test_candidate_usage_errors_precede_dependency_observation_and_policy_io(self, subtests):
-        base = [
-            "--root",
-            str(self.root),
-            "release",
-            "evidence",
-            "candidate",
-            "missing.toml",
-            "--checkout",
-            str(self.root),
-            "--acquisition-sha256",
-            "b" * 64,
-            "--manifest",
-            "manifest.json",
-            "--output",
-            "result.json",
-            "--payload",
-            "payload.json",
-            "--policy",
-            "candidate.json",
-        ]
+    def test_candidate_usage_errors_precede_dependency_observation_and_policy_io(self, subtests, candidate_command):
+        base = ["--root", str(self.root), *candidate_command]
         cases = (
             (["--attachment", "attachment.json"], "approval revalidation requires"),
             (["--target", "target.json"], "approval revalidation requires"),
@@ -1338,19 +1301,8 @@ class TestDependencyProvenance:
         # A fresh native venv exercises Windows Scripts and POSIX bin paths,
         # isolated UTF-8 transport and Unicode parent directories without Git.
         venv.EnvBuilder(with_pip=False, symlinks=sys.platform != "win32").create(environment)
-        python = environment / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
-        output = subprocess.run(
-            [str(python), "-I", "-X", "utf8", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
-            timeout=60,
-            check=True,
-            capture_output=True,
-            encoding="utf-8",
-        )
-        site = Path(output.stdout.strip())
-        for name, data in self.contents.items():
-            path = site / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(data)
+        site = Path(probe_venv(environment, "purelib", timeout=60))
+        write_site_packages(site, self.contents)
         # Preserve the real command transport only for the metadata-only probe.
         original_run = subprocess.run
 
@@ -1384,9 +1336,7 @@ class TestDependencyProvenance:
             check_release_dependencies(self.root)
 
     def test_observation_never_executes_consumer_environment_startup(self):
-        site = self.normal_environment(self.root / ".venv")
-        marker = self.root / "executed.txt"
-        (site / "consumer.pth").write_bytes(f"import pathlib; pathlib.Path({str(marker)!r}).write_bytes(b'executed')\n".encode())
+        marker = install_startup_hook(self.normal_environment(self.root / ".venv"))
         # The canonical policy now rejects unrecognized hooks in addition to
         # preserving the metadata probe's existing no-execution guarantee.
         with pytest.raises(ValueError, match="startup hooks"):
@@ -1478,8 +1428,8 @@ class TestDependencyProvenance:
             capture_output=True,
             timeout=30,
         )
-        marker = self.root / "startup.txt"
-        (site / "consumer.pth").write_bytes(f"import pathlib; pathlib.Path({str(marker)!r}).write_bytes(b'executed')\n".encode())
+        # uv queries the venv while preparing the lock. Only the check must avoid it.
+        marker = install_startup_hook(site)
         before = snapshot(self.root)
 
         def execute(command, args, **kwargs):

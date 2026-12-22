@@ -63,6 +63,12 @@ that interpreter. Source-only roots without either project file use the same
 interpreter, range and executable checks. Missing extras
 or version drift raise `RuntimeError` with setup guidance.
 
+The executable's `--disable-version-check --version` probe has a 30-second
+deadline. `RRT_SEMGREP_PROBE_TIMEOUT_SECONDS` accepts 1 to 300 seconds in up to
+three ASCII decimal digits. An invalid override or a timeout raises `RuntimeError`
+before scanning. Interpreter and lock checks retain separate 30-second deadlines.
+The override leaves scan, fixture and rule validation timeouts unchanged.
+
 Consumers request `research-repo-tools[semgrep]` in their locked dev graph.
 `semgrep_tool.constraints()` returns the packaged compatibility overrides;
 `semgrep_tool.adopt_manifest(text)` adds them for exact shared-package group pins

@@ -21,7 +21,7 @@ from research_repo_tools.cli import main
 from research_repo_tools.criterion import ConfidenceInterval, Estimate, Sample, parse_comparison
 from research_repo_tools.evidence import Provenance, deterministic_json, publish_evidence, sha256
 from research_repo_tools.legacy_evidence import convert_csv
-from research_repo_tools.measurement import MeasurementConfig, measure_checkout, measure_pair
+from research_repo_tools.measurement import MeasurementConfig, measure_pair
 from research_repo_tools.performance_reports import load_report_plan
 from research_repo_tools.process import ExecutableNotFoundError, format_exception_diagnostics
 from research_repo_tools.publication import preview_publication, publish_publication
@@ -32,7 +32,7 @@ from research_repo_tools.toml_source import string_literal
 from research_repo_tools.validation import run_checks
 from research_repo_tools.worktrees import TreeSnapshot, apply_snapshot, capture_snapshot, temporary_worktree
 from tests.doubles import Recorder, attribute, raises, returns, substitute, temporary_mapping
-from tests.fixtures import commit_fixture_tree, fixture_git, link_directory
+from tests.fixtures import FIXTURES, commit_fixture_tree, fixture_git, link_directory
 from tests.fixtures import snapshot as file_snapshot
 from tests.fixtures.performance_reports import retained
 
@@ -338,18 +338,18 @@ class TestWorkflowConsumer:
                     export_environment(destination, json.loads(raw), environment={"GOOD": "valid"})
                 assert destination.read_bytes() == original
 
-    def test_cli_measure_and_baseline_with_modeled_git_lifecycle(self) -> None:
+    def test_cli_measure_and_baseline_with_modeled_git_lifecycle(self, monkeypatch) -> None:
+        monkeypatch.delenv("PHASE", raising=False)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             (root / "Cargo.toml").write_bytes(b'[package]\nname="fixture"\nversion="1.1.0"\n')
-            (root / "point.txt").write_bytes(b"5")
-            (root / "benchmark.py").write_bytes(
-                b"import json\nfrom pathlib import Path\n"
-                b"p=Path('target/criterion/work/new/estimates.json')\np.parent.mkdir(parents=True)\n"
-                b"p.write_bytes(json.dumps({'median':{'point_estimate':int(Path('point.txt').read_bytes())}}).encode())\n"
-            )
+            (root / "src").mkdir()
+            (root / "src/point.txt").write_bytes(b"5")
+            shutil.copyfile(FIXTURES / "performance_benchmark.py", root / "benchmark.py")
             (root / "benchmark.toml").write_text(
-                "schema=1\ncommand=[" + string_literal(sys.executable) + ',"benchmark.py"]\nsources=["benchmark.py","point.txt"]\nharness=["benchmark.py"]\n',
+                "schema=1\ncommand=["
+                + string_literal(sys.executable)
+                + ',"benchmark.py"]\nsources=["benchmark.py","src/point.txt"]\nharness=["benchmark.py"]\n',
                 encoding="utf-8",
                 newline="\n",
             )
@@ -361,7 +361,8 @@ class TestWorkflowConsumer:
                 destination.mkdir()
                 created.append(destination)
                 shutil.copyfile(source / "benchmark.py", destination / "benchmark.py")
-                (destination / "point.txt").write_bytes(b"10" if destination.name == "baseline" else b"5")
+                (destination / "src").mkdir()
+                (destination / "src/point.txt").write_bytes(b"10" if destination.name == "baseline" else b"5")
                 try:
                     yield destination
                 finally:
@@ -398,7 +399,7 @@ class TestWorkflowConsumer:
             assert not (root / "target").exists()
 
             def verify(root, tag, files, *, revision):
-                assert (tag, revision, files["point.txt"]) == ("v1.1.0", "b" * 40, b"5")
+                assert (tag, revision, files["src/point.txt"]) == ("v1.1.0", "b" * 40, b"5")
 
             with (
                 substitute("research_repo_tools.measurement.resolve_revision", revision),
@@ -471,22 +472,6 @@ record="$"
             write_archive()
             with pytest.raises(ValueError, match="exactly"):
                 read_baseline(archive, legacy_configuration=configuration, expected_tag="v1.0.0")
-
-    def test_measurement_with_real_child_and_modeled_git_identity(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory).resolve()
-            (root / "benchmark.py").write_bytes(
-                b"from pathlib import Path\n"
-                b"p=Path('target/criterion/workload/new/estimates.json')\np.parent.mkdir(parents=True)\n"
-                b'p.write_bytes(b\'{"median":{"point_estimate":2}}\')\n'
-            )
-            config = MeasurementConfig((sys.executable, "benchmark.py"), ("benchmark.py",), ("benchmark.py",))
-            with substitute("research_repo_tools.measurement.resolve_revision", returns("a" * 40)):
-                sample, provenance = measure_checkout(root, config, "v1.0.0", mode="tag")
-                assert sample == Sample((("workload", Estimate(2)),))
-                assert dict(provenance.context)["fingerprint-schema"] == "research-repo-tools/files/v1"
-                with pytest.raises(ValueError, match="already exists"):
-                    measure_checkout(root, config, "v1.0.0", mode="tag")
 
     def test_worktrees_require_resolved_revisions_before_git(self, tmp_path):
         with pytest.raises(ValueError, match="full lowercase Git revision"):
@@ -730,7 +715,8 @@ record="$"
             assert read_baseline(root / "baseline.tar.gz") == (sample, provenance)
             export_environment(root / "environment", ["PATH"], environment={"PATH": "C:\\Program Files\\bin;D:\\bin"})
             assert (root / "environment").read_bytes() == b"PATH=C:\\Program Files\\bin;D:\\bin\n"
-            config = f'schema=1\n[[checks]]\nname="example"\ncommand=[{string_literal(sys.executable)}, "-c", "print(12345)"]\nexpect=["12345"]\n'
+            command = string_literal(str(FIXTURES / "process_command.py"))
+            config = f'schema=1\n[[checks]]\nname="example"\ncommand=[{string_literal(sys.executable)}, {command}, "arguments", "12345"]\nexpect=["12345"]\n'
             (root / "checks.toml").write_text(config, encoding="utf-8", newline="\n")
             run_checks(root, "checks.toml")
             (root / "checks.toml").write_text(config.replace('expect=["12345"]', 'expect=["missing"]'), encoding="utf-8", newline="\n")

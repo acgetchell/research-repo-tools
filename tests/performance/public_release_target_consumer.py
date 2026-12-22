@@ -33,12 +33,25 @@ from research_repo_tools.release_publishing import publish_reviewed_release
 from research_repo_tools.release_staging import stage_release_assets
 from tests.doubles import Recorder, attribute, expected_call, raises, returns, scripted, substitute, temporary_mapping
 from tests.fixtures import directory_alias, fixture_git_text, link_directory
+from tests.fixtures.process_command import COMMAND
 from tests.fixtures.receipts import Provider
 
 REPOSITORY = "example/project"
 TAG = "v1.2.3"
 SHA = "a" * 40
 PAYLOAD = b"inert\r\n\xff\x00baseline\n"
+
+
+def isolated_interrupted_dispatch(monkeypatch, capsys):
+    from research_repo_tools import registry_dispatch, release_workflow
+
+    send = Recorder(raises(subprocess.TimeoutExpired("gh", 30)))
+    monkeypatch.setattr(release_workflow, "require_release_checkout", returns(None))
+    monkeypatch.setattr(release_workflow, "_release_head", returns(os.environ["RELEASE_COMMIT"]))
+    monkeypatch.setattr(registry_dispatch, "run_command_bytes", send)
+    assert cli.main(["--root", str(Path.cwd()), "release", "workflow", "benchmarks", TAG]) == 1
+    assert len(send.calls) == 1
+    assert "dispatch outcome is uncertain" in capsys.readouterr().err
 
 
 @contextlib.contextmanager
@@ -646,7 +659,7 @@ class TestReleaseStaging:
                     verify_benchmark(settings, self.target, transfer, record_review=True)
                 assert approval.read_bytes() == retained
 
-    def test_review_and_publish_require_the_original_successful_benchmark(self, resources, subtests, git_mutations_allowed):
+    def test_review_and_publish_require_the_original_successful_benchmark(self, resources, subtests, git_mutations_allowed, isolated_pytest):
         from research_repo_tools.release_backup import evidence_directory
         from research_repo_tools.release_receipts import TagPushPolicy
 
@@ -714,40 +727,7 @@ class TestReleaseStaging:
         workflow("review", error="missing benchmark dispatch request")
         # End the dispatching process with a lost response. The recovery process
         # receives only the checkout and its on-disk handoff.
-        interrupted = subprocess.run(
-            [
-                sys.executable,
-                "-I",
-                "-X",
-                "utf8",
-                "-c",
-                """
-import subprocess, sys
-import pytest
-from research_repo_tools import cli, release_workflow, registry_dispatch
-attempts = []
-def send(*args, **kwargs):
-    attempts.append(args)
-    raise subprocess.TimeoutExpired("gh", 30)
-with pytest.MonkeyPatch.context() as scope:
-    scope.setattr(release_workflow, "require_release_checkout", lambda *a, **kw: None)
-    scope.setattr(release_workflow, "_release_head", lambda root: sys.argv[2])
-    scope.setattr(registry_dispatch, "run_command_bytes", send)
-    status = cli.main(["--root", sys.argv[1], "release", "workflow", "benchmarks", sys.argv[3]])
-    assert len(attempts) == 1
-    sys.exit(status)
-""",
-                str(checkout),
-                commit,
-                TAG,
-            ],
-            cwd=checkout,
-            capture_output=True,
-            encoding="utf-8",
-            timeout=30,
-        )
-        assert interrupted.returncode == 1, interrupted.stderr
-        assert "dispatch outcome is uncertain" in interrupted.stderr
+        isolated_pytest(isolated_interrupted_dispatch, cwd=checkout, env={"RELEASE_COMMIT": commit})
         workflow("review", error="uncertain")
         request = json.loads((state / "benchmark-dispatch.json").read_bytes())
         record = {"run": "101", "attempt": "1", "inputs": request["inputs"]}
@@ -1517,13 +1497,11 @@ class TestReleaseTargetConsumer:
         for emitted in (PAYLOAD, PAYLOAD.replace(b"\r\n", b"\n")):
             with subtests.test(emitted=emitted):
                 destination.write_bytes(b"prior artifact")
-                program = f"import sys; sys.stdout.buffer.write({emitted!r})"
+                args = [sys.executable, COMMAND, "stdout", emitted.hex(), "1"]
                 with (
                     substitute("research_repo_tools.release_assets._download", self.download_transport),
                     substitute("research_repo_tools.release_assets.resolve_executable", returns(Path(sys.executable))),
-                    substitute(
-                        "research_repo_tools.release_assets.subprocess.Popen", lambda command, **kwargs: popen([sys.executable, "-c", program], **kwargs)
-                    ),
+                    substitute("research_repo_tools.release_assets.subprocess.Popen", lambda command, **kwargs: popen(args, **kwargs)),
                 ):
                     if emitted == PAYLOAD:
                         download_release_asset(self.root, REPOSITORY, TAG, "baseline.tar.gz", destination)

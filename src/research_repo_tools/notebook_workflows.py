@@ -13,7 +13,7 @@ from urllib.parse import quote
 
 from research_repo_tools.config import Config
 from research_repo_tools.files import _paths_alias, _validate_distinct_paths, _walk_error
-from research_repo_tools.notebooks import KERNEL, _jupyter_directories, project_environment, runtime
+from research_repo_tools.notebooks import KERNEL, _jupyter_directories, _notebook_environment, project_environment, runtime
 from research_repo_tools.process import format_exception_diagnostics, run_command_live, run_git_bytes
 from research_repo_tools.toolchain_config import home
 
@@ -107,12 +107,7 @@ def launch(settings: Config, *, notebook: str | Path | None = None, browser: boo
             raise ValueError(f"selected notebook must be inside the notebook working directory: {path}")
         selection = [f"--ServerApp.default_url=/lab/tree/{quote(path.relative_to(working).as_posix(), safe='/')}"]
     managed = runtime(settings)
-    env = managed.project_environment()
-    env.pop("PYTHONHOME", None)
-    env.pop("PYTHONPATH", None)
-    env.pop("VIRTUAL_ENV", None)
-    for key in ("UV_FROZEN", "UV_NO_SYNC", "UV_NO_PROJECT", "UV_NO_MANAGED_PYTHON", "UV_PYTHON", "UV_ACTIVE"):
-        env.pop(key, None)
+    env = _notebook_environment(managed)
     # Resolve relative overrides at the consumer root before uv changes cwd.
     env["UV_PROJECT_ENVIRONMENT"] = str(environment)
     open_browser = options.lab.browser if browser is None else browser

@@ -43,6 +43,7 @@ from research_repo_tools._dependency_limits import (
 from research_repo_tools._dependency_observation import retain_guard
 from research_repo_tools._dependency_probe import inspect_selected_installations
 from research_repo_tools._git_checkout import _in_checkout
+from research_repo_tools._python_extras import extra_keys
 from research_repo_tools._venv_config import environment_python, environment_scripts, environment_site_packages, isolated_configuration
 from research_repo_tools._wheel_archive import check_deadline, member_digest, open_wheel
 from research_repo_tools._wheel_tags import bounded_wheel_filename, wheel_tags
@@ -148,6 +149,7 @@ def _requirements(document: dict[str, Any], name: str) -> tuple[Requirement, ...
     project = _table(document.get("project", {}), "project")
     groups = _table(document.get("dependency-groups", {}), "dependency-groups")
     optional = _table(project.get("optional-dependencies", {}), "project.optional-dependencies")
+    extra_keys(optional)
     arrays = [project.get("dependencies", []), *groups.values(), *optional.values()]
     selected = []
     for entries in arrays:

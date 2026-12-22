@@ -60,11 +60,13 @@ def pdf_bytes(
     writer.root_object[NameObject("/Metadata")] = writer._add_object(xmp.flate_encode() if compressed else xmp)
     if info_date is not None:
         writer.add_metadata({"/CreationDate": info_date})
-    writer._ID = ArrayObject([ByteStringObject(b"a" * 16), ByteStringObject(b"b" * 16)])
+    writer._file_identifiers = ArrayObject([ByteStringObject(b"a" * 16), ByteStringObject(b"b" * 16)])
     output = io.BytesIO()
     writer.write(output)
     writer.close()
-    return output.getvalue()
+    payload = output.getvalue()
+    assert b"/ID [ <" + b"61" * 16 + b"> <" + b"62" * 16 + b"> ]" in payload
+    return payload
 
 
 class TestDates:

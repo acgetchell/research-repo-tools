@@ -20,9 +20,16 @@ from collections import ChainMap
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import TYPE_CHECKING, Literal
 
 ROOT = Path(__file__).resolve().parents[1]
 # The checker also runs before this package or its runtime dependencies are installed.
+INSTALL_PROBE = str(ROOT / "scripts/_install_probe.py")
+if TYPE_CHECKING:
+    from research_repo_tools._python_probe import isolated_args
+else:
+    isolated_args = runpy.run_path(str(ROOT / "src/research_repo_tools/_python_probe.py"))["isolated_args"]
+
 fixture_environment = runpy.run_path(str(ROOT / "tests/fixture_environment.py"))
 _toml = runpy.run_path(str(ROOT / "src/research_repo_tools/_toml_strings.py"))
 string_literal = _toml["string_literal"]
@@ -47,8 +54,20 @@ def run(command: list[str], *, cwd: Path, env: Mapping[str, str], timeout: int =
 
 def run_isolated(python: Path, arguments: list[str], *, cwd: Path, env: Mapping[str, str], timeout: int = TIMEOUT, capture_output: bool = True) -> str:
     """Run the installed Python with isolated imports, UTF-8 streams, and bytecode writes disabled."""
-    # -I ignores Python environment settings, so select these policies at startup.
-    return run([str(python), "-I", "-B", "-X", "utf8", *arguments], cwd=cwd, env=env, timeout=timeout, capture_output=capture_output)
+    return run([str(python), *isolated_args(*arguments)], cwd=cwd, env=env, timeout=timeout, capture_output=capture_output)
+
+
+def probe_command(check: Literal["base", "constraints", "development-dependency", "notebook", "versions"], *args: str) -> list[str]:
+    """Build the arguments following the selected Python executable."""
+    return isolated_args(INSTALL_PROBE, check, *args)
+
+
+def check_versions(command: list[str], packages: dict[str, str], *, cwd: Path, env: Mapping[str, str], python: tuple[int, int, int] | None = None) -> None:
+    """Check the selected interpreter and its installed distributions in one process."""
+    result = json.loads(run([*command, *probe_command("versions", *packages)], cwd=cwd, env=env))
+    assert result["packages"] == packages, result
+    if python is not None:
+        assert result["python"] == list(python), result
 
 
 def run_consumer_suite(python: Path, arguments: list[str], *, cwd: Path, env: Mapping[str, str]) -> None:
@@ -108,66 +127,6 @@ def command_failures(error: Exception) -> Iterator[subprocess.CalledProcessError
         yield error
 
 
-IMPORT_SMOKE = r"""
-import importlib, pathlib, pkgutil, sys
-requests = []
-def offline(event, args):
-    if event in {"socket.connect", "socket.getaddrinfo", "socket.gethostbyaddr", "socket.gethostbyname", "socket.getnameinfo", "socket.sendto", "socket.sendmsg"}:
-        requests.append(event)
-        raise AssertionError(f"imports attempted network access: {event}")
-sys.addaudithook(offline)
-sentinel = pathlib.Path("README.md")
-original = b"# Consumer\r\n\xff\n"
-sentinel.write_bytes(original)
-import research_repo_tools
-source = pathlib.Path(sys.argv[1]) / "src" / "research_repo_tools"
-installed = pathlib.Path(research_repo_tools.__file__).parent
-assert (source / "__init__.py").is_file(), f"source package is missing: {source}"
-def fail(error):
-    raise error
-def modules(root):
-    return {(folder / name).relative_to(root).as_posix()
-            for folder, _, files in root.walk(on_error=fail)
-            for name in files if pathlib.Path(name).match("*.py") and (folder / name).is_file()}
-expected = modules(source)
-present = modules(installed)
-assert not (missing := sorted(expected - present)), f"installed distribution is missing modules: {missing}"
-for module in pkgutil.walk_packages(research_repo_tools.__path__, research_repo_tools.__name__ + "."):
-    importlib.import_module(module.name)
-assert not requests, f"imports attempted network access: {requests}"
-assert set(pathlib.Path(".").iterdir()) == {sentinel} and sentinel.is_file() and not sentinel.is_symlink() and sentinel.read_bytes() == original, "imports changed consumer files"
-"""
-
-BASE_SMOKE = (
-    IMPORT_SMOKE
-    + r"""
-import importlib.metadata, importlib.util
-assert research_repo_tools.__version__ == importlib.metadata.version("research-repo-tools")
-root = pathlib.Path(sys.argv[1]).resolve()
-assert not pathlib.Path(research_repo_tools.__file__).resolve().is_relative_to(root)
-for optional in ("nbformat", "nbclient", "pypdf", "matplotlib", "numpy", "pandas", "polars", "torch", "pytest", "ruff", "semgrep", "ty"):
-    assert importlib.util.find_spec(optional) is None, optional
-from research_repo_tools.changelog import TEMPLATES, template
-for name in TEMPLATES:
-    assert template(name).strip()
-entry, = importlib.metadata.distribution("research-repo-tools").entry_points
-assert (entry.group, entry.name, entry.value) == ("console_scripts", "research-repo-tools", "research_repo_tools.cli:entrypoint")
-from research_repo_tools.cli import main
-consumer = pathlib.Path.cwd() / "minimal consumer"
-consumer.mkdir()
-changelog = consumer / "CHANGELOG.md"
-changelog.write_text("# Changelog\n\n## [1.1.0] - 2026-09-07\n\n- Current.\n\n## [1.0.0] - 2026-08-01\n\n- Prior.\n", newline="\n")
-assert main(["--root", str(consumer), "changelog", "archive"]) == 0
-assert (consumer / "docs/archives/changelog/1.0.md").is_file()
-assert main(["--root", str(consumer), "changelog", "notes", "v1.0.0"]) == 0
-notebook = consumer / "minimal.ipynb"
-notebook.write_text('{"nbformat":4,"nbformat_minor":5,"metadata":{},"cells":[]}', newline="\n")
-assert main(["--root", str(consumer), "notebooks", "group"]) == 0
-assert main(["--root", str(consumer), "notebooks", "check", str(notebook)]) == 1
-"""
-)
-
-
 def check_python_update(consumer: Path, artifact: Path, registry_wheel: Path, version: str, uv: str, just: Path, env: dict[str, str]) -> None:
     """Prove exact pins, retained constraints, full lock upgrades, and dev sync."""
     consumer.mkdir()
@@ -222,16 +181,9 @@ def check_python_update(consumer: Path, artifact: Path, registry_wheel: Path, ve
     run([uv, "sync", "--managed-python", "--group", "dev"], cwd=consumer, env=offline)
     cli = [uv, "run", "--locked", "--no-sync", "research-repo-tools"]
     run([*cli, "templates", "justfile", "--output", "justfile"], cwd=consumer, env=offline)
-    probe = [
-        uv,
-        "run",
-        "--locked",
-        "--no-sync",
-        "python",
-        "-c",
-        'import json; from importlib.metadata import version; print(json.dumps({name: version(name) for name in ("update-fixture", "pin-fixture", "marker-fixture")}))',
-    ]
-    assert json.loads(run(probe, cwd=consumer, env=offline)) == dict.fromkeys(("update-fixture", "pin-fixture", "marker-fixture"), "1.0.0")
+    project_python = [uv, "run", "--locked", "--no-sync", "python"]
+    expected = dict.fromkeys(("update-fixture", "pin-fixture", "marker-fixture"), "1.0.0")
+    check_versions(project_python, expected, cwd=consumer, env=offline)
     original = tomllib.loads(manifest.read_text(encoding="utf-8"))
     fixture("pin-fixture", "2.0.0")
     fixture("marker-fixture", "2.0.0")
@@ -259,8 +211,8 @@ def check_python_update(consumer: Path, artifact: Path, registry_wheel: Path, ve
         }
     )
     run_isolated(python, ["-m", "research_repo_tools", "deps", "update-python", "--all-projects"], cwd=consumer, env=redirected)
-    expected = {"update-fixture": "1.0.0", "pin-fixture": "2.0.0", "marker-fixture": "1.0.0"}
-    assert json.loads(run(probe, cwd=consumer, env=offline)) == expected
+    expected["pin-fixture"] = "2.0.0"
+    check_versions(project_python, expected, cwd=consumer, env=offline)
     original["dependency-groups"]["dev"][2] = "pin-fixture==2.0.0"
     assert tomllib.loads(manifest.read_text(encoding="utf-8")) == original, "update changed retained constraints or the shared package pin"
     retained_manifest = manifest.read_bytes()
@@ -269,25 +221,12 @@ def check_python_update(consumer: Path, artifact: Path, registry_wheel: Path, ve
     run([str(just), "update-python-dependencies"], cwd=consumer, env=offline)
     assert manifest.read_bytes() == retained_manifest, "update changed retained constraints or the shared package pin"
     expected["update-fixture"] = "2.0.0"
-    assert json.loads(run(probe, cwd=consumer, env=offline)) == expected, "updated lock was not synchronized into dev"
+    check_versions(project_python, expected, cwd=consumer, env=offline)
     locked = tomllib.loads((consumer / "uv.lock").read_text(encoding="utf-8"))
     assert next(package["version"] for package in locked["package"] if package["name"] == "update-fixture") == "2.0.0"
     assert (scanner / "pyproject.toml").read_bytes() == scanner_manifest, "update changed the independent project's exact scanner pin"
-    scanner_versions = run(
-        [
-            uv,
-            "run",
-            "--locked",
-            "--no-sync",
-            "python",
-            "-c",
-            'import sys; from importlib.metadata import version; print(sys.version_info[:3], version("scanner-fixture"), version("scanner-transitive"))',
-        ],
-        cwd=scanner,
-        env=offline,
-    )
-    assert scanner_versions.strip() == "(3, 15, 0) 1.0.0 2.0.0", scanner_versions
-    assert run_isolated(python, ["-c", "import sys; print(sys.version_info[:3])"], cwd=consumer, env=offline).strip() == "(3, 15, 1)"
+    check_versions(project_python, {"scanner-fixture": "1.0.0", "scanner-transitive": "2.0.0"}, cwd=scanner, env=offline, python=(3, 15, 0))
+    check_versions([str(python)], {}, cwd=consumer, env=offline, python=(3, 15, 1))
     scanner_lock = tomllib.loads((scanner / "uv.lock").read_text(encoding="utf-8"))
     assert next(package["version"] for package in scanner_lock["package"] if package["name"] == "scanner-transitive") == "2.0.0"
     snapshot = manifest.read_bytes(), (consumer / "uv.lock").read_bytes()
@@ -329,19 +268,18 @@ def check_semgrep_update(
     cli = [uv, "run", "--locked", "--no-sync", "research-repo-tools"]
     scripts = consumer / ".venv" / ("Scripts" if os.name == "nt" else "bin")
     python = scripts / ("python.exe" if os.name == "nt" else "python")
-    scanner_version = ["-c", "from importlib.metadata import version; print(version('semgrep'))"]
-    assert run_isolated(python, scanner_version, cwd=consumer, env=env).strip() == previous
+    check_versions([str(python)], {"semgrep": previous}, cwd=consumer, env=env)
     run([*cli, "templates", "justfile", "--output", "justfile"], cwd=consumer, env=env)
     run([uv, "run", "--locked", "--no-sync", "just", "update-python-dependencies"], cwd=consumer, env=env, capture_output=False)
     assert manifest.read_bytes() == previous_policy.encode()
     lock = consumer / "uv.lock"
     locked = {package["version"] for package in tomllib.loads(lock.read_text(encoding="utf-8"))["package"] if package["name"] == "semgrep"}
     assert locked == {expected}, locked
-    assert run_isolated(python, scanner_version, cwd=consumer, env=env).strip() == expected
+    check_versions([str(python)], {"semgrep": expected}, cwd=consumer, env=env)
     manifest.write_text(policy.replace(legacy_scanner, f"research-repo-tools[semgrep]=={version}"), encoding="utf-8", newline="\n")
     run([uv, "lock", "--managed-python"], cwd=consumer, env=env)
     run([uv, "sync", "--locked", "--managed-python", "--group", "dev"], cwd=consumer, env=env)
-    assert run_isolated(python, scanner_version, cwd=consumer, env=env).strip() == expected
+    check_versions([str(python)], {"semgrep": expected}, cwd=consumer, env=env)
     original_lock = lock.read_bytes()
     run([uv, "pip", "install", "--python", str(python), pytest_requirement], cwd=consumer, env=env)
     # Semgrep can delegate to pysemgrep by name. Keep that child in this
@@ -358,22 +296,13 @@ def check_update_bootstrap(consumer: Path, uv: str, just: Path, env: dict[str, s
     cargo.write_text("[workspace]\nmembers=[]\n", encoding="utf-8", newline="\n")
     # Execute real uv, Just, and toolchain run. Replace only the inner Cargo
     # workload: this boundary check needs no Rust installation or registry.
-    recorder = consumer / "record_cargo.py"
-    recorder.write_text(
-        "import json, pathlib, sys\n"
-        'cargo = pathlib.Path("Cargo.toml")\n'
-        'if sys.argv[1] == "upgrade": cargo.write_text(cargo.read_text() + "# upgraded\\n", newline="\\n")\n'
-        'else: assert "# upgraded" in cargo.read_text()\n'
-        'with pathlib.Path("cargo_calls.jsonl").open("a", newline="\\n") as stream: stream.write(json.dumps(sys.argv[1:]) + "\\n")\n',
-        encoding="utf-8",
-        newline="\n",
-    )
+    shutil.copyfile(ROOT / "tests/fixtures/dependency_update.py", consumer / "record_cargo.py")
     justfile = consumer / "justfile"
     justfile.write_text(justfile.read_text(encoding="utf-8").replace("-- cargo ", "-- python record_cargo.py "), encoding="utf-8", newline="\n")
     # The empty Cargo tool table must also be usable before the project builds.
     run([str(just), "update-cargo-tools"], cwd=consumer, env=env)
     result = subprocess.run([str(just), "update-dependencies"], cwd=consumer, env=env, capture_output=True, encoding="utf-8", timeout=TIMEOUT)
-    calls = consumer / "cargo_calls.jsonl"
+    calls = consumer / "calls.jsonl"
     assert calls.is_file(), result.stderr
     assert [json.loads(line) for line in calls.read_text(encoding="utf-8").splitlines()] == [["upgrade", "--incompatible", "allow"], ["update"]]
     # The intentionally missing backend must be reached only by the final sync,
@@ -421,17 +350,7 @@ def check_git_calibration(consumer: Path, sdist: Path, suite: Path, uv: str, pyt
     run([uv, "lock", "--python", str(python)], cwd=project, env=git_env)
     run([uv, "sync", "--locked", "--only-group", "tooling", "--python", str(python)], cwd=project, env=git_env)
     installed = project / ".venv" / python.parent.name / python.name
-    run_isolated(
-        installed,
-        [
-            "-c",
-            "from pathlib import Path\nfrom research_repo_tools.dependency_provenance import check_development_dependency\n"
-            "before = check_development_dependency(Path.cwd())\nimport importlib_metadata\n"
-            "assert before is not None and check_development_dependency(Path.cwd()) == before",
-        ],
-        cwd=project,
-        env=env,
-    )
+    run([str(installed), *probe_command("development-dependency")], cwd=project, env=env)
     run([uv, "pip", "install", "--python", str(installed), pytest_requirement], cwd=project, env=env)
     run_consumer_suite(
         installed,
@@ -555,7 +474,7 @@ def check(dist: Path, *, changelog_only: bool = False) -> None:
             if not changelog_only:
                 smoke = consumer / "import smoke"
                 smoke.mkdir()
-                run_isolated(python, ["-c", BASE_SMOKE, str(ROOT)], cwd=smoke, env=local_env)
+                run([str(python), *probe_command("base", str(ROOT))], cwd=smoke, env=local_env)
             run([uv, "pip", "install", "--python", str(python), pytest_requirement], cwd=consumer, env=env)
             if changelog_only:
                 exercise("releases/public_publishing_consumer.py", "TestPublishingConsumer::test_installed_cli_generation_with_real_external_generator")
@@ -623,12 +542,7 @@ def check(dist: Path, *, changelog_only: bool = False) -> None:
             ):
                 exercise(suite)
             # Exercise a real locked update using the installed wheel or sdist.
-            installed_constraints = run_isolated(
-                python,
-                ["-c", "import json; from research_repo_tools.semgrep_tool import constraints; print(json.dumps(constraints()))"],
-                cwd=consumer,
-                env=local_env,
-            )
+            installed_constraints = run([str(python), *probe_command("constraints")], cwd=consumer, env=local_env)
             scanner_suite = "semgrep/public_native_semgrep_consumer.py"
             check_semgrep_update(
                 consumer / "scanner consumer",
@@ -756,21 +670,7 @@ def check(dist: Path, *, changelog_only: bool = False) -> None:
             assert (recipe_consumer / ".venv/share/jupyter/kernels/research-repo-tools/kernel.json").is_file()
             # A representative public fixture integration borrows this already
             # synchronized environment and complete consumer lock unchanged.
-            run_isolated(
-                recipe_python,
-                [
-                    "-c",
-                    "import sys; from pathlib import Path; "
-                    "from research_repo_tools.notebook_testing import isolated_project\n"
-                    "with isolated_project(Path.cwd(), [Path('notebooks/smoke.ipynb')], "
-                    "parent=Path.cwd().parent, environment=Path(sys.prefix)) as project:\n"
-                    "    result = project.execute(Path('notebooks/smoke.ipynb'))\n"
-                    "    assert result.returncode == 0, result.report\n"
-                    "    assert result.report_path.is_file() and result.notebook_path.is_file()\n",
-                ],
-                cwd=recipe_consumer,
-                env=env,
-            )
+            run([str(recipe_python), *probe_command("notebook")], cwd=recipe_consumer, env=env)
             # A real locked tooling group must start before the consumer's native
             # build backend exists. A full installation of this project would fail.
             setup_consumer = consumer / "setup consumer"

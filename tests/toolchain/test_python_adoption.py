@@ -1,7 +1,6 @@
 """Pinned Python migration, stale plans, and Windows-compatible rollback boundaries."""
 
 import json
-import os
 import subprocess
 import tomllib
 from pathlib import Path
@@ -9,9 +8,11 @@ from pathlib import Path
 import pytest
 from packaging.specifiers import SpecifierSet
 
-from research_repo_tools import config, python_baseline, toolchain
+from research_repo_tools import _python_probe, config, python_baseline, semgrep_tool, toolchain
 from research_repo_tools import python_adoption as adoption
-from tests.doubles import deny_stat_once
+from research_repo_tools._diagnostics import workflow_diagnostic
+from tests.doubles import Recorder, deny_stat_once, raises
+from tests.fixtures import VENV_PYTHON
 from tests.toolchain.adoption_support import consumer as consumer
 from tests.toolchain.adoption_support import snapshot
 
@@ -60,17 +61,42 @@ def test_workspace_msrv_preview_apply_and_rollback(consumer, monkeypatch, capsys
     assert not adoption.plan_python_adoption(config.load(root=root)).changed_paths
 
 
-def test_adoption_verifies_semgrep_with_each_projects_interpreter(consumer):
-    root, calls = consumer
+@pytest.mark.parametrize("extra", ["semgrep", "Semgrep"])
+def test_adoption_verifies_semgrep_with_each_projects_interpreter(consumer, monkeypatch, extra):
+    root, _ = consumer
+    monkeypatch.setenv("RRT_SEMGREP_PROBE_TIMEOUT_SECONDS", "300")
+    commands = Recorder(adoption.run_safe_command)
+    monkeypatch.setattr(adoption, "run_safe_command", commands)
     manifest = root / "pyproject.toml"
-    manifest.write_bytes(manifest.read_bytes().replace(b"research-repo-tools==", b"research-repo-tools[semgrep]=="))
+    manifest.write_bytes(manifest.read_bytes().replace(b"research-repo-tools==", f"research-repo-tools[{extra}]==".encode()))
     plan = adoption.plan_python_adoption(config.load(root=root))
     adoption.apply_python_adoption(plan)
-    candidate, installed = [(Path(command), cwd) for command, args, cwd, _ in calls if args[:2] == ["-I", "-c"] and "semgrep_tool" in args[2]]
-    assert candidate[1] != root and installed[1] == root
-    executable = "Scripts/python.exe" if os.name == "nt" else "bin/python"
-    for python, project in (candidate, installed):
-        assert python == project / ".venv" / executable
+    candidate, installed = [call for call in commands.calls if call.args[1] == _python_probe.command("semgrep")]
+    assert tomllib.loads(manifest.read_text(encoding="utf-8"))["tool"]["uv"]["override-dependencies"] == list(semgrep_tool.constraints())
+    assert candidate.kwargs["cwd"] != root and installed.kwargs["cwd"] == root
+    for call in (candidate, installed):
+        assert Path(call.args[0]) == call.kwargs["cwd"] / ".venv" / VENV_PYTHON
+        assert call.kwargs["env"]["RRT_SEMGREP_PROBE_TIMEOUT_SECONDS"] == "300"
+        assert call.kwargs["timeout"] > 300 + 30 + 30  # Probe, metadata and lock check.
+
+
+def test_semgrep_adoption_preserves_retry_guidance_in_terse_diagnostics(tmp_path, monkeypatch):
+    (tmp_path / "pyproject.toml").write_bytes(b'[dependency-groups]\ndev = ["research-repo-tools[semgrep]==0.1.7"]\n')
+    message = "Semgrep version probe timed out after 30.0 seconds. Increase RRT_SEMGREP_PROBE_TIMEOUT_SECONDS and retry."
+    monkeypatch.setattr(semgrep_tool, "verify", raises(RuntimeError(message)))
+
+    def slow_scanner(command, args, **kwargs):
+        assert args == _python_probe.command("semgrep")
+        assert kwargs["check"] is False
+        with pytest.raises(SystemExit) as child:
+            _python_probe.main(["semgrep"])
+        return subprocess.CompletedProcess([command, *args], 1, "", str(child.value))
+
+    monkeypatch.setattr(adoption, "run_safe_command", slow_scanner)
+    with pytest.raises(RuntimeError) as raised:
+        adoption._check_tools(tmp_path, inherited=False)
+    assert "Traceback" not in str(raised.value)
+    assert message in workflow_diagnostic(str(raised.value), single_line=True)
 
 
 def test_314_to_315_preview_preserves_sources_and_applies_complete_migration(consumer, monkeypatch):

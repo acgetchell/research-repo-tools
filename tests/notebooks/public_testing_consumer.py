@@ -18,7 +18,7 @@ import pytest
 from research_repo_tools.notebook_testing import isolated_project
 from research_repo_tools.process import run_command
 from tests.doubles import attribute, substitute, temporary_mapping
-from tests.fixtures import directory_alias, link_directory
+from tests.fixtures import FIXTURES, directory_alias, link_directory
 
 
 def async_failure(error):
@@ -181,7 +181,9 @@ class TestNotebookProject:
             assert asyncio.get_running_loop() is loop
             # Windows' default Proactor loop must retain subprocess support;
             # the selector used for Jupyter belongs only to the execution scope.
-            process = await asyncio.create_subprocess_exec(sys.executable, "-c", "print('caller loop intact')", stdout=asyncio.subprocess.PIPE)
+            process = await asyncio.create_subprocess_exec(
+                sys.executable, str(FIXTURES / "process_command.py"), "arguments", "caller loop intact", stdout=asyncio.subprocess.PIPE
+            )
             stdout, _stderr = await asyncio.wait_for(process.communicate(), timeout=30)
             assert process.returncode == 0
             assert stdout.strip() == b"caller loop intact"
