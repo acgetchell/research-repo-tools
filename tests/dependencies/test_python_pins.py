@@ -68,6 +68,8 @@ def test_local_extra_resolution_normalizes_both_sides_and_rejects_ambiguous_keys
         '[dependency-groups]\ndev=["consumer[support_tools,Support-Tools]"]\n'
     )
     assert dependencies._resolution_requirements(text, []) == ["pytest==9"]
+    with pytest.raises(ValueError, match=r"project\.optional-dependencies\.support-tools must be a requirement array"):
+        dependencies._resolution_requirements(text.replace('"Support.Tools"', '"Other.Tools"'), [])
     ambiguous = text.replace("[dependency-groups]", "support_tools=[]\n[dependency-groups]")
     with pytest.raises(ValueError, match="duplicate normalized.*extra"):
         dependencies._resolution_requirements(ambiguous, [])

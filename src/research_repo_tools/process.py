@@ -253,8 +253,10 @@ def _run_with_markers(
         forwarders: dict[str, subprocess.Popen[bytes]] = {}
         try:
             for name, writer in writers.items():
+                # On Windows, killing a venv launcher can leave its interpreter
+                # holding the spool. Run the stdlib-only forwarder directly.
                 forward_command = [
-                    sys.executable,
+                    getattr(sys, "_base_executable", sys.executable) if os.name == "nt" else sys.executable,
                     "-I",
                     "-S",
                     str(Path(__file__).with_name("_stdout_forwarder.py")),

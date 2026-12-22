@@ -1071,6 +1071,17 @@ class TestPythonUpdates:
         locked = {pkg["name"]: pkg["version"] for pkg in tomllib.loads((self.project / "uv.lock").read_bytes().decode())["package"]}
         assert (locked["research-repo-tools"], locked["ruff"], locked["fixture-tool"]) == ("1.0", "1.0", "2.0")
 
+    def test_supplier_updates_only_the_tools_extra_and_preserves_its_spelling(self):
+        original = self.manifest.read_bytes().replace(b'name="consumer"', b'name="research-repo-tools"')
+        original += b'[project.optional-dependencies]\n"Python.Tools"=["ruff==1.0"]\nother=["ty==1.0"]\n'
+        self.manifest.write_bytes(original)
+        for package in ("ruff", "ty"):
+            for version in ("1.0", "2.0"):
+                wheel(self.wheels, package, version)
+        changes = dependencies.update_project_groups(self.manifest, uv="uv", env=self.env, toolchain=config.ToolchainSettings())
+        assert changes == {"Python.Tools.ruff": ("1.0", "2.0")}
+        assert self.manifest.read_bytes() == original.replace(b"ruff==1.0", b"ruff==2.0")
+
     def test_inline_groups_identify_the_required_edit_before_resolution(self):
         original = b'dependency-groups = { dev = ["fixture-tool==1.0"] } # keep\r\n'
         self.manifest.write_bytes(original)

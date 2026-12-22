@@ -139,6 +139,21 @@ def test_wrong_source_is_rejected_before_workers_and_preserves_output(tmp_path):
     assert output.read_bytes() == b"retained evidence"
 
 
+def test_validation_worker_uses_the_tools_reported_by_the_interpreter(harness, tmp_path, monkeypatch, capfd):
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT), "--probe", "interpreter"])
+    harness.main()
+    probe = json.loads(capfd.readouterr().out)
+    assert probe["executable"] == sys.executable
+    (tmp_path / "sample.py").touch()
+    inventory = tmp_path / "inventory.json"
+    inventory.write_bytes(b'["sample.py"]')
+    harness.worker("validation", tmp_path, inventory)
+    record = harness._probe_record(capfd.readouterr().out, "validation")
+    assert record["selected_files"] == 1
+    assert record["validator_invocations"] == 3
+    assert record["validator_executables"] == sorted(probe["tool_paths"][name] for name in ("ruff", "ty"))
+
+
 def test_worker_rejects_another_import_origin(harness, tmp_path):
     with pytest.raises(ValueError, match="worker imported a different"):
         harness.check_origin(tmp_path)

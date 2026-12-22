@@ -20,11 +20,13 @@ from tests.fixtures.process_command import COMMAND
 from tests.fixtures.process_stream import wait_for_signal
 
 both_streams = pytest.mark.parametrize("stream", ("stdout", "stderr"))
+# The timeout contract covers the direct child. Avoid a Windows venv launcher between us and the workload.
+STREAM_PYTHON = getattr(sys, "_base_executable", sys.executable) if os.name == "nt" else sys.executable
 
 
 def run_stream(*args: str, stream: str = "stdout", markers: tuple[bytes, ...] = (), **options: Any) -> subprocess.CompletedProcess[None]:
     options[f"{stream}_markers"] = markers
-    return run_command_live(sys.executable, ["-I", "-X", "utf8", str(FIXTURES / "process_stream.py"), *args], **options)
+    return run_command_live(STREAM_PYTHON, ["-I", "-X", "utf8", str(FIXTURES / "process_stream.py"), *args], **options)
 
 
 def isolated_deadline():
@@ -44,7 +46,7 @@ def isolated_deadline():
     workload = ("sleep",) if buffered else ("backpressure", stream)
     with pytest.raises(subprocess.TimeoutExpired) as caught:
         run_stream(*workload, stream=stream, markers=(b"absent" if buffered else b"x",), timeout=1)
-    assert caught.value.timeout == 1 and caught.value.cmd[0] == sys.executable
+    assert caught.value.timeout == 1 and caught.value.cmd[0] == STREAM_PYTHON
     if buffered:
         # A normal shutdown would try to flush the deliberately full pipe.
         os._exit(0)
