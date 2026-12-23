@@ -371,6 +371,11 @@ class TestToolingRuntime:
         assert runtime.main(["--version", VERSION, "--root", str(self.root), "--arguments-json", json.dumps(["toolchain", "run", "--", "echo", literal])]) == 7
         assert self.launch.calls[-1].args[0][-1] == literal
 
+    def test_reviewed_adoption_id_reaches_the_target_package(self):
+        plan = "f" * 64
+        assert runtime.main([VERSION, "--root", str(self.root), "--apply-plan", plan]) == 7
+        assert self.launch.calls[-1].args[0][-4:] == ["toolchain", "adopt", "--apply-plan", plan]
+
     def test_packaged_bootstrap_is_the_single_implementation_with_old_python_syntax(self):
         exported = template("python-bootstrap.py")
         assert exported == Path(runtime.__file__).read_text(encoding="utf-8")

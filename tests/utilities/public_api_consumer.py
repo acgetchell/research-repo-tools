@@ -211,6 +211,24 @@ class TestCoverageCleanup(ConsumerCase):
 
 
 class TestProcess(ConsumerCase):
+    @pytest.mark.parametrize("options", [{"encoding": "missing-codec"}, {"encoding": "hex"}, {"errors": "missing-error-handler"}])
+    def test_git_byte_input_rejects_invalid_output_codec_before_launch(self, options) -> None:
+        marker = self.root / "launched"
+        with substitute("research_repo_tools.process.resolve_executable", returns(Path(sys.executable))):
+            with pytest.raises(LookupError):
+                run_git_command_with_input(["-I", COMMAND, "touch", str(marker)], b"input", **options)
+        assert not marker.exists()
+
+    def test_live_command_keeps_its_original_marker_requirement(self) -> None:
+        markers = [b"expected"]
+
+        def lookup(command, **kwargs):
+            markers.clear()
+            return Path(sys.executable)
+
+        with substitute("research_repo_tools.process.resolve_executable", lookup), pytest.raises(ValueError, match="missing expected stdout markers.*expected"):
+            run_command_live(sys.executable, ["-I", COMMAND, "arguments", "other"], stdout_markers=markers)
+
     @pytest.mark.parametrize(("status", "check"), [(7, True), (7, False), (0, True)])
     def test_invalid_git_diagnostics_preserve_checked_failure(self, status: int, check: bool) -> None:
         args = ["-I", "-X", "utf8", COMMAND, "bytes", b"partial\r\n".hex(), b"failed\xff".hex(), str(status)]

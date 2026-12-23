@@ -11,29 +11,29 @@ jobs:
     steps:
       - name: Checkout with default credentials
         # ruleid: rrt.github-actions.checkout-persist-credentials-false
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
       - name: Checkout without persisted credentials
         # ok: rrt.github-actions.checkout-persist-credentials-false
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
 
       # ok: rrt.github-actions.checkout-persist-credentials-false
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: 'false'
       # ok: rrt.github-actions.checkout-persist-credentials-false
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: "false"
       # ruleid: rrt.github-actions.checkout-persist-credentials-false
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: 'true'
 
       - name: Read the run ID from the environment
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v8.0.0
         with:
           # ok: rrt.github-actions.github-script-no-expression-interpolation
           script: |
@@ -46,9 +46,9 @@ jobs:
           # ruleid: rrt.github-actions.github-script-no-expression-interpolation
           script: |
             console.log("${{ github.run_id }}")
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v8.0.0
 
-      - uses: example/other-action@v1
+      - uses: example/other-action@0123456789abcdef0123456789abcdef01234567 # v1
         with:
           # ok: rrt.github-actions.github-script-no-expression-interpolation
           script: |
@@ -96,9 +96,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     # ruleid: rrt.github-actions.checkout-persist-credentials-false
-    - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+    - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
     # ok: rrt.github-actions.checkout-persist-credentials-false
-    - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+    - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       with:
         persist-credentials: false
 ---
@@ -117,3 +117,55 @@ on: push
 env:
   # ok: rrt.github-actions.no-pull-request-target
   pull_request_target: fixture-value
+---
+jobs:
+  missing-pin:
+    # ruleid: rrt.github-actions.external-action-sha-pinned
+    uses: 'org/team/.github/workflows/build.yml@main'
+  missing-version:
+    # ruleid: rrt.github-actions.external-action-version-comment
+    uses: "org/team/.github/workflows/build.yml@1234abcDEF1234abcDEF1234abcDEF1234abcDEF"
+  pinned:
+    # ok: rrt.github-actions.external-action-sha-pinned, rrt.github-actions.external-action-version-comment
+    uses: org/team/.github/workflows/build.yml@1234abcDEF1234abcDEF1234abcDEF1234abcDEF # v2.0.1 reviewed
+  steps:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - steps:
+              # ok: rrt.github-actions.external-action-sha-pinned
+              - uses: org/data@main
+              # ok: rrt.github-actions.external-action-version-comment
+              - uses: org/data@1234abcDEF1234abcDEF1234abcDEF1234abcDEF
+    env:
+      # ok: rrt.github-actions.external-action-sha-pinned
+      uses: example/environment@v1
+    steps:
+      # ruleid: rrt.github-actions.external-action-sha-pinned
+      - uses: "org/action/sub@v2" # v2
+      # ruleid: rrt.github-actions.external-action-sha-pinned
+      - uses: org/action@abcdef0
+      # ruleid: rrt.github-actions.external-action-version-comment
+      - uses: org/action@1234abcDEF1234abcDEF1234abcDEF1234abcDEF # reviewed
+      # ok: rrt.github-actions.external-action-sha-pinned, rrt.github-actions.external-action-version-comment
+      - uses: "org/action@1234abcDEF1234abcDEF1234abcDEF1234abcDEF" # 2.4
+        with:
+          # ok: rrt.github-actions.external-action-version-comment
+          uses: example/input@1234abcDEF1234abcDEF1234abcDEF1234abcDEF
+      - run: |
+          uses: org/inside-script@main
+---
+runs:
+  using: composite
+  steps:
+    # ruleid: rrt.github-actions.external-action-sha-pinned
+    - uses: example/tool@v1
+    - name: Missing comment
+      # ruleid: rrt.github-actions.external-action-version-comment
+      uses: 'org/action@1234abcDEF1234abcDEF1234abcDEF1234abcDEF'
+    # ok: rrt.github-actions.external-action-sha-pinned, rrt.github-actions.external-action-version-comment
+    - uses: 'org/action@1234abcDEF1234abcDEF1234abcDEF1234abcDEF' # v1
+    - uses: ./local/action
+    - uses: "$/.github/actions/local"
+    - uses: docker://org/image@sha256:0123456789abcdef

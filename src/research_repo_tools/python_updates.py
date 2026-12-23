@@ -23,12 +23,13 @@ from research_repo_tools import (
     python_resolution,
     python_tools,
     rust_msrv,
+    supplier_workflows,
     toolchain,
     toolchain_config,
 )
 from research_repo_tools._console import console_text
 from research_repo_tools._venv_config import environment_site_packages
-from research_repo_tools.dependency_policy import load_policy, project_manifests
+from research_repo_tools.dependency_policy import POLICY_FILE, InputSnapshot, load_policy, project_manifests
 from research_repo_tools.process import run_command_live, run_safe_command
 from research_repo_tools.release_policy import relative_path
 from research_repo_tools.toml_source import uv_settings
@@ -101,7 +102,7 @@ def _projects(settings: config.Config) -> tuple[tuple[Path, ...], tuple[Path, ..
     return tuple(projects), workspace
 
 
-def _rust_sync_scopes(project: Path, workspace: tuple[Path, ...]) -> Iterator[tuple[list[str], bool]]:
+def _supplier_sync_scopes(project: Path, workspace: tuple[Path, ...]) -> Iterator[tuple[list[str], bool]]:
     """Yield root and supplier scopes, marking alternatives that uv must check for conflicts."""
     root = project / "pyproject.toml"
     document = tomllib.loads(root.read_text(encoding="utf-8"))
@@ -133,7 +134,7 @@ def _rust_sync_scopes(project: Path, workspace: tuple[Path, ...]) -> Iterator[tu
                 yield [*args, "--extra", name], conflicts
 
 
-def _installed_rust_supplier(project: Path, workspace: tuple[Path, ...]) -> Path | None:
+def _installed_supplier(project: Path, workspace: tuple[Path, ...]) -> Path | None:
     """Locate the installed package or its declared editable workspace source without importing it."""
     site = environment_site_packages(project / ".venv")
     package = site / "research_repo_tools"
@@ -170,16 +171,33 @@ def update(
     settings: config.Config,
     *,
     adopt_supplier: str | None = None,
+    dry_run: bool = False,
+    apply_plan: str | None = None,
     promote: str | None = None,
     versions: str = "",
     prereleases: bool = False,
     config_path: Path | None = None,
 ) -> int:
-    """Validate all new locks, then sync; restore original declarations on failure."""
-    from research_repo_tools.python_promotion import NoSupplyingRelease, check_promoted_installation, check_promoted_lock, plan_promotion, plan_supplier
+    """Preview a supplier plan, apply its reviewed changes or run ordinary maintenance.
+
+    A preview writes nothing. Workflow-only reconciliation leaves the lock
+    and environment untouched. Reviewed promotions rebuild only the selected
+    project. Ordinary maintenance upgrades all declared projects and applies
+    inherited Rust settings. Restore owned declarations on caught failures.
+    """
+    from research_repo_tools.python_promotion import (
+        NoAttestedRelease,
+        NoSupplyingRelease,
+        check_promoted_installation,
+        check_promoted_lock,
+        plan_promotion,
+        plan_supplier,
+    )
 
     if adopt_supplier is not None and promote is not None:
         raise ValueError("choose automatic supplier adoption or explicit Git promotion")
+    if (dry_run or apply_plan is not None) and (adopt_supplier is None or dry_run and apply_plan is not None):
+        raise ValueError("choose one supplier adoption mode with --adopt-supplier")
     # Promotion runs from an external controller that can have a different
     # version than either project pin. Keep the project's declared toolchain
     # and defer package identity to the verified promotion and final sync.
@@ -187,6 +205,11 @@ def update(
         settings if promote is None else replace(settings, toolchain=replace(settings.toolchain, inherit_python=False, inherit_python_tools=False))
     )
     projects, workspace = _projects(runtime_settings)
+    root = settings.root
+    workflows = tuple(root / name for name in supplier_workflows.paths(settings)) if adopt_supplier is not None else ()
+    captured = None
+    if adopt_supplier is not None and (workflows or dry_run or apply_plan is not None):
+        captured = InputSnapshot.capture((root / POLICY_FILE, projects[0] / "pyproject.toml", projects[0] / "uv.lock", *workflows))
     promotion = None
     promotion_root = None
     selection = adopt_supplier if adopt_supplier is not None else promote
@@ -201,6 +224,45 @@ def update(
             print(f"Retained {selection}: {reason}.")
             if promote is not None:
                 return 0
+            if isinstance(reason, NoAttestedRelease) or not workflows:
+                if apply_plan is not None:
+                    raise ValueError("no eligible supplier release for the reviewed plan") from reason
+                if dry_run:
+                    return 0
+                # Retained Git sources have no published pins to reconcile.
+                # Ordinary dependency maintenance still runs below.
+                captured = None
+    planned = dict(promotion.writes) if promotion is not None else {}
+    workflow_updates: dict[Path, bytes] = {}
+
+    verified = False
+
+    def verify_adoption() -> None:
+        nonlocal verified
+        if promotion is not None:
+            promotion.verify_inputs()
+        if captured is not None:
+            supplier_workflows.paths(settings)
+            captured.verify()
+        verified = True
+
+    def owns_replacement(path: Path) -> bool:
+        return verified and path in planned and _matches_snapshot(path, planned[path])
+
+    if adopt_supplier is not None and captured is not None:
+        if dry_run and promotion is not None:
+            print(console_text(promotion.diff(), sys.stdout), end="")
+        workflow_updates = supplier_workflows.managed_changes(
+            settings, captured, projects[0] / "pyproject.toml", promotion, source=adopt_supplier, dry_run=dry_run, apply_plan=apply_plan
+        )
+        planned.update(workflow_updates)
+        if dry_run:
+            return 0
+        if apply_plan is not None and promotion is None:
+            # Reconcile secondary pins even when there is no newer release.
+            with files.preserve_files(workflow_updates, restore_if=owns_replacement):
+                files.replace_many(workflow_updates, verify=verify_adoption)
+            return 0
     if promotion is not None:
         promotion_root = settings.root / promotion.selection.project.directory
         if promotion_root not in projects:
@@ -221,14 +283,16 @@ def update(
     for name in ("UV_CONFIG_FILE", "UV_PROJECT_ENVIRONMENT", "UV_PYTHON", "VIRTUAL_ENV"):
         env.pop(name, None)
     uv = settings.executable(settings.deps.uv)
-    active_projects = (promotion_root,) if promote is not None and promotion_root is not None else projects
+    # A reviewed plan applies only its verified supplier transition. Leave
+    # unrelated group, lock and compiler upgrades to the ordinary updater.
+    maintenance = promote is None and apply_plan is None
+    active_projects = projects if maintenance or promotion_root is None else (promotion_root,)
     targets = tuple(project / name for project in active_projects for name in ("pyproject.toml", "uv.lock"))
-    planned = dict(promotion.writes) if promotion is not None else {}
     targets = tuple(dict.fromkeys((*targets, *workspace, *planned)))
     rust_pin = settings.root / "rust-toolchain.toml"
     msrv = None
     published_cargo: dict[Path, tuple[bytes, bytes]] = {}
-    inherit_rust = settings.toolchain.inherit_rust and promote is None
+    inherit_rust = settings.toolchain.inherit_rust and maintenance
     if inherit_rust:
         if rust_pin.is_symlink() or rust_pin.is_junction() or not rust_pin.is_file():
             raise ValueError("inherit-rust requires a regular rust-toolchain.toml")
@@ -239,8 +303,13 @@ def update(
     attempted_sync: list[Path] = []
     originals: Mapping[Path, bytes | None] = dict[Path, bytes | None]()
     verified_workspace: dict[Path, bytes | None] = {}
+    published = False
 
     def restore_target(path: Path) -> bool:
+        # An interrupt in replace_many's final backup cleanup can arrive
+        # after the renames but before the maintenance phase starts.
+        if not published or path in workflow_updates:
+            return owns_replacement(path)
         if path not in verified_workspace:
             return True
         expected = verified_workspace[path]
@@ -250,8 +319,9 @@ def update(
         project_env = ChainMap({"UV_PROJECT_ENVIRONMENT": str(project / ".venv")}, env)
         target = ["--directory", str(project), "--project", str(project)]
         rust_project = inherit_rust and project == projects[0]
+        needs_supplier = rust_project or (adopt_supplier is not None and project == promotion_root)
         default_scope = ["--group", "dev"] if project == projects[0] else []
-        scopes = _rust_sync_scopes(project, workspace) if rust_project else ((default_scope, False),)
+        scopes = _supplier_sync_scopes(project, workspace) if needs_supplier else ((default_scope, False),)
         diagnostics = []
         for scope, check_conflicts in scopes:
             args = ["sync", "--locked", "--no-active", "--managed-python", *scope, *target]
@@ -261,13 +331,14 @@ def update(
                     diagnostics.append(preview.stderr.strip())
                     continue
             run_command_live(uv, args, cwd=project, env=project_env, timeout=600)
-            if not rust_project:
+            if not needs_supplier:
                 return None
-            supplier = _installed_rust_supplier(project, workspace)
+            supplier = _installed_supplier(project, workspace)
             if supplier is not None:
-                return supplier
+                return supplier if rust_project else None
         if not restoring:
-            message = "inherit-rust requires an installed research-repo-tools supplier compatible with the main project's dev group"
+            purpose = "inherit-rust" if rust_project else "supplier adoption"
+            message = f"{purpose} requires an installed research-repo-tools supplier compatible with the main project's dev group"
             raise ValueError("\n".join((message, *diagnostics)))
         return None
 
@@ -275,8 +346,11 @@ def update(
         promotion.verify_inventory()
     try:
         with files.preserve_files(targets, restore_if=restore_target) as originals, ExitStack() as environments:
-            if promotion is not None:
-                files.replace_many(dict(promotion.writes), verify=promotion.verify_inputs)
+            if planned:
+                files.replace_many(planned, verify=verify_adoption)
+            elif captured is not None:
+                verify_adoption()
+            published = True
             changes = {}
             policy = load_policy(settings.root)
             inventory = list(dependency_inventory.mapped_tools(settings))
@@ -292,7 +366,7 @@ def update(
                     owners[path] = ChainMap(member_owners, project_owners)
                 project_toolchain = settings.toolchain if project == projects[0] else config.load(root=project).toolchain
                 # A verified workspace supplier promotion owns only its selected declarations.
-                if promote is None and not (members and adopt_supplier is not None):
+                if maintenance and not (members and adopt_supplier is not None):
                     pin_toolchain = project_toolchain
                     preserve: set[str] = set()
                     if adopt_supplier is not None:
@@ -307,7 +381,7 @@ def update(
                     changes.update({(key if project == projects[0] else f"{directory} {key}"): value for key, value in updated_pins.items()})
                     if members and updated_pins:
                         planned.update({path: path.read_bytes() for path in members})
-                if promote is None:
+                if maintenance:
                     print(f"Updating Python project: {project}", flush=True)
                     project_env = ChainMap({"UV_PROJECT_ENVIRONMENT": str(project / ".venv")}, env)
                     target = ["--directory", str(project), "--project", str(project)]
@@ -387,6 +461,10 @@ def update(
                         verified_workspace[rust_pin] = updates[rust_pin.name]
                     published_cargo = {settings.root / name: (expected[settings.root / name], data) for name, data in updates.items() if name != rust_pin.name}
             _verify_workspace(expected_workspace)
+            if captured is not None:
+                for path, original in captured.files:
+                    if path in workflows and not _matches_snapshot(path, workflow_updates.get(path, original)):
+                        raise ValueError(f"supplier workflow changed during adoption: {path}")
     except BaseException as error:
         # Re-sync existing environments only against their original declarations.
         # A new environment can be removed even when a later user edit is retained.

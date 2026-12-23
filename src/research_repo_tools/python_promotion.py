@@ -47,6 +47,10 @@ class NoSupplyingRelease(ValueError):
     """No eligible release could be proved to supply the exact development pin."""
 
 
+class NoAttestedRelease(NoSupplyingRelease):
+    """The source remains a Git commit, so there is no registry release to reconcile."""
+
+
 def _lookup(provider: SourceProvider, url: str) -> dict[str, object]:
     payload = provider.read(url)
     if len(payload) > _MAX_METADATA_BYTES:
@@ -273,7 +277,14 @@ def _selection(checkout: Path, name: str) -> tuple[SourceSelection, bytes, Depen
 
 
 def _plan_release(
-    checkout: Path, selection: SourceSelection, original: bytes, graph: DependencyGraph, released: RegistryRelease, verified: VerifiedSource
+    checkout: Path,
+    selection: SourceSelection,
+    original: bytes,
+    graph: DependencyGraph,
+    released: RegistryRelease,
+    verified: VerifiedSource,
+    *,
+    attested_commit: GitCommit | None = None,
 ) -> SourcePlan:
     scope = f"sources.{json.dumps(selection.name)}"
     text = original.decode()
@@ -282,7 +293,9 @@ def _plan_release(
         if key in previous:
             text = toml_source.remove_value(text, scope, key)
     text = toml_source.set_value(text, scope, "version", json.dumps(released.version))
-    return _plan_verified_source(checkout, replace(selection, source=released), verified, observed=graph.snapshot, transition_policy=text.encode())
+    return _plan_verified_source(
+        checkout, replace(selection, source=released), verified, observed=graph.snapshot, transition_policy=text.encode(), attested_commit=attested_commit
+    )
 
 
 def _declared_python_support(document: dict[str, object], package: str, *, workspace: SpecifierSet | None = None) -> tuple[VersionRange, ...]:
@@ -445,12 +458,13 @@ def _plan_promotion(
         if verified is None:
             reasons.append(f"{candidate} no longer covers the required Python versions")
             continue
-        if verify_source(replace(pin, commit=record[0]), provider=provider).version != released.version:
+        attested = replace(pin, commit=record[0])
+        if verify_source(attested, provider=provider).version != released.version:
             raise ValueError("attested source metadata differs from the published version")
         _verify_artifacts(checkout, pin, verified, record, provider)
-        return _plan_release(checkout, selection, original, graph, released, verified)
+        return _plan_release(checkout, selection, original, graph, released, verified, attested_commit=attested)
     graph.snapshot.verify()
-    raise NoSupplyingRelease(", ".join(reasons) if reasons else "no non-yanked release satisfies the version, prerelease and Python requirements")
+    raise NoAttestedRelease(", ".join(reasons) if reasons else "no non-yanked release satisfies the version, prerelease and Python requirements")
 
 
 def check_promoted_lock(plan: SourcePlan, root: Path) -> None:

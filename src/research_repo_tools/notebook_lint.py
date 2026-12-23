@@ -14,6 +14,7 @@ from typing import assert_never
 
 from packaging.version import Version
 
+from research_repo_tools._parsed_values import positive_integer
 from research_repo_tools.config import Config, notebook_id_pattern
 from research_repo_tools.notebooks import Notebook, generated_state, selected
 from research_repo_tools.process import format_exception_diagnostics, run_safe_command
@@ -176,8 +177,7 @@ def python_notebooks(paths: Iterable[Path]) -> list[Notebook]:
 
 def lint(settings: Config, paths: Iterable[Path], *, timeout: int = 30, id_pattern: str | None = None) -> int:
     """Run configured notebook lint, formatting, and type checks without modifying selected files."""
-    if type(timeout) is not int or timeout <= 0:
-        raise ValueError("notebook lint timeout must be a positive integer")
+    positive_integer(timeout, "notebook lint timeout")
     pattern = notebook_id_pattern(settings.notebooks.id_pattern if id_pattern is None else id_pattern)
     notebooks = python_notebooks(paths)
     require_checkers()

@@ -317,17 +317,38 @@ The installed RRT version supplies their definitions and annotated fixtures. The
 | Rule ID | What it flags in workflow YAML |
 | --- | --- |
 | `rrt.github-actions.checkout-persist-credentials-false` | A SHA-pinned checkout step that omits `persist-credentials: false` from its inputs |
+| `rrt.github-actions.external-action-sha-pinned` | An external action or reusable workflow without a full 40-digit hexadecimal commit SHA |
+| `rrt.github-actions.external-action-version-comment` | A full external SHA without an inline numeric version such as `# v2`, `# 2.4` or `# v2.4.1` |
 | `rrt.github-actions.github-script-no-expression-interpolation` | A GitHub expression inside the `script` input of an `actions/github-script` step |
 | `rrt.github-actions.no-pull-request-target` | A workflow whose `on` field declares `pull_request_target` as a single event, list item, or mapping key |
 | `rrt.github-actions.uv-sync-locked-in-workflows` | A `uv sync` command in a workflow `run` step that omits the `--locked` argument |
 
 Keep `config` and `fixtures` for your local rules. A repository using only shared rules can omit both.
-Include workflow YAML under `.github/workflows/` in your existing scan inventory. The shared rules match
-`.yml` and `.yaml` there. Run `just semgrep-validate` and `just semgrep-check` after selecting rules.
+Include `.yml` and `.yaml` under `.github/workflows/` in the scan inventory.
+The two external reference rules also cover both extensions under `.github/actions/`
+and `action.yml` or `action.yaml` anywhere in the repository. Include those paths
+in your scan and SARIF jobs. Both rules recognize plain and quoted `uses` values,
+including reusable calls and subpaths. They leave `./`, repository-root `$/`
+and `docker://` references alone. The comment rule checks full SHAs only.
+Text after the version is fine. A note such as `# reviewed` alone is insufficient.
+
+Select either rule independently. Use `actions check` for offline consistency
+within declared groups and `actions update --check` for online tag resolution.
+Semgrep checks the form of each reference without looking up tags or commits.
 
 When replacing a local copy, remove its definition to avoid duplicate findings. Update any retained fixture
 annotations and rule-specific suppressions to use the shared ID. The shared rules have no workflow exceptions.
 If your copy has a reviewed path exception, keep that rule local until your consumer policy accounts for it.
+
+For example, replace a local `project.github-actions.external-action-sha-pinned`
+with `rrt.github-actions.external-action-sha-pinned` and do the same for
+`external-action-version-comment`. Remove redundant fixture files and their
+`semgrep.counts` entries together. For retained fixtures, migrate both `ruleid`
+and `ok` annotations. Count checks keep production path filters, so use annotations
+for examples outside those paths. For in-scope count checks, rename the count
+keys and recount quoted references and comments without versions. Run
+`just semgrep-validate`, `just semgrep-check`, then the consumer scan and
+`semgrep check-reports` before uploading the new SARIF.
 
 ## Rust documentation scans
 

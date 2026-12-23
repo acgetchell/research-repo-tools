@@ -23,6 +23,9 @@ from research_repo_tools.process import run_command_bytes
 from tests.doubles import Recorder, attribute, returns, temporary_mapping
 from tests.fixtures import FIXTURES
 
+SHA_PIN = "rrt.github-actions.external-action-sha-pinned"
+VERSION_COMMENT = "rrt.github-actions.external-action-version-comment"
+
 
 class TestNativeSemgrepConsumer:
     @pytest.fixture(scope="class", autouse=True)
@@ -145,7 +148,8 @@ class TestNativeSemgrepConsumer:
                 assert "consumer.yaml" in output.out + output.err
                 assert "yaml" in (output.out + output.err).lower().replace("consumer.yaml", "")
                 rules.write_bytes(json.dumps({"rules": [rule]}).encode())
-                self.write("rrt.toml", '[semgrep]\nconfig="policy/consumer.yaml"\nshared-rules=["rrt.github-actions.no-pull-request-target"]\n')
+                names = [SHA_PIN, VERSION_COMMENT, "rrt.github-actions.no-pull-request-target"]
+                self.write("rrt.toml", f'[semgrep]\nconfig="policy/consumer.yaml"\nshared-rules={json.dumps(names)}\n')
                 assert cli.main(args) == 0
                 capfd.readouterr()
                 rules.write_bytes(json.dumps({"rules": [rule | {"severity": "INVALID"}]}).encode())
@@ -165,12 +169,54 @@ class TestNativeSemgrepConsumer:
     def test_all_packaged_workflow_fixtures_run_without_consumer_files(self):
         names = [
             "rrt.github-actions.checkout-persist-credentials-false",
+            SHA_PIN,
+            VERSION_COMMENT,
             "rrt.github-actions.github-script-no-expression-interpolation",
             "rrt.github-actions.no-pull-request-target",
             "rrt.github-actions.uv-sync-locked-in-workflows",
         ]
         policy = self.write("rrt.toml", f"[semgrep]\nshared-rules={json.dumps(names)}\n")
         assert cli.main(["--root", str(self.root), "--config", str(policy), "semgrep", "check-fixtures"]) == 0
+
+    def test_external_action_rules_scan_workflows_and_composites_with_local_policy(self):
+        self.settings([{"id": "local.marker", "languages": ["regex"], "pattern-regex": "LOCAL_MARKER", "severity": "WARNING", "message": "local"}])
+        policy = self.write("rrt.toml", f'[semgrep]\nconfig="rules.json"\nshared-rules=["{SHA_PIN}", "{VERSION_COMMENT}"]\n')
+        sha = "1234abcDEF" * 4
+        workflow = (
+            "jobs:\n  reuse:\n    uses: 'org/repo/.github/workflows/build.yaml@main'\n"
+            f'  test:\n    steps:\n      - uses: "org/test@{sha}" # pending\n      - uses: $/local\n'
+            "    strategy:\n      matrix:\n        include:\n          - steps:\n"
+            f"              - uses: org/data@main\n              - uses: org/data@{sha}\n"
+        )
+        action = (
+            f"runs:\n  using: composite\n  steps:\n    - uses: org/name/path@abc1234 # v1\n    - uses: 'org/action@{sha}'\n"
+            f"    - uses: org/test@{sha} # v1.2.3\n    - uses: docker://org/name@sha256:abcdef\n"
+        )
+        paths = {
+            ".github/workflows/build.yml": workflow,
+            ".github/workflows/events.yaml": workflow,
+            ".github/actions/setup/action.yml": action,
+            ".github/actions/test/action.yaml": action,
+            "action.yml": action,
+            "tools/custom/action.yaml": action,
+            "examples/other.yml": "# LOCAL_MARKER\n" + workflow,
+        }
+        for name, source in paths.items():
+            self.write(name, source.replace("\n", "\r\n"))
+        args = ["--root", str(self.root), "--config", str(policy), "semgrep"]
+        with attribute(semgrep_scan, "security_inventory", returns(tuple(paths))):
+            assert cli.main([*args, "scan", "--include", "**"]) == 1
+        assert cli.main([*args, "check-reports"]) == 0
+        output = self.root / "target/security/semgrep"
+        results = json.loads((output / "semgrep.json").read_bytes())["results"]
+        expected = {("examples/other.yml", "local.marker", 1)}
+        for path, content in paths.items():
+            if content in (workflow, action):
+                expected.add((path, SHA_PIN, 3 if content == workflow else 4))
+                expected.add((path, VERSION_COMMENT, 6 if content == workflow else 5))
+        assert sorted((Path(item["path"]).relative_to(self.root).as_posix(), item["check_id"], item["start"]["line"]) for item in results) == sorted(expected)
+        sarif = json.loads((output / "semgrep.sarif").read_bytes())
+        assert collections.Counter(item["ruleId"] for item in sarif["runs"][0]["results"]) == collections.Counter(rule for _, rule, _ in expected)
 
     def test_selected_workflow_rule_runs_alongside_local_rules(self):
         shared = "rrt.github-actions.no-pull-request-target"

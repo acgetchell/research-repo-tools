@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import TypedDict
 
 from research_repo_tools import __version__
-from research_repo_tools._console import write_json_stdout
+from research_repo_tools._console import console_text, write_json_stdout
 from research_repo_tools._console import write_stdout as _write_stdout
 from research_repo_tools._diagnostics import CommandParser, nonempty_argument, workflow_diagnostic
 from research_repo_tools.process import _COMMAND_ERRORS, format_exception_diagnostics
@@ -123,6 +123,9 @@ def parser() -> argparse.ArgumentParser:
     supplier = python_update.add_mutually_exclusive_group()
     supplier.add_argument("--adopt-supplier", metavar="SOURCE", help="adopt a newer compatible published RRT or promote its attested Git pin")
     python_update.add_argument("--all-projects", action="store_true", help="also upgrade locks and sync the main and declared independent Python projects")
+    adoption_mode = python_update.add_mutually_exclusive_group()
+    adoption_mode.add_argument("--apply-plan", metavar="ID", help="apply the reviewed --adopt-supplier plan")
+    adoption_mode.add_argument("--dry-run", action="store_true", help="preview the named supplier transition and any declared workflow edits without writing")
     supplier.add_argument("--promote", metavar="SOURCE", help="promote a named exact Git source only if verified published artifacts contain the pin")
     python_update.add_argument("--promotion-prereleases", action="store_true", help="allow prereleases when selecting a verified promotion")
     python_update.add_argument("--promotion-versions", default="", help="PEP 440 version specifier restricting promotion candidates")
@@ -360,8 +363,9 @@ def parser() -> argparse.ArgumentParser:
     toolchain = groups.add_parser("toolchain", help="check, install, and select declared development tools").add_subparsers(dest="action", required=True)
     adoption = toolchain.add_parser("adopt", help="inherit the minimum from the exact executing shared package and reconcile consumer settings")
     mode = adoption.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--dry-run", action="store_true")
     mode.add_argument("--apply", action="store_true")
+    mode.add_argument("--apply-plan", metavar="ID", help="apply the reviewed supplier workflow migration")
+    mode.add_argument("--dry-run", action="store_true")
     check_tools = toolchain.add_parser("check", help="inspect installed tools without installing anything")
     check_tools.add_argument("--json", action="store_true")
     clean = toolchain.add_parser("clean", help="preview obsolete package-owned installations; --apply removes them")
@@ -373,6 +377,7 @@ def parser() -> argparse.ArgumentParser:
     toolchain.add_parser("python-tools-check", help="check opt-in Python tool declarations, lock, and executable versions without changes")
     run_tools = toolchain.add_parser("run", help="run a command with verified managed tools; never installs")
     run_tools.add_argument("command", nargs=argparse.REMAINDER)
+    toolchain.add_parser("supplier-workflows-check", help="verify declared workflow pins against the published project pin without editing files")
     sync_tools = toolchain.add_parser("sync", help="install and verify declared versions")
     sync_tools.add_argument("--dry-run", action="store_true")
     for selected_tools in (check_tools, export_tools, run_tools, sync_tools):
@@ -731,20 +736,24 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
                 check(settings.root)
             return 0
 
+        if args.action == "supplier-workflows-check":
+            from research_repo_tools import supplier_workflows
+
+            return supplier_workflows.check(settings)
         if args.action == "adopt":
+            from research_repo_tools import files, supplier_workflows
             from research_repo_tools.python_adoption import apply_python_adoption, plan_python_adoption
 
             plan = plan_python_adoption(settings)
             print(f"Shared package {plan.baseline.package_version}: Python {plan.tools.python}; requirement {plan.baseline.requirement}")
+            originals, replacements = dict(plan.originals), dict(plan.replacements)
             for path in plan.changed_paths:
-                print(f"{'Would update' if args.dry_run else 'Update'}: {path}")
+                print(console_text(f"{'Would update' if args.dry_run else 'Update'}: {path}", sys.stdout))
                 if args.dry_run:
-                    from difflib import unified_diff
-
-                    before = (dict(plan.originals)[path] or b"").decode("utf-8").splitlines(keepends=True)
-                    after = dict(plan.replacements)[path].decode("utf-8").splitlines(keepends=True)
-                    print("".join(unified_diff(before, after, fromfile=path, tofile=path)), end="")
-            if args.apply:
+                    diff = files._text_diff(originals[path], replacements[path], fromfile=path, tofile=path)
+                    print(console_text(diff, sys.stdout), end="")
+            supplier_workflows.review(settings, originals, replacements, dry_run=args.dry_run, apply_plan=args.apply_plan)
+            if not args.dry_run:
                 apply_python_adoption(plan)
             return 0
 
@@ -940,6 +949,8 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
         if args.action == "update-python":
             from research_repo_tools.dependencies import main
 
+            if (args.dry_run or args.apply_plan is not None) and args.adopt_supplier is None:
+                raise ValueError("--dry-run and --apply-plan require --adopt-supplier SOURCE")
             if args.promote is None and (args.promotion_versions or args.promotion_prereleases):
                 raise ValueError("promotion options require --promote SOURCE")
             if args.all_projects or args.adopt_supplier is not None or args.promote is not None:
@@ -948,6 +959,8 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
                 return update(
                     settings,
                     adopt_supplier=args.adopt_supplier,
+                    dry_run=args.dry_run,
+                    apply_plan=args.apply_plan,
                     promote=args.promote,
                     versions=args.promotion_versions,
                     prereleases=args.promotion_prereleases,

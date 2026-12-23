@@ -201,6 +201,36 @@ Set `VERSION` to the target RRT release and preview the edits with
 to compare the declarations with the installed supplier.
 See [workspace inheritance and Clippy conflicts][msrv-guide].
 
+### Keep workflow pins on the supplier release
+
+With a package and templates that include supplier workflow support, name each
+job to update in `pyproject.toml`. Omit either entry if you only need one.
+
+```toml
+[[tool.research-repo-tools.toolchain.supplier-workflows]]
+path = ".github/workflows/ci.yml"
+job = "release-evidence"
+runner = "uvx"
+
+[[tool.research-repo-tools.toolchain.supplier-workflows]]
+path = ".github/workflows/dependabot-auto-merge.yml"
+job = "approve-and-enable-auto-merge"
+reusable = "dependabot-approve.yml"
+```
+
+Run `just shared-python-workflows-check` to compare the declared jobs with
+the current RRT pin without editing the checkout. To change pins, choose
+how to select the release, review the diff and use the ID from that preview.
+
+| Release selection | Preview | Apply reviewed changes |
+| --- | --- | --- |
+| Newest compatible release for the source named by `supplier_update` | `just shared-python-plan` | `just shared-python-update auto ID` |
+| Exact release using the standalone bootstrap | `just shared-python-plan VERSION` | `just shared-python-update VERSION ID` |
+
+Automatic selection requires a [configured source][supplier-adoption].
+An explicit version works even when `supplier_update` is empty. See the
+[supported job shapes and verification steps][supplier-workflows].
+
 ### Validate Semgrep rules
 
 To keep Semgrep out of the bootstrap environment, include `tooling` in `dev`
@@ -213,14 +243,18 @@ dev = [{include-group = "tooling"}, "research-repo-tools[semgrep]==X.Y.Z"]
 tooling = ["research-repo-tools[python-tools]==X.Y.Z"]
 ```
 
-With v0.3.7 and the [Semgrep extra and rule fixtures][shared-rules] configured,
+With the [Semgrep extra and rule fixtures][shared-rules] configured,
 select shared rules by ID alongside your repository's rule file in `pyproject.toml`.
 
 ```toml
 [tool.research-repo-tools.semgrep]
 config = "semgrep.yaml"
 fixtures = "tests/semgrep"
-shared-rules = ["rrt.github-actions.uv-sync-locked-in-workflows"]
+shared-rules = [
+    "rrt.github-actions.external-action-sha-pinned",
+    "rrt.github-actions.external-action-version-comment",
+    "rrt.github-actions.uv-sync-locked-in-workflows",
+]
 ```
 
 Run `just semgrep-validate` to validate the combined rules and `just semgrep-check` to run their fixtures.
@@ -467,6 +501,8 @@ BSD-3-Clause. See [LICENSE][license].
 [security-policy]: https://github.com/acgetchell/research-repo-tools/blob/main/SECURITY.md
 [series-guide]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/REUSING_BENCHMARKS.md#starting-a-benchmark-series-after-earlier-releases
 [shared-rules]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/RUNNING_CHECKS.md#shared-github-actions-rules
+[supplier-adoption]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/UPDATING_DEPENDENCIES.md#automatically-adopting-a-published-supplier
+[supplier-workflows]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/UPDATING_DEPENDENCIES.md#reviewing-supplier-workflow-pins
 [staged-adoption]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/REUSING_BENCHMARKS.md#adopt-the-v037-staged-benchmark-workflow
 [raw-review]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/REUSING_BENCHMARKS.md#reviewing-a-large-archived-payload
 [timing-guide]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/TIMING_COMMANDS.md

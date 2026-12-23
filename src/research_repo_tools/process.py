@@ -120,6 +120,25 @@ def _positive_timeout(value: object, field: str) -> float:
     return float(value)
 
 
+def _arguments(args: object) -> tuple[str, ...]:
+    """Validate the same argument snapshot that the child will receive."""
+    message = "args must be a sequence of strings without NUL"
+    if not isinstance(args, Sequence) or isinstance(args, (str, bytes)):
+        raise TypeError(message)
+    values: list[str] = []
+    for arg in args:
+        if not isinstance(arg, str) or "\x00" in arg:
+            raise TypeError(message)
+        values.append(arg)
+    return tuple(values)
+
+
+def _check_text_codec(encoding: str, errors: str) -> None:
+    """Reject unknown handlers and binary transforms even without text input."""
+    codecs.lookup_error(errors)
+    "".encode(encoding, errors)
+
+
 def run_command_bytes(
     command: str | Path,
     args: Sequence[str] = (),
@@ -138,8 +157,7 @@ def run_command_bytes(
     check=True; timeouts raise TimeoutExpired with captured bytes. OS launch
     errors propagate. Timeout cleanup covers the direct child, not its descendants.
     """
-    if not isinstance(args, Sequence) or isinstance(args, (str, bytes)) or any(not isinstance(arg, str) or "\x00" in arg for arg in args):  # ty: ignore[redundant-condition-strict]  Runtime boundary also protects untyped callers.
-        raise TypeError("args must be a sequence of strings without NUL")
+    args = _arguments(args)
     if input is not None and not isinstance(input, bytes):
         raise TypeError("input must be bytes or None")
     if timeout is not None:
@@ -169,10 +187,7 @@ def run_command(
     """
     if input is not None and not isinstance(input, str):
         raise TypeError("input must be str or None")
-    codecs.lookup_error(errors)
-    # Also reject registered binary transforms (e.g. hex) before launching a
-    # child, including when the caller does not provide text input.
-    "".encode(encoding, errors)
+    _check_text_codec(encoding, errors)
     result = run_command_bytes(command, args, cwd=cwd, env=env, input=None if input is None else input.encode(encoding, errors), timeout=timeout, check=check)
     return subprocess.CompletedProcess(result.args, result.returncode, result.stdout.decode(encoding, errors), result.stderr.decode(encoding, errors))
 
@@ -200,20 +215,21 @@ def run_command_live(
     Timeout cleanup covers the direct child, as for the byte runner; callers
     must arrange separate isolation for descendant processes.
     """
-    if not isinstance(args, Sequence) or isinstance(args, (str, bytes)) or any(not isinstance(arg, str) or "\x00" in arg for arg in args):  # ty: ignore[redundant-condition-strict]  Runtime boundary also protects untyped callers.
-        raise TypeError("args must be a sequence of strings without NUL")
+    args = _arguments(args)
     if timeout is not None:
         timeout = _positive_timeout(timeout, "timeout")
-    for name, markers in (("stdout_markers", stdout_markers), ("stderr_markers", stderr_markers)):
-        if (
-            not isinstance(markers, Sequence) or isinstance(markers, (str, bytes)) or any(not isinstance(marker, bytes) or not marker for marker in markers)  # ty: ignore[redundant-condition-strict]  Runtime boundary also protects untyped callers.
-        ):
-            raise TypeError(f"{name} must be a sequence of nonempty bytes")
+    streams: dict[str, tuple[bytes, ...]] = {}
+    for name, markers in (("stdout", stdout_markers), ("stderr", stderr_markers)):
+        if not isinstance(markers, Sequence) or isinstance(markers, (str, bytes)):
+            raise TypeError(f"{name}_markers must be a sequence of nonempty bytes")
+        required = tuple(markers)
+        if any(not isinstance(marker, bytes) or not marker for marker in required):  # ty: ignore[redundant-condition-strict]  Also protect untyped callers.
+            raise TypeError(f"{name}_markers must be a sequence of nonempty bytes")
+        if required:
+            streams[name] = required
     path = resolve_executable(command, cwd=cwd, env=env)
-    if stdout_markers or stderr_markers:
-        return _run_with_markers(
-            [str(path), *args], cwd=cwd, env=env, timeout=timeout, check=check, streams={"stdout": stdout_markers, "stderr": stderr_markers}
-        )
+    if streams:
+        return _run_with_markers([str(path), *args], cwd=cwd, env=env, timeout=timeout, check=check, streams=streams)
     result = subprocess.run([str(path), *args], cwd=cwd, env=env, check=check, timeout=timeout)
     return subprocess.CompletedProcess(result.args, result.returncode, None, None)
 
@@ -243,11 +259,7 @@ def _run_with_markers(
         # Keep the spool outside the control directory. Windows deletes it
         # when the last inherited delete-sharing handle closes, which may be
         # later than the direct child's exit; control cleanup stays immediate.
-        writers = {
-            name: stack.enter_context(tempfile.NamedTemporaryFile(prefix=f"research-repo-tools-{name}-", buffering=0))
-            for name, markers in streams.items()
-            if markers
-        }
+        writers = {name: stack.enter_context(tempfile.NamedTemporaryFile(prefix=f"research-repo-tools-{name}-", buffering=0)) for name in streams}
         readers = {name: stack.enter_context(open_spool(Path(writer.name))) for name, writer in writers.items()}
         child = stack.enter_context(subprocess.Popen(argv, cwd=cwd, env=env, stdout=writers.get("stdout"), stderr=writers.get("stderr")))
         forwarders: dict[str, subprocess.Popen[bytes]] = {}
@@ -555,6 +567,7 @@ def run_git_command_with_input(
     errors = run_kwargs.pop("errors", None) or "strict"
     if not isinstance(encoding, str) or not isinstance(errors, str):
         raise TypeError("encoding and errors must be strings")
+    _check_text_codec(encoding, errors)
     check = run_kwargs.pop("check")
     run_kwargs.pop("text")
     run_kwargs.pop("universal_newlines", None)

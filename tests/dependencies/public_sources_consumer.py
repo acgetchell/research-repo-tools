@@ -61,7 +61,7 @@ from research_repo_tools.dependency_workflows import apply_source, check_depende
 from research_repo_tools.toml_source import string_literal
 from tests.doubles import Recorder, attribute, expected_call, raises, returns, scripted, substitute, temporary_mapping
 from tests.fixture_environment import uv_environment
-from tests.fixtures import FIXTURES, commit_fixture_tree, directory_alias, fixture_git, fixture_git_text, link_directory, snapshot
+from tests.fixtures import FIXTURES, commit_fixture_tree, directory_alias, fixture_git, fixture_git_text, link_directory, snapshot, supplier
 from tests.fixtures.archives import INERT_MODULE, WheelResponse, fixture_wheel, write_site_packages, zip_bytes
 
 
@@ -732,10 +732,13 @@ class TestSources:
         original = {"source": asdict(source), "version": source.version, "artifacts": [record]}
         assert proof.metadata_sha256 == hashlib.sha256(json.dumps(original, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
-    def test_simple_api_versions_gate_both_metadata_formats(self, subtests) -> None:
+    @pytest.fixture
+    def simple_index(self):
         source = dependency_sources.IndexedRelease("python", "sample-pkg", "1.2.3", "test", "https://index.example/simple", ("files.pythonhosted.org",))
-        page = source.url + "/sample-pkg/"
-        filename = PYTHON_URL.rsplit("/", 1)[1]
+        return source, source.url + "/sample-pkg/", PYTHON_URL.rsplit("/", 1)[1]
+
+    def test_simple_api_versions_gate_both_metadata_formats(self, simple_index, subtests) -> None:
+        source, page, filename = simple_index
         anchor = f'<a href="{PYTHON_URL}#sha256={DIGEST}">{filename}</a>'
         upload = {"filename": filename, "url": PYTHON_URL, "hashes": {"sha256": DIGEST}, "size": 123}
         for version in (None, "1.4", "2.0", "1.2a1"):
@@ -750,10 +753,8 @@ class TestSources:
                         with pytest.raises(ValueError, match="unsupported Simple API version"):
                             verify_source(source, provider=self.provider)
 
-    def test_simple_html_ignores_placeholders_and_rejects_wheels_without_links(self, subtests) -> None:
-        source = dependency_sources.IndexedRelease("python", "sample-pkg", "1.2.3", "test", "https://index.example/simple", ("files.pythonhosted.org",))
-        page = source.url + "/sample-pkg/"
-        filename = PYTHON_URL.rsplit("/", 1)[1]
+    def test_simple_html_ignores_placeholders_and_rejects_wheels_without_links(self, simple_index, subtests) -> None:
+        source, page, filename = simple_index
         wheel = f'<a href="{PYTHON_URL}#sha256={DIGEST.upper()}">{filename}</a>'
         self.provider.responses[page] = ('<a id="top"></a><a id="intro">Introduction</a><a href="">Back to top</a>' + wheel).encode()
         (artifact,) = verify_source(source, provider=self.provider).artifacts
@@ -764,10 +765,8 @@ class TestSources:
                 with pytest.raises(ValueError, match="Simple artifact link"):
                     verify_source(source, provider=self.provider)
 
-    def test_simple_wheel_urls_reject_whitespace_before_url_parsing(self, subtests) -> None:
-        source = dependency_sources.IndexedRelease("python", "sample-pkg", "1.2.3", "test", "https://index.example/simple", ("files.pythonhosted.org",))
-        page = source.url + "/sample-pkg/"
-        filename = PYTHON_URL.rsplit("/", 1)[1]
+    def test_simple_wheel_urls_reject_whitespace_before_url_parsing(self, simple_index, subtests) -> None:
+        source, page, filename = simple_index
         for url in (" " + PYTHON_URL, PYTHON_URL.replace("files.", "files.\t"), PYTHON_URL.replace(filename, "\n" + filename)):
             href = f"{url}#sha256={DIGEST}"
             upload = {"filename": filename, "url": href, "hashes": {"sha256": DIGEST}}
@@ -777,13 +776,13 @@ class TestSources:
                     with pytest.raises(ValueError, match="whitespace or control characters"):
                         verify_source(source, provider=self.provider)
 
-    def test_simple_json_wheel_size_depends_on_the_declared_version(self, subtests) -> None:
-        source = dependency_sources.IndexedRelease("python", "sample-pkg", "1.2.3", "test", "https://index.example/simple", ("files.pythonhosted.org",))
-        upload = {"filename": PYTHON_URL.rsplit("/", 1)[1], "url": PYTHON_URL, "hashes": {"sha256": DIGEST}}
+    def test_simple_json_wheel_size_depends_on_the_declared_version(self, simple_index, subtests) -> None:
+        source, page, filename = simple_index
+        upload = {"filename": filename, "url": PYTHON_URL, "hashes": {"sha256": DIGEST}}
         for version in ("1.0", "1.1", "1.10"):
             for fields in ({}, {"size": None}, {"size": False}, {"size": 0}, {"size": 81}):
                 with subtests.test(version=version, fields=fields):
-                    self.provider.put(source.url + "/sample-pkg/", {"name": "sample-pkg", "meta": {"api-version": version}, "files": [upload | fields]})
+                    self.provider.put(page, {"name": "sample-pkg", "meta": {"api-version": version}, "files": [upload | fields]})
                     size = fields.get("size")
                     if size == 81 or (version == "1.0" and size is None):
                         (artifact,) = verify_source(source, provider=self.provider).artifacts
@@ -792,9 +791,8 @@ class TestSources:
                         with pytest.raises(ValueError, match="size"):
                             verify_source(source, provider=self.provider)
 
-    def test_simple_json_hash_fragments_bind_the_selected_download(self, subtests) -> None:
-        source = dependency_sources.IndexedRelease("python", "sample-pkg", "1.2.3", "test", "https://index.example/simple", ("files.pythonhosted.org",))
-        filename = PYTHON_URL.rsplit("/", 1)[1]
+    def test_simple_json_hash_fragments_bind_the_selected_download(self, simple_index, subtests) -> None:
+        source, page, filename = simple_index
         hashes = {"sha256": DIGEST, "sha512": "c" * 128}
         for href, declared, error in (
             (PYTHON_URL + "#sha256=" + DIGEST, hashes, None),
@@ -814,7 +812,7 @@ class TestSources:
             (PYTHON_URL.replace("files.pythonhosted.org", "other.example") + "#sha256=" + DIGEST, hashes, "supported registry URL"),
         ):
             with subtests.test(href=href, hashes=declared):
-                self.provider.put(source.url + "/sample-pkg/", {"name": "sample-pkg", "files": [{"filename": filename, "url": href, "hashes": declared}]})
+                self.provider.put(page, {"name": "sample-pkg", "files": [{"filename": filename, "url": href, "hashes": declared}]})
                 if error:
                     with pytest.raises(ValueError, match=error):
                         verify_source(source, provider=self.provider)
@@ -822,10 +820,8 @@ class TestSources:
                     (wheel,) = verify_source(source, provider=self.provider).artifacts
                     assert (wheel.url, wheel.sha256) == (PYTHON_URL, DIGEST)
 
-    def test_simple_json_filename_is_independent_of_an_authorized_download_path(self) -> None:
-        source = dependency_sources.IndexedRelease("python", "sample-pkg", "1.2.3", "test", "https://index.example/simple", ("files.pythonhosted.org",))
-        page = source.url + "/sample-pkg/"
-        filename = PYTHON_URL.rsplit("/", 1)[1]
+    def test_simple_json_filename_is_independent_of_an_authorized_download_path(self, simple_index) -> None:
+        source, page, filename = simple_index
         url = "https://files.pythonhosted.org/download/42"
         record = {"filename": filename, "url": url, "hashes": {"sha256": DIGEST}}
         self.provider.put(page, {"meta": {"api-version": "1.0"}, "name": "sample-pkg", "files": [record]})
@@ -1741,7 +1737,100 @@ class TestSourceWorkflows:
     def test_workspace_supplier_adopts_and_rolls_back_member_declarations(self) -> None:
         self._exercise_registry_adoption(workspace=True)
 
-    def _exercise_registry_adoption(self, *, workspace: bool) -> None:
+    @pytest.mark.parametrize("workspace", [False, True])
+    def test_managed_supplier_reviews_workflow_and_source_together(self, workspace) -> None:
+        self._exercise_registry_adoption(workspace=workspace, workflows=True)
+
+    def test_managed_supplier_reviews_source_without_workflows(self) -> None:
+        self._exercise_registry_adoption(workspace=False, source_only=True)
+
+    def test_managed_supplier_retains_git_pin_during_maintenance(self, capsys) -> None:
+        from research_repo_tools import toolchain_config
+
+        self.python(git=True)
+        policy = self.root / "dependency-sources.toml"
+        policy.write_bytes(policy.read_bytes().replace(b"sample-pkg", b"research-repo-tools"))
+        lock = self.root / "uv.lock"
+        lock.write_bytes(lock.read_bytes().replace(b"sample-pkg", b"research-repo-tools"))
+        manifest = self.root / "pyproject.toml"
+        manifest.write_bytes(
+            (
+                '[project]\nname="consumer"\nversion="0.1.0"\nrequires-python=">=3.15"\n'
+                '[dependency-groups]\ndev=["research-repo-tools==1.2.3"]\n[tool.uv]\npackage=false\n'
+                f'[tool.uv.sources]\nresearch-repo-tools={{git="https://github.com/example/upstream.git",rev="{COMMIT}"}}\n' + supplier.CALLER_POLICY
+            ).encode()
+        )
+        caller = self.root / supplier.CALLER
+        caller.parent.mkdir(parents=True)
+        caller.write_bytes(supplier.caller())
+        self.provider.put("https://api.github.com/repos/example/upstream", {"id": 42, "full_name": "example/upstream"})
+        self.provider.put("https://pypi.org/pypi/research-repo-tools/json", {"info": {"name": "research-repo-tools"}, "releases": {}})
+        args = ["--root", str(self.root), "deps", "update-python", "--adopt-supplier", "upstream"]
+        before = snapshot(self.root)
+        tools = toolchain_config.Toolchain(self.root, "0.12.19", "3.15", None, ())
+        with (
+            attribute(python_promotion, "HttpSourceProvider", returns(self.provider)),
+            attribute(toolchain_config, "load", returns(tools)),
+            attribute(toolchain.Runtime, "inspect", returns([])),
+            attribute(toolchain.Runtime, "project_environment", returns({})),
+            attribute(python_updates, "run_command_live", Recorder()) as commands,
+        ):
+            assert cli.main(args) == 0, capsys.readouterr().err
+            assert "Retained upstream" in capsys.readouterr().out
+            assert [call.args[1][0] for call in commands.calls] == ["lock", "sync"]
+            assert cli.main([*args, "--dry-run"]) == 0
+            assert "Plan ID:" not in capsys.readouterr().out
+            assert cli.main([*args, "--apply-plan", "obsolete"]) == 1
+            assert "no eligible" in capsys.readouterr().err
+            assert len(commands.calls) == 2
+        assert snapshot(self.root) == before
+
+    def test_managed_supplier_workflow_only_review_binds_nested_project(self, capsys) -> None:
+        self.python()
+        project = self.root / "tools"
+        project.mkdir()
+        manifest, lock = project / "pyproject.toml", project / "uv.lock"
+        manifest.write_bytes(
+            b'[project]\nname="consumer"\nversion="0.1.0"\nrequires-python=">=3.15"\n'
+            b'[dependency-groups]\ndev=["research-repo-tools==1.2.3.0"]\n[tool.uv]\npackage=false\n'
+        )
+        (self.root / "pyproject.toml").write_bytes(('[tool.research-repo-tools.deps]\npyproject="tools/pyproject.toml"\n' + supplier.CALLER_POLICY).encode())
+        (self.root / "uv.lock").rename(lock)
+        lock.write_bytes(lock.read_bytes().replace(b"sample-pkg", b"research-repo-tools").replace(b"sample_pkg", b"research_repo_tools"))
+        policy = self.root / "dependency-sources.toml"
+        policy.write_bytes(
+            policy.read_bytes().replace(b"sample-pkg", b"research-repo-tools").replace(b"[projects.main]", b'[projects.main]\ndirectory="tools"')
+        )
+        caller = self.root / supplier.CALLER
+        caller.parent.mkdir(parents=True)
+        caller.write_bytes(supplier.caller())
+        self.provider.put("https://pypi.org/pypi/research-repo-tools/json", {"info": {"name": "research-repo-tools"}, "releases": {}})
+        self.provider.responses.update(supplier.release("1.2.3"))
+        args = ["--root", str(self.root), "deps", "update-python", "--adopt-supplier", "upstream"]
+        check = ["--root", str(self.root), "toolchain", "supplier-workflows-check"]
+        before = snapshot(self.root)
+        with (
+            attribute(python_promotion, "HttpSourceProvider", returns(self.provider)),
+            attribute(dependency_sources, "HttpSourceProvider", returns(self.provider)),
+        ):
+            assert cli.main(check) == 1
+            assert supplier.COMMIT in capsys.readouterr().out
+            assert cli.main([*args, "--dry-run"]) == 0, capsys.readouterr().err
+            apply = [*args, "--apply-plan", capsys.readouterr().out.split("Plan ID: ")[1].splitlines()[0]]
+            assert snapshot(self.root) == before
+            for path in (manifest, lock):
+                original = path.read_bytes()
+                path.write_bytes(original + b"# local edit\n")
+                edited = snapshot(self.root)
+                assert cli.main(apply) == 1
+                assert "changed since preview" in capsys.readouterr().err
+                assert snapshot(self.root) == edited
+                path.write_bytes(original)
+            assert cli.main(apply) == 0
+            assert snapshot(self.root) == before | {supplier.CALLER: supplier.caller("1.2.3", supplier.COMMIT)}
+            assert cli.main(check) == 0
+
+    def _exercise_registry_adoption(self, *, workspace: bool, workflows: bool = False, source_only: bool = False) -> None:
         """Exercise selection, installation failure, recovery, and repeated adoption via the CLI."""
         from research_repo_tools import cli, python_promotion, python_updates, toolchain, toolchain_config, tooling_runtime
 
@@ -1818,6 +1907,12 @@ class TestSourceWorkflows:
             ]
 
         self.provider.put(release_api, {"info": {"name": name, "version": "1.3.0"}, "urls": uploads("1.3.0")})
+        caller = self.root / supplier.CALLER
+        if workflows:
+            manifest.write_bytes(manifest.read_bytes() + supplier.CALLER_POLICY.encode())
+            caller.parent.mkdir(parents=True)
+            caller.write_bytes(supplier.caller("1.2.3"))
+            self.provider.responses.update(supplier.release("1.3.0", uploads("1.3.0")))
         narrowed_api = f"https://pypi.org/pypi/{name}/2.3.1/json"
         self.provider.put(narrowed_api, {"info": {"name": name, "version": "2.3.1"}, "urls": [u | {"requires_python": ">=3.15.2"} for u in uploads("2.3.1")]})
         yanked_api = f"https://pypi.org/pypi/{name}/2.4.0/json"
@@ -1865,6 +1960,8 @@ class TestSourceWorkflows:
 
         def sync(_uv, args, **_kwargs) -> None:
             if args[0] == "sync":
+                if workflows:
+                    assert caller.read_bytes() == supplier.caller("1.3.0", supplier.COMMIT)
                 if b"inherit-rust=true" in manifest.read_bytes():
                     assert Counter([value for option, value in zip(args, args[1:], strict=False) if option == "--group"]) == Counter(
                         {"dev", "tooling", supplier_group}
@@ -1903,6 +2000,7 @@ class TestSourceWorkflows:
         sync_tools = Recorder()
         with (
             attribute(python_promotion, "HttpSourceProvider", returns(self.provider)),
+            attribute(dependency_sources, "HttpSourceProvider", returns(self.provider)),
             attribute(python_promotion, "_selection", select_before_edit),
             attribute(self.provider, "read", read_after_revert),
             attribute(python_promotion.platform, "python_version", returns("3.15.3")),
@@ -1921,6 +2019,60 @@ class TestSourceWorkflows:
             assert not resolver.calls
             assert snapshot(self.root) == before
             self.provider.put(yanked_api, {"info": {"name": name, "version": "2.4.0"}, "urls": yanked_uploads})
+            if workflows or source_only:
+                with contextlib.redirect_stdout(io.StringIO()) as preview:
+                    assert cli.main([*arguments, "--dry-run"]) == 0, errors.getvalue()
+                assert snapshot(self.root) == before
+                output = preview.getvalue()
+                assert all(name in output for name in ("dependency-sources.toml", "uv.lock", "pyproject.toml"))
+                reviewed = [*arguments, "--apply-plan", output.split("Plan ID: ")[1].splitlines()[0]]
+                if workflows:
+                    assert supplier.CALLER in output and supplier.COMMIT in output
+                    caller.write_bytes(caller.read_bytes() + b"# edited\n")
+                    assert cli.main(reviewed) == 1
+                    assert "changed since preview" in errors.getvalue()
+                    assert snapshot(self.root) == before | {supplier.CALLER: before[supplier.CALLER] + b"# edited\n"}
+                    caller.write_bytes(before[supplier.CALLER])
+                if workspace:
+                    cleanup = files._cleanup_temporary_paths
+
+                    def interrupt(paths, preserved=None):
+                        cleanup(paths, preserved)
+                        if caller.read_bytes() == supplier.caller("1.3.0", supplier.COMMIT):
+                            assert b"1.3.0" in lock.read_bytes()
+                            raise KeyboardInterrupt
+
+                    with attribute(files, "_cleanup_temporary_paths", interrupt), pytest.raises(KeyboardInterrupt):
+                        cli.main(reviewed)
+                    assert snapshot(self.root) == before
+                assert cli.main(reviewed) == 1
+                assert "installed bytes differ" in errors.getvalue()
+                assert snapshot(self.root) == before
+                installed.action = original_install
+                with (
+                    attribute(registry, "_json", lambda url: json.loads(self.provider.read(url))),
+                    attribute(_registry_requests._OPENER, "open", lambda req, **kwargs: WheelResponse(req.full_url, wheel_payload)),
+                ):
+                    assert cli.main(reviewed) == 0, errors.getvalue()
+                assert b"1.3.0" in policy.read_bytes() and b"1.3.0" in manifest.read_bytes()
+                assert rust.read_bytes() == original_rust and cargo.read_bytes() == original_msrv
+                if workspace:
+                    assert b"1.3.0" in member.read_bytes()
+                if source_only:
+                    assert not caller.exists()
+                    return
+                assert caller.read_bytes() == supplier.caller("1.3.0", supplier.COMMIT)
+                caller.write_bytes(before[supplier.CALLER])
+                with contextlib.redirect_stdout(io.StringIO()) as stale:
+                    assert cli.main([*arguments, "--dry-run"]) == 0, errors.getvalue()
+                assert caller.read_bytes() == before[supplier.CALLER]
+                assert supplier.COMMIT in stale.getvalue()
+                assert cli.main([*arguments, "--apply-plan", stale.getvalue().split("Plan ID: ")[1].splitlines()[0]]) == 0, errors.getvalue()
+                assert caller.read_bytes() == supplier.caller("1.3.0", supplier.COMMIT)
+                with contextlib.redirect_stdout(io.StringIO()) as repeat:
+                    assert cli.main([*arguments, "--dry-run"]) == 0, errors.getvalue()
+                assert supplier.CALLER not in repeat.getvalue()
+                return
             self.provider.calls.clear()
             assert cli.main(arguments) == 1
             assert "installed bytes differ" in errors.getvalue()

@@ -342,13 +342,31 @@ semgrep-validate:
 setup:
     uv run --locked --managed-python --only-group tooling research-repo-tools setup
 
-# Preview mandatory Python-minimum and optional tool-profile adoption outside the old environment.
-shared-python-plan version:
-    uv run --no-config --no-project --isolated --managed-python --script python-bootstrap.py "$1" --dry-run
+# Preview the configured supplier update or pass an exact version for standalone migration.
+shared-python-plan version="auto":
+    if [ "$1" = auto ]; then \
+        supplier={{ quote(supplier_update) }}; \
+        uv run --isolated --locked --only-group tooling research-repo-tools deps update-python \
+            --adopt-supplier "${supplier:?Set supplier_update in the Justfile or pass an exact version}" --dry-run; \
+    else \
+        uv run --no-config --no-project --isolated --managed-python --script python-bootstrap.py "$1" --dry-run; \
+    fi
 
-# Apply the validated shared-package/Python/tool-profile migration and recreate the environment.
-shared-python-update version:
-    uv run --no-config --no-project --isolated --managed-python --script python-bootstrap.py "$1" --apply
+# Apply a reviewed update with auto ID or migrate to an exact version with VERSION [ID].
+shared-python-update version plan_id="":
+    if [ "$1" = auto ]; then \
+        supplier={{ quote(supplier_update) }}; \
+        uv run --isolated --locked --only-group tooling research-repo-tools deps update-python \
+            --adopt-supplier "${supplier:?Set supplier_update in the Justfile}" --apply-plan "${2:?Pass the plan ID from just shared-python-plan}"; \
+    elif [ -n "$2" ]; then \
+        uv run --no-config --no-project --isolated --managed-python --script python-bootstrap.py "$1" --apply-plan "$2"; \
+    else \
+        uv run --no-config --no-project --isolated --managed-python --script python-bootstrap.py "$1" --apply; \
+    fi
+
+# Verify declared workflow pins against the exact current published supplier.
+shared-python-workflows-check:
+    uv run --isolated --locked --only-group tooling research-repo-tools toolchain supplier-workflows-check
 
 # Create and verify the local annotated tag against the reviewed commit.
 tag tag *args:

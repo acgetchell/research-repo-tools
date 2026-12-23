@@ -16,6 +16,11 @@ Use [installation and recovery](INSTALLING.md) for provisioning failures and
 
 ## Shared Python adoption
 
+Use `just shared-python-plan` with a [configured source](#automatically-adopting-a-published-supplier)
+to select a compatible release automatically. Pass an exact version for a
+standalone migration, including when the current project environment cannot
+run the updater.
+
 Every managed consumer automatically inherits the exact installed release's
 published `Requires-Python` minimum. Current releases require Python 3.15.
 This language-feature guard applies to installable applications and dependency-only
@@ -49,10 +54,13 @@ already has the helper and adoption recipes, use the exact target version in the
 just templates python-bootstrap.py --output python-bootstrap.py
 ```
 
-Merge any missing adoption recipes from `just templates justfile` into the
-consumer's Justfile. If the `templates` recipe itself is missing, use the
+Merge the `shared-python-*` recipes and the `supplier_update` setting from
+`just templates justfile` into the consumer's Justfile. Leave the setting
+empty for standalone use. If the `templates` recipe itself is missing, use the
 [tooling-only template export](../README.md#install-with-uv) with the existing pin.
-Set `VERSION` to the selected published release. Review the preview before applying it.
+Set `VERSION` to the selected published release. Review the preview before
+applying it. For [workflow edits](#reviewing-supplier-workflow-pins), append
+the preview's plan ID to the update command.
 
 ```sh
 just shared-python-plan "$VERSION"
@@ -251,10 +259,10 @@ Otherwise align the explicit setting before adoption.
 ### Automatically adopting a published supplier
 
 Automatic adoption runs the updater from the consumer's locked `tooling` group.
-Merge the matching template's `update-python-dependencies` recipe and
-`supplier_update` setting into the Justfile. Declare the exact published package
-pin from the main project's manifest and lock in `dependency-sources.toml`.
-For a single Python project at the repository root:
+Merge the matching template's `shared-python-*` and `update-python-dependencies`
+recipes and `supplier_update` setting into the Justfile. In `dependency-sources.toml`,
+declare the exact published package pin from the main project's manifest and
+lock. This example uses a single Python project at the repository root.
 
 ```toml
 schema = 1
@@ -270,11 +278,17 @@ package = "research-repo-tools"
 version = "0.3.1"
 ```
 
-Set `supplier_update := "tooling"` to select that entry. On subsequent runs,
-`just update-python-dependencies` checks for a newer compatible release;
-`just update` includes the same check. The recipe runs the updater in an
-isolated environment using the locked `tooling` group and passes
-`--adopt-supplier tooling` to `deps update-python`.
+Set `supplier_update := "tooling"` to select that entry. Run
+`just shared-python-plan` without a version to preview the source, manifest,
+lock and any [declared workflow edits](#reviewing-supplier-workflow-pins).
+After review, run `just shared-python-update auto ID` with the printed plan ID.
+The ID is required even for a source update without workflow declarations.
+An explicit version always selects the standalone bootstrap.
+
+For routine maintenance, `just update-python-dependencies` checks for a newer
+compatible release. `just update` includes the same check. With the setting
+above, the recipe runs `deps update-python --all-projects --adopt-supplier tooling`
+in an isolated environment.
 For the first upgrade from v0.3.0, follow the
 [migration instructions](migration.md#upgrading-from-v030-to-v031).
 
@@ -310,6 +324,65 @@ Python-tool pins. Set `--source-policy dependency-sources.toml --selection tooli
 on isolated recipes and workflows that can trust the same declaration. For
 release controllers using an independently reviewed source, verify their exact
 selector through that controller's approval process.
+
+### Reviewing supplier workflow pins
+
+Use the [job declarations in the README](../README.md#keep-workflow-pins-on-the-supplier-release)
+with the matching Justfile and `python-bootstrap.py`. Each entry selects a
+single workflow and job. Other jobs keep their own policy. Leave a supplier
+call out of competing Actions update groups. Keep the consumer's approval
+and allowlist checks in place.
+
+- `runner = "uvx"` selects one checkout-free job with a SHA-pinned
+  `astral-sh/setup-uv` and one literal `with.version`. The version follows
+  `tool.uv.required-version` in the main manifest. Run the signer in the
+  runner's temporary directory. The command starts with
+  `uvx --no-config --isolated --managed-python`, takes a UTC
+  `--exclude-newer` and `--from research-repo-tools==X.Y.Z`, and invokes
+  `python -I`. A literal `--python 3.15` selector is optional. In a literal
+  `run: |` block, end the command with `python -I - <<'PY'` and put
+  `PY` on its own line after the Python body. Shell continuations may
+  separate the uvx options. For a custom `shell`, end the command with
+  `python -I "{0}"` and put Python in `run`. Extra interpreter arguments
+  or commands after the closing delimiter stop the update. Only the three
+  pins change.
+- `reusable` names a workflow in `acgetchell/research-repo-tools/.github/workflows/`.
+  The selected job must already call it by full commit SHA with an inline
+  version comment. The updater checks the published release, peels annotated
+  tags, verifies the commit's package name and version and checks for
+  `workflow_call`. A different commit already labeled with the target
+  release requires manual review.
+
+The cutoff is the first whole UTC second after the last verified PyPI upload,
+including the wheel and source archive. A separate probe uses the pinned uv
+outside the checkout to resolve that requirement and check the installed
+distribution. It never runs the workflow script. These online checks may
+populate uv caches and download interpreters.
+
+Run `just shared-python-workflows-check` (`toolchain supplier-workflows-check`)
+for a read-only comparison with the current exact published package pin.
+Drift prints a diff and returns nonzero. Invalid targets or failed resolution
+also return nonzero. The check does not search for a newer release.
+
+For [automatic adoption](#automatically-adopting-a-published-supplier),
+`just shared-python-plan` runs `deps update-python --adopt-supplier SOURCE --dry-run`.
+Use `just shared-python-update auto ID` to pass `--apply-plan ID` for that source.
+This can repair a stale workflow even when the package is current.
+Approval covers the selected project's manifest and lock, including when
+they live in a subdirectory.
+If no release qualifies for a Git pin, the preview reports retention and
+issues no ID. Ordinary maintenance leaves the workflow pins unchanged.
+Run `just update-python-dependencies` separately for general upgrades and
+inherited Rust settings.
+
+For standalone adoption, `just shared-python-plan VERSION` runs the selected
+release. Pass the preview's ID to `just shared-python-update VERSION ID`.
+Both CLI paths require a reviewed plan ID before changing workflows. An
+ordinary update that would edit a workflow stops before publication. A changed
+target or candidate requires a new preview. Missing, ambiguous and aliased
+targets are rejected. Unrelated comments, permissions, anchors and line
+endings are preserved. Caught failures restore the published files and
+environment through the existing adoption recovery path.
 
 ### Promoting an exact development pin
 

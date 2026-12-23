@@ -16,6 +16,7 @@ from dataclasses import asdict, dataclass
 from datetime import date, datetime, time
 from pathlib import Path
 
+from research_repo_tools._parsed_values import positive_integer
 from research_repo_tools.evidence import _load_json, _object, _pairs, _string, deterministic_json
 from research_repo_tools.process import ExecutableNotFoundError, _host_system_machine, cpu_description, run_command
 from research_repo_tools.publication import _path
@@ -152,8 +153,7 @@ def capture_host(root: Path, *, probes: tuple[tuple[str, tuple[str, ...]], ...] 
     Counts describe the host, not process affinity, container quotas or available RAM.
     Tool failures and unavailable OS facilities produce unknown values independently.
     """
-    if type(timeout) is not int or timeout <= 0:
-        raise ValueError("probe timeout must be a positive integer")
+    positive_integer(timeout, "probe timeout")
     if len(dict(probes)) != len(probes):
         raise ValueError("probe names must be unique")
     for name, command in probes:

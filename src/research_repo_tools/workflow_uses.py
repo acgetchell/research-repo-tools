@@ -118,6 +118,11 @@ def references(path: Path, text: str) -> tuple[Use, ...]:
     """
     shared: set[int] = set()
     top = _document(path, text, shared=shared)
+    return _references(path, top, shared)
+
+
+def _references(path: Path, top: dict[str, Node], shared: set[int]) -> tuple[Use, ...]:
+    """Collect references from a validated document, retaining its node identities."""
     uses: list[Use] = []
 
     def collect(node: Node, context: str) -> None:

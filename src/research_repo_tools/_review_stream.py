@@ -61,10 +61,8 @@ def stream_review(
                         if not finished:
                             time.sleep(0.01)
                     if not finished and timeout is not None and time.monotonic() - started >= timeout:
-                        _stop(process)
                         return FailedReview(124, "CodeRabbit timed out; review is unavailable")
             except KeyboardInterrupt:
-                _stop(process)
                 return FailedReview(130, "CodeRabbit review interrupted")
             finally:
                 _stop(process)

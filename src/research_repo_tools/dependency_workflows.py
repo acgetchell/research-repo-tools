@@ -56,6 +56,7 @@ class SourcePlan:
     streamed: tuple[tuple[Path, str], ...]
     inventory: tuple[Path, ...]
     writes: tuple[tuple[Path, bytes], ...]
+    attested_commit: GitCommit | None
 
     def __init__(self) -> None:
         raise TypeError("use plan_source to obtain a SourcePlan")
@@ -374,6 +375,7 @@ def _plan_verified_source(
     *,
     observed: InputSnapshot,
     transition_policy: bytes | None = None,
+    attested_commit: GitCommit | None = None,
 ) -> SourcePlan:
     """Resolve and validate a source transition in a disposable copy of the captured checkout."""
     project_root = inside(root, selection.project.directory)
@@ -458,6 +460,7 @@ def _plan_verified_source(
         ("streamed", tuple(streamed)),
         ("inventory", files),
         ("writes", tuple(changes.items())),
+        ("attested_commit", attested_commit),
     ):
         object.__setattr__(result, key, value)
     result.verify_inventory()

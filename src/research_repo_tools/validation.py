@@ -9,6 +9,7 @@ import tomllib
 from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 
+from research_repo_tools._parsed_values import positive_integer
 from research_repo_tools.evidence import _load_json, _object, _string, deterministic_json, fingerprint_files, sha256
 from research_repo_tools.files import _validate_distinct_paths, replace_many
 from research_repo_tools.measurement import _strings, resolve_revision
@@ -50,9 +51,7 @@ def _read_checks(declaration: bytes):
         name = _string(check["name"], "check name")
         command = _strings(check["command"], "check command")
         expected = _strings(check.get("expect", []), "expected markers", nonempty=False)
-        timeout = check.get("timeout", 300)
-        if type(timeout) is not int or timeout <= 0:
-            raise ValueError("check timeout must be a positive integer")
+        timeout = positive_integer(check.get("timeout", 300), "check timeout")
         checks.append((name, command, expected, timeout))
     if len({check[0] for check in checks}) != len(checks):
         raise ValueError("validation check names must be unique and select known entries")

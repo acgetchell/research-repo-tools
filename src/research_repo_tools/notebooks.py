@@ -21,6 +21,7 @@ from typing import Any, Literal
 
 from research_repo_tools import _strict_json, files, toolchain, toolchain_config
 from research_repo_tools._diagnostics import workflow_diagnostic
+from research_repo_tools._parsed_values import positive_integer
 from research_repo_tools._python_probe import isolated_args
 from research_repo_tools._venv_config import environment_python
 from research_repo_tools.config import Config, notebook_output_policy
@@ -439,9 +440,7 @@ def _execute_reports(
 ) -> tuple[NotebookExecution, ...]:
     """Write each executed notebook and its report together, stopping after the first execution failure."""
     options = settings.notebooks
-    limit = options.timeout if timeout is None else timeout
-    if type(limit) is not int or limit <= 0:
-        raise ValueError("notebook timeout must be a positive integer")
+    limit = positive_integer(options.timeout if timeout is None else timeout, "notebook timeout")
     working = settings.path(options.cwd if cwd is None else cwd).resolve()
     if not working.is_dir():
         raise ValueError(f"notebook working directory does not exist: {working}")
