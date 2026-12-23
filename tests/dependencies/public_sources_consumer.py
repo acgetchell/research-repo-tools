@@ -1742,6 +1742,18 @@ class TestSourceWorkflows:
     def test_managed_supplier_reviews_workflow_and_source_together(self, workspace) -> None:
         self._exercise_registry_adoption(workspace=workspace, workflows=True)
 
+    @pytest.mark.parametrize("options", [["--dry-run"], ["--apply-plan", "obsolete"]])
+    def test_supplier_preview_and_apply_require_a_source(self, options, capsys) -> None:
+        self.python()
+        before = snapshot(self.root)
+        assert cli.main(["--root", str(self.root), "deps", "update-python", *options]) == 1
+        assert "require --adopt-supplier SOURCE" in capsys.readouterr().err
+        assert snapshot(self.root) == before
+
+    def test_supplier_api_rejects_combined_preview_and_apply(self) -> None:
+        with pytest.raises(ValueError, match="choose one supplier adoption mode"):
+            python_updates.update(config.load(root=self.root), adopt_supplier="upstream", dry_run=True, apply_plan="obsolete")
+
     def test_managed_supplier_reviews_source_without_workflows(self) -> None:
         self._exercise_registry_adoption(workspace=False, source_only=True)
 
@@ -2062,6 +2074,22 @@ class TestSourceWorkflows:
                 assert cli.main(reviewed) == 1
                 assert "installed bytes differ" in errors.getvalue()
                 assert snapshot(self.root) == before
+                if workflows:
+                    concurrent = supplier.caller("1.3.0", supplier.COMMIT) + b"# concurrent edit\n"
+
+                    def edit_after_sync(*args, **kwargs):
+                        assert caller.read_bytes() == supplier.caller("1.3.0", supplier.COMMIT)
+                        caller.write_bytes(concurrent)
+
+                    with attribute(installed, "action", edit_after_sync):
+                        assert cli.main(reviewed) == 1
+                    assert "supplier workflow changed during adoption" in errors.getvalue()
+                    assert snapshot(self.root) == before | {supplier.CALLER: concurrent}
+                    caller.write_bytes(before[supplier.CALLER])
+                    with attribute(python_updates, "_installed_supplier", returns(None)):
+                        assert cli.main(reviewed) == 1
+                    assert "supplier adoption requires an installed" in errors.getvalue()
+                    assert snapshot(self.root) == before
                 installed.action = original_install
                 with (
                     attribute(registry, "_json", lambda url: json.loads(self.provider.read(url))),

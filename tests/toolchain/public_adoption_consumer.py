@@ -182,6 +182,15 @@ def test_supplier_workflows_reject_checkout_uv(workflow_consumer, monkeypatch):
     assert snapshot(root) == before
 
 
+def test_supplier_workflows_check_rejects_missing_file(workflow_consumer, capsys):
+    root, caller, _ = workflow_consumer
+    caller.rename(caller.with_name("renamed.yml"))
+    before = snapshot(root)
+    assert cli.main(["--root", str(root), "toolchain", "supplier-workflows-check"]) == 1
+    assert "expected a regular supplier workflow" in capsys.readouterr().err
+    assert snapshot(root) == before
+
+
 def test_supplier_workflows_exact_path_spelling(workflow_consumer, monkeypatch):
     root, caller, _ = workflow_consumer
     # Model a case-insensitive filesystem by returning a differently cased
@@ -215,6 +224,7 @@ def test_supplier_workflows_reject_unrepresentable_cutoff(workflow_consumer, mon
     ("old", "new", "message"),
     [
         (b'"draft": false', b'"draft": true', "published stable"),
+        (b"c" * 40 + b'", "object"', b"d" * 40 + b'", "object"', "annotated tag object identity changed"),
         (b'version="0.1.7"', b'version="0.1.6"', "release commit does not supply"),
         (b"on: workflow_call", b"on: {push: {}}", "does not declare workflow_call"),
     ],
@@ -318,6 +328,7 @@ def test_adoption_interrupt_during_publication_cleanup(consumer, monkeypatch):
         ("signer", b"  sign:", b"  sign: &shared\n    name: sign", "unaliased"),
         ("signer", b"  sign:", b"  missing:", "missing"),
         ("caller", b"approve.yml@", b"other.yml@", "approve.yml"),
+        ("caller", b"a" * 40, b"v0.1.6", "full commit SHAs"),
         ("caller", b"# v0.1.6", b"# v0.1.7", "different commit"),
         ("caller", b"# v0.1.6", b"# 0.1.7", "different commit"),
         ("caller", b"uses: '", b"uses: &target '", "anchors"),
@@ -337,11 +348,33 @@ def test_supplier_workflows_reject_unsafe_targets(workflow_consumer, target, old
     assert snapshot(root) == before
 
 
-@pytest.mark.parametrize("override", [{"runner": "uvx", "reusable": "approve.yml"}, {"runner": "uvx", "path": "../ci.yaml"}, {"runner": "uvx"}])
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"runner": "uvx", "reusable": "approve.yml"},
+        {"runner": "uvx", "path": "../ci.yaml"},
+        {"runner": "uvx", "path": "docs/ci.yaml"},
+        {"runner": "uvx", "job": "sign*"},
+        {"reusable": "sub/approve.yml"},
+        {"runner": "uvx"},
+    ],
+)
 def test_supplier_workflow_declarations_are_exact_and_unique(tmp_path, override):
-    target = {"path": supplier.SIGNER, "job": "sign", "runner": "uvx"}
+    target = {"path": supplier.SIGNER, "job": "sign"}
     with pytest.raises(ValueError, match="supplier-workflows|relative path"):
-        config.parse({"toolchain": {"supplier-workflows": [target, target | override]}}, root=tmp_path)
+        config.parse({"toolchain": {"supplier-workflows": [target | {"runner": "uvx"}, target | override]}}, root=tmp_path)
+
+
+def test_supplier_workflows_require_uv_pin(workflow_consumer):
+    root, _, _ = workflow_consumer
+    manifest = root / "pyproject.toml"
+    original = manifest.read_bytes()
+    assert b"required-version =" in original
+    manifest.write_bytes(original.replace(b"required-version =", b"# required-version ="))
+    before = snapshot(root)
+    with pytest.raises(ValueError, match="required-version"):
+        python_adoption.plan_python_adoption(config.load(root=root))
+    assert snapshot(root) == before
 
 
 @pytest.mark.parametrize(("uv_version", "message"), [("0.12.19", "isolated.*0.1.7"), ("0.12.10", "requires uv 0.12.19")])

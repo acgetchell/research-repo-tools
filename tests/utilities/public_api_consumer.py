@@ -433,6 +433,8 @@ class TestProcess(ConsumerCase):
             run_command(sys.executable, args, encoding="hex")
         with pytest.raises(TypeError):
             run_command_bytes(sys.executable, "--version")
+        with pytest.raises(TypeError, match="without NUL"):
+            run_command_bytes(sys.executable, [*args, "invalid\x00argument"])
         assert not marker.exists()
 
     def test_git_bytes_and_clean_filters(self, isolated_git_environment) -> None:
