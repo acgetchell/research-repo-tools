@@ -1,6 +1,7 @@
 """Locate declared workflow pins in validated YAML without serializing the document."""
 
 import re
+import shlex
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -114,20 +115,49 @@ def _command(text: str, node: ScalarNode, *, shell: bool, label: str, uv: Span) 
     return Runner(uv, span, cutoff_span, python)
 
 
+def _check_variable(key: str, label: str) -> None:
+    if key.upper().startswith(("UV_", "PYTHON")) or key.upper() in {"VIRTUAL_ENV", "CONDA_PREFIX"}:
+        raise ValueError(f"{label}: {key} conflicts with isolated uvx resolution")
+
+
 def _check_environment(fields: dict[str, Node], path: Path, label: str) -> None:
     """Reject workflow overrides that would change the source or interpreter probed locally."""
     if "env" not in fields:
         return
     for key in workflow_uses._mapping(fields["env"], path):
-        if key.upper().startswith(("UV_", "PYTHON")) or key.upper() in {"VIRTUAL_ENV", "CONDA_PREFIX"}:
-            raise ValueError(f"{label}: {key} conflicts with isolated uvx resolution")
+        _check_variable(key, label)
+
+
+def _check_container_options(node: Node, label: str) -> None:
+    """Inspect Docker environment flags without expanding expressions or reading files."""
+    if not isinstance(node, ScalarNode) or "${{" in node.value:
+        raise ValueError(f"{label}: require literal container options")
+    options = iter(shlex.split(node.value))
+    for option in options:
+        flag, separator, value = option.partition("=")
+        if flag == "--env-file":
+            raise ValueError(f"{label}: cannot verify container --env-file during isolated uvx resolution")
+        if flag == "--env":
+            assignment = value if separator else next(options, "")
+        elif short := re.match(r"-[itP]*e", option):
+            # Docker allows -eNAME=value, -e=NAME=value and grouped short flags.
+            assignment = option[short.end() :].removeprefix("=") if short.end() < len(option) else next(options, "")
+        else:
+            continue
+        key = assignment.partition("=")[0]
+        if not key or key.startswith("-"):
+            raise ValueError(f"{label}: expected a container environment variable name")
+        _check_variable(key, label)
 
 
 def _runner(path: Path, text: str, job: dict[str, Node], shared: set[int], uses: dict[int, workflow_uses.Use], label: str) -> Runner:
     _check_environment(job, path, label)
     container = job.get("container")
     if isinstance(container, MappingNode):
-        _check_environment(workflow_uses._mapping(container, path), path, label)
+        fields = workflow_uses._mapping(container, path)
+        _check_environment(fields, path, label)
+        if "options" in fields:
+            _check_container_options(fields["options"], label)
     steps = job.get("steps")
     if not isinstance(steps, SequenceNode) or "uses" in job:
         raise ValueError(f"{label}: expected checkout-free runner steps")

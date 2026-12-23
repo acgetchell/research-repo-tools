@@ -11,6 +11,7 @@ import pytest
 
 from research_repo_tools import cli, config, dependency_sources, files, process, python_adoption, semgrep_tool, supplier_workflows, toolchain, toolchain_config
 from research_repo_tools._venv_config import environment_python, environment_site_packages
+from research_repo_tools.dependency_policy import InputSnapshot
 from research_repo_tools.toml_source import string_literal
 from tests.doubles import returns
 from tests.fixtures import snapshot, supplier
@@ -191,6 +192,32 @@ def test_supplier_workflows_check_rejects_missing_file(workflow_consumer, capsys
     assert snapshot(root) == before
 
 
+def test_supplier_workflows_check_requires_the_selected_manifest(workflow_consumer):
+    root, _, _ = workflow_consumer
+    settings = config.load(root=root)
+    (root / "pyproject.toml").rename(root / "moved.toml")
+    before = snapshot(root)
+    with pytest.raises(ValueError, match="missing supplier manifest"):
+        supplier_workflows.check(settings)
+    assert snapshot(root) == before
+
+
+@pytest.mark.parametrize(("name", "message"), [("pyproject.toml", "missing supplier manifest"), (supplier.CALLER, "missing captured supplier workflow")])
+def test_managed_supplier_cannot_adopt_files_created_after_capture(workflow_consumer, name, message):
+    root, caller, signer = workflow_consumer
+    settings = config.load(root=root)
+    manifest = root / "pyproject.toml"
+    path = root / name
+    moved = path.rename(root / "held")
+    captured = InputSnapshot.capture((manifest, caller, signer))
+    assert dict(captured.files)[path] is None
+    moved.rename(path)
+    before = snapshot(root)
+    with pytest.raises(ValueError, match=message):
+        supplier_workflows.managed_changes(settings, captured, manifest, None, source="tooling", dry_run=True, apply_plan=None)
+    assert snapshot(root) == before
+
+
 def test_supplier_workflows_exact_path_spelling(workflow_consumer, monkeypatch):
     root, caller, _ = workflow_consumer
     # Model a case-insensitive filesystem by returning a differently cased
@@ -302,7 +329,14 @@ def test_adoption_interrupt_during_publication_cleanup(consumer, monkeypatch):
     assert snapshot(root) == before
 
 
-@pytest.mark.parametrize("container", [b"python:3.15", b"{image: 'python:3.15', env: {LANG: C.UTF-8}}"])
+@pytest.mark.parametrize(
+    "container",
+    [
+        b"python:3.15",
+        b"{image: 'python:3.15', env: {LANG: C.UTF-8}}",
+        b"{image: 'python:3.15', options: '--cpus 2 --env LANG=C.UTF-8'}",
+    ],
+)
 def test_supplier_workflows_preserve_compatible_job_containers(workflow_consumer, monkeypatch, container):
     root, _, signer = workflow_consumer
     original = signer.read_bytes()
@@ -312,6 +346,34 @@ def test_supplier_workflows_preserve_compatible_job_containers(workflow_consumer
     monkeypatch.setattr(supplier_workflows, "_probe", returns(None))
     plan = python_adoption.plan_python_adoption(config.load(root=root))
     assert declaration in dict(plan.replacements)[supplier.SIGNER]
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ("--env UV_INDEX_URL=https://example.invalid", "UV_INDEX_URL"),
+        ("--cpus 2 --env=PYTHONPATH=/project", "PYTHONPATH"),
+        ('-e "UV_PYTHON=3.14"', "UV_PYTHON"),
+        ("-eVIRTUAL_ENV=/project", "VIRTUAL_ENV"),
+        ("-e=CONDA_PREFIX=/project", "CONDA_PREFIX"),
+        ("-iteUV_INDEX_URL=https://example.invalid", "UV_INDEX_URL"),
+        ("--env", "environment variable name"),
+        ("--env-file settings.env", "env-file"),
+        ("--env-file=settings.env", "env-file"),
+        ("${{ matrix.options }}", "literal"),
+    ],
+)
+def test_supplier_workflows_reject_container_resolution_options(workflow_consumer, monkeypatch, options, message):
+    root, _, signer = workflow_consumer
+    original = signer.read_bytes()
+    assert original.count(b"  sign:\r\n") == 1
+    container = f"    container:\r\n      image: python:3.15\r\n      options: '{options}'\r\n".encode()
+    signer.write_bytes(original.replace(b"  sign:\r\n", b"  sign:\r\n" + container))
+    before = snapshot(root)
+    monkeypatch.setattr(supplier_workflows, "_probe", lambda *args, **kwargs: pytest.fail("unsafe container reached resolution"))
+    with pytest.raises(ValueError, match=message):
+        python_adoption.plan_python_adoption(config.load(root=root))
+    assert snapshot(root) == before
 
 
 @pytest.mark.parametrize(

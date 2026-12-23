@@ -338,6 +338,10 @@ and allowlist checks in place.
   `tool.uv.required-version` in the main manifest. Omit `version-file`,
   `python-version` and `python-arch` from the setup step so its inputs
   cannot override the versions or architecture used by the isolated probe.
+  Keep `UV_*`, `PYTHON*`, `CONDA_PREFIX` and `VIRTUAL_ENV` out of the
+  workflow, job, job container and signer step environments. The check
+  includes Docker `--env` and `-e` options. Use literal container options
+  without `--env-file` so the planner can verify them offline.
   Run the signer in the runner's temporary directory. The command starts with
   `uvx --no-config --isolated --managed-python`, takes a UTC
   `--exclude-newer` and `--from research-repo-tools==X.Y.Z`, and invokes
