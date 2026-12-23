@@ -143,6 +143,45 @@ def test_supplier_workflows_preview_on_ascii_stream_without_final_newline(workfl
     assert snapshot(root) == before
 
 
+def test_supplier_workflows_require_declarations(consumer, capsys):
+    root, _ = consumer
+    before = snapshot(root)
+    command = ["--root", str(root), "toolchain"]
+    assert cli.main([*command, "supplier-workflows-check"]) == 1
+    assert "declare toolchain.supplier-workflows" in capsys.readouterr().err
+    assert cli.main([*command, "adopt", "--apply-plan", "obsolete"]) == 1
+    assert "changed since preview" in capsys.readouterr().err
+    assert snapshot(root) == before
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "message"),
+    [
+        (b"[tool.uv]", b'[tool.uv.sources]\nresearch-repo-tools={path="tools"}\n[tool.uv]', "published registry"),
+        (b"==0.1.6", b"==0.1.6rc1", "exact stable"),
+    ],
+)
+def test_supplier_workflows_check_requires_stable_registry_version(workflow_consumer, old, new, message, capsys):
+    root, _, _ = workflow_consumer
+    manifest = root / "pyproject.toml"
+    assert old in manifest.read_bytes()
+    manifest.write_bytes(manifest.read_bytes().replace(old, new))
+    before = snapshot(root)
+    assert cli.main(["--root", str(root), "toolchain", "supplier-workflows-check"]) == 1
+    assert message in capsys.readouterr().err
+    assert snapshot(root) == before
+
+
+def test_supplier_workflows_reject_checkout_uv(workflow_consumer, monkeypatch):
+    root, _, _ = workflow_consumer
+    before = snapshot(root)
+    monkeypatch.setattr(supplier_workflows, "resolve_executable", returns(root / "uv"))
+    monkeypatch.setattr(supplier_workflows, "run_command", lambda *args, **kwargs: pytest.fail("ran uv from checkout"))
+    with pytest.raises(ValueError, match="outside the checkout"):
+        python_adoption.plan_python_adoption(config.load(root=root))
+    assert snapshot(root) == before
+
+
 def test_supplier_workflows_exact_path_spelling(workflow_consumer, monkeypatch):
     root, caller, _ = workflow_consumer
     # Model a case-insensitive filesystem by returning a differently cased
@@ -159,7 +198,7 @@ def test_supplier_workflows_exact_path_spelling(workflow_consumer, monkeypatch):
         supplier_workflows.paths(config.load(root=root))
 
 
-@pytest.mark.parametrize("timestamp", ["9999-12-31T23:59:59Z", "9999-12-31T23:59:59-01:00"])
+@pytest.mark.parametrize("timestamp", ["9999-12-31T23:59:59Z", "9999-12-31T23:59:59-01:00", "2026-12-12T02:47:01"])
 def test_supplier_workflows_reject_unrepresentable_cutoff(workflow_consumer, monkeypatch, timestamp, capsys):
     root, _, _ = workflow_consumer
     before = snapshot(root)
@@ -169,6 +208,25 @@ def test_supplier_workflows_reject_unrepresentable_cutoff(workflow_consumer, mon
     )
     assert cli.main(["--root", str(root), "toolchain", "adopt", "--dry-run"]) == 1
     assert "upload_time_iso_8601" in capsys.readouterr().err
+    assert snapshot(root) == before
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "message"),
+    [
+        (b'"draft": false', b'"draft": true', "published stable"),
+        (b'version="0.1.7"', b'version="0.1.6"', "release commit does not supply"),
+        (b"on: workflow_call", b"on: {push: {}}", "does not declare workflow_call"),
+    ],
+)
+def test_supplier_workflows_reject_inconsistent_release_evidence(workflow_consumer, monkeypatch, old, new, message):
+    root, _, _ = workflow_consumer
+    before = snapshot(root)
+    records = supplier.release("0.1.7")
+    assert sum(payload.count(old) for payload in records.values()) == 1
+    monkeypatch.setattr(dependency_sources.HttpSourceProvider, "read", lambda self, url: records[url].replace(old, new))
+    with pytest.raises(ValueError, match=message):
+        python_adoption.plan_python_adoption(config.load(root=root))
     assert snapshot(root) == before
 
 
@@ -238,10 +296,24 @@ def test_adoption_interrupt_during_publication_cleanup(consumer, monkeypatch):
     ("target", "old", "new", "message"),
     [
         ("signer", b"--isolated", b"--offline", "isolated"),
+        ("signer", b"--managed-python", b"", "require isolated uvx"),
+        ("signer", b"--isolated", b"--isolated --python latest", "literal managed Python"),
+        ("signer", b"02:47:01Z", b"02:47:01", "literal UTC"),
+        ("signer", b"==0.1.6", b"==0.1.6rc1", "exact research-repo-tools"),
+        ("signer", b"          PY\r\n", b"          OTHER\r\n", "isolated"),
         ("signer", b"--from", b"--from research-repo-tools==0.1.6 --from", "ambiguous"),
         ("signer", b"          PY\r\n", b"          PY\r\n          uvx other\r\n", "isolated"),
         ("signer", b"astral-sh/setup-uv", b"actions/checkout", "checkout"),
+        ("signer", b"astral-sh/setup-uv", b"org/other", "after setup-uv"),
+        ("signer", b"uvx --no-config", b"python", "missing isolated uvx"),
+        ("signer", b"uvx --no-config", b"echo uvx --no-config", "ambiguous isolated uvx"),
+        ("signer", b"    steps:", b"    other:", "checkout-free runner steps"),
+        ("signer", b"setup-uv@" + b"a" * 40, b"setup-uv@v10", "SHA-pinned"),
+        ("signer", b'"0.12.10"', b'"latest"', "exact setup-uv"),
+        ("signer", b'"0.12.10"', b'"0.12.1\\x30"', "ordinary literal"),
         ("signer", b"version:", b"version-file:", "version"),
+        ("signer", b"version:", b'python-version: "3.14"\r\n          version:', "python-version"),
+        ("signer", b"version:", b"python-arch: aarch64\r\n          version:", "python-arch"),
         ("signer", b"  sign:", b"  sign:\n    env: {UV_INDEX_URL: 'https://example.invalid'}", "UV_INDEX_URL"),
         ("signer", b"  sign:", b"  sign: &shared\n    name: sign", "unaliased"),
         ("signer", b"  sign:", b"  missing:", "missing"),
@@ -251,8 +323,9 @@ def test_adoption_interrupt_during_publication_cleanup(consumer, monkeypatch):
         ("caller", b"uses: '", b"uses: &target '", "anchors"),
     ],
 )
-def test_supplier_workflows_reject_unsafe_targets(workflow_consumer, target, old, new, message):
+def test_supplier_workflows_reject_unsafe_targets(workflow_consumer, target, old, new, message, monkeypatch):
     root, caller, signer = workflow_consumer
+    monkeypatch.setattr(supplier_workflows, "_probe", lambda *args, **kwargs: pytest.fail("unsafe target reached resolution"))
     path = caller if target == "caller" else signer
     assert old in path.read_bytes()
     path.write_bytes(path.read_bytes().replace(old, new))
@@ -271,15 +344,16 @@ def test_supplier_workflow_declarations_are_exact_and_unique(tmp_path, override)
         config.parse({"toolchain": {"supplier-workflows": [target, target | override]}}, root=tmp_path)
 
 
-def test_supplier_workflows_reject_wrong_isolated_resolution(workflow_consumer, monkeypatch):
+@pytest.mark.parametrize(("uv_version", "message"), [("0.12.19", "isolated.*0.1.7"), ("0.12.10", "requires uv 0.12.19")])
+def test_supplier_workflows_reject_wrong_isolated_resolution(workflow_consumer, monkeypatch, uv_version, message):
     root, _, _ = workflow_consumer
     before = snapshot(root)
 
     def execute(uv, args, **kwargs):
-        return subprocess.CompletedProcess(args, 0, "uv 0.12.19\n" if args == ["--version"] else "0.1.6\n", "")
+        return subprocess.CompletedProcess(args, 0, f"uv {uv_version}\n" if args == ["--version"] else "0.1.6\n", "")
 
     monkeypatch.setattr(supplier_workflows, "run_command", execute)
-    with pytest.raises(ValueError, match="isolated.*0.1.7"):
+    with pytest.raises(ValueError, match=message):
         python_adoption.plan_python_adoption(config.load(root=root))
     assert snapshot(root) == before
 

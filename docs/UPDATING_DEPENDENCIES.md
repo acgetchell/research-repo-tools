@@ -335,8 +335,10 @@ and allowlist checks in place.
 
 - `runner = "uvx"` selects one checkout-free job with a SHA-pinned
   `astral-sh/setup-uv` and one literal `with.version`. The version follows
-  `tool.uv.required-version` in the main manifest. Run the signer in the
-  runner's temporary directory. The command starts with
+  `tool.uv.required-version` in the main manifest. Omit `version-file`,
+  `python-version` and `python-arch` from the setup step so its inputs
+  cannot override the versions or architecture used by the isolated probe.
+  Run the signer in the runner's temporary directory. The command starts with
   `uvx --no-config --isolated --managed-python`, takes a UTC
   `--exclude-newer` and `--from research-repo-tools==X.Y.Z`, and invokes
   `python -I`. A literal `--python 3.15` selector is optional. In a literal

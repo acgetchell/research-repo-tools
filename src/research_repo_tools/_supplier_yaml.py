@@ -141,8 +141,11 @@ def _runner(path: Path, text: str, job: dict[str, Node], shared: set[int], uses:
                     raise ValueError(f"{label}: require exactly one SHA-pinned setup-uv")
                 inputs = workflow_uses._mapping(fields["with"], path) if "with" in fields else {}
                 scalar = _scalar(inputs.get("version"), shared, f"{label} setup-uv version")
-                if not STABLE.fullmatch(scalar.value) or "version-file" in inputs:
-                    raise ValueError(f"{label}: require one exact setup-uv version without version-file")
+                if not STABLE.fullmatch(scalar.value):
+                    raise ValueError(f"{label}: require one exact setup-uv version")
+                for name in inputs:
+                    if name.casefold() in {"version-file", "python-version", "python-arch"}:
+                        raise ValueError(f"{label}: setup-uv {name} conflicts with isolated uvx resolution")
                 offset = _literal(scalar, text, label)
                 version = (offset, offset + len(scalar.value))
         # With a custom uvx shell, run contains Python, not a second command.

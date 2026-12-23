@@ -23,6 +23,7 @@ import zipfile
 from collections import Counter
 from dataclasses import FrozenInstanceError
 from email.message import Message
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import override
@@ -2020,6 +2021,19 @@ class TestSourceWorkflows:
             assert snapshot(self.root) == before
             self.provider.put(yanked_api, {"info": {"name": name, "version": "2.4.0"}, "urls": yanked_uploads})
             if workflows or source_only:
+                if workflows:
+                    changed = Provider()
+                    wheel, sdist = uploads("1.3.0")
+                    changed.responses.update(supplier.release("1.3.0", [wheel, sdist | {"size": 13}]))
+                    with attribute(dependency_sources, "HttpSourceProvider", returns(changed)):
+                        assert cli.main([*arguments, "--dry-run"]) == 1
+                    assert "differs from the verified adoption candidate" in errors.getvalue()
+                    assert snapshot(self.root) == before
+                    other = GitCommit("python", name, supplier.REPOSITORY, "d" * 40)
+                    with attribute(python_promotion, "_plan_release", partial(python_promotion._plan_release, attested_commit=other)):
+                        assert cli.main([*arguments, "--dry-run"]) == 1
+                    assert "differs from the attested supplier commit" in errors.getvalue()
+                    assert snapshot(self.root) == before
                 with contextlib.redirect_stdout(io.StringIO()) as preview:
                     assert cli.main([*arguments, "--dry-run"]) == 0, errors.getvalue()
                 assert snapshot(self.root) == before

@@ -145,6 +145,10 @@ jobs:
       # ruleid: rrt.github-actions.external-action-sha-pinned
       - uses: "org/action/sub@v2" # v2
       # ruleid: rrt.github-actions.external-action-sha-pinned
+      - uses: org/repo/actions/c++@main
+      # ruleid: rrt.github-actions.external-action-version-comment
+      - uses: "org/repo/actions/c++@1234abcDEF1234abcDEF1234abcDEF1234abcDEF"
+      # ruleid: rrt.github-actions.external-action-sha-pinned
       - uses: org/action@abcdef0
       # ruleid: rrt.github-actions.external-action-version-comment
       - uses: org/action@1234abcDEF1234abcDEF1234abcDEF1234abcDEF # reviewed
