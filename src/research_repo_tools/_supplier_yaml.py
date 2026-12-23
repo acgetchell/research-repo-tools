@@ -1,7 +1,7 @@
 """Locate declared workflow pins in validated YAML without serializing the document."""
 
 import re
-import shlex
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -128,21 +128,76 @@ def _check_environment(fields: dict[str, Node], path: Path, label: str) -> None:
         _check_variable(key, label)
 
 
+def _runner_arguments(text: str) -> Iterator[str]:
+    """Split ProcessStartInfo.Arguments as used by the Actions runner on Linux."""
+    # The runner passes a single argument string to .NET, without a shell.
+    # Only double quotes group words. Backslashes escape only before a quote.
+    index = 0
+    while index < len(text):
+        if text[index] in " \t":
+            index += 1
+            continue
+        word = []
+        quoted = False
+        while index < len(text) and (quoted or text[index] not in " \t"):
+            start = index
+            while index < len(text) and text[index] == "\\":
+                index += 1
+            count = index - start
+            if text.startswith('"', index):
+                word.append("\\" * (count // 2))
+                index += 1
+                if count % 2:
+                    word.append('"')
+                elif quoted and text.startswith('"', index):
+                    word.append('"')
+                    index += 1
+                else:
+                    quoted = not quoted
+            elif count:
+                word.append(text[start:index])
+            else:
+                word.append(text[index])
+                index += 1
+        yield "".join(word)
+
+
+# docker container create options taking a separate value. Consume that value
+# even when it resembles a flag. Unknown switches must not hide a following -e.
+_DOCKER_VALUE_FLAGS = frozenset(
+    """
+    add-host annotation attach blkio-weight blkio-weight-device cap-add cap-drop cgroup-parent cgroupns cidfile cpu-count
+    cpu-percent cpu-period cpu-quota cpu-rt-period cpu-rt-runtime cpu-shares cpus cpuset-cpus cpuset-mems device device-cgroup-rule
+    device-read-bps device-read-iops device-write-bps device-write-iops dns dns-option dns-search domainname entrypoint expose gpus
+    group-add health-cmd health-interval health-retries health-start-interval health-start-period health-timeout hostname
+    io-maxbandwidth io-maxiops ip ip6 ipc isolation label label-file link link-local-ip log-driver log-opt mac-address memory
+    memory-reservation memory-swap memory-swappiness mount name network network-alias oom-score-adj pid pids-limit platform
+    publish pull restart runtime security-opt shm-size stop-signal stop-timeout storage-opt sysctl tmpfs ulimit umask user
+    userns uts volume volume-driver volumes-from workdir
+    """.split()
+)
+
+
 def _check_container_options(node: Node, label: str) -> None:
     """Inspect Docker environment flags without expanding expressions or reading files."""
     if not isinstance(node, ScalarNode) or "${{" in node.value:
         raise ValueError(f"{label}: require literal container options")
-    options = iter(shlex.split(node.value))
+    options = _runner_arguments(node.value)
     for option in options:
         flag, separator, value = option.partition("=")
         if flag == "--env-file":
             raise ValueError(f"{label}: cannot verify container --env-file during isolated uvx resolution")
         if flag == "--env":
             assignment = value if separator else next(options, "")
-        elif short := re.match(r"-[itP]*e", option):
-            # Docker allows -eNAME=value, -e=NAME=value and grouped short flags.
-            assignment = option[short.end() :].removeprefix("=") if short.end() < len(option) else next(options, "")
+        elif short := re.match(r"-[itPq]*([acehlmpuvw])", option):
+            # After boolean switches the first value-taking flag owns the rest.
+            value = option[short.end() :]
+            assignment = value.removeprefix("=") if value else next(options, "")
+            if short[1] != "e":
+                continue
         else:
+            if not separator and option.startswith("--") and option[2:] in _DOCKER_VALUE_FLAGS:
+                next(options, None)
             continue
         key = assignment.partition("=")[0]
         if not key or key.startswith("-"):

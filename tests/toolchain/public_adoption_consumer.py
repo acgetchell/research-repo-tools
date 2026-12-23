@@ -335,6 +335,10 @@ def test_adoption_interrupt_during_publication_cleanup(consumer, monkeypatch):
         b"python:3.15",
         b"{image: 'python:3.15', env: {LANG: C.UTF-8}}",
         b"{image: 'python:3.15', options: '--cpus 2 --env LANG=C.UTF-8'}",
+        b"""{image: 'python:3.15', options: "--label owner=O'Reilly"}""",
+        b"""{image: 'python:3.15', options: '--label "--env-file" -l -eUV_INDEX_URL=audit'}""",
+        b"""{image: 'python:3.15', options: '--label "note=one ""quoted"" --env-file"'}""",
+        rb"""{image: 'python:3.15', options: '--label "note=one \"quoted\" --env-file"'}""",
     ],
 )
 def test_supplier_workflows_preserve_compatible_job_containers(workflow_consumer, monkeypatch, container):
@@ -357,6 +361,11 @@ def test_supplier_workflows_preserve_compatible_job_containers(workflow_consumer
         ("-eVIRTUAL_ENV=/project", "VIRTUAL_ENV"),
         ("-e=CONDA_PREFIX=/project", "CONDA_PREFIX"),
         ("-iteUV_INDEX_URL=https://example.invalid", "UV_INDEX_URL"),
+        ("-qe UV_INDEX_URL=https://example.invalid", "UV_INDEX_URL"),
+        ("-qeUV_INDEX_URL=https://example.invalid", "UV_INDEX_URL"),
+        ("--label a=' --env UV_INDEX_URL=https://example.invalid --label b='", "UV_INDEX_URL"),
+        ("--read-only --env-file=settings.env", "env-file"),
+        (r"--label value=one\ --env-file=settings.env", "env-file"),
         ("--env", "environment variable name"),
         ("--env-file settings.env", "env-file"),
         ("--env-file=settings.env", "env-file"),
@@ -367,7 +376,8 @@ def test_supplier_workflows_reject_container_resolution_options(workflow_consume
     root, _, signer = workflow_consumer
     original = signer.read_bytes()
     assert original.count(b"  sign:\r\n") == 1
-    container = f"    container:\r\n      image: python:3.15\r\n      options: '{options}'\r\n".encode()
+    quoted = options.replace("'", "''")
+    container = f"    container:\r\n      image: python:3.15\r\n      options: '{quoted}'\r\n".encode()
     signer.write_bytes(original.replace(b"  sign:\r\n", b"  sign:\r\n" + container))
     before = snapshot(root)
     monkeypatch.setattr(supplier_workflows, "_probe", lambda *args, **kwargs: pytest.fail("unsafe container reached resolution"))
