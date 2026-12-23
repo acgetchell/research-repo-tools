@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from yaml.nodes import Node, ScalarNode, SequenceNode
+from yaml.nodes import MappingNode, Node, ScalarNode, SequenceNode
 
 from research_repo_tools import workflow_uses
 from research_repo_tools.config import SupplierWorkflow
@@ -125,6 +125,9 @@ def _check_environment(fields: dict[str, Node], path: Path, label: str) -> None:
 
 def _runner(path: Path, text: str, job: dict[str, Node], shared: set[int], uses: dict[int, workflow_uses.Use], label: str) -> Runner:
     _check_environment(job, path, label)
+    container = job.get("container")
+    if isinstance(container, MappingNode):
+        _check_environment(workflow_uses._mapping(container, path), path, label)
     steps = job.get("steps")
     if not isinstance(steps, SequenceNode) or "uses" in job:
         raise ValueError(f"{label}: expected checkout-free runner steps")

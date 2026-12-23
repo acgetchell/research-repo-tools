@@ -1842,6 +1842,18 @@ class TestSourceWorkflows:
             assert cli.main(apply) == 0
             assert snapshot(self.root) == before | {supplier.CALLER: supplier.caller("1.2.3", supplier.COMMIT)}
             assert cli.main(check) == 0
+            # With no pending edits, ordinary maintenance must still lock and sync.
+            current = snapshot(self.root)
+            with (
+                attribute(python_updates.toolchain_config, "load", returns(None)),
+                attribute(toolchain.Runtime, "inspect", returns([])),
+                attribute(toolchain.Runtime, "project_environment", returns({})),
+                attribute(python_updates, "run_command_live", Recorder()) as commands,
+            ):
+                assert cli.main(args) == 0, capsys.readouterr().err
+                assert [call.args[1][0] for call in commands.calls] == ["lock", "sync"]
+                assert all(call.kwargs["cwd"] == project for call in commands.calls)
+            assert snapshot(self.root) == current
 
     def _exercise_registry_adoption(self, *, workspace: bool, workflows: bool = False, source_only: bool = False) -> None:
         """Exercise selection, installation failure, recovery, and repeated adoption via the CLI."""
@@ -2045,6 +2057,12 @@ class TestSourceWorkflows:
                     with attribute(python_promotion, "_plan_release", partial(python_promotion._plan_release, attested_commit=other)):
                         assert cli.main([*arguments, "--dry-run"]) == 1
                     assert "differs from the attested supplier commit" in errors.getvalue()
+                    assert snapshot(self.root) == before
+                    matching = GitCommit("python", name, supplier.REPOSITORY, supplier.COMMIT)
+                    with attribute(python_promotion, "_plan_release", partial(python_promotion._plan_release, attested_commit=matching)):
+                        with contextlib.redirect_stdout(io.StringIO()) as attested:
+                            assert cli.main([*arguments, "--dry-run"]) == 0, errors.getvalue()
+                        assert supplier.COMMIT in attested.getvalue()
                     assert snapshot(self.root) == before
                 with contextlib.redirect_stdout(io.StringIO()) as preview:
                     assert cli.main([*arguments, "--dry-run"]) == 0, errors.getvalue()
@@ -2408,6 +2426,14 @@ class TestSourceWorkflows:
             assert not verify.calls
             assert not resolve_lock.calls
             self.provider.put(PYTHON_API, {"info": info, "urls": uploads})
+            source = (Path(directory) / "pyproject.toml").as_posix()
+            url = f"https://raw.githubusercontent.com/example/upstream/{built}/{source}"
+            mismatched = self.provider.responses[url].replace(b"1.2.3", b"1.2.4")
+            assert mismatched != self.provider.responses[url]
+            with temporary_mapping(self.provider.responses, {url: mismatched}), pytest.raises(ValueError, match="attested source metadata differs"):
+                python_updates.update(settings, promote="upstream")
+            assert not verify.calls and not resolve_lock.calls
+            assert snapshot(self.root) == before
             verify.action = raises(ValueError("signature mismatch"))
             with pytest.raises(ValueError, match="signature mismatch"):
                 python_updates.update(settings, promote="upstream")

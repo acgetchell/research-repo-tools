@@ -257,7 +257,11 @@ shared-rules = [
 ]
 ```
 
-Run `just semgrep-validate` to validate the combined rules and `just semgrep-check` to run their fixtures.
+Run `just semgrep-validate` to validate the combined rules, then
+`just semgrep-check` to run their fixtures. In your upload recipe, require
+the scan to succeed and run `research-repo-tools semgrep check-reports`
+against the same output directory before uploading the SARIF.
+
 Every shared rule is opt-in. RRT ships its fixtures with the rule.
 See the [shared GitHub Actions rules and migration guidance][shared-rules].
 

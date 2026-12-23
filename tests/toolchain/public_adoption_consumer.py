@@ -302,6 +302,18 @@ def test_adoption_interrupt_during_publication_cleanup(consumer, monkeypatch):
     assert snapshot(root) == before
 
 
+@pytest.mark.parametrize("container", [b"python:3.15", b"{image: 'python:3.15', env: {LANG: C.UTF-8}}"])
+def test_supplier_workflows_preserve_compatible_job_containers(workflow_consumer, monkeypatch, container):
+    root, _, signer = workflow_consumer
+    original = signer.read_bytes()
+    assert original.count(b"  sign:\r\n") == 1
+    declaration = b"    container: " + container + b"\r\n"
+    signer.write_bytes(original.replace(b"  sign:\r\n", b"  sign:\r\n" + declaration))
+    monkeypatch.setattr(supplier_workflows, "_probe", returns(None))
+    plan = python_adoption.plan_python_adoption(config.load(root=root))
+    assert declaration in dict(plan.replacements)[supplier.SIGNER]
+
+
 @pytest.mark.parametrize(
     ("target", "old", "new", "message"),
     [
@@ -325,6 +337,7 @@ def test_adoption_interrupt_during_publication_cleanup(consumer, monkeypatch):
         ("signer", b"version:", b'python-version: "3.14"\r\n          version:', "python-version"),
         ("signer", b"version:", b"python-arch: aarch64\r\n          version:", "python-arch"),
         ("signer", b"  sign:", b"  sign:\n    env: {UV_INDEX_URL: 'https://example.invalid'}", "UV_INDEX_URL"),
+        ("signer", b"  sign:", b"  sign:\r\n    container: {image: 'python:3.15', env: {UV_INDEX_URL: 'https://example.invalid'}}", "UV_INDEX_URL"),
         ("signer", b"  sign:", b"  sign: &shared\n    name: sign", "unaliased"),
         ("signer", b"  sign:", b"  missing:", "missing"),
         ("caller", b"approve.yml@", b"other.yml@", "approve.yml"),

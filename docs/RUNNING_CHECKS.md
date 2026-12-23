@@ -346,9 +346,8 @@ with `rrt.github-actions.external-action-sha-pinned` and do the same for
 `semgrep.counts` entries together. For retained fixtures, migrate both `ruleid`
 and `ok` annotations. Count checks keep production path filters, so use annotations
 for examples outside those paths. For in-scope count checks, rename the count
-keys and recount quoted references and comments without versions. Run
-`just semgrep-validate`, `just semgrep-check`, then the consumer scan and
-`semgrep check-reports` before uploading the new SARIF.
+keys and recount quoted references and comments without versions. Follow the
+[validation and SARIF upload steps](../README.md#validate-semgrep-rules).
 
 ## Rust documentation scans
 
