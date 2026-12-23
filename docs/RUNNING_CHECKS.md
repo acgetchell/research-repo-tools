@@ -349,6 +349,13 @@ Silicon macOS run does not establish Intel macOS support. For example,
 Semgrep 1.189.0 publishes an arm64 macOS wheel.
 See the [Semgrep release files](https://pypi.org/project/semgrep/1.189.0/#files).
 
+If the executable version probe times out, retry when the host is less busy.
+For a consistently slow startup, allow more time for that probe alone, for example
+`RRT_SEMGREP_PROBE_TIMEOUT_SECONDS=90 just semgrep-check`. The default is 30 seconds.
+Use a whole number from 1 to 300. Verification stops before scanning if the
+deadline expires or the executable reports a different version. A timeout alone
+does not establish that the locked environment needs repair.
+
 Semgrep's published transitive pins need shared temporary overrides. The packaged
 `semgrep-constraints.txt` pins current tomli and jsonschema, patched MCP and
 wcmatch. Semgrep 1.189.0 supplies the Windows pywin32 pin.

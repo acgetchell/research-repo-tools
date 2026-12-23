@@ -2,6 +2,7 @@
 
 import io
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -9,14 +10,17 @@ import tomllib
 import zipfile
 from collections import Counter
 from contextlib import redirect_stderr, redirect_stdout
+from importlib.metadata import version
 from pathlib import Path
 from threading import Barrier, Event
 from types import SimpleNamespace
 
 import pytest
 
+from research_repo_tools import _python_probe
 from tests.doubles import Recorder, returns
-from tests.fixtures import deny_scan, load_script
+from tests.fixture_environment import uv_environment
+from tests.fixtures import FIXTURES, deny_scan, load_script
 
 pytest_plugins = ("pytester",)
 ROOT = Path(__file__).resolve().parents[2]
@@ -82,22 +86,12 @@ def test_installed_acquisition_selections_cover_each_test_once(install_checker, 
 @pytest.mark.parametrize(
     ("entry", "effect", "diagnostic"),
     [
-        ("__init__", "pass", None),
+        ("__init__", "none", None),
         ("omitted", None, "AssertionError: installed distribution is missing modules: ['omitted.py']"),
-        (
-            "__init__",
-            "import sys\nfrom pathlib import Path\nblocked = Path(sys.argv[1]) / 'src/research_repo_tools'\n"
-            "def deny(event, args):\n    if event == 'os.scandir' and Path(args[0]) == blocked: raise PermissionError('blocked source scan')\n"
-            "sys.addaudithook(deny)",
-            "PermissionError: blocked source scan",
-        ),
-        ("__init__", "from pathlib import Path; Path('generated').touch()", "AssertionError: imports changed consumer files"),
-        ("handler", "from pathlib import Path; Path('README.md').write_bytes(b'replaced')", "AssertionError: imports changed consumer files"),
-        (
-            "__init__",
-            "import socket\ntry: socket.getaddrinfo('127.0.0.1', 0, flags=socket.AI_NUMERICHOST)\nexcept AssertionError: pass",
-            "AssertionError: imports attempted network access: ['socket.getaddrinfo']",
-        ),
+        ("__init__", "deny", "PermissionError: blocked source scan"),
+        ("__init__", "create", "AssertionError: imports changed consumer files"),
+        ("handler", "replace", "AssertionError: imports changed consumer files"),
+        ("__init__", "network", "AssertionError: imports attempted network access: ['socket.getaddrinfo']"),
     ],
 )
 def test_install_import_probe_checks_module_inventory_and_side_effects(tmp_path: Path, install_checker, entry, effect, diagnostic) -> None:
@@ -110,22 +104,14 @@ def test_install_import_probe_checks_module_inventory_and_side_effects(tmp_path:
     (source / "__init__.py").touch()
     (source / f"{entry}.py").touch()
     if effect is not None:
-        (package / f"{entry}.py").write_text(effect, encoding="utf-8", newline="\n")
+        (package / f"{entry}.py").write_bytes((FIXTURES / "install_effect.py").read_bytes())
     consumer = tmp_path / "consumer"
     consumer.mkdir()
+    args = _python_probe.isolated_args(str(FIXTURES / "consumer_environment.py"), "imports", install_checker.INSTALL_PROBE, str(tmp_path), str(site))
     result = subprocess.run(
-        [
-            sys.executable,
-            "-I",
-            "-B",
-            "-X",
-            "utf8",
-            "-c",
-            "import sys; sys.path.insert(0, sys.argv[2])\n" + install_checker.IMPORT_SMOKE,
-            str(tmp_path),
-            str(site),
-        ],
+        [sys.executable, *args],
         cwd=consumer,
+        env={**os.environ, "INSTALL_FIXTURE_EFFECT": effect or "none", "INSTALL_FIXTURE_SOURCE": str(source)},
         capture_output=True,
         encoding="utf-8",
         timeout=30,
@@ -140,6 +126,38 @@ def test_install_import_probe_checks_module_inventory_and_side_effects(tmp_path:
         assert diagnostic in result.stderr
 
 
+def test_install_probe_preserves_an_existing_readme(tmp_path: Path, install_checker) -> None:
+    readme = tmp_path / "README.md"
+    original = b"# Existing consumer\r\n\xfe\n"
+    readme.write_bytes(original)
+    with pytest.raises(subprocess.CalledProcessError) as failure:
+        install_checker.run([sys.executable, *install_checker.probe_command("base", str(ROOT))], cwd=tmp_path, env=os.environ)
+    assert readme.read_bytes() == original
+    assert set(tmp_path.iterdir()) == {readme}
+    assert "requires an empty working directory" in failure.value.stderr
+
+
+def test_probe_versions_use_the_selected_interpreter_directly_and_through_uv(tmp_path: Path, install_checker) -> None:
+    uv = shutil.which("uv")
+    assert uv is not None
+    env = uv_environment(tmp_path / "uv-cache")
+    env.update(PYTHONHOME=str(tmp_path / "absent interpreter"), UV_OFFLINE="1")
+    install_checker.check_versions([sys.executable], {}, cwd=tmp_path, env=env, python=sys.version_info[:3])
+    command = [uv, "run", "--no-project", "--python", sys.executable, "python"]
+    packages = {name: version(name) for name in ("pytest", "pluggy")}
+    install_checker.check_versions(command, packages, cwd=tmp_path, env=env, python=sys.version_info[:3])
+
+
+def test_probes_reject_extra_arguments_before_running_checks(tmp_path: Path, install_checker) -> None:
+    extra = "unexpected argument 分析"
+    for args in (install_checker.probe_command("constraints", extra), _python_probe.command("ipykernel", extra)):
+        with pytest.raises(subprocess.CalledProcessError) as failure:
+            install_checker.run([sys.executable, *args], cwd=tmp_path, env=os.environ)
+        assert failure.value.returncode == 1
+        assert failure.value.stdout == ""
+        assert "Invalid" in failure.value.stderr and "probe arguments" in failure.value.stderr
+
+
 @pytest.mark.parametrize("utf8_setting", ["0", "1"])
 def test_isolated_consumers_use_utf8_transport(tmp_path: Path, install_checker, utf8_setting: str) -> None:
     env = {
@@ -150,21 +168,12 @@ def test_isolated_consumers_use_utf8_transport(tmp_path: Path, install_checker, 
         "PYTHONIOENCODING": "cp1252:strict",
         "PYTHONDONTWRITEBYTECODE": "0",
     }
-    child = (
-        "import sys\n"
-        "assert sys.flags.isolated == 1\n"
-        "assert sys.flags.utf8_mode == 1\n"
-        "assert sys.dont_write_bytecode\n"
-        "assert sys.stdout.encoding == sys.stderr.encoding == 'utf-8'\n"
-        "print('分析 café')\n"
-        "print('分析 café', file=sys.stderr)\n"
-    )
-    assert install_checker.run_isolated(Path(sys.executable), ["-c", child], cwd=tmp_path, env=env) == "分析 café\n"
+    assert install_checker.run_isolated(Path(sys.executable), [str(FIXTURES / "consumer_environment.py"), "streams"], cwd=tmp_path, env=env) == "分析 café\n"
 
 
 def test_consumer_suite_outlasting_command_budget_completes_with_live_output(tmp_path: Path, install_checker, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
     """Model the healthy 328-second Windows suite without waiting five minutes."""
-    command = [str(sys.executable), "-c", "pass"]
+    command = [str(sys.executable), "--version"]
     suite = tmp_path / "consumer café.py"
     env = {"PYTHONUTF8": "0"}
     calls = []
@@ -224,19 +233,7 @@ def test_consumer_suite_hang_remains_bounded_and_reports_elapsed_time(tmp_path: 
 
 def test_consumer_suite_streams_verbose_utf8_stdout_and_stderr(tmp_path: Path, install_checker, capfd) -> None:
     suite = tmp_path / "consumer café.py"
-    suite.write_text(
-        "import sys\n"
-        "class TestTransport:\n"
-        "    def test_utf8(self, tmp_path):\n"
-        "        assert tmp_path.is_dir()\n"
-        "        assert sys.flags.isolated and sys.dont_write_bytecode\n"
-        "        assert sys.stdout.write_through\n"
-        "        assert sys.stdout.encoding == sys.stderr.encoding == 'utf-8'\n"
-        "        print('分析 café stdout')\n"
-        "        print('分析 café stderr', file=sys.stderr)\n",
-        encoding="utf-8",
-        newline="\n",
-    )
+    shutil.copyfile(FIXTURES / "consumer_environment.py", suite)
     env = {
         **os.environ,
         "PYTHONUTF8": "0",

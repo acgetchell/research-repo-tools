@@ -261,17 +261,21 @@ def marker_python_support(marker: Marker | None) -> VersionRange:
     return VersionRange.full() if marker is None else _marker_python_support(marker._markers)
 
 
+def constrain_requirement(raw: str, marker: Marker | None) -> str:
+    """Apply the enclosing group or extra's marker to a requirement."""
+    if marker is None:
+        return raw
+    requirement = Requirement(raw)
+    requirement.marker = marker if requirement.marker is None else requirement.marker & marker
+    return str(requirement)
+
+
 def constrain_group(raw: str, python: str) -> str:
     """Intersect a requirement's existing marker with the group's Python version conditions."""
     if not python:
         return raw
-    requirement = Requirement(raw)
-    marker = requirement.marker
-    requirement.marker = None
     conditions = [f"python_full_version {specifier.operator} {json.dumps(specifier.version)}" for specifier in sorted(SpecifierSet(python), key=str)]
-    if marker is not None:
-        conditions.insert(0, f"({marker})")
-    return str(Requirement(f"{requirement}; " + " and ".join(conditions)))
+    return constrain_requirement(raw, Marker(" and ".join(conditions)))
 
 
 def require_registry_requirement(raw: str) -> None:

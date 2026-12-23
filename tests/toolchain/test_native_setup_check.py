@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.fixtures import load_script
+from tests.fixtures import FIXTURES, load_script
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -93,7 +93,7 @@ def test_timeout_preserves_both_streams_and_redacts_credentials(harness, tmp_pat
 def test_native_probe_preserves_unicode_results_with_an_ascii_console(harness, tmp_path):
     """Both command and result can contain characters outside the runner console's encoding."""
     env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
-    command = [sys.executable, "-c", "import sys; print('résultat'); print('分析', file=sys.stderr)"]
+    command = [sys.executable, str(FIXTURES / "process_command.py"), "streams", "résultat", "分析", "0"]
     log = io.BytesIO()
     with io.TextIOWrapper(log, encoding="ascii", newline="\n") as stream, redirect_stdout(stream), redirect_stderr(stream):
         assert harness.run(command, cwd=tmp_path, env=env) == "résultat\n"
@@ -339,8 +339,9 @@ def test_native_cargo_update_rejects_incomplete_or_unrelated_changes(harness, tm
             )
             (cwd / "Cargo.lock").write_text(f'[[package]]\nname="itoa"\nversion="{locked_version}"\n', encoding="utf-8", newline="\n")
         else:
-            assert command == ["research-repo-tools", "toolchain", "run", "--", "cargo", "check", "--locked"]
+            assert command == ["research-repo-tools", "toolchain", "run", "--", "cargo", "check", "--locked", "--message-format=json"]
             builds.append(command)
+            return "cargo diagnostics"
         return ""
 
     monkeypatch.setattr(harness, "run", run)
@@ -349,7 +350,7 @@ def test_native_cargo_update_rejects_incomplete_or_unrelated_changes(harness, tm
             harness.check_cargo_update(tmp_path, "research-repo-tools", "just", {})
         assert not builds
     else:
-        harness.check_cargo_update(tmp_path, "research-repo-tools", "just", {})
+        assert harness.check_cargo_update(tmp_path, "research-repo-tools", "just", {}) == "cargo diagnostics"
         assert len(builds) == 1
 
 

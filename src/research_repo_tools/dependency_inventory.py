@@ -8,6 +8,7 @@ from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 
 from research_repo_tools import config, python_locks, python_resolution, python_tools, tool_pins
+from research_repo_tools._python_extras import extra_keys, extras_suffix
 from research_repo_tools.dependency_policy import DependencyPolicy
 from research_repo_tools.dependency_provenance import validate_git_reference
 from research_repo_tools.toml_source import uv_settings
@@ -79,7 +80,7 @@ def requirement_fields(data, *, independent: bool = False):
     uv = uv_settings(data)
     fields = [
         ("project", "dependencies", project.get("dependencies", []), "runtime compatibility"),
-        *(("project.optional-dependencies", name, entries, "optional profile") for name, entries in extras.items()),
+        *(("project.optional-dependencies", name, extras[name], "optional profile") for name in extra_keys(extras).values()),
         *(("dependency-groups", name, groups[name], "dependency group") for name in python_resolution.group_names(groups).values()),
         ("build-system", "requires", build.get("requires", []), "isolated build backend"),
         *_uv_requirement_fields(uv),
@@ -157,8 +158,7 @@ def declarations(manifest: Path, locked: python_locks.LockVersions, owners: Mapp
                 authority += ", direct source"
             if table == "tool.uv.extra-build-dependencies" or field in {"build-system.requires", "tool.uv.build-constraint-dependencies"}:
                 selected = str(req.specifier) or "backend resolver"
-            extras = "[" + ",".join(sorted(req.extras)) + "]" if req.extras else ""
-            requirement = f"{req.name}{extras}{req.specifier}" + (f"; {req.marker}" if req.marker else "")
+            requirement = f"{req.name}{extras_suffix(req)}{req.specifier}" + (f"; {req.marker}" if req.marker else "")
             yield f"{field}: {requirement} [{authority}] -> {selected or 'outside the selected lock'}"
     if version := uv.get("required-version"):
         yield f"tool.uv.required-version: uv{version} [installation owner, update-uv]"

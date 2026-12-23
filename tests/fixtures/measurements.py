@@ -10,28 +10,7 @@ from research_repo_tools.measurement import load_measurement
 from research_repo_tools.release_pairs import ReleasePair
 from research_repo_tools.toml_source import string_literal
 from tests.doubles import substitute
-
-BENCHMARK = """import json, os
-from pathlib import Path
-point = float(Path('src/point.txt').read_text(encoding='utf-8'))
-for identity in ['library / 2'] + (['reference / 2'] if os.environ['PHASE'] == 'baseline' else []):
-    target = Path('target/criterion') / identity.replace(' / ', '_') / 'new'
-    target.mkdir(parents=True)
-    def write(name, value):
-        (target / name).write_bytes((json.dumps(value) + '\\r\\n').encode('utf-8'))
-    write('benchmark.json', {'full_id': identity})
-    write('sample.json', {'iters': [1, 2, 3], 'times': [point, point * 2, point * 3]})
-    write('estimates.json', {stat: {'point_estimate': point, 'confidence_interval': {'lower_bound': point * .9, 'upper_bound': point * 1.1, 'confidence_level': .95}} for stat in ('mean', 'median')})
-"""
-
-
-GATE = """import os, tomllib
-from pathlib import Path
-assert os.environ['PHASE'] in {'baseline', 'current'}
-assert tomllib.loads(Path('rust-toolchain.toml').read_text(encoding='utf-8'))['toolchain']['channel'] == '1.90.0'
-assert tomllib.loads(Path('Cargo.lock').read_text(encoding='utf-8'))['package'][0]['version'] == '2.0.0'
-assert float(Path('src/point.txt').read_text(encoding='utf-8')) > 0
-"""
+from tests.fixtures import FIXTURES
 
 
 def fixture(root: Path) -> CommonHarnessPlan:
@@ -42,12 +21,11 @@ def fixture(root: Path) -> CommonHarnessPlan:
     (root / "Cargo.toml").write_bytes(b'[package]\nname="fixture"\nversion="1.1.0"\n')
     (root / "Cargo.lock").write_bytes(b'[[package]]\nname="reference"\nversion="2.0.0"\n')
     (root / "rust-toolchain.toml").write_bytes(b'[toolchain]\nchannel="1.90.0"\n')
-    (root / "bench.py").write_text(BENCHMARK, encoding="utf-8", newline="\n")
-    (root / "gate.py").write_text(GATE, encoding="utf-8", newline="\n")
+    shutil.copyfile(FIXTURES / "performance_benchmark.py", root / "bench.py")
     python = string_literal(sys.executable)
     config = f"""schema=2
 sources=["src/*.txt", "Cargo.toml"]
-harness=["bench.py", "gate.py", "Cargo.lock", "Cargo.toml", "rust-toolchain.toml"]
+harness=["bench.py", "Cargo.lock", "Cargo.toml", "rust-toolchain.toml"]
 sample-count=3
 [probes]
 python=[{python}, "--version"]
@@ -55,12 +33,12 @@ python=[{python}, "--version"]
 reference="Cargo.lock"
 [phases.baseline]
 command=[{python}, "bench.py"]
-gate=[{python}, "gate.py"]
+gate=[{python}, "bench.py", "--gate"]
 expected=["library / 2", "reference / 2"]
 environment={{PHASE="baseline"}}
 [phases.current]
 command=[{python}, "bench.py"]
-gate=[{python}, "gate.py"]
+gate=[{python}, "bench.py", "--gate"]
 expected=["library / 2"]
 environment={{PHASE="current"}}
 [[series]]
@@ -88,7 +66,7 @@ def measured(parent: Path, *, point: bytes = b"10", same_label: bool = False) ->
     plan = fixture(current)
     shutil.copytree(current, baseline)
     (baseline / "src/point.txt").write_bytes(point)
-    (baseline / "bench.py").write_bytes(b'raise RuntimeError("old harness must not run")\n')
+    shutil.copyfile(FIXTURES / "must_not_run.py", baseline / "bench.py")
     (baseline / "Cargo.lock").write_bytes(b'[[package]]\nname="reference"\nversion="1.0.0"\n')
     (baseline / "Cargo.toml").write_bytes(b'[package]\nname="fixture"\nversion="1.0.0"\n')
     with substitute("research_repo_tools.measurement.resolve_revision", lambda root, ref: ("a" if root.name == "baseline" else "b") * 40):

@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from research_repo_tools import changelog, process
+from tests.fixtures import FIXTURES
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX executable stub; native setup covers the Windows shell")
 
@@ -28,30 +29,13 @@ def recipes(tmp_path, monkeypatch, request):
     python = tmp_path / "Python's executable with spaces"
     python.symlink_to(sys.executable)
     recorder = tmp_path / "record calls.py"
-    recorder.write_text(
-        "import json, os, pathlib, subprocess, sys, time\n"
-        "args = sys.argv[1:]\n"
-        "log = pathlib.Path('calls.jsonl')\n"
-        "with log.open('a', newline='\\n') as stream: stream.write(json.dumps(args) + '\\n')\n"
-        "if len(log.read_text().splitlines()) == int(os.environ.get('FAIL_STEP', '0')): sys.exit(23)\n"
-        "scripts = {'scripts/run_coverage.py', 'scripts/check_install.py'}\n"
-        "selected = scripts.intersection(args)\n"
-        "if selected and os.environ.get('REQUIRE_OVERLAP'):\n"
-        "    script = selected.pop()\n"
-        "    pathlib.Path(pathlib.Path(script).name + '.started').touch()\n"
-        "    peer = pathlib.Path(pathlib.Path((scripts - {script}).pop()).name + '.started')\n"
-        "    deadline = time.monotonic() + 10\n"
-        "    while not peer.exists() and time.monotonic() < deadline: time.sleep(0.01)\n"
-        "    assert peer.exists(), 'independent CI stages did not overlap'\n"
-        "if os.environ.get('FAIL_SCRIPT') in args: sys.exit(23)\n"
-        "if args[:3] == ['run', '--locked', 'just']:\n"
-        f"    sys.exit(subprocess.run([{process.get_safe_executable('just')!r}, *args[3:]], check=False).returncode)\n",
-        newline="\n",
-    )
+    recorder.write_bytes((FIXTURES / "dependency_update.py").read_bytes())
+    monkeypatch.setenv("FIXTURE_JUST", process.get_safe_executable("just"))
     uv = tmp_path / "uv"
     uv.write_text(f'#!/bin/sh\nexec {shlex.quote(str(python))} {shlex.quote(str(recorder))} "$@"\n', newline="\n")
     uv.chmod(0o755)
     monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    monkeypatch.delenv("TEST_LOCKS", raising=False)
     monkeypatch.delenv("FAIL_STEP", raising=False)
     monkeypatch.delenv("FAIL_SCRIPT", raising=False)
     monkeypatch.delenv("REQUIRE_OVERLAP", raising=False)

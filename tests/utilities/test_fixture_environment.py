@@ -1,11 +1,7 @@
 """Fixture setup rejects inherited destinations before any native mutation."""
 
-import json
 import os
 import shutil
-import subprocess
-import sys
-from collections import ChainMap
 from pathlib import Path
 
 import pytest
@@ -13,6 +9,8 @@ import pytest
 from tests.doubles import temporary_mapping
 from tests.fixture_environment import _windows_workflow_bash, cargo_environment, copy_consumer_support, git_environment, pytest_environment, rust_channel
 from tests.fixtures import directory_alias
+
+pytest_plugins = ("pytester",)
 
 
 def test_directory_alias_cleans_up_after_failure_and_can_be_reused(tmp_path):
@@ -66,24 +64,21 @@ def test_windows_workflow_bash_finds_git_after_other_shells(tmp_path, monkeypatc
     assert _windows_workflow_bash() == str(bash)
 
 
-def run_fixture_cases(cwd, poisoned, *nodes):
-    """Run the selected tests in a fresh interpreter and verify that they restore the injected variables."""
-    script = """import json, os, sys
-import pytest
-expected = json.loads(sys.argv[1])
-status = pytest.main(["--disable-plugin-autoload", "-p", "no:cacheprovider", "-q", *sys.argv[2:]])
-assert {key: os.environ.get(key) for key in expected} == expected
-raise SystemExit(status)
-"""
-    result = subprocess.run(
-        [sys.executable, "-I", "-B", "-X", "utf8", "-c", script, json.dumps(poisoned), *nodes],
-        cwd=cwd,
-        env=ChainMap(poisoned, pytest_environment()),
-        capture_output=True,
-        timeout=180,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert f"{len(nodes)} passed".encode() in result.stdout
+@pytest.fixture
+def run_fixture_cases(request):
+    """Check restoration after nested tests, including all fixture finalizers."""
+
+    def run(poisoned, *nodes):
+        # Preserve rustup's real home before pytester redirects HOME and USERPROFILE.
+        environment = pytest_environment() | poisoned
+        pytester = request.getfixturevalue("pytester")
+        with temporary_mapping(os.environ, environment, clear=True):
+            result = pytester.inline_run("--disable-plugin-autoload", "-p", "no:cacheprovider", "--basetemp", pytester.path / "workers", *nodes)
+            assert result.ret == pytest.ExitCode.OK
+            result.assertoutcome(passed=len(nodes))
+            assert {key: os.environ.get(key) for key in poisoned} == poisoned
+
+    return run
 
 
 @pytest.mark.parametrize(
@@ -93,7 +88,7 @@ raise SystemExit(status)
         ("cargo_examples/public_cargo_examples_consumer.py", "TestNativeCargo", "test_native_discovery_feature_builds_and_actual_artifact_paths"),
     ],
 )
-def test_native_cargo_fixtures_ignore_conflicting_ambient_settings(tmp_path: Path, suite: str, class_name: str, method: str):
+def test_native_cargo_fixtures_ignore_conflicting_ambient_settings(tmp_path: Path, run_fixture_cases, suite: str, class_name: str, method: str):
     home = tmp_path / "ambient-cargo"
     home.mkdir()
     config = b'[build]\nrustc = "nonexistent-ambient-rustc"\n'
@@ -111,11 +106,11 @@ def test_native_cargo_fixtures_ignore_conflicting_ambient_settings(tmp_path: Pat
     with temporary_mapping(os.environ, poisoned):
         assert cargo_environment(tmp_path / "fixture-cargo")["RUSTUP_TOOLCHAIN"] == rust_channel()
     path = Path(__file__).resolve().parents[1] / suite
-    run_fixture_cases(tmp_path, poisoned, f"{path}::{class_name}::{method}")
+    run_fixture_cases(poisoned, f"{path}::{class_name}::{method}")
     assert (home / "config.toml").read_bytes() == config
 
 
-def test_read_only_git_fixtures_ignore_redirected_environment(tmp_path: Path, monkeypatch):
+def test_read_only_git_fixtures_ignore_redirected_environment(tmp_path: Path, monkeypatch, run_fixture_cases):
     monkeypatch.setenv("PYTEST_ADDOPTS", "-k unrelated_outer_selection")
     tests = Path(__file__).resolve().parents[1]
     poisoned = {
@@ -126,7 +121,6 @@ def test_read_only_git_fixtures_ignore_redirected_environment(tmp_path: Path, mo
         "GIT_CONFIG_PARAMETERS": "invalid ambient configuration",
     }
     run_fixture_cases(
-        tmp_path,
         poisoned,
         f"{tests / 'utilities/test_justfile_format.py'}::test_justfile_policy_keeps_crlf_out_of_formatter_input[justfile]",
         f"{tests / 'utilities/public_api_consumer.py'}::TestProcess::test_git_bytes_and_clean_filters",
@@ -162,63 +156,16 @@ def test_git_environment_removes_selectors_and_preserves_mutation_control():
 
 
 @pytest.mark.parametrize("copied", [False, True], ids=["source", "installed-layout"])
-def test_isolated_consumer_sanitizes_before_first_git_call(tmp_path: Path, copied: bool):
+def test_isolated_consumer_sanitizes_before_first_git_call(tmp_path: Path, copied: bool, isolated_pytest):
+    from tests.validation.public_validation_consumer import isolated_git_boundary
+
     tests = Path(__file__).resolve().parents[1]
-    suite = tests / "validation/public_validation_consumer.py"
+    suite = "validation/public_validation_consumer.py"
     if copied:
-        copy_consumer_support(tmp_path / "tests")
-        copied_suite = tmp_path / "tests/validation" / suite.name
-        copied_suite.parent.mkdir()
-        shutil.copyfile(suite, copied_suite)
-        suite = copied_suite
-    child = """import os, runpy, sys
-from pathlib import Path
-import pytest
-suite = Path(sys.argv[1]).resolve()
-sys.path.insert(0, str(suite.parents[2]))
-from tests import fixture_environment
-assert Path(fixture_environment.__file__).resolve() == suite.parents[1] / 'fixture_environment.py'
-case = runpy.run_path(str(suite))['TestGitDiscovery']()
-class Intercepted(Exception):
-    pass
-def intercept(command, **kwargs):
-    assert Path(command[0]).is_absolute() and Path(command[0]).stem.casefold() == 'git'
-    assert command[-2:] == ['init', '--quiet']
-    assert kwargs['env'] == fixture_environment.git_environment()
-    assert Path(kwargs['cwd']).is_dir()
-    assert not {'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR'} & os.environ.keys()
-    assert os.environ['GIT_CONFIG_GLOBAL'] == os.devnull
-    assert os.environ['GIT_TEMPLATE_DIR'] == ''
-    assert os.environ['GIT_CONFIG_KEY_0'] == 'core.hooksPath'
-    assert os.environ['GIT_CONFIG_VALUE_0'] == os.devnull
-    assert os.environ['RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS'] == '1'
-    raise Intercepted
-with pytest.MonkeyPatch.context() as scope:
-    for name in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR'):
-        scope.setenv(name, 'external')
-    before = dict(os.environ)
-    from contextlib import ExitStack
-    scope.setattr('subprocess.run', intercept)
-    with ExitStack() as resources:
-            try:
-                case.test_tracked_and_new_nonignored_python_files_are_selected(resources)
-            except Intercepted:
-                pass
-            else:
-                raise AssertionError('fixture did not reach the intercepted Git boundary')
-    assert dict(os.environ) == before
-print('isolated fixture transport checked')
-"""
-    environment = {**os.environ, "RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS": "1"}
-    result = subprocess.run(
-        [sys.executable, "-I", "-B", "-X", "utf8", "-c", child, str(suite)],
-        cwd=tmp_path,
-        env=environment,
-        capture_output=True,
-        encoding="utf-8",
-        check=False,
-        timeout=30,
-    )
-    assert result.returncode == 0, result.stderr
-    assert result.stdout == "isolated fixture transport checked\n"
-    assert result.stderr == ""
+        source = tests
+        tests = tmp_path / "tests"
+        copy_consumer_support(tests)
+        shutil.copyfile(source.parent / "rust-toolchain.toml", tests / "rust-toolchain.toml")
+        (tests / "validation").mkdir()
+        shutil.copyfile(source / suite, tests / suite)
+    isolated_pytest(isolated_git_boundary, path=tests / suite)

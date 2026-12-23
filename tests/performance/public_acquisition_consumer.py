@@ -33,39 +33,17 @@ from research_repo_tools.source_exports import capture_source, export_source
 from research_repo_tools.toml_source import string_literal
 from tests.doubles import raises, returns, substitute, temporary_mapping
 from tests.fixture_environment import git_environment
-from tests.fixtures import commit_fixture_tree, fixture_git, snapshot
+from tests.fixtures import FIXTURES, commit_fixture_tree, fixture_git, snapshot
 from tests.fixtures.suite_acquisition import git_model
 
 COUNTS = (10, 12, 15, 20, 25, 100)
-PROGRAM = """import json, shutil, sys
-from pathlib import Path
-config = json.loads(Path('cases.json').read_bytes())
-if sys.argv[1] == 'list':
-    for name in config:
-        print(name + ': benchmark')
-elif sys.argv[1] == 'gate':
-    assert Path('marker').read_bytes() == EXPECTED
-    if EXPECTED == b'baseline':
-        assert Path('bench-baseline-only').read_bytes() == b'original'
-else:
-    assert Path('marker').read_bytes() == EXPECTED
-    for name, count in config.items():
-        target = Path('target/criterion') / name / 'new'
-        target.mkdir(parents=True)
-        values = {'benchmark.json': {'full_id': name},
-                  'sample.json': {'iters': [1] * count, 'times': [5] * count},
-                  'estimates.json': {s: {'point_estimate': 5, 'confidence_interval': {'confidence_level': .95, 'lower_bound': 4, 'upper_bound': 6}} for s in ('mean', 'median')},
-                  'tukey.json': [1, 2, 3, 4]}
-        for filename, value in values.items():
-            (target / filename).write_bytes((json.dumps(value) + '\\r\\n').encode())
-        shutil.copytree(target, target.parent / 'saved')
-"""
 
 
 def fixture(root: Path, marker: str, *, disjoint: bool = False) -> None:
     root.mkdir(parents=True, exist_ok=True)
     (root / "marker").write_bytes(marker.encode())
-    (root / "bench.py").write_text("EXPECTED = " + repr(marker.encode()) + "\n" + PROGRAM, encoding="utf-8", newline="\n")
+    shutil.copyfile(FIXTURES / "performance_benchmark.py", root / "bench.py")
+    (root / "bench-expected").write_bytes(marker.encode())
     if marker == "baseline":
         (root / "bench-baseline-only").write_bytes(b"original")
     cases = {f"{marker if disjoint else 'case'}/{n}": n for n in COUNTS}
@@ -97,14 +75,14 @@ def declaration(root: Path, *, disjoint: bool = False, harness_mode: str = "inde
         lines.extend(
             [
                 f"[phases.{phase}]",
-                f'command=[{python}, "bench.py", "measure"]',
-                f'gate=[{python}, "bench.py", "gate"]',
+                f'command=[{python}, "bench.py", "saved", "--cases", "cases.json"]',
+                f'gate=[{python}, "bench.py", "--gate", "--cases", "cases.json"]',
                 f"sample-counts={{{counts}}}",
                 f"[phases.{phase}.discovery]",
                 f"required=[{required}]",
                 f"[[phases.{phase}.discovery.suites]]",
                 'name="synthetic"',
-                f'command=[{python}, "bench.py", "list"]',
+                f'command=[{python}, "bench.py", "--list", "--cases", "cases.json"]',
             ]
         )
     for phase in ("baseline", "current"):
@@ -164,7 +142,8 @@ class TestAcquisitionConsumer:
             with substitute("research_repo_tools.measurement.resolve_revision", lambda path, _: ("a" if path == baseline else "b") * 40):
                 evidence = measure_prepared_pair(baseline, current, plan, ReleasePair("v1.1.0", "v1.0.0"))
             assert (baseline / "bench-baseline-only").read_bytes() == b"original"
-            assert b"EXPECTED = b'baseline'" in (baseline / "bench.py").read_bytes()
+            assert (baseline / "bench-expected").read_bytes() == b"baseline"
+            assert (baseline / "bench.py").read_bytes() == (FIXTURES / "performance_benchmark.py").read_bytes()
             shutil.rmtree(baseline)
             shutil.rmtree(current)
             evidence = parse_evidence(*serialize_evidence(evidence))
@@ -350,54 +329,44 @@ class TestAcquisitionConsumer:
                 evidence = measure_prepared_pair(baseline, current, plan, ReleasePair("v1.1.0", "v1.0.0"))
             assert not (baseline / "bench-baseline-only").exists()
             assert (baseline / "bench.py").read_bytes() == (current / "bench.py").read_bytes()
+            assert (baseline / "bench-expected").read_bytes() == b"current"
             assert ratio_incompatibilities(evidence) == ()
             source = dict(evidence.sources)["current"]
             changed = replace(source, harness_sha256="f" * 64)
             with pytest.raises(ValueError, match="provenance differs"):
                 validate_run_evidence(replace(evidence, sources=(("baseline", dict(evidence.sources)["baseline"]), ("current", changed))))
 
-    def test_native_children_fail_closed_for_gates_inputs_counts_and_raw_races(self, subtests) -> None:
-        changes = {
-            "failed gate": "if sys.argv[1] == 'gate': raise SystemExit(4)\n",
-            "gate output": "if sys.argv[1] == 'gate': Path('target/criterion').mkdir(parents=True)\n",
-            "workload change": "if sys.argv[1] == 'measure': Path('cases.json').write_bytes(b'{}')\n",
-            "wrong count": "if sys.argv[1] == 'measure': Path('target/criterion/case/10/new/sample.json').write_bytes(b'{\"iters\":[1,1],\"times\":[5,5]}')\n",
-            "malformed raw": "if sys.argv[1] == 'measure': Path('target/criterion/case/10/new/tukey.json').write_bytes(b'not-json')\n",
-        }
-        for name, change in changes.items():
-            with subtests.test(name=name), tempfile.TemporaryDirectory() as temporary:
-                root = Path(temporary)
-                baseline, current = root / "baseline", root / "current"
-                fixture(baseline, "baseline")
-                fixture(current, "current")
-                plan = replace(declaration(current), backend="worktree")
-                with (current / "bench.py").open("a", encoding="utf-8", newline="\n") as stream:
-                    stream.write("\n" + change)
-                with substitute("research_repo_tools.measurement.resolve_revision", returns("a" * 40)), pytest.raises(ValueError):
-                    measure_prepared_pair(baseline, current, plan, ReleasePair("v1.1.0", "v1.0.0"))
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            baseline, current = root / "baseline", root / "current"
-            fixture(baseline, "baseline")
-            fixture(current, "current")
-            plan = replace(declaration(current), backend="worktree")
-            target = baseline / "target/criterion/case/10/new/tukey.json"
-            with (current / "bench.py").open("a", encoding="utf-8", newline="\n") as stream:
-                stream.write("\nif sys.argv[1] == 'measure': Path(" + repr(str(target)) + ").write_bytes(b'[]')\n")
-            with substitute("research_repo_tools.measurement.resolve_revision", returns("a" * 40)), pytest.raises(ValueError, match="observations changed"):
-                measure_prepared_pair(baseline, current, plan, ReleasePair("v1.1.0", "v1.0.0"))
-
-    def test_saved_tukey_mismatch_rejects_successful_timer(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            baseline, current = root / "baseline", root / "current"
-            fixture(baseline, "baseline")
-            fixture(current, "current")
-            plan = replace(declaration(current), backend="worktree")
-            with (current / "bench.py").open("a", encoding="utf-8", newline="\n") as stream:
-                stream.write("\nif sys.argv[1] == 'measure':\n    Path('target/criterion/case/10/saved/tukey.json').write_bytes(b'[]')\n")
-            with substitute("research_repo_tools.measurement.resolve_revision", returns("a" * 40)), pytest.raises(ValueError, match="differs from fresh"):
-                measure_prepared_pair(baseline, current, plan, ReleasePair("v1.1.0", "v1.0.0"))
+    @pytest.mark.parametrize(
+        ("gate", "overwrite", "diagnostic"),
+        [
+            pytest.param(("--fail",), None, "current preflight gate failed", id="failed gate"),
+            pytest.param(("--mkdir", "target/criterion"), None, "preflight gate produced timing output before measurement", id="gate output"),
+            pytest.param(None, ("cases.json", "{}"), "current captured inputs changed", id="workload change"),
+            pytest.param(
+                None, ("target/criterion/case/10/new/sample.json", '{"iters":[1,1],"times":[5,5]}'), "case/10: expected 10 raw samples, got 2", id="wrong count"
+            ),
+            pytest.param(None, ("target/criterion/case/10/new/tukey.json", "not-json"), r"invalid .*tukey\.json", id="malformed raw"),
+            pytest.param(
+                None, ("../baseline/target/criterion/case/10/new/tukey.json", "[]"), "baseline raw observations changed before retention", id="changed baseline"
+            ),
+            pytest.param(
+                None, ("target/criterion/case/10/saved/tukey.json", "[]"), r"saved baseline differs from fresh measurement: .*tukey\.json", id="saved mismatch"
+            ),
+        ],
+    )
+    def test_native_children_fail_closed_for_gates_inputs_counts_and_raw_races(self, tmp_path, gate, overwrite, diagnostic) -> None:
+        baseline, current = tmp_path / "baseline", tmp_path / "current"
+        fixture(baseline, "baseline")
+        fixture(current, "current")
+        plan = declaration(current)
+        phase = plan.current
+        if gate:
+            phase = replace(phase, gate=(*phase.gate, *gate))
+        else:
+            phase = replace(phase, command=(*phase.command, "--overwrite", *overwrite))
+        plan = replace(plan, current=phase, backend="worktree")
+        with substitute("research_repo_tools.measurement.resolve_revision", returns("a" * 40)), pytest.raises(ValueError, match=diagnostic):
+            measure_prepared_pair(baseline, current, plan, ReleasePair("v1.1.0", "v1.0.0"))
 
     def test_native_export_cli_dirty_tree_retention_and_offline_read(self, resources, git_mutations_allowed) -> None:
         with tempfile.TemporaryDirectory() as temporary:

@@ -18,7 +18,6 @@ import unicodedata
 import urllib.error
 import urllib.request
 import urllib.response
-import zipfile
 import zlib
 from collections import UserDict
 from dataclasses import replace
@@ -62,7 +61,8 @@ from research_repo_tools.release_validation import (
 )
 from tests.doubles import Recorder, attribute, expected_call, raises, returns, scripted, substitute, temporary_mapping
 from tests.fixture_environment import uv_environment
-from tests.fixtures import directory_alias, fixture_git, fixture_git_text, link_directory, release_evidence, snapshot
+from tests.fixtures import FIXTURES, directory_alias, fixture_git, fixture_git_text, link_directory, release_evidence, snapshot
+from tests.fixtures.archives import fixture_wheel, zip_bytes
 from tests.fixtures.release_evidence import (
     COMMIT,
     SOURCE,
@@ -94,7 +94,7 @@ def crate(*, extra=None, vcs=None, manifest=None, kind=tarfile.REGTYPE):
     contents = {
         "sample-1.2.3/.cargo_vcs_info.json": encode(vcs if vcs is not None else {"git": {"sha1": COMMIT}, "path_in_vcs": ""}),
         "sample-1.2.3/Cargo.toml": manifest if manifest is not None else b'[package]\nname="sample"\nversion="1.2.3"\n',
-        "sample-1.2.3/src/lib.rs": b"// synthetic\r\npub fn value() {}\n",
+        "sample-1.2.3/src/lib.rs": b"// synthetic\r\n// archive member\n",
     }
     if extra is not None:
         contents[extra] = b"extra"
@@ -1148,27 +1148,12 @@ class TestEvidenceInterfaces:
         # Probe the real Just and uv boundary with offline wheels; the
         # evidence acceptance test exercises the verifier installed from RRT.
         from research_repo_tools.process import resolve_executable
-        from tests.fixtures.wheels import fixture_wheel
 
         root = self.root / "python release café"
         root.mkdir()
         wheel = self.root / "research_repo_tools-1.2.3-py3-none-any.whl"
-        info = "research_repo_tools-1.2.3.dist-info"
-        main = (
-            "import json, os, sys\nfrom pathlib import Path\n"
-            "Path(os.environ['RRT_VERIFIER_MARKER']).touch()\n"
-            "print(json.dumps([str(Path(__file__).resolve()), sys.argv[1:], sys.flags.isolated]))\n"
-        )
-        with zipfile.ZipFile(wheel, "w") as package:
-            files = {
-                f"{info}/METADATA": "Metadata-Version: 2.1\nName: research-repo-tools\nVersion: 1.2.3\n",
-                f"{info}/WHEEL": "Wheel-Version: 1.0\nGenerator: fixture\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
-                "research_repo_tools/__init__.py": "",
-                "research_repo_tools/__main__.py": main,
-            }
-            files[f"{info}/RECORD"] = "".join(f"{name},,\n" for name in (*files, f"{info}/RECORD"))
-            for name, data in files.items():
-                package.writestr(name, data)
+        verifier = (FIXTURES / "consumer_arguments.py").read_bytes()
+        wheel.write_bytes(fixture_wheel("research-repo-tools", "1.2.3", "py3-none-any", module=b"", resources={"__main__.py": verifier}))
         uv = resolve_executable("uv", cwd=root)
         version = subprocess.check_output([uv, "--version"], cwd=root, timeout=30).decode().split()[1]
         project = root / "pyproject.toml"
@@ -1180,17 +1165,17 @@ class TestEvidenceInterfaces:
         )
         (root / "justfile").write_text(template("justfile"), encoding="utf-8", newline="\n")
         # An ordinary interpreter started from this checkout could import it.
-        (root / "research_repo_tools.py").write_bytes(b'raise RuntimeError("checkout module was imported")\n')
+        shutil.copyfile(FIXTURES / "must_not_run.py", root / "research_repo_tools.py")
         marker = self.root / "verifier-started"
         env = uv_environment(root / ".uv-cache")
         env.update(UV_OFFLINE="1", UV_PYTHON=sys.executable, RRT_VERIFIER_MARKER=str(marker))
         just = resolve_executable("just", cwd=root)
         subprocess.run([uv, "lock", "--offline"], cwd=root, env=env, check=True, capture_output=True, timeout=60)
         probe = subprocess.run([just, "release-evidence"], cwd=root, env=env, check=True, capture_output=True, timeout=60)
-        path, args, isolated = json.loads(probe.stdout)
-        assert args == ["release", "evidence", "accept"]
-        assert isolated == 1
-        assert not Path(path).is_relative_to(root)
+        launch = json.loads(probe.stdout)
+        assert launch["args"] == ["release", "evidence", "accept"]
+        assert launch["isolated"] == 1
+        assert not Path(launch["path"]).is_relative_to(root)
         assert not (root / ".venv").exists()
         assert marker.is_file()
         marker.unlink()
@@ -1518,12 +1503,7 @@ class TestEvidenceInterfaces:
                             assert [json.loads(line) for line in identities] == [json.loads(target.read_bytes())]
         # Exercise a real pipe as well as the deterministic Windows text model.
         payload = b'{"label":"caf\xc3\xa9 \xce\xb2"}\r\n'
-        child = (
-            "import sys; from research_repo_tools.release_interfaces import _present_evidence; "
-            "sys.stdout.reconfigure(encoding='cp1252', errors='strict', newline='\\r\\n'); "
-            "_present_evidence(bytes.fromhex(sys.argv[1]), 'json')"
-        )
-        result = subprocess.run([sys.executable, "-I", "-c", child, payload.hex()], capture_output=True, timeout=30, check=False)
+        result = subprocess.run([sys.executable, "-I", "-B", release_evidence.__file__, "present-json"], input=payload, capture_output=True, timeout=30)
         assert result.returncode == 0, result.stderr
         assert result.stderr == b""
         assert result.stdout == payload
@@ -1597,8 +1577,12 @@ class TestEvidenceInterfaces:
                                 expected = (json.dumps(result, sort_keys=True, indent=2, allow_nan=False) + "\n").encode()
                                 assert output.getvalue() == expected
         # The direct source entry point must remain stdlib-only under -I -S.
-        script = "import runpy,sys; path=sys.argv[1]; sys.argv=['release_assets.py','evidence','--help']; runpy.run_path(path)['main']()"
-        probe = subprocess.run([sys.executable, "-I", "-S", "-c", script, release_validation.__file__], capture_output=True, timeout=30, check=False)
+        probe = subprocess.run(
+            [sys.executable, "-I", "-S", str(FIXTURES / "standalone_verifier.py"), "help", release_validation.__file__],
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
         assert probe.returncode == 0, probe.stderr
         assert b"--format" in probe.stdout
         assert probe.stderr == b""
@@ -1751,17 +1735,7 @@ class TestEvidenceInterfaces:
         assert uv is not None
         version = subprocess.check_output([uv, "--version"], cwd=self.root, timeout=30).decode().split()[1]
         (self.root / "pyproject.toml").write_bytes(f'[tool.uv]\nrequired-version="=={version}"\n'.encode())
-        driver = self.root / "driver.py"
-        driver.write_text(
-            "import sys\nfrom pathlib import Path\n"
-            f"sys.path.insert(0, {str(Path(__file__).resolve().parents[2])!r})\n"
-            "from tests.fixtures.release_evidence import interface_fixture\n"
-            "assert sys.argv[1:6] == ['run', '--locked', '--group', 'dev', 'research-repo-tools']\n"
-            "raise SystemExit(interface_fixture(Path.cwd(), sys.argv[6:]))\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        justfile = justfile_with_uv_launcher(template("justfile"), sys.executable, str(driver))
+        justfile = justfile_with_uv_launcher(template("justfile"), sys.executable, release_evidence.__file__)
         (self.root / "justfile").write_text(justfile, encoding="utf-8", newline="\n")
         records = []
         for quiet in (False, True):
@@ -1782,21 +1756,13 @@ def python_distributions(*, package="example-app", version="1.2.3", extra=None, 
     assert PYTHON.distributions is not None
     result = {}
     for name in PYTHON.distributions.filenames(PYTHON.package, "1.2.3"):
-        stream = io.BytesIO()
         if name.endswith(".whl"):
             entries = [("example_app-1.2.3.dist-info/METADATA", metadata), ("example_app/__init__.py", b"# caf\xc3\xa9\r\n"), *members]
             if extra is not None:
                 entries.append((extra, b"adversarial"))
-            with zipfile.ZipFile(stream, "w") as archive:
-                for member, payload in entries:
-                    entry = zipfile.ZipInfo()
-                    # Assign after construction: Windows ZipInfo normalizes
-                    # backslashes, which would erase the malformed-path fixture.
-                    entry.filename = member + "/" if payload is None else member
-                    archive.writestr(entry, b"" if payload is None else payload)
-            with zipfile.ZipFile(io.BytesIO(stream.getvalue())) as archive:
-                assert [entry.orig_filename for entry in archive.infolist()] == [member + "/" if payload is None else member for member, payload in entries]
+            result[name] = zip_bytes((member + "/", b"") if payload is None else (member, payload) for member, payload in entries)
         else:
+            stream = io.BytesIO()
             entries = [("example_app-1.2.3/PKG-INFO", metadata), *((f"example_app-1.2.3/{member}", payload) for member, payload in members)]
             with tarfile.open(fileobj=stream, mode="w:") as archive:
                 for member, payload in entries:
@@ -1806,8 +1772,7 @@ def python_distributions(*, package="example-app", version="1.2.3", extra=None, 
                     archive.addfile(entry, None if payload is None else io.BytesIO(payload))
             with tarfile.open(fileobj=io.BytesIO(stream.getvalue()), mode="r:") as archive:
                 assert [entry.name for entry in archive] == [member for member, _ in entries]
-            stream = io.BytesIO(gzip.compress(stream.getvalue(), mtime=0))
-        result[name] = stream.getvalue()
+            result[name] = gzip.compress(stream.getvalue(), mtime=0)
     return result
 
 
@@ -1926,59 +1891,27 @@ class TestPythonDistributionEvidence:
             ).encode()
         )
         approved, verified = self.root / "approved.json", self.root / "verified.json"
-        common = [
-            str(evidence_policy.relative_to(self.root)),
-            "--authority",
-            str(authority),
-            "--commit",
-            COMMIT,
-            "--version",
-            "1.2.3",
-            "--distributions",
-            str(self.dist),
-            "--expected",
-            str(selection),
-        ]
+        base = ["--root", str(self.root), "release", "evidence"]
+        policy_args = [str(evidence_policy.relative_to(self.root)), "--authority", str(authority), "--commit", COMMIT, "--version", "1.2.3"]
+        common = [*policy_args, "--distributions", str(self.dist), "--expected", str(selection)]
+        approval = [*common, "--approval", str(approved), "--output", str(verified)]
+        verify = [*base, "verify-python-approval", *approval]
         with (
             substitute("research_repo_tools.release_interfaces.api", lambda endpoint, **kwargs: provider.read(endpoint)),
             substitute("research_repo_tools.release_validation.subprocess.run", provider.execute),
             substitute("research_repo_tools.python_publication.verify_published_distributions", Recorder(returns(self.hashes))) as registry_check,
             contextlib.redirect_stdout(io.StringIO()),
         ):
-            assert cli.main(["--root", str(self.root), "release", "evidence", "approve-python", *common, "--approve", "--output", str(approved)]) == 0
-            assert (
-                cli.main(
-                    ["--root", str(self.root), "release", "evidence", "verify-python-approval", *common, "--approval", str(approved), "--output", str(verified)]
-                )
-                == 0
-            )
+            assert cli.main([*base, "approve-python", *common, "--approve", "--output", str(approved)]) == 0
+            assert cli.main(verify) == 0
             assert not registry_check.calls
             assert approved.read_bytes() == verified.read_bytes()
-            assert (
-                cli.main(["--root", str(self.root), "release", "evidence", "published-python", *common, "--approval", str(approved), "--output", str(verified)])
-                == 0
-            )
+            assert cli.main([*base, "published-python", *approval]) == 0
             assert registry_check.calls == [expected_call(policy.package, "1.2.3", self.hashes, index_url="https://test.pypi.org")]
             original = approved.read_bytes()
             authority.write_bytes(authority.read_bytes().replace(b"test.pypi.org", b"pypi.org"))
             with contextlib.redirect_stderr(io.StringIO()) as errors:
-                assert (
-                    cli.main(
-                        [
-                            "--root",
-                            str(self.root),
-                            "release",
-                            "evidence",
-                            "verify-python-approval",
-                            *common,
-                            "--approval",
-                            str(approved),
-                            "--output",
-                            str(verified),
-                        ]
-                    )
-                    == 1
-                )
+                assert cli.main(verify) == 1
             assert "new approval" in errors.getvalue()
             assert approved.read_bytes() == original
             assert verified.read_bytes() == original
@@ -2506,16 +2439,6 @@ class TestPythonDistributionEvidence:
         invalid.mkdir()
         for name, payload in python_distributions(members=(("example_app/COM¹", b"reserved"),)).items():
             (invalid / name).write_bytes(payload)
-        code = (
-            "import json, runpy, sys\nfrom pathlib import Path\n"
-            "verify = runpy.run_path(sys.argv[1])['verify_distributions']\n"
-            "def check(directory):\n"
-            " return verify(Path(directory), 'v1.2.3', package='example-app', filenames=tuple(json.loads(sys.argv[4])))\n"
-            "hashes = check(sys.argv[2])\n"
-            "try:\n check(sys.argv[3])\n"
-            "except ValueError as error:\n print(json.dumps({'hashes': hashes, 'error': str(error)}))\n"
-            "else:\n raise AssertionError('accepted a Windows device path')\n"
-        )
         result = subprocess.run(
             [
                 sys.executable,
@@ -2524,12 +2447,12 @@ class TestPythonDistributionEvidence:
                 "-B",
                 "-X",
                 "utf8",
-                "-c",
-                code,
+                str(FIXTURES / "standalone_verifier.py"),
+                "verify",
                 release_validation.__file__,
                 str(self.dist),
                 str(invalid),
-                json.dumps(tuple(self.files)),
+                *self.files,
             ],
             cwd=self.root,
             capture_output=True,
@@ -2870,6 +2793,9 @@ class TestReleaseCheckoutConsumer:
         assert (child / "source.txt").read_bytes() == b"hidden submodule\n"
 
 
+DRAFT_SOURCE = ("--repository", "example/package", "--tag", "v1.2.3", "--commit", COMMIT)
+
+
 class TestAuthenticatedDraftWorkflow:
     @pytest.fixture(autouse=True)
     def prepare_authenticated_draft_workflow(self, resources):
@@ -2925,11 +2851,6 @@ steps=["Prepare draft","Retain journal"]
         root = self.draft.root
         if not (root / "release.json").exists():
             (root / "release.json").write_bytes(deterministic_json(self.draft.provider.release))
-        driver = (
-            "import sys; from pathlib import Path; sys.path.insert(0,sys.argv[1]); "
-            "from tests.fixtures.release_evidence import stage_failed_writer; "
-            "sys.exit(stage_failed_writer(Path(sys.argv[2]),*sys.argv[3:]))"
-        )
 
         result = run_subprocess(
             [
@@ -2937,9 +2858,8 @@ steps=["Prepare draft","Retain journal"]
                 "-I",
                 "-X",
                 "utf8",
-                "-c",
-                driver,
-                str(Path(release_evidence.__file__).resolve().parents[2]),
+                release_evidence.__file__,
+                "stage",
                 str(root),
                 run,
                 release_id,
@@ -3214,12 +3134,17 @@ steps=["Prepare draft","Retain journal"]
             plan_release_draft(self.draft.settings, self.draft.configuration, self.draft.source, event="push", expected=self.draft.payload)
         assert self.draft.provider.posts == []
 
-    def test_cli_plan_rejects_checkout_alias_before_preparing_a_handoff(self):
+    @pytest.fixture
+    def plan_command(self):
         project = self.draft.checkout / "pyproject.toml"
         project.write_bytes(
             project.read_bytes() + b'\n[tool.research-repo-tools.publishing]\nregistry="pypi"\npackage="sample"\nrepository="example/package"\n'
             b'required-checks=[{name="native", app-id=15368}]\n'
         )
+        policy = str(self.draft.configuration.relative_to(self.draft.checkout))
+        return ["--root", str(self.draft.checkout), "release", "assets", "plan", policy, *DRAFT_SOURCE, "--event", "push"]
+
+    def test_cli_plan_rejects_checkout_alias_before_preparing_a_handoff(self, plan_command):
         alias = self.draft.root / "OBSERVED"
         before = {path.name: path.read_bytes() for path in self.draft.checkout.iterdir()}
         output = alias / "handoff.json"
@@ -3229,40 +3154,12 @@ steps=["Prepare draft","Retain journal"]
             substitute("research_repo_tools.draft_workflow.plan_release_draft", raises(AssertionError("planning must not begin"))),
             contextlib.redirect_stderr(errors),
         ):
-            assert (
-                cli.main(
-                    [
-                        "--root",
-                        str(self.draft.checkout),
-                        "release",
-                        "assets",
-                        "plan",
-                        str(self.draft.configuration.relative_to(self.draft.checkout)),
-                        "--repository",
-                        "example/package",
-                        "--tag",
-                        "v1.2.3",
-                        "--commit",
-                        COMMIT,
-                        "--event",
-                        "push",
-                        "--output",
-                        str(output),
-                    ]
-                )
-                == 1
-            )
+            assert cli.main([*plan_command, "--output", str(output)]) == 1
         assert "outside the observed checkout" in errors.getvalue()
         assert not output.exists()
         assert {path.name: path.read_bytes() for path in self.draft.checkout.iterdir()} == before
 
-    def test_installed_cli_plans_and_authenticates_original_handoff(self, resources):
-
-        project = self.draft.checkout / "pyproject.toml"
-        project.write_bytes(
-            project.read_bytes() + b'\n[tool.research-repo-tools.publishing]\nregistry="pypi"\npackage="sample"\nrepository="example/package"\n'
-            b'required-checks=[{name="native", app-id=15368}]\n'
-        )
+    def test_installed_cli_plans_and_authenticates_original_handoff(self, resources, plan_command):
         handoff, command_file = self.draft.root / "handoff.json", self.draft.root / "github-output"
         command_file.write_bytes(b"")
         configuration = self.draft.writer / "handoff-policy.toml"
@@ -3275,67 +3172,13 @@ steps=["Prepare draft","Retain journal"]
         terminal = io.TextIOWrapper(captured, encoding="ascii", newline="\n", write_through=True)
         resources.callback(terminal.close)
         with contextlib.redirect_stdout(terminal), contextlib.redirect_stderr(io.StringIO()) as errors:
-            assert (
-                cli.main(
-                    [
-                        "--root",
-                        str(self.draft.checkout),
-                        "release",
-                        "assets",
-                        "plan",
-                        str(self.draft.configuration.relative_to(self.draft.checkout)),
-                        "--repository",
-                        "example/package",
-                        "--tag",
-                        "v1.2.3",
-                        "--commit",
-                        COMMIT,
-                        "--event",
-                        "push",
-                        "--output",
-                        str(handoff),
-                        "--github-output",
-                        str(command_file),
-                    ]
-                )
-                == 0
-            ), errors.getvalue()
+            assert cli.main([*plan_command, "--output", str(handoff), "--github-output", str(command_file)]) == 0, errors.getvalue()
             assert handoff.read_bytes() == self.draft.payload
             assert command_file.read_bytes() == f"commit={COMMIT}\n".encode()
-            assert (
-                cli.main(
-                    [
-                        "--root",
-                        str(self.draft.writer),
-                        "release",
-                        "assets",
-                        "prepare-authenticated",
-                        configuration.name,
-                        "--repository",
-                        "example/package",
-                        "--tag",
-                        "v1.2.3",
-                        "--commit",
-                        COMMIT,
-                        "--run-id",
-                        "101",
-                        "--attempt",
-                        "1",
-                        "--artifact-id",
-                        "301",
-                        "--artifact-sha256",
-                        self.draft.selected.sha256,
-                        "--executing-run-id",
-                        "101",
-                        "--executing-attempt",
-                        "1",
-                        "--output",
-                        str(self.draft.state),
-                        "--approve",
-                    ]
-                )
-                == 0
-            ), errors.getvalue()
+            prepare = ["--root", str(self.draft.writer), "release", "assets", "prepare-authenticated", configuration.name]
+            producer = ["--run-id", "101", "--attempt", "1", "--artifact-id", "301", "--artifact-sha256", self.draft.selected.sha256]
+            writer = ["--executing-run-id", "101", "--executing-attempt", "1", "--output", str(self.draft.state), "--approve"]
+            assert cli.main([*prepare, *DRAFT_SOURCE, *producer, *writer]) == 0, errors.getvalue()
         assert parse_release_target((self.draft.state / "target.json").read_bytes()).release_id == 91
         assert len(self.draft.provider.posts) == 1
         assert self.draft.provider.posts[0]["body"] == json.loads(self.draft.payload)["notes"]
@@ -3721,31 +3564,9 @@ class TestDraftPreparation:
         interface_policy(self.root)
         (self.root / "selection.json").write_bytes(self.selection)
         (self.root / "notes.md").write_bytes(self.notes)
-        args = [
-            "--root",
-            str(self.root),
-            "release",
-            "assets",
-            "prepare",
-            "evidence.toml",
-            "--repository",
-            "example/package",
-            "--tag",
-            "v1.2.3",
-            "--commit",
-            COMMIT,
-            "--expected-title",
-            "Release 1.2.3",
-            "--expected",
-            "selection.json",
-            "--notes",
-            "notes.md",
-            "--receipt",
-            "receipt.json",
-            "--output",
-            "target.json",
-            "--approve",
-        ]
+        prepare = ["--root", str(self.root), "release", "assets", "prepare", "evidence.toml"]
+        selection = ["--expected-title", "Release 1.2.3", "--expected", "selection.json", "--notes", "notes.md"]
+        args = [*prepare, *DRAFT_SOURCE, *selection, "--receipt", "receipt.json", "--output", "target.json", "--approve"]
         caller = self.root / "caller"
         caller.mkdir()
         with contextlib.chdir(caller), contextlib.redirect_stdout(io.StringIO()):
@@ -3782,7 +3603,7 @@ class TestDraftWorkflowShell:
             (checkout / "CHANGELOG.md").write_bytes(b"# Changelog\r\n\r\n## [1.2.3] - 2026-09-01\r\n\r\n- Verified notes.\r\n")
             (checkout / "tooling").mkdir()
             interface_policy(checkout / "tooling").rename(checkout / "tooling/release-evidence.toml")
-            (checkout / "sitecustomize.py").write_bytes(b'raise AssertionError("checkout code must not execute")\n')
+            shutil.copyfile(FIXTURES / "must_not_run.py", checkout / "sitecustomize.py")
             (root / "command output").write_bytes(b"")
             env = dict(
                 os.environ,

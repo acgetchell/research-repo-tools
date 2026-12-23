@@ -39,10 +39,22 @@ Keep Python selection in `.python-version`, uv selection in `[tool.uv]`, and
 dependencies in `uv.lock`. The optional extra supplies nbformat, nbclient, and
 ipykernel; maintenance-only installations do not install them.
 
-`notebooks sync` synchronizes the locked `dev` and configured notebook groups
-with managed Python and registers a `research-repo-tools` kernel inside that
-project environment. It does not install a user or system kernel. Existing Rust
-tools must already be set up when the consumer needs native builds.
+`just notebook-sync` runs the tooling CLI in an isolated environment so the
+project environment can be updated while the CLI runs. Use the same recipe
+as the [consumer template](../src/research_repo_tools/templates/justfile).
+
+```just
+notebook-sync:
+    uv run --isolated --locked --managed-python --only-group tooling research-repo-tools notebooks sync
+```
+
+The command synchronizes the locked `dev` and configured notebook groups with
+managed Python. It registers a `research-repo-tools` kernel using the interpreter
+in the project environment, which defaults to `.venv`. Set `UV_PROJECT_ENVIRONMENT`
+to select another path. Relative paths resolve from the consumer root. The
+launcher’s `VIRTUAL_ENV` is excluded from both child commands and the parent
+environment stays unchanged. No user or system kernel is installed. Existing
+Rust tools must already be set up when the consumer needs native builds.
 
 Set `group` to another declared dependency group when needed. Notebook recipes
 that need optional dependencies use the same configured group. Inspection uses

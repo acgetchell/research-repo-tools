@@ -3,6 +3,7 @@
 import hashlib
 import os
 import shlex
+import shutil
 import struct
 import subprocess
 import sys
@@ -19,7 +20,7 @@ from research_repo_tools.release_tags import resolve_semver_tag
 from research_repo_tools.source_exports import capture_source
 from tests.doubles import Recorder, raises, returns, substitute, temporary_mapping
 from tests.fixture_environment import git_environment
-from tests.fixtures import fixture_git, fixture_git_text
+from tests.fixtures import FIXTURES, fixture_git, fixture_git_text
 from tests.fixtures.publication import DOCUMENT, MARKERS
 
 
@@ -332,16 +333,8 @@ class TestGitInspection:
 
     def test_clean_filters_apply_but_external_diff_and_textconv_do_not_run(self) -> None:
         script = self.root / "filter.py"
-        script.write_text(
-            "import pathlib,sys\n"
-            "if len(sys.argv) > 1:\n"
-            "    pathlib.Path('unexpected-helper').write_bytes(b'ran')\n"
-            "    sys.exit(97)\n"
-            "sys.stdout.buffer.write(sys.stdin.buffer.read().removeprefix(b'WORK:'))\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        command = f"{shlex.quote(Path(sys.executable).as_posix())} {shlex.quote(script.as_posix())}"
+        shutil.copyfile(FIXTURES / "utilities_filter.py", script)
+        command = f"{shlex.quote(Path(sys.executable).as_posix())} {shlex.quote(script.as_posix())} clean"
         self.git("config", "filter.fixture.clean", command)
         self.git("config", "filter.fixture.required", "true")
         (self.root / ".gitattributes").write_bytes(b"data.txt filter=fixture diff=fixture -text\n")
@@ -354,14 +347,14 @@ class TestGitInspection:
         before = self.snapshot()
         result = git_diff_paths_bytes(self.root, paths=["data.txt"], env=self.env)
         assert (result.returncode, result.stdout) == (0, b"")
-        # Native status short-circuits on the size discrepancy, whereas numstat
-        # compares the filtered bytes. Preserve both native status and accurate
-        # diff selection rather than treating their contracts as identical.
+        # Git 2.98 checks the filtered contents on a size change. Older Git can
+        # report a modification from size alone. Status must match the local Git.
         native_status = self.git("--no-optional-locks", "status", "--porcelain=v1", "-z", "--", "data.txt")
-        assert native_status == b" M data.txt\0"
         assert git_status_bytes(self.root, paths=["data.txt"], env=self.env).stdout == native_status
         assert self.snapshot() == before
         (self.root / "data.txt").write_bytes(b"WORK:different\r\n\xff")
-        assert git_diff_paths_bytes(self.root, paths=["data.txt"], env=self.env).stdout == b"data.txt\0"
+        result = git_diff_paths_bytes(self.root, paths=["data.txt"], env=self.env)
+        assert (result.returncode, result.stdout) == (1, b"data.txt\0")
+        assert git_status_bytes(self.root, paths=["data.txt"], env=self.env).stdout == b" M data.txt\0"
         assert not (self.root / "unexpected-helper").exists()
         assert self.snapshot() == before

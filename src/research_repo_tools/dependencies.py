@@ -18,6 +18,7 @@ from packaging.version import InvalidVersion, Version
 
 from research_repo_tools import config, python_locks, python_resolution
 from research_repo_tools._diagnostics import CommandParser, workflow_diagnostic
+from research_repo_tools._python_extras import extra_keys, requested_extras
 from research_repo_tools.dependency_policy import project_manifests
 from research_repo_tools.files import _read_if_present, preserve_files, replace_if_unchanged
 from research_repo_tools.process import ExecutableNotFoundError, format_exception_diagnostics, run_safe_command
@@ -239,52 +240,42 @@ def _resolution_requirements(text: str, pins: list[DevPin]) -> list[str]:
         msg = "project.dependencies must be an array"
         raise TypeError(msg)
 
-    runtime: list[str] = []
+    requirements: list[str] = []
     for dependency in dependencies:
         if not isinstance(dependency, str):
             msg = "project.dependencies entries must be strings"
             raise TypeError(msg)
-        runtime.append(dependency)
+        requirements.append(dependency)
 
     groups = _required_table(data, "dependency-groups")
-    python_constraints = python_resolution.group_constraints(data)
-    requirements: list[str] = []
     dev = groups.get("dev")
     if not isinstance(dev, list):
         msg = "dependency-groups.dev must be an array"
         raise TypeError(msg)
+    # Relax direct pins before expanding includes so an identical inherited pin stays exact.
     managed = {canonicalize_name(pin.name): pin for pin in pins}
-    project_name = canonicalize_name(str(project.get("name", "")))
-    for raw_requirement in dev:
-        if isinstance(raw_requirement, dict):
-            requirements.extend(_group_requirements(groups, raw_requirement["include-group"], ("dev",), python_constraints=python_constraints))
-            continue
+    for index, raw_requirement in enumerate(dev):
         if not isinstance(raw_requirement, str):
-            msg = "dependency-groups.dev entries must be strings"
-            raise TypeError(msg)
-        try:
-            requirement = Requirement(raw_requirement)
-        except InvalidRequirement as error:
-            msg = f"dependency-groups.dev contains an invalid requirement: {raw_requirement!r}"
-            raise ValueError(msg) from error
-        name = canonicalize_name(requirement.name)
-        if project_name == name and requirement.extras:
-            # The maintainer's dev group selects its own optional tool profile.
-            # Resolve those local pins, not a different published self dependency.
-            extras = _required_table(project, "optional-dependencies")
-            for extra in sorted(requirement.extras):
-                entries = extras.get(extra)
-                if not isinstance(entries, list) or any(not isinstance(entry, str) for entry in entries):
-                    raise ValueError(f"project.optional-dependencies.{extra} must be a requirement array")
-                requirements.extend(entries)
             continue
-        pin = managed.get(name)
+        requirement = Requirement(raw_requirement)
+        pin = managed.get(canonicalize_name(requirement.name))
         if pin is not None and _exact_pin_version(requirement) == pin.version:
-            requirements.append(f"{pin.name}>={pin.version}")
-        else:
-            requirements.append(raw_requirement)
-    dev_constraint = python_constraints.get("dev", "")
-    return runtime + [python_resolution.constrain_group(raw, dev_constraint) for raw in requirements]
+            dev[index] = f"{pin.name}>={pin.version}"
+
+    project_name = canonicalize_name(str(project.get("name", "")))
+    extras = config._table(project.get("optional-dependencies", {}), "project.optional-dependencies")
+    keys = extra_keys(extras)
+    for raw in _group_requirements(groups, "dev", python_constraints=python_resolution.group_constraints(data)):
+        requirement = Requirement(raw)
+        if canonicalize_name(requirement.name) != project_name or not requirement.extras:
+            requirements.append(raw)
+            continue
+        for extra in sorted(requested_extras(requirement)):
+            entries = extras.get(keys.get(extra, extra))
+            if not isinstance(entries, list) or any(not isinstance(entry, str) for entry in entries):
+                raise ValueError(f"project.optional-dependencies.{extra} must be a requirement array")
+            requirements.extend(python_resolution.constrain_requirement(entry, requirement.marker) for entry in entries)
+    return requirements
 
 
 def resolve_latest_pins(
@@ -467,7 +458,7 @@ def update_project_groups(
             if table == "dependency-groups":
                 pins = _group_pins(groups, key)
                 excluded = fixed if canonicalize_name(key) == "dev" else fixed | {python_tools.PACKAGE}
-            elif supplier and (table, key) == ("project.optional-dependencies", python_tools.EXTRA):
+            elif supplier and table == "project.optional-dependencies" and canonicalize_name(key) == python_tools.EXTRA:
                 pins = {raw: pin for raw in requirements if (pin := _upgradeable_pin(Requirement(raw)))}
                 excluded = fixed
             else:

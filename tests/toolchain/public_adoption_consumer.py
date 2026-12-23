@@ -19,7 +19,7 @@ def test_semgrep_adoption_preserves_override_layout(consumer, capsys, newline, m
     text = manifest.read_text(encoding="utf-8").replace('"ruff==0.16.9"', '"research-repo-tools[semgrep]==0.1.6"')
     missing = [string_literal(item) for item in semgrep_tool.constraints() if not item.startswith(("wcmatch==", "mcp=="))]
     entries = [
-        "'WCMatch == 11.2'",
+        "'WCMatch == 13.0.2'",
         "\"wheel==0.48.0 ; sys_platform == 'win32'\"",
         "'PyJWT>=2.10'",
         '"mcp==1.30.0"',
@@ -59,7 +59,7 @@ def test_semgrep_adoption_preserves_override_layout(consumer, capsys, newline, m
     assert snapshot(root) == after
 
 
-@pytest.mark.parametrize("first", ["", "'WCMatch == 11.2'"])
+@pytest.mark.parametrize("first", ["", "'WCMatch == 13.0.2'"])
 def test_semgrep_adoption_preserves_an_inline_opening_and_comment(first):
     header = '[dependency-groups]\r\ndev = ["research-repo-tools[semgrep]==0.1.6"]\r\n[tool.uv]\r\n'
     original = f"{header}override-dependencies = [{first}  # keep\r\n]\r\n"

@@ -45,8 +45,8 @@ from research_repo_tools.dependency_provenance import verify_wheel_payload
 from research_repo_tools.process import run_safe_command
 from tests.doubles import Recorder, attribute, raises, returns, scripted, temporary_mapping
 from tests.fixture_environment import uv_environment
-from tests.fixtures import directory_alias
-from tests.fixtures.wheels import fixture_wheel
+from tests.fixtures import FIXTURES, VENV_PYTHON, directory_alias
+from tests.fixtures.archives import INERT_MODULE, fixture_wheel, write_site_packages, zip_bytes
 
 SOURCE_URL = "https://files.pythonhosted.org/packages/fixture/sample_pkg-1.2.3.tar.gz"
 API_URL = "https://pypi.org/pypi/sample-pkg/1.2.3/json"
@@ -54,18 +54,18 @@ PAYLOAD = b"native\r\nbytes\xff\x00\n"
 
 
 def wheel_bytes(tag: str = "py3-none-any") -> bytes:
-    stream = io.BytesIO()
-    with zipfile.ZipFile(stream, "w") as archive:
-        archive.writestr("sample_pkg-1.2.3.dist-info/METADATA", "Metadata-Version: 2.4\nName: sample-pkg\nVersion: 1.2.3\n")
-        archive.writestr("sample_pkg-1.2.3.dist-info/WHEEL", f"Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: {tag}\n")
-        archive.writestr("sample_pkg-1.2.3.dist-info/RECORD", "")
-        archive.writestr("sample_pkg-1.2.3.data/purelib/sample_pkg.py", b"VALUE = 42\n")
-        archive.writestr("_vendor/other-1.0.dist-info/METADATA", b"Name: other\nVersion: 1.0\n")
-        archive.writestr("_vendor/other-1.0.dist-info/RECORD", b"vendored record is payload\n")
-        archive.writestr("_vendor/assets.data/model.data", PAYLOAD)
-        archive.writestr("sample_pkg-1.2.3.data/scripts/native-tool.exe", PAYLOAD)
-        archive.writestr("sample_pkg-1.2.3.data/data/share/sample/kernel.json", b'{"argv":["python"]}\n')
-    return stream.getvalue()
+    entries = [
+        ("sample_pkg-1.2.3.dist-info/METADATA", b"Metadata-Version: 2.4\nName: sample-pkg\nVersion: 1.2.3\n"),
+        ("sample_pkg-1.2.3.dist-info/WHEEL", f"Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: {tag}\n".encode()),
+        ("sample_pkg-1.2.3.dist-info/RECORD", b""),
+        ("sample_pkg-1.2.3.data/purelib/sample_pkg.py", b"VALUE = 42\n"),
+        ("_vendor/other-1.0.dist-info/METADATA", b"Name: other\nVersion: 1.0\n"),
+        ("_vendor/other-1.0.dist-info/RECORD", b"vendored record is payload\n"),
+        ("_vendor/assets.data/model.data", PAYLOAD),
+        ("sample_pkg-1.2.3.data/scripts/native-tool.exe", PAYLOAD),
+        ("sample_pkg-1.2.3.data/data/share/sample/kernel.json", b'{"argv":["python"]}\n'),
+    ]
+    return zip_bytes(entries)
 
 
 class Provider:
@@ -118,19 +118,13 @@ class TestSourceBuilds:
 
     def configure_source(self, wheel: bytes) -> None:
         self.wheel = wheel
-        backend = (
-            "from pathlib import Path\n"
-            "def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):\n"
-            "    name = 'sample_pkg-1.2.3-py3-none-any.whl'\n"
-            "    Path(wheel_directory, name).write_bytes(Path('payload.whl').read_bytes())\n"
-            "    return name\n"
-        ).encode()
+        backend = (FIXTURES / "dependency_build_backend.py").read_bytes()
         stream = io.BytesIO()
         with tarfile.open(fileobj=stream, mode="w:gz") as archive:
             for name, data in {
                 "pyproject.toml": b'[build-system]\nrequires=[]\nbuild-backend="backend"\nbackend-path=["."]\n',
                 "backend.py": backend,
-                "payload.whl": wheel,
+                "sample_pkg-1.2.3-py3-none-any.whl": wheel,
             }.items():
                 member = tarfile.TarInfo("sample_pkg-1.2.3/" + name)
                 member.size = len(data)
@@ -157,7 +151,7 @@ class TestSourceBuilds:
             # has no dependencies. uv still builds and installs the actual sdist.
             build_env = temporary / "environment"
             run_safe_command(str(uv), ["venv", "--no-config", "--no-python-downloads", "--python", sys.executable, str(build_env)])
-            python = build_env / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+            python = build_env / VENV_PYTHON
             return python, dict(os.environ), {"installed": {}, "fixture": "stdlib-only PEP 517 backend"}
 
         with attribute(dependency_builds, "_build_environment", isolated):
@@ -328,8 +322,9 @@ class TestSourceBuilds:
             assert "dependency inputs changed" in errors.getvalue()
         finally:
             config.write_bytes(original)
-        python = ui / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-        version = run_safe_command(str(python), ["-I", "-S", "-c", "import sys; print('.'.join(map(str, sys.version_info)))"]).stdout.strip()
+        python = ui / ".venv" / VENV_PYTHON
+        probe = run_safe_command(str(python), ["-I", "-S", str(FIXTURES / "consumer_environment.py"), "interpreter"])
+        version = ".".join(map(str, json.loads(probe.stdout)["version"]))
         config.write_bytes(b"\n".join([*fields, f"version_info = {version}".encode(), b""]))
         try:
             with redirect_stdout(io.StringIO()), redirect_stderr(errors := io.StringIO()):
@@ -638,7 +633,7 @@ class TestSourceBuilds:
         def read(url: str) -> bytes:
             return artifacts[url] if url in artifacts else read_registry(url)
 
-        python = self.root / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        python = self.root / ".venv" / VENV_PYTHON
         run_safe_command(
             "uv",
             [
@@ -929,20 +924,15 @@ class TestBuildPolicy:
                 inspect_distribution(snapshot)
 
     def test_wheel_checks_original_member_names_before_zipfile_normalizes_them(self, subtests) -> None:
+        metadata = [("sample-1.dist-info/" + name, b"metadata") for name in ("METADATA", "WHEEL", "RECORD")]
         for spelling in ("sample/resource\x00suffix", "sample\\resource"):
             with subtests.test(spelling=spelling):
-                buffer = io.BytesIO()
-                with zipfile.ZipFile(buffer, "w") as archive:
-                    for name in ("METADATA", "WHEEL", "RECORD"):
-                        archive.writestr("sample-1.dist-info/" + name, b"metadata")
-                    member = zipfile.ZipInfo()
-                    member.filename = spelling
-                    archive.writestr(member, PAYLOAD)
-                with zipfile.ZipFile(buffer) as archive:
+                payload = zip_bytes([*metadata, (spelling, PAYLOAD)])
+                with zipfile.ZipFile(io.BytesIO(payload)) as archive:
                     assert archive.infolist()[-1].orig_filename == spelling
                     files = {member.filename: hashlib.sha256(archive.read(member)).hexdigest() for member in archive.infolist()}
                 with pytest.raises(ValueError, match="archive path"):
-                    verify_wheel_payload("sample", buffer.getvalue(), {"files": files})
+                    verify_wheel_payload("sample", payload, {"files": files})
 
     def test_environment_inventory_is_linear_and_rechecks_live_identities(self, subtests) -> None:
         for damage in (None, "duplicate", "added", "removed", "changed", "unclaimed"):
@@ -963,22 +953,16 @@ class TestBuildPolicy:
                 for name in packages:
                     lock += f'[[package]]\nname="{name}"\nversion="1.0"\nsource={{registry="https://pypi.org/simple"}}\n'
                     metadata = f"{name}-1.0.dist-info"
-                    (site / metadata).mkdir()
                     contents = {
-                        f"{name}.py": b'raise RuntimeError("must never import consumer code")\r\n',
+                        f"{name}.py": INERT_MODULE,
                         f"{metadata}/METADATA": f"Name: {name}\nVersion: 1.0\n".encode(),
                         f"{metadata}/WHEEL": b"Wheel-Version: 1.0\nTag: py3-none-any\n",
                     }
                     record = f"{metadata}/RECORD"
                     contents[record] = "".join(f"{path},,\n" for path in (*contents, record)).encode()
-                    for path, data in contents.items():
-                        (site / path).write_bytes(data)
+                    write_site_packages(site, contents)
                     expected[name] = {path: hashlib.sha256(data).hexdigest() for path, data in contents.items()}
-                    buffer = io.BytesIO()
-                    with zipfile.ZipFile(buffer, "w") as archive:
-                        for path, data in contents.items():
-                            archive.writestr(path, data)
-                    wheels[name] = buffer.getvalue()
+                    wheels[name] = zip_bytes(contents.items())
                     digest = hashlib.sha256(wheels[name]).hexdigest()
                     lock += (
                         f'wheels=[{{url="https://files.pythonhosted.org/fixture/{name}-1.0-py3-none-any.whl",'
@@ -1205,7 +1189,7 @@ class TestBuildPolicy:
             assert inspect_installation("first", paths=(site,), limit=512 * 1024 * 1024, shared_files=shared) == observed
             with pytest.raises(ValueError, match="first: .*at most 512 MiB"):
                 inspect_installation("first", paths=(site,), limit=512 * 1024 * 1024 + 1)
-            (site / "shared/unrecorded.py").write_bytes(b"raise RuntimeError('untrusted')\n")
+            shutil.copyfile(FIXTURES / "must_not_run.py", site / "shared/unrecorded.py")
             files = inspect_installation("first", paths=(site,), shared_files=shared)["files"]
             assert isinstance(files, dict)
             assert "shared/unrecorded.py" in files
@@ -1437,36 +1421,32 @@ class TestBuildPolicy:
                 ):
                     verify_wheel_payload("sample", buffer.getvalue(), observed, scripts=prefix / "bin")
 
-    def test_metadata_identity_and_directory_work_are_bounded_before_inflation(self) -> None:
+    @pytest.fixture
+    def metadata_archive(self):
         contents = {"sample-1.dist-info/METADATA": b"meta", "sample-1.dist-info/WHEEL": b"tags", "sample-1.dist-info/RECORD": b""}
-        buffer = io.BytesIO()
-        with zipfile.ZipFile(buffer, "w") as archive:
-            for name, content in contents.items():
-                archive.writestr(name, content)
         observed = {"files": {path: hashlib.sha256(content).hexdigest() for path, content in contents.items()}}
+        return zip_bytes(contents.items()), observed
+
+    def test_metadata_identity_and_directory_work_are_bounded_before_inflation(self, metadata_archive) -> None:
+        payload, observed = metadata_archive
         with (
             attribute(dependency_provenance, "ARCHIVE_SECONDS", 0),
             attribute(zipfile, "ZipFile", raises(AssertionError("expired verification allocated the ZIP index"))),
             pytest.raises(ValueError, match="wheel verification exceeded"),
         ):
-            verify_wheel_payload("sample", buffer.getvalue(), observed)
+            verify_wheel_payload("sample", payload, observed)
         with pytest.raises(ValueError, match="installed metadata directory"):
-            verify_wheel_payload("sample", buffer.getvalue(), observed | {"metadata_root": "other-1.dist-info"})
+            verify_wheel_payload("sample", payload, observed | {"metadata_root": "other-1.dist-info"})
         with attribute(_dependency_limits, "MAX_TOTAL_ENTRIES", 2, raising=False), _dependency_limits.verification_budget():
             with pytest.raises(ValueError, match=r"verification\.entries.*observed=3, limit=2"):
-                verify_wheel_payload("sample", buffer.getvalue(), observed)
+                verify_wheel_payload("sample", payload, observed)
 
-    def test_repeated_archive_checks_share_a_content_budget(self) -> None:
-        contents = {"sample-1.dist-info/METADATA": b"meta", "sample-1.dist-info/WHEEL": b"tags", "sample-1.dist-info/RECORD": b""}
-        buffer = io.BytesIO()
-        with zipfile.ZipFile(buffer, "w") as archive:
-            for name, content in contents.items():
-                archive.writestr(name, content)
-        observed = {"files": {path: hashlib.sha256(content).hexdigest() for path, content in contents.items()}}
+    def test_repeated_archive_checks_share_a_content_budget(self, metadata_archive) -> None:
+        payload, observed = metadata_archive
         with attribute(_dependency_limits, "MAX_TOTAL_CONTENT", 15, raising=False), _dependency_limits.verification_budget():
-            verify_wheel_payload("sample", buffer.getvalue(), observed)
+            verify_wheel_payload("sample", payload, observed)
             with pytest.raises(ValueError, match=r"verification\.content_bytes.*observed=16, limit=15"):
-                verify_wheel_payload("sample", buffer.getvalue(), observed)
+                verify_wheel_payload("sample", payload, observed)
 
     def test_wheel_limits_retain_small_default_and_allow_bounded_native_payloads(self) -> None:
         stream = io.BytesIO()

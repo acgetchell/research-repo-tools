@@ -1406,18 +1406,21 @@ class TestPublishingConsumer:
                     assert "from 1 to 900" in errors
                     assert git("tag", "--list") == ""
                     reviewed = json.loads(retained.read_bytes())
-                    launcher = (
-                        'import sys; from research_repo_tools.cli import main; sys.stdout.reconfigure(encoding="cp1252", errors="strict"); sys.exit(main())'
-                    )
+                    # Keep the checkout and user site off sys.path while allowing the caller's stream encoding.
+                    env = {
+                        key: value
+                        for key, value in environment.items()
+                        if key not in {"CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"} and not key.upper().startswith("PYTHON")
+                    }
                     resumed = subprocess.run(
-                        [sys.executable, "-I", "-X", "utf8", "-c", launcher, "changelog", "tag", reviewed["tag"], "--commit", reviewed["commit"]],
+                        [sys.executable, "-sP", "-X", "utf8", "-m", "research_repo_tools", "changelog", "tag", reviewed["tag"], "--commit", reviewed["commit"]],
                         cwd=checkout,
-                        env={key: value for key, value in environment.items() if key not in {"CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"}},
+                        env=env | {"PYTHONIOENCODING": "cp1252:strict"},
                         capture_output=True,
                         check=False,
                         timeout=30,
                     )
-                    status, output, errors = resumed.returncode, resumed.stdout.decode("cp1252"), resumed.stderr.decode("utf-8")
+                    status, output, errors = resumed.returncode, resumed.stdout.decode("cp1252"), resumed.stderr.decode("cp1252")
                 assert status == 0, errors
                 assert f"Created local annotated tag v1.2.3 at {commit}" in output
                 display = annotation if cargo else annotation.encode("cp1252", "backslashreplace").decode("cp1252")

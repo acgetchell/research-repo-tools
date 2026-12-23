@@ -7,7 +7,6 @@ import os
 import shutil
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 import pytest
@@ -15,29 +14,24 @@ import pytest
 from research_repo_tools.command_timing import COMMAND_TIMING_SCHEMA, measure_commands, publish_command_timing, summarize_commands, validate_command_timing
 from research_repo_tools.process import run_command
 from tests.doubles import attribute, raises, returns, scripted, substitute, temporary_mapping
+from tests.fixtures import FIXTURES
 
 
 class TestCommandTiming:
     @pytest.fixture(autouse=True)
-    def prepare_command_timing(self, resources) -> None:
-        temporary = tempfile.TemporaryDirectory(prefix="command timing café ")
-        resources.callback(temporary.cleanup)
-        self.root = Path(temporary.name).resolve()
+    def prepare_command_timing(self, tmp_path) -> None:
+        self.root = tmp_path.resolve() / "command timing café"
+        self.root.mkdir()
         self.script = self.root / "work café.py"
-        self.script.write_text(
-            "import json,os,pathlib,sys\n"
-            "assert sys.argv[2:] == ['a b; $(literal)', '', 'café']\n"
-            "assert os.environ['TIMING_VAR'] == 'café'\n"
-            "with pathlib.Path('events').open('a',encoding='utf-8',newline='\\n') as f: f.write(json.dumps(sys.argv[1:])+ '\\n')\n",
-            encoding="utf-8",
-            newline="\n",
-        )
+        shutil.copyfile(FIXTURES / "performance_timing.py", self.script)
         self.declare()
 
     def command(self, label: str, *, python: str = sys.executable) -> list[str]:
         return [python, "-I", "-X", "utf8", str(self.script), label, "a b; $(literal)", "", "café"]
 
-    def declare(self, *, warmups: int = 1, repeats: int = 3, timeout: float = 5, preflight_python: str = sys.executable) -> None:
+    def declare(
+        self, *, warmups: int = 1, repeats: int = 3, timeout: float = 5, preflight_python: str = sys.executable, probe: list[str] | None = None
+    ) -> None:
         def literal(value):
             return json.dumps(value, ensure_ascii=False)
 
@@ -45,7 +39,7 @@ class TestCommandTiming:
             f'schema=1\nsources=["work café.py"]\nwarmups={warmups}\nrepeats={repeats}\ntimeout={timeout}\n'
             f"preflight=[{literal(self.command('prepare', python=preflight_python))}]\n"
             '[environment]\nTIMING_VAR="café"\n'
-            f"[probes]\npython={literal([sys.executable, '--version'])}\n"
+            f"[probes]\npython={literal(probe or [sys.executable, '--version'])}\n"
             f'[[cases]]\nid="z-last"\ncommand={literal(self.command("last"))}\n'
             f'[[cases]]\nid="a-first"\ncommand={literal(self.command("first"))}\n',
             encoding="utf-8",
@@ -119,59 +113,32 @@ class TestCommandTiming:
             with pytest.raises(ValueError):
                 publish_command_timing(self.root, "timing.toml", name)
 
-    def test_failed_preflight_warmup_sample_and_probe_never_publish(self, subtests) -> None:
-        for stage in ("preflight", "warmup", "sample", "probe"):
-            with subtests.test(stage=stage):
-                self.declare()
-                (self.root / "events").unlink(missing_ok=True)
-                source = self.script.read_text(encoding="utf-8")
-                # Each child writes an ordinal before failing, independently
-                # detecting the requested stage without a mock runner.
-                injected = "\ncount=len(pathlib.Path('events').read_text(encoding='utf-8').splitlines())\n"
-                ordinal = {"preflight": 1, "warmup": 2, "sample": 3, "probe": 1}[stage]
-                injected += f"if count=={ordinal}: raise SystemExit(27)\n"
-                self.script.write_text(source + injected, encoding="utf-8", newline="\n")
-                if stage == "probe":
-                    text = (self.root / "timing.toml").read_text(encoding="utf-8")
-                    text = text.replace(
-                        json.dumps([sys.executable, "--version"], ensure_ascii=False),
-                        json.dumps([sys.executable, "-c", "raise SystemExit(27)"], ensure_ascii=False),
-                    )
-                    # Probe failure must occur after a successful preflight.
-                    self.script.write_text(source, encoding="utf-8", newline="\n")
-                    (self.root / "timing.toml").write_text(text, encoding="utf-8", newline="\n")
-                with pytest.raises(subprocess.CalledProcessError) as caught:
-                    publish_command_timing(self.root, "timing.toml", "result.json")
-                assert caught.value.returncode == 27
-                assert not (self.root / "result.json").exists()
-                self.script.write_text(source, encoding="utf-8", newline="\n")
+    @pytest.mark.parametrize(
+        ("stage", "events"),
+        [("preflight", ["prepare"]), ("probe", ["prepare", "probe"]), ("warmup", ["prepare", "first"]), ("sample", ["prepare", "first", "first"])],
+    )
+    def test_failed_preflight_warmup_sample_and_probe_never_publish(self, stage: str, events: list[str]) -> None:
+        if stage == "probe":
+            self.declare(probe=self.command("probe"))
+        (self.root / "fail-at").write_bytes(str(len(events)).encode("ascii"))
+        with pytest.raises(subprocess.CalledProcessError) as caught:
+            publish_command_timing(self.root, "timing.toml", "result.json")
+        assert caught.value.returncode == 27
+        assert [json.loads(line)[0] for line in (self.root / "events").read_bytes().splitlines()] == events
+        assert not (self.root / "result.json").exists()
 
-    def test_timeout_stops_the_preflight_child_before_returning(self) -> None:
+    def test_timeout_stops_the_preflight_child_before_returning(self, launched_processes) -> None:
         # On Windows the venv launcher creates a second process. Launch the workload directly.
         base_python = sys._base_executable  # ty: ignore[missing-attribute]  CPython's base interpreter behind the venv.
         self.declare(timeout=0.5, preflight_python=base_python)
-        self.script.write_bytes(b"import time\ntime.sleep(30)\n")
-        launch = subprocess.Popen
-        children = []
-
-        def record_child(command, **kwargs):
-            child = launch(command, **kwargs)
-            children.append(child)
-            return child
-
-        try:
-            with substitute("subprocess.Popen", record_child), pytest.raises(subprocess.TimeoutExpired):
-                publish_command_timing(self.root, "timing.toml", "result.json")
-            (child,) = children
-            assert child.args[4:6] == [str(self.script), "prepare"]
-            # A live child returns None. The uninterrupted workload exits with zero.
-            assert child.poll() not in (None, 0), "timeout did not terminate the preflight workload"
-            assert not (self.root / "result.json").exists()
-        finally:
-            for child in children:
-                if child.poll() is None:
-                    child.kill()
-                    child.wait(timeout=10)
+        (self.root / "timeout").touch()
+        with pytest.raises(subprocess.TimeoutExpired):
+            publish_command_timing(self.root, "timing.toml", "result.json")
+        (child,) = launched_processes
+        assert child.args[4:6] == [str(self.script), "prepare"]
+        # A live child returns None. The uninterrupted workload exits with zero.
+        assert child.poll() not in (None, 0), "timeout did not terminate the preflight workload"
+        assert not (self.root / "result.json").exists()
 
     def test_malformed_and_incomplete_observations_are_rejected_offline(self, subtests) -> None:
         self.declare(warmups=0, repeats=1)

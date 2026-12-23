@@ -13,78 +13,31 @@ import sys
 import tempfile
 from collections import Counter
 from contextlib import closing
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 import pytest
 import tomli_w
 
-HARNESS = """
-import json, os, sys
-from pathlib import Path
-mode, *args = sys.argv[1:]
-if mode == "check":
-    case, command = args
-    # Result oracle outside the timing loop, using the selected workload.
-    import subprocess
-    result = subprocess.check_output([*json.loads(command), "--answer", case])
-    assert result.strip() == b"42"
-    sys.stdout.buffer.write(result)
-elif "--answer" in args:
-    answer = Path(mode + ".answer")
-    if answer.is_file():
-        sys.stdout.buffer.write(answer.read_bytes())
-    else:
-        print(41 if mode == "incorrect" else 42)
-else:
-    assert args[0:2] == ["--bench", "--noplot"] and args[-3:-1] == ["--exact", "--"]
-    case = args[-1]
-    count = int(args[args.index("--sample-size") + 1])
-    window = float(args[args.index("--measurement-time") + 1])
-    assert float(args[args.index("--warm-up-time") + 1]) > 0 and args[args.index("--nresamples") + 1] == "1000"
-    with Path("calls").open("a", encoding="utf-8", newline="\\n") as log:
-        print(case, mode, window, file=log)
-    if Path("next-input").is_file():
-        Path("next-input").replace("workload.dat")
-    if Path("interrupt").exists():
-        sys.exit(5)
-    if not Path("missing-settings").exists():
-        # Model a group-level measurement override applied after CLI configuration.
-        actual = 10 if Path("fixed-window").exists() else window
-        settings = dict(case=case, measurement_ns=round(actual * 1e9), warmup_ns=round(float(args[args.index("--warm-up-time")+1]) * 1e9),
-                        sample_size=count, resamples=1000, confidence=float(args[args.index("--confidence-level")+1]))
-        Path(os.environ["RRT_CALIBRATION_SETTINGS"]).write_bytes(json.dumps(settings).encode())
-    cost = 105 if mode == "slow" else 100
-    failures = Path("failed-cases")
-    unstable = failures.is_file() and case in failures.read_text(encoding="utf-8").splitlines()
-    if unstable:
-        cost = 100
-    if Path("extreme-ratio").exists():
-        cost = 1e200 if mode == "slow" else 1e-200
-    out = Path(os.environ["CRITERION_HOME"], "safe-storage", "new")
-    out.mkdir(parents=True)
-    sample = {"iters": [2] * count, "times": [190] * (count // 2) + [210] * (count - count // 2) if unstable else [2 * cost] * count}
-    if Path("samples.json").is_file():
-        sample = json.loads(Path("samples.json").read_bytes())[case][mode]
-        cost = sample.pop("median")
-    for name, data in {
-        "benchmark": {"full_id": case},
-        "sample": sample,
-        "estimates": {"median": {"point_estimate": cost, "confidence_interval": {
-            "confidence_level": float(args[args.index("--confidence-level") + 1]), "lower_bound": cost, "upper_bound": cost}}},
-    }.items():
-        (out / (name + ".json")).write_bytes(json.dumps(data).encode())
-"""
+from research_repo_tools import measurement
+from research_repo_tools.complete_runs import CompletePolicy, UniformCount
+from research_repo_tools.criterion import ConfidenceInterval, Estimate, Sample
+from research_repo_tools.criterion_baselines import validate_saved_sample
+from research_repo_tools.criterion_inventory import DiscoveryCommand, DiscoveryPlan, discover_inventory
+from tests.doubles import temporary_mapping
+from tests.fixtures import FIXTURES
 
 
 class TestCalibration:
     @pytest.fixture(autouse=True)
     def prepare_calibration(self, resources):
-        temporary = resources.enter_context(tempfile.TemporaryDirectory(prefix="criterion study café "))
-        self.root = Path(temporary).resolve()
+        self.root = Path(resources.enter_context(tempfile.TemporaryDirectory(prefix="criterion study café "))).resolve()
+        for arm in ("base", "slow"):
+            (self.root / f"{arm}.answer").write_bytes(b"42\n")
         self.runtime_env = os.environ.copy()
         (self.root / "pyproject.toml").write_bytes(b'[project]\nname="fixture"\nversion="1"\n')
-        (self.root / "harness.py").write_bytes(HARNESS.encode())
+        shutil.copyfile(FIXTURES / "performance_calibration.py", self.root / "harness.py")
         command = [sys.executable, "-I", "harness.py"]
         self.plan: dict[str, Any] = {
             "schema": 1,
@@ -103,15 +56,26 @@ class TestCalibration:
             "timeout": 15,
             "inputs": ["harness.py"],
             "toolchain": [sys.executable, "--version"],
-            "control": [*command, "check"],
+            "native-control": {"args": ["--answer"]},
             "protocols": {"current": {"warmup": 3, "measurement": 5}, "short": {"warmup": 1, "measurement": 3}},
             "reference": {"warmup": 4, "measurement": 8},
             "cases": [{"id": name, "family": "solve", "baseline": [*command, "base"], "slowdown": [*command, "slow"]} for name in ("solver/a", "solver/b")],
         }
-        self.declare()
+        self.write_samples()
+        self.declaration = None
 
-    def declare(self):
-        (self.root / "study.toml").write_bytes(tomli_w.dumps(self.plan).encode())
+    @pytest.fixture
+    def custom_control(self):
+        """Only the external oracle needs to launch and check the selected workload itself."""
+        del self.plan["native-control"]
+        self.plan["control"] = [sys.executable, "-I", "harness.py", "check"]
+
+    def write_samples(self, overrides=None, *, base=100, slow=105):
+        """Prepare the exact observations for each arm before launching the CLI."""
+        count = self.plan["sample-size"]
+        arms = {arm: {"iters": [2] * count, "times": [2 * cost] * count, "median": cost} for arm, cost in (("base", base), ("slow", slow))}
+        samples = {case["id"]: arms for case in self.plan["cases"]}
+        (self.root / "samples.json").write_bytes(json.dumps(samples | (overrides or {})).encode())
 
     def cli(self, *args, error="", timeout=90):
         result = subprocess.run(
@@ -127,13 +91,15 @@ class TestCalibration:
         assert result.returncode == 0, result.stderr.decode()
         return json.loads(result.stdout)
 
-    def study(self, *args, error="", timeout=90):
-        return self.cli("performance", "calibrate", "study.toml", "--checkpoint", "sessions", *args, error=error, timeout=timeout)
+    def study(self, *args, checkpoint="sessions", error="", timeout=90):
+        # Leave the original file untouched on retries and offline reads.
+        declaration = tomli_w.dumps(self.plan).encode()
+        if declaration != self.declaration:
+            (self.root / "study.toml").write_bytes(declaration)
+            self.declaration = declaration
+        return self.cli("performance", "calibrate", "study.toml", "--checkpoint", checkpoint, *args, error=error, timeout=timeout)
 
     def test_native_control_retains_exact_stdout_when_no_prefix_is_declared(self):
-        self.plan.pop("control")
-        self.plan["native-control"] = {"args": ["--answer"]}
-        self.declare()
         answer = b"\xff42\r\n"
         for arm in ("base", "slow"):
             (self.root / f"{arm}.answer").write_bytes(b" \r\n")
@@ -146,9 +112,7 @@ class TestCalibration:
         assert {case: base64.b64decode(raw) for case, raw in record["control_outputs"].items()} == {"solver/a": answer, "solver/b": answer}
 
     def test_native_control_requires_one_result_line_for_the_selected_case(self, subtests):
-        self.plan.pop("control")
-        self.plan["native-control"] = {"args": ["--answer"], "result-prefix": "RESULT {case}: "}
-        self.declare()
+        self.plan["native-control"]["result-prefix"] = "RESULT {case}: "
         for name, answer, options in (
             ("different case", b"RESULT solver/b: 42\n", []),
             ("duplicate", b"RESULT solver/a: 42\nRESULT solver/a: 42\n", ["--resume"]),
@@ -160,10 +124,9 @@ class TestCalibration:
                 assert not (self.root / "calls").exists()
                 assert self.study("--report")["completed_sessions"] == []
 
-    def test_result_bytes_must_agree_within_and_between_sessions(self):
+    def test_result_bytes_must_agree_within_and_between_sessions(self, custom_control):
         baseline = self.root / "base.answer"
         slowdown = self.root / "slow.answer"
-        baseline.write_bytes(b"42\n")
         slowdown.write_bytes(b"42 ")
         calls = self.root / "calls"
         self.study("--session", "reference-1", error="control did not preserve the result for solver/a")
@@ -186,7 +149,6 @@ class TestCalibration:
         workload = self.root / "workload.dat"
         workload.write_bytes(b"one")
         self.plan["inputs"].append(workload.name)
-        self.declare()
         first = self.study("--session", "reference-1")
         retained = self.root / "sessions/unit-reference-1.json"
         original = retained.read_bytes()
@@ -203,8 +165,7 @@ class TestCalibration:
             ({"reference": {"warmup": 4, "measurement": 5.0000000001}}, "require a longer measurement"),
             ({"reference-tolerance": self.plan["target-slowdown"]}, "must leave a strictly positive slowdown"),
         ):
-            with subtests.test(changes=changes):
-                (self.root / "study.toml").write_bytes(tomli_w.dumps(self.plan | changes).encode())
+            with subtests.test(changes=changes), temporary_mapping(self.plan, changes):
                 self.study("--session", "reference-1", error=diagnostic)
                 assert not (self.root / "sessions").exists()
                 assert not (self.root / "calls").exists()
@@ -289,15 +250,22 @@ class TestCalibration:
             reject_record(record, diagnostic)
         path.write_bytes(original)
         self.plan["seed"] += 1
-        self.declare()
         self.study("--report", error="plan or supplier differs from checkpoint")
         self.plan["seed"] -= 1
-        self.declare()
         assert self.study("--report") == last
         path.unlink()
         self.study("--report", error="missing earlier independent calibration session")
 
-    def test_family_qualification_preserves_reference_evidence_and_trial_order(self):
+    @pytest.fixture
+    def unstable_cases(self):
+        def write(*names):
+            # A drift from 95 to 105 ns per iteration and no slowdown for both arms of the selected cases.
+            sample = {"iters": [2] * 10, "times": [190] * 5 + [210] * 5, "median": 100}
+            self.write_samples({name: {"base": sample, "slow": sample} for name in names})
+
+        return write
+
+    def test_family_qualification_preserves_reference_evidence_and_trial_order(self, unstable_cases):
         from research_repo_tools.calibration_plan import Study, parse
         from research_repo_tools.evidence import deterministic_json
 
@@ -305,14 +273,12 @@ class TestCalibration:
         cases[1]["family"] = "other"
         cases.append(cases[1] | {"id": "solver/c"})
         self.plan.update({"qualification": "family", "max-false-alarm": 0.7, "min-detection": 0.3})
-        self.declare()
+        unstable_cases("solver/b")
+        first = self.study("--session", "reference-1")
         study = parse((self.root / "study.toml").read_bytes())
         assert isinstance(study, Study)
-        failures = self.root / "failed-cases"
-        failures.write_bytes(b"solver/b\n")
-        first = self.study("--session", "reference-1")
         assert not any(family["eligible"] for family in first["families"].values())
-        failures.unlink()
+        self.write_samples()
         second = self.study("--resume", "--session", "reference-2")
         assert not second["reference_verified"]
         assert second["families"]["solve"] == dict(reference_verified=True, eligible=True, failures=[])
@@ -353,44 +319,58 @@ class TestCalibration:
         first_path.write_bytes(deterministic_json(changed))
         self.study("--report", error="result controls fields must be")
 
-    def test_all_or_no_families_qualify(self, subtests):
+    def test_all_or_no_families_qualify(self, subtests, unstable_cases):
         self.plan["cases"][1]["family"] = "other"
         self.plan["qualification"] = "family"
-        self.declare()
         for checkpoint, eligible in (("all", True), ("none", False)):
             with subtests.test(checkpoint=checkpoint):
                 if not eligible:
-                    (self.root / "failed-cases").write_bytes(b"solver/a\nsolver/b\n")
-                args = ("performance", "calibrate", "study.toml", "--checkpoint", checkpoint)
-                self.cli(*args, "--session", "reference-1")
-                report = self.cli(*args, "--resume", "--session", "reference-2")
+                    unstable_cases("solver/a", "solver/b")
+                study = partial(self.study, checkpoint=checkpoint)
+                study("--session", "reference-1")
+                report = study("--resume", "--session", "reference-2")
                 assert report["reference_verified"] == eligible
                 assert [row["eligible"] for row in report["families"].values()] == [eligible, eligible]
                 if eligible:
-                    report = self.cli(*args, "--resume", "--session", "trial-1")
+                    report = study("--resume", "--session", "trial-1")
                 else:
-                    self.cli(*args, "--resume", "--session", "trial-1", error="did not verify")
+                    study("--resume", "--session", "trial-1", error="did not verify")
                 for estimate in report["estimates"]:
                     assert [r["sessions"] for r in estimate["rates"].values()] == [int(eligible)] * 2
-                assert self.cli(*args, "--report") == report
+                assert study("--report") == report
 
-    def test_native_criterion_adapter(self):
-        source = Path(__file__).resolve().parents[1] / "fixtures" / "criterion-calibration"
+    @pytest.fixture
+    def native_criterion(self, monkeypatch):
+        """Compile the installed adapter once for ordinary and calibrated runs."""
+        monkeypatch.delenv("RRT_CALIBRATION_SETTINGS", raising=False)
+        monkeypatch.delenv("CARGO_CRITERION_PORT", raising=False)
+        crate = shutil.copytree(FIXTURES / "criterion-calibration", self.root / "native")
+        adapter = "native/benches/support/calibration.rs"
+        subprocess.run(
+            [sys.executable, "-I", "-m", "research_repo_tools", "templates", "criterion-calibration.rs", "--output", adapter],
+            cwd=self.root,
+            check=True,
+            timeout=30,
+        )
+        build = ("--bench", "control", "--locked", "--manifest-path", str(crate / "Cargo.toml"), "--target-dir", str(self.root / "build"))
+        subprocess.run(["cargo", "clippy", *build, "--", "-Dwarnings"], cwd=self.root, check=True, timeout=240)
+        artifacts = subprocess.check_output(["cargo", "build", *build, "--message-format=json"], cwd=self.root, timeout=240)
+        (binary,) = (
+            Path(record["executable"])
+            for line in artifacts.splitlines()
+            if (record := json.loads(line)).get("executable") and record["target"]["kind"] == ["bench"] and record["target"]["name"] == "control"
+        )
+        return binary
+
+    def test_native_criterion_adapter(self, monkeypatch, native_criterion, subtests, custom_control):
+        binary = native_criterion
         crate = self.root / "native"
-        shutil.copytree(source, crate)
         output = self.root / "ordinary results"
-        env = {k: v for k, v in self.runtime_env.items() if k not in {"RRT_CALIBRATION_SETTINGS", "CARGO_CRITERION_PORT"}}
-        env["CRITERION_HOME"] = str(output)
+        monkeypatch.setenv("CRITERION_HOME", str(output))
 
-        def invoke(*args, extra_env=None, timeout=30):
-            return subprocess.run(args, cwd=self.root, env=env | (extra_env or {}), capture_output=True, timeout=timeout)
+        def invoke(*args, extra_env):
+            return subprocess.run(args, cwd=self.root, env=os.environ | extra_env, capture_output=True, timeout=30)
 
-        def run(*args, timeout=30):
-            p = invoke(*args, timeout=timeout)
-            assert p.returncode == 0, p.stderr.decode(errors="replace")
-            return p.stdout
-
-        run(sys.executable, "-I", "-m", "research_repo_tools", "templates", "criterion-calibration.rs", "--output", "native/benches/support/calibration.rs")
         # Keep the exported implementation within the concrete-error contract enforced by benchmark consumers.
         assert (
             re.search(
@@ -399,58 +379,80 @@ class TestCalibration:
             )
             is None
         )
-        target = self.root / "build"
-        build = ("--bench", "control", "--locked", "--manifest-path", str(crate / "Cargo.toml"), "--target-dir", str(target))
-        run("cargo", "clippy", *build, "--", "-Dwarnings", timeout=240)
-        artifacts = run("cargo", "build", *build, "--message-format=json", timeout=240)
-        (binary,) = (
-            Path(record["executable"])
-            for line in artifacts.splitlines()
-            if (record := json.loads(line)).get("executable") and record["target"]["kind"] == ["bench"] and record["target"]["name"] == "control"
-        )
-        assert set(run(binary, "--list").strip().splitlines()) == {b"solver/a: benchmark", b"solver/another: benchmark"}
-        assert b"Testing solver/another" in run(binary, "--test")
+        listing = subprocess.check_output([binary, "--list"], cwd=self.root, timeout=30)
+        assert set(listing.strip().splitlines()) == {b"solver/a: benchmark", b"solver/another: benchmark"}
+        discovery = DiscoveryPlan((DiscoveryCommand("control", (str(binary), "--list"), timeout=30),))
+        assert discover_inventory(self.root, discovery).expected == ("solver/a", "solver/another")
+        assert b"Testing solver/another" in subprocess.check_output([binary, "--test"], cwd=self.root, timeout=30)
         receipt = self.root / "settings.json"
         recording = {"RRT_CALIBRATION_SETTINGS": str(receipt)}
         malformed = invoke(binary, "--bench", "--noplot", "--exact", "--", "solver/a", extra_env=recording)
         assert malformed.returncode != 0
         assert b"missing calibration option --warm-up-time" in malformed.stderr
         assert not receipt.exists()
-        run(binary, "--bench", "--noplot", "--exact", "--", "solver/a")
-        ordinary = output / "solver" / "a" / "new"
-        assert len(json.loads((ordinary / "sample.json").read_bytes())["iters"]) == 12
-        assert json.loads((ordinary / "estimates.json").read_bytes())["median"]["confidence_interval"]["confidence_level"] == 0.9
+        selected = ("--exact", "--", "solver/a")
+        benchmark = (str(binary), "--bench", "--noplot", "--save-baseline", "v1.2.3")
+        monkeypatch.setattr(measurement, "resolve_revision", lambda root, reference: "a" * 40)
+        for verbose in (False, True):
+            with subtests.test(verbose=verbose), monkeypatch.context() as environment:
+                directory = self.root / "verbose results" if verbose else output
+                environment.setenv("CRITERION_HOME", str(directory))
+                flags = ("--verbose",) if verbose else ()
+                plan = measurement.MeasurementConfig(
+                    (*benchmark, *flags, *selected),
+                    ("native/benches/control.rs",),
+                    ("native/Cargo.lock", "native/benches/support/calibration.rs"),
+                    criterion_dir=directory.name,
+                    probes=(("python", (sys.executable, "--version")),) if verbose else (),
+                    timeout=30,
+                )
+                sample, provenance = measurement.measure_checkout(self.root, plan, "v1.2.3", mode="tag")
+                raw = json.loads((directory / "solver/a/new/estimates.json").read_bytes())["median"]
+                bounds = raw["confidence_interval"]
+                interval = ConfidenceInterval(bounds["lower_bound"], bounds["upper_bound"], 0.9)
+                assert sample == Sample((("solver/a", Estimate(raw["point_estimate"], interval)),))
+                context = dict(provenance.context)
+                assert context["fingerprint-schema"] == "research-repo-tools/files/v1"
+                assert context["source-inventory"] == '["native/benches/control.rs"]'
+                if verbose:
+                    assert context["tool.python"].startswith('"Python 3.')
+                with pytest.raises(ValueError, match="already exists"):
+                    measurement.measure_checkout(self.root, plan, "v1.2.3", mode="tag")
+
+        def check_ordinary_sample():
+            # Criterion owns both copies, including the raw outlier data.
+            policy = CompletePolicy(("solver/a",), sampling=UniformCount(12), confidence_level=0.9)
+            files = ("benchmark.json", "estimates.json", "sample.json", "tukey.json")
+            (case,) = validate_saved_sample(output, "v1.2.3", policy, raw_files=files).cases
+            assert case.storage_path == "solver/a"
+            assert len(json.loads(case.sample)["iters"]) == 12
+            assert json.loads(case.estimates)["median"]["confidence_interval"]["confidence_level"] == 0.9
+
+        check_ordinary_sample()
 
         settings_args = ("--warm-up-time", "0.007", "--measurement-time", "0.02", "--sample-size", "10", "--nresamples", "1500", "--confidence-level", "0.93")
-        selected = ("--exact", "--", "solver/a")
         if os.name == "posix":
             invalid_text = invoke(binary, "--apply-only", b"\xff", *settings_args, *selected, extra_env=recording)
             assert invalid_text.returncode != 0 and b'Settings("calibration arguments must be valid Unicode")' in invalid_text.stderr
             assert b"Calibration cause:" not in invalid_text.stderr
             assert not receipt.exists()
             # Force a partial JSON write in the child without limiting the test runner.
-            limit_file = (
-                "import os, resource, signal, sys; "
-                "resource.setrlimit(resource.RLIMIT_FSIZE, (16, 16)); "
-                "signal.signal(signal.SIGXFSZ, signal.SIG_IGN); os.execv(sys.argv[1], sys.argv[1:])"
-            )
-            failed = invoke(sys.executable, "-I", "-c", limit_file, binary, "--apply-only", *settings_args, *selected, extra_env=recording)
+            failed = invoke(sys.executable, "-I", "harness.py", "limit-file", binary, "--apply-only", *settings_args, *selected, extra_env=recording)
             assert failed.returncode != 0 and b"Record(" in failed.stderr, failed.stderr
             assert b"Calibration cause:" in failed.stderr
             assert not receipt.exists()
-        calibrated = invoke(binary, "--bench", "--noplot", *settings_args, *selected, extra_env=recording)
+        calibrated = invoke(*benchmark, *settings_args, *selected, extra_env=recording)
         assert calibrated.returncode == 0, calibrated.stderr
         assert re.search(rb"Benchmarking solver/a: Warming up for 7(?:\.0+)? ms\b", calibrated.stderr)
         retained = receipt.read_bytes()
         assert json.loads(retained)["warmup_ns"] == 7_000_000
-        collision = invoke(binary, "--bench", "--noplot", *settings_args, *selected, extra_env=recording)
+        collision = invoke(*benchmark, *settings_args, *selected, extra_env=recording)
         assert collision.returncode != 0 and b"Create(" in collision.stderr
-        recovered = invoke(binary, "--bench", "--noplot", *settings_args, *selected, extra_env=recording | {"FIXTURE_RECOVER_COLLISION": "1"})
+        recovered = invoke(*benchmark, *settings_args, *selected, extra_env=recording | {"FIXTURE_RECOVER_COLLISION": "1"})
         assert recovered.returncode == 0 and b"Recovered existing settings for solver/a" in recovered.stderr, recovered.stderr
         assert re.search(rb"Benchmarking solver/a: Warming up for 5(?:\.0+)? ms\b", recovered.stderr)
         assert receipt.read_bytes() == retained
-        assert len(json.loads((ordinary / "sample.json").read_bytes())["iters"]) == 12
-        assert json.loads((ordinary / "estimates.json").read_bytes())["median"]["confidence_interval"]["confidence_level"] == 0.9
+        check_ordinary_sample()
 
         self.plan.update(
             {
@@ -461,7 +463,6 @@ class TestCalibration:
                 "confidence": 0.93,
             }
         )
-        self.declare()
         report = self.study("--session", "reference-1")
         assert self.study("--report") == report
         unit = json.loads((self.root / "sessions" / "unit-reference-1.json").read_bytes())["unit"]
@@ -490,17 +491,17 @@ class TestCalibration:
         assert study.argv(pair, "comparison")[0] == "built/slow"
 
     def test_cargo_build_that_changes_an_input_discards_its_artifacts(self):
-        (self.root / "Cargo.toml").write_bytes(b'[package]\nname="fixture"\nversion="0.1.0"\nedition="2024"\n[[bench]]\nname="control"\nharness=false\n')
+        (self.root / "Cargo.toml").write_bytes(b'[package]\nname="fixture"\nversion="0.1.0"\nedition="2024"\n')
         (self.root / "Cargo.lock").write_bytes(b'version = 4\n[[package]]\nname = "fixture"\nversion = "0.1.0"\n')
         (self.root / "benches").mkdir()
-        (self.root / "benches/control.rs").write_bytes(b"fn main() {}\n")
-        (self.root / "build.rs").write_bytes(b'fn main() { std::fs::write("workload.dat", b"changed").unwrap(); }\n')
+        # Cargo supplies the harness. The changed input must stop the study before it runs.
+        (self.root / "benches/control.rs").touch()
+        shutil.copyfile(FIXTURES / "rust/calibration_build.rs", self.root / "build.rs")
         workload = self.root / "workload.dat"
         workload.write_bytes(b"original")
         self.plan["cargo"] = {"targets": {"case": {"package": "fixture", "bench": "control"}}, "profile": "dev", "baseline": {}, "slowdown": {}}
         self.plan["cases"] = [{"id": "solver/a", "family": "solver", "target": "case"}]
         self.plan["inputs"] = ["workload.dat"]
-        self.declare()
         self.study("--series", error="calibration inputs changed during the Cargo build")
         assert workload.read_bytes() == b"changed"
         assert not (self.root / "sessions").exists()
@@ -509,12 +510,11 @@ class TestCalibration:
     def test_cargo_series_with_two_native_oracles(self):
         from research_repo_tools.changelog import template
 
-        source = Path(__file__).resolve().parents[1] / "fixtures" / "criterion-calibration"
+        source = FIXTURES / "criterion-calibration"
         shutil.copytree(source, self.root, dirs_exist_ok=True)
         adapter = "benches/support/calibration.rs"
         (self.root / adapter).parent.mkdir(exist_ok=True)
         (self.root / adapter).write_bytes(template("criterion-calibration.rs").encode())
-        self.plan.pop("control")
         self.plan.update(
             {
                 "cargo": {
@@ -538,7 +538,6 @@ class TestCalibration:
                 "target-slowdown": 1e8,
             }
         )
-        self.declare()
         mismatch = self.root / "mismatch"
         mismatch.touch()
         self.study("--series", error="control did not preserve the result for square/seven", timeout=480)
@@ -580,14 +579,13 @@ class TestCalibration:
             path.unlink()
         assert self.study("--report") == final
 
-    def test_series_checks_host_before_each_new_session(self):
-        probe = [sys.executable, "-c", "from pathlib import Path; print(Path('ready').read_bytes())"]
+    def test_series_checks_host_before_each_new_session(self, unstable_cases):
+        probe = [sys.executable, "-I", "harness.py", "host", "--answer", "ready"]
         self.plan["series"] = {"readiness": [{"command": probe, "matches": "quiet"}], "consecutive": 2, "interval": 0.01, "timeout": 5}
         self.plan["qualification"] = "family"
         self.plan["cases"][1]["family"] = "unqualified"
-        (self.root / "failed-cases").write_bytes(b"solver/b\n")
-        self.declare()
-        ready = self.root / "ready"
+        unstable_cases("solver/b")
+        ready = self.root / "host.answer"
         self.study("--series", error="exit status")
         assert not (self.root / "calls").exists()
         ready.write_bytes(b"quiet")
@@ -595,31 +593,27 @@ class TestCalibration:
         assert report["completed_sessions"] == ["reference-1", "reference-2", "trial-1", "trial-2"]
         for name in report["completed_sessions"]:
             record = json.loads((self.root / f"sessions/unit-{name}.json").read_bytes())["unit"]
-            assert [[output.strip() for output in reading] for reading in record["host_readiness"]] == [["b'quiet'"]] * 2
+            assert record["host_readiness"] == [["quiet"]] * 2
             assert set(record["control_outputs"]) == ({"solver/a"} if name.startswith("trial-") else {"solver/a", "solver/b"})
         ready.unlink()
         assert self.study("--series", "--resume") == report
 
     def test_effective_settings_and_representable_plan_are_required(self):
         self.plan["min-detection"] = 0
-        self.declare()
         self.study("--session", "reference-1", error="min-detection must be a finite positive number")
         self.plan.update({"min-detection": 0.9, "max-false-alarm": 0})
         self.plan["confidence"] = 1e-20
-        self.declare()
         self.study("--session", "reference-1", error="invalid calibration confidence")
         self.plan["confidence"] = 0.95
         for seconds in (1e-20, 1e25):
             self.plan["protocols"]["short"]["warmup"] = seconds
-            self.declare()
             self.study("--session", "reference-1", error="representable Rust Duration")
         assert not (self.root / "sessions").exists()
         self.plan["protocols"]["short"]["warmup"] = 1
-        self.declare()
-        (self.root / "extreme-ratio").touch()
+        self.write_samples(base=1e-200, slow=1e200)
         self.study("--session", "reference-1", error="calibration median ratio must be a finite positive number")
         assert self.study("--report")["completed_sessions"] == []
-        (self.root / "extreme-ratio").unlink()
+        self.write_samples()
         (self.root / "missing-settings").touch()
         self.study("--resume", "--session", "reference-1", error="did not record effective Criterion settings")
         (self.root / "missing-settings").unlink()
@@ -630,36 +624,16 @@ class TestCalibration:
         assert self.study("--resume", "--session", "reference-1")["completed_sessions"] == ["reference-1"]
 
     def test_control_exit_and_timeout_release_descendant_workloads(self):
-        (self.root / "worker.py").write_bytes(b"""import sqlite3, time
-from pathlib import Path
-from contextlib import closing
-with closing(sqlite3.connect("workload.db")) as owner:
-    owner.execute("BEGIN EXCLUSIVE")
-    Path("ready").touch()
-    while not Path("stop").exists():
-        time.sleep(0.02)
-""")
-        (self.root / "control.py").write_bytes(b"""import os, signal, subprocess, sys, time
-from pathlib import Path
-worker = subprocess.Popen([sys.executable, "-I", "worker.py"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-while not Path("ready").is_file():
-    time.sleep(0.01)
-if Path("exit-early").exists():
-    os._exit(5)
-if Path("interrupt-launcher").exists():
-    assert os.getppid() == os.getpgrp()
-    os.kill(os.getppid(), signal.SIGKILL)
-worker.wait()
-""")
+        shutil.copyfile(FIXTURES / "performance_control.py", self.root / "control.py")
+        del self.plan["native-control"]
         self.plan.update({"control": [sys.executable, "-I", "control.py"], "timeout": 2})
-        self.declare()
         modes = [("timeout", "timed out"), ("exit-early", "exit status 5")]
         if os.name == "posix":
             modes.append(("interrupt-launcher", "exit status -9"))
         try:
             for mode, diagnostic in modes:
                 (self.root / mode).touch()
-                self.cli("performance", "calibrate", "study.toml", "--checkpoint", "journal-" + mode, "--session", "reference-1", error=diagnostic)
+                self.study("--session", "reference-1", checkpoint="journal-" + mode, error=diagnostic)
                 assert (self.root / "ready").is_file(), f"{mode} workload must have acquired the database lock"
                 with closing(sqlite3.connect(self.root / "workload.db", timeout=0)) as probe:
                     probe.execute("BEGIN EXCLUSIVE")
@@ -680,7 +654,7 @@ worker.wait()
             pytest.skip("POSIX process group lifecycle")
         from research_repo_tools._calibration_process import _wait_for_posix_group
 
-        with subprocess.Popen([sys.executable, "-I", "-S", "-c", "pass"], start_new_session=True) as worker:
+        with subprocess.Popen([sys.executable, "-I", "-S", FIXTURES / "process_command.py", "exit", "0"], start_new_session=True) as worker:
             exited = os.waitid(os.P_PID, worker.pid, os.WEXITED | os.WNOWAIT)
             assert exited is not None
             assert exited.si_pid == worker.pid
@@ -771,38 +745,37 @@ worker.wait()
                     else:
                         assert math.erfc(z / math.sqrt(2)) == pytest.approx(1 - confidence, rel=1e-12, abs=0)
 
-    def test_stale_median_cannot_qualify_identical_raw_arms(self):
-        self.plan["cases"] = self.plan["cases"][:1]
-        self.plan["inputs"].append("samples.json")
-        self.plan["sample-size"] = 11
+    @pytest.fixture
+    def raw_samples(self):
+        def configure(observations):
+            self.plan["cases"] = [self.plan["cases"][0] | {"id": name} for name in observations]
+            self.plan["sample-size"] = len(observations["solver/a"]["base"]["iters"])
+            self.plan["inputs"].append("samples.json")
+            self.write_samples(observations)
+
+        return configure
+
+    def test_stale_median_cannot_qualify_identical_raw_arms(self, raw_samples):
         # The odd sample has exactly one central observation at 100 ns/iteration.
         iters = list(range(1, 12))
         costs = [99, 101] * 5 + [100]
         sample = {"iters": iters, "times": [t * n for t, n in zip(costs, iters, strict=True)]}
         arms = {"base": sample | {"median": 100}, "slow": sample | {"median": 105}}
-        (self.root / "samples.json").write_bytes(json.dumps({"solver/a": arms}).encode())
-        self.declare()
+        raw_samples({"solver/a": arms})
         self.study("--session", "reference-1", error="solver/a: Criterion median differs from raw sample")
         assert self.study("--report")["completed_sessions"] == []
 
-    def test_equivalent_even_median_rounding_gives_identical_arm_timings(self):
-        self.plan["cases"] = self.plan["cases"][:1]
-        self.plan["inputs"].append("samples.json")
-        self.plan["sample-size"] = 12
+    def test_equivalent_even_median_rounding_gives_identical_arm_timings(self, raw_samples):
         # Interpolating 0.2 + (1.0 - 0.2) * 0.5 rounds one ULP above
         # the correctly rounded average of the same two binary64 inputs.
         sample = {"iters": [1] * 12, "times": [0.2, 1.0] * 6}
         arms = {"base": sample | {"median": 0.6}, "slow": sample | {"median": 0.6000000000000001}}
-        (self.root / "samples.json").write_bytes(json.dumps({"solver/a": arms}).encode())
-        self.declare()
+        raw_samples({"solver/a": arms})
         (pair,) = self.study("--session", "reference-1")["pairs"]
         assert (pair["ratio"], pair["drift"]) == (1.0, 0.0)
 
-    def test_drift_uses_relative_change_between_medians_of_raw_halves(self):
-        self.plan["sample-size"] = 12
+    def test_drift_uses_relative_change_between_medians_of_raw_halves(self, raw_samples):
         self.plan["max-drift"] = 0.05
-        self.plan["inputs"].append("samples.json")
-        self.plan["cases"].append(self.plan["cases"][0] | {"id": "solver/c"})
         samples = {
             "solver/a": [100] * 6 + [105] * 6,
             "solver/b": [100] * 6 + [95] * 6,
@@ -816,29 +789,27 @@ worker.wait()
                 mode: {"iters": iters, "times": [cost * factor * n for cost, n in zip(costs, iters, strict=True)], "median": medians[case] * factor}
                 for mode, factor in (("base", 1), ("slow", 1.05))
             }
-        (self.root / "samples.json").write_bytes(json.dumps(observations).encode())
-        self.declare()
+        raw_samples(observations)
         first = self.study("--session", "reference-1")
         assert {row["case"]: row["drift"] for row in first["pairs"]} == {"solver/a": 0.05, "solver/b": 0.05, "solver/c": 0.0}
         assert all(row["ratio"] == pytest.approx(1.05, rel=5e-16, abs=0) for row in first["pairs"])
         assert self.study("--resume", "--session", "reference-2")["reference_verified"]
 
-    def test_result_and_reference_controls(self):
+    def test_result_and_reference_controls(self, custom_control):
         self.plan["cases"][1]["family"] = "other"
         slow = self.plan["cases"][0]["slowdown"]
+        (self.root / "incorrect.answer").write_bytes(b"41\n")
         slow[-1] = "incorrect"
-        self.declare()
         self.study("--session", "reference-1", error="exit status")
         assert not (self.root / "calls").exists()
         slow[-1] = "base"
-        self.declare()
         self.study("--resume", "--session", "reference-1", error="checkpoint identity changed")
-        args = ["performance", "calibrate", "study.toml", "--checkpoint", "invalid"]
-        self.cli(*args, "--session", "reference-1")
-        result = self.cli(*args, "--resume", "--session", "reference-2")
+        study = partial(self.study, checkpoint="invalid")
+        study("--session", "reference-1")
+        result = study("--resume", "--session", "reference-2")
         assert not result["reference_verified"]
         assert result["qualification"] == "study"
         assert result["families"]["other"]["reference_verified"]
         assert not result["families"]["other"]["eligible"]
-        self.cli(*args, "--resume", "--session", "trial-1", error="did not verify")
+        study("--resume", "--session", "trial-1", error="did not verify")
         assert (self.root / "calls").read_text(encoding="utf-8").count("\n") == 8

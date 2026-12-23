@@ -1,21 +1,24 @@
-"""Public launch/reset contracts for native checkout and isolated installations."""
+"""Public sync, launch and reset contracts for native checkout and isolated installations."""
 
 import contextlib
 import io
 import json
 import os
 import tempfile
+from importlib.metadata import distribution
 from pathlib import Path
 
 import pytest
 
+from research_repo_tools.changelog import template
 from research_repo_tools.cli import main
 from research_repo_tools.config import load, parse
 from research_repo_tools.notebook_workflows import launch, reset
 from research_repo_tools.process import run_command
+from research_repo_tools.toml_source import string_literal
 from tests.doubles import temporary_mapping
 from tests.fixture_environment import uv_environment
-from tests.fixtures import fixture_git, fixture_git_text
+from tests.fixtures import FIXTURES, fixture_git, fixture_git_text
 
 
 class Consumer:
@@ -30,6 +33,62 @@ class Consumer:
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             status = main(["--root", str(self.root), "notebooks", *args])
         return status, out.getvalue(), err.getvalue()
+
+
+class TestSync(Consumer):
+    def test_isolated_launcher_registers_only_the_selected_project_kernel(self):
+        # Use this checkout or the local wheel/sdist under test, never a published CLI.
+        origin = distribution("research-repo-tools").origin
+        assert origin is not None
+        source = Path.from_uri(origin.url)
+        # uv can reuse a cached directory build across edits to Python source.
+        editable = ", editable=true" if source.is_dir() else ""
+        uv = run_command("uv", ["--version"]).stdout.split()[1]
+        env = uv_environment(Path(run_command("uv", ["cache", "dir"]).stdout.strip()))
+        env["UV_PYTHON_INSTALL_DIR"] = run_command("uv", ["python", "dir"], env=env).stdout.strip()
+        (self.root / "pyproject.toml").write_text(
+            '[project]\nname="sync-fixture"\nversion="0.0.0"\nrequires-python=">=3.15"\n'
+            '[dependency-groups]\ntooling=["research-repo-tools"]\ndev=[]\nanalysis=["research-repo-tools[notebooks]"]\n'
+            f'[tool.uv]\npackage=false\ndefault-groups=[]\nrequired-version="=={uv}"\n'
+            f"[tool.uv.sources]\nresearch-repo-tools={{path={string_literal(str(source))}{editable}}}\n"
+            '[tool.research-repo-tools.notebooks]\ngroup="analysis"\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        (self.root / ".python-version").write_bytes(b"3.15\n")
+        (self.root / "justfile").write_text(template("justfile"), encoding="utf-8", newline="\n")
+        # A project module must not shadow the installed kernel command.
+        (self.root / "ipykernel.py").touch()
+        run_command("uv", ["lock", "--managed-python"], cwd=self.root, env=env)
+        lock = (self.root / "uv.lock").read_bytes()
+        launcher = ["run", "--isolated", "--locked", "--managed-python", "--only-group", "tooling", "research-repo-tools", "notebooks", "sync"]
+        for selected in ("chosen environment", ".venv"):
+            child = env if selected == ".venv" else {**env, "UV_PROJECT_ENVIRONMENT": selected}
+            environment = self.root / selected
+            assert not environment.exists()
+            python = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+            kernel = environment / "share/jupyter/kernels/research-repo-tools/kernel.json"
+            for command, args in (("uv", launcher), ("just", ["notebook-sync"])):
+                if command == "just":
+                    kernel.unlink()  # Require the recipe to register the kernel itself.
+                result = run_command(command, args, cwd=self.root, env=child, check=False)
+                assert result.returncode == 0, result.stderr
+                assert "VIRTUAL_ENV" not in result.stderr, result.stderr
+                if command == "just":
+                    assert " ".join(["uv", *launcher]) in result.stderr
+                assert python.is_file() and Path(json.loads(kernel.read_bytes())["argv"][0]) == python
+                assert (self.root / "uv.lock").read_bytes() == lock
+                if selected != ".venv":
+                    assert not (self.root / ".venv").exists()
+
+        # uv reads a project environment file as a pointer and diagnoses its target.
+        blocked = self.root / "blocked"
+        blocked.write_bytes(b"not an environment")
+        failure = run_command("uv", launcher, cwd=self.root, env={**env, "UV_PROJECT_ENVIRONMENT": blocked.name}, check=False)
+        assert failure.returncode == 1, failure.stderr
+        assert "sync --locked --managed-python" in failure.stderr
+        assert "not an environment" in failure.stderr and "pyvenv.cfg" in failure.stderr
+        assert blocked.read_bytes() == b"not an environment"
 
 
 class TestLaunch(Consumer):
@@ -127,7 +186,7 @@ class TestLaunch(Consumer):
                 launch(parse({}, root=self.root), scratch_dir="managed-tools")
         assert sentinel.read_bytes() == b"managed tool"
 
-    def test_locked_launch_uses_selected_group_browser_private_caches_and_project_interpreter(self, tmp_path):
+    def test_locked_launch_uses_selected_group_browser_private_caches_and_project_interpreter(self, tmp_path, capfdbinary):
         uv = run_command("uv", ["--version"]).stdout.split()[1]
         (self.root / "pyproject.toml").write_text(
             '[project]\nname="launch-fixture"\nversion="0.0.0"\nrequires-python=">=3.15"\n'
@@ -140,19 +199,9 @@ class TestLaunch(Consumer):
         (self.root / ".python-version").write_bytes(b"3.15\n")
         # A stand-in server records the real uv/Python argv and native environment.
         # It requires no browser, socket, JupyterLab installation, or user settings.
-        (self.root / "jupyterlab.py").write_text(
-            "import json, os, sys\nfrom pathlib import Path\n"
-            "keys = ('IPYTHONDIR', 'MPLCONFIGDIR', 'JUPYTER_CONFIG_DIR', 'JUPYTER_DATA_DIR', 'JUPYTER_RUNTIME_DIR')\n"
-            "report = {'args': sys.argv[1:], 'prefix': sys.prefix, 'cwd': str(Path.cwd()), "
-            "'caches': {k: os.environ[k] for k in keys}, 'group': os.environ.get('UV_PROJECT_ENVIRONMENT')}\n"
-            "assert all(Path(p).is_dir() for p in report['caches'].values())\n"
-            "Path('launch-report.json').write_text(json.dumps(report), encoding='utf-8', newline='\\n')\n"
-            "raise SystemExit(int(os.environ.get('RRT_LAB_EXIT', '0')))\n",
-            encoding="utf-8",
-            newline="\n",
-        )
+        (self.root / "jupyterlab.py").write_bytes((FIXTURES / "consumer_arguments.py").read_bytes())
         env = uv_environment(tmp_path / "uv-cache")
-        env["UV_PROJECT_ENVIRONMENT"] = "environment with spaces"
+        env.update(UV_PROJECT_ENVIRONMENT="environment with spaces", RRT_LAB_EXIT="0")
         run_command("uv", ["lock", "--managed-python"], cwd=self.root, env=env)
         run_command("uv", ["sync", "--locked", "--managed-python", "--group", "analysis"], cwd=self.root, env=env)
         original_lock = (self.root / "uv.lock").read_bytes()
@@ -164,7 +213,7 @@ class TestLaunch(Consumer):
             before = dict(os.environ)
             assert launch(load(root=self.root)) == 0
             assert dict(os.environ) == before
-            observed = json.loads((self.root / "launch-report.json").read_text(encoding="utf-8"))
+            observed = json.loads(capfdbinary.readouterr().out)
             assert "--ServerApp.open_browser=True" in observed["args"]
             assert Path(observed["prefix"]) == self.root / "environment with spaces"
             assert Path(observed["cwd"]) == self.root
@@ -175,12 +224,12 @@ class TestLaunch(Consumer):
             assert (self.root / "uv.lock").read_bytes() == original_lock
             assert not any(arg.startswith("--ServerApp.default_url=") for arg in observed["args"])
             assert launch(load(root=self.root), notebook=selected) == 0
-            observed = json.loads((self.root / "launch-report.json").read_text(encoding="utf-8"))
+            observed = json.loads(capfdbinary.readouterr().out)
             assert selection_argument in observed["args"]
             with temporary_mapping(os.environ, {"RRT_LAB_EXIT": "7"}):
                 status, _out, err = self.run_cli("launch", str(selected.relative_to(self.root)), "--no-browser")
             assert (status, err) == (7, "")
-            observed = json.loads((self.root / "launch-report.json").read_text(encoding="utf-8"))
+            observed = json.loads(capfdbinary.readouterr().out)
             assert "--ServerApp.open_browser=False" in observed["args"]
             assert selection_argument in observed["args"]
             assert selected.read_bytes() == b"original notebook\r\n"

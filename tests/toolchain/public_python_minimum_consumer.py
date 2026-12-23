@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -21,8 +22,9 @@ from research_repo_tools.python_baseline import baseline
 from research_repo_tools.toml_source import string_literal
 from tests.doubles import attribute, returns
 from tests.fixture_environment import git_environment
-from tests.fixtures import fixture_git
+from tests.fixtures import FIXTURES, VENV_PYTHON, fixture_git, probe_venv
 from tests.toolchain.adoption_support import consumer as consumer
+from tests.toolchain.adoption_support import installs_kernel, kernel_probe
 
 
 def _assert_table_rejection(root: Path, field: str) -> None:
@@ -47,7 +49,7 @@ class TestPythonMinimumConsumer:
         execute = python_adoption.run_safe_command
 
         def timeout_probe(command, args, **kwargs):
-            if "-c" in args and args[-1] == "research-repo-tools":
+            if args == kernel_probe(root):
                 raise subprocess.TimeoutExpired(command, kwargs["timeout"])
             return execute(command, args, **kwargs)
 
@@ -55,7 +57,7 @@ class TestPythonMinimumConsumer:
         repeat = python_adoption.plan_python_adoption(config.load(root=root))
         assert not repeat.changed_paths
         python_adoption.apply_python_adoption(repeat)
-        assert sum(args[:2] == ["-m", "ipykernel"] for _, args, _, _ in calls) == 2
+        assert sum(installs_kernel(args) for _, args, _, _ in calls) == 2
 
     @pytest.mark.parametrize(
         "case",
@@ -99,7 +101,7 @@ class TestPythonMinimumConsumer:
         repeat = python_adoption.plan_python_adoption(config.load(root=root))
         assert not repeat.changed_paths
         python_adoption.apply_python_adoption(repeat)
-        installations = sum(args[:2] == ["-m", "ipykernel"] for _command, args, _cwd, _env in calls)
+        installations = sum(installs_kernel(args) for _command, args, _cwd, _env in calls)
         if case == "custom-metadata":
             assert kernel.read_bytes() == payload
             assert installations == 1
@@ -123,7 +125,7 @@ class TestPythonMinimumConsumer:
             root = Path(directory).resolve()
             source = root / "pin_consumer"
             source.mkdir()
-            (source / "__init__.py").write_bytes(b"import research_repo_tools\n")
+            shutil.copyfile(FIXTURES / "consumer_application.py", source / "__init__.py")
             manifest = root / "pyproject.toml"
             original = (
                 '[build-system]\nrequires=["hatchling==1.32.4"]\nbuild-backend="hatchling.build"\n'
@@ -173,24 +175,7 @@ class TestPythonMinimumConsumer:
             assert document["dependency-groups"] == {"tooling": [pin], "dev": [{"include-group": "tooling"}]}
             packages = tomllib.loads((root / "uv.lock").read_text(encoding="utf-8"))["package"]
             assert [package["version"] for package in packages if package["name"] == "research-repo-tools"] == [authority.package_version]
-            python = root / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-            result = subprocess.run(
-                [
-                    str(python),
-                    "-I",
-                    "-B",
-                    "-X",
-                    "utf8",
-                    "-c",
-                    "import pin_consumer; from importlib.metadata import version; print(version('research-repo-tools'))",
-                ],
-                cwd=root,
-                capture_output=True,
-                encoding="utf-8",
-                timeout=30,
-                check=True,
-            )
-            assert result.stdout.strip() == authority.package_version
+            assert probe_venv(root / ".venv", "pin", cwd=root) == authority.package_version
 
     def test_malformed_target_tables_have_installed_cli_diagnostics(self, subtests):
         authority = baseline()
@@ -261,7 +246,7 @@ class TestPythonMinimumConsumer:
             (consumer / ".python-version").write_bytes(b"3.13\n")
             source = consumer / "minimum_consumer/__init__.py"
             source.parent.mkdir()
-            source.write_bytes(b'CONTRACT = "unchanged scientific application"\n')
+            shutil.copyfile(FIXTURES / "consumer_application.py", source)
             (consumer / "python-bootstrap.py").write_bytes(template("python-bootstrap.py").encode())
             (consumer / "justfile").write_bytes(template("justfile").encode())
             metadata_file = root / "exact release.json"
@@ -280,9 +265,7 @@ class TestPythonMinimumConsumer:
             # Supply a genuinely older ambient interpreter. uvx must ignore the
             # consumer selector and resolve the installed release's own support.
             run(["uv", "venv", "--managed-python", "--python", "3.13", str(root / "old Python")])
-            scripts = "Scripts" if os.name == "nt" else "bin"
-            executable = "python.exe" if os.name == "nt" else "python"
-            old_python = root / "old Python" / scripts / executable
+            old_python = root / "old Python" / VENV_PYTHON
             env["PATH"] = str(old_python.parent) + os.pathsep + env["PATH"]
             assert run([str(old_python), "--version"]).stdout.startswith("Python 3.13.")
             bootstrap = [
@@ -374,18 +357,8 @@ class TestPythonMinimumConsumer:
                     independent = root / ("independent " + artifact.suffix)
                     request = str(SpecifierSet(f"=={authority.selected}.*") & SpecifierSet(requirement))
                     run(["uv", "venv", "--managed-python", "--python", request, str(independent)])
-                    python = independent / scripts / executable
-                    actual = run([str(python), "-I", "-X", "utf8", "-c", "import platform; print(platform.python_version())"]).stdout.strip()
+                    python = str(independent / VENV_PYTHON)
+                    actual = run([python, "-I", "--version"]).stdout.strip().removeprefix("Python ")
                     assert actual in SpecifierSet(requirement)
-                    run(["uv", "pip", "install", "--python", str(python), "--no-deps", str(artifact)])
-                    result = run(
-                        [
-                            str(python),
-                            "-I",
-                            "-X",
-                            "utf8",
-                            "-c",
-                            "import importlib.util, minimum_consumer; assert minimum_consumer.CONTRACT == 'unchanged scientific application'; assert importlib.util.find_spec('research_repo_tools') is None",
-                        ]
-                    )
-                    assert result.returncode == 0
+                    run(["uv", "pip", "install", "--python", python, "--no-deps", str(artifact)])
+                    run([python, "-I", "-X", "utf8", str(FIXTURES / "consumer_environment.py"), "minimum"])

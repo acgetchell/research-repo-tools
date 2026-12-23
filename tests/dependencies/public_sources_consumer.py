@@ -61,8 +61,8 @@ from research_repo_tools.dependency_workflows import apply_source, check_depende
 from research_repo_tools.toml_source import string_literal
 from tests.doubles import Recorder, attribute, expected_call, raises, returns, scripted, substitute, temporary_mapping
 from tests.fixture_environment import uv_environment
-from tests.fixtures import commit_fixture_tree, directory_alias, fixture_git, fixture_git_text, link_directory, snapshot
-from tests.fixtures.wheels import WheelResponse, fixture_wheel
+from tests.fixtures import FIXTURES, commit_fixture_tree, directory_alias, fixture_git, fixture_git_text, link_directory, snapshot
+from tests.fixtures.archives import INERT_MODULE, WheelResponse, fixture_wheel, write_site_packages, zip_bytes
 
 
 def test_workspace_inventory_matches_native_uv_wildcards(tmp_path):
@@ -1144,7 +1144,7 @@ class TestSourceWorkflows:
         ):
             filename = f"torch-{release}-{tag}.whl"
             url = f"https://{host}/whl/{build}/" + filename.replace("+", "%2B")
-            payload = fixture_wheel("torch", release, str(tag), module=f'raise RuntimeError("{build} wheel must remain inert")\r\n'.encode())
+            payload = fixture_wheel("torch", release, str(tag), module=INERT_MODULE + f"# {build}\r\n".encode())
             digest = hashlib.sha256(payload).hexdigest()
             artifacts[url] = payload
             self.provider.put(
@@ -1188,10 +1188,7 @@ class TestSourceWorkflows:
         active_build = "cpu" if sys.platform == "darwin" else "cu134"
         active_url = next(url for url in artifacts if f"/whl/{active_build}/" in url)
         with zipfile.ZipFile(io.BytesIO(artifacts[active_url])) as archive:
-            for filename in archive.namelist():
-                path = site / filename
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(archive.read(filename))
+            write_site_packages(site, {name: archive.read(name) for name in archive.namelist()})
         with (
             attribute(self.native, "action", dependency_graphs.check_native_graph),
             substitute("research_repo_tools.dependency_provenance._check_lock", returns(None)),
@@ -1701,6 +1698,7 @@ class TestSourceWorkflows:
         original = manifest.read_bytes()
         for addition, diagnostic in (
             ('[tool.uv.sources]\nsample-pkg={git="https://github.com/example/upstream",rev="' + COMMIT + '"}\n', "release source overrides"),
+            ('[project.optional-dependencies]\n"Support.Tools"=[]\nsupport_tools=[]\n', "duplicate normalized project extra"),
             ("[project.optional-dependencies]\nother=[\"hidden @ https://example.test/archive.whl; sys_platform == 'win32'\"]\n", "Expected semicolon"),
             ("[project.optional-dependencies]\nother=[\"hidden @ https://example.test/archive.whl ; sys_platform == 'win32'\"]\n", "cannot use direct URLs"),
             ('[build-system]\nrequires=["unlocked-builder==1.0.0"]\n', "lacks a matching locked identity"),
@@ -2520,28 +2518,19 @@ class TestSourceWorkflows:
             (trusted / "bin").mkdir(parents=True)
             binary_name = "cargo.exe" if sys.platform == "win32" else "cargo"
             binary = trusted / "bin" / binary_name
-            program = arena / "probe.rs"
-            program.write_bytes(b'fn main() { std::fs::write(std::env::var("RRT_CARGO_PROBE_MARKER").unwrap(), b"selected").unwrap(); }\n')
-            process.run_command("rustc", [str(program), "-o", str(binary)], cwd=arena)
 
-            # Package-manager launchers may forward to rustup without sharing
-            # either an inode or file contents. Native wrappers cover this on
-            # every platform without requiring shell scripts or symlinks.
+            # The two launchers must be independent binaries, even when the real tools are hard links.
             wrappers = arena / "wrappers"
             wrappers.mkdir()
-            launcher_environment = {}
-            for tool in ("cargo", "rustup"):
-                variable = "RRT_REAL_" + tool.upper()
-                launcher_environment[variable] = str(process.resolve_executable(tool, cwd=arena))
-                launcher = wrappers / (tool + (".exe" if sys.platform == "win32" else ""))
-                program.write_bytes(
-                    (
-                        'fn main() { let status = std::process::Command::new(std::env::var("' + variable + '").unwrap())'
-                        ".args(std::env::args_os().skip(1)).status().unwrap(); std::process::exit(status.code().unwrap_or(1)); }\n"
-                    ).encode()
-                )
-                process.run_command("rustc", [str(program), "-o", str(launcher)], cwd=arena)
             rustup_launcher = wrappers / ("rustup.exe" if sys.platform == "win32" else "rustup")
+            for target, tool in ((binary, None), (wrappers / binary_name, "cargo"), (rustup_launcher, "rustup")):
+                forward = str(process.resolve_executable(tool, cwd=arena)) if tool else ""
+                process.run_command(
+                    "rustc",
+                    [str(FIXTURES / "rust/toolchain_probe.rs"), "-o", str(target)],
+                    cwd=arena,
+                    env=os.environ | {"RRT_TEST_FORWARD": forward},
+                )
             assert not (wrappers / binary_name).samefile(rustup_launcher)
             assert (wrappers / binary_name).read_bytes() != rustup_launcher.read_bytes()
             for index, toolchain_directory in enumerate((self.root / "toolchain", candidate / "toolchain", trusted)):
@@ -2551,7 +2540,6 @@ class TestSourceWorkflows:
                 for wrapped in (False, True):
                     marker = self.root / f"cargo-ran-{index}-{wrapped}"
                     environment = {
-                        **launcher_environment,
                         "RUSTUP_TOOLCHAIN": str(toolchain_directory),
                         "RRT_CARGO_PROBE_MARKER": str(marker),
                         "PATH": str(wrappers) + os.pathsep + os.environ["PATH"] if wrapped else os.environ["PATH"],
@@ -2623,7 +2611,12 @@ class TestSourceWorkflows:
         assert replace(policy, selections=()).projects == (project,)
         assert policy.selections == (selection,)
 
-    def test_native_standalone_cargo_helpers_bind_enclosing_owner(self, subtests) -> None:
+    @pytest.fixture
+    def must_not_build(self) -> bytes:
+        """Cargo metadata can read the manifest, but rustc must reject this source."""
+        return b"Dependency inspection must never compile this file.\n"
+
+    def test_native_standalone_cargo_helpers_bind_enclosing_owner(self, subtests, must_not_build) -> None:
         (self.root / "Cargo.toml").write_bytes(b'[package]\nname="main-crate"\nversion="1.2.3"\nedition="2024"\n')
         (self.root / "Cargo.lock").write_bytes(b'version=4\n[[package]]\nname="main-crate"\nversion="1.2.3"\n')
         helpers = {
@@ -2641,7 +2634,7 @@ class TestSourceWorkflows:
             policy[name] = {"ecosystem": "cargo", "directory": directory, "cargo-owner": "main"}
         for root in (self.root, *(self.root / directory for directory, _ in helpers.values())):
             (root / "src").mkdir()
-            (root / "src/lib.rs").write_bytes(b'compile_error!("inspection must not compile");\n')
+            (root / "src/lib.rs").write_bytes(must_not_build)
 
         main, *projects = parse_policy({"schema": 1, "projects": policy}).projects
         root_graph = dependency_graphs.inspect_project(self.root, main)
@@ -2679,17 +2672,17 @@ class TestSourceWorkflows:
         with pytest.raises(ValueError, match="dependency inputs changed"):
             graph.snapshot.verify()
 
-    def test_native_uv_and_cargo_check_locks_without_startup_or_build_hooks(self, subtests) -> None:
+    def test_native_uv_and_cargo_check_locks_without_startup_or_build_hooks(self, subtests, must_not_build) -> None:
         (self.root / "pyproject.toml").write_bytes(b'[project]\nname="consumer"\nversion="0.1.0"\nrequires-python=">=3.15"\n[tool.uv]\npackage=false\n')
         (self.root / "uv.lock").write_bytes(
             b'version=1\nrevision=3\nrequires-python=">=3.15"\n[[package]]\nname="consumer"\nversion="0.1.0"\nsource={virtual="."}\n'
         )
-        (self.root / "sitecustomize.py").write_bytes(b'raise RuntimeError("consumer startup must never run")\n')
+        shutil.copyfile(FIXTURES / "must_not_run.py", self.root / "sitecustomize.py")
         (self.root / "Cargo.toml").write_bytes(b'[package]\nname="consumer"\nversion="0.1.0"\nedition="2024"\n')
         (self.root / "Cargo.lock").write_bytes(b'version=4\n[[package]]\nname="consumer"\nversion="0.1.0"\n')
         (self.root / "src").mkdir()
-        (self.root / "src/lib.rs").write_bytes(b'compile_error!("inspection must not compile");\n')
-        (self.root / "build.rs").write_bytes(b'compile_error!("inspection must not build");\n')
+        (self.root / "src/lib.rs").write_bytes(must_not_build)
+        (self.root / "build.rs").write_bytes(must_not_build)
         (self.root / "rust-toolchain.toml").write_bytes(b'[toolchain]\nchannel="must-not-select-checkout-toolchain"\n')
         toolchain = process.run_command("rustup", ["show", "active-toolchain"], cwd=self.root.parent).stdout.strip().split(" (", 1)[0]
         launcher = {
@@ -2724,7 +2717,7 @@ class TestSourceWorkflows:
         index = "index.crates.io-example"
         cached = registry_cache / "src" / index / "sample-crate-1.2.3"
         cached.mkdir(parents=True)
-        content = {"Cargo.toml": b'[package]\nname="sample-crate"\nversion="1.2.3"\n', "src/lib.rs": b"pub fn value() -> u8 { 42 }\r\n"}
+        content = {"Cargo.toml": b'[package]\nname="sample-crate"\nversion="1.2.3"\n', "src/lib.rs": b"// published crate source\r\n"}
         stream = io.BytesIO()
         with tarfile.open(fileobj=stream, mode="w:gz") as archive:
             for name, payload in content.items():
@@ -2862,7 +2855,7 @@ class TestSourceWorkflows:
         (environment / "pyvenv.cfg").write_bytes(b"include-system-site-packages = false\n")
         dist = "sample_pkg-1.2.3.dist-info"
         contents = {
-            "sample_pkg/__init__.py": b'raise RuntimeError("must never import consumer code")\r\n',
+            "sample_pkg/__init__.py": INERT_MODULE,
             f"{dist}/METADATA": b"Metadata-Version: 2.4\nName: sample-pkg\nVersion: 1.2.3\n",
             f"{dist}/WHEEL": b"Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
         }
@@ -2870,24 +2863,13 @@ class TestSourceWorkflows:
         resource = environment / "share/sample/info"
         resource.parent.mkdir(parents=True)
         resource.write_bytes(b"installed data\r\n")
-        buffer = io.BytesIO()
-        with zipfile.ZipFile(buffer, "w") as archive:
-            archive.writestr("sample_pkg-1.2.3.data/data/share/sample/info", resource.read_bytes())
-            for name, payload in contents.items():
-                archive.writestr(name, payload)
-                path = site / name
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(payload)
-        payload = buffer.getvalue()
+        write_site_packages(site, contents)
+        payload = zip_bytes({"sample_pkg-1.2.3.data/data/share/sample/info": resource.read_bytes(), **contents}.items())
         digest = hashlib.sha256(payload).hexdigest()
         self.provider.python(digests={"sha256": digest}, size=len(payload))
         lock = self.root / "uv.lock"
         lock.write_bytes(lock.read_bytes().replace(DIGEST.encode(), digest.encode()).replace(b"size=12", f"size={len(payload)}".encode()))
         graph = dependency_graphs.inspect_project(self.root, DependencyProject("python"))
-
-        class Response(io.BytesIO):
-            status = 200
-            url = PYTHON_URL
 
         with (
             attribute(registry, "_json", returns(json.loads(self.provider.responses[PYTHON_API]))),
@@ -2900,7 +2882,7 @@ class TestSourceWorkflows:
 
         with (
             attribute(registry, "_json", Recorder(returns(json.loads(self.provider.responses[PYTHON_API])))) as metadata,
-            attribute(_registry_requests._OPENER, "open", Recorder(lambda *_args, **_kwargs: Response(payload))) as opener,
+            attribute(_registry_requests._OPENER, "open", Recorder(lambda *_args, **_kwargs: WheelResponse(PYTHON_URL, payload))) as opener,
         ):
             before = snapshot(self.root)
             dependency_artifacts.verify_python_environment(graph)
@@ -2922,7 +2904,7 @@ class TestSourceWorkflows:
             before = snapshot(self.root)
             dependency_artifacts.verify_python_environment(graph)
             assert snapshot(self.root) == before
-            for filename, unsafe in (("_virtualenv.py", legacy + b'\nraise RuntimeError("injected")\n'), ("_virtualenv.pth", b"import arbitrary_hook\n")):
+            for filename, unsafe in (("_virtualenv.py", legacy + b"\n" + INERT_MODULE), ("_virtualenv.pth", b"import arbitrary_hook\n")):
                 target = site / filename
                 original = target.read_bytes()
                 target.write_bytes(unsafe)
@@ -2993,12 +2975,12 @@ class TestSourceWorkflows:
         assert tomllib.loads(manifest.read_text(encoding="utf-8"))["patch"]["crates-io"] == {}
         check_dependency_policy(self.root, provider=self.provider)
 
-    def test_native_cargo_resolves_registry_to_git_and_git_to_registry(self, resources, subtests, git_mutations_allowed) -> None:
+    def test_native_cargo_resolves_registry_to_git_and_git_to_registry(self, resources, subtests, git_mutations_allowed, must_not_build) -> None:
         upstream = self.root / "upstream"
         vendor = self.root / "vendor/sample-crate"
         consumer = self.root / "consumer"
         cargo_home = self.root / "cargo home"
-        payloads = {"Cargo.toml": b'[package]\nname="sample-crate"\nversion="1.2.3"\nedition="2021"\n', "src/lib.rs": b'compile_error!("must not build");\n'}
+        payloads = {"Cargo.toml": b'[package]\nname="sample-crate"\nversion="1.2.3"\nedition="2021"\n', "src/lib.rs": must_not_build}
         for directory in (upstream, vendor):
             for name, content in payloads.items():
                 target = directory / name
@@ -3009,7 +2991,7 @@ class TestSourceWorkflows:
         )
         consumer.mkdir()
         (consumer / "src").mkdir()
-        (consumer / "src/lib.rs").write_bytes(b'compile_error!("must not build consumer");\n')
+        (consumer / "src/lib.rs").write_bytes(must_not_build)
         manifest = consumer / "Cargo.toml"
         manifest.write_bytes(b'[package]\nname="consumer"\nversion="0.1.0"\nedition="2021"\n[dependencies]\nsample-crate="=1.2.3"\n')
         cargo_home.mkdir()

@@ -64,6 +64,6 @@ def project_interpreter(graph: DependencyGraph, configuration: bytes | None) -> 
             raise ValueError(f"{graph.root}: nested environment and managed base Python differ")
         # Load packaging from the verifier, with site initialization disabled.
         # Neither the consumer environment nor its startup hooks enter sys.path.
-        probe = "import sys; sys.path.insert(0,sys.argv[1]); from packaging.tags import sys_tags; print(*sys_tags(),sep='\\n')"
-        result = run_command(path, ["-I", "-S", "-B", "-c", probe, str(Path(packaging.__file__).resolve().parents[1])], cwd=cwd, env=env)
+        probe = Path(__file__).with_name("_interpreter_tags.py")
+        result = run_command(path, ["-I", "-S", "-B", str(probe), str(Path(packaging.__file__).resolve().parents[1])], cwd=cwd, env=env)
     return str(path), frozenset(tag for line in result.stdout.splitlines() for tag in parse_tag(line))

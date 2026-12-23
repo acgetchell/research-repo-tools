@@ -27,6 +27,7 @@ from urllib.parse import unquote
 import pytest
 
 from research_repo_tools import process
+from research_repo_tools._toml_strings import string_array, string_literal
 from research_repo_tools.cli import main
 from research_repo_tools.common_measurement import CommonHarnessPlan, DiscoveredSeries, DiscoveryPolicy, measure_prepared_pair, validate_run_policy
 from research_repo_tools.complete_runs import (
@@ -73,7 +74,8 @@ from research_repo_tools.run_reports import load_latest_run, load_run_report_pla
 from research_repo_tools.text_lines import inspect_lines
 from tests.doubles import Recorder, attribute, raises, returns, substitute, temporary_mapping
 from tests.fixtures import commit_fixture_tree, fixture_git_text, snapshot
-from tests.fixtures.measurements import BENCHMARK, GATE, fixture, measured
+from tests.fixtures.measurements import fixture, measured
+from tests.fixtures.performance_benchmark import sample_data, write_sample
 
 # A small renderer-1 report fixture, independent of the current renderer. Its
 # identity comes from exact evidence bytes; the historical presentation is fixed.
@@ -238,19 +240,9 @@ def retained_fixture(*, baseline_point: float = 10, mean_offset: float = 0, conf
     ):
         cases = []
         for identity in identities:
-            estimates = {}
-            for stat in ("mean", "median"):
-                stat_point = point + mean_offset if stat == "mean" else point
-                estimates[stat] = {
-                    "point_estimate": stat_point,
-                    "confidence_interval": {"lower_bound": stat_point * 0.9, "upper_bound": stat_point * 1.1, "confidence_level": confidence_level},
-                }
-            native = (
-                {"full_id": identity},
-                estimates,
-                {"iters": [1, 2, 3], "times": [point, point * 2, point * 3]},
-            )
-            cases.append(CompleteCase(identity.replace(" / ", "_"), *((json.dumps(value) + "\r\n").encode("utf-8") for value in native)))
+            data = sample_data(identity, [1, 2, 3], point, mean_offset=mean_offset, confidence_level=confidence_level)
+            native = (data["benchmark.json"], data["estimates.json"], data["sample.json"])
+            cases.append(CompleteCase(identity.replace(" / ", "_"), *((json.dumps(value) + "\r\n").encode() for value in native)))
         phases.append((phase, CompleteSample(CompletePolicy(identities, sampling=UniformCount(3), confidence_level=confidence_level), tuple(cases))))
         context = {
             "phase": phase,
@@ -345,6 +337,12 @@ source="tag"
 '''
     (root / "publication.toml").write_text(config, encoding="utf-8", newline="\n")
     return config
+
+
+def isolated_supplemental_fifo():
+    policy = CompletePolicy(("case",), sampling=UniformCount(3))
+    with pytest.raises(ValueError, match="regular JSON files"):
+        collect_complete_sample(Path.cwd(), "new", policy, raw_files=("tukey.json",))
 
 
 class TestCompleteConsumer:
@@ -499,26 +497,9 @@ class TestCompleteConsumer:
         with tempfile.TemporaryDirectory(prefix="consumer café ") as directory:
             root = Path(directory).resolve() / "consumer"
             fixture(root)
-            script = (
-                """import os, sys
-if '--list' in sys.argv:
-    for identity in ['library / 2'] + (['reference / 2'] if os.environ['PHASE'] == 'baseline' else []):
-        print(identity + ': benchmark')
-    sys.exit()
-"""
-                + BENCHMARK
-                + """
-if len(sys.argv) == 2:
-    import shutil
-    for fresh in Path('target/criterion').glob('*/new'):
-        (fresh / 'tukey.json').write_bytes(b'[1, 2, 3, 4]\\r\\n')
-        shutil.copytree(fresh, fresh.parent / sys.argv[1])
-"""
-            )
-            (root / "bench.py").write_text(script, encoding="utf-8", newline="\n")
             config = (root / "benchmark.toml").read_text(encoding="utf-8")
             config = 'minimum-release="v1.0.0"\n' + config
-            command = json.dumps([sys.executable, "-X", "utf8", "bench.py", "--list"])
+            command = string_array([sys.executable, "-X", "utf8", "bench.py", "--list"])
             for expected in ('["library / 2", "reference / 2"]', '["library / 2"]'):
                 config = config.replace(
                     f"expected={expected}",
@@ -619,7 +600,7 @@ source="tag"
             cli("publish", "publish.toml", *identities, "--check")
             expected_identities = {"baseline": ("v1.0.0", baseline), "current": ("v1.1.0", current)}
             # Every source/harness membership edit invalidates a planned publication.
-            for target in ("src/point.txt", "gate.py"):
+            for target in ("src/point.txt", "bench.py"):
                 path = root / target
                 original = path.read_bytes()
                 for operation in ("edit", "remove"):
@@ -771,9 +752,8 @@ raw-files=["benchmark.json", "estimates.json", "sample.json", "tukey.json"]
             for phase in ("baseline", "current"):
                 selected = getattr(plan, phase)
                 assert isinstance(selected.policy, CompletePolicy)
-                listing = "\n".join(f"{identity}: benchmark" for identity in selected.policy.expected)
                 discovery = DiscoveryPlan(
-                    (DiscoveryCommand("native", (sys.executable, "-X", "utf8", "-c", f"print({listing!r})")),),
+                    (DiscoveryCommand("native", (*selected.command, "--list")),),
                     required=selected.policy.expected,
                 )
                 phases[phase] = replace(selected, policy=DiscoveryPolicy(discovery, sampling=UniformCount(3)))
@@ -1497,10 +1477,9 @@ ratio-suffix="×"
                 root = Path(directory)
                 current, baseline = root / "current", root / "baseline"
                 plan = fixture(current)
-                bench = BENCHMARK.replace("(['reference / 2'] if os.environ['PHASE'] == 'baseline' else [])", "['reference / 2']")
-                (current / "bench.py").write_text(bench, encoding="utf-8", newline="\n")
                 fixture(baseline)
-                command = DiscoveryCommand("suite", (sys.executable, "-c", "print('library / 2: benchmark'); print('reference / 2: benchmark')"))
+                counts = ("--counts", json.dumps({"library / 2": 3, "reference / 2": 3}))
+                command = DiscoveryCommand("suite", (*plan.baseline.command, "--list", *counts))
                 policy = DiscoveryPolicy(DiscoveryPlan((command,)), sampling=UniformCount(3))
                 plan = replace(
                     plan,
@@ -1508,6 +1487,7 @@ ratio-suffix="×"
                     baseline=replace(plan.baseline, policy=policy),
                     current=replace(
                         plan.current,
+                        command=(*plan.current.command, *counts),
                         policy=policy if matching is True else DiscoveryPolicy(DiscoveryPlan((replace(command, name="other"),)), sampling=UniformCount(3)),
                     ),
                 )
@@ -1534,24 +1514,15 @@ ratio-suffix="×"
             fixture(baseline)
             python = Path(sys.executable)
             selected = str(python.parent)
-            check = f"import os\nassert os.environ['PATH'] == {selected!r}\n"
-            for name in ("bench.py", "gate.py"):
-                path = current / name
-                path.write_text(check + path.read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
             phases = {}
             for phase in ("baseline", "current"):
                 original = getattr(plan, phase)
-                listing = (
-                    "import os; assert os.environ['PATH'] == "
-                    + repr(selected)
-                    + "; "
-                    + "; ".join(f"print({identity + ': benchmark'!r})" for identity in original.policy.expected)
-                )
-                discovery = DiscoveryPolicy(DiscoveryPlan((DiscoveryCommand("suite", (python.name, "-c", listing)),)), sampling=UniformCount(3))
+                listing = DiscoveryCommand("suite", (python.name, *original.command[1:], "--list", "--path", selected))
+                discovery = DiscoveryPolicy(DiscoveryPlan((listing,)), sampling=UniformCount(3))
                 phases[phase] = replace(
                     original,
-                    command=(python.name, *original.command[1:]),
-                    gate=(python.name, *original.gate[1:]),
+                    command=(python.name, *original.command[1:], "--path", selected),
+                    gate=(python.name, *original.gate[1:], "--path", selected),
                     environment=(*original.environment, ("Path", selected)),
                     policy=discovery,
                 )
@@ -1582,19 +1553,8 @@ ratio-suffix="×"
             root = Path(directory)
             current, baseline = root / "current", root / "baseline"
             fixture(current)
-            listing = """import sys
-if '--list' in sys.argv:
-    from pathlib import Path
-    import os
-    home = Path(os.environ['CRITERION_HOME'])
-    (home / 'private-list-output').write_bytes(b'discovery')
-    for identity in ['library / 2'] + (['reference / 2'] if os.environ['PHASE'] == 'baseline' else []):
-        sys.stdout.buffer.write((identity + ': benchmark\\r\\n').encode('utf-8'))
-    sys.exit(0)
-"""
-            (current / "bench.py").write_text(listing + BENCHMARK, encoding="utf-8", newline="\n")
             config = (current / "benchmark.toml").read_text(encoding="utf-8")
-            command = json.dumps([sys.executable, "-X", "utf8", "bench.py", "--list"])
+            command = string_array([sys.executable, "-X", "utf8", "bench.py", "--list-private"])
             for expected in ('["library / 2", "reference / 2"]', '["library / 2"]'):
                 config = config.replace(f"expected={expected}", 'discovery={suites=[{name="native", command=' + command + ", timeout=20}]}")
             (current / "benchmark.toml").write_text(config, encoding="utf-8", newline="\n")
@@ -1624,15 +1584,9 @@ if '--list' in sys.argv:
                 current, baseline = root / "current", root / "baseline"
                 plan = fixture(current)
                 fixture(baseline)
-                code = (
-                    "print('unselected: benchmark')"
-                    if failure == "missing series"
-                    else (
-                        "from pathlib import Path; Path('target/criterion').mkdir(parents=True); "
-                        "print('library / 2: benchmark'); print('reference / 2: benchmark')"
-                    )
-                )
-                policy = DiscoveryPolicy(DiscoveryPlan((DiscoveryCommand("suite", (sys.executable, "-c", code)),)), sampling=UniformCount(3))
+                args = ("--counts", json.dumps({"unselected": 3})) if failure == "missing series" else ("--mkdir", "target/criterion")
+                command = DiscoveryCommand("suite", (*plan.baseline.command, "--list", *args))
+                policy = DiscoveryPolicy(DiscoveryPlan((command,)), sampling=UniformCount(3))
                 plan = replace(plan, baseline=replace(plan.baseline, policy=policy))
                 with (
                     substitute("research_repo_tools.measurement.resolve_revision", returns("a" * 40)),
@@ -2125,14 +2079,17 @@ if '--list' in sys.argv:
                 load_latest_run(root, "docs/runs")
             assert (root / "docs/current.md").read_bytes() == before
 
-    def test_completeness_rejects_missing_samples_statistics_intervals_and_duplicate_ids(self, subtests):
+    @pytest.fixture
+    def semantic_sample(self):
+        data = sample_data("semantic / id", [1, 2, 3], 2, (1, 3))
+        return {
+            name: deterministic_json(value) if name == "estimates.json" else json.dumps(value, separators=(",", ":")).encode() for name, value in data.items()
+        }
+
+    def test_completeness_rejects_missing_samples_statistics_intervals_and_duplicate_ids(self, subtests, semantic_sample):
         policy = CompletePolicy(("semantic / id",), sampling=UniformCount(3))
-        benchmark = b'{"full_id":"semantic / id"}'
-        estimates = deterministic_json(
-            {stat: {"point_estimate": 2, "confidence_interval": {"lower_bound": 1, "upper_bound": 3, "confidence_level": 0.95}} for stat in ("mean", "median")}
-        )
-        sample = b'{"iters":[1,2,3],"times":[2,4,6]}'
-        valid = CompleteCase("sanitized", benchmark, estimates, sample)
+        estimates = semantic_sample["estimates.json"]
+        valid = CompleteCase("sanitized", semantic_sample["benchmark.json"], estimates, semantic_sample["sample.json"])
         assert CompleteSample(policy, (valid,)).cases == (valid,)
         variants = [
             replace(valid, benchmark=b'{"full_id":"stale"}'),
@@ -2157,26 +2114,26 @@ if '--list' in sys.argv:
                 collect_complete_sample(root, "new", policy)
 
     def test_prepared_gate_progress_includes_post_command_validation(self, subtests):
-        for phase in ("baseline", "current"):
-            for outcome in ("exit", "source", "harness", "timing", "other-timing", "freshness", "interrupt", "success"):
+        premature = "preflight gate produced timing output before measurement"
+        for phase, other in (("baseline", "current"), ("current", "baseline")):
+            for outcome, args, diagnostic in (
+                ("exit", ("--fail",), f"{phase} preflight gate failed"),
+                ("source", ("--overwrite", f"../{other}/src/point.txt", "changed"), "measurement inputs or host/tool identity changed"),
+                ("harness", ("--overwrite", "Cargo.lock", "changed"), "Expected '=' after a key"),
+                ("timing", ("--mkdir", "target/criterion"), premature),
+                ("other-timing", ("--mkdir", f"../{other}/target/criterion"), premature),
+                ("freshness", ("--mkdir", "../gate-complete"), "controller inputs changed"),
+                ("interrupt", ("--mkdir", "../gate-complete"), "gate verification interrupted"),
+                ("success", (), None),
+            ):
                 with subtests.test(phase=phase, outcome=outcome), tempfile.TemporaryDirectory() as directory:
                     root = Path(directory)
                     current, baseline = root / "current", root / "baseline"
                     plan = fixture(current)
                     shutil.copytree(current, baseline)
-                    other = current if phase == "baseline" else baseline
                     marker = root / "gate-complete"
-                    actions = {
-                        "exit": "raise SystemExit(7)",
-                        "source": f"Path({str(other / 'src/point.txt')!r}).write_bytes(b'changed')",
-                        "harness": "Path('Cargo.lock').write_bytes(b'changed')",
-                        "timing": "Path('target/criterion').mkdir(parents=True)",
-                        "other-timing": f"Path({str(other / 'target/criterion')!r}).mkdir(parents=True)",
-                        "freshness": f"Path({str(marker)!r}).touch()",
-                        "interrupt": f"Path({str(marker)!r}).touch()",
-                        "success": "pass",
-                    }
-                    selected = replace(getattr(plan, phase), gate=(sys.executable, "-c", GATE.replace("\n", "; ") + actions[outcome]))
+                    original = getattr(plan, phase)
+                    selected = replace(original, gate=(*original.gate, *args))
                     plan = replace(plan, **{phase: selected})
                     output = io.StringIO()
                     reporter = ProgressReporter(mode="json", stream=output)
@@ -2187,15 +2144,6 @@ if '--list' in sys.argv:
                                 raise KeyboardInterrupt("gate verification interrupted")
                             raise ValueError("controller inputs changed")
 
-                    errors = {
-                        "exit": f"{phase} preflight gate failed",
-                        "source": "measurement inputs or host/tool identity changed",
-                        "harness": "Expected '=' after a key",
-                        "timing": "preflight gate produced timing output before measurement",
-                        "other-timing": "preflight gate produced timing output before measurement",
-                        "freshness": "controller inputs changed",
-                        "interrupt": "gate verification interrupted",
-                    }
                     with (
                         substitute("research_repo_tools.measurement.resolve_revision", returns("a" * 40)),
                         substitute("research_repo_tools.common_measurement.run_command_live", Recorder(process.run_command_live)) as native,
@@ -2204,7 +2152,7 @@ if '--list' in sys.argv:
                             evidence = measure_prepared_pair(baseline, current, plan, ReleasePair("v1.1.0", "v1.0.0"), verify=verify, progress=reporter)
                             validate_run_policy(evidence, plan)
                         else:
-                            with pytest.raises(KeyboardInterrupt if outcome == "interrupt" else ValueError, match=errors[outcome]):
+                            with pytest.raises(KeyboardInterrupt if outcome == "interrupt" else ValueError, match=diagnostic):
                                 measure_prepared_pair(baseline, current, plan, ReleasePair("v1.1.0", "v1.0.0"), verify=verify, progress=reporter)
                             assert not any(call.args[1] == ("bench.py",) for call in native.calls)
                     events = [json.loads(line) for line in output.getvalue().splitlines()]
@@ -2221,42 +2169,40 @@ if '--list' in sys.argv:
                         assert events[-1]["event"] == terminal
                         assert not any(event["event"] == "validated" or event["state"] in {"acquisition", "retention"} for event in events)
 
-    def test_failed_gate_runs_no_timing_and_source_mutation_rejects(self, subtests):
-        for failure in ("baseline-gate", "current-gate", "source", "harness", "scratch", "other-scratch"):
-            with subtests.test(failure=failure), tempfile.TemporaryDirectory() as directory:
-                root = Path(directory)
-                current, baseline = root / "current", root / "baseline"
-                plan = fixture(current)
-                shutil.copytree(current, baseline)
-                if failure.endswith("-gate"):
-                    (root / failure.removesuffix("-gate") / "src/point.txt").write_bytes(b"-1")
-                elif failure in {"source", "harness"}:
-                    target = "src/point.txt" if failure == "source" else "Cargo.lock"
-                    with (current / "bench.py").open("a", encoding="utf-8", newline="\n") as stream:
-                        stream.write(f"\nPath({target!r}).write_bytes(b'changed')\n")
-                elif failure == "other-scratch":
-                    with (current / "bench.py").open("a", encoding="utf-8", newline="\n") as stream:
-                        stream.write(f"\nif os.environ['PHASE'] == 'baseline':\n    Path({str(current / 'target/criterion')!r}).mkdir(parents=True)\n")
-                else:
-                    (baseline / "target/criterion/partial").mkdir(parents=True)
-                with (
-                    substitute("research_repo_tools.measurement.resolve_revision", returns("a" * 40)),
-                    pytest.raises((ValueError, subprocess.CalledProcessError)) as raised,
-                ):
-                    measure_prepared_pair(baseline, current, plan, ReleasePair("v1.1.0", "v1.0.0"))
-                if failure.endswith("-gate"):
-                    assert f"{failure.removesuffix('-gate')} preflight gate failed" in str(raised.value)
-                    assert not (current / "target").exists()
-                    assert not (baseline / "target").exists()
+    @pytest.mark.parametrize(
+        ("failure", "args", "diagnostic"),
+        [
+            ("baseline-gate", (), "baseline preflight gate failed"),
+            ("current-gate", (), "current preflight gate failed"),
+            ("source", ("--overwrite", "src/point.txt", "changed"), "baseline measurement inputs or host/tool identity changed"),
+            ("harness", ("--overwrite", "Cargo.lock", "changed"), "Expected '=' after a key"),
+            ("scratch", (), "requires an absent Criterion output tree"),
+            ("other-timing", ("--mkdir", "../current/target/criterion"), "current timing output appeared before its measurement"),
+        ],
+    )
+    def test_failed_gate_runs_no_timing_and_source_mutation_rejects(self, tmp_path: Path, failure: str, args: tuple[str, ...], diagnostic: str):
+        current, baseline = tmp_path / "current", tmp_path / "baseline"
+        plan = fixture(current)
+        shutil.copytree(current, baseline)
+        if failure.endswith("-gate"):
+            (tmp_path / failure.removesuffix("-gate") / "src/point.txt").write_bytes(b"-1")
+        elif failure == "scratch":
+            (baseline / "target/criterion/partial").mkdir(parents=True)
+        else:
+            plan = replace(plan, baseline=replace(plan.baseline, command=(*plan.baseline.command, *args)))
+        with substitute("research_repo_tools.measurement.resolve_revision", returns("a" * 40)), pytest.raises(ValueError, match=diagnostic):
+            measure_prepared_pair(baseline, current, plan, ReleasePair("v1.1.0", "v1.0.0"))
+        if failure.endswith("-gate"):
+            assert not (current / "target").exists()
+            assert not (baseline / "target").exists()
 
-    def test_declared_environment_compatibility_precedes_gates_and_timing(self, subtests):
+    def test_declared_environment_compatibility_precedes_gates_and_timing(self, subtests, monkeypatch):
+        monkeypatch.delenv("PHASE", raising=False)
         for matching in (True, False):
             with subtests.test(matching=matching), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 current, baseline = root / "current", root / "baseline"
                 plan = fixture(current)
-                (current / "bench.py").write_text(BENCHMARK.replace("os.environ['PHASE']", "Path.cwd().name"), encoding="utf-8", newline="\n")
-                (current / "gate.py").write_text(GATE.replace("os.environ['PHASE']", "Path.cwd().name"), encoding="utf-8", newline="\n")
                 shutil.copytree(current, baseline)
                 plan = replace(
                     plan,
@@ -2281,27 +2227,15 @@ if '--list' in sys.argv:
                         assert not (current / "target").exists()
                         assert not (baseline / "target").exists()
 
-    def test_sample_names_can_also_name_groups_and_output_roots(self, subtests):
-        for root_name, storage in (("criterion", "new/case"), ("new", "case"), ("criterion", "new")):
-            with subtests.test(root_name=root_name, storage=storage), tempfile.TemporaryDirectory() as directory:
-                root = Path(directory) / root_name
-                sample = root / storage / "new"
-                sample.mkdir(parents=True)
-                (sample / "benchmark.json").write_bytes(b'{"full_id":"semantic / id"}')
-                (sample / "sample.json").write_bytes(b'{"iters":[1,2,3],"times":[2,4,6]}')
-                (sample / "estimates.json").write_bytes(
-                    deterministic_json(
-                        {
-                            stat: {"point_estimate": 2, "confidence_interval": {"lower_bound": 1, "upper_bound": 3, "confidence_level": 0.95}}
-                            for stat in ("mean", "median")
-                        }
-                    )
-                )
-                policy = CompletePolicy(("semantic / id",), sampling=UniformCount(3))
-                assert collect_complete_sample(root, "new", policy).cases[0].storage_path == storage
-                (sample / "sample.json").unlink()
-                with pytest.raises(ValueError, match="incomplete"):
-                    collect_complete_sample(root, "new", policy)
+    @pytest.mark.parametrize(("root_name", "storage"), [("criterion", "new/case"), ("new", "case"), ("criterion", "new")])
+    def test_sample_names_can_also_name_groups_and_output_roots(self, tmp_path, semantic_sample, root_name, storage):
+        root = tmp_path / root_name
+        write_sample(root / storage, semantic_sample)
+        policy = CompletePolicy(("semantic / id",), sampling=UniformCount(3))
+        assert collect_complete_sample(root, "new", policy).cases[0].storage_path == storage
+        (root / storage / "new/sample.json").unlink()
+        with pytest.raises(ValueError, match="incomplete"):
+            collect_complete_sample(root, "new", policy)
 
     def test_supplemental_names_fail_before_tree_access(self, subtests):
         policy = CompletePolicy(("case",), sampling=UniformCount(3))
@@ -2324,10 +2258,7 @@ if '--list' in sys.argv:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             sample = root / "case" / "new"
-            sample.mkdir(parents=True)
-            case = mixed_case("case", 3)
-            for name, payload in (("benchmark", case.benchmark), ("estimates", case.estimates), ("sample", case.sample)):
-                (sample / f"{name}.json").write_bytes(payload)
+            write_sample(sample.parent, mixed_files("case", 3))
             policy = CompletePolicy(("case",), sampling=UniformCount(3))
             extra = sample / "tukey.json"
             retained = b"[1, 2, 3, 4]\r\n"
@@ -2351,35 +2282,18 @@ if '--list' in sys.argv:
                 with pytest.raises(ValueError, match="regular JSON files"):
                     collect_complete_sample(root, "new", policy, raw_files=("tukey.json",))
 
-    def test_supplemental_fifo_fails_without_blocking(self):
+    def test_supplemental_fifo_fails_without_blocking(self, tmp_path, isolated_pytest):
         mkfifo = getattr(os, "mkfifo", None)
         if mkfifo is None:
             pytest.skip("native FIFO fixture requires POSIX; portable nonregular-file model runs on every host")
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            sample = root / "case" / "new"
-            sample.mkdir(parents=True)
-            case = mixed_case("case", 3)
-            for name, payload in (("benchmark", case.benchmark), ("estimates", case.estimates), ("sample", case.sample)):
-                (sample / f"{name}.json").write_bytes(payload)
-            extra = sample / "tukey.json"
-            mkfifo(extra)
-            assert S_ISFIFO(extra.stat().st_mode)
-            assert not extra.is_file()
-            script = """import sys
-from pathlib import Path
-from research_repo_tools.complete_runs import CompletePolicy, UniformCount, collect_complete_sample
-try:
-    collect_complete_sample(Path(sys.argv[1]), 'new', CompletePolicy(('case',), sampling=UniformCount(3)), raw_files=('tukey.json',))
-except ValueError as error:
-    assert 'regular JSON files' in str(error), error
-else:
-    raise AssertionError('FIFO accepted')
-"""
-            result = subprocess.run(
-                [sys.executable, "-I", "-B", "-X", "utf8", "-c", script, str(root)], capture_output=True, encoding="utf-8", timeout=10, check=False
-            )
-            assert result.returncode == 0, result.stdout + result.stderr
+        sample = tmp_path / "case" / "new"
+        write_sample(sample.parent, mixed_files("case", 3))
+        extra = sample / "tukey.json"
+        mkfifo(extra)
+        assert S_ISFIFO(extra.stat().st_mode)
+        assert not extra.is_file()
+        isolated_pytest(isolated_supplemental_fifo, timeout=10)
+        assert S_ISFIFO(extra.stat().st_mode)
 
     def test_profile_retains_native_toml_scalars_and_exact_source(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -2418,7 +2332,7 @@ else:
             (root / "Cargo.toml").write_bytes(b"[workspace.package]\nrust-version='1.90'\n[package]\nrust-version.workspace=true\n")
             (root / "profile.toml").write_text(
                 'schema=1\nrust-toolchain="rust-toolchain.toml"\ncargo-manifest="Cargo.toml"\n[context]\nmode="development"\nfilter="case café"\n[probes]\npython='
-                + json.dumps([sys.executable, "--version"])
+                + string_array([sys.executable, "--version"])
                 + '\nmissing=["rrt-nonexistent-executable"]\n',
                 encoding="utf-8",
                 newline="\n",
@@ -2451,42 +2365,39 @@ else:
 
 
 COUNTS = (("library / 2", 10), ("geometry café / 15", 15), ("geometry / 20", 20), ("geometry / 25", 25), ("reference / 2", 100))
+COUNT_TABLE = "sample-counts={" + ", ".join(f"{string_literal(identity)} = {count}" for identity, count in COUNTS) + "}"
+
+
+def mixed_files(identity: str, count: int) -> dict[str, bytes]:
+    """Keep the compact estimates and original UTF-8/CRLF bytes for round-trip tests."""
+    data = sample_data(identity, list(range(1, count + 1)), 2, (1, 3))
+    data["sample.json"]["sampling_mode"] = "Linear"
+    return {
+        name: (json.dumps(value, ensure_ascii=False, separators=(",", ":") if name == "estimates.json" else None) + "\r\n").encode()
+        for name, value in data.items()
+    }
 
 
 def mixed_case(identity: str, count: int) -> CompleteCase:
-    """Synthetic original native bytes with deliberately unrelated storage names."""
-    estimates = (
-        b'{"mean":{"point_estimate":2,"confidence_interval":{"lower_bound":1,"upper_bound":3,"confidence_level":0.95}},'
-        b'"median":{"point_estimate":2,"confidence_interval":{"lower_bound":1,"upper_bound":3,"confidence_level":0.95}}}\r\n'
-    )
-    return CompleteCase(
-        f"stored_{count}",
-        (json.dumps({"full_id": identity}, ensure_ascii=False) + "\r\n").encode("utf-8"),
-        estimates,
-        (json.dumps({"iters": list(range(1, count + 1)), "times": [2 * i for i in range(1, count + 1)], "sampling_mode": "Linear"}) + "\r\n").encode("utf-8"),
-    )
+    files = mixed_files(identity, count)
+    return CompleteCase(f"stored_{count}", files["benchmark.json"], files["estimates.json"], files["sample.json"])
 
 
 def heterogeneous_plan(root: Path, *, discovery: bool = False) -> CommonHarnessPlan:
     fixture(root)
     configuration = (root / "benchmark.toml").read_text(encoding="utf-8").replace("schema=2", "schema=3").replace("sample-count=3\n", "")
-    assignments = "sample-counts=" + json.dumps(dict(COUNTS), ensure_ascii=False).replace(": ", " = ")
+    counts = json.dumps(dict(COUNTS), ensure_ascii=False)
     if discovery:
-        listing = "; ".join(f"print({identity + ': benchmark'!r})" for identity, _ in COUNTS)
-        inventory = 'discovery={suites=[{name="suite", command=' + json.dumps([sys.executable, "-X", "utf8", "-c", listing]) + "}]}"
+        script = root / "list 🧪.py"
+        shutil.copyfile(root / "bench.py", script)
+        listing = [sys.executable, "-X", "utf8", script.name, "--list", "--counts", counts]
+        inventory = 'discovery={suites=[{name="suite", command=' + string_array(listing) + "}]}"
     else:
-        inventory = "expected=" + json.dumps([identity for identity, _ in COUNTS], ensure_ascii=False)
+        inventory = "expected=" + string_array(identity for identity, _ in COUNTS)
     for old in ('expected=["library / 2", "reference / 2"]', 'expected=["library / 2"]'):
-        configuration = configuration.replace(old, inventory + "\n" + assignments)
+        configuration = configuration.replace(old, inventory + "\n" + COUNT_TABLE)
+    configuration = configuration.replace('"bench.py"]', f'"bench.py", "--counts", {string_literal(counts)}]')
     (root / "benchmark.toml").write_text(configuration, encoding="utf-8", newline="\n")
-    benchmark = BENCHMARK.replace(
-        "for identity in ['library / 2'] + (['reference / 2'] if os.environ['PHASE'] == 'baseline' else []):",
-        f"for identity, count in {dict(COUNTS)!r}.items():",
-    ).replace(
-        "{'iters': [1, 2, 3], 'times': [point, point * 2, point * 3]}",
-        "{'iters': list(range(1, count + 1)), 'times': [point * i for i in range(1, count + 1)]}",
-    )
-    (root / "bench.py").write_text(benchmark, encoding="utf-8", newline="\n")
     plan = load_measurement(root, "benchmark.toml")
     assert isinstance(plan, CommonHarnessPlan)
     return plan
@@ -2753,7 +2664,12 @@ class TestHeterogeneousConsumer:
                     substitute("research_repo_tools.common_measurement.run_command_live", Recorder(run_command_live)) as live,
                 ):
                     evidence = measure_prepared_pair(baseline, current, plan, ReleasePair("v1.1.0", "v1.0.0"))
-                assert [call.args[1][0] for call in live.calls] == ["gate.py", "gate.py", "bench.py", "bench.py"]
+                assert [call.args[1] for call in live.calls] == [
+                    plan.baseline.gate[1:],
+                    plan.current.gate[1:],
+                    plan.baseline.command[1:],
+                    plan.current.command[1:],
+                ]
                 assert evidence.payload_schema == RUN_SCHEMA_V2
                 run = validate_run_evidence(evidence)
                 assert isinstance(run, CompleteRun)
@@ -2893,19 +2809,8 @@ class TestHeterogeneousConsumer:
             root = Path(directory).resolve()
             policy = CompletePolicy(tuple(identity for identity, _ in COUNTS), sampling=PerCaseCounts(COUNTS))
             for identity, count in COUNTS:
-                case = mixed_case(identity, count)
-                for sample in ("new", "v1.1.0"):
-                    target = root / "criterion" / case.storage_path / sample
-                    target.mkdir(parents=True)
-                    for key in ("benchmark", "estimates", "sample"):
-                        (target / f"{key}.json").write_bytes(getattr(case, key))
-            config = (
-                'schema=2\ncriterion-dir="criterion"\nsaved-sample="v1.1.0"\nexpected='
-                + json.dumps(policy.expected, ensure_ascii=False)
-                + "\nsample-counts="
-                + json.dumps(dict(COUNTS), ensure_ascii=False).replace(": ", " = ")
-                + "\n"
-            )
+                write_sample(root / "criterion" / f"stored_{count}", mixed_files(identity, count), saved="v1.1.0")
+            config = f'schema=2\ncriterion-dir="criterion"\nsaved-sample="v1.1.0"\nexpected={string_array(policy.expected)}\n{COUNT_TABLE}\n'
             (root / "saved.toml").write_text(config, encoding="utf-8", newline="\n")
             assert load_saved_sample(root, "saved.toml").policy == policy
             before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}

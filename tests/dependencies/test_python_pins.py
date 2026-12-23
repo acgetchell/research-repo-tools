@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import cast
 
 import pytest
+from packaging.requirements import Requirement
 from packaging.specifiers import SpecifierSet
 
 from research_repo_tools import cli, dependencies
@@ -59,6 +60,44 @@ def test_parse_project_leaves_non_exact_requirements_unmanaged(manifest: str) ->
     python_version, pins = dependencies.parse_project(manifest)
     assert python_version == SpecifierSet(">=3.15")
     assert pins == []
+
+
+def test_local_extra_resolution_normalizes_both_sides_and_rejects_ambiguous_keys():
+    text = (
+        '[project]\nname="consumer"\n[project.optional-dependencies]\n"Support.Tools"=["pytest==9"]\n'
+        '[dependency-groups]\ndev=["consumer[support_tools,Support-Tools]"]\n'
+    )
+    assert dependencies._resolution_requirements(text, []) == ["pytest==9"]
+    with pytest.raises(ValueError, match=r"project\.optional-dependencies\.support-tools must be a requirement array"):
+        dependencies._resolution_requirements(text.replace('"Support.Tools"', '"Other.Tools"'), [])
+    ambiguous = text.replace("[dependency-groups]", "support_tools=[]\n[dependency-groups]")
+    with pytest.raises(ValueError, match="duplicate normalized.*extra"):
+        dependencies._resolution_requirements(ambiguous, [])
+
+
+def test_included_local_extra_retains_group_selection_and_dependency_markers() -> None:
+    text = """
+[project]
+name = "consumer"
+[project.optional-dependencies]
+"Support.Tools" = ["pytest==9; platform_machine == 'arm64'"]
+[dependency-groups]
+dev = ["pytest==9", {include-group="tooling"}]
+tooling = ["consumer[support_tools]; sys_platform == 'darwin' or sys_platform == 'win32'"]
+[tool.uv.dependency-groups]
+tooling = {requires-python=">=3.15"}
+"""
+    _, pins = dependencies.parse_project(text)
+    direct, included = map(Requirement, dependencies._resolution_requirements(text, pins))
+    assert direct == Requirement("pytest>=9")
+    assert included.name == "pytest" and included.specifier == SpecifierSet("==9")
+    marker = included.marker
+    assert marker is not None
+    active = {"sys_platform": "darwin", "platform_machine": "arm64", "python_full_version": "3.15.0"}
+    assert marker.evaluate(active)
+    assert not marker.evaluate(active | {"sys_platform": "linux"})
+    assert not marker.evaluate(active | {"platform_machine": "x86_64"})
+    assert not marker.evaluate(active | {"python_full_version": "3.14.0"})
 
 
 @pytest.mark.parametrize(("name", "include"), [("tooling", "tooling"), ("tooling-extra", "Tooling.Extra")])

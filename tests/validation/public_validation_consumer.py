@@ -22,7 +22,7 @@ from research_repo_tools.config import load
 from research_repo_tools.toml_source import string_literal
 from tests.doubles import Recorder, attribute, raises, returns, substitute, temporary_mapping
 from tests.fixture_environment import git_environment, git_mutations_disabled
-from tests.fixtures import deny_scan, fixture_git, snapshot
+from tests.fixtures import FIXTURES, deny_scan, fixture_git, snapshot
 
 ASSETS = ("performance", "assets", "--repository", "owner/repo", "--asset-template", "{tag}")
 MEASURE = ("performance", "measure", "policy.toml")
@@ -121,7 +121,7 @@ class TestCommandStreams:
             (root / "plan.toml").write_bytes(
                 (
                     'schema=1\nsources=["inputs/**/*.py"]\nwarmups=0\nrepeats=1\n[[cases]]\nid="example"\n'
-                    f'command=[{string_literal(sys.executable)}, "-I", "-B", "-c", "pass"]\n'
+                    f'command=[{string_literal(sys.executable)}, "-I", "-B", "inputs/source.py"]\n'
                 ).encode()
             )
             args = ["performance", "command-time", "plan.toml", "--output", "report.json"]
@@ -457,23 +457,56 @@ class TestPythonPolicy:
             assert command in result.stderr
 
 
+@contextlib.contextmanager
+def discovery_checkout(root: Path):
+    """Isolate even the first Git invocation in the consumer checkout."""
+    with temporary_mapping(os.environ, git_environment(), clear=True):
+        fixture_git(root, "init", "--quiet")
+        yield
+
+
+def isolated_git_boundary(tmp_path, monkeypatch):
+    from tests import fixture_environment
+
+    assert Path(fixture_environment.__file__).resolve() == Path(__file__).resolve().parents[1] / "fixture_environment.py"
+
+    selectors = {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"}
+
+    def intercept(command, **kwargs):
+        assert Path(command[0]).is_absolute() and Path(command[0]).stem.casefold() == "git"
+        assert command[-2:] == ["init", "--quiet"]
+        assert kwargs["env"] == dict(os.environ) == git_environment(before)
+        assert Path(kwargs["cwd"]) == tmp_path
+        assert selectors.isdisjoint(os.environ)
+        assert os.environ["GIT_CONFIG_GLOBAL"] == os.devnull
+        assert os.environ["GIT_TEMPLATE_DIR"] == ""
+        assert os.environ["GIT_CONFIG_KEY_0"] == "core.hooksPath"
+        assert os.environ["GIT_CONFIG_VALUE_0"] == os.devnull
+        assert os.environ["RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS"] == "1"
+        raise InterruptedError("intercepted before Git start")
+
+    for name in selectors:
+        monkeypatch.setenv(name, "external")
+    monkeypatch.setenv("RESEARCH_REPO_TOOLS_SKIP_GIT_MUTATIONS", "1")
+    before = dict(os.environ)
+    monkeypatch.setattr(subprocess, "run", intercept)
+    with pytest.raises(InterruptedError, match="intercepted before Git start"), discovery_checkout(tmp_path):
+        pytest.fail("unexpected Git execution")
+    assert dict(os.environ) == before
+
+
 @pytest.mark.skipif(git_mutations_disabled(), reason="Git mutations disabled by agent policy")
 class TestGitDiscovery:
-    def test_tracked_and_new_nonignored_python_files_are_selected(self, resources) -> None:
-        resources.enter_context(temporary_mapping(os.environ, git_environment(), clear=True))
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            fixture_git(root, "init", "--quiet")
-            (root / ".gitignore").write_bytes(b"ignored.py\n")
-            (root / "tracked.py").write_bytes(b"")
-            fixture_git(root, "add", "tracked.py")
-            (root / "nested").mkdir()
-            (root / "nested/new.py").write_bytes(b"")
-            (root / "ignored.py").write_bytes(b"")
-            output = io.StringIO()
-            with contextlib.redirect_stdout(output):
-                assert main(["--root", directory, "files", "list", "--include", "*.py"]) == 0
-            assert output.getvalue().splitlines() == ["nested/new.py", "tracked.py"]
+    def test_tracked_and_new_nonignored_python_files_are_selected(self, tmp_path, capsys) -> None:
+        with discovery_checkout(tmp_path):
+            (tmp_path / ".gitignore").write_bytes(b"ignored.py\n")
+            (tmp_path / "tracked.py").touch()
+            fixture_git(tmp_path, "add", "tracked.py")
+            (tmp_path / "nested").mkdir()
+            (tmp_path / "nested/new.py").touch()
+            (tmp_path / "ignored.py").touch()
+            assert main(["--root", str(tmp_path), "files", "list", "--include", "*.py"]) == 0
+            assert capsys.readouterr().out.splitlines() == ["nested/new.py", "tracked.py"]
 
 
 class TestSelectionPreflight:
@@ -519,104 +552,84 @@ class TestSelectionPreflight:
                             assert not peer.exists()
                             path.unlink(missing_ok=True)
 
-    def test_malformed_prerequisites_preserve_the_previous_success_before_any_probe(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary).resolve()
-            (root / "fixture").write_bytes(b"tested")
-            command = f'[{string_literal(sys.executable)}, "--version"]'
-            declaration = (
-                f'schema=1\n[release-tests]\nordinary=["unit"]\nslow=["stress"]\ninputs=["fixture"]\nprobes=[{command}]\n'
-                + "".join(f'[[checks]]\nname="{name}"\ncommand={command}\n' for name in ("unit", "stress"))
+    @pytest.fixture
+    def release_project(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("research_repo_tools.performance_release.run_git_bytes", returns(subprocess.CompletedProcess([], 0, b"", b"")))
+        monkeypatch.setattr("research_repo_tools.validation.resolve_revision", returns("a" * 40))
+        return tmp_path.resolve()
+
+    def test_malformed_prerequisites_preserve_the_previous_success_before_any_probe(self, release_project, capsys):
+        root = release_project
+        (root / "fixture").write_bytes(b"tested")
+        command = f'[{string_literal(sys.executable)}, "--version"]'
+        declaration = (
+            f'schema=1\n[release-tests]\nordinary=["unit"]\nslow=["stress"]\ninputs=["fixture"]\nprobes=[{command}]\n'
+            + "".join(f'[[checks]]\nname="{name}"\ncommand={command}\n' for name in ("unit", "stress"))
+        ).encode()
+        settings = root / "checks.toml"
+        settings.write_bytes(declaration)
+        args = ["--root", str(root), "validation", "release-tests", "checks.toml", "ordinary"]
+        assert main(args) == 0
+        receipt = root / "target/rrt-release-tests/ordinary.json"
+        passed = receipt.read_bytes()
+        settings.write_bytes(b"prerequisites=42\n" + declaration)
+        with substitute("research_repo_tools.validation.run_command", Recorder()) as run:
+            assert main(args) == 1
+        assert not run.calls
+        assert "prerequisites" in capsys.readouterr().err
+        assert receipt.read_bytes() == passed
+
+    @pytest.mark.parametrize(
+        ("version", "calls", "diagnostic"),
+        [
+            (b"", b"version\n", "tool version probe returned no output"),
+            (b"1.0", b"version\nordinary\n", "correctness declaration changed during validation"),
+        ],
+    )
+    def test_release_tests_stop_before_slow_checks_when_the_tool_or_declaration_cannot_be_verified(self, release_project, capsys, version, calls, diagnostic):
+        root = release_project
+        settings = root / "checks.toml"
+        shutil.copyfile(FIXTURES / "release_checks.py", root / "check.py")
+        python = string_literal(sys.executable)
+        settings.write_bytes(
+            (
+                f'schema=1\n[release-tests]\nordinary=["ordinary"]\nslow=["slow"]\ninputs=["check.py"]\nprobes=[[{python},"check.py","version"]]\n'
+                + "".join(f'[[checks]]\nname="{stage}"\ncommand=[{python},"check.py","{stage}"]\n' for stage in ("ordinary", "slow"))
             ).encode()
-            settings = root / "checks.toml"
-            settings.write_bytes(declaration)
-            args = ["--root", str(root), "validation", "release-tests", "checks.toml", "ordinary"]
-            with (
-                substitute("research_repo_tools.performance_release.run_git_bytes", returns(subprocess.CompletedProcess([], 0, b"", b""))),
-                substitute("research_repo_tools.validation.resolve_revision", returns("a" * 40)),
-            ):
-                assert main(args) == 0
-                receipt = root / "target/rrt-release-tests/ordinary.json"
-                passed = receipt.read_bytes()
-                settings.write_bytes(b"prerequisites=42\n" + declaration)
-                errors = io.StringIO()
-                with substitute("research_repo_tools.validation.run_command", Recorder()) as run, contextlib.redirect_stderr(errors):
-                    assert main(args) == 1
-                assert not run.calls
-                assert "prerequisites" in errors.getvalue()
-                assert receipt.read_bytes() == passed
+        )
+        args = ["--root", str(root), "validation", "release-tests", "checks.toml", "slow"]
+        (root / "version").write_bytes(version)
+        assert main(args) == 1
+        assert diagnostic in capsys.readouterr().err
+        assert (root / "calls").read_bytes() == calls
+        for stage in ("ordinary", "slow"):
+            assert not (root / "target/rrt-release-tests" / f"{stage}.json").exists()
 
-    def test_release_tests_stop_before_slow_checks_when_the_tool_or_declaration_cannot_be_verified(self, subtests):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary).resolve()
-            settings = root / "checks.toml"
-            (root / "check.py").write_bytes(
-                b"import sys\nfrom pathlib import Path\n"
-                b"stage = sys.argv[1]\n"
-                b"with Path('calls').open('ab') as stream:\n    stream.write((stage + '\\n').encode())\n"
-                b"if stage == 'version':\n    print(Path('version').read_text(encoding='utf-8'))\n"
-                b"elif stage == 'ordinary':\n    with Path('checks.toml').open('ab') as stream:\n        stream.write(b'# changed\\n')\n"
-            )
-            python = string_literal(sys.executable)
-            settings.write_bytes(
-                (
-                    f'schema=1\n[release-tests]\nordinary=["ordinary"]\nslow=["slow"]\ninputs=["check.py"]\nprobes=[[{python},"check.py","version"]]\n'
-                    + "".join(f'[[checks]]\nname="{stage}"\ncommand=[{python},"check.py","{stage}"]\n' for stage in ("ordinary", "slow"))
-                ).encode()
-            )
-            args = ["--root", str(root), "validation", "release-tests", "checks.toml", "slow"]
-            for version, calls, diagnostic in (
-                (b"", b"version\n", "tool version probe returned no output"),
-                (b"1.0", b"version\nordinary\n", "correctness declaration changed during validation"),
-            ):
-                with subtests.test(version=version):
-                    (root / "version").write_bytes(version)
-                    (root / "calls").write_bytes(b"")
-                    with (
-                        substitute("research_repo_tools.performance_release.run_git_bytes", returns(subprocess.CompletedProcess([], 0, b"", b""))),
-                        substitute("research_repo_tools.validation.resolve_revision", returns("a" * 40)),
-                        contextlib.redirect_stderr(io.StringIO()) as errors,
-                    ):
-                        assert main(args) == 1
-                    assert diagnostic in errors.getvalue()
-                    assert (root / "calls").read_bytes() == calls
-                    for stage in ("ordinary", "slow"):
-                        assert not (root / "target/rrt-release-tests" / f"{stage}.json").exists()
-
-    def test_release_test_cache_tracks_native_executability(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary).resolve()
-            runner = root / "check.py"
-            runner.write_bytes(
-                b"import os, sys\nfrom pathlib import Path\n"
-                b"with Path('calls').open('ab') as out:\n    out.write(b'checked\\n')\n"
-                b"sys.exit(os.name != 'nt' and not os.access(__file__, os.X_OK))\n"
-            )
-            runner.chmod(0o755)
-            executable = string_literal(sys.executable)
-            (root / "checks.toml").write_bytes(
-                (
-                    f'schema=1\n[release-tests]\nordinary=["a"]\nslow=["b"]\ninputs=["check.py"]\nprobes=[[{executable}, "--version"]]\n'
-                    + "".join(f'[[checks]]\nname="{name}"\ncommand=[{executable}, "check.py"]\n' for name in ("a", "b"))
-                ).encode()
-            )
-            args = ["--root", str(root), "validation", "release-tests", "checks.toml", "ordinary", "--reuse"]
-            with (
-                substitute("research_repo_tools.performance_release.run_git_bytes", returns(subprocess.CompletedProcess([], 0, b"", b""))),
-                substitute("research_repo_tools.validation.resolve_revision", returns("a" * 40)),
-            ):
-                assert main(args) == 0
-                assert main(args) == 0
-                assert (root / "calls").read_bytes() == b"checked\n"
-                runner.chmod(0o644)
-                if os.name == "nt":
-                    assert main(args) == 0
-                    assert (root / "calls").read_bytes() == b"checked\n"
-                else:
-                    assert not os.access(runner, os.X_OK)
-                    assert main(args) == 1
-                    assert (root / "calls").read_bytes() == b"checked\nchecked\n"
-                    assert not (root / "target/rrt-release-tests/ordinary.json").exists()
+    def test_release_test_cache_tracks_native_executability(self, release_project):
+        root = release_project
+        runner = root / "check.py"
+        shutil.copyfile(FIXTURES / "release_checks.py", runner)
+        runner.chmod(0o755)
+        executable = string_literal(sys.executable)
+        (root / "checks.toml").write_bytes(
+            (
+                f'schema=1\n[release-tests]\nordinary=["a"]\nslow=["b"]\ninputs=["check.py"]\nprobes=[[{executable}, "--version"]]\n'
+                + "".join(f'[[checks]]\nname="{name}"\ncommand=[{executable}, "check.py", "checked"]\n' for name in ("a", "b"))
+            ).encode()
+        )
+        args = ["--root", str(root), "validation", "release-tests", "checks.toml", "ordinary", "--reuse"]
+        assert main(args) == 0
+        assert main(args) == 0
+        assert (root / "calls").read_bytes() == b"checked\n"
+        runner.chmod(0o644)
+        if os.name == "nt":
+            assert main(args) == 0
+            assert (root / "calls").read_bytes() == b"checked\n"
+        else:
+            assert not os.access(runner, os.X_OK)
+            assert main(args) == 1
+            assert (root / "calls").read_bytes() == b"checked\nchecked\n"
+            assert not (root / "target/rrt-release-tests/ordinary.json").exists()
 
     def test_cargo_package_retains_only_the_common_dry_run_bytes(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -5,6 +5,7 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import sys
 import sysconfig
 import tempfile
@@ -20,6 +21,7 @@ import pytest
 from research_repo_tools import cli, config, security, semgrep_scan, semgrep_tool
 from research_repo_tools.process import run_command_bytes
 from tests.doubles import Recorder, attribute, returns, temporary_mapping
+from tests.fixtures import FIXTURES
 
 
 class TestNativeSemgrepConsumer:
@@ -124,8 +126,9 @@ class TestNativeSemgrepConsumer:
         handler = partial(SimpleHTTPRequestHandler, directory=str(self.root / "registry"))
         self.write("rrt.toml", '[semgrep]\nconfig="policy/consumer.yaml"\n')
         rules = self.write("policy/consumer.yaml", json.dumps({"rules": [rule]}))
-        marker = self.root / "shadow-imported"
-        self.write("shadow/semgrep/__init__.py", f"from pathlib import Path\nPath({str(marker)!r}).touch()\nraise RuntimeError('scanner import redirected')\n")
+        shadow = self.root / "shadow/semgrep/__init__.py"
+        shadow.parent.mkdir(parents=True)
+        shutil.copyfile(FIXTURES / "must_not_run.py", shadow)
         monkeypatch.setenv("PYTHONPATH", str(self.root / "shadow"))
         args = ["--root", str(self.root), "--config", str(self.root / "rrt.toml"), "semgrep", "validate"]
         with ThreadingHTTPServer(("127.0.0.1", 0), handler) as registry:
@@ -152,7 +155,7 @@ class TestNativeSemgrepConsumer:
             finally:
                 registry.shutdown()
                 server.join()
-        assert not marker.exists()
+        assert not shadow.with_suffix(".executed").exists()
         assert os.environ["PYTHONPATH"] == str(self.root / "shadow")
 
     def settings(self, rules):

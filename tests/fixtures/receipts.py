@@ -3,7 +3,6 @@
 import base64
 import copy
 import hashlib
-import io
 import json
 import subprocess
 from pathlib import Path
@@ -11,7 +10,7 @@ from typing import Any
 
 from research_repo_tools.release_assets import ReleaseTarget, serialize_release_target
 from research_repo_tools.release_receipts import TagPushPolicy, TagSource
-from tests.fixtures.archives import zip_asset
+from tests.fixtures.archives import zip_bytes
 
 COMMIT = "a" * 40
 
@@ -111,9 +110,7 @@ class Provider:
     def retain(self, files=None):
         """Rebuild the immutable artifact bytes and their advertised digest from the selected files."""
         files = files if files is not None else {"target.json": serialize_release_target(self.target), "draft-receipt.json": json.dumps(self.receipt).encode()}
-        stream = io.BytesIO()
-        zip_asset(stream, list(files.items()))
-        self.zip = stream.getvalue()
+        self.zip = zip_bytes(files.items())
         self.artifact.update(digest="sha256:" + hashlib.sha256(self.zip).hexdigest(), size_in_bytes=len(self.zip))
 
     def read(self, endpoint):

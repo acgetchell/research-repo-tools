@@ -26,6 +26,7 @@ from packaging.version import Version
 
 from research_repo_tools._dependency_limits import buffered_limits
 from research_repo_tools._dependency_probe import MAX_NATIVE_BYTES, distribution_inventory, inspect_distribution
+from research_repo_tools._python_extras import requested_extras
 from research_repo_tools._venv_config import environment_scripts, environment_site_packages, isolated_configuration, matches_running_python
 from research_repo_tools._wheel_archive import open_wheel
 from research_repo_tools._wheel_tags import bounded_wheel_filename
@@ -244,7 +245,7 @@ def _required_packages(requirements: list[str], metadata: dict[str, Any]) -> set
         if name not in metadata or Version(metadata[name]["Version"]) not in requirement.specifier:
             raise ValueError(f"runtime graph has a missing or incompatible dependency: {requirement}")
         selected.add(name)
-        for extra in {"", *(canonicalize_name(extra) for extra in requirement.extras)}:
+        for extra in {"", *requested_extras(requirement)}:
             if (name, extra) in seen:
                 continue
             seen.add((name, extra))

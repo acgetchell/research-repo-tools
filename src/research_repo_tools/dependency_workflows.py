@@ -18,6 +18,7 @@ from research_repo_tools import toml_source
 from research_repo_tools._dependency_limits import verification_budget
 from research_repo_tools._dependency_observation import retain_guard
 from research_repo_tools._git_checkout import _in_checkout
+from research_repo_tools._python_extras import extra_keys, extras_suffix
 from research_repo_tools.dependency_graphs import (
     CRATES_IO,
     DependencyGraph,
@@ -102,6 +103,7 @@ def _python_arrays(document: dict[str, object]) -> Iterator[tuple[tuple[str, ...
     project = table(document.get("project", {}), "project")
     groups = table(document.get("dependency-groups", {}), "dependency-groups")
     optional = table(project.get("optional-dependencies", {}), "optional dependencies")
+    extra_keys(optional)
     uv = uv_settings(document)
     for path, values in (
         (("project",), {"dependencies": project.get("dependencies", [])}),
@@ -136,9 +138,8 @@ def _pin_python_requirements(text: str, document: dict[str, object], package: st
                 location = ".".join((*path, key))
                 raise ValueError(f"{package}: adoption cannot repin the source or constraint in {location}; reconcile it explicitly before adoption")
             found = True
-            extras = "[" + ",".join(sorted(requirement.extras)) + "]" if requirement.extras else ""
             marker = f"; {requirement.marker}" if requirement.marker else ""
-            replacements[value] = f"{requirement.name}{extras}=={version}{marker}"
+            replacements[value] = f"{requirement.name}{extras_suffix(requirement)}=={version}{marker}"
         if replacements:
             text = toml_source.replace_array_strings(text, _table_name(path), key, replacements)
     return text, found

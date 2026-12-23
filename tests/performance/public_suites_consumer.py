@@ -19,6 +19,7 @@ from research_repo_tools.criterion_suites import SuiteRun, assemble_saved_suites
 from research_repo_tools.evidence import Provenance, deterministic_json
 from research_repo_tools.host_metadata import HostMetadata, serialize_host
 from tests.doubles import raises, returns, substitute
+from tests.fixtures.performance_benchmark import sample_files, write_sample
 
 IDS = ("flat café", "group / size 2")
 REVISION = "a" * 40
@@ -44,20 +45,7 @@ def prepare(root: Path, paths: tuple[str, str] = ("group/a", "group/b"), *, decl
         config += "[storage-paths]\n" + "\n".join(f"{json.dumps(identity)}={json.dumps(path)}" for identity, path in zip(IDS, paths, strict=True)) + "\n"
     (root / "saved.toml").write_text(config, encoding="utf-8", newline="\n")
     for index, (suite, identity, storage) in enumerate(zip(("left", "right"), IDS, paths, strict=True)):
-        values = {
-            "benchmark.json": {"full_id": identity},
-            "estimates.json": {
-                statistic: {"point_estimate": 10, "confidence_interval": {"lower_bound": 8, "upper_bound": 12, "confidence_level": 0.95}}
-                for statistic in ("mean", "median")
-            },
-            "sample.json": {"iters": list(range(1, 4 + index)), "times": [10 * value for value in range(1, 4 + index)]},
-            "tukey.json": [1, 2, 3, 4],
-        }
-        for sample in ("new", "v1.2.3"):
-            directory = root / suite / storage / sample
-            directory.mkdir(parents=True)
-            for name, value in values.items():
-                (directory / name).write_bytes(json.dumps(value, ensure_ascii=False).encode("utf-8") + b"\r\n")
+        write_sample(root / suite / storage, sample_files(identity, list(range(1, 4 + index)), 10, (8, 12)), saved="v1.2.3")
     (root / "host.json").write_bytes(serialize_host(RUN.host))
 
 

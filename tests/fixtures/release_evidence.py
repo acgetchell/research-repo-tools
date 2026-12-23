@@ -4,14 +4,13 @@ import base64
 import contextlib
 import copy
 import hashlib
-import io
 import json
 import os
 import runpy
 import subprocess
 import sys
 import tempfile
-import zipfile
+from io import TextIOWrapper
 from pathlib import Path
 from typing import Any, override
 
@@ -30,11 +29,13 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from tests.doubles import raises, returns, substitute, temporary_mapping
+from tests.fixtures.archives import zip_bytes
 
 if __name__ == "__main__":
     sys.path.pop(0)
 
 COMMIT = "a" * 40
+ARTIFACT_TIME = (2000, 1, 1, 0, 0, 0)
 
 
 VALIDATION = ValidationPolicy(
@@ -166,14 +167,7 @@ class Provider:
 
     def repack(self):
         """Rebuild the ZIP with stable timestamps and update the advertised size and digest."""
-        stream = io.BytesIO()
-        with zipfile.ZipFile(stream, "w") as archive:
-            for name, payload in self.files.items():
-                # These model one immutable artifact across child processes.
-                # ZIP wall-clock timestamps would change its digest between
-                # normal/quiet runs, especially with coverage instrumentation.
-                archive.writestr(zipfile.ZipInfo(name, date_time=(2000, 1, 1, 0, 0, 0)), payload)
-        self.payload = stream.getvalue()
+        self.payload = zip_bytes(self.files.items(), date_time=ARTIFACT_TIME)
         self.artifact.update(digest="sha256:" + hashlib.sha256(self.payload).hexdigest(), size_in_bytes=len(self.payload))
 
     def read(self, endpoint):
@@ -320,10 +314,7 @@ class WorkflowProvider(DraftProvider):
 
     def handoff(self, payload):
         """Retain the handoff bytes and publish their size and digest in the artifact record."""
-        stream = io.BytesIO()
-        with zipfile.ZipFile(stream, "w") as archive:
-            archive.writestr(zipfile.ZipInfo("handoff.json", date_time=(2000, 1, 1, 0, 0, 0)), payload)
-        self.handoff_zip = stream.getvalue()
+        self.handoff_zip = zip_bytes([("handoff.json", payload)], date_time=ARTIFACT_TIME)
         self.handoff_artifact.update(digest="sha256:" + hashlib.sha256(self.handoff_zip).hexdigest(), size_in_bytes=len(self.handoff_zip))
 
     def retain_failed_writer(self, state):
@@ -345,11 +336,7 @@ class WorkflowProvider(DraftProvider):
         if (state / "target.json").exists():
             receipt_paths.append(state / "target.json")
         for identifier, prefix, paths in ((302, "draft-state", list(state.iterdir())), (303, "draft-receipt", receipt_paths)):
-            stream = io.BytesIO()
-            with zipfile.ZipFile(stream, "w") as archive:
-                for path in sorted(paths):
-                    archive.writestr(zipfile.ZipInfo(path.name), path.read_bytes())
-            data = stream.getvalue()
+            data = zip_bytes((path.name, path.read_bytes()) for path in sorted(paths))
             self.writer_artifacts[identifier] = (
                 dict(
                     self.handoff_artifact, id=identifier, name=f"{prefix}-101-1", size_in_bytes=len(data), digest="sha256:" + hashlib.sha256(data).hexdigest()
@@ -587,4 +574,16 @@ class AuthenticatedDraft:
 
 
 if __name__ == "__main__":
-    workflow_fixture(sys.argv[1:])
+    match sys.argv[1:]:
+        case ["present-json"]:
+            from research_repo_tools.release_interfaces import _present_evidence
+
+            assert isinstance(sys.stdout, TextIOWrapper)
+            sys.stdout.reconfigure(encoding="cp1252", errors="strict", newline="\r\n")
+            _present_evidence(sys.stdin.buffer.read(), "json")
+        case ["run", "--locked", "--group", "dev", "research-repo-tools", *args]:
+            sys.exit(interface_fixture(Path.cwd(), args))
+        case ["stage", root, run, release_id, evidence_mode]:
+            sys.exit(stage_failed_writer(Path(root), run, release_id, evidence_mode))
+        case arguments:
+            workflow_fixture(arguments)

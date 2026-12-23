@@ -13,6 +13,7 @@ from research_repo_tools._review_identity import ReviewIdentity
 from research_repo_tools._review_stream import stream_review
 from research_repo_tools.review_protocol import CompletedReview, FailedReview, ProviderResult
 from tests.doubles import Recorder, raises, returns, scripted
+from tests.fixtures import FIXTURES
 
 SHA = "a" * 40
 REAL_PROVIDER = review._provider
@@ -150,15 +151,10 @@ def test_interruption(root: Path, commands: tuple[Recorder, Recorder], capsys: p
 def test_real_child_inherits_streams_and_has_no_default_timeout(
     root: Path, commands: tuple[Recorder, Recorder], monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:
-    script = root / "fake_coderabbit.py"
-    script.write_text(
-        'import sys\nprint(\'{"type":"status","message":"progress"}\', flush=True)\nprint(\'service unavailable\', file=sys.stderr)\nsys.exit(9)\n',
-        newline="\n",
-    )
-
     def child(command: Path, args: list[str], *, cwd: Path, env: Mapping[str, str], output: Callable[[bytes], None], timeout: float | None) -> ProviderResult:
         assert timeout is None
-        return stream_review(Path(sys.executable), [str(script), *args], cwd=cwd, env=env, output=output, timeout=timeout)
+        workload = [str(FIXTURES / "process_command.py"), "streams", '{"type":"status","message":"progress"}', "service unavailable", "9"]
+        return stream_review(Path(sys.executable), workload, cwd=cwd, env=env, output=output, timeout=timeout)
 
     monkeypatch.setattr(review, "stream_review", child)
     assert cli.main(["--root", str(root), "review", "uncommitted"]) == 9
@@ -195,13 +191,12 @@ def test_just_recipe_forwards_arguments_without_shell_expansion(
     source = source_root / ("src/research_repo_tools/templates/justfile" if template else "justfile")
     (tmp_path / "justfile").write_text(source.read_text(), newline="\n")
     uv = tmp_path / "uv"
-    uv.write_text(
-        f"""#!/bin/sh\nexec {shlex.quote(sys.executable)} -c 'import json, sys; print(json.dumps(sys.argv[1:]))' "$@"\n""", encoding="utf-8", newline="\n"
-    )
+    helper = FIXTURES / "consumer_arguments.py"
+    uv.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(helper))} "$@"\n', encoding="utf-8", newline="\n")
     uv.chmod(0o755)
     monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
     result = process.run_safe_command("just", ["--justfile", str(tmp_path / "justfile"), *recipe], cwd=tmp_path)
-    args = json.loads(result.stdout)
+    args = json.loads(result.stdout)["args"]
     prefix = ["run", "--locked", *(["--group", "dev"] if template else []), "research-repo-tools", "review"]
     assert args == [*prefix, *expected]
     assert not (tmp_path / "SHOULD_NOT_EXIST").exists()

@@ -16,6 +16,7 @@ from packaging.specifiers import SpecifierSet
 
 from research_repo_tools import cli, config, process, toolchain, toolchain_config
 from research_repo_tools.toolchain_config import RUSTUP_VERSION, executable
+from tests.fixtures import FIXTURES, VENV_PYTHON, probe_venv
 
 
 @pytest.fixture
@@ -166,10 +167,9 @@ def test_setup_subprocesses_withhold_release_credentials_and_run_preserves_them(
     original_setup = setup_module.run_safe_command
     original_tools = fake.run
     children = []
-    code = "import os, sys; assert 'GITHUB_TOKEN' not in os.environ and 'GH_TOKEN' not in os.environ; assert os.environ['SDKROOT'] == 'synthetic-native-sdk'"
 
     def verify_child(command, args, kwargs):
-        process.run_command(sys.executable, ["-I", "-X", "utf8", "-c", code], cwd=kwargs["cwd"], env=kwargs["env"])
+        process.run_command(sys.executable, ["-I", "-X", "utf8", str(FIXTURES / "consumer_environment.py"), "setup"], cwd=kwargs["cwd"], env=kwargs["env"])
         children.append((command, args))
 
     def tools(command, args, **kwargs):
@@ -519,7 +519,7 @@ def test_python_only_plan_and_missing_rust_prerequisite(consumer):
 
 
 @pytest.mark.parametrize("environment_name", [None, "custom environment", "absolute"])
-def test_run_python_preserves_consumer_dependencies(runtime, tmp_path, monkeypatch, environment_name):
+def test_run_python_preserves_consumer_dependencies(runtime, tmp_path, monkeypatch, environment_name, capfd):
     instance, fake = runtime
     instance.plan = replace(instance.plan, rust=None, cargo=(), python=f"{sys.version_info.major}.{sys.version_info.minor}")
     environment = instance.plan.root / (environment_name or ".venv")
@@ -533,9 +533,8 @@ def test_run_python_preserves_consumer_dependencies(runtime, tmp_path, monkeypat
     managed = tmp_path / "standalone interpreter"
     for directory in (environment, managed):
         venv.EnvBuilder(with_pip=False).create(directory)
-    scripts = "Scripts" if os.name == "nt" else "bin"
-    python = executable(environment / scripts, "python")
-    fake.python = executable(managed / scripts, "python")
+    python = environment / VENV_PYTHON
+    fake.python = managed / VENV_PYTHON
     real_run = process.run_safe_command
 
     def execute(command, args, **kwargs):
@@ -546,12 +545,10 @@ def test_run_python_preserves_consumer_dependencies(runtime, tmp_path, monkeypat
     monkeypatch.setattr(toolchain, "run_safe_command", execute)
     monkeypatch.setenv("PATH", os.pathsep.join([str(python.parent), str(fake.directory)]))
     monkeypatch.setenv("VIRTUAL_ENV", str(environment))
-    site = Path(real_run(str(python), ["-c", 'import sysconfig; print(sysconfig.get_path("purelib"))']).stdout.strip())
-    (site / "consumer_dependency.py").write_text('VALUE = "installed only in the consumer"\n', newline="\n")
-    output = tmp_path / "result.txt"
-    code = 'import sys, consumer_dependency; from pathlib import Path; Path(sys.argv[1]).write_text(consumer_dependency.VALUE, newline="\\n")'
-    assert toolchain.run_command(instance, ["python", "-c", code, str(output)]) == 0
-    assert output.read_text() == "installed only in the consumer"
+    site = Path(probe_venv(environment, "purelib"))
+    shutil.copyfile(FIXTURES / "consumer_environment.py", site / "consumer_dependency.py")
+    assert toolchain.run_command(instance, ["python", "-X", "utf8", "-m", "consumer_dependency", "purelib"]) == 0
+    assert Path(capfd.readouterr().out.strip()).samefile(site)
     assert Path(instance.python_status(instance.uv_status()).path) == python
 
 

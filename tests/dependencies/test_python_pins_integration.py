@@ -2,13 +2,13 @@
 
 import os
 import tomllib
-import zipfile
 from pathlib import Path
 
 import pytest
 
 from research_repo_tools import cli
 from research_repo_tools.process import run_command
+from tests.fixtures.archives import write_metadata_wheel
 
 FIXTURE_PYTHON = "3.15.0"
 
@@ -29,18 +29,9 @@ def compatible_python(tmp_path_factory: pytest.TempPathFactory) -> Path:
         run_command("uv", ["python", "install", "--no-config", "--no-bin", "--no-registry", FIXTURE_PYTHON], cwd=root, env=env, timeout=300)
         result = run_command("uv", find, cwd=root, env=env, timeout=30)
     python = Path(result.stdout.strip())
-    version = run_command(str(python), ["-I", "-X", "utf8", "-c", "import platform; print(platform.python_version())"], cwd=root, env=env, timeout=30)
-    assert version.stdout.strip() == FIXTURE_PYTHON
+    version = run_command(str(python), ["-I", "--version"], cwd=root, env=env, timeout=30)
+    assert version.stdout.strip() == f"Python {FIXTURE_PYTHON}"
     return python
-
-
-def wheel(directory: Path, version: str, requires_python: str) -> None:
-    metadata = f"Metadata-Version: 2.3\nName: fixture-tool\nVersion: {version}\nRequires-Python: {requires_python}\n"
-    info = f"fixture_tool-{version}.dist-info"
-    with zipfile.ZipFile(directory / f"fixture_tool-{version}-py3-none-any.whl", "w") as archive:
-        archive.writestr(f"{info}/METADATA", metadata)
-        archive.writestr(f"{info}/WHEEL", "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
-        archive.writestr(f"{info}/RECORD", "")
 
 
 @pytest.fixture
@@ -55,7 +46,7 @@ def registry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, compatible_python:
     monkeypatch.setenv("UV_OFFLINE", "1")
     monkeypatch.setenv("UV_PYTHON", str(compatible_python))
     monkeypatch.setenv("UV_PYTHON_DOWNLOADS", "never")
-    wheel(directory, "1.0.0", ">=3.15")
+    write_metadata_wheel(directory, "fixture-tool", "1.0.0")
     return directory
 
 
@@ -72,7 +63,7 @@ def consumer(root: Path, requires_python: str = ">=3.15", retained: str = "") ->
 
 @pytest.mark.parametrize("override", ["UV_PROJECT", "UV_WORKING_DIR", "UV_WORKING_DIRECTORY"])
 def test_cli_updates_only_selected_project(registry: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, override: str) -> None:
-    wheel(registry, "2.0.0", ">=3.15")
+    write_metadata_wheel(registry, "fixture-tool", "2.0.0")
     selected = consumer(tmp_path / "selected")
     other = consumer(tmp_path / "other")
     other_lock = other.with_name("uv.lock")
@@ -96,7 +87,7 @@ def test_cli_updates_only_selected_project(registry: Path, tmp_path: Path, monke
     ],
 )
 def test_cli_preserves_full_python_range(registry: Path, tmp_path: Path, requires_python: str, retained: str) -> None:
-    wheel(registry, "2.0.0", ">=3.15.0" if requires_python == ">=3.15.0" else ">=3.15")
+    write_metadata_wheel(registry, "fixture-tool", "2.0.0", requires_python=">=3.15.0" if requires_python == ">=3.15.0" else ">=3.15")
     manifest = consumer(tmp_path / "consumer", requires_python, retained)
 
     assert cli.main(["--root", str(manifest.parent), "deps", "update-python"]) == 0
@@ -107,7 +98,7 @@ def test_cli_preserves_full_python_range(registry: Path, tmp_path: Path, require
 
 
 def test_resolution_uses_consumer_uv_settings(registry: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    wheel(registry, "2.0.0", ">=3.15")
+    write_metadata_wheel(registry, "fixture-tool", "2.0.0")
     manifest = consumer(tmp_path / "consumer")
     manifest.write_text(manifest.read_text() + '[tool.uv]\nno-index=true\nfind-links=["../wheels"]\n', encoding="utf-8", newline="\n")
     monkeypatch.delenv("UV_FIND_LINKS")

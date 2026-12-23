@@ -24,7 +24,8 @@ import yaml
 
 from research_repo_tools import release_validation as release
 from research_repo_tools.just_inspect import dry_run
-from tests.fixtures import configure_fixture_git, fixture_git_text
+from tests.fixtures import FIXTURES, configure_fixture_git, fixture_git_text
+from tests.fixtures.archives import zip_bytes
 
 ROOT = Path(__file__).resolve().parents[2]
 COMMIT = "a" * 40
@@ -70,22 +71,13 @@ def jobs(commit=COMMIT):
 
 def distributions(*, version="0.2.3", package="research-repo-tools"):
     metadata = f"Metadata-Version: 2.3\nName: {package}\nVersion: {version}\n".encode()
-    wheel, sdist = io.BytesIO(), io.BytesIO()
-    with zipfile.ZipFile(wheel, "w") as archive:
-        archive.writestr(zipfile.ZipInfo("research_repo_tools-0.2.3.dist-info/METADATA"), metadata)
+    wheel = zip_bytes([("research_repo_tools-0.2.3.dist-info/METADATA", metadata)])
+    sdist = io.BytesIO()
     with tarfile.open(fileobj=sdist, mode="w:") as archive:
         member = tarfile.TarInfo("research_repo_tools-0.2.3/PKG-INFO")
         member.size = len(metadata)
         archive.addfile(member, io.BytesIO(metadata))
-    return dict(zip(NAMES, (wheel.getvalue(), gzip.compress(sdist.getvalue(), mtime=0)), strict=True))
-
-
-def zipped(contents):
-    result = io.BytesIO()
-    with zipfile.ZipFile(result, "w") as archive:
-        for name, payload in contents.items():
-            archive.writestr(zipfile.ZipInfo(name), payload)
-    return result.getvalue()
+    return dict(zip(NAMES, (wheel, gzip.compress(sdist.getvalue(), mtime=0)), strict=True))
 
 
 def artifact(identifier, name, payload, *, commit=COMMIT):
@@ -103,7 +95,7 @@ def mock_remote(monkeypatch, *, commit=COMMIT):
     """Fake authenticated transport, not selection, extraction or verification policy."""
     run_command = subprocess.run
     contents = distributions()
-    distribution_zip = zipped(contents)
+    distribution_zip = zip_bytes(contents.items())
     producer = artifact(31, "distributions-1", distribution_zip, commit=commit)
     manifest = {
         "schema": release.SCHEMA,
@@ -116,7 +108,7 @@ def mock_remote(monkeypatch, *, commit=COMMIT):
         "files": {name: hashlib.sha256(payload).hexdigest() for name, payload in contents.items()},
     }
     manifest_bytes = release._bytes(manifest)
-    evidence_zip = zipped({release.MANIFEST: manifest_bytes, release.VALIDATION_BUNDLE: b"original signed main bundle"})
+    evidence_zip = zip_bytes([(release.MANIFEST, manifest_bytes), (release.VALIDATION_BUNDLE, b"original signed main bundle")])
     evidence = artifact(32, "validated-evidence-1", evidence_zip, commit=commit)
     state: dict[str, Any] = {
         "run": run(commit),
@@ -1484,7 +1476,7 @@ def test_artifact_identity_integrity_and_inventory_fail_closed(remote, tmp_path,
         original.pop("digest")
     elif defect == "wrong-digest":
         # Same valid members and length. Only a digest check can distinguish this ZIP.
-        reordered = zipped(dict(reversed(remote["contents"].items())))
+        reordered = zip_bytes(reversed(remote["contents"].items()))
         assert len(reordered) == original["size_in_bytes"] and reordered != remote["zip"][31]
         remote["zip"][31] = reordered
     elif defect == "wrong-size":
@@ -1506,7 +1498,7 @@ def test_artifact_identity_integrity_and_inventory_fail_closed(remote, tmp_path,
         manifest = json.loads(remote["manifest"])
         manifest["artifact"] = release._artifact(original, run(), "distributions-1")
         remote["manifest"] = release._bytes(manifest)
-        proof = zipped({release.MANIFEST: remote["manifest"], release.VALIDATION_BUNDLE: b"original signed main bundle"})
+        proof = zip_bytes([(release.MANIFEST, remote["manifest"]), (release.VALIDATION_BUNDLE, b"original signed main bundle")])
         remote["zip"][32] = proof
         remote["artifacts"][1].update(digest=f"sha256:{hashlib.sha256(proof).hexdigest()}", size_in_bytes=len(proof))
     with pytest.raises(ValueError, match=diagnostic):
@@ -1595,7 +1587,7 @@ def test_both_distribution_metadata_contracts(tmp_path, version, package):
 
 
 def test_standard_library_entry_point_loads_without_installed_package(tmp_path):
-    (tmp_path / "sitecustomize.py").write_bytes(b'print("UNTRUSTED-SITE-STARTUP")\n')
+    shutil.copyfile(FIXTURES / "must_not_run.py", tmp_path / "sitecustomize.py")
     (tmp_path / ".python-version").write_bytes((ROOT / ".python-version").read_bytes())
     (tmp_path / "pyproject.toml").write_bytes(
         b'[project]\nname="must-not-install"\nversion="0.0.0"\ndependencies=["rrt-deliberately-unresolvable-fixture==0.0.0"]\n'
@@ -1627,14 +1619,7 @@ def test_standard_library_entry_point_loads_without_installed_package(tmp_path):
     env = {key: value for key, value in os.environ.items() if not key.startswith(("UV_", "PYTHON")) and key not in {"VIRTUAL_ENV", "CONDA_PREFIX"}}
     env.update(UV_NO_CACHE="1", UV_OFFLINE="1", PYTHONPATH=str(tmp_path))
     probe = subprocess.run(
-        [
-            *prefix,
-            "-c",
-            "import importlib.util, json, sys; print(json.dumps({"
-            "'version': f'{sys.version_info.major}.{sys.version_info.minor}', "
-            "'isolated': sys.flags.isolated, 'no_site': sys.flags.no_site, "
-            "'package': importlib.util.find_spec('research_repo_tools') is not None}))",
-        ],
+        [*prefix, str(FIXTURES / "consumer_environment.py"), "interpreter"],
         cwd=tmp_path,
         env=env,
         check=True,
@@ -1642,12 +1627,10 @@ def test_standard_library_entry_point_loads_without_installed_package(tmp_path):
         encoding="utf-8",
         timeout=30,
     )
-    assert json.loads(probe.stdout) == {
-        "version": (ROOT / ".python-version").read_text(encoding="utf-8").strip(),
-        "isolated": 1,
-        "no_site": 1,
-        "package": False,
-    }
+    interpreter = json.loads(probe.stdout)
+    assert ".".join(map(str, interpreter["version"][:2])) == (ROOT / ".python-version").read_text(encoding="utf-8").strip()
+    assert interpreter["isolated"] == interpreter["no_site"] == 1
+    assert interpreter["package"] is False
     result = subprocess.run(
         [*prefix, str(ROOT / "scripts/release_assets.py"), "--help"],
         cwd=tmp_path,

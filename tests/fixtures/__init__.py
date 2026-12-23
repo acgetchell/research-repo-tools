@@ -16,6 +16,20 @@ from types import ModuleType
 from tests.doubles import attribute, returns
 from tests.fixture_environment import GIT_FIXTURE_CONFIG, fixture_git_arguments, git_environment
 
+FIXTURES = Path(__file__).resolve().parent
+VENV_PYTHON = "Scripts/python.exe" if os.name == "nt" else "bin/python"
+
+
+def probe_venv(environment: Path, *args: str, cwd: Path | None = None, timeout: int = 30) -> str:
+    """Read the selected environment without importing packages into the pytest worker."""
+    return subprocess.check_output(
+        [environment / VENV_PYTHON, "-I", "-B", "-X", "utf8", FIXTURES / "consumer_environment.py", *args],
+        cwd=cwd,
+        stderr=subprocess.PIPE,
+        encoding="utf-8",
+        timeout=timeout,
+    ).strip()
+
 
 def fixture_git(root: Path, *args: str, input: bytes | None = None, env: Mapping[str, str] | None = None) -> bytes:
     """Run Git with isolated defaults or an explicit fixture environment. Preserve stdout bytes."""

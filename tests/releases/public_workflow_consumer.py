@@ -6,6 +6,7 @@ import io
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -14,6 +15,10 @@ from collections import Counter
 from datetime import UTC, datetime, timedelta
 from email.message import Message
 from pathlib import Path
+
+if __name__ == "__main__":
+    # The isolated uv controller needs the test providers after its own site-packages.
+    sys.path.extend(json.loads(os.environ["RRT_TEST_CONTROLLER_PATHS"]))
 
 import pytest
 import tomli_w
@@ -26,11 +31,11 @@ from research_repo_tools.release_receipts import TagPushPolicy
 from research_repo_tools.release_validation import ValidationPolicy
 from tests.doubles import Recorder, attribute, expected_call, raises, returns, substitute, temporary_mapping
 from tests.fixture_environment import cargo_environment, git_environment, uv_environment
-from tests.fixtures import commit_fixture_tree, configure_fixture_git, fixture_git_text
+from tests.fixtures import FIXTURES, VENV_PYTHON, commit_fixture_tree, configure_fixture_git, fixture_git_text, probe_venv
+from tests.fixtures.archives import WheelResponse, fixture_wheel
 from tests.fixtures.receipts import Provider as ReceiptProvider
 from tests.fixtures.release_evidence import Provider as EvidenceProvider
 from tests.fixtures.release_evidence import interface_policy
-from tests.fixtures.wheels import WheelResponse, fixture_wheel
 from tests.performance.public_release_target_consumer import REPOSITORY, TAG, BatchGitHubFixture
 
 VERSION = TAG[1:]
@@ -40,15 +45,6 @@ CRATE = f"sample-{VERSION}.crate"
 TOOL = "workflow-tool"
 TOOL_WHEEL = f"workflow_tool-{VERSION}-py3-none-any.whl"
 TOOL_SDIST = f"workflow_tool-{VERSION}.tar.gz"
-
-# The offline fixture has no registry build dependencies. Its in-tree PEP 517
-# backend delegates actual wheel and sdist packaging to the runner's uv.
-BACKEND = b"""import subprocess
-def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
-    return subprocess.check_output(["uv", "build-backend", "build-wheel", wheel_directory], text=True).strip()
-def build_sdist(sdist_directory, config_settings=None):
-    return subprocess.check_output(["uv", "build-backend", "build-sdist", sdist_directory], text=True).strip()
-"""
 
 
 def command(root, *arguments):
@@ -138,8 +134,6 @@ def bootstrap_verifier(root, work, tool_files):
     )
     environment = work / "release-tools"
     command(root, "uv", "venv", "--no-python-downloads", "--python", sys.executable, str(environment))
-    windows = os.name == "nt"
-    python = environment / ("Scripts/python.exe" if windows else "bin/python")
     command(
         root,
         "uv",
@@ -155,11 +149,11 @@ def bootstrap_verifier(root, work, tool_files):
         "--only-binary",
         ":all:",
         "--python",
-        str(python),
+        str(environment / VENV_PYTHON),
         "-r",
         str(requirements),
     )
-    return Path(command(root, str(python), "-I", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"))
+    return Path(probe_venv(environment, "purelib", cwd=root, timeout=120))
 
 
 def project(work, *, cargo, tool_files, crate_path="", oversized_dispatch=False, github_only=False):
@@ -190,19 +184,15 @@ def project(work, *, cargo, tool_files, crate_path="", oversized_dispatch=False,
     if cargo:
         cargo_dependency_policy(root, pyproject, tool_files, crate_path)
         (package_root / "Cargo.toml").write_bytes(b'[package]\nname="sample"\nversion="1.2.3"\nedition="2021"\n')
-        (src / "lib.rs").write_bytes(b"pub fn value() -> u32 { 7 }\n")
+        (src / "lib.rs").write_bytes(b"// released crate\n")
         (root / "rust-toolchain.toml").write_bytes((Path(__file__).resolve().parents[2] / "rust-toolchain.toml").read_bytes())
         command(package_root, "cargo", "generate-lockfile", "--offline")
     else:
         (root / ".gitignore").write_bytes(b"__pycache__/\n")
-        pyproject.update(
-            {
-                "project": {"name": "sample", "version": VERSION, "requires-python": ">=3.15"},
-                "build-system": {"requires": [], "build-backend": "backend", "backend-path": ["."]},
-            }
-        )
+        shutil.copyfile(FIXTURES / "dependency_build_backend.py", root / "backend.py")
+        pyproject["project"] = {"name": "sample", "version": VERSION, "requires-python": ">=3.15"}
+        pyproject["build-system"] = {"requires": [], "build-backend": "backend:UvBuild", "backend-path": ["."]}
         pyproject["tool"]["uv"] = {"build-backend": {"source-include": ["backend.py"]}}
-        (root / "backend.py").write_bytes(BACKEND)
         (src / "sample").mkdir()
         (src / "sample/__init__.py").write_bytes(b'"""Public consumer fixture."""\n')
     (root / "pyproject.toml").write_bytes(tomli_w.dumps(pyproject).encode())
@@ -578,17 +568,20 @@ class MaintainerWorkflowCase:
             assert len(timed_out.calls) == 3
         assert freshness["env"]["UPLOAD_DEADLINE_US"] == "${{ needs.verify.outputs.upload-deadline-us }}"
         assert freshness["shell"] == "python3 -I -S {0}"
-        for value, now, expected in ((str(deadline), deadline, 0), (str(deadline), deadline + 1, 1), ("", deadline, 1), ("1e99", deadline, 1)):
-            with subtests.test(value=value, now=now):
-                result = subprocess.run(
-                    [sys.executable, "-I", "-S", "-c", f"import time\ntime.time_ns = lambda: {now * 1000}\n{freshness['run']}"],
-                    env={**os.environ, "UPLOAD_DEADLINE_US": value},
-                    capture_output=True,
-                    timeout=30,
-                )
-                assert result.returncode == expected, result.stderr
-                if expected:
-                    assert b"evidence is missing or expired" in result.stderr
+        with tempfile.TemporaryDirectory() as directory:
+            step = Path(directory) / "freshness.py"
+            step.write_bytes(freshness["run"].encode("utf-8"))
+            for value, now, expected in ((str(deadline), deadline, 0), (str(deadline), deadline + 1, 1), ("", deadline, 1), ("1e99", deadline, 1)):
+                with subtests.test(value=value, now=now):
+                    result = subprocess.run(
+                        [sys.executable, "-I", "-S", str(FIXTURES / "standalone_verifier.py"), "freshness", str(step), str(now * 1000)],
+                        env={**os.environ, "UPLOAD_DEADLINE_US": value},
+                        capture_output=True,
+                        timeout=30,
+                    )
+                    assert result.returncode == expected, result.stderr
+                    if expected:
+                        assert b"evidence is missing or expired" in result.stderr
 
     def exercise(self, resources, subtests, work, *, cargo, crate_path="", oversized_dispatch=False, publisher_only_retry=False, github_only=False):
         resources.enter_context(temporary_mapping(os.environ, workflow_environment(work), clear=True))
@@ -694,11 +687,11 @@ class MaintainerWorkflowCase:
             if arguments[0] in {"stage", "inspect", "benchmarks", "preflight"}:
                 # Capture exactly what Just hands the isolated controller, then run
                 # that installed command against the fixture's GitHub transport.
-                launcher = shlex.join([Path(sys.executable).as_posix(), "-I", "-c", "import json,sys; print(json.dumps(sys.argv[1:]))"])
+                launcher = shlex.join([Path(sys.executable).as_posix(), "-I", (FIXTURES / "consumer_arguments.py").as_posix()])
                 invocation = command(
                     root, "just", "--set", "release_controller", launcher, f"release-{arguments[0]}", *[arg for arg in arguments[1:] if arg != "--approve"]
                 )
-                actual = json.loads(invocation)
+                actual = json.loads(invocation)["args"]
                 if cargo and not crate_path:
                     assert actual[:6] == ["toolchain", "run", "--tool", "cargo", "--", "research-repo-tools"]
                     actual = actual[6:]
@@ -1107,39 +1100,29 @@ class MaintainerWorkflowCase:
             assert fixture_git_text(root, "status", "--porcelain") == ""
 
 
-class TestMaintainerWorkflow(MaintainerWorkflowCase):
-    def test_github_only_publication_reconciles_the_original_python_and_cargo_release(self, resources, subtests):
-        for cargo in (False, True):
-            with subtests.test(cargo=cargo), tempfile.TemporaryDirectory() as work:
-                self.exercise(resources, subtests, Path(work).resolve(), cargo=cargo, github_only=True)
-
+class TestReleaseLauncher:
     def test_exact_uv_launcher_forwards_arguments_and_exit_status_without_upgrading_the_shell(self):
         from research_repo_tools.changelog import template
 
         with tempfile.TemporaryDirectory(prefix="release launcher ") as temporary:
             root = Path(temporary).resolve()
-            probe = (
-                "import json, sys\nfrom pathlib import Path\ndef main():\n"
-                "    Path('received.json').write_bytes(json.dumps(sys.argv[1:]).encode())\n    return 37\n"
-            )
+            uv_module = (FIXTURES / "consumer_arguments.py").read_bytes()
             (root / "uv-0.0.1-py3-none-any.whl").write_bytes(
-                fixture_wheel("uv", "0.0.1", "py3-none-any", module=probe.encode(), entry_points="[console_scripts]\nuv = uv:main\n")
+                fixture_wheel("uv", "0.0.1", "py3-none-any", module=uv_module, entry_points="[console_scripts]\nuv = uv:uv_main\n")
             )
             selected = root / "selected release.just"
-            # Observe the recipe's native argv without introducing another shell's argument parser.
-            receiver = (
-                f'\n[script({json.dumps(sys.executable, ensure_ascii=False)}, "-I")]\nprobe +args:\n'
-                '    import subprocess, sys\n    sys.exit(subprocess.run(["uv", *sys.argv[1:]]).returncode)\n'
-            )
-            selected.write_bytes((template("justfile") + receiver).encode())
+            # Just passes the generated script path before the recipe arguments.
+            selected.write_bytes(template("justfile").encode() + b'\n[script("uv")]\nprobe +args:\n    # Record the native arguments\n')
             manifest = root / "pyproject.toml"
             arguments = ["two words", 'literal"quote', "single'quote", ""]
             # Supply the existing interpreter on PATH with an empty managed installation directory and no downloads.
             system_bin = Path(getattr(sys, "_base_executable", sys.executable)).resolve().parent
             managed = root / "managed installations"
             managed.mkdir()
+            marker = root / "launched"
             env = {
                 **uv_environment(root / "cache"),
+                "RRT_VERIFIER_MARKER": str(marker),
                 "PATH": os.pathsep.join((str(system_bin), os.environ["PATH"])),
                 "UV_PYTHON_DOWNLOADS": "never",
                 "UV_PYTHON_INSTALL_DIR": str(managed),
@@ -1159,15 +1142,23 @@ class TestMaintainerWorkflow(MaintainerWorkflowCase):
                 )
                 assert result.returncode == expected, result.stderr
                 if expected == 37:
-                    assert json.loads((root / "received.json").read_bytes()) == arguments
-                    (root / "received.json").unlink()
+                    _, *received = json.loads(result.stdout)["args"]
+                    assert received == arguments
+                    marker.unlink()
                     check = subprocess.run(["just", "--justfile", str(selected), "release-check", TAG], cwd=root, env=env, capture_output=True, timeout=60)
                     assert check.returncode == 37, check.stderr
-                    assert json.loads((root / "received.json").read_bytes())[-3:] == ["release", "check", TAG]
-                    (root / "received.json").unlink()
+                    assert json.loads(check.stdout)["args"][-3:] == ["release", "check", TAG]
+                    marker.unlink()
                 else:
                     assert b"release-run requires" in result.stderr
-                    assert not (root / "received.json").exists()
+                    assert not marker.exists()
+
+
+class TestMaintainerWorkflow(MaintainerWorkflowCase):
+    def test_github_only_publication_reconciles_the_original_python_and_cargo_release(self, resources, subtests):
+        for cargo in (False, True):
+            with subtests.test(cargo=cargo), tempfile.TemporaryDirectory() as work:
+                self.exercise(resources, subtests, Path(work).resolve(), cargo=cargo, github_only=True)
 
     def test_staging_controller_resumes_the_original_journal_across_processes(self, subtests):
         from research_repo_tools.changelog import template
@@ -1190,14 +1181,10 @@ class TestMaintainerWorkflow(MaintainerWorkflowCase):
                 )
                 command(launcher, "uv", "lock", "--offline", "--python", sys.executable)
                 # Keep the template's uv and Python invocation. Supply the provider fixtures at its module entry point.
-                paths = [str(Path(__file__).resolve().parents[2]), str(Path(cli.__file__).parents[1]), str(Path(tomli_w.__file__).parents[1])]
-                (launcher / "stage.py").write_bytes(
-                    (
-                        f"import sys\nsys.path.extend({paths!r})\n"
-                        "from tests.releases.public_workflow_consumer import stage_in_controller\n"
-                        "sys.exit(stage_in_controller(sys.argv[1:]))\n"
-                    ).encode()
+                os.environ["RRT_TEST_CONTROLLER_PATHS"] = json.dumps(
+                    [str(Path(__file__).resolve().parents[2]), str(Path(cli.__file__).parents[1]), str(Path(tomli_w.__file__).parents[1])]
                 )
+                (launcher / "stage.py").write_bytes(Path(__file__).read_bytes())
                 justfile = template("justfile").replace("python -I -m research_repo_tools", "python -I -X utf8 stage.py")
                 selected = launcher / "stage release.just"
                 selected.write_bytes(justfile.encode())
@@ -1249,3 +1236,7 @@ class TestMaintainerWorkflow(MaintainerWorkflowCase):
                 assert transfer["dependencies_sha256"] == json.loads(partial)["dependencies_sha256"]
                 assert transfer["assets"][CRATE] == recorded[CRATE]
                 assert [a["name"] for a in json.loads((work / "remote.json").read_bytes())] == [CRATE, "acceptance.json"]
+
+
+if __name__ == "__main__":
+    sys.exit(stage_in_controller(sys.argv[1:]))
