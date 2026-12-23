@@ -23,7 +23,16 @@ FIELDS = {
     "papers": {"documents"},
     "text": {"line-limit", "include", "exclude"},
     "notebooks": {"advice", "group", "cwd", "id-pattern", "lab", "output-dir", "timeout", "outputs", "prohibit-installs", "reset"},
-    "toolchain": {"binaries", "cargo", "inherit-python", "inherit-python-tools", "inherit-rust", "inherit-rust-msrv", "rust-msrv-projects"},
+    "toolchain": {
+        "binaries",
+        "cargo",
+        "inherit-python",
+        "inherit-python-tools",
+        "inherit-rust",
+        "inherit-rust-msrv",
+        "rust-msrv-projects",
+        "supplier-workflows",
+    },
     "deps": {"pyproject", "python-projects", "justfile", "tools", "tool-owners", "uv"},
     "sarif": {"category-prefix", "drivers"},
     "semgrep": {
@@ -184,6 +193,37 @@ class NotebookSettings:
 
 
 @dataclass(frozen=True, slots=True)
+class SupplierWorkflow:
+    """A single checkout-free uvx job or a call to a named RRT reusable workflow."""
+
+    path: str
+    job: str
+    reusable: str | None = None
+
+    def __post_init__(self) -> None:
+        from research_repo_tools.release_policy import relative_path
+
+        relative_path(self.path)
+        if not re.fullmatch(r"\.github/workflows/[^/]+\.ya?ml", self.path) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", _string(self.job, "job")):
+            raise ValueError("supplier-workflows requires an exact .github/workflows file and job ID")
+        if self.reusable is not None and not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*\.ya?ml", _string(self.reusable, "reusable")):
+            raise ValueError("supplier-workflows.reusable requires an RRT workflow filename")
+
+
+def _supplier_workflows(value: object) -> tuple[SupplierWorkflow, ...]:
+    result = []
+    for entry in typed_entries(value, dict, "toolchain.supplier-workflows"):
+        if set(entry) == {"path", "job", "runner"} and entry["runner"] == "uvx":
+            reusable = None
+        elif set(entry) == {"path", "job", "reusable"}:
+            reusable = _string(entry["reusable"], "supplier-workflows.reusable")
+        else:
+            raise ValueError('supplier-workflows requires path, job and either runner = "uvx" or reusable')
+        result.append(SupplierWorkflow(_string(entry["path"], "supplier-workflows.path"), _string(entry["job"], "supplier-workflows.job"), reusable))
+    return tuple(result)
+
+
+@dataclass(frozen=True, slots=True)
 class ToolchainSettings:
     """Managed tool declarations and the Python settings inherited from the shared package."""
 
@@ -194,8 +234,16 @@ class ToolchainSettings:
     inherit_rust: bool = False
     inherit_rust_msrv: bool = False
     rust_msrv_projects: tuple[str, ...] = ()
+    supplier_workflows: tuple[SupplierWorkflow, ...] = ()
 
     def __post_init__(self) -> None:
+        from research_repo_tools.files import require_distinct_paths
+
+        workflows = typed_entries(self.supplier_workflows, SupplierWorkflow, "toolchain.supplier-workflows")
+        require_distinct_paths(tuple(dict.fromkeys(item.path for item in workflows)), "supplier-workflows")
+        if len({(item.path, item.job.casefold()) for item in workflows}) != len(workflows):
+            raise ValueError("duplicate or conflicting supplier-workflows job")
+        object.__setattr__(self, "supplier_workflows", workflows)
         _boolean(self.inherit_rust, "toolchain.inherit-rust")
         _boolean(self.inherit_rust_msrv, "toolchain.inherit-rust-msrv")
         if self.inherit_rust_msrv and not self.inherit_rust:
@@ -261,11 +309,8 @@ class SemgrepSettings:
 
     def __post_init__(self) -> None:
         for name in ("batch_size", "jobs", "target_timeout", "timeout"):
-            value = getattr(self, name)
-            if type(value) is not int or value <= 0:
-                raise ValueError(f"semgrep.{name.replace('_', '-')} must be a positive integer")
-        if type(self.inline_suppressions) is not bool:
-            raise ValueError("semgrep.inline-suppressions must be a boolean")
+            positive_integer(getattr(self, name), f"semgrep.{name.replace('_', '-')}")
+        _boolean(self.inline_suppressions, "semgrep.inline-suppressions")
         if self.report_layout not in ("aggregate", "numbered"):
             raise ValueError("semgrep.report-layout must be aggregate or numbered")
         if self.failure_reports not in ("clear", "retain"):
@@ -558,14 +603,13 @@ def parse(value: object, *, root: Path) -> Config:
     root = root.resolve()
     text = _section(data, "text")
     toolchain = _section(data, "toolchain")
-    if type(toolchain.get("inherit-python", False)) is not bool:
-        raise ValueError("toolchain.inherit-python must be a boolean")
-    if type(toolchain.get("inherit-python-tools", False)) is not bool:
-        raise ValueError("toolchain.inherit-python-tools must be a boolean")
+    inherit_python = _boolean(toolchain.get("inherit-python", False), "toolchain.inherit-python")
+    inherit_python_tools = _boolean(toolchain.get("inherit-python-tools", False), "toolchain.inherit-python-tools")
     deps = _section(data, "deps")
     mapped = _strings(deps.get("tools", {}), "deps.tools")
-    managed = _strings(toolchain.get("cargo", {}), "toolchain.cargo") | _strings(toolchain.get("binaries", {}), "toolchain.binaries")
-    if overlap := set(mapped.values()) & managed.keys():
+    cargo = _strings(toolchain.get("cargo", {}), "toolchain.cargo")
+    binaries = _strings(toolchain.get("binaries", {}), "toolchain.binaries")
+    if overlap := set(mapped.values()) & (cargo.keys() | binaries.keys()):
         raise ValueError(f"tool ownership is ambiguous between user pins and managed declarations: {', '.join(sorted(overlap))}")
     semgrep = _section(data, "semgrep")
     sarif = _section(data, "sarif")
@@ -576,19 +620,11 @@ def parse(value: object, *, root: Path) -> Config:
     persona = zizmor.get("persona")
     if "persona" in zizmor and persona not in ("regular", "pedantic", "auditor"):
         raise ValueError("zizmor.persona must be regular, pedantic, or auditor")
-    zizmor_timeout = zizmor.get("timeout", 300)
-    if type(zizmor_timeout) is not int or zizmor_timeout <= 0:
-        raise ValueError("zizmor.timeout must be a positive integer")
-    notebook_timeout = notebooks.get("timeout", 600)
-    if type(notebook_timeout) is not int or notebook_timeout <= 0:
-        raise ValueError("notebooks.timeout must be a positive integer")
+    zizmor_timeout = positive_integer(zizmor.get("timeout", 300), "zizmor.timeout")
+    notebook_timeout = positive_integer(notebooks.get("timeout", 600), "notebooks.timeout")
     notebook_outputs = notebook_output_policy(notebooks.get("outputs", "clear"))
-    prohibit_installs = notebooks.get("prohibit-installs", False)
-    if type(prohibit_installs) is not bool:
-        raise ValueError("notebooks.prohibit-installs must be a boolean")
-    timeout = semgrep.get("timeout", 300)
-    if type(timeout) is not int or timeout <= 0:
-        raise ValueError("semgrep.timeout must be a positive integer")
+    prohibit_installs = _boolean(notebooks.get("prohibit-installs", False), "notebooks.prohibit-installs")
+    timeout = positive_integer(semgrep.get("timeout", 300), "semgrep.timeout")
     raw_policy = release.get("date-policy", "today")
     if raw_policy == "today":
         date_policy: Literal["today", "declared"] = "today"
@@ -596,9 +632,7 @@ def parse(value: object, *, root: Path) -> Config:
         date_policy = "declared"
     else:
         raise ValueError("release.date-policy must be today or declared")
-    final = release.get("final-changelog", False)
-    if type(final) is not bool:
-        raise ValueError("release.final-changelog must be a boolean")
+    final = _boolean(release.get("final-changelog", False), "release.final-changelog")
     return Config(
         root=root,
         text=TextSettings(
@@ -609,13 +643,14 @@ def parse(value: object, *, root: Path) -> Config:
         papers=_papers(_section(data, "papers")),
         zizmor=ZizmorSettings(cast(Literal["regular", "pedantic", "auditor"] | None, persona), zizmor_timeout),
         toolchain=ToolchainSettings(
-            _strings(toolchain.get("cargo", {}), "toolchain.cargo"),
+            cargo=cargo,
             inherit_rust=_boolean(toolchain.get("inherit-rust", False), "toolchain.inherit-rust"),
             inherit_rust_msrv=_boolean(toolchain.get("inherit-rust-msrv", False), "toolchain.inherit-rust-msrv"),
             rust_msrv_projects=typed_entries(toolchain.get("rust-msrv-projects", []), str, "toolchain.rust-msrv-projects"),
-            inherit_python=toolchain.get("inherit-python", False) is True,
-            binaries=_strings(toolchain.get("binaries", {}), "toolchain.binaries"),
-            inherit_python_tools=toolchain.get("inherit-python-tools", False) is True,
+            supplier_workflows=_supplier_workflows(toolchain.get("supplier-workflows", [])),
+            inherit_python=inherit_python,
+            binaries=binaries,
+            inherit_python_tools=inherit_python_tools,
         ),
         deps=DependencySettings(
             pyproject=_string(deps.get("pyproject", "pyproject.toml"), "deps.pyproject"),

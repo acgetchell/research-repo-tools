@@ -11,6 +11,7 @@ import tempfile
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
+from typing import override
 
 import pytest
 from packaging.version import Version
@@ -416,6 +417,51 @@ class TestReviewConsumer:
                 == 0
             )
             assert not (caller.parent / "resume.json").exists()
+
+    def test_short_binary_writes_preserve_provider_bytes_and_final_json(self) -> None:
+        class ShortWriter(io.BytesIO):
+            @override
+            def write(self, data, /):
+                return super().write(memoryview(data)[:3])
+
+        self.results = [COMPLETE]
+        expected = event({"type": "status", "message": "café progress"}) + event(COMPLETE)
+        with io.TextIOWrapper(ShortWriter(), encoding="ascii", newline="\r\n") as stream, contextlib.redirect_stdout(stream):
+            result = review.start(self.root, base=None)
+            assert isinstance(result, CompletedReview)
+            assert stream.buffer.getvalue() == expected
+            assert review.report(result) == 0
+            stream.flush()
+            summary = stream.buffer.getvalue()[len(expected) :]
+        assert summary.endswith(b"\n")
+        assert json.loads(summary)["status"] == "completed"
+
+    def test_zero_byte_write_reports_output_failure(self) -> None:
+        class StalledWriter(io.BytesIO):
+            @override
+            def write(self, data, /):
+                return 0
+
+        self.results = [COMPLETE]
+        with io.TextIOWrapper(StalledWriter(), encoding="utf-8", newline="\n") as stream, contextlib.redirect_stdout(stream):
+            result = review.start(self.root, base=None)
+        assert isinstance(result, FailedReview)
+        assert "accepted no bytes" in result.reason
+
+    def test_failed_output_separator_cannot_report_a_completed_review(self) -> None:
+        self.results = [COMPLETE]
+        self.final_newline = False
+        chunks = []
+
+        def output(chunk: bytes) -> None:
+            chunks.append(chunk)
+            if chunk == b"\n":
+                raise OSError("separator write failed")
+
+        result = review.start(self.root, base=None, output=output)
+        assert isinstance(result, FailedReview)
+        assert "separator write failed" in result.reason
+        assert chunks.count(b"\n") == 1
 
     def test_text_only_cli_capture_preserves_split_multibyte_provider_records(self) -> None:
         message = '{"type":"status","message":"café"}\n'.encode()

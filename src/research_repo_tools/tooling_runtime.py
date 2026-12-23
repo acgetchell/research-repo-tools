@@ -337,9 +337,10 @@ def main(argv=None):
     parser.add_argument("--extras", default="", help="comma-separated optional package extras, such as python-tools")
     parser.add_argument("--release-intent", action="store_true")
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--dry-run", action="store_true", help="preview toolchain adoption")
     mode.add_argument("--apply", action="store_true", help="apply toolchain adoption")
+    mode.add_argument("--apply-plan", metavar="ID", help="apply the reviewed supplier workflow migration")
     mode.add_argument("--arguments-json", help="nonempty JSON array of tooling command arguments")
+    mode.add_argument("--dry-run", action="store_true", help="preview toolchain adoption")
     parser.add_argument("--metadata-file", type=Path, help="saved exact metadata for legacy offline/local adoption only")
     args = parser.parse_args(argv)
     if args.root == "":
@@ -368,6 +369,8 @@ def main(argv=None):
                 source, tuple(arguments), root=root, release_intent=args.release_intent, extras=tuple(args.extras.split(",")) if args.extras else ()
             )
         arguments = ("toolchain", "adopt", "--dry-run" if args.dry_run else "--apply")
+        if args.apply_plan is not None:
+            arguments = ("toolchain", "adopt", "--apply-plan", args.apply_plan)
         if args.metadata_file is not None:
             if args.extras:
                 raise ValueError("legacy offline adoption does not accept extras")

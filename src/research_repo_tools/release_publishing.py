@@ -11,6 +11,7 @@ from urllib.parse import quote, urlsplit
 
 from packaging.utils import canonicalize_name
 
+from research_repo_tools._parsed_values import positive_integer
 from research_repo_tools.evidence import _load_json
 from research_repo_tools.process import run_git_command, run_safe_command
 from research_repo_tools.registry import RegistryVersion, identity, wait_for_version
@@ -62,8 +63,7 @@ class RequiredCheck:
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name.strip() or any(ord(char) < 32 for char in self.name):
             raise ValueError("required check name must be a nonempty single line")
-        if type(self.app_id) is not int or self.app_id <= 0:
-            raise ValueError("required check app-id must be a positive integer")
+        positive_integer(self.app_id, "required check app-id")
 
 
 def _required_asset_names(values: object, *, version_templates: bool = False) -> tuple[str, ...]:
@@ -205,8 +205,7 @@ class ReviewedRelease:
     def __post_init__(self) -> None:
         _tag(self.tag)
         _sha(self.commit)
-        if type(self.release_id) is not int or self.release_id <= 0:
-            raise ValueError("release ID must be a positive integer")
+        positive_integer(self.release_id, "release ID")
 
 
 def validate_event(event: object, repository: str, commit: str, ref: str) -> ReviewedRelease:

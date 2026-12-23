@@ -9,7 +9,7 @@ import os
 import sys
 import sysconfig
 from importlib import import_module
-from importlib.metadata import PackageNotFoundError, version
+from importlib.metadata import PackageNotFoundError, distribution, version
 from pathlib import Path
 from typing import Literal
 
@@ -20,7 +20,7 @@ def isolated_args(*arguments: str) -> list[str]:
     return ["-I", "-B", "-X", "utf8", *arguments]
 
 
-def command(check: Literal["ipykernel", "kernel", "python-tools", "semgrep", "semgrep-metadata"], *args: str) -> list[str]:
+def command(check: Literal["distribution", "ipykernel", "kernel", "python-tools", "semgrep", "semgrep-metadata"], *args: str) -> list[str]:
     """Isolate imports from the caller's environment and the working directory."""
     return isolated_args(__file__, check, *args)
 
@@ -39,6 +39,9 @@ def _semgrep_metadata() -> None:
 def main(args: list[str]) -> None:
     """Import only the dependencies required by the selected project check."""
     match args:
+        case ["distribution", name]:
+            installed = distribution(name)
+            print(installed.version if installed.origin is None else "non-registry")
         case ["ipykernel"]:
             import_module("ipykernel")
         case ["kernel", directory, name]:

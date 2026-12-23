@@ -36,6 +36,92 @@ rules:
             ...
           ...
 
+  - id: rrt.github-actions.external-action-sha-pinned
+    languages: [yaml]
+    severity: WARNING
+    message: "Pin external Actions and reusable workflows to a full 40-character commit SHA."
+    metadata:
+      category: security
+      rationale: "A branch, tag or abbreviated hash does not identify an immutable commit unambiguously."
+    paths:
+      include:
+        - "/.github/workflows/**/*.yml"
+        - "/.github/workflows/**/*.yaml"
+        - "/.github/actions/**/*.yml"
+        - "/.github/actions/**/*.yaml"
+        - "/**/action.yml"
+        - "/**/action.yaml"
+    patterns:
+      - pattern-either:
+          - pattern: &job_call |
+              jobs:
+                ...
+                $JOB:
+                  ...
+                  uses: $ACTION
+                  ...
+                ...
+          - pattern: &job_step |
+              jobs:
+                ...
+                $JOB:
+                  ...
+                  steps:
+                    - ...
+                    - ...
+                      uses: $ACTION
+                      ...
+                    - ...
+                  ...
+                ...
+          - pattern: &composite_step |
+              runs:
+                ...
+                using: composite
+                ...
+                steps:
+                  - ...
+                  - ...
+                    uses: $ACTION
+                    ...
+                  - ...
+                ...
+      - focus-metavariable: $ACTION
+      - metavariable-regex:
+          metavariable: $ACTION
+          # Match owner/repo[/path] only. Local ./ and $/ references and docker:// have no such owner.
+          regex: >-
+            ^["']?[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+(?:/[^@\r\n]+)?(?:@(?![a-fA-F0-9]{40}["']?$)\S*)?["']?$
+
+  - id: rrt.github-actions.external-action-version-comment
+    languages: [yaml]
+    severity: WARNING
+    message: "Annotate the external SHA with an inline version such as # v1.2.3."
+    metadata:
+      category: maintainability
+      rationale: "A readable release beside a commit helps reviewers check dependency updates."
+    paths:
+      include:
+        - "/.github/workflows/**/*.yml"
+        - "/.github/workflows/**/*.yaml"
+        - "/.github/actions/**/*.yml"
+        - "/.github/actions/**/*.yaml"
+        - "/**/action.yml"
+        - "/**/action.yaml"
+    patterns:
+      - pattern-either:
+          - pattern: *job_call
+          - pattern: *job_step
+          - pattern: *composite_step
+      - focus-metavariable: $ACTION
+      - metavariable-regex:
+          metavariable: $ACTION
+          regex: >-
+            ^["']?[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+(?:/[^@\r\n]+)?@[a-fA-F0-9]{40}["']?$
+      # Comments are outside the YAML scalar. Check its source suffix using workflow_uses.version_comment's grammar.
+      - pattern-regex: >-
+          @[a-fA-F0-9]{40}(?!["']?[ \t]+#[ \t]*v?[0-9]+(?:\.[0-9]+){0,2}(?=[ \t\r\n]|$))
+
   - id: rrt.github-actions.github-script-no-expression-interpolation
     languages:
       - yaml

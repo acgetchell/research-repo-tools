@@ -21,6 +21,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, ClassVar, Literal, assert_never
 
 from research_repo_tools._archive_paths import ArchivePaths
+from research_repo_tools._parsed_values import positive_integer
 from research_repo_tools.evidence import deterministic_json
 from research_repo_tools.registry import pypi_destination
 from research_repo_tools.release_validation import (
@@ -118,8 +119,7 @@ class PythonDistributionPolicy:
             raise ValueError("Python distribution files require explicit {version} filename templates")
         if self.index_url is not None:
             pypi_destination(self.index_url)
-        if type(self.max_age_seconds) is not int or self.max_age_seconds <= 0:
-            raise ValueError("Python evidence max_age_seconds must be a positive integer")
+        positive_integer(self.max_age_seconds, "Python evidence max_age_seconds")
         if type(self.max_distribution_bytes) is not int or not 0 < self.max_distribution_bytes <= 2 * 1024 * 1024 * 1024:
             raise ValueError("Python evidence max_distribution_bytes must be an integer from 1 byte through 2 GiB")
 

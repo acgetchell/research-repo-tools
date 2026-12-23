@@ -28,15 +28,16 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from email.parser import BytesParser
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
-if __package__ not in (None, ""):
+if TYPE_CHECKING or __package__ not in (None, ""):
     from research_repo_tools._archive_paths import ArchivePaths, archive_errors
     from research_repo_tools._console import console_text, write_stdout
     from research_repo_tools._diagnostics import CommandParser, format_exception_diagnostics
     from research_repo_tools._diagnostics import redact_credentials as redact_release_diagnostic
     from research_repo_tools._git_checkout import READ_ONLY_OPTIONS, git_context, require_checkout
+    from research_repo_tools._parsed_values import positive_integer as _integer
     from research_repo_tools.files import _publish, _publish_new_file, replace_many
     from research_repo_tools.release_summary import render_distribution_summary
 else:
@@ -54,6 +55,7 @@ else:
     _checkout_helpers = runpy.run_path(str(Path(__file__).with_name("_git_checkout.py")))
     READ_ONLY_OPTIONS, require_checkout = _checkout_helpers["READ_ONLY_OPTIONS"], _checkout_helpers["require_checkout"]
     git_context = _checkout_helpers["git_context"]
+    _integer = runpy.run_path(str(Path(__file__).with_name("_parsed_values.py")))["positive_integer"]
     _file_helpers = runpy.run_path(str(Path(__file__).with_name("files.py")))
     replace_many, _publish_new_file = _file_helpers["replace_many"], _file_helpers["_publish_new_file"]
     _publish = _file_helpers["_publish"]
@@ -169,12 +171,6 @@ def _same_json(observed: object, expected: object) -> bool:
 
 def _sha(payload: bytes) -> str:
     return hashlib.sha256(payload).hexdigest()
-
-
-def _integer(value: Any, context: str) -> int:
-    if type(value) is not int or value <= 0:
-        raise ValueError(f"{context} must be a positive integer")
-    return value
 
 
 def _commit(value: str) -> str:

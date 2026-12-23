@@ -345,6 +345,13 @@ class TestFormatExceptionDiagnostics:
         assert "rollback target unavailable" in rendered
 
 
+_stdin_cases = pytest.mark.parametrize(
+    "contents",
+    ["", "line\n", "line\r\n", "line\r", "line é\nsecond\r\nlast\r\x00", b"line\r\n", b"byte\xe9\r\n\x00"],
+    ids=["empty", "lf", "crlf", "cr", "mixed-unicode", "bytes-crlf", "raw-bytes"],
+)
+
+
 class TestRunGitCommandWithInput:
     @pytest.mark.parametrize(
         ("payload", "expected"),
@@ -380,11 +387,7 @@ class TestRunGitCommandWithInput:
         assert "stdin" not in kwargs
         assert kwargs["text"] is False
 
-    @pytest.mark.parametrize(
-        "contents",
-        ["", "line\n", "line\r\n", "line\r", "line é\nsecond\r\nlast\r\x00", b"line\r\n", b"byte\xe9\r\n\x00"],
-        ids=["empty", "lf", "crlf", "cr", "mixed-unicode", "bytes-crlf", "raw-bytes"],
-    )
+    @_stdin_cases
     def test_preserves_stdin_bytes_with_windows_text_pipes(self, monkeypatch: pytest.MonkeyPatch, contents: str | bytes) -> None:
         monkeypatch.setattr(subprocess_utils, "resolve_executable", lambda _command, **kwargs: "/tools/git")
 
@@ -405,11 +408,7 @@ class TestRunGitCommandWithInput:
         assert result.stdout == expected.hex() + "\n"
         assert result.stderr == ""
 
-    @pytest.mark.parametrize(
-        "contents",
-        ["", "line\n", "line\r\n", "line\r", "line é\nsecond\r\nlast\r\x00", b"line\r\n", b"byte\xe9\r\n\x00"],
-        ids=["empty", "lf", "crlf", "cr", "mixed-unicode", "bytes-crlf", "raw-bytes"],
-    )
+    @_stdin_cases
     def test_hashes_the_same_bytes_as_a_literal_file(self, tmp_path: Path, contents: str | bytes) -> None:
         if shutil.which("git") is None:
             pytest.skip("git is required to compare stdin with file hashing")

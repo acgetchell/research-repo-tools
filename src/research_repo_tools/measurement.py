@@ -8,6 +8,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from research_repo_tools._parsed_values import positive_integer
 from research_repo_tools.criterion import COMPARISON_SCHEMA, Sample, Statistic, Unit, _statistic, _unit, collect_sample, compare_samples, serialize_comparison
 from research_repo_tools.evidence import Evidence, Provenance, _object, _pairs, _string, _string_pairs, compare_provenance, fingerprint_files
 from research_repo_tools.git_inspect import _resolve_local_commit
@@ -76,8 +77,7 @@ class MeasurementConfig:
             raise ValueError("sample must be a single component")
         _statistic(self.statistic)
         _unit(self.unit)
-        if type(self.timeout) is not int or self.timeout <= 0:
-            raise ValueError("measurement timeout must be a positive integer")
+        positive_integer(self.timeout, "measurement timeout")
         reserved = {
             "release",
             "mode",

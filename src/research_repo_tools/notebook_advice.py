@@ -7,6 +7,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from warnings import catch_warnings
 
+from research_repo_tools._parsed_values import positive_integer
 from research_repo_tools.config import Config
 from research_repo_tools.notebook_lint import RUFF_COMMON, Diagnostic, DiagnosticKind, _run, python_notebooks, require_checkers
 from research_repo_tools.text_lines import _physical_lines, _source_column
@@ -50,8 +51,7 @@ def _timeouts(source: str, number: int) -> tuple[list[Diagnostic], list[Diagnost
 
 def advise(settings: Config, paths: Iterable[Path], *, strict: bool = False, timeout: int = 30) -> int:
     """Report configured readability advice for selected Python notebooks without rewriting them."""
-    if type(timeout) is not int or timeout <= 0:
-        raise ValueError("notebook advice timeout must be a positive integer")
+    positive_integer(timeout, "notebook advice timeout")
     notebooks = python_notebooks(paths)
     policy = settings.notebooks.advice
     if policy.ruff_rules:

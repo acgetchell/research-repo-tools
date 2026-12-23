@@ -14,7 +14,7 @@ from typing import assert_never
 from packaging.version import Version
 
 from research_repo_tools import _review_pending
-from research_repo_tools._console import write_json_stdout
+from research_repo_tools._console import write_json_stdout, write_stdout
 from research_repo_tools._review_identity import ReviewIdentity, capture
 from research_repo_tools._review_stream import stream_review
 from research_repo_tools.evidence import deterministic_json, sha256
@@ -107,8 +107,8 @@ def _provider() -> _Provider:
 
 
 def _stdout(chunk: bytes) -> None:
-    sys.stdout.buffer.write(chunk)
-    sys.stdout.buffer.flush()
+    write_stdout(chunk)
+    sys.stdout.flush()
 
 
 def _environment() -> dict[str, str]:
@@ -127,8 +127,7 @@ def _observe(root: Path, base: str | None, provider: _Provider, env: dict[str, s
 
 
 def _invoke(provider: _Provider, root: Path, args: list[str], output: Callable[[bytes], None], timeout: float | None, env: dict[str, str]) -> ProviderResult:
-    terminated = True
-    output_failed = False
+    needs_separator = False
     if output is _stdout and not hasattr(sys.stdout, "buffer"):
         decoder = codecs.getincrementaldecoder("utf-8")(errors="backslashreplace")
         stream = sys.stdout
@@ -141,26 +140,25 @@ def _invoke(provider: _Provider, root: Path, args: list[str], output: Callable[[
         output = write_text
 
     def forward(chunk: bytes) -> None:
-        nonlocal terminated, output_failed
-        try:
-            output(chunk)
-        except BaseException:
-            output_failed = True
-            raise
-        if chunk:
-            terminated = chunk.endswith(b"\n")
+        nonlocal needs_separator
+        if not chunk:
+            return
+        # Never retry a failed caller-owned output sink.
+        needs_separator = False
+        output(chunk)
+        needs_separator = not chunk.endswith(b"\n")
 
     try:
-        result = stream_review(provider.executable, args, cwd=root, env=env, output=forward, timeout=timeout)
+        try:
+            result = stream_review(provider.executable, args, cwd=root, env=env, output=forward, timeout=timeout)
+        finally:
+            # Keep the wrapper result separate even after an unterminated record.
+            if needs_separator:
+                output(b"\n")
     except KeyboardInterrupt:
         return FailedReview(130, "CodeRabbit review interrupted")
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         return FailedReview(1, f"CodeRabbit review unavailable: {error}")
-    finally:
-        # Separate invocations and the wrapper result even when the provider's
-        # last record lacks LF. Never retry a failed caller-owned output sink.
-        if not terminated and not output_failed:
-            output(b"\n")
     if isinstance(result, CompletedReview) and provider.version < Version("0.7.7"):
         return FailedReview(1, "CodeRabbit before 0.7.7 cannot reliably establish review completeness; upgrade explicitly")
     return result

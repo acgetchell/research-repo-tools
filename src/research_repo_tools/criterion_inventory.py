@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from research_repo_tools._parsed_values import positive_integer
 from research_repo_tools.complete_runs import _integer
 from research_repo_tools.evidence import _load_json, _object, _string, deterministic_json
 from research_repo_tools.measurement import _strings
@@ -114,8 +115,7 @@ class DiscoveryCommand:
         if self.cwd != ".":
             _publication_name(self.cwd)
         object.__setattr__(self, "environment", _environment(self.environment))
-        if type(self.timeout) is not int or self.timeout <= 0:
-            raise ValueError("discovery timeout must be a positive integer")
+        positive_integer(self.timeout, "discovery timeout")
 
 
 @dataclass(frozen=True, slots=True)

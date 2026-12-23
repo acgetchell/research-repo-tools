@@ -116,7 +116,9 @@ class TestActionsConsumer:
         self.workflow.write_bytes(workflow)
         composite = self.root / "composites" / "setup" / "action.yml"
         composite.parent.mkdir(parents=True)
-        original_composite = f"runs:\n  using: composite\n  steps:\n    - uses: {old_setup}\n".encode()
+        # The unprefixed ref is distinct from the exact v10.4.1 candidate.
+        unprefixed = f"{setup}@{OLD} # 10.4.1"
+        original_composite = f"runs:\n  using: composite\n  steps:\n    - uses: {old_setup}\n    - uses: {unprefixed}\n".encode()
         composite.write_bytes(original_composite)
 
         # The real console entry point and gh argument transport run in both artifact installations.
@@ -177,7 +179,7 @@ class TestActionsConsumer:
         run("update", *apply)
         assert selected_bytes() == (
             workflow.replace(f"@{OLD} # v4.39.3".encode(), f"@{codeql_sha} # v4.39.5".encode()),
-            original_composite.replace(old_setup.encode(), new_setup.encode()),
+            original_composite.replace(old_setup.encode(), new_setup.encode()).replace(unprefixed.encode(), new_setup.encode()),
             declaration.replace(b"v4.39.3", b"v4.39.5").replace(OLD.encode(), codeql_sha.encode()),
         )
         assert "Actions pin consistency passed" in run("check")

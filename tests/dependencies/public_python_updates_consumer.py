@@ -526,6 +526,16 @@ class TestPythonUpdates:
                 assert path.read_bytes() == declaration
                 assert not (self.project / "uv.lock").exists()
 
+    def _assert_rust_pin_inherited(self, pin: bytes) -> None:
+        rust = self.project / "rust-toolchain.toml"
+        older = pin.replace(b"1.98.1", b"1.98.0")
+        assert older != pin
+        rust.write_bytes(older)
+        with attribute(python_updates.toolchain.Runtime, "sync", returns(None)):
+            result, errors = self.all_projects()
+        assert result == 0, errors
+        assert rust.read_bytes() == pin
+
     def test_workspace_dev_supplier_with_conflicting_tooling_group(self) -> None:
         pin = self.rust_supplier_wheel()
         original = self.manifest.read_bytes().replace(b'{include-group="tooling"}', b'"research-repo-tools==1.2.3"')
@@ -533,12 +543,7 @@ class TestPythonUpdates:
             original
             + b'conflicts=[[{group="dev"},{group="tooling"}]]\n[tool.uv.workspace]\nmembers=[]\n[tool.research-repo-tools.toolchain]\ninherit-rust=true\n'
         )
-        rust = self.project / "rust-toolchain.toml"
-        rust.write_bytes(pin.replace(b"1.98.1", b"1.98.0"))
-        with attribute(python_updates.toolchain.Runtime, "sync", returns(None)):
-            result, errors = self.all_projects()
-        assert result == 0, errors
-        assert rust.read_bytes() == pin
+        self._assert_rust_pin_inherited(pin)
         assert self.installed_version(self.project, "fixture-tool") == "1.0"
         # Both optional groups supply the channel, but only z-compiler is compatible with dev.
         alternative = (
@@ -548,11 +553,7 @@ class TestPythonUpdates:
         )
         self.manifest.write_bytes(alternative)
         assert tomllib.loads(alternative.decode())["dependency-groups"]["dev"] == ["fixture-tool==1.0"]
-        rust.write_bytes(pin.replace(b"1.98.1", b"1.98.0"))
-        with attribute(python_updates.toolchain.Runtime, "sync", returns(None)):
-            result, errors = self.all_projects()
-        assert result == 0, errors
-        assert rust.read_bytes() == pin
+        self._assert_rust_pin_inherited(pin)
 
     def _aligned_rust_project(self) -> bytes:
         pin = self.rust_supplier_wheel()
@@ -754,12 +755,7 @@ class TestPythonUpdates:
             + b'[tool.uv.workspace]\nmembers=["editable supplier"]\n[tool.uv.sources]\nresearch-repo-tools={workspace=true}\n'
             b"[tool.research-repo-tools.toolchain]\ninherit-rust=true\n"
         )
-        rust = self.project / "rust-toolchain.toml"
-        rust.write_bytes(pin.replace(b"1.98.1", b"1.98.0"))
-        with attribute(python_updates.toolchain.Runtime, "sync", returns(None)):
-            result, errors = self.all_projects()
-        assert result == 0, errors
-        assert rust.read_bytes() == pin
+        self._assert_rust_pin_inherited(pin)
         assert self.installed_version(self.project, "research-repo-tools") == "1.2.3"
 
     def test_member_only_rust_supplier_syncs_with_root_dev_dependencies(self, subtests) -> None:

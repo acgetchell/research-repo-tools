@@ -9,6 +9,7 @@ from io import BytesIO
 from pathlib import Path
 from xml.etree import ElementTree
 
+from research_repo_tools._parsed_values import positive_integer
 from research_repo_tools.files import _paths_alias, _publish_new_file, replace_many
 from research_repo_tools.paper_dates import PaperDate, parse_source_date
 
@@ -24,8 +25,7 @@ class PdfPolicy:
     forbidden_text: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        if type(self.min_pages) is not int or self.min_pages < 1:
-            raise ValueError("PDF minimum page count must be a positive integer")
+        positive_integer(self.min_pages, "PDF minimum page count")
         for name in ("required_text", "forbidden_text"):
             values = getattr(self, name)
             if not isinstance(values, tuple) or any(not isinstance(value, str) or not value for value in values):

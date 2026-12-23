@@ -17,7 +17,14 @@ def write_stdout(output: bytes) -> None:
     # streams receive decoded UTF-8, as they have no byte-transport boundary.
     sys.stdout.flush()
     if hasattr(sys.stdout, "buffer"):
-        sys.stdout.buffer.write(output)
+        # Unbuffered stdout can accept only part of a machine-readable record.
+        stream = sys.stdout.buffer
+        pending = memoryview(output)
+        while pending:
+            written = stream.write(pending)
+            if not written:
+                raise OSError("output stream accepted no bytes")
+            pending = pending[written:]
     else:
         sys.stdout.write(output.decode("utf-8"))
 

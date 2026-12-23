@@ -80,6 +80,19 @@ def test_adoption_verifies_semgrep_with_each_projects_interpreter(consumer, monk
         assert call.kwargs["timeout"] > 300 + 30 + 30  # Probe, metadata and lock check.
 
 
+def test_distribution_probe_distinguishes_editable_metadata_at_the_same_version(tmp_path, monkeypatch, capsys):
+    metadata = tmp_path / "probe_sample-1.2.3.dist-info"
+    metadata.mkdir()
+    (metadata / "METADATA").write_bytes(b"Metadata-Version: 2.1\nName: probe-sample\nVersion: 1.2.3\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    _python_probe.main(["distribution", "probe-sample"])
+    assert capsys.readouterr().out == "1.2.3\n"
+    origin = {"url": tmp_path.as_uri(), "dir_info": {"editable": True}}
+    (metadata / "direct_url.json").write_bytes(json.dumps(origin).encode())
+    _python_probe.main(["distribution", "probe-sample"])
+    assert capsys.readouterr().out == "non-registry\n"
+
+
 def test_semgrep_adoption_preserves_retry_guidance_in_terse_diagnostics(tmp_path, monkeypatch):
     (tmp_path / "pyproject.toml").write_bytes(b'[dependency-groups]\ndev = ["research-repo-tools[semgrep]==0.1.7"]\n')
     message = "Semgrep version probe timed out after 30.0 seconds. Increase RRT_SEMGREP_PROBE_TIMEOUT_SECONDS and retry."

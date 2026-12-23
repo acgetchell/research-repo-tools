@@ -3,7 +3,7 @@
 import base64
 import re
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import cast
 from urllib.parse import quote
@@ -41,7 +41,13 @@ def resolve(action: str, target: str, root: Path) -> tuple[str, str]:
         if not isinstance(released_tag, str) or TAG.fullmatch(released_tag) is None:
             raise ValueError(f"{action}: latest release must have a stable version tag")
         target = released_tag
-    data = _api(f"repos/{repository}/git/ref/tags/{quote(target, safe='')}", root)
+    return resolve_tag(action, target, lambda endpoint: _api(endpoint, root)), target
+
+
+def resolve_tag(action: str, target: str, lookup: Callable[[str], object]) -> str:
+    """Require an exact ref and peel its bounded chain of annotated tags."""
+    repository = "/".join(action.split("/")[:2])
+    data = lookup(f"repos/{repository}/git/ref/tags/{quote(target, safe='')}")
     if not isinstance(data, dict) or data.get("ref") != f"refs/tags/{target}":
         raise ValueError(f"{action}: tag resolution did not return the exact requested tag {target}")
     obj = data.get("object")
@@ -50,11 +56,13 @@ def resolve(action: str, target: str, root: Path) -> tuple[str, str]:
         if not isinstance(obj, dict) or not isinstance(sha := obj.get("sha"), str) or SHA.fullmatch(sha) is None:
             raise ValueError(f"{action}: tag must resolve to a full commit SHA")
         if obj.get("type") == "commit":
-            return cast(str, sha).lower(), cast(str, target)
+            return cast(str, sha).lower()
         if obj.get("type") != "tag" or sha in seen:
             raise ValueError(f"{action}: unsupported or recursive tag object")
         seen.add(sha)
-        data = _api(f"repos/{repository}/git/tags/{sha}", root)
+        data = lookup(f"repos/{repository}/git/tags/{sha}")
+        if isinstance(data, dict) and data.get("sha", sha) != sha:
+            raise ValueError(f"{action}: annotated tag object identity changed")
         obj = data.get("object") if isinstance(data, dict) else None
     raise ValueError(f"{action}: annotated tag depth exceeds limit")
 
@@ -132,6 +140,23 @@ def _resolve_targets(
     return resolved
 
 
+def pin_edits(use: Use, text: str, sha: str, tag: str) -> tuple[dict[tuple[int, int], str], str]:
+    """Edit only a literal external SHA and the adjacent readable version token."""
+    if use.external is None or SHA.fullmatch(use.external.ref) is None:
+        raise ValueError(f"{use.location}: selected references must already use full commit SHAs")
+    ref = use.external.ref
+    start, end = use.start, use.end
+    scalar = text[start:end]
+    if use.shared or "\n" in scalar or "\r" in scalar:
+        raise ValueError(f"{use.location}: updater requires single-line, unaliased uses scalars")
+    if scalar not in {use.node.value, f"'{use.node.value}'", f'"{use.node.value}"'}:
+        raise ValueError(f"{use.location}: updater requires an ordinary scalar without anchors, tags, or escapes")
+    comment = version_comment(use, text)
+    old_comment = str(comment[2])
+    ref_start = start + scalar.rfind("@") + 1
+    return {(ref_start, ref_start + len(ref)): sha, (end + comment.start(2), end + comment.end(2)): tag}, old_comment
+
+
 def _workflow_edits(
     root: Path,
     texts: dict[Path, str],
@@ -163,20 +188,10 @@ def _workflow_edits(
             if action not in resolved:
                 report.append(f"Unchanged {use.location}: retained wrapper supports the declared tool")
                 continue
-            start, end = use.start, use.end
-            scalar = text[start:end]
-            if use.shared or "\n" in scalar or "\r" in scalar:
-                raise ValueError(f"{use.location}: updater requires single-line, unaliased uses scalars")
-            if scalar not in {use.node.value, f"'{use.node.value}'", f'"{use.node.value}"'}:
-                raise ValueError(f"{use.location}: updater requires an ordinary scalar without anchors, tags, or escapes")
-            comment = version_comment(use, text)
-            old_comment = comment[2]
+            updates, old_comment = pin_edits(use, text, sha, tag)
             if exact_candidates and old_comment == tag and ref.lower() != sha:
                 raise ValueError(f"{use.location}: {action} already names {tag} with a different commit {ref}")
-            ref_start = scalar.rfind("@") + 1
-            updated = scalar[:ref_start] + sha + scalar[ref_start + len(ref) :]
-            edits[start, end] = updated
-            edits[end + comment.start(2), end + comment.end(2)] = tag
+            edits.update(updates)
             changed = sha != ref or tag != old_comment
             report.append(f"{'Update' if changed else 'Unchanged'} {use.location}: {action} {ref} (# {old_comment}) -> {sha} (# {tag})")
         candidate = text

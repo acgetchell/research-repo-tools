@@ -9,6 +9,8 @@ from typing import Literal
 
 from packaging.utils import canonicalize_name
 
+from research_repo_tools._parsed_values import positive_integer
+
 
 def dependency_names(value: object) -> tuple[str, ...]:
     """Parse an unambiguous selection of upstream tooling package names."""
@@ -102,8 +104,7 @@ class ReleaseRule:
         relative_path(self.path)
         if not isinstance(self.replacement, (FixedValue, ReleaseSource)):
             raise ValueError("release rule replacement must be FixedValue or ReleaseSource")
-        if type(self.count) is not int or self.count < 1:
-            raise ValueError("release rule count must be a positive integer")
+        positive_integer(self.count, "release rule count")
         if not isinstance(self.pattern, str) or not self.pattern:
             raise ValueError("release rule pattern must be a nonempty string")
         try:

@@ -26,6 +26,7 @@ from research_repo_tools import (
     release_credentials,
     rust_msrv,
     semgrep_tool,
+    supplier_workflows,
     toolchain,
     toolchain_config,
 )
@@ -237,11 +238,12 @@ def plan_python_adoption(settings: config.Config) -> PythonAdoptionPlan:
         # Keep ignored Clippy settings and absent mirrors in the snapshot too.
         msrv = rust_msrv.select(settings, tracked=frozenset(tracked))
         originals.update(msrv.inputs)
-    for name in sorted(set(tracked) | {"uv.lock"}):
+    for name in sorted(set(tracked) | {"uv.lock", *supplier_workflows.paths(settings)}):
         if name not in originals:
             originals[name] = files._read_if_present(root / name)
     newline = b"\r\n" if b"\r\n" in selector_bytes else b"\n"
     replacements = {"pyproject.toml": text.encode("utf-8")}
+    replacements.update(supplier_workflows.changes(settings, originals, replacements["pyproject.toml"]))
     if settings.toolchain.inherit_rust:
         replacements.update(
             toolchain_config.rust_adoption_changes(originals, toolchain_config.shared_rust_channel(), inherit_msrv=msrv is not None, selection=msrv)
@@ -340,6 +342,8 @@ def apply_python_adoption(plan: PythonAdoptionPlan) -> None:
     This does not promise a crash-atomic transaction or concurrent-writer lock.
     """
     root = plan.root
+    updates = {root / name: payload for name, payload in plan.replacements}
+    verified = False
 
     def verify_inventory() -> None:
         if _inventory(root) != plan.inventory:
@@ -350,6 +354,16 @@ def apply_python_adoption(plan: PythonAdoptionPlan) -> None:
             path = root / name
             if not files._regular_or_missing(path) or files._read_if_present(path) != original:
                 raise ValueError(f"{name}: source changed since the adoption plan; prepare a fresh plan")
+
+    def verify_staged() -> None:
+        nonlocal verified
+        verify_sources()
+        verified = True
+
+    def restore_target(path: Path) -> bool:
+        # Cleanup can be interrupted after the last rename. Keep ownership
+        # only of our verified bytes, never a stale input or a later edit.
+        return verified and files._regular_or_missing(path) and files._read_if_present(path) == updates[path]
 
     verify_inventory()
     verify_sources()
@@ -370,13 +384,8 @@ def apply_python_adoption(plan: PythonAdoptionPlan) -> None:
     # Check Git before our own temporary files appear, then check captured
     # bytes and absences after staging, immediately before the first write.
     verify_inventory()
-    updates = {root / name: payload for name, payload in plan.replacements}
-    published = False
-    with files.preserve_files(updates, restore_if=lambda _: published), _rebuild_environment(environment):
-        # replace_many owns rollback until it succeeds. Restoring earlier
-        # backups on a stale plan would undo the very edit we just detected.
-        files.replace_many(updates, verify=verify_sources)
-        published = True
+    with files.preserve_files(updates, restore_if=restore_target), _rebuild_environment(environment):
+        files.replace_many(updates, verify=verify_staged)
         _sync(uv, root, plan.tools.python_request, plan.groups, environment=toolchain.Runtime(plan.tools).environment())
         _check_tools(root, plan.inherit_tools)
         if plan.notebook_group is not None:

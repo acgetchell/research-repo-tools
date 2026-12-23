@@ -51,7 +51,7 @@ checks. Their declaration, lock and installed PEP 610 identities must agree.
 Published-only enforcement applies to configured release boundaries; see the
 [upstream tooling contract](dependency-provenance-api.md).
 
-The packaged `python-bootstrap.py VERSION --dry-run|--apply` is a standalone
+The packaged `python-bootstrap.py VERSION --dry-run|--apply|--apply-plan ID` is a standalone
 standard-library-only entrypoint for an older consumer interpreter. It reads the
 exact target release's PyPI `Requires-Python` and passes it to isolated managed uvx
 startup. `--metadata-file PATH` accepts saved exact-release JSON for offline/local
@@ -79,6 +79,9 @@ than the selected interpreter fail.
 `python_adoption.plan_python_adoption(settings)` prepares an immutable
 `PythonAdoptionPlan` with `changed_paths`, source byte snapshots, candidate
 manifest/selector/lock bytes, selected groups and notebook-kernel intent.
+Declared [supplier workflows](UPDATING_DEPENDENCIES.md#reviewing-supplier-workflow-pins)
+participate in the same snapshot and rollback. Their verification requires
+the exact published release and online provider access.
 With Rust inheritance enabled, the plan also snapshots the Rust toolchain file.
 Opting in to `inherit-rust-msrv` includes the root Cargo manifest and any
 [named secondary Cargo projects](UPDATING_DEPENDENCIES.md#selecting-additional-cargo-minimums)

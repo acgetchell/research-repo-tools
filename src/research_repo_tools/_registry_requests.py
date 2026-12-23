@@ -23,6 +23,7 @@ from urllib.parse import SplitResult, urlsplit
 
 from research_repo_tools._dependency_limits import check_limit, count_download
 from research_repo_tools._http import close_http_error, closing_http_errors
+from research_repo_tools._parsed_values import positive_integer
 from research_repo_tools.dependency_progress import report
 
 _LOCK = threading.Lock()
@@ -515,8 +516,7 @@ def read_registry(
     """
     clock = clock if clock is not None else time.monotonic
     sleep = sleep if sleep is not None else time.sleep
-    if type(limit) is not int or limit < 1:
-        raise ValueError("registry response byte limit must be a positive integer")
+    positive_integer(limit, "registry response byte limit")
 
     def attempt(timeout: float, remaining: Callable[[], float]) -> bytes:
         payload = _request(url, timeout, limit, remaining=remaining) if transport is None else transport(url, timeout, limit)

@@ -10,8 +10,9 @@ and the locked consumer version determine which interfaces can be used.
 ## Just recipes
 
 For routine workflows, merge the [consumer justfile template](../src/research_repo_tools/templates/justfile) into
-the consuming repository's justfile. These thin recipes invoke its locked package
-version. After initialization, use `just` directly.
+the consuming repository's justfile. Most recipes use the locked package version.
+With an explicit version, `shared-python-plan` and `shared-python-update` run
+that release through the standalone bootstrap. After initialization, use `just` directly.
 Run `just help` or bare `just` to list commands and their
 arguments in lexicographic order.
 
@@ -87,8 +88,10 @@ arguments in lexicographic order.
 | `just semgrep-check` | Check fixtures for local and selected shared Semgrep rules |
 | `just semgrep-validate` | Run native validation on local and selected shared Semgrep rules |
 | `just setup` | Install and verify declared tools, then synchronize the Python environment |
-| `just shared-python-plan VERSION` | Preview mandatory Python-minimum and optional tool-profile adoption outside the old environment |
-| `just shared-python-update VERSION` | Apply the migration and recreate the locked environment and notebook kernel |
+| `just shared-python-plan [VERSION]` | Omit the version to preview the [configured supplier update](UPDATING_DEPENDENCIES.md#automatically-adopting-a-published-supplier). Pass a version to preview a standalone Python and tool-profile migration. |
+| `just shared-python-update auto ID` | Apply the reviewed source, manifest, lock and any declared workflow changes for the same `supplier_update` source |
+| `just shared-python-update VERSION [ID]` | Apply the exact-version migration and recreate the locked environment and notebook kernel. Pass the preview ID for workflow edits. |
+| `just shared-python-workflows-check` | Check [declared workflow pins](UPDATING_DEPENDENCIES.md#reviewing-supplier-workflow-pins) against the current published package without writing |
 | `just tag TAG [--acceptance PATH] [--commit SHA] [--force]` | Recheck evidence, create the local annotated tag and verify its target |
 | `just tag-preview TAG [--acceptance PATH] [--commit SHA] [--force]` | Check the reviewed commit and any named candidate path, then preview the annotation |
 | `just tectonic COMMAND...` | Discover or export existing native dependency environments |
@@ -147,7 +150,7 @@ root/configuration options before the group. See
 | Setup | `setup` | Require uv; install user Just and declared tools; sync the locked environment |
 | Tectonic dependencies | `tectonic discover`, `export` | Read-only pkg-config/vcpkg discovery; consumer-owned provisioning |
 | Templates | `templates NAME` | Shared changelog, release guide/OIDC workflow, just, TOML, and rumdl resources |
-| Toolchain | `toolchain adopt`, `check`, `clean`, `export`, `python-check`, `python-tools-check`, `run`, `sync`, `sync-binaries`, `upgrade` | Exact declarations; managed installations and cleanup; verified execution and checked CI export |
+| Toolchain | `toolchain adopt`, `check`, `clean`, `export`, `python-check`, `python-tools-check`, `run`, `supplier-workflows-check`, `sync`, `sync-binaries`, `upgrade` | Exact declarations, managed installations and cleanup, verified execution and checked CI export |
 | Validation | `validation cargo-docs`, `cargo-examples`, `cargo-metadata`, `cargo-package`, `release-tests`, `require`, `run` | Cargo documentation, example discovery, metadata checks, clean dry runs and configured assertions |
 | Workflow security | `zizmor check` | One declared scanner/persona, token discovery, explicit offline or required-online audits |
 

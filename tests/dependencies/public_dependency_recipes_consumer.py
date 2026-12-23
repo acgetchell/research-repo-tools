@@ -15,6 +15,52 @@ from tests.fixtures import FIXTURES
 
 
 class TestDependencyRecipes:
+    def test_shared_python_recipes_select_the_reviewed_update_or_standalone_bootstrap(self, tmp_path: Path, subtests) -> None:
+        recorder = FIXTURES / "consumer_arguments.py"
+        recipe = justfile_with_uv_launcher(template("justfile"), sys.executable, str(recorder))
+        (tmp_path / "justfile").write_bytes(recipe.encode())
+        just = resolve_executable("just")
+
+        def invoke(*args):
+            return subprocess.run([just, *args], cwd=tmp_path, capture_output=True, encoding="utf-8", timeout=30)
+
+        source = "supplier_update=release-tools"
+        plan = "f" * 64
+        locked = ["run", "--isolated", "--locked", "--only-group", "tooling", "research-repo-tools"]
+        managed = [*locked, "deps", "update-python", "--adopt-supplier", "release-tools"]
+        bootstrap = ["run", "--no-config", "--no-project", "--isolated", "--managed-python", "--script", "python-bootstrap.py", "1.2.3"]
+        for args, expected in (
+            ((source, "shared-python-plan"), [*managed, "--dry-run"]),
+            ((source, "shared-python-update", "auto", plan), [*managed, "--apply-plan", plan]),
+            ((source, "shared-python-plan", "1.2.3"), [*bootstrap, "--dry-run"]),
+            (("shared-python-update", "1.2.3"), [*bootstrap, "--apply"]),
+            ((source, "shared-python-update", "1.2.3", plan), [*bootstrap, "--apply-plan", plan]),
+            (("shared-python-workflows-check",), [*locked, "toolchain", "supplier-workflows-check"]),
+        ):
+            with subtests.test(args=args):
+                result = invoke(*args)
+                assert result.returncode == 0, result.stderr
+                assert json.loads(result.stdout)["args"] == expected
+
+        for args, diagnostic in (
+            (("shared-python-plan",), "supplier_update"),
+            (("shared-python-update", "auto", plan), "supplier_update"),
+            ((source, "shared-python-update", "auto"), "plan ID"),
+        ):
+            with subtests.test(args=args):
+                result = invoke(*args)
+                assert result.returncode != 0
+                assert diagnostic in result.stderr
+                assert not result.stdout
+
+        summary = invoke("--summary")
+        assert summary.returncode == 0, summary.stderr
+        assert [name for name in summary.stdout.split() if name.startswith(("shared-python-", "supplier-"))] == [
+            "shared-python-plan",
+            "shared-python-update",
+            "shared-python-workflows-check",
+        ]
+
     def test_dependency_source_selects_tooling_without_default_groups(self, tmp_path: Path) -> None:
         recorder = tmp_path / "record arguments.py"
         recorder.write_bytes((FIXTURES / "consumer_arguments.py").read_bytes())

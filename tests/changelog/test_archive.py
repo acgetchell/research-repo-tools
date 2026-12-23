@@ -488,27 +488,6 @@ class TestArchiveChangelog:
         assert changelog.read_text(encoding="utf-8") == first_root
         assert (archive_dir / "0.6.md").read_text(encoding="utf-8") == first_a06
 
-    def test_archive_dir_relpath_value_error_preserves_changelog(
-        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Archive splitting fails without mutation when portable links cannot be formed."""
-        changelog_dir = tmp_path / "repo"
-        changelog_dir.mkdir()
-        changelog = changelog_dir / "CHANGELOG.md"
-        changelog.write_text(_full_changelog(), encoding="utf-8", newline="\n")
-        archive_dir = tmp_path / "outside" / "archive"
-
-        def raise_cross_drive_value_error(_path: Path, _start: Path) -> str:
-            msg = "path is on mount 'D:', start on mount 'C:'"
-            raise ValueError(msg)
-
-        monkeypatch.setattr("research_repo_tools.archive_changelog.os.path.relpath", raise_cross_drive_value_error)
-        with pytest.raises(ValueError, match="different filesystem roots") as failure:
-            archive_changelog(changelog, archive_dir)
-        assert changelog.read_text(encoding="utf-8") == _full_changelog()
-        assert isinstance(failure.value.__cause__, ValueError)
-        assert not archive_dir.exists()
-
     def test_publish_failure_restores_every_prior_output(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """A late replacement failure must not leave mixed changelog generations."""
         changelog = tmp_path / "CHANGELOG.md"
@@ -694,7 +673,8 @@ class TestArchiveChangelog:
         assert not second.exists()
         assert not list(tmp_path.glob(".*.tmp"))
 
-    def test_archive_dir_relpath_value_error_preserves_existing_archives(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    @pytest.mark.parametrize("preexisting", [False, True], ids=["missing-archive", "existing-archive"])
+    def test_archive_dir_relpath_value_error_preserves_changelog_and_archives(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, preexisting: bool) -> None:
         """Cross-volume paths fail without publishing absolute archive links."""
         changelog_dir = tmp_path / "repo"
         changelog_dir.mkdir()
@@ -702,10 +682,11 @@ class TestArchiveChangelog:
         original = _full_changelog()
         changelog.write_text(original, encoding="utf-8", newline="\n")
         archive_dir = tmp_path / "outside" / "archive"
-        archive_dir.mkdir(parents=True)
         existing_archive = archive_dir / "0.5.md"
         existing = "# Changelog - 0.5.x\n\nHistorical content\n"
-        existing_archive.write_text(existing, encoding="utf-8", newline="\n")
+        if preexisting:
+            archive_dir.mkdir(parents=True)
+            existing_archive.write_text(existing, encoding="utf-8", newline="\n")
 
         def raise_cross_drive_value_error(_path: Path, _start: Path) -> str:
             msg = "path is on mount 'D:', start on mount 'C:'"
@@ -721,8 +702,11 @@ class TestArchiveChangelog:
         assert str(archive_dir) not in str(exc_info.value)
         assert archive_dir.as_posix() not in str(exc_info.value)
         assert isinstance(exc_info.value.__cause__, ValueError)
-        assert existing_archive.read_text(encoding="utf-8") == existing
-        assert sorted((path.name for path in archive_dir.iterdir())) == ["0.5.md"]
+        if preexisting:
+            assert existing_archive.read_text(encoding="utf-8") == existing
+            assert [path.name for path in archive_dir.iterdir()] == ["0.5.md"]
+        else:
+            assert not archive_dir.exists()
 
 
 class TestFormatLinkDefs:

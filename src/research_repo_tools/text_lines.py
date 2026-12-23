@@ -6,6 +6,7 @@ from io import StringIO
 from pathlib import Path
 from typing import override
 
+from research_repo_tools._parsed_values import positive_integer
 lazy from research_repo_tools.selection import select_files
 
 __all__ = ["LineCheck", "LineViolation", "check_lines", "inspect_lines"]
@@ -55,8 +56,7 @@ def inspect_lines(path: Path, *, limit: int, label: str | None = None) -> tuple[
 
 def _overlong_lines(path: Path, *, limit: int, label: str | None = None) -> Iterator[tuple[str, LineViolation]]:
     """Yield each violation with the exact text measured in the same read."""
-    if type(limit) is not int or limit <= 0:
-        raise ValueError("raw line limit must be a positive integer")
+    positive_integer(limit, "raw line limit")
     try:
         with path.open(encoding="utf-8", newline=None) as source:
             for number, line in enumerate(source, 1):
@@ -69,8 +69,7 @@ def _overlong_lines(path: Path, *, limit: int, label: str | None = None) -> Iter
 
 def check_lines(root: Path, *, limit: int, include: Iterable[str] = (), exclude: Iterable[str] = ()) -> LineCheck:
     """Check a complete shared fail-closed Git selection without writing files."""
-    if type(limit) is not int or limit <= 0:
-        raise ValueError("raw line limit must be a positive integer")
+    positive_integer(limit, "raw line limit")
     names = select_files(root, include=include, exclude=exclude)
     failures = tuple(violation for name in names for violation in inspect_lines(root / name, limit=limit, label=name))
     return LineCheck(len(names), failures)

@@ -7,7 +7,7 @@ import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 from packaging.specifiers import SpecifierSet
 
@@ -141,6 +141,19 @@ def rust_adoption_changes(
     return changes
 
 
+def uv_pin(document: Mapping[str, Any]) -> str:
+    """Read the exact project uv version shared with checkout-free runners."""
+    try:
+        uv = document["tool"]["uv"]["required-version"]
+    except (KeyError, TypeError) as error:
+        raise ValueError('toolchain setup requires [tool.uv] required-version = "==X.Y.Z"') from error
+    if not isinstance(uv, str) or not uv.startswith("==") or not STABLE.fullmatch(uv[2:]):
+        raise ValueError("tool.uv.required-version must pin exactly ==X.Y.Z")
+    if tuple(map(int, uv[2:].split("."))) < (0, 12, 10):
+        raise ValueError("toolchain setup requires uv 0.12.10 or newer")
+    return uv[2:]
+
+
 def load(settings: Config) -> Toolchain:
     """Require exact pins; floating toolchain updates belong to an explicit upgrade."""
     root = settings.root
@@ -153,14 +166,7 @@ def load(settings: Config) -> Toolchain:
         from research_repo_tools.python_tools import check_declarations
 
         check_declarations(document)
-    try:
-        uv = document["tool"]["uv"]["required-version"]
-    except (KeyError, TypeError) as error:
-        raise ValueError('toolchain setup requires [tool.uv] required-version = "==X.Y.Z"') from error
-    if not isinstance(uv, str) or not uv.startswith("==") or not STABLE.fullmatch(uv[2:]):
-        raise ValueError("tool.uv.required-version must pin exactly ==X.Y.Z")
-    if tuple(map(int, uv[2:].split("."))) < (0, 12, 10):
-        raise ValueError("toolchain setup requires uv 0.12.10 or newer")
+    uv = uv_pin(document)
     python = (root / ".python-version").read_text(encoding="utf-8").strip()
     if not re.fullmatch(r"3\.(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*))?", python):
         raise ValueError(".python-version must select Python as 3.MINOR[.PATCH]")
@@ -218,7 +224,7 @@ def load(settings: Config) -> Toolchain:
         if name not in {"dprint", "gitleaks", "osv-scanner", "rumdl"} or not STABLE.fullmatch(version):
             raise ValueError("toolchain.binaries supports exact stable X.Y.Z pins for dprint, gitleaks, osv-scanner, and rumdl; Just is supplied by rust-just")
         binaries.append(BinaryTool(name, version))
-    return Toolchain(root, uv[2:], python, rust, tuple(cargo), requires, tuple(binaries))
+    return Toolchain(root, uv, python, rust, tuple(cargo), requires, tuple(binaries))
 
 
 def host_target() -> str:
