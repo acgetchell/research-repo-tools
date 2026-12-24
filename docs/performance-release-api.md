@@ -15,7 +15,7 @@ acceptance, interpretation and deployment remain consumer decisions.
 | `measure_release(root, settings, *, allow_git_mutations=False, before_promotion=None, owner=None, ...)` | Verify configured ordinary and slow suites, acquire the prepared pair, retain raw evidence, optionally capture trusted handoffs, then promote the report; README is independent |
 | `parse_preparation(payload)`, `serialize_preparation(record)` | Strict deterministic UTF-8 JSON with v1 for ordinary pairs and v2 for a declared series and its published history |
 | `prepare_performance(root, settings, *, fetch_tags=False, allow_git_mutations=False, release_intent=False, dependencies=())` | Independently select/resolve and atomically save all assertions; no acquisition or README publication |
-| `select_measurement_pair(root, configuration, *, repository=None, selection="infer-release", order="published")` | Return the selected release pair or inaugural series baseline and a working-tree flag, enforcing the applicable measurement release floors |
+| `select_measurement_pair(root, configuration, *, repository=None, selection="infer-release", order="published")` | Return the selected release pair or current-only series selection and a working-tree flag, enforcing the applicable measurement release floors |
 
 `prepare_performance` and `measure_release` accept `release_intent=True` to
 verify [published upstream dependencies](dependency-provenance-api.md) before
@@ -25,7 +25,7 @@ with the checkout's manifest policy. The default permits development rehearsals.
 
 The `owner` option requires a new directory outside the checkout, a schema-2
 report and local acquisition-owner context in every suite. Use a scheduled suite
-plan for pairs or an unscheduled plan for an inaugural declared series. Series
+plan for pairs or an unscheduled plan for current-only series measurements. Series
 acquisition requires this handoff. It also checks published upstream
 dependencies before acquisition. It cannot be combined with `before_promotion`.
 The handoff freezes the original evidence, policy and publisher receipt before
@@ -47,7 +47,9 @@ used unchanged by both prepare and release. See
 [scheduled acquisition and candidate reuse](REUSING_BENCHMARKS.md).
 Declared series select by numeric version from authenticated published history
 in the specified repository. The preparation records the declaration and each
-published tag's commit and compatible workload contract.
+published tag's commit and workload contract. The history policy distinguishes
+an inaugural baseline, a successor without comparison and a historical run.
+Compatible comparisons retain the predecessor inventory and suite contracts.
 
 Preparation uses the same package/publication chronology as direct measurement.
 Prospective packages resolve HEAD; published and explicit pairs resolve their
@@ -73,8 +75,8 @@ references, archived-evidence and rendering checks. A newly present prospective
 tag must identify captured HEAD. Missing or stale preparation fails before
 publication; recapture reviewed assertions without rerunning measurements when
 the retained evidence still satisfies the new assertions. Both `performance readme`
-and `performance publish` accept explicit release and revision pairs. An initial
-series baseline takes the current pair. A paired README retry requires both the
+and `performance publish` accept explicit release and revision pairs. A current-only
+series run takes the current pair. A paired README retry requires both the
 current and baseline pairs. Formatting/README configuration repairs do not
 invalidate independent preparation.
 

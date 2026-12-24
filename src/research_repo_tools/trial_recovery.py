@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from research_repo_tools._archive_paths import ArchivePaths
+from research_repo_tools.benchmark_series import SeriesHistory
 from research_repo_tools.complete_runs import _integer, _parse_complete_sample
 from research_repo_tools.evidence import _object, _string, deterministic_json
 from research_repo_tools.files import _entry_stat
@@ -107,7 +108,7 @@ def _phase_outcome(event: dict[str, Any], start: _PhaseStart, at: int, prepared:
         reason = _string(event["reason"], "phase failure reason")
         _validate_failed_output(event["output"])
         return _PhaseFailed(start, at, reason)
-    completed = _CompletedSource(prepared.plan, start.name, _source(event["source"]), _parse_complete_sample(event["sample"]))
+    completed = _CompletedSource(prepared.plan, start.name, _source(event["source"]), _parse_complete_sample(event["sample"]), prepared.selection)
     if not completed.matches_preparation(prepared.source):
         raise ValueError("recovery phase differs from independently prepared inputs")
     # Keep the original JSON values for exact comparison with the whole-pair commit.
@@ -161,7 +162,7 @@ def _event_timestamp(event: dict[str, Any], previous: int = 0) -> int:
     return at
 
 
-def replay_trial(events: list[Any], plan: SuiteMeasurementPlan, trial: int, *, complete: bool = False) -> TrialRecovery:
+def replay_trial(events: list[Any], plan: SuiteMeasurementPlan, trial: int, *, complete: bool = False, history: SeriesHistory | None = None) -> TrialRecovery:
     """Derive a fixed completed prefix, never choose retained results by value."""
     if plan.schedule is None or type(trial) is not int or not 1 <= trial <= plan.schedule.trials:
         raise ValueError("recovery requires a trial in the declared schedule")
@@ -209,7 +210,12 @@ def replay_trial(events: list[Any], plan: SuiteMeasurementPlan, trial: int, *, c
                 observations = _object(raw_prepared[suite.name], "prepared phases")
                 if not set(observations) <= {"baseline", "current"}:
                     raise ValueError("invalid recovery preparation phases")
-                prepared[suite.name] = {phase: _PreparedSource(suite.measurement, phase, _source(source)) for phase, source in observations.items()}
+                prepared[suite.name] = {
+                    phase: _PreparedSource(
+                        suite.measurement, phase, _source(source), plan.baseline_selection(suite.name, history) if phase == "baseline" else None
+                    )
+                    for phase, source in observations.items()
+                }
             if state.prepared is not None and prepared != state.prepared:
                 raise ValueError("recovery preparation assertions changed")
             state.prepared = prepared

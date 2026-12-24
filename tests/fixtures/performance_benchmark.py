@@ -63,15 +63,17 @@ def run_suite(suite: str, action: str, log: str) -> None:
     with Path(log).open("ab") as output:
         output.write(f"{suite} {action} {revision}\n".encode())
     case = suite + "/case"
+    options = supported[suite] if isinstance(supported, dict) else {}
     if action == "compile" and Path("bench.rs").exists():
         subprocess.run(["rustc", "--cfg", revision, "--emit=dep-info=inputs.d", "bench.rs"], check=True)
         dependencies = Path("inputs.d").read_text(encoding="utf-8")
         assert "revision" in dependencies
         assert ("README.md" in dependencies) == (revision == "old")
     elif action == "list":
-        list_cases([case])
+        list_cases([case, *options.get("extra_cases", [])])
     elif action == "measure":
-        write_sample(RESULTS / suite, sample_files(case, [1, 1], 5, (4, 6)))
+        point = options.get("estimate", 5)
+        write_sample(RESULTS / suite, sample_files(case, [1, 1], point, (point - 1, point + 1)))
 
 
 def run_prepared() -> None:

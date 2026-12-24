@@ -35,3 +35,7 @@ redundant_pub_crate = "allow"
 
 [profile.dev]
 debug = false
+trim-paths = "all"
+
+[profile.release]
+trim-paths = "all"

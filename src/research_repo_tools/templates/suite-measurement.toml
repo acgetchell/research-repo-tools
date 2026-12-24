@@ -7,7 +7,11 @@ schema = 5
 # benchmark-series = { id = "extended-suite", first-release = "v1.1.0", workloads = { extended = ["extended/size-2"] } }
 # Declare the exact generated document outputs for either schema.
 # outputs = ["README.md", "docs/performance.md"]
-# For a subsequent paired release, use schema = 6 and add a schedule:
+# For a successor without historical execution, keep schema 5 and set:
+# history-policy = "current-only"
+# For a scheduled comparison, use schema 6 and declare either the default
+# history-policy = "paired" or history-policy = "compatible" for shared cases.
+# Add a schedule for either comparison policy:
 # schedule = { order = "alternating", trials = 4 }
 # Or schedule = { order = "randomized", trials = 4, seed = 42 }
 # Schema 6 retains each trial and observed phase order; it never pools samples.

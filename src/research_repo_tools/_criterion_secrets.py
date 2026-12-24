@@ -14,7 +14,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from research_repo_tools.complete_runs import RUN_SCHEMA_V3, RUN_SCHEMA_V4, RUN_SCHEMA_V5, RUN_SCHEMA_V6, RUN_SCHEMA_V7, _run_digest, validate_run_evidence
+from research_repo_tools.complete_runs import _run_digest, validate_run_evidence
 from research_repo_tools.evidence import deterministic_json, parse_evidence
 from research_repo_tools.git_inspect import _local_git, _read_blobs
 from research_repo_tools.publication import _path
@@ -50,32 +50,32 @@ def _originals(source: Path, commit: str, payload: str) -> tuple[bytes, bytes]:
     return blobs[run], blobs[envelope]
 
 
+def _unit_samples(unit: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    for observation in unit["observations"].values():
+        yield observation["sample"]
+
+
 def _samples(document: dict[str, Any]) -> Iterator[dict[str, Any]]:
-    """Walk only the complete-run schema's sample locations after validation."""
-    if document["schema"] == RUN_SCHEMA_V3:
-        yield from document["phases"].values()
-    elif document["schema"] == RUN_SCHEMA_V5:
-        # Replay has checked the phase copies against committed units and
-        # the units against each embedded trial payload and manifest.
-        for trial in document["trials"]:
-            pending = []
-            for event in trial.get("lifecycle", {}).get("events", []):
-                match event["kind"]:
-                    case "phase-complete":
-                        pending.append(event["sample"])
-                    case "abandoned":
-                        pending.clear()
-                    case "suite-complete":
-                        yield from pending
-                        pending.clear()
-                        for observation in event["unit"]["observations"].values():
-                            yield observation["sample"]
-                    case _:
-                        continue
-    elif document["schema"] in (RUN_SCHEMA_V4, RUN_SCHEMA_V6, RUN_SCHEMA_V7):
-        for unit in document["units"]:
-            for observation in unit["observations"].values():
-                yield observation["sample"]
+    """Walk the known sample locations only after strict evidence validation."""
+    yield from document.get("phases", {}).values()
+    for unit in document.get("units", []):
+        yield from _unit_samples(unit)
+    # Replay has checked phase copies against committed units and each unit
+    # against its embedded trial. Never exempt abandoned work.
+    for trial in document.get("trials", []):
+        pending = []
+        for event in trial.get("lifecycle", {}).get("events", []):
+            match event["kind"]:
+                case "phase-complete":
+                    pending.append(event["sample"])
+                case "abandoned":
+                    pending.clear()
+                case "suite-complete":
+                    yield from pending
+                    pending.clear()
+                    yield from _unit_samples(event["unit"])
+                case _:
+                    continue
 
 
 def _fences(encoded: str) -> bool:
@@ -106,7 +106,7 @@ def _fields(payload: bytes) -> Iterator[_Field]:
     # gives each its own physical line, even when unrelated values repeat.
     for sample in _samples(document):
         for case in sample["cases"]:
-            raw = case["raw_files"]
+            raw = case.get("raw_files", {})
             if "tukey.json" in raw and _fences(raw["tukey.json"]):
                 raw["tukey.json"] = None
     for trial in document.get("trials", []):

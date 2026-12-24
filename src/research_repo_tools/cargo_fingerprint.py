@@ -1,6 +1,7 @@
 """Versioned benchmark evidence for Cargo compiler inputs in a measurement checkout."""
 
 import os
+import stat
 import tomllib
 from collections import ChainMap
 from collections.abc import Iterator, Mapping
@@ -17,7 +18,7 @@ _COMPILERS = {"rustc", "rustdoc", "rustc-wrapper", "rustc-workspace-wrapper"}
 _COMPILER_ENV = {name.upper().replace("-", "_") for name in _COMPILERS}
 _FLAGS = {"rustflags", "rustdocflags"}
 _TARGET = _FLAGS | {"runner", "linker"}
-_BUILD = _FLAGS | _COMPILERS | {"incremental", "target"}
+_BUILD = _FLAGS | _COMPILERS | {"incremental", "profile", "target"}
 _BUILD_ENV = {"CARGO_BUILD_" + name.upper().replace("-", "_") for name in _BUILD}
 _ENV = (
     _BUILD_ENV
@@ -124,9 +125,27 @@ def _tools(settings: dict[str, object], base: Path, paths: _CargoPaths) -> dict[
 
 
 type _ConfigLayer = tuple[Path, dict[str, object]]
+type _ConfigFile = tuple[Path, bytes, dict[str, object]]
 
 
-def _layers(path: Path, parents: tuple[Path, ...] = ()) -> Iterator[_ConfigLayer]:
+def _config_includes(path: Path, doc: dict[str, object]) -> Iterator[tuple[Path, bool]]:
+    """Resolve Cargo include entries relative to their declaring file."""
+    includes = doc.get("include", [])
+    if not isinstance(includes, list):
+        raise ValueError("Cargo include must be an array")
+    for entry in includes:
+        if isinstance(entry, str):
+            included = path.parent / entry
+        elif isinstance(entry, dict) and isinstance(name := entry.get("path"), str) and type(entry.get("optional", False)) is bool:
+            included = path.parent / name
+        else:
+            raise ValueError("Cargo include entries require a path and optional boolean")
+        if not included.name.endswith(".toml"):
+            raise ValueError("Cargo include path must end in .toml")
+        yield included, isinstance(entry, dict) and entry.get("optional") is True
+
+
+def _layers(path: Path, parents: tuple[Path, ...] = ()) -> Iterator[_ConfigFile]:
     """Yield includes in declaration order, then the including file at higher precedence.
 
     Include paths start at the file's directory. Cargo resolves configured tools
@@ -135,24 +154,14 @@ def _layers(path: Path, parents: tuple[Path, ...] = ()) -> Iterator[_ConfigLayer
     identity = path.resolve(strict=True)
     if identity in parents:
         raise ValueError("Cargo build configuration contains an include cycle")
-    doc = table(tomllib.loads(path.read_bytes().decode("utf-8")), "Cargo configuration")
-    includes = doc.get("include", [])
-    if not isinstance(includes, list):
-        raise ValueError("Cargo include must be an array")
-    for entry in includes:
-        if isinstance(entry, str):
-            included = path.parent / entry
-        elif isinstance(entry, dict) and isinstance(entry.get("path"), str) and type(entry.get("optional", False)) is bool:
-            included = path.parent / entry["path"]
-        else:
-            raise ValueError("Cargo include entries require a path and optional boolean")
-        if not included.name.endswith(".toml"):
-            raise ValueError("Cargo include path must end in .toml")
-        if isinstance(entry, dict) and entry.get("optional", False) and not included.exists():
+    payload = path.read_bytes()
+    doc = table(tomllib.loads(payload.decode("utf-8")), "Cargo configuration")
+    for included, optional in _config_includes(path, doc):
+        if optional and not included.exists():
             continue
         yield from _layers(included, (*parents, identity))
 
-    yield path.parent.parent.resolve(), doc
+    yield path, payload, doc
 
 
 def _configured_environment(layers: list[_ConfigLayer]) -> tuple[Mapping[str, str], dict[str, str]]:
@@ -233,16 +242,45 @@ def _registry_token(key: str) -> bool:
     return key == "CARGO_REGISTRY_TOKEN" or (key.startswith("CARGO_REGISTRIES_") and key.endswith("_TOKEN"))
 
 
-def _config_layers(root: Path) -> Iterator[_ConfigLayer]:
-    home = root / (os.environ.get("CARGO_HOME", "") or (Path.home() / ".cargo"))
+def _cargo_home(root: Path, env: Mapping[str, str]) -> Path:
+    """Anchor relative Cargo homes to the invocation directory before changing cwd."""
+    return root.absolute() / (env.get("CARGO_HOME") or Path.home() / ".cargo")
+
+
+def _config_directories(root: Path, env: Mapping[str, str]) -> tuple[Path, ...]:
+    # Keep the invocation paths so snapshots also observe a retargeted directory link.
+    return (*(parent / ".cargo" for parent in (root, *root.parents)), _cargo_home(root, env))
+
+
+def _config_layers(root: Path, env: Mapping[str, str] | None = None) -> Iterator[_ConfigFile]:
+    """Yield each selected file and its exact bytes in Cargo precedence order."""
     # Discover nearest first so a Cargo home also found in the hierarchy
     # keeps its local precedence. Serialize from lowest to highest priority.
-    directories = (*(parent / ".cargo" for parent in (root, *root.parents)), home)
+    directories = _config_directories(root, os.environ if env is None else env)
     for directory in reversed(dict.fromkeys(path.resolve() for path in directories)):
         legacy = directory / "config"
         path = legacy if legacy.exists() else directory / "config.toml"
         if path.exists():
             yield from _layers(path)
+
+
+def _require_workspace_lock(config: dict[str, object]) -> None:
+    if "lockfile-path" in table(config.get("resolver", {}), "resolver"):
+        raise ValueError("this operation requires the workspace Cargo.lock without resolver.lockfile-path")
+
+
+def _require_workspace_lock_env(env: Mapping[str, str]) -> None:
+    if any(key.upper() == "CARGO_RESOLVER_LOCKFILE_PATH" for key in env):
+        raise ValueError("unset CARGO_RESOLVER_LOCKFILE_PATH to use the workspace Cargo.lock without resolver.lockfile-path")
+
+
+def _workspace_lock_layers(root: Path, env: Mapping[str, str]) -> tuple[_ConfigFile, ...]:
+    """Check the configuration visible in Cargo's actual working directory."""
+    _require_workspace_lock_env(env)
+    layers = tuple(_config_layers(root, env))
+    for _, _, config in layers:
+        _require_workspace_lock(config)
+    return layers
 
 
 def _environment(paths: _CargoPaths, flag_prefixes: dict[str, list[str]], *, incremental_configured: bool) -> dict[str, object]:
@@ -267,6 +305,22 @@ def _environment(paths: _CargoPaths, flag_prefixes: dict[str, list[str]], *, inc
     return {"settings": settings, "tools": tools}
 
 
+def _lockfile_input(root: Path, base: Path, value: object) -> dict[str, str | None]:
+    """Bind a redirected lockfile without exposing its path or contents in the probe output."""
+    if not isinstance(value, str) or Path(value).name != "Cargo.lock":
+        raise ValueError("Cargo resolver.lockfile-path must point to a Cargo.lock file")
+    path = base / value
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        digest = None
+    else:
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("Cargo resolver.lockfile-path must select a regular file")
+        digest = sha256(path.read_bytes())
+    return {"path": (path.relative_to(root) if path.is_relative_to(root) else path).as_posix(), "sha256": digest}
+
+
 def cargo_fingerprint(root: Path) -> dict[str, str]:
     """Hash manifest profiles/features, ordered Cargo layers and relevant overrides.
 
@@ -275,7 +329,7 @@ def cargo_fingerprint(root: Path) -> dict[str, str]:
     """
     root = root.resolve(strict=True)
     manifest = tomllib.loads((root / "Cargo.toml").read_bytes().decode("utf-8"))
-    layers = list(_config_layers(root))
+    layers = [(path.parent.parent.resolve(), doc) for path, _, doc in _config_layers(root)]
     environment, overrides = _configured_environment(layers)
     paths = _CargoPaths(root, environment.get("RUST_TARGET_PATH"), environment)
     flags: dict[tuple[str, str], list[str]] = {}
@@ -293,6 +347,16 @@ def cargo_fingerprint(root: Path) -> dict[str, str]:
     ambient = _environment(paths, prefixes, incremental_configured=incremental_configured)
     if overrides:
         ambient["declared_overrides"] = overrides
+    # The workspace lock is a declared source input. A resolver override can
+    # select a different lock outside that inventory, even with --locked.
+    if (lockfile := os.environ.get("CARGO_RESOLVER_LOCKFILE_PATH")) is not None:
+        ambient["lockfile"] = _lockfile_input(root, root, lockfile)
+    else:
+        for base, config in reversed(layers):
+            resolver = table(config.get("resolver", {}), "resolver")
+            if "lockfile-path" in resolver:
+                records.append({"lockfile": _lockfile_input(root, base, resolver["lockfile-path"])})
+                break
     return {
         "schema": "research-repo-tools/cargo-build-fingerprint/v1",
         "manifest_sha256": sha256(deterministic_json({key: manifest.get(key, {}) for key in ("features", "profile")})),

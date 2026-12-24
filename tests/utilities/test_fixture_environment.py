@@ -106,7 +106,10 @@ def test_native_cargo_fixtures_ignore_conflicting_ambient_settings(tmp_path: Pat
     with temporary_mapping(os.environ, poisoned):
         assert cargo_environment(tmp_path / "fixture-cargo")["RUSTUP_TOOLCHAIN"] == rust_channel()
     path = Path(__file__).resolve().parents[1] / suite
-    run_fixture_cases(poisoned, f"{path}::{class_name}::{method}")
+    node = f"{path}::{class_name}::{method}"
+    # Each selector must name one case so the fixture checks both profile outcomes.
+    nodes = (f"{node}[dev]", f"{node}[release]") if class_name == "TestNativeCargo" else (node,)
+    run_fixture_cases(poisoned, *nodes)
     assert (home / "config.toml").read_bytes() == config
 
 

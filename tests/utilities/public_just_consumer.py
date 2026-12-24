@@ -112,4 +112,6 @@ class TestJustInspection:
             with subtests.test(recipe=recipe):
                 result = dry_run(self.root, recipe, ["--apply"], executable=self.just)
                 assert f'research-repo-tools {command} "$@"' in result.stderr
+                if recipe == "clean":
+                    assert "uv run --no-cache --locked --no-sync --no-python-downloads" in result.stderr
                 assert shard.read_bytes() == b"preserve"

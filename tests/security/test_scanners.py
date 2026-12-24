@@ -311,6 +311,20 @@ def test_only_four_ordered_finite_tukey_numbers_qualify(data):
     assert not _criterion_secrets._fences(base64.b64encode(data).decode("ascii"))
 
 
+def test_tukey_only_visits_committed_observations_and_preserves_legacy_phases():
+    assert not list(_criterion_secrets._fields(rendering_fixture(size=1).payload))
+    unit = {"observations": {"current": {"sample": "observed"}}, "other": {"sample": "unrelated"}}
+    assert list(_criterion_secrets._samples({"units": [unit]})) == ["observed"]
+    events = [
+        {"kind": "phase-complete", "sample": "abandoned"},
+        {"kind": "abandoned"},
+        {"kind": "phase-complete", "sample": "committed"},
+        {"kind": "suite-complete", "unit": unit},
+        {"kind": "phase-complete", "sample": "pending"},
+    ]
+    assert list(_criterion_secrets._samples({"trials": [{"lifecycle": {"events": events}}]})) == ["committed", "observed"]
+
+
 def test_tukey_requires_exact_base64_and_utf8():
     raw = b"[-1.2,0,0,4e3]\r\n"
     encoded = base64.b64encode(raw).decode("ascii")

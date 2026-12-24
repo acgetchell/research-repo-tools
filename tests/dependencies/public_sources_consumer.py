@@ -2662,6 +2662,175 @@ class TestSourceWorkflows:
             plan = plan_source(self.root, "upstream", provider=self.provider)
         assert member / "source.rs" in dict(plan.streamed)
 
+    @pytest.mark.parametrize("included", [False, True])
+    def test_cargo_proof_rejects_project_lockfile_redirect(self, included):
+        self.cargo()
+        config = self.root / ".cargo"
+        config.mkdir()
+        settings = config / "config.toml"
+        if included:
+            settings.write_bytes(b'include = ["resolver.toml"]\n')
+            settings = config / "resolver.toml"
+        settings.write_bytes(b'[resolver]\nlockfile-path = "redirect/Cargo.lock"\n')
+        with pytest.raises(ValueError, match="lockfile-path"):
+            check_dependency_policy(self.root, provider=self.provider)
+        assert not self.native.calls
+
+    @pytest.mark.parametrize(
+        ("includes", "error"),
+        [
+            ('"missing.toml"', "required Cargo include"),
+            ('{path="missing.toml",optional=true}, "missing.toml"', "required Cargo include"),
+            ('"config.toml"', "include cycle"),
+            ('"nested.toml"', "include cycle"),
+        ],
+    )
+    def test_cargo_proof_rejects_invalid_includes_before_native_work(self, includes, error):
+        self.cargo()
+        config = self.root / ".cargo"
+        config.mkdir()
+        (config / "config.toml").write_bytes(f"include = [{includes}]\n".encode())
+        (config / "nested.toml").write_bytes(b'include = ["../.cargo/config.toml"]\n')
+        with pytest.raises(ValueError, match=error):
+            check_dependency_policy(self.root, provider=self.provider)
+        assert not self.native.calls
+
+    def test_cargo_proof_tracks_shared_includes_and_optional_absences(self):
+        self.cargo()
+        config = self.root / ".cargo"
+        config.mkdir()
+        (config / "config.toml").write_bytes(b'include = ["left.toml", "right.toml"]\n')
+        for name in ("left.toml", "right.toml"):
+            (config / name).write_bytes(b'include = ["shared.toml", {path="later.toml",optional=true}]\n')
+        shared = config / "shared.toml"
+        shared.write_bytes(b"[net]\noffline=true\n")
+        graph = dependency_graphs.inspect_project(self.root, DependencyProject("cargo"))
+        assert [payload for path, payload in graph.snapshot.files if path == shared] == [shared.read_bytes()]
+        later = config / "later.toml"
+        assert dict(graph.snapshot.files)[later] is None
+        later.write_bytes(b"")
+        with pytest.raises(ValueError, match="inputs changed"):
+            graph.snapshot.verify()
+
+    @pytest.mark.parametrize("relative", [True, False], ids=["relative", "empty"])
+    def test_cargo_proof_checks_home_in_project_context(self, monkeypatch, relative):
+        self.cargo()
+        home = self.root / "project home" if relative else self.root / "user/.cargo"
+        home.mkdir(parents=True)
+        (home / "config.toml").write_bytes(b'include=["locks.toml"]\n')
+        (home / "locks.toml").write_bytes(b'[resolver]\nlockfile-path="other/Cargo.lock"\n')
+        monkeypatch.setenv("CARGO_HOME", home.name if relative else "")
+        if not relative:
+            monkeypatch.setattr(Path, "home", staticmethod(lambda: home.parent))
+        assert not Path.cwd().samefile(self.root)
+        with pytest.raises(ValueError, match="lockfile-path"):
+            check_dependency_policy(self.root, provider=self.provider)
+        assert not self.native.calls
+
+    def test_cargo_proof_rechecks_the_original_home_path_after_a_directory_link_changes(self):
+        self.cargo()
+        target = self.root / "original"
+        target.mkdir()
+        (target / "config.toml").write_bytes(b"[net]\noffline=true\n")
+        home = self.root / "managed"
+        link_directory(home, target)
+        with temporary_mapping(os.environ, {"CARGO_HOME": str(home)}):
+            graph = dependency_graphs.inspect_project(self.root, DependencyProject("cargo"))
+            home.rename(self.root / "previous")
+            home.mkdir()
+            (home / "config.toml").write_bytes(b'[resolver]\nlockfile-path="other/Cargo.lock"\n')
+            with pytest.raises(ValueError, match="inputs changed"):
+                graph.snapshot.verify()
+
+    def test_relative_cargo_home_survives_isolated_resolver_working_directories(self):
+        self.cargo()
+        proof = verify_source(GitCommit("cargo", "sample-crate", "example/upstream", COMMIT), provider=self.provider)
+        candidate = self.root / "scratch/checkout"
+        project = candidate / "member"
+        project.mkdir(parents=True)
+        with (
+            temporary_mapping(os.environ, {"CARGO_HOME": "managed cargo"}),
+            attribute(process, "resolve_executable", returns(Path(sys.executable))),
+            attribute(process, "run_command", Recorder(returns(subprocess.CompletedProcess([], 0, str(Path(sys.executable)), "")))) as run,
+        ):
+            dependency_workflows._resolve_candidate(project, proof, checkout=self.root, candidate_checkout=candidate)
+            assert run.calls[-1].kwargs["env"]["CARGO_HOME"] == str(self.root / "member/managed cargo")
+            graph = dependency_graphs.inspect_project(self.root, DependencyProject("cargo"))
+            run.action = raises(subprocess.CalledProcessError(1, "cargo"))
+            with attribute(dependency_graphs, "_resolve_cargo", returns(Path(sys.executable))), pytest.raises(ValueError, match="offline Cargo metadata"):
+                dependency_graphs.check_native_graph(graph)
+            assert run.calls[-1].kwargs["env"]["CARGO_HOME"] == str(self.root / "managed cargo")
+
+    @pytest.mark.parametrize(
+        ("limit", "error"),
+        [
+            ("MAX_SNAPSHOT_FILE_BYTES", "byte limit"),
+            ("MAX_SNAPSHOT_BYTES", "byte limit"),
+            ("MAX_SNAPSHOT_FILES", "file-count limit"),
+            (None, "regular file"),
+        ],
+    )
+    def test_cargo_resolver_bounds_ancestor_includes_before_launch(self, limit, error):
+        cwd = self.root / "temporary"
+        cwd.mkdir()
+        config = self.root / ".cargo"
+        config.mkdir()
+        env = {"CARGO_HOME": str(self.root / "home")}
+        (config / "config.toml").write_bytes(b'include=["settings.toml"]\n')
+        included = config / "settings.toml"
+        if limit is None:
+            included.mkdir()
+        else:
+            included.write_bytes(b"#" * (40 if limit == "MAX_SNAPSHOT_BYTES" else 64))
+        with (
+            attribute(dependency_policy, limit, 3 if limit == "MAX_SNAPSHOT_FILES" else 48) if limit else contextlib.nullcontext(),
+            attribute(process, "resolve_executable", Recorder(returns(Path(sys.executable)))) as resolve,
+            attribute(process, "run_command", Recorder(returns(subprocess.CompletedProcess([], 0, str(Path(sys.executable)), "")))) as run,
+            pytest.raises(ValueError, match=error),
+        ):
+            dependency_graphs._resolve_cargo(cwd=cwd, environment=env, checkouts=())
+        assert not resolve.calls and not run.calls
+
+    def test_cargo_resolver_charges_shared_include_only_once(self):
+        config = self.root / ".cargo"
+        config.mkdir()
+        (config / "config.toml").write_bytes(b'include=["left.toml","right.toml"]\n')
+        for name in ("left.toml", "right.toml"):
+            (config / name).write_bytes(b'include=["shared.toml"]\n')
+        shared = config / "shared.toml"
+        shared.write_bytes(b"#" * 128)
+        total = sum(path.stat().st_size for path in config.iterdir())
+        with (
+            attribute(dependency_policy, "MAX_SNAPSHOT_BYTES", total),
+            attribute(dependency_policy, "_read_input", Recorder(dependency_policy._read_input)) as read,
+            attribute(process, "resolve_executable", returns(Path(sys.executable))),
+            attribute(process, "run_command", returns(subprocess.CompletedProcess([], 0, str(Path(sys.executable)), ""))),
+        ):
+            dependency_graphs._resolve_cargo(cwd=self.root, environment={"CARGO_HOME": str(self.root / "home")}, checkouts=())
+        assert sum(call.args[0] == shared for call in read.calls) == 1
+
+    @pytest.mark.parametrize("source", ["home", "ancestor"])
+    def test_candidate_rejects_redirects_before_cargo_update(self, source):
+        self.cargo()
+        original = (self.root / "Cargo.lock").read_bytes()
+        proof = verify_source(GitCommit("cargo", "sample-crate", "example/upstream", COMMIT), provider=self.provider)
+        candidate = self.root / "scratch/checkout"
+        candidate.mkdir(parents=True)
+        home = self.root / "managed cargo"
+        config = home if source == "home" else candidate.parent / ".cargo"
+        config.mkdir()
+        (config / "config.toml").write_bytes(b'include = ["resolver.toml"]\n')
+        (config / "resolver.toml").write_bytes(f"[resolver]\nlockfile-path = {json.dumps(str(self.root / 'Cargo.lock'))}\n".encode())
+        with (
+            temporary_mapping(os.environ, {"CARGO_HOME": str(home)}),
+            attribute(process, "resolve_executable", returns(Path(sys.executable))),
+            attribute(process, "run_command", Recorder(returns(subprocess.CompletedProcess([], 0, str(Path(sys.executable)), "")))) as run,
+            pytest.raises(ValueError, match="lockfile-path"),
+        ):
+            dependency_workflows._resolve_candidate(candidate, proof, checkout=self.root, candidate_checkout=candidate)
+        assert not run.calls
+        assert (self.root / "Cargo.lock").read_bytes() == original
+
     def test_resolver_preserves_managed_homes_but_excludes_overrides_and_credentials(self) -> None:
         self.provider.git("cargo")
         proof = verify_source(GitCommit("cargo", "sample-crate", "example/upstream", COMMIT), provider=self.provider)
@@ -2669,6 +2838,7 @@ class TestSourceWorkflows:
             "CARGO_HOME": str(self.root / "managed cargo"),
             "RUSTUP_HOME": str(self.root / "managed rustup"),
             "RUSTUP_TOOLCHAIN": "managed-toolchain",
+            "CARGO_NET_GIT_FETCH_WITH_CLI": "true",
             "CARGO_BUILD_RUSTC_WRAPPER": "untrusted-wrapper",
             "RUSTFLAGS": "untrusted-flags",
             "GITHUB_TOKEN": "secret",
@@ -2687,7 +2857,8 @@ class TestSourceWorkflows:
         assert environment["CARGO_HOME"] == settings["CARGO_HOME"]
         assert environment["RUSTUP_HOME"] == settings["RUSTUP_HOME"]
         assert environment["RUSTUP_TOOLCHAIN"] == settings["RUSTUP_TOOLCHAIN"]
-        assert not set(settings) - {"CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "PATH"} & environment.keys()
+        assert environment["CARGO_NET_GIT_FETCH_WITH_CLI"] == "true"
+        assert not set(settings) - {"CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "CARGO_NET_GIT_FETCH_WITH_CLI", "PATH"} & environment.keys()
         assert str(self.root) not in environment["PATH"].split(os.pathsep)
 
     def test_python_resolver_excludes_checkout_aliases_from_path_and_selection(self, resources, subtests) -> None:
@@ -2909,6 +3080,7 @@ class TestSourceWorkflows:
             "UV_RUN_RECURSION_DEPTH": "2",
             "UV_TOOL_BIN_DIR": str(self.root / "tool launchers"),
             "UV_TOOL_DIR": str(self.root / "tool environments"),
+            "CARGO_NET_GIT_FETCH_WITH_CLI": "true",
             "RUSTUP_TOOLCHAIN": toolchain,
             "RUSTUP_HOME": os.environ.get("RUSTUP_HOME", str(Path.home() / ".rustup")),
         }
@@ -2925,6 +3097,7 @@ class TestSourceWorkflows:
                 if ecosystem == "cargo":
                     assert run.calls[-1].kwargs["env"]["RUSTUP_HOME"] == launcher["RUSTUP_HOME"]
                     assert run.calls[-1].kwargs["env"]["RUSTUP_TOOLCHAIN"] == toolchain
+                    assert "--offline" in run.calls[-1].args[1]
                 override = (
                     {"UV_INDEX_URL": "https://example.invalid"} if ecosystem == "python" else {"CARGO_REGISTRIES_CRATES_IO_INDEX": "https://example.invalid"}
                 )
@@ -3195,7 +3368,8 @@ class TestSourceWorkflows:
         assert tomllib.loads(manifest.read_text(encoding="utf-8"))["patch"]["crates-io"] == {}
         check_dependency_policy(self.root, provider=self.provider)
 
-    def test_native_cargo_resolves_registry_to_git_and_git_to_registry(self, resources, subtests, git_mutations_allowed, must_not_build) -> None:
+    @pytest.mark.parametrize("fetch_config", ["", "[net]\ngit-fetch-with-cli=true\n"], ids=["default", "explicit-cli"])
+    def test_native_cargo_resolves_registry_to_git_and_git_to_registry(self, resources, subtests, git_mutations_allowed, must_not_build, fetch_config) -> None:
         upstream = self.root / "upstream"
         vendor = self.root / "vendor/sample-crate"
         consumer = self.root / "consumer"
@@ -3218,11 +3392,7 @@ class TestSourceWorkflows:
         # Hermetic registry transport for the native resolver; release-policy
         # tests separately reject this source replacement in real consumers.
         (cargo_home / "config.toml").write_bytes(
-            (
-                '[net]\ngit-fetch-with-cli=true\n[source.crates-io]\nreplace-with="fixture"\n[source.fixture]\ndirectory='
-                + string_literal(str(vendor.parent))
-                + "\n"
-            ).encode()
+            (fetch_config + '[source.crates-io]\nreplace-with="fixture"\n[source.fixture]\ndirectory=' + string_literal(str(vendor.parent)) + "\n").encode()
         )
         git_config = self.root / "gitconfig"
         git_config.write_bytes((f'[url "{upstream.as_uri()}"]\n\tinsteadOf = https://github.com/example/upstream.git\n').encode())
@@ -3239,6 +3409,9 @@ class TestSourceWorkflows:
             commit = fixture_git_text(upstream, "rev-parse", "HEAD")
             process.run_command("cargo", ["generate-lockfile", "--manifest-path", str(manifest), "--offline"], cwd=self.root.parent)
             self.provider.git("cargo", commit=commit)
+            # A URL rewrite alone doesn't distinguish the Git CLI from libgit2.
+            trace = self.root / "git-fetch.jsonl"
+            os.environ["GIT_TRACE2_EVENT"] = trace.as_posix()
             selections = (GitCommit("cargo", "sample-crate", "example/upstream", commit), RegistryRelease("cargo", "sample-crate", "1.2.3"))
             for source in selections:
                 with subtests.test(source=source):
@@ -3253,6 +3426,8 @@ class TestSourceWorkflows:
                     assert locked["version"] == "1.2.3"
                     if isinstance(source, GitCommit):
                         assert locked["source"] == f"git+{source.url}?rev={commit}#{commit}"
+                        events = (json.loads(line) for line in trace.read_bytes().splitlines())
+                        assert any(event["event"] == "cmd_name" and event["name"] == "fetch" for event in events)
                     else:
                         assert locked["source"] == dependency_graphs.CRATES_IO
                         assert locked["checksum"] == DIGEST

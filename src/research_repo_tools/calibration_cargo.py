@@ -9,6 +9,7 @@ from types import MappingProxyType
 
 from research_repo_tools._calibration_process import capture
 from research_repo_tools._cargo_metadata import compiler_artifacts, workspace_packages
+from research_repo_tools.cargo_fingerprint import _require_workspace_lock_env, _workspace_lock_layers
 from research_repo_tools.command_timing import _deadline
 from research_repo_tools.evidence import _load_json, _object, _string
 from research_repo_tools.measurement import _strings
@@ -72,6 +73,7 @@ class Arm:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "env", MappingProxyType(environment(dict(self.env))))
+        _require_workspace_lock_env(self.env)
         object.__setattr__(self, "features", _features(self.features))
 
 
@@ -124,6 +126,7 @@ class Cargo:
 
     def build(self, root: Path, directory: Path, env: dict[str, str], targets: set[str]) -> dict[str, dict[str, str]]:
         """Build each arm in fresh isolated compiler storage and return root-relative paths."""
+        _workspace_lock_layers(root, env)
         compiler_env = ChainMap({"RUSTC": str(resolve_executable("rustc", cwd=root, env=env))}, env)
         reserved = {key.upper() for key in compiler_env} | {"CARGO_HOME", "RUSTUP_HOME", "CARGO_BUILD_BUILD_DIR", "CARGO_TARGET_DIR", "RUSTUP_TOOLCHAIN"}
         if any(key.upper() in reserved for arm in self.arms.values() for key in arm.env):

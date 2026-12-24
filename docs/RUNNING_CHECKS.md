@@ -121,7 +121,11 @@ Success returns `DocumentationEvidence` in Python and emits a JSON object in the
 CLI. It includes the package name and version, SHA-256 digests of the source
 manifest, workspace lock and exact crate archive, the declared toolchain and
 full compiler version, the target, feature selection, explicit cfg values, and
-a digest of the Cargo configuration files and inherited compiler flags.
+a digest of the Cargo configuration files, inherited compiler flags and
+profile overrides (`CARGO_BUILD_PROFILE` and `CARGO_PROFILE_*`).
+The check requires the workspace and packaged locks. Remove any
+`resolver.lockfile-path` setting from Cargo configuration and its includes, and
+unset `CARGO_RESOLVER_LOCKFILE_PATH` before running it.
 
 Hosted docs.rs builds select their own compiler, target and metadata.
 
@@ -721,7 +725,7 @@ coverage threshold.
 
 Use the packaged `just clean-coverage` recipe to preview retained Python coverage
 shards and failed/interrupted runs; add `--apply` after stopping coverage writers.
-`just clean` includes this operation. Current reports and the root database are
+`just clean` removes eligible entries by default. Preview it with `just clean --dry-run`. Current reports and the root database are
 preserved; see the [cleanup contract](INSTALLING.md#cleaning-retained-coverage).
 
 ## Consumer glue and release jobs

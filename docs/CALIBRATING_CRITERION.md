@@ -89,6 +89,10 @@ checkpoint and original plan, and use the exact recorded RRT supplier. For a
 Git-pinned rehearsal, also retain the consumer's `pyproject.toml` and matching
 `uv.lock` and install RRT from the recorded Git revision.
 
+Both arms must use the workspace `Cargo.lock`. Remove `resolver.lockfile-path`
+from Cargo configuration and its includes. Neither arm may set
+`CARGO_RESOLVER_LOCKFILE_PATH` in its build environment.
+
 The root manifest, lockfile and
 `rust-toolchain.toml` (when present) are hashed automatically. Include member
 manifests, scientific code, build scripts, Cargo configuration, the calibration

@@ -10,7 +10,7 @@ from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, Never, overload
 
-from research_repo_tools.benchmark_series import SeriesBaseline
+from research_repo_tools.benchmark_series import SeriesBaseline, SeriesPair
 from research_repo_tools.complete_runs import (
     RUN_SCHEMA,
     RUN_SCHEMA_V2,
@@ -105,8 +105,13 @@ class DiscoveryPolicy(_SampleSettings):
         if not isinstance(self.discovery, DiscoveryPlan):
             raise TypeError("discovery policy requires a DiscoveryPlan")
 
-    def resolve(self, expected: tuple[str, ...]) -> CompletePolicy:
-        """Bind sampling requirements to the inventory reported by discovery."""
+    def resolve(self, expected: tuple[str, ...], *, selection: tuple[str, ...] | None = None) -> CompletePolicy:
+        """Bind the complete discovery result or a verified historical selection."""
+        if selection is not None:
+            missing = set(selection) - set(expected)
+            if missing:
+                raise ValueError(f"baseline discovery omits required IDs: {sorted(missing)}")
+            expected = selection
         return CompletePolicy(expected, statistics=self.statistics, confidence_level=self.confidence_level, unit=self.unit, sampling=self.sampling)
 
 
@@ -491,9 +496,11 @@ def _validate_policy(evidence: Evidence, plan: CompleteMeasurementPlan, run: Com
     return run
 
 
-def _validate_phase_sample(plan: CompleteMeasurementPlan, phase: str, sample: CompleteSample, source: Provenance) -> CompletePolicy:
+def _validate_phase_sample(
+    plan: CompleteMeasurementPlan, phase: str, sample: CompleteSample, source: Provenance, *, selection: tuple[str, ...] | None = None
+) -> CompletePolicy:
     """Validate one available side without inventing an unavailable peer."""
-    expected_policy = _phase_policy(plan, phase, source)
+    expected_policy = _phase_policy(plan, phase, source, selection=selection)
     if isinstance(plan.acquisition, _ExplicitAcquisition):
         context = dict(source.context)
         if any(tuple(name for name, _ in case.raw_files) != plan.raw_files for case in sample.cases):
@@ -511,7 +518,7 @@ def _validate_phase_sample(plan: CompleteMeasurementPlan, phase: str, sample: Co
     return expected_policy
 
 
-def _phase_policy(plan: CompleteMeasurementPlan, phase: str, source: Provenance) -> CompletePolicy:
+def _phase_policy(plan: CompleteMeasurementPlan, phase: str, source: Provenance, *, selection: tuple[str, ...] | None = None) -> CompletePolicy:
     """Resolve acquisition identity, commands and policy before accepting any phase output."""
     if phase not in ("baseline", "current"):
         raise ValueError("measurement phase must be baseline or current")
@@ -528,7 +535,7 @@ def _phase_policy(plan: CompleteMeasurementPlan, phase: str, source: Provenance)
             raise ValueError(f"{phase} discovery suites/exclusions differ from measurement policy")
         if not set(policy.discovery.required) <= set(inventory.expected):
             raise ValueError(f"{phase} retained discovery omits required IDs")
-        expected_policy = policy.resolve(inventory.expected)
+        expected_policy = policy.resolve(inventory.expected, selection=selection)
     else:
         expected_policy = policy
     for key, value in (("command", list(selected.command)), ("gate-command", list(selected.gate)), ("environment", dict(selected.environment))):
@@ -551,6 +558,7 @@ def _prepare_phases(
     active: tuple[str, ...] = ("baseline", "current"),
     progress: ProgressReporter | None = None,
     compilation: dict[str, tuple[str, ...]] | None = None,
+    baseline_selection: tuple[str, ...] | None = None,
     checked_executables: dict[str, str] | None = None,
     on_sample: Callable[[str, CompleteSample, float], None] | None = None,
     phase_order: tuple[str, ...] = ("baseline", "current"),
@@ -661,9 +669,10 @@ def _prepare_phases(
                 }.items()
             ),
         )
+    require_match = plan.harness_mode == "common" and not (isinstance(pair, SeriesPair) and pair.history.policy == "compatible")
     early_fields = tuple(field for field in plan.measurement.compatible if field not in {"context.discovery-inventory", "context.sampling-policy"})
     compatibility = compare_provenance(declared[active[0]], declared[active[-1]], fields=early_fields)
-    if plan.harness_mode == "common" and not compatibility.compatible:
+    if require_match and not compatibility.compatible:
         raise ValueError(f"required benchmark provenance differs or is unknown before timing: {compatibility.differences}")
 
     def unchanged(phase: str) -> None:
@@ -730,10 +739,12 @@ def _prepare_phases(
         if isinstance(policy, DiscoveryPolicy):
             with reporter.stage("discovery", suite=reporter.suite, phase=phase):
                 inventory = discover_inventory(root, policy.discovery, env=environments[phase])
-            policies[phase] = policy.resolve(inventory.expected)
+            # Keep the native inventory intact for replay. Only the matched
+            # historical IDs belong in the measurement and sampling policy.
+            policies[phase] = policy.resolve(inventory.expected, selection=baseline_selection if phase == "baseline" else None)
             rows = {full_id for series in plan.series if isinstance(series, RunSeries) and series.phase == phase for _, full_id in series.rows}
-            if not rows <= set(inventory.expected):
-                raise ValueError(f"{phase} discovered inventory omits series IDs: {sorted(rows - set(inventory.expected))}")
+            if not rows <= set(policies[phase].expected):
+                raise ValueError(f"{phase} discovered inventory omits series IDs: {sorted(rows - set(policies[phase].expected))}")
             source = declared[phase]
             declared[phase] = replace(
                 source, context=(*source.context, ("discovery-inventory", json.dumps(json.loads(serialize_inventory(inventory)), sort_keys=True)))
@@ -749,7 +760,7 @@ def _prepare_phases(
                 raise ValueError("discovery produced timing output before measurement")
 
     compatibility = compare_provenance(declared[active[0]], declared[active[-1]], fields=plan.measurement.compatible)
-    if plan.harness_mode == "common" and not compatibility.compatible:
+    if require_match and not compatibility.compatible:
         raise ValueError(f"required benchmark provenance differs or is unknown before timing: {compatibility.differences}")
     _series(plan, policies)
     if (

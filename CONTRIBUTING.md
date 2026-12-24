@@ -68,7 +68,7 @@ including changelog and release recipes.
 | `just check-dist-changelog` | Test real changelog CLI generation from existing wheel and sdist installations |
 | `just check-setup` | Exercise real setup on disposable GitHub-hosted runners only |
 | `just ci` | Run checks, tests, builds, and installation checks before a PR push |
-| `just clean [ARGS...]` | Preview obsolete tool installs and retained coverage; pass `--apply` to remove them |
+| `just clean [--dry-run]` | Remove obsolete tools, old coverage and stale review proofs, then prune the shared uv cache. Preview with `--dry-run`. |
 | `just clean-coverage [--dry-run \| --apply]` | Preview/remove retained coverage shards and runs; preserve current reports |
 | `just coverage [PYTEST_ARGS...]` | Run tests with branch and subprocess coverage and write `coverage/cobertura.xml` |
 | `just dependency-source NAME [--apply]` | Preview or apply a configured verified dependency source and native lock |
@@ -149,7 +149,8 @@ and retain the failed run directory.
 Use `just clean-coverage` to preview old root `.coverage.*` files and retained
 `coverage/failed-*` or `coverage/.run-*` directories. Stop coverage writers before
 running `just clean-coverage --apply`. The shared implementation preserves the
-latest `.coverage` and current reports; `just clean` includes the same cleanup.
+latest `.coverage` and current reports. To preview all cleanup steps, run
+`just clean --dry-run`. Bare `just clean` applies them immediately.
 See the [selection and failure contract](docs/INSTALLING.md#cleaning-retained-coverage).
 
 The source tests in `just test` and `just coverage` use four pytest workers with

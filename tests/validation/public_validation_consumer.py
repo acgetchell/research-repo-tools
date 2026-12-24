@@ -605,6 +605,73 @@ class TestSelectionPreflight:
         for stage in ("ordinary", "slow"):
             assert not (root / "target/rrt-release-tests" / f"{stage}.json").exists()
 
+    @pytest.mark.usefixtures("release_project")
+    @pytest.mark.parametrize("source", ["config", "environment", "manifest-alias"])
+    def test_cargo_release_receipts_track_build_profile(self, cargo_project, monkeypatch, source):
+        root = cargo_project
+        manifest = "cargo.toml" if source == "manifest-alias" else "Cargo.toml"
+        (root / ".cargo").mkdir()
+        (root / manifest).write_bytes(b"[workspace]\n")
+        canonical = root / "Cargo.toml"
+        if not canonical.exists():
+            canonical.hardlink_to(root / manifest)
+        assert canonical.samefile(root / manifest)
+        shutil.copyfile(FIXTURES / "release_checks.py", root / "check.py")
+        (root / "check.py").chmod(0o755)
+        python = string_literal(sys.executable)
+        (root / "checks.toml").write_bytes(
+            (
+                f'schema=1\n[release-tests]\nordinary=["unit"]\nslow=["stress"]\ninputs=["{manifest}","check.py"]\nprobes=[[{python},"--version"]]\n'
+                + "".join(f'[[checks]]\nname="{stage}"\ncommand=[{python},"check.py","checked"]\n' for stage in ("unit", "stress"))
+            ).encode()
+        )
+        args = ["--root", str(root), "validation", "release-tests", "checks.toml", "ordinary", "--reuse"]
+        for profile in ("dev", "dev", "release"):
+            if source == "config":
+                (root / ".cargo/config.toml").write_bytes(f'build.profile="{profile}"\n'.encode())
+            else:
+                monkeypatch.setenv("CARGO_BUILD_PROFILE", profile)
+            assert main(args) == 0
+        assert (root / "calls").read_bytes() == b"checked\nchecked\n"
+
+    @pytest.mark.usefixtures("release_project")
+    def test_cargo_tests_remap_diagnostics_and_refresh_receipts(self, cargo_project, monkeypatch, capsys):
+        root = cargo_project
+        (root / "Cargo.toml").write_bytes(b'[package]\nname="trim-fixture"\nversion="0.1.0"\nedition="2024"\n[profile.test]\ntrim-paths="all"\n')
+        (root / "src").mkdir()
+        # An absolute include distinguishes remapping from Cargo's already-relative source names.
+        (root / "src/lib.rs").write_bytes(b'include!(concat!(env!("CARGO_MANIFEST_DIR"), "/case.rs"));\n')
+        (root / "case.rs").write_bytes(b"#[deprecated] fn old_api() {}\n#[test] fn smoke() { old_api(); }\n")
+        subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=root, check=True, timeout=30)
+        (root / "checks.toml").write_bytes(
+            b'schema=1\n[release-tests]\nordinary=["unit"]\nslow=["stress"]\ninputs=["Cargo.toml","Cargo.lock","src/lib.rs","case.rs"]\n'
+            b'probes=[["cargo","--version"]]\n[[checks]]\nname="unit"\ncommand=["cargo","test","--locked","--offline","--lib","--message-format=json"]\n'
+            b'expect=["test smoke ... ok"]\n[[checks]]\nname="stress"\ncommand=["cargo","check","--locked","--offline"]\n'
+        )
+        args = ["--root", str(root), "validation", "release-tests", "checks.toml", "ordinary", "--reuse"]
+
+        def diagnostic_path():
+            assert main(args) == 0
+            records = (json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith("{"))
+            (path,) = (
+                Path(span["file_name"])
+                for record in records
+                if record["reason"] == "compiler-message" and (record["message"]["code"] or {}).get("code") == "deprecated"
+                for span in record["message"]["spans"]
+                if span["is_primary"]
+            )
+            return path
+
+        monkeypatch.setenv("CARGO_PROFILE_TEST_TRIM_PATHS", "object")
+        original = diagnostic_path()
+        assert original.is_absolute() and original.samefile(root / "case.rs")
+        monkeypatch.delenv("CARGO_PROFILE_TEST_TRIM_PATHS")
+        remapped = diagnostic_path()
+        assert remapped.name == "case.rs"
+        assert not remapped.is_relative_to(original.parent)
+        assert main(args) == 0
+        assert "Reusing passed ordinary checks" in capsys.readouterr().out
+
     def test_release_test_cache_tracks_native_executability(self, release_project):
         root = release_project
         runner = root / "check.py"

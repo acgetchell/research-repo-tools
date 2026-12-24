@@ -211,11 +211,14 @@ The first-release path uses an unscheduled schema-5 plan and emits
 complete-run v6 evidence for the current phase only.
 A declared benchmark series with no eligible predecessor emits current-only
 complete-run v7 evidence, including the series selection and workload identity.
+With a predecessor, `history-policy = "current-only"` uses the same v7 layout
+and records the verified predecessor and explicit policy in the metadata. See the
+[series policies](REUSING_BENCHMARKS.md#choosing-a-history-policy-for-a-successor).
 
 `complete_runs.ratio_incompatibilities` returns retained diagnostic reasons
 without probing today's host. `validate_run_evidence` establishes acquisition
 validity; `common_measurement.validate_run_policy` checks independently supplied
-policy, with `release=True` adding strict comparison eligibility. Complete raw
+policy. For releases the default is strict comparison eligibility. The compatible policy checks each ratio independently. Complete raw
 files, both inventories and absolute results remain inspectable when ratios are
 ineligible. See the [schema-4 contract](DECLARING_PERFORMANCE.md#complete-acquisition-contract-schema-4)
 for modes, counts, supplemental/saved files, source guarantees and limitations.

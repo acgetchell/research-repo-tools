@@ -211,8 +211,8 @@ Copy the suite measurement template to `benchmark-series/ID.toml` and point
 the release workflow's `measurement` at that path. Keep the suite declarations,
 local owner context, and schema-2 report from Step 1. Set these top-level fields
 to the series ID, first participating tag, and exact native case IDs per suite.
-The declaration path, suite names, and semantic `contract` values identify
-the series across release tags.
+Keep the declaration path, series ID and first tag stable. Give each suite
+an explicit semantic `contract` and update it when its meaning changes.
 
 ```toml
 # benchmark-series/complete-suite.toml
@@ -226,11 +226,11 @@ Configure the release workflow with `mode = "infer-release"` and
 published tag to its commit, and reads the measurement declaration from that
 Git tree. Make the historical objects available locally first. A complete tree
 listing establishes whether the declaration existed. An inaccessible object,
-failed provider request, or changed contract stops selection. The preparation
+failed provider request or changed series identity stops selection. The preparation
 records the release IDs, tags, commits, and matching contract digests. Review
 that record before measurement. The initial release must match `first-release`.
 
-Use the same three recipes for initial and paired releases. Choose new ignored
+Use the same three recipes for initial and subsequent releases. Choose new ignored
 scratch paths and a new trusted owner directory for each acquisition.
 
 ```sh
@@ -246,20 +246,45 @@ Declare the README and any generated figures in `outputs` before acquisition.
 The report and README reuse the original samples and timing intervals. Review
 the resulting files with the consumer's scientific gates and the final commit.
 
-For the next compatible release, keep the ID, first tag, suite contracts, and
-workload inventory. Select schema 6 and declare the paired trial schedule.
-For the README, select a numbered `trial` and configure both phases.
-Preparation selects the highest participating published version and binds
-its tag and commit. Existing acquisitions without
-a series keep their existing selection rules. The repository's first-release
-command continues to require empty stable published history.
+### Choosing a history policy for a successor
+
+Set `history-policy` at the top level of the same series declaration, before
+any TOML tables. Preparation still verifies the full published history and
+binds the latest participating version to its tag and commit.
+
+| Goal | Policy | Acquisition |
+| --- | --- | --- |
+| Publish the current measurements alone | `"current-only"` | Schema 5 without a schedule. Use the initial README layout. |
+| Compare equivalent workloads and retain other results as absolute timings | `"compatible"` | Schema 6 with a schedule. Select a numbered `trial` for the README. |
+| Require the same inventory and contracts across releases | `"paired"` (default) | Schema 6 with a schedule. Configure both phases for the README. |
+
+A current-only successor keeps the series ID and published history. It records
+that comparison was not requested and never builds or measures the old tag.
+Include every required current workload and peer in the declaration. Discovery,
+correctness gates, complete samples, provenance and uncertainty remain required.
+
+For compatible comparisons, declare the exact **current** inventory. Include
+only matching IDs from the previous release in the baseline command of a
+shared suite. Native discovery may list retired cases. The evidence retains
+that full list and binds the baseline sampling policy to the shared IDs.
+Missing shared IDs and unexpected timing output fail validation. Split workloads with different semantic contracts into separate
+suites. A new suite or changed contract runs only on the current release.
+Retired workloads stay in the archive. The report explains each omission.
+Matching IDs alone cannot justify a ratio. The measured inputs, harness,
+commands, sample counts, host, environment and configured compatibility
+fields must agree. A failed build or missing observation fails acquisition.
+
+Changing policy or history invalidates a checkpoint. Start a new acquisition
+with separate scratch and owner paths. Declarations without a series keep
+their existing rules. The repository's first-release command continues to
+require empty stable published history.
 
 ### Recovering a series candidate
 
 If the raw payload and envelope exist, retry handoff and report promotion with
 `just performance capture tooling/performance-release.toml --owner "$owner" --promote`.
 A README retry uses `just performance-readme tooling/performance-release.toml`.
-To retry an initial series README with independent assertions, pass
+To retry a current-only series README with independent assertions, pass
 `--current-release` and `--current-revision` with the prospective tag and the
 base commit of the measured working tree from the trusted Step 1 handoff.
 Keep the original preparation and independent handoff digests. Follow

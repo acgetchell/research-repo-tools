@@ -19,6 +19,7 @@ from research_repo_tools._dependency_limits import verification_budget
 from research_repo_tools._dependency_observation import retain_guard
 from research_repo_tools._git_checkout import _in_checkout
 from research_repo_tools._python_extras import extra_keys, extras_suffix
+from research_repo_tools.cargo_fingerprint import _cargo_home
 from research_repo_tools.dependency_graphs import (
     CRATES_IO,
     DependencyGraph,
@@ -295,7 +296,7 @@ def _resolve_candidate(root: Path, verified: VerifiedSource, *, checkout: Path, 
         for key, value in without_credentials().items()
         if (
             key.upper() in {"CARGO_HOME", "RUSTUP_HOME"}
-            or (source.ecosystem == "cargo" and key.upper() == "RUSTUP_TOOLCHAIN")
+            or (source.ecosystem == "cargo" and key.upper() in {"RUSTUP_TOOLCHAIN", "CARGO_NET_GIT_FETCH_WITH_CLI"})
             or not key.upper().startswith(("UV_", "CARGO_", "RUST"))
         )
         and key.upper() != "RRT_GITHUB_LOOKUP_TOKEN"
@@ -305,11 +306,12 @@ def _resolve_candidate(root: Path, verified: VerifiedSource, *, checkout: Path, 
         for entry in os.get_exec_path()
         if Path(entry).is_absolute() and not _in_checkout(Path(entry), checkout.resolve()) and not _in_checkout(Path(entry), candidate_checkout.resolve())
     )
-    executable = (
-        resolve_executable("uv", cwd=cwd, env=environment)
-        if source.ecosystem == "python"
-        else _resolve_cargo(cwd=cwd, environment=environment, checkouts=(checkout, candidate_checkout))
-    )
+    if source.ecosystem == "python":
+        executable = resolve_executable("uv", cwd=cwd, env=environment)
+    else:
+        project = checkout / root.relative_to(candidate_checkout)
+        environment["CARGO_HOME"] = str(_cargo_home(project, environment))
+        executable = _resolve_cargo(cwd=cwd, environment=environment, checkouts=(checkout, candidate_checkout))
     if _in_checkout(executable, candidate_checkout.resolve()) or _in_checkout(executable, checkout.resolve()):
         raise ValueError("dependency resolver must be outside the candidate checkout")
     if source.ecosystem == "python":

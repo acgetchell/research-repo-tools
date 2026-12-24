@@ -27,7 +27,7 @@ from research_repo_tools.evidence import (
 from research_repo_tools.publication import _publication_name, _relative_link
 from research_repo_tools.release_pairs import ReleasePair
 lazy from research_repo_tools.scheduled_runs import ScheduledRun
-lazy from research_repo_tools.suite_runs import SuiteRun
+lazy from research_repo_tools.suite_runs import SuiteRun, SuiteRunMode
 
 __all__ = [
     "LEGACY_RUN_SCHEMA",
@@ -478,7 +478,7 @@ def validate_run_evidence(evidence: Evidence) -> CompleteRun | SuiteRun | Schedu
         from research_repo_tools.scheduled_runs import parse_scheduled_run
 
         return parse_scheduled_run(evidence)
-    if evidence.payload_schema in {RUN_SCHEMA_V4, RUN_SCHEMA_V6, RUN_SCHEMA_V7}:
+    if evidence.payload_schema in SuiteRunMode:
         from research_repo_tools.suite_runs import parse_suite_run
 
         return parse_suite_run(evidence)
@@ -804,7 +804,7 @@ def _render_run_v2(
             _publication_name(path)
         payload_link, manifest_link = (_relative_link(report_path, path) for path in (payload_path, manifest_path))
         links = f"Evidence: [run payload]({payload_link}) · [evidence envelope]({manifest_link})."
-    if evidence.payload_schema in {RUN_SCHEMA_V4, RUN_SCHEMA_V5, RUN_SCHEMA_V6, RUN_SCHEMA_V7}:
+    if evidence.payload_schema == RUN_SCHEMA_V5 or evidence.payload_schema in SuiteRunMode:
         if evidence.payload_schema == RUN_SCHEMA_V5:
             from research_repo_tools.scheduled_runs import _scheduled_body
 

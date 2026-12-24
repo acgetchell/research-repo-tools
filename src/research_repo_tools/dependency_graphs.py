@@ -18,7 +18,16 @@ from packaging.utils import canonicalize_name
 from research_repo_tools._dependency_observation import retain_guard
 from research_repo_tools._git_checkout import _in_checkout
 from research_repo_tools._python_extras import extra_keys
-from research_repo_tools.dependency_policy import POLICY_FILE, DependencyProject, InputSnapshot, configuration_paths, inside, project_manifests
+from research_repo_tools.cargo_fingerprint import _cargo_home, _require_workspace_lock, _require_workspace_lock_env
+from research_repo_tools.dependency_policy import (
+    POLICY_FILE,
+    DependencyProject,
+    InputSnapshot,
+    _cargo_configuration,
+    configuration_paths,
+    inside,
+    project_manifests,
+)
 from research_repo_tools.dependency_progress import report
 from research_repo_tools.dependency_sources import (
     GitCommit,
@@ -177,6 +186,7 @@ def _check_configuration(root: Path, ecosystem: str, snapshot: InputSnapshot) ->
         "CARGO_HOME",
         "CARGO_TARGET_DIR",
         "CARGO_TERM_COLOR",
+        "CARGO_NET_GIT_FETCH_WITH_CLI",
         "CARGO_NET_OFFLINE",
         "CARGO_BUILD_JOBS",
         "RUSTUP_TOOLCHAIN",
@@ -194,6 +204,7 @@ def _check_configuration(root: Path, ecosystem: str, snapshot: InputSnapshot) ->
         if ecosystem == "python":
             raise ValueError("dependency proof requires project-local pyproject.toml uv configuration; uv.toml is unsupported")
         data = tomllib.loads(payload.decode("utf-8"))
+        _require_workspace_lock(data)
         if set(data) & {"source", "registries", "registry", "paths", "patch", "replace", "env", "unstable"}:
             raise ValueError("Cargo source replacement, path/registry overrides and injected environment are unsupported for release proof")
         if set(table(data.get("build", {}), "Cargo build")) & {"rustc", "rustc-wrapper", "rustc-workspace-wrapper", "rustdoc"}:
@@ -432,6 +443,12 @@ def _resolve_cargo(*, cwd: Path, environment: dict[str, str], checkouts: tuple[P
             raise ValueError("Cargo executable must be outside dependency checkouts")
         return executable
 
+    # Both native verification and candidate updates run outside the project.
+    # Their cwd can introduce configuration absent from the project snapshot.
+    _require_workspace_lock_env(environment)
+    for _, config in _cargo_configuration(cwd, environment):
+        if config is not None:
+            _require_workspace_lock(config)
     cargo = outside(resolve_executable("cargo", cwd=cwd, env=environment))
     rustup = cargo.with_name("rustup" + cargo.suffix)
     if not rustup.is_file():
@@ -471,7 +488,8 @@ def check_native_graph(graph: DependencyGraph, *, sources: tuple[VerifiedSource,
 
         environment = {key: value for key, value in os.environ.items() if not key.upper().startswith(("CARGO_", "RUST"))}
         environment["PATH"] = os.pathsep.join(p for p in os.get_exec_path() if Path(p).is_absolute() and not _in_checkout(Path(p), graph.checkout))
-        for key in ("CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"):
+        environment["CARGO_HOME"] = str(_cargo_home(graph.root, os.environ))
+        for key in ("RUSTUP_HOME", "RUSTUP_TOOLCHAIN"):
             if key in os.environ:
                 environment[key] = os.environ[key]
         # Run rustup proxies outside the inert checkout, so rust-toolchain files

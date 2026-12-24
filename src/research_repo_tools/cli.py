@@ -21,10 +21,10 @@ lazy import research_repo_tools.config as config
 lazy from research_repo_tools.release_assets import ReleaseTarget
 
 
-def _clean_mode(command: argparse.ArgumentParser) -> None:
+def _clean_mode(command: argparse.ArgumentParser, *, aggregate: bool = False) -> None:
     mode = command.add_mutually_exclusive_group()
     mode.add_argument("--apply", action="store_true", help="remove the previewed artifacts; stop their writers first")
-    mode.add_argument("--dry-run", action="store_true", help="preview only (the default)")
+    mode.add_argument("--dry-run", action="store_true", help="preview only" if aggregate else "preview only (the default)")
 
 
 def _export_option(command: argparse.ArgumentParser) -> None:
@@ -104,8 +104,9 @@ def parser() -> argparse.ArgumentParser:
     command = ci.add_parser("export", help="append checked single-line values to GITHUB_ENV")
     command.add_argument("names", nargs="+")
     _export_option(command)
-    clean = groups.add_parser("clean", help="preview obsolete tool installations and retained coverage artifacts", allow_abbrev=False)
-    _clean_mode(clean)
+    summary = "remove obsolete tools, retained coverage and stale finished reviews, then prune the shared uv cache across projects"
+    clean = groups.add_parser("clean", help=summary, description=f"By default, {summary}. Stop writers first.", allow_abbrev=False)
+    _clean_mode(clean, aggregate=True)
     clean.add_argument("--keep-root", type=Path, action="append", default=[], help="also retain this consumer's tool pins (repeatable)")
     coverage = groups.add_parser("coverage", help="clean retained data or summarize Cobertura coverage").add_subparsers(dest="action", required=True)
     _clean_mode(coverage.add_parser("clean", help="preview retained shards and runs; preserve current database and reports", allow_abbrev=False))
@@ -503,20 +504,9 @@ def _check_sarif_command_file(source: Path, destination: Path, command_file: Pat
 def run(args: argparse.Namespace, settings: config.Config) -> int:
     """Dispatch a parsed command with the resolved consumer configuration and return its exit status."""
     if args.group == "clean":
-        from research_repo_tools import coverage_clean, toolchain_clean
+        from research_repo_tools.cleanup import clean
 
-        coverage_plan = coverage_clean.plan_clean(settings.root)
-        tools_plan = toolchain_clean.plan_clean(settings, keep_roots=tuple(args.keep_root))
-        coverage_clean.print_plan(coverage_plan)
-        toolchain_clean.print_plan(tools_plan)
-        if args.apply:
-            if coverage_clean.plan_clean(settings.root) != coverage_plan:
-                raise ValueError("coverage inventory changed; stop coverage writers and preview again")
-            toolchain_clean.apply_clean(tools_plan, config.load(args.config, args.root))
-            coverage_clean.apply_clean(coverage_plan)
-            print(f"Removed {len(tools_plan.removals)} obsolete installations and {len(coverage_plan.removals)} coverage entries.")
-        else:
-            print("Preview only; stop tool/coverage processes and pass --apply to remove the listed entries. Use --keep-root for other consumers' pins.")
+        clean(settings, config_path=args.config, keep_roots=tuple(args.keep_root), dry_run=args.dry_run)
         return 0
     if args.group == "actions":
         policy = settings.path(args.policy)

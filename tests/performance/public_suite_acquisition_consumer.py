@@ -31,7 +31,7 @@ import tomli_w
 from research_repo_tools import scheduled_runs, suite_runs, trial_schedule
 from research_repo_tools.archives import ArchiveLimits, extract_archive
 from research_repo_tools.benchmark_reuse import ReusePolicy, parse_reuse_policy, plan_reuse_archive, serialize_reuse_policy, verify_reuse_archive
-from research_repo_tools.benchmark_series import BenchmarkSeries, SeriesBaseline, SeriesHistory, SeriesPair, series_contract
+from research_repo_tools.benchmark_series import BenchmarkSeries, PublishedWorkloads, SeriesBaseline, SeriesHistory, SeriesPair, series_contract
 from research_repo_tools.candidate_publication import plan_candidate_publication
 from research_repo_tools.candidate_reuse import (
     CandidatePolicy,
@@ -44,7 +44,7 @@ from research_repo_tools.candidate_reuse import (
 )
 from research_repo_tools.cli import main, parser
 from research_repo_tools.common_measurement import DiscoveredSeries, DiscoveryPolicy, _validate_phase_identity, validate_run_policy
-from research_repo_tools.complete_runs import render_run, run_identity, validate_run_evidence
+from research_repo_tools.complete_runs import RUN_SCHEMA_V7, render_run, run_identity, validate_run_evidence
 from research_repo_tools.evidence import Evidence, deterministic_json, parse_evidence, serialize_evidence
 from research_repo_tools.measurement import load_measurement, measure_pair
 from research_repo_tools.measurement_checkpoints import Checkpoint, open_checkpoint
@@ -62,7 +62,7 @@ from research_repo_tools.run_reports import load_run_report_plan
 from research_repo_tools.scheduled_runs import ScheduledRun, parse_scheduled_run, select_trial
 from research_repo_tools.source_exports import _git as original_git_query
 from research_repo_tools.source_exports import export_source
-from research_repo_tools.suite_measurement import SuiteMeasurementPlan, parse_suite_plan
+from research_repo_tools.suite_measurement import SuiteMeasurementPlan, measure_suites, parse_suite_plan
 from research_repo_tools.suite_runs import SuiteRun, SuiteRunMode, comparison_incompatibilities, parse_suite_run
 from research_repo_tools.trial_recovery import capture_failed_output, replay_trial
 from research_repo_tools.trial_schedule import AlternatingOrder, RandomizedOrder, SequentialOrder, TrialSchedule, parse_schedule
@@ -1567,6 +1567,11 @@ class TestSuiteAcquisition(AcquisitionCase):
         """Acquire against a modeled provider with one older stable release and the real suite runner."""
         name = selection.history.declaration
         ((tag, identifier, commit, contract),) = selection.history.releases
+        historical = selection.history.previous
+        if contract is not None and historical is None:
+            assert declaration.benchmark_series is not None
+            historical = PublishedWorkloads(declaration.benchmark_series, tuple((s.name, s.contract) for s in declaration.suites))
+            assert historical.digest == contract
         configuration = declaration.document()
         if declaration.schedule is not None:
             configuration["schedule"] = {key: value for key, value in declaration.schedule.document().items() if value is not None}
@@ -1581,7 +1586,7 @@ class TestSuiteAcquisition(AcquisitionCase):
         }
         with (
             substitute("research_repo_tools.source_exports.select_files", returns(tuple(sorted(files)))),
-            substitute("research_repo_tools.benchmark_series._tagged_contract", returns(contract)),
+            substitute("research_repo_tools.benchmark_series._tagged_contract", returns(historical)),
         ):
             measure_and_retain(
                 self.root,
@@ -1772,7 +1777,8 @@ class TestSuiteAcquisition(AcquisitionCase):
     def test_retained_series_baseline_requires_consistent_history_and_absolute_timings(self, subtests):
         evidence, history = self.acquire_series_baseline()
         run = parse_suite_run(evidence)
-        assert run.series_baseline
+        assert evidence.payload_schema == run.schema == RUN_SCHEMA_V7
+        assert run.series_baseline and not run.comparison_skipped
         assert run.mode is SuiteRunMode.SERIES_BASELINE
         with pytest.raises(ValueError, match="declared series mode"):
             replace(run, mode=SuiteRunMode.FIRST_RELEASE)
@@ -1811,6 +1817,123 @@ class TestSuiteAcquisition(AcquisitionCase):
         outer = {"schema": SCHEDULED_RUN_SCHEMA, "declaration": replace(run.plan, schedule=schedule).document(), "trials": [trial]}
         with pytest.raises(ValueError, match="paired suite runs"):
             parse_scheduled_run(replace(evidence, payload=deterministic_json(outer), payload_schema=SCHEDULED_RUN_SCHEMA))
+
+    def test_current_only_successor_rejects_a_paired_preparation(self):
+        from research_repo_tools.performance_release import Preparation
+
+        history = SeriesHistory("benchmark-series/shared.toml", ((PAIR.baseline, 1, "a" * 40, "0" * 64),), "current-only")
+        pair = SeriesPair(PAIR.current, PAIR.baseline, history)
+        with pytest.raises(ValueError, match="current-only"):
+            Preparation("example/library", history.declaration, "0" * 64, "1.1.0", pair, "b" * 40, "a" * 40, True, order="version")
+
+    def test_series_successor_omits_history_but_requires_current_peer_and_full_inventory(self):
+        from research_repo_tools.source_exports import capture_source
+
+        series = BenchmarkSeries("shared", PAIR.baseline, (("shared", ("shared/case",)), ("later", ("later/case",))))
+        declaration = replace(plan(self.log, ("shared", "later")), benchmark_series=series, history_policy="current-only")
+        history = SeriesHistory(series.declaration, ((PAIR.baseline, 1, "a" * 40, series_contract(declaration)),), "current-only")
+        selection = history.selection(declaration, PAIR.current)
+        assert isinstance(selection, SeriesBaseline)
+
+        def current_only(root, reference="HEAD", *, working_tree=False):
+            assert reference == "HEAD" and working_tree, "unexpected historical source capture"
+            return capture_source(root, reference, working_tree=working_tree)
+
+        captures = self.stack.enter_context(substitute("research_repo_tools.suite_measurement.capture_source", Recorder(current_only)))
+        with pytest.raises(ValueError, match="paired measurement differs"):
+            measure_suites(self.root, declaration, SeriesPair(PAIR.current, PAIR.baseline, history), working_tree=True, progress=self.quiet)
+        evidence = self.acquire_series(declaration, selection)
+        assert captures.calls
+        validate_run_policy(evidence, declaration, release=True)
+        run = parse_suite_run(evidence)
+        assert evidence.payload_schema == run.schema == RUN_SCHEMA_V7
+        assert run.comparison_skipped and not run.series_baseline
+        assert run.history == history
+        source = dict(evidence.sources)["current"]
+        for invalid in (replace(history, releases=()), replace(history, policy="paired")):
+            changed = replace(source, context=tuple({**dict(source.context), "benchmark-series-selection": invalid.context_value()}.items()))
+            with pytest.raises(ValueError, match="implicit reset|history policy"):
+                parse_suite_run(replace(evidence, sources=(("current", changed),)))
+        assert {name for name, phase, _, _ in run.observations if phase == "current"} == {"shared", "later"}
+        assert b"old" not in self.log.read_bytes()
+        for damage in ("gate", "incomplete", "corrupt"):
+            invalid = json.loads(evidence.payload)
+            observation = invalid["units"][1]["observations"]["current"]
+            if damage == "gate":
+                observation["source"]["context"]["gate-status"] = "failed"
+            elif damage == "incomplete":
+                observation["sample"]["cases"][0]["sample"] = base64.b64encode(b'{"iters":[1],"times":[1]}').decode()
+            else:
+                observation["sample"]["cases"][0]["estimates"] = "!"
+            with pytest.raises(ValueError, match="gate|sample|count|base64|complete"):
+                validate_run_policy(replace(evidence, payload=deterministic_json(invalid)), declaration, release=True)
+        assert b"Historical comparison was not requested" in render_run(evidence)
+        assert b"Baseline / current" not in render_run(evidence)
+        assert comparison_incompatibilities(evidence, ("current", "shared/case"), ("current", "later/case"))
+        raw = json.loads(evidence.payload)
+        raw["units"].pop()
+        with pytest.raises(ValueError, match="unit inventory"):
+            parse_suite_run(replace(evidence, payload=deterministic_json(raw)))
+        with pytest.raises(ValueError, match="declaration|policy"):
+            validate_run_policy(evidence, replace(declaration, history_policy="paired"), release=True)
+
+    def test_compatible_history_restricts_native_discovery_within_one_suite(self):
+        # Native discovery still lists an old case. The benchmark command is
+        # configured to time only the stable case in both revisions.
+        self.revisions[PAIR.baseline]["apis.json"] = b'{"shared":{"extra_cases":["shared/retired"]}}'
+        series = BenchmarkSeries("shared", PAIR.baseline, (("shared", ("shared/case",)),))
+        previous = PublishedWorkloads(replace(series, workloads=(("shared", ("shared/case", "shared/retired")),)), (("shared", "shared-v1"),))
+        selected = replace(plan(self.log, ("shared",)), benchmark_series=series, history_policy="compatible", schedule=TrialSchedule(1, SequentialOrder()))
+        history = SeriesHistory(series.declaration, ((PAIR.baseline, 1, "a" * 40, previous.digest),), "compatible", previous)
+        evidence = self.acquire_series(selected, history.selection(selected, PAIR.current))
+        validate_run_policy(evidence, selected, release=True)
+        trial = select_trial(evidence, 1)
+        run = parse_suite_run(trial)
+        _, sample, source = run.observation("baseline", "shared/case")
+        assert json.loads(dict(source.context)["discovery-inventory"])["suites"]["shared"] == ["shared/case", "shared/retired"]
+        assert sample.policy.expected == ("shared/case",)
+        assert not comparison_incompatibilities(trial, ("baseline", "shared/case"), ("current", "shared/case"))
+        assert b"shared/retired: retired workload" in render_run(evidence)
+        layout = RunLayout((SeriesSelection("shared/current", "Current", (("case", "shared/case"),)),), (RunRow("case", "Case"),), "median", "ns")
+        table = render_run_table(trial, layout)
+        assert "shared/retired: retired workload.\n\nMeasured series\n\n- Current" in table
+        damaged = json.loads(trial.payload)
+        context = damaged["units"][0]["observations"]["baseline"]["source"]["context"]
+        inventory = json.loads(context["discovery-inventory"])
+        inventory["suites"]["shared"] = ["shared/retired"]
+        context["discovery-inventory"] = json.dumps(inventory, sort_keys=True)
+        with pytest.raises(ValueError, match="omits required"):
+            parse_suite_run(replace(trial, payload=deterministic_json(damaged)))
+
+    def test_compatible_history_distinguishes_changed_new_and_retired_cases(self):
+        self.revisions[PAIR.current]["apis.json"] = b'{"shared":{"estimate":10},"later":{},"new":{}}'
+        old = BenchmarkSeries("shared", PAIR.baseline, tuple((name, (f"{name}/case",)) for name in ("shared", "later", "removed")))
+        previous = PublishedWorkloads(old, (("shared", "shared-v1"), ("later", "obsolete"), ("removed", "removed-v1")))
+        names = ("shared", "later", "new")
+        series = replace(old, workloads=tuple((name, (f"{name}/case",)) for name in names))
+        selected = replace(plan(self.log, names), benchmark_series=series, history_policy="compatible", schedule=TrialSchedule(1, SequentialOrder()))
+        history = SeriesHistory(series.declaration, ((PAIR.baseline, 1, "a" * 40, previous.digest),), "compatible", previous)
+        evidence = self.acquire_series(selected, history.selection(selected, PAIR.current))
+        validate_run_policy(evidence, selected, release=True)
+        report = render_run(evidence)
+        for reason in (b"later/case: semantic contract changed", b"removed/case: retired workload", b"new/case: new suite"):
+            assert reason in report
+        trial = select_trial(evidence, 1)
+        assert not comparison_incompatibilities(trial, ("baseline", "shared/case"), ("current", "shared/case"))
+        assert [(name, phase) for name, phase, _, _ in parse_suite_run(trial).observations if phase == "baseline"] == [("shared", "baseline")]
+        line = next(line for line in report.splitlines() if line.startswith(b"| shared/case |"))
+        assert float(line.split(b"|")[-2]) == 0.5
+        different = json.loads(trial.payload)
+        context = different["units"][0]["observations"]["current"]["source"]["context"]
+        context["host"] = json.dumps({**json.loads(context["host"]), "cpu": "different host"})
+        changed = replace(trial, payload=deterministic_json(different))
+        validate_run_policy(changed, replace(selected, schedule=None), release=True)
+        suppressed = next(line for line in render_run(changed).splitlines() if line.startswith(b"| shared/case |"))
+        assert b"unavailable" in suppressed.split(b"|")[-2] and b"host" in suppressed
+        assert b"later compile old" not in self.log.read_bytes() and b"new compile old" not in self.log.read_bytes()
+        assert self.log.read_bytes().count(b" measure new") == 3
+        with pytest.raises(ValueError, match="inventory differs"):
+            replace(history, previous=replace(previous, contracts=tuple((name, name + "-v1") for name, _ in previous.contracts)))
 
     def test_series_measurement_checks_the_published_baseline_commit_before_sampling(self):
         series = BenchmarkSeries("shared", PAIR.baseline, (("shared", ("shared/case",)),))
@@ -2153,6 +2276,37 @@ class TestSuiteAcquisition(AcquisitionCase):
         with temporary_mapping(published, {policy.tag: successor.commit}), pytest.raises(ValueError, match="history changed"):
             verify(next_owner, successor, successor_acceptance)
         assert self.log.read_bytes().count(b"shared measure") == 3
+
+        # A later release on the same series can explicitly decline the historical run.
+        draft = "v1.3.0"
+        (checkout / "Cargo.toml").write_bytes(b'[package]\nname="fixture"\nversion="1.3.0"\n')
+        (checkout / "release.txt").write_bytes(b"current=v1.3.0\n")
+        current = {**declaration, "schema": 5, "history-policy": "current-only"}
+        del current["schedule"]
+        measurement.write_bytes(tomli_w.dumps(current).encode())
+        (checkout / "absolute.toml").write_bytes((checkout / "workflow.toml").read_bytes().replace(b"scratch/", b"scratch/absolute/"))
+        retained = snapshot(checkout / "docs/history/runs")
+        final = handoff_directory(checkout, "example/library", draft) / "acquisition"
+        assert main([*args, "prepare", "absolute.toml", "--release-intent"]) == 0
+        assert main([*args, "release", "absolute.toml", "--release-intent", "--progress", "none"]) == 0
+        assert self.log.read_bytes().count(b"shared measure") == 4
+        with substitute("research_repo_tools.common_measurement.run_command_live", raises(AssertionError("unexpected historical measurement"))):
+            assert main([*args, "capture", "absolute.toml", "--release-intent", "--promote"]) == 0
+            assert main([*args, "readme", "absolute.toml"]) == 0
+            assert main([*args, "readme", "absolute.toml", "--check"]) == 0
+            for name in ("docs/timings.md", "README.md"):
+                assert b"Historical comparison was not requested" in (checkout / name).read_bytes()
+            assert retained.items() <= snapshot(checkout / "docs/history/runs").items()
+            commit_fixture_tree(checkout, "Current measurements only")
+            latest = replace(parse_candidate_policy((final / "policy.json").read_bytes()), commit=git("rev-parse", "HEAD"))
+            assert latest.current_only and not latest.first_release
+            assert latest.series_history is not None and latest.series_history.predecessor == (successor.tag, successor.commit)
+            acceptance = verify(final, latest)
+            (final / "final-policy.json").write_bytes(serialize_candidate_policy(latest))
+            (final / "acceptance.json").write_bytes(acceptance)
+            (final / "native.toml").write_bytes((owner / "native.toml").read_bytes())
+            publish_publication(plan_candidate_archive(final, "run.json", "evidence.json", "final-policy.json", "acceptance.json", "benchmark.tar.gz"))
+            publish_and_reverify(final, latest, acceptance)
 
     def _verify_candidate_attachment_commands(self, owner: Path, policy: CandidatePolicy) -> None:
         from research_repo_tools.criterion import Estimate, Sample

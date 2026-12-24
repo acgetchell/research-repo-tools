@@ -226,6 +226,7 @@ class TestNativeCargo:
             "Cargo.toml",
             '[package]\nname="example-fixture"\nversion="0.0.0"\nedition="2021"\n'
             '[features]\ndefault=["ordinary"]\nordinary=[]\ndiagnostics=[]\ngated=[]\n'
+            '[profile.release]\ntrim-paths="all"\n'
             '[[example]]\nname="diagnostics"\npath="programs/diagnostics.rs"\n'
             '[[example]]\nname="gated"\nrequired-features=["gated"]\n',
         )
@@ -249,7 +250,8 @@ class TestNativeCargo:
         commands = (call.args[0] for call in execute.calls)
         return [command for command in commands if command[1:2] == ["build"]]
 
-    def test_native_discovery_feature_builds_and_actual_artifact_paths(self) -> None:
+    @pytest.mark.parametrize("profile", ["dev", "release"])
+    def test_native_discovery_feature_builds_and_actual_artifact_paths(self, profile: str) -> None:
         examples = discover_examples(self.root)
         assert [item.name for item in examples] == ["diagnostics", "flat", "gated", "nested"]
         by_name = {item.name: item for item in examples}
@@ -258,13 +260,14 @@ class TestNativeCargo:
         assert by_name["gated"].required_features == ("gated",)
         self.write(
             "examples.toml",
-            'schema=1\nprofile="dev"\n[examples.flat]\nargs=["a b; $(literal)", "", "café"]\nexpect=["ordinary café"]\n'
+            f'schema=1\nprofile="{profile}"\n[examples.flat]\nargs=["a b; $(literal)", "", "café"]\nexpect=["ordinary café"]\n'
             '[examples.nested]\nexpect=["nested"]\n'
             '[examples.diagnostics]\nfeatures=["diagnostics"]\nexpect=["real diagnostics"]\n'
             '[examples.gated]\nfeatures=["gated"]\nno-default-features=true\nexpect=["gated"]\n',
         )
         builds = self.run_and_capture_builds()
         assert len(builds) == 3
+        assert all(command[command.index("--profile") + 1] == profile for command in builds)
         assert sum("--examples" in command for command in builds) == 1
         assert "--features" not in builds[0]
         assert (self.root / "flat-ran").read_text(encoding="utf-8") == "a b; $(literal)||café"

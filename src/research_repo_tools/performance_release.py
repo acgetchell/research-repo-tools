@@ -192,10 +192,12 @@ class Preparation:
                 raise ValueError("series preparation requires a prospective inferred release and its original declaration")
             previous = self.pair.history.predecessor
             if isinstance(self.pair, SeriesPair):
+                if self.pair.history.current_only:
+                    raise ValueError("current-only series preparation cannot include a baseline")
                 if previous != (self.pair.baseline, self.baseline_revision):
                     raise ValueError("series predecessor differs from prepared baseline")
-            elif previous is not None or self.baseline_revision is not None:
-                raise ValueError("initial series baseline cannot have a predecessor")
+            elif not self.pair.history.current_only or self.baseline_revision is not None:
+                raise ValueError("current-only series preparation cannot include a baseline revision")
         if isinstance(self.pair, ReleasePair):
             if self.baseline_revision is None:
                 raise ValueError("paired preparation requires a baseline revision")
@@ -265,7 +267,7 @@ def parse_preparation(payload: bytes) -> Preparation:
     if raw.get("schema") == SERIES_PREPARATION_SCHEMA:
         history = SeriesHistory.parse(raw.get("series_selection"))
         fields.add("series_selection")
-        if history.predecessor is None:
+        if history.current_only:
             fields.remove("baseline")
     elif raw.get("schema") != PREPARATION_SCHEMA:
         raise ValueError("unsupported performance preparation schema; prepare a new record")
