@@ -320,6 +320,7 @@ def parser() -> argparse.ArgumentParser:
     osv.add_argument("--scanner-config")
     secrets = security.add_parser("secrets", help="scan full Git history and current tracked/nonignored files")
     secrets.add_argument("--exclude", action="append", default=[])
+    secrets.add_argument("--include-verified-tukey", action="store_true", help="keep verified Criterion Tukey findings for comparison")
     secrets.add_argument("--output", type=nonempty_argument, default="target/security")
     secrets.add_argument("--scanner-config")
     semgrep = groups.add_parser("semgrep", help="validate consumer rules and fixtures").add_subparsers(dest="action", required=True)
@@ -882,7 +883,9 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
             return 0
         if args.action == "osv":
             return security.scan_osv(settings, tuple(args.lockfiles), output=args.output, configuration=args.scanner_config)
-        return security.scan_secrets(settings, output=args.output, configuration=args.scanner_config, exclude=tuple(args.exclude))
+        return security.scan_secrets(
+            settings, output=args.output, configuration=args.scanner_config, exclude=tuple(args.exclude), include_verified_tukey=args.include_verified_tukey
+        )
     if args.group == "semgrep":
         if args.action == "validate":
             from research_repo_tools.semgrep_tool import validate

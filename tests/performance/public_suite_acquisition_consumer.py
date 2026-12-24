@@ -4011,6 +4011,7 @@ class TestCandidatePublication(AcquisitionCase):
         raw_path = f"{publication['archive']}/runs/{policy.identity}/run.json"
         for changes, diagnostic in (
             ({"bench.py": b"edited", "rumdl.toml": b"added"}, "undeclared"),
+            ({"revision": b"changed source", "input-shared.json": b"[]", ".gitleaks.toml": b"[extend]\nuseDefault = true\n"}, "undeclared"),
             ({"docs/performance.md": b"edited"}, "generated output"),
             ({raw_path: self.revisions["final"][raw_path] + b" "}, "generated output"),
         ):
@@ -4070,6 +4071,66 @@ class TestCandidatePublication(AcquisitionCase):
             verify()
 
     def test_committed_evidence_native_commit_and_merge(self, published, git_mutations_allowed):
+        self._check_native_merge(published)
+
+    def test_secret_scans_reuse_acquired_trials_before_preflight_and_after_merge(self, git_mutations_allowed):
+        from research_repo_tools import config, security
+        from tests.fixtures.gitleaks import TUKEY, pinned_gitleaks
+
+        binary = pinned_gitleaks()
+        for tree in self.revisions.values():
+            tree["bench.py"] = tree["bench.py"].replace(rb"[1, 2, 3, 4]\r\n", TUKEY)
+        published = self.publish_candidate()
+        payload = published.evidence.payload
+        encoded = base64.b64encode(TUKEY)
+        # Both phase-complete and suite-complete copies must match the embedded original.
+        assert payload.count(encoded) == 8
+        assert all(trial.payload.count(encoded) == 2 for trial in parse_scheduled_run(published.evidence).trials)
+        (prior,) = (path for path in self.prior_history if path.endswith("/run.json"))
+        assert published.policy.identity not in prior
+        output = self.root / "scan"
+
+        def scan(checkout):
+            settings = config.Config(root=checkout)
+            with attribute(security, "_binary", returns((binary, dict(os.environ)))):
+                assert security.scan_secrets(settings, output=str(output), include_verified_tukey=True) == 1
+                for scope in ("history", "working"):
+                    findings = json.loads((output / f"gitleaks-{scope}.json").read_bytes())
+                    assert any(item["File"] == prior for item in findings)
+                    current = [item for item in findings if published.policy.identity in item["File"]]
+                    assert sum(item["Tags"] == [] for item in current) >= 8
+                    if scope == "history" and payload.isascii():
+                        assert sum("decoded:base64" in item["Tags"] for item in current) >= 4
+                assert security.scan_secrets(settings, output=str(output)) == 0
+            assert all((checkout / path).read_bytes() == data for path, data in self.revisions["final"].items())
+
+        self._check_native_merge(published, scan=scan)
+
+    def test_substituted_trial_cannot_authorize_tukey_exceptions(self, published):
+        from research_repo_tools._criterion_secrets import verified_tukey_matches
+        from research_repo_tools.complete_runs import _run_digest
+
+        payload = published.evidence.payload
+        path = f"docs/performance-runs/runs/{published.policy.identity}/run.json"
+        matches = verified_tukey_matches(self.root, "", path)
+        assert any(embedded for contexts in matches.values() for embedded, _ in contexts)
+        document = json.loads(payload)
+        trial = document["trials"][0]
+        original = base64.b64decode(trial["payload"], validate=True)
+        sample = json.loads(original)["units"][0]["observations"]["current"]["sample"]
+        value = sample["cases"][0]["raw_files"]["tukey.json"].encode()
+        substitute = original.replace(value, base64.b64encode(b'["synthetic credential",2,3,4]'))
+        assert substitute != original
+        trial["payload"] = base64.b64encode(substitute).decode("ascii")
+        # A new, internally consistent outer checksum and path do not repair the trial.
+        forged, envelope = serialize_evidence(replace(published.evidence, payload=deterministic_json(document)))
+        directory = f"docs/performance-runs/runs/{_run_digest(forged, envelope)}"
+        (self.root / directory).mkdir()
+        (self.root / directory / "run.json").write_bytes(forged)
+        (self.root / directory / "evidence.json").write_bytes(envelope)
+        assert verified_tukey_matches(self.root, "", f"{directory}/run.json") == {}
+
+    def _check_native_merge(self, published, *, scan=None):
         from research_repo_tools.candidate_reuse import preflight_candidate_release
         from research_repo_tools.selection import select_files
 
@@ -4091,6 +4152,8 @@ class TestCandidatePublication(AcquisitionCase):
         write_tree(self.revisions["final"])
         commit_fixture_tree(checkout, "generated evidence and reports")
         preparation = fixture_git_text(checkout, "rev-parse", "HEAD")
+        if scan is not None:
+            scan(checkout)
         with (
             substitute("research_repo_tools.source_exports._git", original_git_query),
             substitute("research_repo_tools.source_exports.select_files", select_files),
@@ -4107,6 +4170,8 @@ class TestCandidatePublication(AcquisitionCase):
             git("switch", "main")
             git("merge", "--no-ff", "test/release-preparation", "-m", "merge release outputs")
             final = fixture_git_text(checkout, "rev-parse", "HEAD")
+            if scan is not None:
+                scan(checkout)
             policy = replace(policy, commit=final)
             published.provider.action = returns(deterministic_json({"artifact": {"id": 123}, "commit": final}))
             accepted = published.verify(root=checkout, policy=policy)

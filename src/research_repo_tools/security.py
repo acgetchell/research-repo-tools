@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from functools import partial
@@ -102,7 +102,7 @@ def _osv_report(value: object, lockfiles: set[Path]) -> bool:
     return found
 
 
-def _redact_gitleaks_report(value: object, format_name: str, *, scope: str) -> tuple[object, bool]:
+def _redact_gitleaks_report(value: object, format_name: str, *, scope: str, candidates: _Candidates | None = None) -> tuple[object, bool]:
     """Validate the private scan result, redact its metadata in place, and return the report and whether it has findings."""
     if format_name == "sarif":
         results = _sarif(value)
@@ -126,7 +126,12 @@ def _redact_gitleaks_report(value: object, format_name: str, *, scope: str) -> t
             if fingerprints.get("commitMessage"):
                 fingerprints["commitMessage"] = "REDACTED"
         return value, bool(results)
-    for record, _ in _gitleaks_records(value, scope):
+    for record, finding in _gitleaks_records(value, scope):
+        if candidates is not None and finding.rule == "generic-api-key" and not record.get("SymlinkFile"):
+            context = record.get("Match")
+            tags = record.get("Tags")
+            if tags in ([], _BASE64_TAGS) and isinstance(context, str) and re.fullmatch(r'(?:tu|u)?key\.json": "REDACTED"?', context):
+                candidates[finding][tags == _BASE64_TAGS, context] += 1
         # Native redaction covers the matched secret. Adjacent text can contain others.
         for key in ("Match", "Message", "Fragment"):
             if record.get(key):
@@ -147,6 +152,13 @@ def _load_report(path: Path) -> object:
         raise ValueError(f"invalid JSON in scanner report {path}") from None
 
 
+def _report_bytes(value: object) -> bytes:
+    payload = (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    if len(payload) > REPORT_LIMIT:
+        raise ValueError("published scanner report exceeds size limit")
+    return payload
+
+
 def _report_run(
     binary: Path,
     args: list[str],
@@ -157,10 +169,11 @@ def _report_run(
     env: dict[str, str],
     prepare_report: Callable[[object, str], tuple[object, bool]],
     present=None,
+    deferred: dict[str, Any] | None = None,
     findings_exit: int | None = None,
     timeout: int = 600,
 ) -> int:
-    """Remove stale output, then publish the prepared report after checking the scanner exit status."""
+    """Remove stale output, then publish or retain a validated report for paired publication."""
     if destination.is_symlink():
         raise ValueError("report destination must not be a symlink")
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -183,14 +196,15 @@ def _report_run(
             value, findings = prepare_report(_load_report(report), format_name)
             if findings_exit is not None and code != (findings_exit if findings else 0):
                 raise ValueError("scanner exit status does not match report findings")
-            payload = (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-            if len(payload) > REPORT_LIMIT:
-                raise ValueError("published scanner report exceeds size limit")
+            payload = _report_bytes(value)
         except OSError, ValueError, TypeError, KeyError:
             print(f"{binary.name}: missing, malformed, incomplete, or unredacted {format_name} report (exit {code}); no report published", file=sys.stderr)
             return 2 if findings_exit is not None else code or 1
-        files.replace_many({destination: payload})
         status = code or int(findings)
+        if deferred is not None:
+            deferred[format_name] = value
+            return status
+        files.replace_many({destination: payload})
         if present is not None:
             present(value, format_name, destination, int(findings) if findings_exit is not None else status, findings)
         return status
@@ -396,12 +410,20 @@ def _gitleaks_args(mode: str, source: Path, stage: Path, selected: Path, format_
     return args
 
 
-def scan_secrets(settings: config.Config, *, output: str = "target/security", configuration: str | None = None, exclude: tuple[str, ...] = ()) -> int:
+def scan_secrets(
+    settings: config.Config,
+    *,
+    output: str = "target/security",
+    configuration: str | None = None,
+    exclude: tuple[str, ...] = (),
+    include_verified_tukey: bool = False,
+) -> int:
     """Scan full reachable history and a private snapshot of the working inventory.
 
     Links/submodules in selected working paths fail rather than silently lose
     coverage. History follows native Gitleaks patch semantics, not submodule
     contents, ignored files, binary blobs, archives or unreachable Git objects.
+    Set include_verified_tukey to audit all native hits before classification.
     """
     destination = settings.path(output)
     _ensure_report_directory(destination)
@@ -417,6 +439,8 @@ def scan_secrets(settings: config.Config, *, output: str = "target/security", co
         history, _ = _capture_gitleaks_history(settings.root, stage, env)
         for label, mode, source in _gitleaks_scan_targets(history, stage):
             present = FindingOutput("Gitleaks", "history" if label == "history" else "working tree", settings.root, snapshot=stage / "working")
+            candidates: _Candidates | None = None if include_verified_tukey else defaultdict(Counter)
+            reports: dict[str, Any] = {}
             for format_name in ("json", "sarif"):
                 _require_no_gitleaks_ignore(source)
                 status = _report_run(
@@ -426,16 +450,25 @@ def scan_secrets(settings: config.Config, *, output: str = "target/security", co
                     format_name,
                     root=source,
                     env=env,
-                    prepare_report=partial(_redact_gitleaks_report, scope=label),
-                    present=present,
+                    prepare_report=partial(_redact_gitleaks_report, scope=label, candidates=candidates),
+                    deferred=reports,
                     findings_exit=GITLEAKS_FINDINGS_EXIT,
                     timeout=GITLEAKS_TIMEOUT,
                 )
                 _require_no_gitleaks_ignore(source)
-                if status == GITLEAKS_FINDINGS_EXIT:
-                    found = True
-                else:
+                if status not in (0, GITLEAKS_FINDINGS_EXIT):
                     code = code or status
+            # Validate native statuses against unfiltered counts first. A
+            # missing or failed counterpart can never authorize an exception.
+            if candidates is not None and candidates and len(reports) == 2:
+                _remove_verified_tukey(source, label, reports["json"], reports["sarif"], candidates)
+            outputs = {fmt: destination / f"gitleaks-{label}.{fmt}" for fmt in reports}
+            if outputs:
+                files.replace_many({outputs[fmt]: _report_bytes(value) for fmt, value in reports.items()})
+            for fmt, value in reports.items():
+                active = bool(value if fmt == "json" else _sarif(value))
+                found |= active
+                present(value, fmt, outputs[fmt], int(active), active)
     return code or int(found)
 
 
@@ -446,6 +479,57 @@ class _SecretFinding:
     position: tuple[int, int, int, int]
     rule: str
     commit: str
+
+
+_BASE64_TAGS = ["decoded:base64", "decode-depth:1"]
+type _Candidates = dict[_SecretFinding, Counter[tuple[bool, str]]]
+
+
+def _sarif_identity(item: dict[str, Any], scope: str) -> _SecretFinding | None:
+    """Only native single-location SARIF results can confirm a JSON identity."""
+    if item.get("ruleId") != "generic-api-key" or len(item["locations"]) != 1:
+        return None
+    physical = item["locations"][0]["physicalLocation"]
+    artifact = physical.get("artifactLocation")
+    commit = item.get("partialFingerprints", {}).get("commitSha")
+    position = tuple(physical["region"].get(key) for key in ("startLine", "startColumn", "endLine", "endColumn"))
+    if (
+        not isinstance(artifact, dict)
+        or not isinstance(path := artifact.get("uri"), str)
+        or not isinstance(commit, str)
+        or any(type(p) is not int for p in position)
+    ):
+        return None
+    return _SecretFinding(scope, path, cast(tuple[int, int, int, int], position), item["ruleId"], commit)
+
+
+def _remove_verified_tukey(source: Path, scope: str, records: list[dict[str, Any]], sarif: dict[str, Any], candidates: _Candidates) -> None:
+    """Require complete agreement per location, independent of native report ordering."""
+    from research_repo_tools._criterion_secrets import verified_tukey_matches
+
+    identities = [finding for _, finding in _gitleaks_records(records, scope)]
+    counts = Counter(identities)
+    locations: dict[_SecretFinding, Counter[bool | None]] = defaultdict(Counter)
+    for item in _sarif(sarif):
+        if identity := _sarif_identity(item, scope):
+            properties = item.get("properties")
+            tags = properties.get("tags") if isinstance(properties, dict) else None
+            locations[identity][tags == _BASE64_TAGS if tags in ([], _BASE64_TAGS) else None] += 1
+    verified = set()
+    runs = {}
+    for finding, contexts in candidates.items():
+        if counts[finding] != contexts.total():
+            continue
+        if locations[finding] != Counter(embedded for embedded, _ in contexts.elements()):
+            continue
+        key = (finding.commit, finding.path)
+        if key not in runs:
+            runs[key] = verified_tukey_matches(source, *key)
+        if contexts <= runs[key].get(finding.position, Counter()):
+            verified.add(finding)
+    records[:] = [record for record, finding in zip(records, identities, strict=True) if finding not in verified]
+    for run in sarif["runs"]:
+        run["results"] = [item for item in run["results"] if _sarif_identity(item, scope) not in verified]
 
 
 def _secret_path(path: str, scope: str, source: Path) -> str:

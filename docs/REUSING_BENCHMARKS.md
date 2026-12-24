@@ -80,6 +80,11 @@ Commit the generated outputs to the preparation PR. Run the
 [offline preflight](candidate-reuse-api.md#offline-preparation-preflight)
 on its clean commit before merging.
 
+If a secret scan flags retained Criterion Tukey statistics, use the
+[pinned scan and recovery procedure](RUNNING_CHECKS.md#recovering-an-acquired-benchmark-release)
+before push and after merge. Keep the original acquisition and tracked
+Gitleaks policy unchanged.
+
 Complete-run v5 retains original v4 payload/envelope bytes per trial, unique trial
 and suite sessions, observed phase start/end timestamps, and exact execution
 order. Reports show each trial separately. A table/CSV/plot consumer must explicitly

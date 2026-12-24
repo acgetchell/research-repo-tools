@@ -1,5 +1,6 @@
 """Public capability contracts, repeated from isolated wheel/sdist environments."""
 
+import base64
 import importlib.metadata
 import io
 import json
@@ -8,6 +9,7 @@ import subprocess
 import tempfile
 import tomllib
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -103,6 +105,67 @@ class TestSharedCapabilities:
             "Description": "DESCRIPTION_SECRET",
             "Message": "COMMIT_SECRET",
         }
+
+    def test_verified_tukey_requires_matching_native_reports(self, tmp_path, subtests):
+        from research_repo_tools.complete_runs import RUN_SCHEMA_V3, run_identity
+        from research_repo_tools.evidence import deterministic_json, serialize_evidence
+        from tests.fixtures.gitleaks import TUKEY
+        from tests.performance.public_rendering_consumer import fixture
+
+        evidence = fixture(1, schema=RUN_SCHEMA_V3)
+        document = json.loads(evidence.payload)
+        document["phases"]["current"]["cases"][0]["raw_files"]["tukey.json"] = base64.b64encode(TUKEY).decode("ascii")
+        evidence = replace(evidence, payload=deterministic_json(document))
+        directory = f"custom archive/runs/{run_identity(evidence)}"
+        path = f"{directory}/run.json"
+        (tmp_path / directory).mkdir(parents=True)
+        names = (path, f"{directory}/evidence.json")
+        for name, data in zip(names, serialize_evidence(evidence), strict=True):
+            (tmp_path / name).write_bytes(data)
+        number, line = next((i, line) for i, line in enumerate(evidence.payload.split(b"\n"), 1) if base64.b64encode(TUKEY) in line)
+        column, end = line.index(b"tukey.json") + 2, len(line) + 1
+        record = self.secret_finding("", path, column, "generic-api-key")
+        record.update(StartLine=number, EndLine=number, EndColumn=end, Tags=[], Match='tukey.json": "REDACTED"')
+        region = {"startLine": number, "endLine": number, "startColumn": column, "endColumn": end, "snippet": {"text": "REDACTED"}}
+        location = {"physicalLocation": {"artifactLocation": {"uri": path}, "region": region}}
+        result = {
+            "ruleId": record["RuleID"],
+            "message": {"text": "synthetic"},
+            "partialFingerprints": {"commitSha": ""},
+            "properties": {"tags": []},
+            "locations": [location],
+        }
+
+        def native(binary, args, **kwargs):
+            working = args[0] == "dir"
+            items = [record] * copies if working else []
+            if args[args.index("--report-format") + 1] == "sarif":
+                items = [result] * copies if working else []
+                report = {"version": "2.1.0", "runs": [{"tool": {}, "results": items}]}
+            else:
+                report = items
+            Path(args[args.index("--report-path") + 1]).write_bytes(json.dumps(report).encode())
+            return subprocess.CompletedProcess(args, 3 if items else 0, b"", b"")
+
+        with (
+            attribute(security, "security_inventory", returns(names)),
+            attribute(security, "_binary", returns((tmp_path / "gitleaks", {}))),
+            attribute(security, "run_git_bytes", self._fixture_history),
+            attribute(security, "run_command_bytes", native),
+        ):
+            command = ["--root", str(tmp_path), "security", "secrets"]
+            for scenario in ("verified", "audit", "wrong span", "wrong rule", "mismatched reports", "duplicate", "wrong context"):
+                with subtests.test(scenario=scenario):
+                    copies = 2 if scenario == "duplicate" else 1
+                    record["EndColumn"] = end + int(scenario == "wrong span")
+                    region["endColumn"] = end + int(scenario in ("wrong span", "mismatched reports"))
+                    result["ruleId"] = record["RuleID"] = "different-rule" if scenario == "wrong rule" else "generic-api-key"
+                    record["Match"] = "other_SECRET" if scenario == "wrong context" else 'tukey.json": "REDACTED"'
+                    expected = int(scenario != "verified")
+                    assert main([*command, "--include-verified-tukey"] if scenario == "audit" else command) == expected
+                    output = tmp_path / "target/security/gitleaks-working.json"
+                    assert json.loads(output.read_bytes()) == [record | {"Match": "REDACTED", "Message": "REDACTED"}] * copies * expected
+                    assert json.loads(output.with_suffix(".sarif").read_bytes())["runs"][0]["results"] == [result] * copies * expected
 
     def test_gitleaks_exception_review_compares_one_snapshot_and_requires_complete_scans(self):
         with tempfile.TemporaryDirectory(prefix="exception review café ") as directory:

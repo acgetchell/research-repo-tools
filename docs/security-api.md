@@ -15,14 +15,19 @@ for setup and ordinary workflows.
   snapshot and captured Git refs. It checks for changes to live refs and retained
   TOML policies, including local extensions. It prints suppressed and introduced findings
   and matching locations. It returns `None` when the comparison completes.
+  Both scans include native matches for verified Tukey statistics.
   The default baseline is the repository's
   `.gitleaks.toml` or the native default rules.
 - `scan_osv(settings, lockfiles, *, output="target/security", configuration=None)`:
   explicit relative `uv.lock`/`Cargo.lock` paths from the shared inventory. Each
   produces a numbered native JSON/SARIF pair with verified source coverage.
-- `scan_secrets(settings, *, output="target/security", configuration=None, exclude=())`:
+- `scan_secrets(settings, *, output="target/security", configuration=None, exclude=(), include_verified_tukey=False)`:
   full reachable history plus current files; rejects shallow history and selected
   links/submodules. Native patch/binary/archive limitations remain applicable.
+  After native status validation, both reports omit only matching
+  `generic-api-key` findings proved to cover retained numeric Criterion Tukey
+  fields. Set `include_verified_tukey=True` to keep all native findings in
+  the reports, summary and exit status. See [verification and recovery](RUNNING_CHECKS.md#recovering-an-acquired-benchmark-release).
 - `security_inventory(root, *, include=(), exclude=(), env=None)`: sorted tracked/nonignored
   regular files, excluding standard generated/environment directories. Inclusion
   patterns are Git pathspecs and exclusions are case-sensitive POSIX globs.
