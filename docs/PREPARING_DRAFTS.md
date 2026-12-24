@@ -291,7 +291,7 @@ commit it checks the retained acquisition and archive against the frozen
 acceptance and compares the staged crate to the independently signed CI bytes.
 The checkout-free `confirm-draft` job then checks the live draft and asset IDs, sizes, digests and upload states against the original transfer.
 Review and publication require both jobs to succeed on the same attempt. Keep the staged transfer, acquisition and run ID for recovery.
-[Workflow adoption and recovery](REUSING_BENCHMARKS.md#adopt-the-v037-staged-benchmark-workflow)
+[Workflow adoption and recovery](REUSING_BENCHMARKS.md#adopt-the-staged-benchmark-workflow)
 
 The Cargo publisher separately packages the exact checkout on the pre-approval
 runner with `cargo publish --dry-run`. On the protected runner it repeats

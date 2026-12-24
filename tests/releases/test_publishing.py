@@ -506,42 +506,40 @@ def test_common_release_recipes_and_guides_share_argument_contracts(tmp_path):
 
 @pytest.mark.parametrize("directory", ["docs", "src/research_repo_tools/templates"])
 def test_release_guides_link_numbered_steps_to_recovery_and_back(directory):
-    from research_repo_tools.release_tags import _heading_to_anchor
+    from tests.fixtures.release_guides import check_guide_pair
 
     root = Path(__file__).resolve().parents[2] / directory
-    sections = {}
-    steps = []
-    for name in ("RELEASING.md", "RECOVERING_RELEASES.md"):
-        guide = (root / name).read_text(encoding="utf-8")
-        prose = re.sub(r"^```[^\n]*\n.*?^```", "", guide, flags=re.MULTILINE | re.DOTALL)
-        headings = re.findall(r"^#{1,6} ([^\n]+)\n(.*?)(?=^#{1,6} |\Z)", prose, flags=re.MULTILINE | re.DOTALL)
-        sections[name] = {_heading_to_anchor(title): body for title, body in headings}
-        if name == "RELEASING.md":
-            steps = re.findall(r"^### (\d+)\.(\d+) (.+)$", prose, flags=re.MULTILINE)
-            git_steps = [line for line in guide.splitlines() if line.startswith("git ")]
-            stage = next(i for i, line in enumerate(git_steps) if line.startswith("git add -- "))
-            assert "git --no-pager status --short --untracked-files=all" in git_steps[:stage]
-            assert git_steps[stage + 1 : stage + 4] == [
-                "git --no-pager diff --cached --check",
-                "git --no-pager diff --cached",
-                'git commit -m "chore(release): prepare $TAG"',
-            ]
+    release = (root / "RELEASING.md").read_text(encoding="utf-8")
+    recovery = (root / "RECOVERING_RELEASES.md").read_text(encoding="utf-8")
+    check_guide_pair(release, recovery, benchmarks=directory != "docs")
 
-    for name, headings in sections.items():
-        for body in headings.values():
-            for target, fragment in re.findall(r"\]\((RELEASING\.md|RECOVERING_RELEASES\.md|)#([^)]+)\)", body):
-                assert fragment in sections[target or name], (name, target, fragment)
+    git_steps = [line for line in release.splitlines() if line.startswith("git ")]
+    stage = next(i for i, line in enumerate(git_steps) if line.startswith("git add -- "))
+    assert "git --no-pager status --short --untracked-files=all" in git_steps[:stage]
+    assert git_steps[stage + 1 : stage + 4] == [
+        "git --no-pager diff --cached --check",
+        "git --no-pager diff --cached",
+        'git commit -m "chore(release): prepare $TAG"',
+    ]
 
-    release = sections["RELEASING.md"]
-    recover = sections["RECOVERING_RELEASES.md"]
-    for phase in ("1", "2"):
-        numbers = [int(number) for group, number, _ in steps if group == phase]
-        assert numbers and numbers == list(range(1, len(numbers) + 1))
-    for phase, number, title in steps:
-        anchor = _heading_to_anchor(f"{phase}.{number} {title}")
-        assert f"](#{anchor})" in release["contents"]
-        targets = re.findall(r"\]\(RECOVERING_RELEASES\.md#([^)]+)\)", release[anchor])
-        assert any(f"](RELEASING.md#{anchor})" in recover[target] for target in targets), anchor
+
+@pytest.mark.parametrize(
+    ("pattern", "replacement", "message"),
+    [
+        (r"^```bash\n(just release-verify .*?)\n```$", r"`\1`", "Missing command for 2.8"),
+        (r"^\[Recover step 2\.3\].*$", "", "Missing recovery link for 2.3"),
+        (r"^Wait until `verify` and `confirm-draft`.*$", "", "Missing wait condition for 2.4"),
+    ],
+    ids=["inline-command-only", "missing-recovery", "missing-wait"],
+)
+def test_release_guides_reject_incomplete_steps(pattern, replacement, message):
+    from tests.fixtures.release_guides import check_guide_pair
+
+    guide = changelog.template("RELEASING.md")
+    broken, count = re.subn(pattern, replacement, guide, flags=re.MULTILINE)
+    assert count == 1
+    with pytest.raises(AssertionError, match=message):
+        check_guide_pair(broken, changelog.template("RECOVERING_RELEASES.md"), benchmarks=True)
 
 
 def test_cli_release_gate_reads_current_event_and_rejects_wrong_tag(consumer, monkeypatch):

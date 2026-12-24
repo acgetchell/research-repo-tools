@@ -353,6 +353,11 @@ def _remaining_seconds(deadline: float | None) -> float:
     return seconds
 
 
+def _github_timeout(limit: float) -> float:
+    """Cap each transport attempt by the remaining time across all reads."""
+    return min(limit, _remaining_seconds(_GH_READ_DEADLINE.get()))
+
+
 def retry_github_read[T](description: str, read: Callable[[], T]) -> T:
     """Retry only an explicitly read-only transport call, before parsing its evidence."""
     for attempt in range(3):
@@ -364,7 +369,7 @@ def retry_github_read[T](description: str, read: Callable[[], T]) -> T:
             if attempt == 2:
                 error.add_note(f"GitHub read {description} failed after 3 attempts. Resume the same step from the original checkout and handoff.")
                 raise
-            time.sleep(min(2**attempt, _remaining_seconds(_GH_READ_DEADLINE.get())))
+            time.sleep(_github_timeout(2**attempt))
     raise AssertionError("unreachable GitHub retry state")
 
 
@@ -379,7 +384,7 @@ def gh(*args: str, cwd: Path | None = None) -> str:
         executable = str(Path(selected).absolute())
 
     def invoke() -> str:
-        timeout = min(120, _remaining_seconds(_GH_READ_DEADLINE.get()))
+        timeout = _github_timeout(120)
         return subprocess.run([executable, *args], cwd=cwd, check=True, capture_output=True, text=True, encoding="utf-8", timeout=timeout).stdout
 
     if args[:2] in (("repo", "view"), ("attestation", "verify")) or (
@@ -817,7 +822,7 @@ def _download_zip(repository: str, identifier: int, expected_size: int) -> bytes
         def download() -> bytes:
             stream.seek(0)
             stream.truncate()
-            subprocess.run([_GH_EXECUTABLE.get(), "api", endpoint], stdout=stream, stderr=subprocess.PIPE, check=True, timeout=120)
+            subprocess.run([_GH_EXECUTABLE.get(), "api", endpoint], stdout=stream, stderr=subprocess.PIPE, check=True, timeout=_github_timeout(120))
             stream.seek(0)
             return stream.read(expected_size + 1)
 

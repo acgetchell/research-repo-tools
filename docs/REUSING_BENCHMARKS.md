@@ -1,5 +1,7 @@
 # Reusing benchmark acquisitions
 
+<!-- rumdl-configure-file { "MD033": { "allowed-elements": ["a"] } } -->
+
 Consumers own workloads, scientific acceptance, output declarations, and thin
 recipe/workflow wiring. The shared package owns acquisition, trial receipts,
 validation, archive conversion, and evidence mechanics. See the
@@ -344,7 +346,9 @@ SHA-256 hex digest of the exact bytes of the local `benchmark-dispatch.json`. If
 you can reconstruct the receipt from that ID and the saved request. If the original ID is unknown, preserve the handoff for reconciliation.
 Review and publication authenticate the live run, hosted input artifact and successful verifier for that original attempt.
 
-### Adopt the v0.3.7 staged benchmark workflow
+<a id="adopt-the-v037-staged-benchmark-workflow"></a>
+
+### Adopt the staged benchmark workflow
 
 In each repository that stages release benchmarks, include the workflow update in the same adoption PR as the RRT pin and lockfile.
 Render the workflow from the new pin into a new file and compare it with the checked-in copy. Substitute the repository owner and name.
@@ -359,6 +363,21 @@ settings and archive name. Remove the old `benchmark-job` and `benchmark-step` o
 Replace any repository-local final draft check with the shared job. Check the rendered sequence in the adoption PR:
 `runtime`, `fetch`, `verify`, then `confirm-draft`. On the next staged release, retain the successful run with the release evidence.
 Repositories that publish without staged benchmarks only need the applicable parts of the pin upgrade.
+
+When adopting v0.3.8, update the workflow even if you already use v0.3.7.
+Check that `confirm-draft` allows 270 minutes. The release, paginated inventory,
+tag ref and up to five annotated tag objects can take eight reads. Three
+ten-minute attempts per read plus one- and two-second backoffs take up to
+240 minutes and 24 seconds. The 241-minute read budget leaves 29 minutes
+for setup and failure reporting.
+
+The `fetch` job allows 330 minutes. It checks the draft before and after
+downloading the staged files. Two inventory checks and up to 64 downloads
+cannot each use their full retry allowance in one job. They share a
+300-minute deadline, leaving 30 minutes for setup, upload and reporting.
+In both jobs, authenticating earlier attempts uses the same deadline.
+An expired deadline alone does not authorize recovery. Require the hosted
+marker described below and keep the original transfer.
 
 The final job reads the numeric draft ID, the tag's commit and the complete inventory after the staged bytes have been verified.
 It checks each asset's ID, name, size, digest and uploaded state. Deleting and uploading identical bytes creates a new ID and fails confirmation.

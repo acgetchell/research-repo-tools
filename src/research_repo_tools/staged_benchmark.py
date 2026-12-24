@@ -23,16 +23,25 @@ from research_repo_tools.release_assets import ReleaseTarget, _observe_release_t
 from research_repo_tools.release_interfaces import _checkout, _native_policy_bytes, _parse_evidence_policy, _registry_evidence_policy
 from research_repo_tools.release_publishing import _settings
 from research_repo_tools.release_staging import _read, receive_release_assets, staged_inventory
-from research_repo_tools.release_validation import _python_package, _transient_read, api, distribution_names, parse_release_json
+from research_repo_tools.release_validation import _GH_READ_DEADLINE, _python_package, _transient_read, api, distribution_names, parse_release_json
 from research_repo_tools.release_workflow import _NATIVE, _configuration, _runner_value
 
 
 def hosted_benchmark(settings: Config, args: argparse.Namespace) -> None:
     """Authenticate the current job against the staged benchmark dispatch."""
-    try:
+    # Include authentication of previous attempts in the same read budget.
+    minutes = {"receive-benchmark": 300, "confirm-benchmark": 241}.get(args.operation)
+    if minutes is None:
         _verify_benchmark_dispatch(settings, args)
+        return
+    deadline = time.monotonic() + minutes * 60
+    if (outer := _GH_READ_DEADLINE.get()) is not None:
+        deadline = min(deadline, outer)
+    try:
+        with _GH_READ_DEADLINE.set(deadline):
+            _verify_benchmark_dispatch(settings, args)
     except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as error:
-        if args.operation in ("receive-benchmark", "confirm-benchmark") and _transient_read(error) and "GITHUB_OUTPUT" in os.environ:
+        if _transient_read(error) and "GITHUB_OUTPUT" in os.environ:
             with Path(os.environ["GITHUB_OUTPUT"]).open("ab") as stream:
                 stream.write(b"transient_read=true\n")
         raise

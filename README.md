@@ -526,7 +526,7 @@ BSD-3-Clause. See [LICENSE][license].
 [shared-rules]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/RUNNING_CHECKS.md#shared-github-actions-rules
 [supplier-adoption]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/UPDATING_DEPENDENCIES.md#automatically-adopting-a-published-supplier
 [supplier-workflows]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/UPDATING_DEPENDENCIES.md#reviewing-supplier-workflow-pins
-[staged-adoption]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/REUSING_BENCHMARKS.md#adopt-the-v037-staged-benchmark-workflow
+[staged-adoption]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/REUSING_BENCHMARKS.md#adopt-the-staged-benchmark-workflow
 [raw-review]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/REUSING_BENCHMARKS.md#reviewing-a-large-archived-payload
 [timing-guide]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/TIMING_COMMANDS.md
 [toolchain]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/INSTALLING.md

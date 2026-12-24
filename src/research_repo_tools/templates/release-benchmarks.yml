@@ -73,8 +73,9 @@ jobs:
   fetch:
     needs: runtime
     runs-on: ubuntu-24.04
-    # Allow the staged file downloads to finish their bounded retries.
-    timeout-minutes: 210
+    # 300 minutes shared by both inventory checks, recovery and all downloads.
+    # Reserve another 30 minutes for runtime setup, upload and failure reporting.
+    timeout-minutes: 330
     permissions:
       actions: read
       contents: write
@@ -170,8 +171,9 @@ jobs:
   confirm-draft:
     needs: [runtime, verify]
     runs-on: ubuntu-24.04
-    # The draft, inventory and tag reads each have a separate retry budget.
-    timeout-minutes: 120
+    # Eight reads with three ten-minute attempts plus backoff fit in 241
+    # minutes. Leave 29 minutes for runtime setup and the recovery marker.
+    timeout-minutes: 270
     permissions:
       actions: read
       contents: write

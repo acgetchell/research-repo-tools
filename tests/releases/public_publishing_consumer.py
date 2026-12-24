@@ -1,5 +1,6 @@
 """Installed publication/configuration/CLI contracts with inert synthetic evidence."""
 
+import argparse
 import contextlib
 import hashlib
 import http.client
@@ -72,6 +73,142 @@ def tag_checkout(root: Path, *, cargo: bool = False, publishing: bool = False) -
 
 
 class TestPublishingConsumer:
+    def test_benchmark_jobs_reserve_setup_and_recovery_time(self):
+        jobs = yaml.safe_load(changelog.template("release-benchmarks.yml", owner="example", repository="project"))["jobs"]
+        # Release, paginated inventory, tag ref and up to five tag objects.
+        confirmation = 8 * (3 * 600 + 1 + 2)
+        assert jobs["confirm-draft"]["timeout-minutes"] * 60 >= confirmation + 29 * 60
+        assert jobs["fetch"]["timeout-minutes"] >= 300 + 30
+
+    @pytest.mark.parametrize("operation, minutes", [("receive-benchmark", 300), ("confirm-benchmark", 241)])
+    def test_benchmark_draft_reads_share_one_deadline(self, operation, minutes, monkeypatch):
+        from research_repo_tools import release_assets, release_validation, staged_benchmark
+
+        now = 100.0
+        clock = SimpleNamespace(monotonic=lambda: now)
+        monkeypatch.setattr(staged_benchmark, "time", clock)
+        monkeypatch.setattr(release_validation, "time", clock)
+        output = self.root / "output"
+        monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+        metadata = Recorder(returns(subprocess.CompletedProcess([], 0, b"{}")))
+        download = Recorder(returns(b"x"))
+        monkeypatch.setattr(release_assets, "run_command_bytes", metadata)
+        monkeypatch.setattr(release_assets, "_download_once", download)
+
+        def check(settings, args):
+            nonlocal now
+            now += minutes * 60 - 10
+            if args.operation == "receive-benchmark":
+                release_assets._download(self.root, "example/project", 14, 1)
+                assert download.calls[0].args[4] == 10
+                now += 6
+            release_assets._github_read(self.root, ["api", "releases/9"])
+            assert metadata.calls[0].kwargs["timeout"] == (4 if download.calls else 10)
+            now += 10
+            release_assets._github_read(self.root, ["api", "releases/9/assets"])
+
+        monkeypatch.setattr(staged_benchmark, "_verify_benchmark_dispatch", check)
+        with pytest.raises(ValueError, match="deadline expired"):
+            staged_benchmark.hosted_benchmark(self.settings("pypi"), argparse.Namespace(operation=operation))
+        assert len(metadata.calls) == 1
+        assert not output.exists()
+        assert release_validation._GH_READ_DEADLINE.get() is None
+
+    @pytest.mark.parametrize("operation", ["confirm-benchmark", "receive-benchmark"])
+    @pytest.mark.parametrize("status, attempts", [(503, 3), (403, 1)])
+    def test_benchmark_draft_final_annotated_read(self, operation, status, attempts, monkeypatch):
+        from research_repo_tools import release_assets, release_validation, staged_benchmark
+
+        target = ReleaseTarget("example/project", "v1.2.3", 9, "a" * 40, "v1.2.3")
+        asset = {"id": 14, "name": "sample.tar.gz", "size": 1, "state": "uploaded", "digest": "sha256:" + hashlib.sha256(b"x").hexdigest()}
+        record = {"size": 1, "sha256": asset["digest"][7:]}
+        transfer = json.dumps(
+            {
+                "schema": "research-repo-tools/release-asset-batch/v1",
+                "state": "complete",
+                "target": json.loads(serialize_release_target(target)),
+                "dependencies_sha256": "0" * 64,
+                "assets": {asset["name"]: {"id": 14, **record}},
+                "inputs": {asset["name"]: record},
+            }
+        )
+        inputs = {"tag": target.tag, "transfer": transfer, "digest": hashlib.sha256(transfer.encode()).hexdigest()}
+        root = self.root.resolve()
+        event, output = root / "event.json", root / "output"
+        event.write_bytes(json.dumps({"inputs": inputs}).encode())
+        output.write_bytes(b"")
+        for name, value in {
+            "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "GITHUB_REPOSITORY": target.repository,
+            "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_EVENT_PATH": str(event),
+            "GITHUB_SHA": target.commit,
+            "GITHUB_REF": "refs/tags/v1.2.3",
+            "GITHUB_OUTPUT": str(output),
+        }.items():
+            monkeypatch.setenv(name, value)
+        release = dict(
+            id=9,
+            url="https://api.github.com/repos/example/project/releases/9",
+            tag_name=target.tag,
+            name=target.tag,
+            draft=True,
+            immutable=False,
+            prerelease=False,
+            assets=[],
+        )
+        annotations = [c * 40 for c in "bcdef"]
+        requests, sleeps, downloads = [], [], []
+        fetch = operation == "receive-benchmark"
+        # On the longest confirmation path, every earlier read succeeds only
+        # on its final attempt. Charge each attempt its entire allowance.
+        slow_confirmation = not fetch and status == 503
+        args = ["--root", str(self.root), "release", "workflow", operation, "--repository", target.repository]
+        if fetch:
+            args.extend(["--directory", str(root / "incoming")])
+
+        def read(program, arguments, *, cwd, timeout):
+            assert program == "gh" and cwd.samefile(self.root)
+            endpoint = arguments[-1].removeprefix("repos/example/project/")
+            requests.append(endpoint)
+            assert timeout == 600
+            if slow_confirmation and endpoint != "git/tags/" + annotations[-1] and requests.count(endpoint) < 3:
+                raise subprocess.TimeoutExpired(arguments, timeout)
+            match endpoint:
+                case "releases/9":
+                    body = release
+                case "releases/9/assets?per_page=100":
+                    body = [[asset]]
+                case "git/ref/tags/v1.2.3":
+                    obj = {"type": "commit", "sha": target.commit} if fetch and not downloads else {"type": "tag", "sha": annotations[0]}
+                    body = {"ref": "refs/tags/v1.2.3", "object": obj}
+                case _:
+                    index = annotations.index(endpoint.removeprefix("git/tags/"))
+                    if index == 4:
+                        raise subprocess.CalledProcessError(1, arguments, stderr=f"HTTP {status}".encode())
+                    body = {"sha": annotations[index], "object": {"type": "tag", "sha": annotations[index + 1]}}
+            return subprocess.CompletedProcess(arguments, 0, json.dumps(body).encode())
+
+        def download(root, repository, identifier, limit, timeout, environment):
+            downloads.append((identifier, timeout))
+            return b"x"
+
+        monkeypatch.setattr(release_assets, "run_command_bytes", read)
+        monkeypatch.setattr(release_assets, "_download_once", download)
+        clock = SimpleNamespace(sleep=sleeps.append, monotonic=lambda: len(requests) * 600 + sum(sleeps))
+        monkeypatch.setattr(release_validation, "time", clock)
+        monkeypatch.setattr(staged_benchmark, "time", clock)
+        assert cli.main(args) == 1
+        assert requests.count("git/tags/" + annotations[-1]) == attempts
+        if slow_confirmation:
+            assert sleeps == [1, 2] * 8
+            assert clock.monotonic() == 8 * (3 * 600 + 3)
+        else:
+            assert sleeps == ([1, 2] if attempts == 3 else [])
+        assert output.read_bytes() == (b"transient_read=true\n" if attempts == 3 else b"")
+        assert downloads == ([(14, 600)] if fetch else [])
+        assert not (self.root / "incoming").exists()
+
     def test_visibility_cli_checks_completed_assets_and_checksum_without_a_checkout(self):
         repository, tag, name = "example/project", "v1.2.3", "benchmark-1.2.3.tar.gz"
         version_url = "https://crates.io/api/v1/crates/sample/1.2.3"
@@ -1086,6 +1223,17 @@ class TestPublishingConsumer:
                     assert result.returncode == status, result.stderr
                     if status:
                         assert b"Rerun all jobs of the original dispatch" in result.stderr
+
+    def test_exported_release_guides(self):
+        from tests.fixtures.release_guides import check_guide_pair
+
+        guides = []
+        for name in ("RELEASING.md", "RECOVERING_RELEASES.md"):
+            assert cli.main(["--root", str(self.root), "templates", name, "--output", name]) == 0
+            payload = (self.root / name).read_bytes()
+            assert payload == changelog.template(name).encode("utf-8")
+            guides.append(payload.decode("utf-8"))
+        check_guide_pair(*guides, benchmarks=True)
 
     def test_installed_resources_and_bounded_dependency_policy(self):
         for name in ["RECOVERING_RELEASES.md", "RELEASING.md", "publish-crates.yml", "publish-python.yml", "publishing.toml"]:
