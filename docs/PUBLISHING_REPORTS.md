@@ -167,7 +167,8 @@ before inspecting the packaged name, version and clean Git commit. The files
 remain checked inputs through publication. Supply the same options for previews,
 writes and checks. Both `performance publish` and `performance readme` accept them.
 
-For example, the la-stack v0.6.0 public series uses the following inputs.
+For the [la-stack v0.6.0 example](../README.md#publish-peer-identities-from-a-retained-run),
+prepare a local view of the tagged run.
 Keep the original run archive, source, lockfile, measurement declaration,
 publication configuration and tooling pins byte-identical. Place the two
 archives outside the measured globs. When the project's pinned publisher
@@ -179,14 +180,6 @@ Start with the original publication settings, use relative links by omitting
 archive, measurement, release assertions, references, formatter and selectors.
 The original view stays in the measured harness. Use the updated executable's
 full path if it is outside `PATH`.
-
-```sh
-research-repo-tools --root ../la-stack performance publish target/local-view.toml \
-  --current-release v0.6.0 \
-  --current-revision 76e4e43977dd00bc4c2fd6b6efcf867ee7015da0 \
-  --crate-archive lu-solve/nalgebra target/peers/nalgebra-0.35.0.crate \
-  --crate-archive lu-solve/faer target/peers/faer-0.24.4.crate
-```
 
 When using tagged links, the existing tag must contain the exact candidate
 figure and CSV bytes. A changed local edition needs its own links. Repeat with

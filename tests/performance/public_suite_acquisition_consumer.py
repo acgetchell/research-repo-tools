@@ -379,6 +379,26 @@ class TestSuiteAcquisition(AcquisitionCase):
         assert "requires a Cargo package array" in capsys.readouterr().err
         assert not (self.root / "invalid.json").exists()
 
+    def test_profile_protects_lockfiles_declared_only_by_a_later_suite(self, capsys):
+        declaration = plan(self.log, ("shared", "later")).document()
+        later = declaration["suites"][1]["measurement"]
+        later["dependencies"] = {"peer": "peer.lock"}
+        later["dependency-records"] = {"criterion": "criterion.lock"}
+        for name, content in self.revisions[PAIR.current].items():
+            (self.root / name).write_bytes(content)
+        (self.root / "measurement.toml").write_bytes(tomli_w.dumps(declaration).encode())
+        (self.root / "profile.toml").write_bytes(b'schema=1\nmeasurement="measurement.toml"\nrelease="v1.1.0"\n[probes]\n')
+        args = ["--root", str(self.root), "performance", "profile", "profile.toml", "--output"]
+        for package in ("criterion", "peer"):
+            (self.root / f"{package}.lock").write_bytes(f'[[package]]\nname="{package}"\nversion="1.0.0"\n'.encode())
+        with substitute("research_repo_tools.measurement.resolve_revision", returns("b" * 40)):
+            assert main([*args, "profile.json"]) == 0, capsys.readouterr().err
+            for name in ("criterion.lock", "peer.lock"):
+                before = (self.root / name).read_bytes()
+                assert main([*args, name]) == 1
+                assert "duplicate target paths" in capsys.readouterr().err
+                assert (self.root / name).read_bytes() == before
+
     def test_cargo_record_declarations_require_unique_packages_and_a_common_export(self):
         declaration = json.loads(deterministic_json(plan(self.log, ("shared",)).document()))
         measurement = declaration["suites"][0]["measurement"]
@@ -391,13 +411,16 @@ class TestSuiteAcquisition(AcquisitionCase):
         with pytest.raises(ValueError, match="common exported harness"):
             parse_suite_plan(declaration)
 
-    @pytest.mark.parametrize("change", ["checksum", "source", "dependencies", "missing", "ambiguous", "matching", "overlay"])
+    @pytest.mark.parametrize("change", ["checksum", "source", "dependencies", "missing", "ambiguous", "matching", "overlay", "overlay-match", "overlay-absent"])
     def test_cargo_records_compare_exported_packages_before_timing(self, change, capsys):
         declaration = plan(self.log, ("shared",), sources=(*SUITE_SOURCES, "Cargo.lock")).document()
         measurement = declaration["suites"][0]["measurement"]
         measurement["dependency-records"] = {"criterion": "Cargo.lock"}
-        if change == "overlay":
+        if change.startswith("overlay"):
             measurement["harness"] = [*measurement["harness"], "Cargo.lock"]
+        if change == "overlay-absent":
+            # Only the common harness supplies the file. The baseline never exported it.
+            measurement["sources"] = SUITE_SOURCES
         (self.root / "measurement.toml").write_bytes(tomli_w.dumps(declaration).encode())
         record = {"name": "criterion", "version": "0.8.2", "source": "registry+https://private.example", "checksum": "a" * 64, "dependencies": ["a"]}
         baseline = dict(reversed(list(record.items())))
@@ -410,16 +433,18 @@ class TestSuiteAcquisition(AcquisitionCase):
         packages = [] if change == "missing" else [baseline]
         if change == "ambiguous":
             packages.append({**record, "version": "0.8.1"})
-        self.revisions[PAIR.baseline]["Cargo.lock"] = tomli_w.dumps({"package": [*packages, {"name": "extra", "version": "1"}]}).encode()
+        if change != "overlay-absent":
+            self.revisions[PAIR.baseline]["Cargo.lock"] = tomli_w.dumps({"package": [*packages, {"name": "extra", "version": "1"}]}).encode()
         self.revisions[PAIR.current]["Cargo.lock"] = b"# layout\r\n" + tomli_w.dumps({"package": [record]}).encode()
         (self.root / "Cargo.toml").write_bytes(self.revisions[PAIR.current]["Cargo.toml"])
         args = ["--root", str(self.root), "performance", "measure", "measurement.toml", PAIR.current, PAIR.baseline]
         status = main([*args, "--payload", "run.json", "--manifest", "evidence.json", "--progress", "none"])
         error = capsys.readouterr().err
         assert "private.example" not in error
-        if change != "matching":
+        if change not in {"matching", "overlay-match"}:
             assert status == 1
-            assert {"missing": "missing", "ambiguous": "ambiguous"}.get(change, "differs") in error
+            expected = {"missing": "missing", "ambiguous": "ambiguous", "overlay-absent": "missing exported lockfile"}
+            assert expected.get(change, "differs") in error
             assert "criterion" in error
             assert not self.log.exists() or b" measure " not in self.log.read_bytes()
             assert not (self.root / "run.json").exists()

@@ -246,11 +246,15 @@ def run(args: argparse.Namespace, settings: Config) -> int:
             if isinstance(raw.get("measurement"), str):
                 from research_repo_tools.measurement import MeasurementConfig, load_measurement
                 from research_repo_tools.publication import _inventory
+                from research_repo_tools.suite_measurement import SuiteMeasurementPlan
 
                 selected = load_measurement(settings.root, raw["measurement"])
                 protected.extend((raw["measurement"], *_inventory(settings.root, selected.sources), *_inventory(settings.root, selected.harness)))
-                config = selected if isinstance(selected, MeasurementConfig) else selected.measurement
-                protected.extend(path for _, path in (*config.dependencies, *config.dependency_records))
+                # The suite controller inherits only the first suite's dependencies.
+                plans = (suite.measurement for suite in selected.suites) if isinstance(selected, SuiteMeasurementPlan) else (selected,)
+                for plan in plans:
+                    config = plan if isinstance(plan, MeasurementConfig) else plan.measurement
+                    protected.extend(path for _, path in (*config.dependencies, *config.dependency_records))
             protected = list(dict.fromkeys(protected))
             _validate_distinct_paths((output, *(_path(settings.root, name) for name in protected)))
             data = capture_profile(settings.root, args.configuration)

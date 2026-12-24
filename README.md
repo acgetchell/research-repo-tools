@@ -358,6 +358,24 @@ If published releases predate the workload, follow the [benchmark series
 procedure][series-guide]. For a preparation PR that includes a large raw payload,
 use the [receipt-backed review procedure][raw-review].
 
+### Publish peer identities from a retained run
+
+To add packaged Git revisions and archive checksums to an existing report,
+prepare a [local publication view][peer-identities] and supply the original
+crate archives by series name. This example uses the la-stack v0.6.0 run.
+Run the updated publisher from its own environment to keep the measured
+tooling pins and configuration unchanged.
+
+```sh
+research-repo-tools --root ../la-stack performance publish target/local-view.toml \
+  --current-release v0.6.0 \
+  --current-revision 76e4e43977dd00bc4c2fd6b6efcf867ee7015da0 \
+  --crate-archive lu-solve/nalgebra target/peers/nalgebra-0.35.0.crate \
+  --crate-archive lu-solve/faer target/peers/faer-0.24.4.crate
+```
+
+Repeat with `--check` to verify that the README, CSV and SVG are current.
+
 ### Historical benchmark evidence
 
 To check which commit an archived benchmark tag identifies, use the
@@ -492,6 +510,7 @@ BSD-3-Clause. See [LICENSE][license].
 [notebooks-guide]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/RUNNING_NOTEBOOKS.md
 [papers-guide]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/BUILDING_PAPERS.md
 [calibration-guide]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/CALIBRATING_CRITERION.md
+[peer-identities]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/PUBLISHING_REPORTS.md#publishing-peer-identities
 [performance-guide]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/RECORDING_PERFORMANCE.md
 [pypi]: https://pypi.org/project/research-repo-tools/
 [msrv-guide]: https://github.com/acgetchell/research-repo-tools/blob/main/docs/UPDATING_DEPENDENCIES.md#selecting-additional-cargo-minimums
