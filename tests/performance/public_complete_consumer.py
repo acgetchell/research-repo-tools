@@ -779,6 +779,18 @@ raw-files=["benchmark.json", "estimates.json", "sample.json", "tukey.json"]
             with pytest.raises(ValueError):
                 DiscoveredSeries("empty", "current", ("absent*",)).resolve(("library / 2",))
 
+    def test_legacy_harness_lockfile_without_checksum_cannot_authenticate_a_peer(self, tmp_path):
+        root = tmp_path / "current"
+        root.mkdir()
+        config = presentation_fixture(root).replace('label="Peer"', 'label="Peer", label-version="dependency.reference"')
+        evidence = measured(tmp_path)
+        publish_evidence(evidence, root / "run.json", root / "envelope.json")
+        (root / "publication.toml").write_bytes(config.encode())
+        plan = load_publication(root, "publication.toml", artifacts_only=True)
+        assert b"Peer 2.0.0" in dict(plan.outputs)["exports/timings.csv"]
+        with pytest.raises(ValueError, match="reference locked checksum"):
+            load_publication(root, "publication.toml", artifacts_only=True, crate_archives={"Reference reused": "peer.crate"})
+
     def test_reusable_publication_identities_recorded_labels_and_render_only(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -797,6 +809,8 @@ raw-files=["benchmark.json", "estimates.json", "sample.json", "tukey.json"]
             for name in ("run.json", "envelope.json"):
                 (root / name).unlink()
             plan = load_publication(root, "publication.toml", identities=identities, artifacts_only=True)
+            with pytest.raises(ValueError, match="retained lockfile declaration"):
+                load_publication(root, "publication.toml", identities=identities, artifacts_only=True, crate_archives={"Reference reused": "peer.crate"})
             publish_publication(plan)
             assert (root / "README.md").read_bytes() == original
             assert b"Peer 2.0.0" in (root / "figures/coordinates.svg").read_bytes()

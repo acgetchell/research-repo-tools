@@ -374,6 +374,22 @@ class TestSuiteAcquisition(AcquisitionCase):
         assert context["dependency-record.criterion"] == hashlib.sha256(deterministic_json(package)).hexdigest()
         assert "source-export" not in context and not self.log.exists()
         assert lock.read_bytes() == original
+        lock.write_bytes(b'[package]\nname="criterion"\n')
+        assert main([*args, "invalid.json"]) == 1
+        assert "requires a Cargo package array" in capsys.readouterr().err
+        assert not (self.root / "invalid.json").exists()
+
+    def test_cargo_record_declarations_require_unique_packages_and_a_common_export(self):
+        declaration = json.loads(deterministic_json(plan(self.log, ("shared",)).document()))
+        measurement = declaration["suites"][0]["measurement"]
+        measurement["dependency-records"] = {"criterion": "Cargo.lock"}
+        measurement["dependencies"] = {"criterion": "other.lock"}
+        with pytest.raises(ValueError, match="unique names"):
+            parse_suite_plan(declaration)
+        del measurement["dependencies"]
+        measurement["harness-mode"] = "independent"
+        with pytest.raises(ValueError, match="common exported harness"):
+            parse_suite_plan(declaration)
 
     @pytest.mark.parametrize("change", ["checksum", "source", "dependencies", "missing", "ambiguous", "matching", "overlay"])
     def test_cargo_records_compare_exported_packages_before_timing(self, change, capsys):
@@ -423,8 +439,12 @@ class TestSuiteAcquisition(AcquisitionCase):
         with pytest.raises(ValueError, match="declaration"):
             validate_run_policy(evidence, load_measurement(self.root, "measurement.toml"))
         damaged = json.loads(evidence.payload)
-        damaged["units"][0]["observations"]["current"]["source"]["context"]["dependency-record.criterion"] = "invalid"
+        context = damaged["units"][0]["observations"]["current"]["source"]["context"]
+        context["dependency-record.criterion"] = "invalid"
         with pytest.raises(ValueError, match="package record"):
+            parse_suite_run(replace(evidence, payload=deterministic_json(damaged)))
+        del context["dependency-record.criterion"]
+        with pytest.raises(ValueError, match="package records differ"):
             parse_suite_run(replace(evidence, payload=deterministic_json(damaged)))
 
     def test_report_checks_select_only_indexed_historical_declarations(self, capsys):
@@ -444,6 +464,14 @@ class TestSuiteAcquisition(AcquisitionCase):
         acquire = [*args, "measure", "active.toml", PAIR.current, PAIR.baseline, *paths, "--progress", "none"]
         promote = [*args, "promote", "report.toml"]
         check = [*promote, "--check"]
+        unmapped = f'[retained-measurements]\n"{"0" * 64}" = "frozen.toml"\n'.encode()
+        report.write_bytes(config.split(b"measurement=")[0] + unmapped)
+        assert main(check) == 1
+        assert "requires an active measurement" in capsys.readouterr().err
+        report.write_bytes(config + unmapped + b"[initialization]\nallow-empty=true\ndirectories=[]\nguards=[]\n")
+        assert main(check) == 1
+        assert "require indexed runs" in capsys.readouterr().err
+        report.write_bytes(config)
         assert main(acquire) == 0
         assert main([*promote, *paths]) == 0
         history = self.root / "history"
@@ -1251,6 +1279,16 @@ class TestSuiteAcquisition(AcquisitionCase):
         )
         assert "| 1 | 0 |" in render_run_table(both, layout)
         assert b"<svg" in render_run_ratios(both, layout)
+        cross_suite = replace(
+            layout,
+            series=(layout.series[1], SeriesSelection("new/current", "New", (("case", "new/case"),))),
+            comparisons=(("shared/current", "new/current"),),
+        )
+        table = render_run_table(both, cross_suite)
+        assert "Selected ratios suppressed" in table and "different collection units" in table
+        assert "in the selected suites and phases" in table and "| unavailable | unavailable |" in table
+        with pytest.raises(ValueError, match="different collection units"):
+            render_run_ratios(both, cross_suite)
         raw = json.loads(both.payload)
         source = raw["units"][0]["observations"]["current"]["source"]
         source["context"]["environment"] = '{"FLAGS":"different"}'
@@ -1529,7 +1567,8 @@ class TestSuiteAcquisition(AcquisitionCase):
         history = SeriesHistory(series.declaration, ((PAIR.baseline, 1, "a" * 40, None),))
         return self.acquire_series(declaration, SeriesBaseline(PAIR.current, history)), history
 
-    def test_publish_verified_peer_archives_from_shared_working_tree(self, capsys):
+    @pytest.mark.parametrize("lock_scope", ["harness", "export"])
+    def test_publish_verified_peer_archives_from_shared_working_tree(self, capsys, lock_scope):
         packages = []
         archives = {}
         for name, version, commit in (("left", "2.0.0", "c" * 40), ("right", "3.0.0", "d" * 40)):
@@ -1556,6 +1595,10 @@ class TestSuiteAcquisition(AcquisitionCase):
             dependencies={name: "Cargo.lock" for name in archives},
             series=[{"name": name, "phase": "current", "rows": {"one": name}} for name in cases],
         )
+        if lock_scope == "export":
+            measurement["dependency-records"] = measurement.pop("dependencies")
+            measurement["harness"].remove("Cargo.lock")
+            measurement["sources"] = [*measurement["sources"], "Cargo.lock"]
         measurement["raw-files"] = []
         for phase in measurement["phases"].values():
             del phase["discovery"]
@@ -1673,8 +1716,12 @@ class TestSuiteAcquisition(AcquisitionCase):
         assert main([*command, *options, *options[:3]]) == 1
         assert "duplicate" in capsys.readouterr().err
         (self.root / "Cargo.lock").write_bytes(b"# different bytes\n" + (self.root / "Cargo.lock").read_bytes())
-        with pytest.raises(ValueError, match="harness"):
-            load_publication(self.root, "view.toml", crate_archives=pairs)
+        if lock_scope == "export":
+            with pytest.raises(ValueError, match="original exported lockfile"):
+                load_publication(self.root, "view.toml", artifacts_only=True, crate_archives=pairs)
+        else:
+            with pytest.raises(ValueError, match="harness"):
+                load_publication(self.root, "view.toml", crate_archives=pairs)
         assert {path: path.read_bytes() for path in outputs} == outputs
         assert snapshot(self.root / "history") == original
 
