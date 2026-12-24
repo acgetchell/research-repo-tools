@@ -69,7 +69,9 @@ def _asset_name(value: str) -> str:
 
 
 def _gh(root: Path, args: list[str]) -> bytes:
-    return run_command_bytes("gh", args, cwd=root, timeout=600).stdout
+    from research_repo_tools.release_validation import _github_timeout
+
+    return run_command_bytes("gh", args, cwd=root, timeout=_github_timeout(600)).stdout
 
 
 def _github_read(root: Path, args: list[str]) -> bytes:
@@ -519,9 +521,11 @@ def require_draft(release: GitHubRelease) -> None:
 
 
 def _download(root: Path, repository: str, identifier: int, limit: int, *, timeout: float = 600, environment: dict[str, str] | None = None) -> bytes:
-    from research_repo_tools.release_validation import retry_github_read
+    from research_repo_tools.release_validation import _github_timeout, retry_github_read
 
-    return retry_github_read(f"{repository}/releases/assets/{identifier}", lambda: _download_once(root, repository, identifier, limit, timeout, environment))
+    return retry_github_read(
+        f"{repository}/releases/assets/{identifier}", lambda: _download_once(root, repository, identifier, limit, _github_timeout(timeout), environment)
+    )
 
 
 def _download_once(root: Path, repository: str, identifier: int, limit: int, timeout: float, environment: dict[str, str] | None) -> bytes:
