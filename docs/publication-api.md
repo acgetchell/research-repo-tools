@@ -27,7 +27,7 @@ Import from `research_repo_tools.publication`:
 | `replace_section(document, markers, content)` | Require exactly one ordered pair and replace only its interior; document is bytes, content is text |
 | `verify_tagged_files(root, tag, files, *, revision=None)` | Compare raw regular-file blobs at a required local tag with supplied bytes; optionally require its commit ID; return the resolved commit |
 
-Import `load_publication(root, configuration, *, identities=None, artifacts_only=False)` from
+Import `load_publication(root, configuration, *, identities=None, artifacts_only=False, crate_archives=None)` from
 `research_repo_tools.publication_config` to parse a publication TOML file,
 validate shared comparison evidence, and return a `PublicationPlan`.
 The [declarative contract](DECLARING_PERFORMANCE.md#reusable-publication)
@@ -222,7 +222,7 @@ first when immutable archival is required.
 | `release` | Requires `measurement`; defaults to true for document publication and false for artifact-only rendering; false permits policy-checked absolute evidence |
 | `rows` | Ordered nonempty array of `{key, label}` with optional finite numeric `coordinate`; coordinates required and unique for a plot |
 | `schema` | Integer `2` |
-| `series` | Ordered nonempty array of `{name, label, rows}`; `name` identifies an existing retained view, `rows` maps configured row keys to exact semantic benchmark IDs within that view |
+| `series` | Ordered nonempty array of `{name, label, rows}` with optional `label-version` of `release` or `dependency.NAME`. The name selects a retained view and rows map keys to exact benchmark IDs within it |
 | `statistic` | Explicit recorded `mean` or `median` |
 | `svg` | Optional point-ratio figure; requires exactly one comparison |
 | `table` | Optional Markdown style table; controls headings, interval placement, shared timing legend and independently selected comparison columns; see [style fields](complete-run-api.md#configured-presentation) |
@@ -238,8 +238,12 @@ them preserves the default output. Table options never change CSV,
 figures, source estimates or comparison arithmetic. Nested unknown keys, invalid
 types and mismatched comparison heading counts fail before any output writes.
 Missing mappings require explicit unavailable policy; unmeasured or out-of-view
-mapped IDs always fail. Tables state selected, unavailable and omitted phase
-cases while the complete payload retains every raw case independently.
+mapped IDs always fail. Tables summarize distinct selected measurements,
+omitted cases and unavailable cells once for the view.
+
+For `dependency.NAME`, `crate_archives` maps the full selected series name
+to a root-relative crate file. The [peer publication guide](PUBLISHING_REPORTS.md#publishing-peer-identities)
+describes the lockfile checks, supplemental metadata and appended CSV fields.
 
 Tables, CSV and figures preserve original phase, revision, release and complete
 run identity. A peer view of baseline data is never relabeled as a current-phase

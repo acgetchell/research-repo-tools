@@ -4,12 +4,11 @@ import re
 from pathlib import Path
 
 from research_repo_tools.criterion import COMPARISON_SCHEMA, _markdown_text, parse_comparison, render_comparison, serialize_comparison_csv
-from research_repo_tools.evidence import Evidence, parse_evidence, serialize_evidence
+from research_repo_tools.evidence import Evidence, _string, parse_evidence, serialize_evidence
 from research_repo_tools.files import _markdown_files, _paths_alias, _read_if_present, _validate_distinct_paths
 from research_repo_tools.publication import PublicationPlan, _path, _publication_name, _relative_link, plan_outputs
-from research_repo_tools.publication_config import _table
 from research_repo_tools.release_pairs import ReleasePair
-from research_repo_tools.report_inventory import report_configuration
+from research_repo_tools.report_inventory import _ReportConfiguration, report_configuration
 
 __all__ = ["evidence_pair", "load_report_plan", "parse_report_pair", "render_report", "retained_paths"]
 
@@ -85,25 +84,24 @@ def render_report(evidence: Evidence, *, title: str = "Benchmark timings", prose
 
 
 def load_report_plan(root: Path, configuration: str, *, payload: str | None = None, manifest: str | None = None) -> PublicationPlan:
-    """Prepare promotion or offline current-report rerender using schema-1 TOML.
+    """Prepare promotion or offline current-report rerender using the declared schema.
 
     Configure current, archive, title and optional prose-file. Supply both new
     evidence paths to promote; omit both to select the current report's retained
     evidence. Historical pairs are immutable, and every output moves together.
     """
     root = root.resolve(strict=True)
-    config_bytes, document = report_configuration(root, configuration)
-    if type(document.get("schema")) is int and document["schema"] == 2:
-        from research_repo_tools.run_reports import load_run_report_plan
+    return _plan_report(root, configuration, report_configuration(root, configuration), payload=payload, manifest=manifest)
 
-        return load_run_report_plan(root, configuration, payload=payload, manifest=manifest)
-    raw = _table(document, "report", {"schema", "current", "archive", "title"}, {"prose-file", "initialization"})
-    if type(raw["schema"]) is not int or raw["schema"] != 1:
-        raise ValueError("report schema must be integer 1")
-    from research_repo_tools.evidence import _string
+
+def _plan_report(root: Path, configuration: str, config: _ReportConfiguration, *, payload: str | None = None, manifest: str | None = None) -> PublicationPlan:
+    config_bytes, raw = config
+    if raw["schema"] == 2:
+        from research_repo_tools.run_reports import _plan_run_report
+
+        return _plan_run_report(root, configuration, config, payload=payload, manifest=manifest)
 
     current, archive, title = (_string(raw[name], name) for name in ("current", "archive", "title"))
-    _publication_name(archive)
     current_path = _path(root, current)
     inputs = {configuration: config_bytes}
     prior = _read_if_present(current_path)

@@ -4,12 +4,12 @@ import csv
 import html
 import io
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 from fractions import Fraction
 from typing import Literal
 
-from research_repo_tools.complete_runs import CompleteRun, _ratio_incompatibilities, _run_digest, validate_run_evidence
+from research_repo_tools.complete_runs import CompleteRun, RunSeries, _ratio_incompatibilities, _run_digest, validate_run_evidence
 from research_repo_tools.criterion import (
     Comparison,
     ComparisonSet,
@@ -23,9 +23,9 @@ from research_repo_tools.criterion import (
     _statistic,
     _unit,
 )
-from research_repo_tools.evidence import Evidence, _string, _string_pairs, serialize_evidence
+from research_repo_tools.evidence import Evidence, Provenance, _string, _string_pairs, serialize_evidence
 from research_repo_tools.publication import TableLayout, _render_ratio_svg
-from research_repo_tools.suite_runs import SuiteRun, comparison_for_run
+from research_repo_tools.suite_runs import SeriesView, SuiteRun, comparison_for_run
 
 __all__ = [
     "CoordinatePlot",
@@ -73,20 +73,33 @@ class RunRow:
 
 
 @dataclass(frozen=True, slots=True)
+class _VerifiedCrate:
+    dependency: str
+    source: Provenance
+    commit: str
+    checksum: str
+
+
+@dataclass(frozen=True, slots=True)
 class SeriesSelection:
     """Named retained series, display label and (row key, full ID) mappings.
 
     Mappings may rename rows, but must select IDs belonging to the named view.
-    The original phase is taken only from evidence.
+    The original phase is taken only from evidence. Set dependency to the
+    recorded package name for a peer. Its label alone never implies provenance.
     """
 
     name: str
     label: str
     rows: tuple[tuple[str, str], ...]
+    dependency: str | None = field(default=None, kw_only=True)
+    _crate: _VerifiedCrate | None = field(default=None, kw_only=True, repr=False)
 
     def __post_init__(self) -> None:
         _string(self.name, "series name")
         _string(self.label, "series label")
+        if self.dependency is not None:
+            _string(self.dependency, "dependency name")
         rows = _string_pairs(self.rows, "row key", "benchmark")
         _unique(tuple(key for key, _ in rows), "series row keys")
         _unique(tuple(full_id for _, full_id in rows), "series benchmark mappings")
@@ -134,7 +147,41 @@ class RunLayout:
         object.__setattr__(self, "comparisons", pairs)
 
 
-def _select(evidence: Evidence, layout: RunLayout) -> tuple[CompleteRun | SuiteRun, dict[str, dict[str, Estimate]]]:
+def _series_source(evidence: Evidence, run: CompleteRun | SuiteRun, view: RunSeries | SeriesView) -> tuple[str, Provenance]:
+    """Resolve the unique owning observation even when a presentation row is absent."""
+    if isinstance(run, SuiteRun) and view.rows:
+        suite, _, source = run.observation(view.phase, view.rows[0][1])
+        return suite, source
+    return "", dict(evidence.sources)[view.phase]
+
+
+@dataclass(frozen=True, slots=True)
+class _Origin:
+    item: SeriesSelection
+    phase: str
+    suite: str
+    source: Provenance
+
+    def __post_init__(self) -> None:
+        crate = self.item._crate
+        if crate and (crate.dependency != self.item.dependency or crate.source != self.source):
+            raise ValueError("supplemental package belongs to a different observation")
+        if self.item.dependency is not None:
+            _string(dict(self.source.context).get("dependency." + self.item.dependency), "recorded dependency version")
+
+    def attribution(self, *, compact: bool = False, include_phase: bool = True) -> str:
+        if self.item.dependency is None:
+            return _measurement(self.phase, self.source, compact=compact)
+        crate = self.item._crate
+        phase = f"{self.phase} phase, " if include_phase else ""
+        if crate is None:
+            return phase + ("dependency version only" if compact else "packaged commit and crate archive SHA-256 unavailable")
+        if compact:
+            return f"packaged Git commit {crate.commit[:12]}"
+        return f"{phase}packaged Git commit {crate.commit} and crate archive SHA-256 {crate.checksum} (supplemental metadata)"
+
+
+def _select(evidence: Evidence, layout: RunLayout) -> tuple[CompleteRun | SuiteRun, dict[str, dict[str, Estimate]], dict[str, _Origin]]:
     run = validate_run_evidence(evidence)
     if not isinstance(run, (CompleteRun, SuiteRun)):
         raise ValueError("select an explicit trial before table/plot/CSV presentation")
@@ -143,30 +190,90 @@ def _select(evidence: Evidence, layout: RunLayout) -> tuple[CompleteRun | SuiteR
     if layout.unit != policy.unit or layout.statistic not in policy.statistics:
         raise ValueError("selected statistic/unit must match the recorded measurement policy")
     selected = {}
+    origins = {}
     for item in layout.series:
         if item.name not in views:
             raise ValueError(f"unknown retained series: {item.name}")
         view = views[item.name]
+        origins[item.name] = _Origin(item, view.phase, *_series_source(evidence, run, view))
         allowed = set(dict(view.rows).values())
         cases = {case.full_id: case for case in phases[view.phase].cases}
         if any(full_id not in allowed for _, full_id in item.rows):
             raise ValueError(f"mapping is outside the retained series: {item.name}")
         selected[item.name] = {key: cases[full_id].estimate(layout.statistic) for key, full_id in item.rows}
-    return run, selected
+    return run, selected, origins
 
 
-def _attribution(evidence: Evidence, run: CompleteRun | SuiteRun, name: str, *, compact: bool = False) -> str:
-    view = next(item for item in run.series if item.name == name)
-    source = dict(evidence.sources)[view.phase]
-    if isinstance(run, SuiteRun) and view.rows:
-        _, _, source = run.observation(view.phase, view.rows[0][1])
+def _comparison_cases(origins: dict[str, _Origin]) -> dict[str, dict[str, tuple[str, str]]]:
+    """Index suite comparisons by display row while retaining the original phase and workload ID."""
+    return {name: {key: (origin.phase, full_id) for key, full_id in origin.item.rows} for name, origin in origins.items()}
+
+
+def _measurement(phase: str, source: Provenance, *, compact: bool = False) -> str:
     context = dict(source.context)
-    attribution = f"{view.phase} phase, {context['release']}"
+    attribution = f"{phase} phase, {context['release']}"
     if context.get("mode") == "working-tree":
         if compact:
             return f"{attribution} working tree based on {source.revision[:12]}"
         return f"{attribution} working-tree snapshot based on commit {source.revision}; measured source SHA-256 {source.source_sha256}"
     return f"{attribution}, revision {source.revision}"
+
+
+def _provenance_lines(origins: dict[str, _Origin]) -> list[str]:
+    groups: dict[tuple[str, Provenance], list[_Origin]] = {}
+    for origin in origins.values():
+        groups.setdefault((origin.phase, origin.source), []).append(origin)
+    lines = []
+    for (phase, source), members in groups.items():
+        repository = dict(source.context).get("repository")
+        projects = [origin.item.label for origin in members if origin.item.dependency is None]
+        label = ", ".join(projects) or "Measured repository"
+        if repository is not None:
+            label += f" ({repository})"
+        lines.append(f"- {_markdown_text(label)}: {_markdown_text(_measurement(phase, source))}.")
+        for origin in members:
+            if origin.item.dependency is not None:
+                lines.append(f"  - {_markdown_text(origin.item.label)}: {_markdown_text(origin.attribution(include_phase=False))}.")
+    return lines
+
+
+def _coverage(run: CompleteRun | SuiteRun, layout: RunLayout, origins: dict[str, _Origin], row_heading: str) -> str:
+    # Each selected trial has its own run identity. Within it, overlapping
+    # series may refer to the same measurement, even under different row keys.
+    counts = (
+        {(suite, phase): len(sample.cases) for suite, phase, sample, _ in run.observations}
+        if isinstance(run, SuiteRun)
+        else {("", phase): len(sample.cases) for phase, sample in run.phases}
+    )
+    scopes = {(origin.suite, origin.phase) for origin in origins.values()}
+    total = sum(counts.values())
+    inventory = sum(counts.get(scope, 0) for scope in scopes) if isinstance(run, SuiteRun) else total
+    shown = len({(origin.suite, origin.phase, case) for origin in origins.values() for _, case in origin.item.rows})
+    missing = sum(len(layout.rows) - len(item.rows) for item in layout.series)
+    suites = {suite for suite, _ in scopes}
+    suite = next(iter(suites)) if len(suites) == 1 else ""
+    subject = f"{_markdown_text(suite)} " if suite else ""
+    subject += "measurement" if inventory == 1 else "measurements"
+    if inventory != total:
+        if suite and len(scopes) == 1:
+            subject += f" in the {next(iter(scopes))[1]} phase"
+        elif not suite:
+            subject += " in the selected suites and phases"
+    if shown == inventory and not missing:
+        axis = "dimension" if row_heading.casefold() == "dimension" else "row"
+        rows = f"{len(layout.rows)} {axis}{'s' if len(layout.rows) != 1 else ''}"
+        libraries = {item.dependency for item in layout.series}
+        columns = f"{len(layout.series)} series"
+        if len(libraries) == len(layout.series) and len(libraries) > 1 and len(scopes) == 1 and suite:
+            columns = f"{len(libraries)} libraries"
+        summary = f"All {shown:,} {subject} are shown across {rows} and {columns}." if shown > 1 else f"The single {subject} is shown."
+    else:
+        summary = f"{shown:,} of {inventory:,} {subject} shown ({inventory - shown:,} omitted)."
+        if missing:
+            summary += f" {missing:,} unavailable cell{'s' if missing != 1 else ''}."
+    if inventory != total:
+        summary += f" The full release suite contains {total:,} measurements."
+    return summary
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -197,17 +304,17 @@ class RunTableStyle:
         if any(column not in ("ratio", "reduction") for column in columns) or len(set(columns)) != len(columns):
             raise ValueError("comparison columns must be unique ratio/reduction selections")
         object.__setattr__(self, "comparison_columns", columns)
-        for field in ("ratio_headings", "reduction_headings"):
-            if isinstance(getattr(self, field), str):
-                raise ValueError(f"{field} must be a sequence of headings")
-            object.__setattr__(self, field, tuple(_string(value, field) for value in getattr(self, field)))
+        for name in ("ratio_headings", "reduction_headings"):
+            if isinstance(getattr(self, name), str):
+                raise ValueError(f"{name} must be a sequence of headings")
+            object.__setattr__(self, name, tuple(_string(value, name) for value in getattr(self, name)))
         # Empty suffixes are deliberate; validate the rest as ordinary labels.
         if self.ratio_suffix != "":
             _string(self.ratio_suffix, "ratio suffix")
 
 
 def render_run_table(evidence: Evidence, layout: RunLayout, *, style: RunTableStyle | None = None) -> str:
-    """Render timings and selected point comparisons, preserving default output.
+    """Render timings and the selected point comparisons.
 
     Style controls only Markdown. Recorded estimates, CSV, plots and retained
     evidence are unchanged. Custom comparison headings retain explicit series
@@ -220,10 +327,10 @@ def render_run_table(evidence: Evidence, layout: RunLayout, *, style: RunTableSt
     for headings in (style.ratio_headings, style.reduction_headings):
         if headings and len(headings) != len(layout.comparisons):
             raise ValueError("comparison headings must match the number of layout comparisons")
-    run, selected = _select(evidence, layout)
+    run, selected, origins = _select(evidence, layout)
     comparisons = layout.comparisons if style.comparison_columns else ()
     reasons = () if not comparisons or isinstance(run, SuiteRun) else _ratio_incompatibilities(evidence, run)
-    phases = {item.name: item.phase for item in run.series}
+    cases = _comparison_cases(origins) if comparisons and isinstance(run, SuiteRun) else {}
     labels = {item.name: item.label for item in layout.series}
     caption = f"Run: `{_run_digest(*serialize_evidence(evidence))}`. Statistic: {layout.statistic}. Unit: {layout.unit}."
     if style.timing_legend:
@@ -238,7 +345,7 @@ def render_run_table(evidence: Evidence, layout: RunLayout, *, style: RunTableSt
             percentage = percentage.rstrip("0").rstrip(".")
         caption += f" Confidence level: {percentage}%."
     lines = [caption, ""]
-    lines.extend(f"- {_markdown_text(item.label)}: {_markdown_text(_attribution(evidence, run, item.name))}." for item in layout.series)
+    lines.extend(_provenance_lines(origins))
     headers = [_markdown_text(style.row_heading), *(_markdown_text(item.label) for item in layout.series)]
     meanings = []
     for index, (a, b) in enumerate(comparisons):
@@ -268,9 +375,11 @@ def render_run_table(evidence: Evidence, layout: RunLayout, *, style: RunTableSt
             )
         for a, b in comparisons:
             first, second = selected[a].get(row.key), selected[b].get(row.key)
-            row_reasons = _ratio_reasons(run, layout, a, b, row.key) if first is not None and second is not None else ()
-            ratio_notes.update(row_reasons)
-            if first is None or second is None or row_reasons or (reasons and phases[a] != phases[b]):
+            row_reasons = ()
+            if isinstance(run, SuiteRun) and first is not None and second is not None:
+                row_reasons = comparison_for_run(run, cases[a][row.key], cases[b][row.key])
+                ratio_notes.update(row_reasons)
+            if first is None or second is None or row_reasons or (reasons and origins[a].phase != origins[b].phase):
                 cells.extend("unavailable" for _ in style.comparison_columns)
             else:
                 pair = Comparison(row.key, first, second)
@@ -279,30 +388,29 @@ def render_run_table(evidence: Evidence, layout: RunLayout, *, style: RunTableSt
                     for column in style.comparison_columns
                 )
         lines.append("| " + " | ".join(cells) + " |")
-    lines.extend(["", "Intervals are recorded marginal timing intervals; ratios are point estimates, with no ratio intervals or significance claims."])
-    if style.ratio_headings and "ratio" in style.comparison_columns:
-        lines.append("Ratio is numerator time / denominator time; greater than one means less denominator time.")
-    if "reduction" in style.comparison_columns:
-        lines.append("Time reduction is 100 × (numerator − denominator) / numerator; positive means less denominator time.")
+    columns = style.comparison_columns if comparisons else ()
+    note = "Brackets show the recorded marginal timing intervals."
+    if columns:
+        metrics = "Ratios and time reductions" if len(columns) == 2 else "Ratios" if "ratio" in columns else "Time reductions"
+        note += f" {metrics} are point estimates without comparison intervals or significance claims."
+    lines.extend(["", note])
+    if "ratio" in columns:
+        lines.append("Ratio is numerator time / denominator time. Greater than one means less denominator time.")
+    if "reduction" in columns:
+        lines.append("Time reduction is 100 × (numerator − denominator) / numerator. Positive means less denominator time.")
+    suppressed = "ratios" if "ratio" in columns else "time reductions"
     if reasons:
-        lines.extend(["", "Cross-phase ratios suppressed: " + _markdown_text("; ".join(reasons))])
+        lines.extend(["", f"Cross-phase {suppressed} suppressed: " + _markdown_text("; ".join(reasons))])
     if ratio_notes:
-        lines.extend(["", "Selected ratios suppressed: " + _markdown_text("; ".join(sorted(ratio_notes)))])
+        lines.extend(["", f"Selected {suppressed} suppressed: " + _markdown_text("; ".join(sorted(ratio_notes)))])
     lines.extend(meanings)
-    lines.extend(["", "Selection coverage:"])
-    for item in layout.series:
-        view = next(view for view in run.series if view.name == item.name)
-        count = len(selected[item.name])
-        total = len(dict(run.phases)[view.phase].cases)
-        lines.append(
-            f"- {_markdown_text(item.label)}: {count} selected; {len(layout.rows) - count} unavailable rows; {total - count} phase cases omitted. Complete evidence is retained independently."
-        )
+    lines.extend(["", _coverage(run, layout, origins, style.row_heading)])
     return "\n".join(lines) + "\n"
 
 
 def serialize_run_csv(evidence: Evidence, layout: RunLayout) -> bytes:
     """UTF-8/LF long-form CSV; unavailable cells retain series/phase/run identity."""
-    run, selected = _select(evidence, layout)
+    _, selected, origins = _select(evidence, layout)
     output = io.StringIO(newline="")
     writer = csv.writer(output, lineterminator="\n")
     writer.writerow(
@@ -326,27 +434,37 @@ def serialize_run_csv(evidence: Evidence, layout: RunLayout) -> bytes:
             "lower",
             "upper",
             "confidence_level",
+            "source_kind",
+            "dependency",
+            "version",
         ]
     )
     identity = _run_digest(*serialize_evidence(evidence))
     for item in layout.series:
-        view = next(view for view in run.series if view.name == item.name)
-        phase_source = dict(evidence.sources)[view.phase]
+        origin = origins[item.name]
+        context = dict(origin.source.context)
+        release = context["release"]
+        dependency = item.dependency
+        version = context["dependency." + dependency] if dependency is not None else release
+        crate = item._crate
         benchmarks = dict(item.rows)
         for row in layout.rows:
-            source = phase_source
             estimate = selected[item.name].get(row.key)
-            if isinstance(run, SuiteRun) and estimate is not None:
-                _, _, source = run.observation(view.phase, benchmarks[row.key])
+            source = origin.source if estimate is not None or dependency is not None else dict(evidence.sources)[origin.phase]
+            revision, digest = source.revision, source.source_sha256
+            kind = context.get("mode", "repository")
+            if dependency is not None:
+                revision, digest = (crate.commit, crate.checksum) if crate else (None, None)
+                kind = "crate-archive" if crate else "version-only"
             writer.writerow(
                 [
                     identity,
                     item.name,
                     item.label,
-                    view.phase,
-                    source.revision,
-                    dict(source.context)["release"],
-                    source.source_sha256,
+                    origin.phase,
+                    revision,
+                    release,
+                    digest,
                     source.harness_sha256,
                     row.key,
                     row.label,
@@ -356,6 +474,9 @@ def serialize_run_csv(evidence: Evidence, layout: RunLayout) -> bytes:
                     layout.unit,
                     "available" if estimate is not None else "unavailable",
                     *(getattr(estimate, field) if estimate is not None else None for field in ("point", "lower", "upper", "confidence_level")),
+                    kind,
+                    dependency,
+                    version,
                 ]
             )
     return output.getvalue().encode("utf-8")
@@ -419,7 +540,7 @@ def render_coordinate_svg(evidence: Evidence, layout: RunLayout, plot: Coordinat
     Coordinates are supplied by consumers. Lines follow numeric x order and
     break at unavailable rows. No resampling, conversion or inference occurs.
     """
-    run, selected = _select(evidence, layout)
+    _, selected, origins = _select(evidence, layout)
     coordinates = [row.coordinate for row in layout.rows]
     if any(value is None for value in coordinates):
         raise ValueError("coordinate plots require a coordinate for every row")
@@ -433,7 +554,7 @@ def render_coordinate_svg(evidence: Evidence, layout: RunLayout, plot: Coordinat
     width, height = 960, 530 + 42 * len(layout.series)
     identity = _run_digest(*serialize_evidence(evidence))
     description = f"Run {identity}. {layout.statistic} timing ({layout.unit}). Recorded marginal timing intervals; no ratio interval or significance claim. "
-    description += " ".join(f"{item.label}: {_attribution(evidence, run, item.name)}." for item in layout.series)
+    description += " ".join(f"{item.label}: {origins[item.name].attribution()}." for item in layout.series)
     lines = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" role="img" aria-labelledby="title description" data-run-id="{identity}">',
         f'<title id="title">{_xml(plot.title)}</title>',
@@ -470,7 +591,7 @@ def render_coordinate_svg(evidence: Evidence, layout: RunLayout, plot: Coordinat
                 lines.append(
                     f'<path d="M {px:.6f} {lower:.6f} V {upper:.6f} M {px - 4:.6f} {lower:.6f} H {px + 4:.6f} M {px - 4:.6f} {upper:.6f} H {px + 4:.6f}" stroke-dasharray="none"/>'
                 )
-            tooltip = f"{item.label}, {row.label}, x={row.coordinate}: {_format_estimate(estimate, layout.unit)}; {_attribution(evidence, run, item.name)}"
+            tooltip = f"{item.label}, {row.label}, x={row.coordinate}: {_format_estimate(estimate, layout.unit)}; {origins[item.name].attribution()}"
             lines.append(
                 f'<circle cx="{px:.6f}" cy="{py:.6f}" r="{4 + index % 4}" fill="none" stroke-width="1.5" stroke-dasharray="none"><title>{_xml(tooltip)}</title></circle>'
             )
@@ -478,7 +599,7 @@ def render_coordinate_svg(evidence: Evidence, layout: RunLayout, plot: Coordinat
         lines.extend(
             [
                 f'<path d="M 55 {legend_y - 5} H 72" fill="none"/>',
-                f'<text x="80" y="{legend_y}" stroke="none">{_xml(item.label)} — {_xml(_attribution(evidence, run, item.name, compact=True))}</text>',
+                f'<text x="80" y="{legend_y}" stroke="none">{_xml(item.label)} — {_xml(origins[item.name].attribution(compact=True))}</text>',
                 f'<text x="80" y="{legend_y + 17}" stroke="none">{len(selected[item.name])} selected; {len(layout.rows) - len(selected[item.name])} unavailable rows</text>',
                 "</g>",
             ]
@@ -496,41 +617,34 @@ def render_coordinate_svg(evidence: Evidence, layout: RunLayout, plot: Coordinat
 
 def render_run_ratios(evidence: Evidence, layout: RunLayout) -> bytes:
     """One explicitly configured numerator/denominator point-ratio figure."""
-    run, selected = _select(evidence, layout)
+    run, selected, origins = _select(evidence, layout)
     if len(layout.comparisons) != 1:
         raise ValueError("ratio SVG requires exactly one comparison")
     a, b = layout.comparisons[0]
-    phases = {item.name: item.phase for item in run.series}
     reasons = () if isinstance(run, SuiteRun) else _ratio_incompatibilities(evidence, run)
-    if phases[a] != phases[b] and reasons:
+    if origins[a].phase != origins[b].phase and reasons:
         raise ValueError(f"cross-phase ratio figure is ineligible: {reasons}")
     keys = [row for row in layout.rows if row.key in selected[a] and row.key in selected[b]]
     if not keys:
         raise ValueError("ratio SVG requires at least one available paired row")
-    for row in keys:
-        rejected = _ratio_reasons(run, layout, a, b, row.key)
-        if rejected:
-            raise ValueError(f"ratio figure row {row.key} is ineligible: {rejected}")
+    if isinstance(run, SuiteRun):
+        cases = _comparison_cases(origins)
+        for row in keys:
+            rejected = comparison_for_run(run, cases[a][row.key], cases[b][row.key])
+            if rejected:
+                raise ValueError(f"ratio figure row {row.key} is ineligible: {rejected}")
     samples = [Sample(tuple((row.key, selected[name][row.key]) for row in keys), layout.statistic, layout.unit) for name in (a, b)]
     labels = {item.name: item.label for item in layout.series}
     table = TableLayout(
         tuple((row.key, row.label) for row in keys),
-        f"{labels[a]} ({_attribution(evidence, run, a, compact=True)})",
-        f"{labels[b]} ({_attribution(evidence, run, b, compact=True)})",
+        f"{labels[a]} ({origins[a].attribution(compact=True)})",
+        f"{labels[b]} ({origins[b].attribution(compact=True)})",
         layout.unit,
     )
     identity = _run_digest(*serialize_evidence(evidence))
     description = f"Run {identity}. Numerator time / denominator time, point estimates. Greater than one means less denominator time. No ratio interval or significance test. {len(keys)} paired rows; {len(layout.rows) - len(keys)} unavailable rows omitted."
-    description += f" Numerator: {labels[a]} ({_attribution(evidence, run, a)}). Denominator: {labels[b]} ({_attribution(evidence, run, b)})."
+    description += f" Numerator: {labels[a]} ({origins[a].attribution()}). Denominator: {labels[b]} ({origins[b].attribution()})."
     # The comparison is presentation only; retain the originating run binding.
     return _render_ratio_svg(
         ComparisonSet(*samples), table, description=description, caption="Numerator/denominator point ratio; dashed line = 1", identity=identity
     )
-
-
-def _ratio_reasons(run: CompleteRun | SuiteRun, layout: RunLayout, a: str, b: str, key: str) -> tuple[str, ...]:
-    if not isinstance(run, SuiteRun):
-        return ()
-    phases = {view.name: view.phase for view in run.series}
-    mappings = {item.name: dict(item.rows) for item in layout.series}
-    return comparison_for_run(run, (phases[a], mappings[a][key]), (phases[b], mappings[b][key]))

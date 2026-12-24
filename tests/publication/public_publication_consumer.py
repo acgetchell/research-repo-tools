@@ -430,6 +430,13 @@ class TestPublicationConsumer:
             assert (root / "README.md").read_bytes() == DOCUMENT
             assert not (root / "figures").exists()
 
+    def test_comparison_publication_rejects_peer_archives(self, tmp_path) -> None:
+        make_fixture(tmp_path)
+        before = snapshot(tmp_path)
+        with pytest.raises(ValueError, match="crate archives require publication schema 2"):
+            load_publication(tmp_path, "publication.toml", crate_archives={"peer": "peer.crate"})
+        assert snapshot(tmp_path) == before
+
     def test_reference_selector_accepts_lf_and_crlf(self, subtests) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

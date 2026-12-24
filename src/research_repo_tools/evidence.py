@@ -368,9 +368,14 @@ def fingerprint_files(root: Path, paths: Iterable[Path]) -> str:
         selected.update(keys)
     if not inventory:
         raise ValueError("source fingerprint requires a nonempty file inventory")
+    return _fingerprint_contents(inventory, lambda name: inventory[name].read_bytes())
+
+
+def _fingerprint_contents(names: Iterable[str], read: Callable[[str], bytes]) -> str:
+    """Apply the shared framing to a validated inventory, reading each file once."""
     digest = hashlib.sha256(b"research-repo-tools/files/v1\0")
-    for name, path in sorted(inventory.items()):
-        for data in (name.encode("utf-8"), path.read_bytes()):
+    for name in sorted(names):
+        for data in (name.encode("utf-8"), read(name)):
             digest.update(len(data).to_bytes(8, "big"))
             digest.update(data)
     return digest.hexdigest()

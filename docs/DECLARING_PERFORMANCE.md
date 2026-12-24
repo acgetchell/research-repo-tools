@@ -248,6 +248,36 @@ predating acquisition-declaration recording remain renderable using existing
 interfaces, but cannot pass the new strict eligibility gate. Preserve their bytes
 and links; do not backfill declarations that were never recorded.
 
+### Retaining a measurement policy across probe changes
+
+Before replacing a probe, save the previously accepted measurement TOML at
+an independent path. In the schema-2 **report** configuration, keep
+`measurement` pointed at the active declaration. Map the full run ID from
+the verified archive's `latest.json` to the original declaration.
+
+```toml
+schema = 2
+current = "docs/performance.md"
+archive = "docs/performance-runs"
+title = "Benchmark timings"
+measurement = "tooling/measurement.toml"
+release = true
+
+[retained-measurements]
+"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" = "tooling/measurement-v1.0.0.toml"
+```
+
+Use `just performance promote tooling/report.toml --check` to check the
+existing report offline. With no scratch paths, the planner validates the
+complete archive and selects the mapped declaration for that exact latest
+run. Unmapped runs use the active declaration. Each key must identify an
+indexed run. Duplicate keys, missing selected files, changed evidence and
+incompatible declarations fail without trying another policy.
+
+Acquisition and explicit promotion, including `--from-release` and
+`--payload` with `--manifest`, always use the active declaration. Keep the
+mapping when promoting a successor. The original run directory stays immutable.
+
 ## Source selection
 
 Measurement schemas 1–4 accept an optional stable release floor:
@@ -340,7 +370,7 @@ and any static assertions. See the [initial series configuration](REUSING_BENCHM
 for a current-only example.
 
 The public API is `load_publication(root, configuration, *, identities=None,
-artifacts_only=False)`. `identities` maps `baseline` and/or `current` to
+artifacts_only=False, crate_archives=None)`. `identities` maps `baseline` and/or `current` to
 `(release, full_commit_revision)` tuples. Existing calls and static provenance
 tables keep their behavior.
 
@@ -351,6 +381,9 @@ come from baseline evidence, never today's lockfile. Suite dependency labels use
 the owning suite's observation in that phase, including an explicitly selected
 scheduled trial. They never borrow another suite's version or the aggregate phase
 context. Missing, unavailable, ambiguous or inconsistent observations fail.
+The optional `crate_archives` mapping supplies root-relative archive paths by
+selected series name. See [publishing peer identities](PUBLISHING_REPORTS.md#publishing-peer-identities)
+for verification and CSV compatibility.
 
 Keep named publication configurations for metric, mean/median and linear/log
 views. `--artifacts-only` writes only configured SVG/CSV outputs and does not
@@ -448,6 +481,34 @@ acquisition contract for schema-5 suites and schema-6 scheduled trials. Declare
 including baseline-only files. Common mode still installs the captured current
 harness into both sources and requires its declared tool/dependency identities
 to agree before timing. These are experimental choices, not compatibility flags.
+
+For a common harness with the export backend, use `dependency-records` to
+compare specific Cargo packages across phases. In a schema-5 or schema-6
+suite, place this option inside the suite's schema-4 measurement table.
+
+```toml
+[suites.measurement.dependency-records]
+criterion = "Cargo.lock"
+```
+
+Use `[dependency-records]` for a standalone schema-4 plan. Keep the lockfile
+in the exported sources when the two phases own different dependency graphs.
+If the common harness overlays a lockfile, the measured record must also match
+the original phase export. Each selected name must occur exactly once per
+lockfile. An absent package, multiple versions or a mismatch stops acquisition
+before timing.
+
+The declaration binds each name and path. The observations retain the version
+in `dependency.NAME` and the SHA-256 of the entire parsed package record in
+`dependency-record.NAME`. The digest uses the shared deterministic JSON
+encoding with sorted object keys and preserved array order. Comments, TOML
+layout, other packages and package-table order do not affect it. Source,
+checksum and dependency-list changes do. The record check emits no source URLs.
+Other declared fingerprints and compatibility checks still apply.
+
+Use `dependencies` for version-only selections from the captured harness.
+Declare each package in only one table. Plans without full-record selections
+keep their previous serialization.
 
 The `CompleteMeasurementPlan` Python constructor requires `harness_mode` and
 `backend` keyword arguments. `load_measurement` reads the same contract from

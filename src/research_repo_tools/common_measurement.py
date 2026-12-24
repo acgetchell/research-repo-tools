@@ -153,6 +153,16 @@ class _ExplicitAcquisition:
 type _Acquisition = _LegacyAcquisition | _ExplicitAcquisition
 
 
+def _required_context(
+    probes: tuple[tuple[str, tuple[str, ...]], ...], dependencies: tuple[tuple[str, str], ...], records: tuple[tuple[str, str], ...]
+) -> set[str]:
+    return {
+        *(f"context.tool.{name}" for name, _ in probes),
+        *(f"context.dependency.{name}" for name, _ in (*dependencies, *records)),
+        *(f"context.dependency-record.{name}" for name, _ in records),
+    }
+
+
 @dataclass(frozen=True, slots=True)
 class CompleteMeasurementPlan:
     """A two-phase acquisition plan with its harness mode, collection backend, and reported series."""
@@ -204,10 +214,10 @@ class CompleteMeasurementPlan:
             raise ValueError("common plan must require harness_sha256 compatibility")
         if not self.measurement.probes:
             raise ValueError("common plan requires at least one toolchain version probe")
-        required = {
-            *(f"context.tool.{name}" for name, _ in self.measurement.probes),
-            *(f"context.dependency.{name}" for name, _ in self.measurement.dependencies),
-        }
+        records = self.measurement.dependency_records
+        if records and (self.schema != 4 or self.harness_mode != "common" or self.backend != "export"):
+            raise ValueError("dependency-records require a schema-4 common exported harness")
+        required = _required_context(self.measurement.probes, self.measurement.dependencies, records)
         if isinstance(acquisition, _ExplicitAcquisition):
             required.add("context.harness-modes")
         if not required <= set(self.measurement.compatible):
@@ -275,6 +285,7 @@ def parse_plan(document: dict[str, Any]) -> CompleteMeasurementPlan:
             "timeout",
             "probes",
             "dependencies",
+            "dependency-records",
             "context",
             "compatible",
             "minimum-release",
@@ -351,7 +362,8 @@ def parse_plan(document: dict[str, Any]) -> CompleteMeasurementPlan:
         )
     probes = tuple((key, _strings(value, "probe")) for key, value in _object(raw.get("probes", {}), "probes").items())
     dependencies = tuple((key, _string(value, "dependency")) for key, value in _object(raw.get("dependencies", {}), "dependencies").items())
-    required = {"harness_sha256", *(f"context.tool.{name}" for name, _ in probes), *(f"context.dependency.{name}" for name, _ in dependencies)}
+    records = tuple((key, _string(value, "lockfile")) for key, value in _object(raw.get("dependency-records", {}), "dependency-records").items())
+    required = {"harness_sha256"} | _required_context(probes, dependencies, records)
     if schema == 4:
         required.add("context.harness-modes")
     compatible = tuple(sorted(required | set(_strings(raw.get("compatible", []), "compatible", nonempty=False))))
@@ -364,6 +376,7 @@ def parse_plan(document: dict[str, Any]) -> CompleteMeasurementPlan:
         timeout=_integer(raw.get("timeout", 7200), "timeout"),
         probes=probes,
         dependencies=dependencies,
+        dependency_records=records,
         context=tuple((key, _string(value, "context")) for key, value in _object(raw.get("context", {}), "context").items()),
         compatible=compatible,
         minimum_release=_string(raw["minimum-release"], "minimum-release") if "minimum-release" in raw else None,
@@ -909,6 +922,7 @@ def _plan_document(plan: CompleteMeasurementPlan) -> dict[str, Any]:
         "timeout": config.timeout,
         "probes": dict(config.probes),
         "dependencies": dict(config.dependencies),
+        **({"dependency-records": dict(config.dependency_records)} if config.dependency_records else {}),
         "context": dict(config.context),
         "compatible": tuple(sorted(config.compatible)),
         "statistics": plan.baseline.policy.statistics,
@@ -985,7 +999,12 @@ def _validate_phase_identity(source: Provenance, plan: CompleteMeasurementPlan, 
     for name, observed in host.tools:
         if observed is None or json.loads(context["tool." + name]) != observed:
             raise ValueError(f"{phase} acquisition tool observation is missing or inconsistent")
-    declared_dependencies = {name for name, _ in plan.measurement.dependencies}
+    records = dict(plan.measurement.dependency_records)
+    if {name.removeprefix("dependency-record.") for name in context if name.startswith("dependency-record.")} != records.keys():
+        raise ValueError(f"{phase} acquisition package records differ from declaration")
+    for name in records:
+        _digest(context["dependency-record." + name], f"{name} package record")
+    declared_dependencies = {name for name, _ in plan.measurement.dependencies} | records.keys()
     if {name.removeprefix("dependency.") for name in context if name.startswith("dependency.")} != declared_dependencies:
         raise ValueError(f"{phase} acquisition dependency inventory differs from declaration")
     for name in declared_dependencies:
@@ -1038,6 +1057,7 @@ def _validate_phase_identity(source: Provenance, plan: CompleteMeasurementPlan, 
             if expected != set(inventories["original-source-inventory"]):
                 raise ValueError("original source inventory differs from phase source selection")
         required = set(inventories["original-source-inventory"])
+        required.update(records.values())
         if plan.harness_mode == "independent":
             required.update(inventories["harness-inventory"])
         if not required <= names:

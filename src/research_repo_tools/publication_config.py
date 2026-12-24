@@ -1,18 +1,32 @@
 """Strict TOML adapter for publishing shared comparison or complete-run evidence."""
 
+import dataclasses
 import json
 import posixpath
 import tomllib
 from collections import ChainMap
 from collections.abc import Mapping
-from dataclasses import replace
 from pathlib import Path
 from typing import cast
 from urllib.parse import quote
 
 from research_repo_tools.complete_runs import RUN_SCHEMA_V4, RUN_SCHEMA_V6, RUN_SCHEMA_V7, run_identity
 from research_repo_tools.criterion import COMPARISON_SCHEMA, _markdown_text, _unit, parse_comparison
-from research_repo_tools.evidence import Evidence, Provenance, _object, _string, compare_provenance, fingerprint_files, parse_evidence
+from research_repo_tools.evidence import (
+    Evidence,
+    Provenance,
+    _digest,
+    _fingerprint_contents,
+    _load_json,
+    _object,
+    _string,
+    _string_pairs,
+    compare_provenance,
+    deterministic_json,
+    fingerprint_files,
+    parse_evidence,
+    sha256,
+)
 from research_repo_tools.files import _validate_distinct_paths
 from research_repo_tools.markdown import _generated_report_layout, _GeneratedLinks
 from research_repo_tools.publication import (
@@ -34,6 +48,7 @@ from research_repo_tools.publication import (
 from research_repo_tools.release_policy import FixedValue, ReleaseRule
 from research_repo_tools.release_tags import _github_repo_url, validate_semver
 from research_repo_tools.text_lines import _physical_lines
+lazy from research_repo_tools.measurement import _CargoLock
 
 __all__ = ["load_publication"]
 
@@ -51,50 +66,144 @@ def _array(value: object, context: str) -> list[object]:
     return cast(list[object], value)
 
 
-def _run_layout(raw: Mapping[str, object], retained: Evidence):
+@dataclasses.dataclass(slots=True)
+class _CrateInputs:
+    """Keep supplemental archive bytes separate from files expected at the release tag."""
+
+    root: Path
+    paths: Mapping[str, str]
+    inputs: dict[str, bytes]
+    inventories: list[GlobCheck]
+    archives: dict[str, bytes] = dataclasses.field(default_factory=dict)
+    harnesses: dict[Provenance, tuple[dict[str, object], tuple[str, ...]]] = dataclasses.field(default_factory=dict)
+    lockfiles: dict[tuple[Provenance, str], _CargoLock] = dataclasses.field(default_factory=dict)
+
+    def harness(self, source: Provenance) -> tuple[dict[str, object], tuple[str, ...]]:
+        """Share the verified declaration only within the same measured observation."""
+        from research_repo_tools.measurement import _strings
+
+        if source in self.harnesses:
+            return self.harnesses[source]
+        context = dict(source.context)
+        raw = context.get("measurement-declaration")
+        if raw is None:
+            raise ValueError("supplemental archives require a retained lockfile declaration")
+        declaration = _object(_load_json(raw.encode(), "measurement declaration"), "measurement declaration")
+        paths = _strings(json.loads(context["harness-inventory"]), "harness inventory")
+        patterns = _strings(declaration.get("harness"), "harness")
+        sensitive = _inventory_case_sensitive(context)
+        check = GlobCheck(patterns, paths, case_sensitive=sensitive)
+        if check in self.inventories:
+            observed = check.paths
+        else:
+            observed = _inventory(self.root, patterns, case_sensitive=sensitive)
+            self.inventories.append(check)
+        if observed != paths:
+            raise ValueError("supplemental harness inventory differs from measured inputs")
+        for path in paths:
+            if path not in self.inputs:
+                self.inputs[path] = _path(self.root, path).read_bytes()
+        if _fingerprint_contents(paths, self.inputs.__getitem__) != source.harness_sha256:
+            raise ValueError("supplemental harness fingerprint differs from measured inputs")
+        self.harnesses[source] = declaration, paths
+        return declaration, paths
+
+
+def _verified_crate(files: _CrateInputs, retained: Evidence, source: Provenance, dependency: str, archive: str):
+    """Bind a supplied crate to the owning observation before reading package metadata."""
+    from research_repo_tools.release_evidence import MAX_CRATE_BYTES, _bounded_file, _cargo_identity
+    from research_repo_tools.run_presentation import _VerifiedCrate
+    from research_repo_tools.source_exports import parse_source_record
+
+    root, inputs = files.root, files.inputs
+    context = dict(source.context)
+    declaration, paths = files.harness(source)
+    dependencies = declaration.get("dependencies", {})
+    if isinstance(dependencies, list):
+        # Earlier common declarations serialized name/path pairs.
+        pairs = _string_pairs(dependencies, "dependency name", "lockfile path")
+        dependencies = dict(pairs)
+        if len(dependencies) != len(pairs):
+            raise ValueError("ambiguous retained dependency declaration")
+    records = _object(declaration.get("dependency-records", {}), "dependency-records")
+    lock = _string(records.get(dependency, _object(dependencies, "dependencies").get(dependency)), "measured lockfile")
+    if lock not in paths and dependency not in records:
+        raise ValueError("dependency lockfile is outside the measured harness")
+    key = (source, lock)
+    if key not in files.lockfiles:
+        if lock not in inputs:
+            inputs[lock] = _path(root, lock).read_bytes()
+        # A common harness belongs to current even when it ran on the baseline.
+        owner = dict(retained.sources)["current"] if lock in paths and declaration.get("harness-mode") == "common" else source
+        export = dict(owner.context).get("source-export")
+        if export is not None:
+            receipt = parse_source_record(export, owner.revision)
+            if receipt.git_files().get(lock, (None, False))[0] != sha256(inputs[lock]):
+                raise ValueError(f"{lock} differs from the original exported lockfile")
+        elif lock not in paths:
+            raise ValueError("supplemental lockfile requires a verified source export")
+        files.lockfiles[key] = _CargoLock(inputs[lock], lock)
+    locked_version, package = files.lockfiles[key].package(dependency)
+    version = context[f"dependency.{dependency}"]
+    if locked_version != version:
+        raise ValueError(f"{dependency} lockfile version differs from measured version")
+    if dependency in records and sha256(deterministic_json(package)) != context.get(f"dependency-record.{dependency}"):
+        raise ValueError(f"{dependency} package record differs from measurement")
+    checksum = _digest(package.get("checksum"), f"{dependency} locked checksum")
+    if archive not in files.archives:
+        files.archives[archive] = _bounded_file(_path(root, archive), MAX_CRATE_BYTES)
+    content = files.archives[archive]
+    if sha256(content) != checksum:
+        raise ValueError(f"{dependency} crate archive checksum differs from {lock}")
+    commit, _ = _cargo_identity(content, dependency, version)
+    return _VerifiedCrate(dependency, source, commit, checksum)
+
+
+def _run_layout(raw: Mapping[str, object], retained: Evidence, files: _CrateInputs):
     """Resolve the report's series, version labels, rows, and comparison pairs against retained run evidence."""
     from research_repo_tools.complete_runs import CompleteRun, validate_run_evidence
     from research_repo_tools.criterion import _statistic
-    from research_repo_tools.run_presentation import RunLayout, RunRow, SeriesSelection
+    from research_repo_tools.run_presentation import RunLayout, RunRow, SeriesSelection, _series_source
     from research_repo_tools.suite_runs import SuiteRun
 
     run = validate_run_evidence(retained)
     if not isinstance(run, (CompleteRun, SuiteRun)):
         raise ValueError("select an explicit trial before inspecting series")
     recorded_series = {series.name: series for series in run.series}
-    recorded_sources = {phase: dict(source.context) for phase, source in retained.sources}
     series = []
     for value in _array(raw["series"], "series"):
         item = _table(value, "series selection", {"name", "label", "rows"}, {"label-version"})
+        name = _string(item["name"], "series name")
         label = _string(item["label"], "series label")
+        dependency = None
+        crate = None
         if "label-version" in item:
             version_key = _string(item["label-version"], "label-version")
             if version_key != "release" and not version_key.startswith("dependency."):
                 raise ValueError("label-version must be release or dependency.NAME")
-            selected = recorded_series.get(_string(item["name"], "series name"))
+            selected = recorded_series.get(name)
             if selected is None:
                 raise ValueError("version label requires a retained series")
-            context = recorded_sources[selected.phase]
-            if isinstance(run, SuiteRun) and version_key.startswith("dependency."):
-                owners = [
-                    suite.name
-                    for suite in run.plan.suites
-                    for series in suite.measurement.series
-                    if f"{suite.name}/{series.name}" == selected.name and series.phase == selected.phase
-                ]
-                observations = [source for suite, phase, _, source in run.observations if suite in owners and phase == selected.phase]
-                if len(owners) != 1 or len(observations) != 1:
+            suite, source = _series_source(retained, run, selected)
+            if version_key.startswith("dependency."):
+                dependency = version_key.removeprefix("dependency.")
+                if isinstance(run, SuiteRun) and not suite:
                     raise ValueError(f"version label requires one owning suite observation: {selected.name}")
-                context = dict(observations[0].context)
-            version = context.get(version_key)
+            version = dict(source.context).get(version_key)
             label += " " + _string(version, f"{selected.phase} recorded {version_key}")
+            if dependency is not None and name in files.paths:
+                crate = _verified_crate(files, retained, source, dependency, files.paths[name])
         series.append(
             SeriesSelection(
-                _string(item["name"], "series name"),
+                name,
                 label,
                 tuple((key, _string(full_id, "benchmark")) for key, full_id in _object(item["rows"], "series rows").items()),
+                dependency=dependency,
+                _crate=crate,
             )
         )
+    if files.paths.keys() - {item.name for item in series if item.dependency is not None}:
+        raise ValueError("each crate archive must name a selected dependency series")
     rows = []
     for value in _array(raw["rows"], "rows"):
         item = _table(value, "run row", {"key", "label"}, {"coordinate"})
@@ -162,6 +271,7 @@ def load_publication(
     *,
     identities: Mapping[str, tuple[str, str]] | None = None,
     artifacts_only: bool = False,
+    crate_archives: Mapping[str, str] | None = None,
 ) -> PublicationPlan:
     """Load a v1 comparison or v2 complete-run publication and plan all outputs.
 
@@ -171,11 +281,17 @@ def load_publication(
     Optional GitHub links require a locally present current tag with exact blobs.
     Use plan_publication for historical schemas or consumer-specific rendering.
     """
-    return _load_publication(root, configuration, identities=identities, artifacts_only=artifacts_only, require_all_phases=False)
+    return _load_publication(root, configuration, identities=identities, artifacts_only=artifacts_only, require_all_phases=False, crate_archives=crate_archives)
 
 
 def _load_publication(
-    root: Path, configuration: str, *, identities: Mapping[str, tuple[str, str]] | None, artifacts_only: bool = False, require_all_phases: bool
+    root: Path,
+    configuration: str,
+    *,
+    identities: Mapping[str, tuple[str, str]] | None,
+    artifacts_only: bool = False,
+    require_all_phases: bool,
+    crate_archives: Mapping[str, str] | None = None,
 ) -> PublicationPlan:
     root = root.resolve(strict=True)
     identities = dict[str, tuple[str, str]]() if identities is None else dict(identities)
@@ -192,6 +308,8 @@ def _load_publication(
     required = {"schema", "document", "begin", "end", "unit", "rows", "provenance", "references"}
     optional = {"svg", "links", "repository", "tag-policy", "prose-file", "current-sources", "current-harness", "formatter"}
     if schema == 1:
+        if bool(crate_archives):
+            raise ValueError("crate archives require publication schema 2")
         required |= {"payload", "manifest"}
         optional |= {"baseline-label", "current-label"}
     else:
@@ -242,12 +360,12 @@ def _load_publication(
             raise ValueError("publication release policy requires a measurement declaration")
         if "measurement" in raw:
             from research_repo_tools.common_measurement import validate_run_policy
-            from research_repo_tools.measurement import load_measurement
+            from research_repo_tools.measurement import _parse_measurement
 
             policy_name = _string(raw["measurement"], "measurement")
             _validate_distinct_paths(tuple(_path(root, name) for name in (policy_name, configuration, *names.values())))
             inputs[policy_name] = _path(root, policy_name).read_bytes()
-            measurement = load_measurement(root, policy_name)
+            measurement = _parse_measurement(inputs[policy_name])
             release = raw.get("release", not artifacts_only)
             if type(release) is not bool:
                 raise ValueError("publication release must be a boolean")
@@ -364,7 +482,8 @@ def _load_publication(
             raise ValueError("prepare policy requires prospective working-tree evidence newer than its baseline")
         if retained.payload_schema not in {RUN_SCHEMA_V4, RUN_SCHEMA_V7} and not {"current-sources", "current-harness"} <= raw.keys():
             raise ValueError("prepare policy requires current-sources and current-harness inventories")
-    inventories = []
+    inventories: list[GlobCheck] = []
+    files = _CrateInputs(root, dict(crate_archives or {}), inputs, inventories)
     if retained.payload_schema in {RUN_SCHEMA_V4, RUN_SCHEMA_V7}:
         if {"current-sources", "current-harness"} & raw.keys():
             raise ValueError("suite evidence derives current input checks from its per-suite declarations")
@@ -372,7 +491,9 @@ def _load_publication(
             from research_repo_tools.suite_runs import publication_inputs
 
             suite_inputs, suite_checks = publication_inputs(root, retained)
-            inputs.update(suite_inputs)
+            for path, content in suite_inputs.items():
+                if inputs.setdefault(path, content) != content:
+                    raise ValueError("suite publication input changed during planning")
             inventories.extend(suite_checks)
     current_context = dict(sources["current"].context)
     for field, attribute in (("current-sources", "source_sha256"), ("current-harness", "harness_sha256")):
@@ -415,7 +536,9 @@ def _load_publication(
     else:
         from research_repo_tools.run_presentation import CoordinatePlot, render_coordinate_svg, render_run_ratios, render_run_table, serialize_run_csv
 
-        run_layout = _run_layout(raw, retained)
+        run_layout = _run_layout(raw, retained, files)
+        if files.archives.keys() & inputs.keys():
+            raise ValueError("supplemental archives must be separate from measured inputs")
         content = render_run_table(retained, run_layout, style=_run_table_style(raw.get("table", {})))
 
         def artifact(path: str, data: bytes) -> None:
@@ -462,13 +585,15 @@ def _load_publication(
         if retained.payload_schema in {RUN_SCHEMA_V4, RUN_SCHEMA_V7} and tag_policy == "prepare":
             paths = tuple(dict.fromkeys([*(name for name in inputs if name != configuration), *figures]))
             checks.append(GitCheck(releases["current"], paths, allow_missing=True))
-        plan = plan_outputs(root, figures, inputs=inputs)
-        plan = replace(plan, git_checks=tuple(checks), glob_checks=tuple(inventories), run_checks=tuple(run_checks))
+        plan = plan_outputs(root, figures, inputs=inputs | files.archives)
+        plan = dataclasses.replace(plan, git_checks=tuple(checks), glob_checks=tuple(inventories), run_checks=tuple(run_checks))
         from research_repo_tools.publication import _verify_plan
 
         _verify_plan(plan)
         return plan
     content = _generated_report_layout(_physical_lines(content))
+    if schema == 2:
+        content += "\n"
     repository = _github_repo_url(_string(raw["repository"], "repository")) if "repository" in raw else None
     link_paths: list[str] = []
 
@@ -529,7 +654,7 @@ def _load_publication(
         document,
         markers,
         content,
-        inputs=inputs,
+        inputs=inputs | files.archives,
         figures=figures,
         references=references,
         git_checks=checks,

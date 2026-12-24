@@ -779,6 +779,18 @@ raw-files=["benchmark.json", "estimates.json", "sample.json", "tukey.json"]
             with pytest.raises(ValueError):
                 DiscoveredSeries("empty", "current", ("absent*",)).resolve(("library / 2",))
 
+    def test_legacy_harness_lockfile_without_checksum_cannot_authenticate_a_peer(self, tmp_path):
+        root = tmp_path / "current"
+        root.mkdir()
+        config = presentation_fixture(root).replace('label="Peer"', 'label="Peer", label-version="dependency.reference"')
+        evidence = measured(tmp_path)
+        publish_evidence(evidence, root / "run.json", root / "envelope.json")
+        (root / "publication.toml").write_bytes(config.encode())
+        plan = load_publication(root, "publication.toml", artifacts_only=True)
+        assert b"Peer 2.0.0" in dict(plan.outputs)["exports/timings.csv"]
+        with pytest.raises(ValueError, match="reference locked checksum"):
+            load_publication(root, "publication.toml", artifacts_only=True, crate_archives={"Reference reused": "peer.crate"})
+
     def test_reusable_publication_identities_recorded_labels_and_render_only(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -797,6 +809,8 @@ raw-files=["benchmark.json", "estimates.json", "sample.json", "tukey.json"]
             for name in ("run.json", "envelope.json"):
                 (root / name).unlink()
             plan = load_publication(root, "publication.toml", identities=identities, artifacts_only=True)
+            with pytest.raises(ValueError, match="retained lockfile declaration"):
+                load_publication(root, "publication.toml", identities=identities, artifacts_only=True, crate_archives={"Reference reused": "peer.crate"})
             publish_publication(plan)
             assert (root / "README.md").read_bytes() == original
             assert b"Peer 2.0.0" in (root / "figures/coordinates.svg").read_bytes()
@@ -893,8 +907,8 @@ raw-files=["benchmark.json", "estimates.json", "sample.json", "tukey.json"]
             assert document.startswith(prefix)
             assert document.endswith(suffix)
             assert inspect_lines(root / "README.md", limit=160) == ()
-            assert b"Selection coverage:\n\n- Old" in document
-            assert b"Complete evidence is retained independently.\n- [Complete run evidence]" in document
+            assert document.count(b"All 3 measurements") == 1
+            assert b"\n\n- [Complete run evidence]" in document
             assert {path: path.read_bytes() for path in before} == before
             references = dict(re.findall(r"^\[(rrt-performance-link-[0-9]+)\]:\n  <([^\n]+)>$", document.decode("utf-8"), re.MULTILINE))
             assert "rrt-performance-link-1" not in references
@@ -939,12 +953,6 @@ raw-files=["benchmark.json", "estimates.json", "sample.json", "tukey.json"]
 
     def test_presentation_preserves_phases_intervals_identity_and_bytes(self):
         evidence, layout = retained_fixture(), presentation_layout()
-        table = render_run_table(evidence, layout)
-        assert "Peer: baseline phase, v1.0.0, revision " + "a" * 40 in table
-        assert "5 ns [4.5, 5.5] (0.95 confidence)" in table
-        assert "| 2 | 50 |" in table
-        assert "1 phase cases omitted" in table
-        assert run_identity(evidence) in table
         csv_bytes = serialize_run_csv(evidence, layout)
         assert b"\r" not in csv_bytes
         records = list(csv.DictReader(io.StringIO(csv_bytes.decode("utf-8"))))
@@ -963,25 +971,22 @@ raw-files=["benchmark.json", "estimates.json", "sample.json", "tukey.json"]
         assert "Peer: baseline phase" in (tree.findtext("{http://www.w3.org/2000/svg}desc") or "")
         assert ET.fromstring(render_run_ratios(evidence, layout)).attrib["data-run-id"] == run_identity(evidence)
 
-    def test_table_default_output_is_preserved(self):
+    def test_table_default_output_counts_the_union_of_series(self):
         evidence, layout = retained_fixture(), presentation_layout()
         expected = f"""Run: `{run_identity(evidence)}`. Statistic: median. Unit: ns.
 
-- Library old: baseline phase, v1.0.0, revision {"a" * 40}.
+- Library old, Peer: baseline phase, v1.0.0, revision {"a" * 40}.
 - Library &lt;new&gt; &amp; fast: current phase, v1.1.0, revision {"b" * 40}.
-- Peer: baseline phase, v1.0.0, revision {"a" * 40}.
 
 | Case | Library old | Library &lt;new&gt; &amp; fast | Peer | Library old / Library &lt;new&gt; &amp; fast | Library old → Library &lt;new&gt; &amp; fast time reduction (%) |
 | --- | --- | --- | --- | --- | --- |
 | Size &#124; two | 10 ns [9, 11] (0.95 confidence) | 5 ns [4.5, 5.5] (0.95 confidence) | 10 ns [9, 11] (0.95 confidence) | 2 | 50 |
 
-Intervals are recorded marginal timing intervals; ratios are point estimates, with no ratio intervals or significance claims.
-Time reduction is 100 × (numerator − denominator) / numerator; positive means less denominator time.
+Brackets show the recorded marginal timing intervals. Ratios and time reductions are point estimates without comparison intervals or significance claims.
+Ratio is numerator time / denominator time. Greater than one means less denominator time.
+Time reduction is 100 × (numerator − denominator) / numerator. Positive means less denominator time.
 
-Selection coverage:
-- Library old: 1 selected; 0 unavailable rows; 1 phase cases omitted. Complete evidence is retained independently.
-- Library &lt;new&gt; &amp; fast: 1 selected; 0 unavailable rows; 0 phase cases omitted. Complete evidence is retained independently.
-- Peer: 1 selected; 0 unavailable rows; 1 phase cases omitted. Complete evidence is retained independently.
+All 3 measurements are shown across 1 row and 3 series.
 """
         assert render_run_table(evidence, layout) == expected
         assert render_run_table(evidence, layout, style=RunTableStyle()) == expected
@@ -1007,7 +1012,7 @@ Selection coverage:
         assert "numerator time / denominator time" in table
         assert "Peer &lt;&amp;&gt; &#124; speedup: ratio; numerator = Peer; denominator = Library &lt;new&gt; &amp; fast." in table
         assert "Peer: baseline phase" in table
-        assert "recorded marginal timing intervals; ratios are point estimates" in table
+        assert "recorded marginal timing intervals. Ratios are point estimates" in table
         assert run_identity(evidence) in table
         assert table == render_run_table(evidence, layout, style=style)
         assert serialize_evidence(evidence) == before
@@ -1076,7 +1081,14 @@ Selection coverage:
                 table = render_run_table(evidence, layout, style=style)
                 assert expected in table
                 assert "| Eight | " + " | ".join(["unavailable"] * (3 + len(columns))) + " |" in table
-                assert "1 unavailable rows" in table
+                assert "3 unavailable cells" in table
+                assert "All 3" not in table
+                assert ("Ratio is numerator time" in table) == ("ratio" in columns)
+                assert ("point estimates" in table) == bool(columns)
+                assert ("significance claims" in table) == bool(columns)
+                if "ratio" not in columns:
+                    assert "ratio" not in table.lower()
+                    assert "speedup" not in table.lower()
                 if "reduction" in columns:
                     assert "Reduction &lt;&amp;&gt;: reduction; numerator = Library &lt;new&gt; &amp; fast; denominator = Library old." in table
                     assert "100 × (numerator − denominator) / numerator" in table
@@ -1089,6 +1101,24 @@ Selection coverage:
         assert "1e-308 ns" in result
         assert "5 ns" in result
         assert "time reduction" not in result.lower()
+        assert not any(term in result.lower() for term in ("ratio", "numerator", "denominator", "speedup", "significance"))
+
+    def test_timing_only_overlapping_series_count_each_measured_case_once(self):
+        evidence, initial = retained_fixture(), presentation_layout()
+        run = validate_run_evidence(evidence)
+        assert isinstance(run, CompleteRun)
+        duplicate = replace(run.series[0], name="Overlapping")
+        evidence = replace(evidence, payload=serialize_run(replace(run, series=(*run.series, duplicate))))
+        alias = replace(initial.series[0], name=duplicate.name, label="Repeated")
+        for selections, coverage in (
+            ((*initial.series, alias), "All 3 measurements"),
+            ((initial.series[0], initial.series[1], alias), "2 of 3 measurements"),
+        ):
+            table = render_run_table(evidence, replace(initial, series=selections, comparisons=()), style=RunTableStyle(timing_legend=True))
+            assert coverage in table
+            assert "Statistic: median. Unit: ns. Confidence level: 95%." in table
+            assert "marginal timing intervals" in table
+            assert not any(term in table.lower() for term in ("ratio", "numerator", "denominator", "speedup", "reduction", "significance"))
 
     def test_table_style_rejects_invalid_fields_and_heading_counts(self, subtests):
         invalid = (
@@ -1425,7 +1455,8 @@ ratio-suffix="×"
             document = (root / "docs/read mé.md").read_bytes()
             assert b"../exports/timings%20m%C3%A9.csv" in document
             assert b"../run.json" in document
-            assert b"1 phase cases omitted" in document
+            assert b"3 of 4 measurements" in document
+            assert b"1 omitted" in document
             assert (root / "run.json").read_bytes() == original_payload
             assert (root / "envelope.json").read_bytes() == original_envelope
             retained = validate_run_evidence(parse_evidence(original_payload, original_envelope))

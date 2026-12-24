@@ -11,7 +11,7 @@ acceptance, interpretation and deployment remain consumer decisions.
 | `Preparation` | Immutable independent release labels and full commits, source mode, package version, selection policy and measurement declaration SHA-256 |
 | `load_performance_release(root, configuration)` | Strict schema-1 declaration with root-relative portable paths; rejects unknown fields and path aliases |
 | `load_preparation(root, settings)` | Require a complete supported record and recheck local package/declaration/reference identity; never reads evidence to supply assertions |
-| `load_readme_plan(root, settings, *, identities=None)` | Plan README publication from saved preparation or an explicit release and revision for each measured phase |
+| `load_readme_plan(root, settings, *, identities=None, crate_archives=None)` | Plan README publication from saved preparation or explicit phase assertions, with optional [verified peer archives](PUBLISHING_REPORTS.md#publishing-peer-identities) |
 | `measure_release(root, settings, *, allow_git_mutations=False, before_promotion=None, owner=None, ...)` | Verify configured ordinary and slow suites, acquire the prepared pair, retain raw evidence, optionally capture trusted handoffs, then promote the report; README is independent |
 | `parse_preparation(payload)`, `serialize_preparation(record)` | Strict deterministic UTF-8 JSON with v1 for ordinary pairs and v2 for a declared series and its published history |
 | `prepare_performance(root, settings, *, fetch_tags=False, allow_git_mutations=False, release_intent=False, dependencies=())` | Independently select/resolve and atomically save all assertions; no acquisition or README publication |

@@ -38,6 +38,9 @@ from tests.fixtures import FIXTURES, commit_fixture_tree, fixture_git, fixture_g
 
 SHA = "a" * 40
 PROVIDER = str(FIXTURES / "process_stream.py")
+# Stop the actual writer on output failure, timeout or interruption. A Windows
+# venv launcher can leave its interpreter holding the consumer directory open.
+PROVIDER_PYTHON = Path(getattr(sys, "_base_executable", sys.executable))
 QUOTE = {
     "type": "action_required",
     "status": "awaiting_confirmation",
@@ -114,7 +117,7 @@ class TestReviewConsumer:
         self.pending = self.area / "pending.json"
         self.git = GitFixture(self.root)
         self.stack.enter_context(attribute(_review_identity, "run_git_bytes", self.git.run))
-        self.provider = review._Provider(Path(sys.executable), Version("0.9.5"), "f" * 64)
+        self.provider = review._Provider(PROVIDER_PYTHON, Version("0.9.5"), "f" * 64)
         self.stack.enter_context(attribute(review, "_provider", lambda: self.provider))
         self.base_checks: list[str] = []
         self.stack.enter_context(attribute(review, "_verify_base", lambda root, base: self.base_checks.append(base)))
@@ -140,7 +143,7 @@ class TestReviewConsumer:
             status = self.exit_code
         events = self.area / "provider events.jsonl"
         events.write_bytes(payload)
-        return stream_review(Path(sys.executable), [PROVIDER, "events", str(events), str(status), *args], cwd=cwd, env=env, output=output, timeout=timeout)
+        return stream_review(command, [PROVIDER, "events", str(events), str(status), *args], cwd=cwd, env=env, output=output, timeout=timeout)
 
     def start(self, *, base: str | None = None) -> ConsentRequired:
         result = review.start(self.root, base=base, pending_path=self.pending, output=self.output.append)
@@ -837,9 +840,8 @@ class TestAgentEvents:
             if mode == "interrupted":
                 raise KeyboardInterrupt
 
-        python = Path(getattr(sys, "_base_executable", sys.executable))
         args = ["-I", PROVIDER, "descendant", str(held_stream), "stdout", mode, expected.hex()]
-        result = stream_review(python, args, cwd=held_stream, env=dict(os.environ), output=output, timeout=2)
+        result = stream_review(PROVIDER_PYTHON, args, cwd=held_stream, env=dict(os.environ), output=output, timeout=2)
         if mode == "completed":
             assert isinstance(result, CompletedReview), result
         else:
@@ -848,12 +850,8 @@ class TestAgentEvents:
 
     def test_timeout_and_interrupt_cleanup_real_child(self, tmp_path, launched_processes) -> None:
         heartbeat = [PROVIDER, "heartbeat"]
-        # Windows venv Python is a launcher with a second process. This
-        # contract limits the direct child; run the stdlib-only workload
-        # in the base interpreter, as the command-timing consumers do.
-        python = Path(getattr(sys, "_base_executable", sys.executable))
         output: list[bytes] = []
-        result = stream_review(python, heartbeat, cwd=tmp_path, env=dict(os.environ), output=output.append, timeout=1)
+        result = stream_review(PROVIDER_PYTHON, heartbeat, cwd=tmp_path, env=dict(os.environ), output=output.append, timeout=1)
         assert result == FailedReview(124, "CodeRabbit timed out; review is unavailable")
         assert b'"heartbeat"' in b"".join(output)
         assert json.loads(b"".join(output))["pid"] == launched_processes[-1].pid
@@ -867,7 +865,7 @@ class TestAgentEvents:
                 assert json.loads(interrupted_output)["pid"] == launched_processes[-1].pid
                 raise KeyboardInterrupt
 
-        result = stream_review(python, heartbeat, cwd=tmp_path, env=dict(os.environ), output=interrupt, timeout=10)
+        result = stream_review(PROVIDER_PYTHON, heartbeat, cwd=tmp_path, env=dict(os.environ), output=interrupt, timeout=10)
         assert result == FailedReview(130, "CodeRabbit review interrupted")
         assert launched_processes[-1].poll() is not None
 

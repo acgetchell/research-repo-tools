@@ -397,12 +397,14 @@ def prepare_performance(
     return record
 
 
-def load_readme_plan(root: Path, settings: PerformanceRelease, *, identities: Mapping[str, tuple[str, str]] | None = None) -> PublicationPlan:
+def load_readme_plan(
+    root: Path, settings: PerformanceRelease, *, identities: Mapping[str, tuple[str, str]] | None = None, crate_archives: Mapping[str, str] | None = None
+) -> PublicationPlan:
     """Plan only README/figure publication from retained evidence; never acquire it."""
     root = root.resolve(strict=True)
     record = None if identities is not None else load_preparation(root, settings)
     expected = record.identities if record is not None else identities
-    plan = _load_publication(root, settings.publication, identities=expected, require_all_phases=True)
+    plan = _load_publication(root, settings.publication, identities=expected, require_all_phases=True, crate_archives=crate_archives)
     plan = _protect_publication(root, settings.correctness, plan)
     if record is None:
         return plan

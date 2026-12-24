@@ -10,7 +10,7 @@ from research_repo_tools.files import _read_if_present, _validate_distinct_paths
 from research_repo_tools.markdown import _GeneratedLinks
 from research_repo_tools.publication import PublicationPlan, _path, _publication_name, plan_outputs
 from research_repo_tools.release_pairs import FirstRelease, ReleasePair
-from research_repo_tools.report_inventory import report_configuration
+from research_repo_tools.report_inventory import _ReportConfiguration, report_configuration
 
 __all__ = ["load_latest_run", "load_run_report_plan"]
 
@@ -159,12 +159,14 @@ def load_run_report_plan(root: Path, configuration: str, *, payload: str | None 
     missing. Omit both paths to use the validated latest pointer after scratch cleanup.
     """
     root = root.resolve(strict=True)
-    config_bytes, raw = report_configuration(root, configuration)
-    if type(raw["schema"]) is not int or raw["schema"] != 2:
+    return _plan_run_report(root, configuration, report_configuration(root, configuration), payload=payload, manifest=manifest)
+
+
+def _plan_run_report(root: Path, configuration: str, config: _ReportConfiguration, *, payload: str | None, manifest: str | None) -> PublicationPlan:
+    config_bytes, raw = config
+    if raw["schema"] != 2:
         raise ValueError("complete report schema must be integer 2")
     current, archive, title = (_string(raw[key], key) for key in ("current", "archive", "title"))
-    _publication_name(archive)
-    _path(root, current)
     if (payload is None) != (manifest is None):
         raise ValueError("promotion requires both payload and manifest")
     mutable = (current, f"{archive}/index.json", f"{archive}/latest.json", f"{archive}/README.md")
@@ -173,9 +175,16 @@ def load_run_report_plan(root: Path, configuration: str, *, payload: str | None 
     )
     entries, renderers, history, latest = _history(root, archive)
     inputs = {configuration: config_bytes, **history}
+    retained = _object(raw.get("retained-measurements", {}), "retained-measurements")
+    if retained.keys() - entries.keys():
+        raise ValueError("retained measurement does not identify an indexed run")
+    policy = raw.get("measurement")
     if payload is None:
         if latest is None:
             raise ValueError("no retained latest run to rerender")
+        # Choose once, from the verified index. Explicit promotions always use
+        # the active declaration, even for identical, previously indexed bytes.
+        policy = retained.get(latest["id"], policy)
         payload, manifest, _ = _targets(archive, latest["id"])
     assert manifest is not None
     for name in (payload, manifest):
@@ -183,19 +192,14 @@ def load_run_report_plan(root: Path, configuration: str, *, payload: str | None 
             inputs[name] = _path(root, name).read_bytes()
     evidence = parse_evidence(inputs[payload], inputs[manifest])
     validate_run_evidence(evidence)
-    release = raw.get("release", False)
-    if type(release) is not bool:
-        raise ValueError("report release must be a boolean")
-    if release and "measurement" not in raw:
-        raise ValueError("release promotion requires an independent measurement policy")
     if "measurement" in raw:
         from research_repo_tools.common_measurement import validate_run_policy
-        from research_repo_tools.measurement import load_measurement
+        from research_repo_tools.measurement import _parse_measurement
 
-        policy_name = _string(raw["measurement"], "measurement")
+        policy_name = _string(policy, "measurement")
         _validate_distinct_paths(tuple(_path(root, name) for name in (policy_name, configuration, payload, manifest, *mutable)))
         inputs[policy_name] = _path(root, policy_name).read_bytes()
-        validate_run_policy(evidence, load_measurement(root, policy_name), release=release)
+        validate_run_policy(evidence, _parse_measurement(inputs[policy_name]), release=raw.get("release") is True)
     entry = _entry(evidence)
     targets = _targets(archive, entry["id"])
     # Reserve the whole history directory, including case/Unicode aliases on

@@ -79,6 +79,9 @@ def add_command(commands, name: str) -> None:
         command.add_argument("--checkpoint", help="checkpoint selected for the subsequent acquisition")
         command.add_argument("--fetch-tags", action="store_true", help="fetch repository tags before selection; also requires --allow-git-mutations")
     if name == "readme":
+        from research_repo_tools.performance import _add_crate_archive
+
+        _add_crate_archive(command)
         for phase in ("baseline", "current"):
             command.add_argument(f"--{phase}-release")
             command.add_argument(f"--{phase}-revision")
@@ -192,7 +195,7 @@ def run(args: argparse.Namespace, settings: Config) -> int:
         _first_release(args, settings)
         return 0
     if args.action in {"capture", "prepare", "readme", "release"}:
-        from research_repo_tools.performance import _phase_identities, _write_stdout
+        from research_repo_tools.performance import _crate_archives, _phase_identities, _write_stdout
         from research_repo_tools.performance_release import load_performance_release, load_readme_plan, measure_release, prepare_performance
         from research_repo_tools.publication import preview_publication, publish_publication
 
@@ -239,7 +242,7 @@ def run(args: argparse.Namespace, settings: Config) -> int:
             print("Retained measurement and report. README publication is a separate step.")
         else:
             workflow = load_performance_release(root, args.configuration)
-            plan = load_readme_plan(root, workflow, identities=_phase_identities(args) or None)
+            plan = load_readme_plan(root, workflow, identities=_phase_identities(args) or None, crate_archives=_crate_archives(args))
             if args.preview:
                 _write_stdout(preview_publication(plan).encode("utf-8"))
             elif args.check:

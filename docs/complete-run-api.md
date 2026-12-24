@@ -368,6 +368,11 @@ document configuration keep their existing contracts. Schema-2 document
 publication selects complete runs directly; see
 [publication configuration](publication-api.md#publication-configuration-v2).
 
+An optional [retained measurement mapping](DECLARING_PERFORMANCE.md#retaining-a-measurement-policy-across-probe-changes)
+selects an independent historical policy by full run ID after archive
+verification. It applies only when both scratch paths are omitted. Explicit
+promotion always validates against the active `measurement`.
+
 Run IDs seed SHA-256 with `research-repo-tools/run-id/v1` plus NUL, followed by
 each of the exact payload and exact envelope bytes framed with an eight-byte
 big-endian length. They include all phases, raw data, policies, views and
@@ -431,10 +436,10 @@ Import from `research_repo_tools.run_presentation`:
 | `RunLayout(series, rows, statistic, unit, missing="error", comparisons=())` | Explicit series/row order, recorded mean/median and timing unit; comparisons are `(numerator_name, denominator_name)` tuples |
 | `RunRow(key, label, coordinate=None)` | Unique selection key and display label; optional finite numeric coordinate |
 | `RunTableStyle(*, row_heading="Case", intervals="inline", timing_legend=False, comparison_columns=("ratio", "reduction"), ratio_headings=(), reduction_headings=(), ratio_suffix="")` | Frozen Markdown-only style |
-| `SeriesSelection(name, label, rows)` | Existing retained view name, unique display label and unique `(row_key, semantic_full_id)` mappings |
+| `SeriesSelection(name, label, rows, *, dependency=None)` | Existing retained view name, unique display label, unique `(row_key, semantic_full_id)` mappings and optional recorded dependency name |
 | `render_coordinate_svg(evidence, layout, plot)` | Deterministic UTF-8/LF accessible SVG with point estimates and recorded marginal timing intervals |
 | `render_run_ratios(evidence, layout)` | Exactly one configured comparison, rendered as point-ratio bars with original phase labels and run identity |
-| `render_run_table(evidence, layout, *, style=None)` | Markdown timings, marginal intervals, selected ratios/reductions and explicit selection coverage; omitted style preserves existing output |
+| `render_run_table(evidence, layout, *, style=None)` | Markdown timings, marginal intervals, selected ratios/reductions and distinct measurement coverage |
 | `serialize_run_csv(evidence, layout)` | Deterministic UTF-8/LF long-form CSV with each cell's run/series/phase/revision/release, fingerprints, row/coordinate/ID, statistic/unit, status and estimate/bounds/confidence |
 
 Every renderer validates the entire complete evidence, including phase gates and
@@ -465,7 +470,8 @@ spacing between nearby floating-point values on both linear and logarithmic axes
 Tick labels use additional precision when six significant digits would give
 distinct values the same label.
 Lines connect adjacent available points and break at unavailable rows. Legends,
-tooltips and accessible descriptions preserve originating phase/release/revision;
+tooltips and accessible descriptions distinguish the measured project from
+[peer packages](PUBLISHING_REPORTS.md#publishing-peer-identities).
 the root SVG carries the complete-run identity. XML text is escaped and invalid
 XML characters fail. No timestamps, host recapture, random IDs or plotting
 dependencies are used. Visual font metrics depend on the viewer's sans-serif font.
@@ -474,8 +480,11 @@ Default `missing="error"` requires every selected series to map every row.
 Explicit `missing="unavailable"` permits unmapped cells. Tables and CSV record
 them, SVG legends count them, and ratio figures omit unavailable pairs with
 accessible coverage. A mapped ID that is outside its retained view still fails.
-Each series requires at least one selected benchmark. Coverage distinguishes
-unavailable presentation rows from omitted cases in the originating phase.
+Each series requires at least one selected benchmark. Coverage counts distinct
+cases in the selected suite and phase inventories, with a separate full count
+when the selection covers only part of the run. Overlapping series count a
+case once. Different phases and selected trials retain separate identities.
+An unavailable cell is distinct from a measured case omitted from the view.
 
 Comparisons can include reused baseline-phase peers without calling them new
 current-phase measurements. The ratio is numerator time / denominator time.
@@ -485,9 +494,8 @@ ratio intervals, paired uncertainty, significance nor acceptance is inferred.
 All derived output remains bound to the original complete-run identity.
 
 `RunTableStyle` controls Markdown without changing the layout's selection,
-estimates, arithmetic, CSV or figures. Existing positional and keyword calls to
-`render_run_table(evidence, layout)` retain their exact default output. Style
-controls and their matching schema-2 `table` keys are:
+estimates, arithmetic, CSV or figures. Style controls and their matching
+schema-2 `table` keys are:
 
 | Style field / TOML key | Contract |
 | --- | --- |
@@ -511,8 +519,9 @@ Confidence text comes from recorded estimates, including levels other than
 level for every selected statistic and case, and matching levels across phases.
 Differing levels are rejected before any table is produced, in every style;
 presentation never weakens that evidence contract or substitutes 95%. Compact
-tables retain both marginal bounds and the explanation that ratios are point
-estimates without ratio intervals or significance claims. These controls are
+tables retain both marginal bounds. Only rendered comparisons receive formulas
+and point-estimate caveats. Timing-only tables omit comparison guidance when
+there are no pairs or `comparison-columns = []`. These controls are
 available from v0.2.0; older consumers need a compatible published pin.
 See the [task guide](PUBLISHING_REPORTS.md#complete-run-document-sections-and-coordinate-plots)
 for the six-column ratio-only configuration and Python usage.
