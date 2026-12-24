@@ -498,6 +498,16 @@ class TestSuiteAcquisition(AcquisitionCase):
         assert "require indexed runs" in capsys.readouterr().err
         report.write_bytes(config)
         assert main(acquire) == 0
+        for invalid, error in (
+            (config.replace(b'measurement="active.toml"\n', b""), "requires an independent measurement policy"),
+            (config.replace(b"release=true", b'release="true"'), "release must be a boolean"),
+        ):
+            report.write_bytes(invalid)
+            before = snapshot(self.root)
+            assert main([*promote, *paths]) == 1
+            assert error in capsys.readouterr().err
+            assert snapshot(self.root) == before
+        report.write_bytes(config)
         assert main([*promote, *paths]) == 0
         history = self.root / "history"
         identity = json.loads((history / "latest.json").read_bytes())["run"]["id"]
