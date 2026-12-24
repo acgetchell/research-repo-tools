@@ -16,6 +16,7 @@ from research_repo_tools.evidence import (
     Evidence,
     Provenance,
     _digest,
+    _fingerprint_contents,
     _load_json,
     _object,
     _string,
@@ -102,7 +103,7 @@ class _CrateInputs:
         for path in paths:
             if path not in self.inputs:
                 self.inputs[path] = _path(self.root, path).read_bytes()
-        if fingerprint_files(self.root, map(Path, paths)) != source.harness_sha256:
+        if _fingerprint_contents(paths, self.inputs.__getitem__) != source.harness_sha256:
             raise ValueError("supplemental harness fingerprint differs from measured inputs")
         self.harnesses[source] = declaration, paths
         return declaration, paths

@@ -253,17 +253,20 @@ def capture_provenance(
         content = _path(root, path).read_bytes()
         context[f"dependency.{name}"], package = _CargoLock(content, path).package(name)
         if name in records:
+            digest = sha256(deterministic_json(package))
+            context[f"dependency-record.{name}"] = digest
+            # A local profile describes the checkout without acquiring a phase export.
+            if mode == "profiling" and source is None:
+                continue
             # A common harness can overlay the current lockfile on the baseline.
             # The effective record must also match the original phase export.
             original = next((data for key, data, _ in source.files if key == path), None) if source is not None else None
             if original is None:
                 raise ValueError(f"missing exported lockfile for {name}: {path}")
-            digest = sha256(deterministic_json(package))
             if original != content:
                 _, exported = _CargoLock(original, path).package(name)
                 if sha256(deterministic_json(exported)) != digest:
                     raise ValueError(f"{path}: {name} package record differs from original export before timing")
-            context[f"dependency-record.{name}"] = digest
     if source is not None:
         context["source-export"] = source.provenance()
     return Provenance(

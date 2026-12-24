@@ -354,6 +354,27 @@ class TestSuiteAcquisition(AcquisitionCase):
             )
         return replace(selected, suites=tuple(suites))
 
+    def test_profile_records_local_cargo_packages_without_exporting_or_measuring(self, capsys):
+        measurement = plan(self.log, ("shared",)).document()["suites"][0]["measurement"]
+        measurement["dependency-records"] = {"criterion": "Cargo.lock"}
+        for name, content in self.revisions[PAIR.current].items():
+            (self.root / name).write_bytes(content)
+        package = {"name": "criterion", "version": "0.8.2", "checksum": "a" * 64}
+        lock = self.root / "Cargo.lock"
+        original = tomli_w.dumps({"package": [package]}).encode()
+        lock.write_bytes(original)
+        (self.root / "measurement.toml").write_bytes(tomli_w.dumps(measurement).encode())
+        (self.root / "profile.toml").write_bytes(b'schema=1\nmeasurement="measurement.toml"\nrelease="v1.1.0"\n[probes]\n')
+        args = ["--root", str(self.root), "performance", "profile", "profile.toml", "--output"]
+        with substitute("research_repo_tools.measurement.resolve_revision", returns("b" * 40)):
+            assert main([*args, "profile.json"]) == 0, capsys.readouterr().err
+            assert main([*args, "Cargo.lock"]) == 1
+        context = json.loads((self.root / "profile.json").read_bytes())["source"]["context"]
+        assert context["dependency.criterion"] == package["version"]
+        assert context["dependency-record.criterion"] == hashlib.sha256(deterministic_json(package)).hexdigest()
+        assert "source-export" not in context and not self.log.exists()
+        assert lock.read_bytes() == original
+
     @pytest.mark.parametrize("change", ["checksum", "source", "dependencies", "missing", "ambiguous", "matching", "overlay"])
     def test_cargo_records_compare_exported_packages_before_timing(self, change, capsys):
         declaration = plan(self.log, ("shared",), sources=(*SUITE_SOURCES, "Cargo.lock")).document()
@@ -1633,6 +1654,13 @@ class TestSuiteAcquisition(AcquisitionCase):
         pending = load_publication(self.root, "view.toml", crate_archives=pairs)
         with pytest.raises(ValueError, match="right crate archive checksum"):
             load_publication(self.root, "view.toml", artifacts_only=True, crate_archives={**pairs, "shared/right": pairs["shared/left"]})
+        # The measured input appears only on a second read. The captured and final bytes both differ.
+        workload = self.root / "input-shared.json"
+        observations = iter((b"[9]", workload.read_bytes()))
+        read = Path.read_bytes
+        with attribute(Path, "read_bytes", lambda path: next(observations, b"[9]") if path == workload else read(path)):
+            with pytest.raises(ValueError, match="supplemental harness fingerprint"):
+                load_publication(self.root, "view.toml", artifacts_only=True, crate_archives=pairs)
         for invalid in ("shared/project", "unselected"):
             with pytest.raises(ValueError, match="selected dependency"):
                 load_publication(self.root, "view.toml", crate_archives={invalid: archives["left"][0].name})

@@ -244,11 +244,13 @@ def run(args: argparse.Namespace, settings: Config) -> int:
             raw = tomllib.loads(_path(settings.root, args.configuration).read_text(encoding="utf-8"))
             protected = [args.configuration, *(raw[key] for key in ("rust-toolchain", "cargo-manifest") if isinstance(raw.get(key), str))]
             if isinstance(raw.get("measurement"), str):
-                from research_repo_tools.measurement import load_measurement
+                from research_repo_tools.measurement import MeasurementConfig, load_measurement
                 from research_repo_tools.publication import _inventory
 
                 selected = load_measurement(settings.root, raw["measurement"])
                 protected.extend((raw["measurement"], *_inventory(settings.root, selected.sources), *_inventory(settings.root, selected.harness)))
+                config = selected if isinstance(selected, MeasurementConfig) else selected.measurement
+                protected.extend(path for _, path in (*config.dependencies, *config.dependency_records))
             protected = list(dict.fromkeys(protected))
             _validate_distinct_paths((output, *(_path(settings.root, name) for name in protected)))
             data = capture_profile(settings.root, args.configuration)
