@@ -1,19 +1,31 @@
 """Blocking native report/status contracts and full-history/current-file coverage."""
 
+import base64
 import json
 import os
 import re
 import shutil
 import subprocess
+import sys
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from research_repo_tools import config, security
+from research_repo_tools import _criterion_secrets, config, security, toolchain, toolchain_config
+from research_repo_tools.complete_runs import RUN_SCHEMA_V3, run_identity
+from research_repo_tools.evidence import deterministic_json, serialize_evidence
+from research_repo_tools.publication import publish_publication
+from research_repo_tools.run_reports import load_run_report_plan
+from research_repo_tools.trial_schedule import SequentialOrder, TrialSchedule
 from tests.doubles import Recorder, attribute, returns, temporary_mapping
 from tests.fixture_environment import git_environment
-from tests.fixtures import fixture_git, fixture_git_text
+from tests.fixtures import commit_fixture_tree, fixture_git, fixture_git_text, suite_acquisition
+from tests.fixtures.gitleaks import TUKEY, pinned_gitleaks
+from tests.performance.public_rendering_consumer import fixture as rendering_fixture
+from tests.performance.public_suite_acquisition_consumer import AcquisitionCase
 
 
 @pytest.fixture
@@ -171,15 +183,205 @@ def test_scanner_does_not_publish_after_serialization_exceeds_read_limit(tmp_pat
     assert not destination.exists()
 
 
-def pinned_gitleaks() -> Path:
-    executable = shutil.which("gitleaks")
-    if executable is None:
-        pytest.skip("requires pinned Gitleaks")
-    binary = Path(executable).resolve()
-    version = subprocess.run([binary, "version"], capture_output=True, check=True, timeout=30)
-    if version.stdout.strip() != b"8.30.1":
-        pytest.skip("requires Gitleaks 8.30.1")
-    return binary
+@pytest.fixture
+def managed_scanner(tmp_path, git_mutations_allowed, monkeypatch):
+    binary = pinned_gitleaks()
+    root = tmp_path.resolve() / "consumer"
+    root.mkdir()
+    fixture_git(root, "init", "--quiet", "--template=")
+    (root / ".gitignore").write_bytes(b"target/\n")
+    (root / ".python-version").write_bytes(b"3.15\n")
+    (root / "pyproject.toml").write_bytes(b'[tool.uv]\nrequired-version="==0.14.0"\n[tool.research-repo-tools.toolchain.binaries]\ngitleaks="8.30.1"\n')
+    (root / "report.toml").write_bytes(b'schema=2\ncurrent="docs/current.md"\narchive="docs/performance-runs"\ntitle="Timings"\n')
+    settings = config.load(root=root)
+    monkeypatch.setenv("RESEARCH_REPO_TOOLS_HOME", str(root.parent / "managed tools"))
+    runtime = toolchain.Runtime(toolchain_config.load(settings))
+    managed = runtime.binary_path(runtime.plan.binaries[0])
+    managed.parent.mkdir(parents=True)
+    shutil.copy(binary, managed)
+    return settings
+
+
+def retained_run(root, *, split=False, data=TUKEY, neighbor=None):
+    evidence = rendering_fixture(size=3 if split else 1, schema=RUN_SCHEMA_V3)
+    document = json.loads(evidence.payload)
+    for sample in document["phases"].values():
+        for case in sample["cases"]:
+            case["raw_files"]["tukey.json"] = base64.b64encode(data).decode("ascii")
+            if neighbor is not None:
+                case["storage_path"] = neighbor
+    if split:
+        # Align the second key and third value with real 8.30.1 directory scan boundaries.
+        cases = document["phases"]["baseline"]["cases"]
+        for index, offset in ((0, 124999), (1, 153620)):
+            position = list(re.finditer(rb'tukey\.json": "', deterministic_json(document)))[index + 1].start()
+            assert position < offset
+            cases[index]["storage_path"] += "x" * (offset - position)
+    return promote_run(root, replace(evidence, payload=deterministic_json(document)))
+
+
+def promote_run(root, evidence):
+    (root / "target").mkdir(exist_ok=True)
+    for name, content in zip(("run.json", "evidence.json"), serialize_evidence(evidence), strict=True):
+        (root / "target" / name).write_bytes(content)
+    publish_publication(load_run_report_plan(root, "report.toml", payload="target/run.json", manifest="target/evidence.json"))
+    return root / "docs/performance-runs/runs" / run_identity(evidence) / "run.json"
+
+
+class TestEmbeddedScan(AcquisitionCase):
+    def test_native_fragment_ends_inside_an_embedded_tukey_value(self, managed_scanner, monkeypatch):
+        for tree in self.revisions.values():
+            tree["bench.py"] = tree["bench.py"].replace(rb"[1, 2, 3, 4]\r\n", TUKEY)
+        # Gitleaks only decodes printable ASCII. Keep host directory names out
+        # of the retained commands even with a non-ASCII checkout or temp root.
+        python = Path(sys.executable)
+        monkeypatch.setenv("PATH", str(python.parent), prepend=os.pathsep)
+        with attribute(suite_acquisition, "sys", SimpleNamespace(executable=python.name)):
+            selected = suite_acquisition.plan(Path(os.devnull), ("shared",), owner="local")
+        _, evidence = self.scheduled_fixture(TrialSchedule(1, SequentialOrder()), outputs=("x.md",), selected=selected)
+        document = json.loads(evidence.payload)
+        encoded = document["trials"][0]["payload"].encode("ascii")
+        trial = base64.b64decode(encoded, validate=True)
+        # Align a complete base64 quartet with the first native boundary,
+        # cutting the inner Tukey value short without changing the trial.
+        cut = (trial.index(base64.b64encode(TUKEY)) + 45) // 3 * 4
+        padding = 125_000 - cut - evidence.payload.index(encoded)
+        assert padding > 0
+        document["declaration"]["outputs"] = ["x" * padding + "x.md"]
+        root = managed_scanner.root
+        run = promote_run(root, replace(evidence, payload=deterministic_json(document)))
+        start = run.read_bytes().index(encoded)
+        prefix = base64.b64decode(run.read_bytes()[start:125_000], validate=True)
+        assert prefix.isascii()
+        assert prefix == trial[: cut // 4 * 3]
+        assert 42 < len(prefix.split(b'tukey.json": "')[-1]) <= 45
+        commit_fixture_tree(root, "retain split trial")
+        assert security.scan_secrets(managed_scanner, include_verified_tukey=True) == 1
+        working = json.loads((root / "target/security/gitleaks-working.json").read_bytes())
+        assert any("decoded:base64" in item["Tags"] and item["EndColumn"] - item["StartColumn"] + 1 == cut for item in working)
+        assert security.scan_secrets(managed_scanner) == 0
+
+
+def test_managed_gitleaks_verifies_full_and_split_retained_tukey_matches(managed_scanner, monkeypatch):
+    root = managed_scanner.root
+    run = retained_run(root, split=True)
+    commit_fixture_tree(root, "promote existing run")
+    native = {}
+    original = security.run_command_bytes
+
+    def observe(binary, args, **kwargs):
+        result = original(binary, args, **kwargs)
+        if args[args.index("--report-format") + 1] == "json":
+            native[args[0]] = json.loads(Path(args[args.index("--report-path") + 1]).read_bytes())
+        return result
+
+    monkeypatch.setattr(security, "run_command_bytes", observe)
+    status = security.scan_secrets(managed_scanner)
+    assert {item["File"] for findings in native.values() for item in findings} == {run.relative_to(root).as_posix()}
+    assert [item["Match"] for item in native["git"]] == ['tukey.json": "REDACTED"'] * 6
+    assert sorted(item["Match"] for item in native["dir"]) == sorted(['tukey.json": "REDACTED"'] * 4 + ['ukey.json": "REDACTED"', 'tukey.json": "REDACTED'])
+    assert status == 0
+    second = retained_run(root)
+    assert run.parent != second.parent
+    commit_fixture_tree(root, "promote a different run")
+    assert security.scan_secrets(managed_scanner) == 0
+    assert {item["File"] for item in native["git"]} == {path.relative_to(root).as_posix() for path in (run, second)}
+    assert not (root / ".gitleaks.toml").exists()
+    for scope in ("history", "working"):
+        report = root / f"target/security/gitleaks-{scope}.json"
+        assert json.loads(report.read_bytes()) == []
+        assert json.loads(report.with_suffix(".sarif").read_bytes())["runs"][0]["results"] == []
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        b"[1,2,3]",
+        b"[1,2,3,4,5]",
+        b"[false,2,3,4]",
+        b'[1,2,3,"4"]',
+        b"[1,2,3,1e9999]",
+        b"[1,2,NaN,4]",
+        b"[1,2,3,Infinity]",
+        b"[1,2.0000000000000001,2,4]",
+        b'{"key": [1,2,3,4]}',
+    ],
+)
+def test_only_four_ordered_finite_tukey_numbers_qualify(data):
+    assert not _criterion_secrets._fences(base64.b64encode(data).decode("ascii"))
+
+
+def test_tukey_requires_exact_base64_and_utf8():
+    raw = b"[-1.2,0,0,4e3]\r\n"
+    encoded = base64.b64encode(raw).decode("ascii")
+    assert _criterion_secrets._fences(encoded)
+    assert encoded.endswith("==")
+    noncanonical = encoded[:-3] + "h=="
+    assert noncanonical != encoded and base64.b64decode(noncanonical) == raw
+    for invalid in (noncanonical, encoded + "!", base64.b64encode(raw.decode().encode("utf-16")).decode("ascii")):
+        with pytest.raises(ValueError):
+            _criterion_secrets._fences(invalid)
+
+
+def test_managed_gitleaks_keeps_credentials_and_other_rules(managed_scanner, capsys):
+    root = managed_scanner.root
+    credential = base64.b64encode(b"synthetic scanner regression credential").decode("ascii")
+    neighbor = "api_key=" + credential
+    run = retained_run(root, neighbor=neighbor)
+    malformed = retained_run(root, data=json.dumps([1, 2, 3, credential]).encode())
+    (root / "unrelated.json").write_bytes(deterministic_json({"tukey.json": credential}))
+    (root / ".gitleaks.toml").write_bytes(rb"""[extend]
+useDefault = true
+[[rules]]
+id = "fixture-rule"
+regex = 'tukey\.json'
+""")
+    commit_fixture_tree(root, "synthetic scanner inputs")
+    assert security.scan_secrets(managed_scanner) == 1
+    for scope in ("history", "working"):
+        report = root / f"target/security/gitleaks-{scope}.json"
+        records = json.loads(report.read_bytes())
+        results = json.loads(report.with_suffix(".sarif").read_bytes())["runs"][0]["results"]
+        identities = sorted((item["File"], item["StartLine"], item["RuleID"]) for item in records)
+        assert identities == sorted(
+            (location["artifactLocation"]["uri"], location["region"]["startLine"], item["ruleId"])
+            for item in results
+            for location in [item["locations"][0]["physicalLocation"]]
+        )
+        for path, expected in ((run, b"storage_path"), (malformed, b"tukey.json"), (root / "unrelated.json", b"tukey.json")):
+            lines = path.read_bytes().splitlines()
+            relative = path.relative_to(root).as_posix()
+            assert [line for name, line, rule in identities if name == relative and rule == "generic-api-key"] == [
+                i for i, value in enumerate(lines, 1) if expected in value
+            ]
+            assert any(name == relative and rule == "fixture-rule" for name, _, rule in identities)
+        assert all(item["Secret"] == item["Match"] == "REDACTED" for item in records)
+        assert credential not in json.dumps([records, results])
+    assert credential not in capsys.readouterr().out
+
+
+def test_history_and_working_tukey_proofs_are_independent(managed_scanner):
+    root = managed_scanner.root
+    run = retained_run(root)
+    manifest = run.with_name("evidence.json")
+    original = manifest.read_bytes()
+    manifest.unlink()
+    commit_fixture_tree(root, "missing envelope")
+    incomplete = fixture_git_text(root, "rev-parse", "HEAD")
+    manifest.write_bytes(original)
+    commit_fixture_tree(root, "only restore the envelope")
+    assert security.scan_secrets(managed_scanner) == 1
+    history = root / "target/security/gitleaks-history.json"
+    working = root / "target/security/gitleaks-working.json"
+    assert [item["Commit"] for item in json.loads(history.read_bytes())] == [incomplete] * 2
+    assert json.loads(working.read_bytes()) == []
+    manifest.write_bytes(original + b" ")
+    assert security.scan_secrets(managed_scanner) == 1
+    assert len(json.loads(working.read_bytes())) == 2
+    manifest.write_bytes(original)
+    run.write_bytes(run.read_bytes().replace(base64.b64encode(TUKEY), base64.b64encode(TUKEY + b" ")))
+    assert security.scan_secrets(managed_scanner) == 1
+    assert len(json.loads(working.read_bytes())) == 2
 
 
 def test_policy_rejects_ambiguous_default_without_extension_path(tmp_path):

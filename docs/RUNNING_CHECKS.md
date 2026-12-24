@@ -236,6 +236,65 @@ findings listed once across JSON and SARIF. Terminal output omits descriptions
 that could interpolate source values, snippets, adjacent matches and commit
 messages. Extend the aggregate `just security` recipe with consumer-owned policy.
 
+### Recovering an acquired benchmark release
+
+Starting with research-repo-tools 0.3.8, `security secrets` checks
+`generic-api-key` matches in `<archive>/runs/<identity>/run.json` against the
+original Criterion data. It reads the payload and sibling `evidence.json` at
+the reported commit for history, and from the scanned snapshot for current
+files. It verifies both files against the run ID, validates the complete run
+and any embedded trials, then checks the exact matched range. Only a verified
+`raw_files["tukey.json"]` containing four ordered, finite numbers qualifies.
+That includes a clipped match when the complete value can be proved. The
+redacted JSON and SARIF reports must agree on the location and count.
+Unverified matches, other fields and other rules still block.
+
+If the candidate already has an acquisition, keep its original owner handoff,
+receipts, reports, tracked policy, tool pins and lockfile unchanged. Run
+[offline candidate preflight](candidate-reuse-api.md#offline-preparation-preflight)
+with the independently trusted digests on the clean preparation commit. A
+passing scan cannot establish acquisition provenance or authorize a source,
+harness or generated-file change.
+
+If the consumer still pins an older release, use a [trusted external installation](INSTALLING.md#reproducible-isolated-release-runtimes)
+with an exact fixed pin such as `research-repo-tools==0.3.8` for the secret
+scan. From the consumer root, set `tools_python` to that environment's absolute
+`bin/python` path (`Scripts/python.exe` on Windows). Keep the consumer's
+managed Gitleaks 8.30.1 installation and usual scanner arguments.
+
+```sh
+"$tools_python" -I -B -m research_repo_tools --version
+"$tools_python" -I -B -m research_repo_tools --root . security secrets
+```
+
+Use the same pinned scan before push and on the full-history merge checkout.
+Run every other security and release gate as usual. If a required workflow
+still invokes the old pin, the external result cannot override its failure.
+Use the repository's approved external tooling mechanism for that job or hold
+the release. Adopt the fixed pin in the consumer before the next acquisition.
+Once pinned, `just security-secrets` and `just security` use the check automatically
+for each run ID.
+
+To audit the exact difference, keep refs, files and scanner policy stable.
+The first scan below retains every native finding and exits 1 when it finds
+matches. Stop on scanner errors. With an older checkout, replace each
+`just security-secrets` with the external command above and pass the same options.
+
+```sh
+just security-secrets --include-verified-tukey --output target/security-before
+just security-secrets --output target/security-after
+just security-findings --reports target/security-before > target/before.txt
+just security-findings --reports target/security-after > target/after.txt
+diff -u target/before.txt target/after.txt
+```
+
+Compare rule IDs, paths, commits, line and column ranges and multiplicities.
+Check removed locations against the corresponding original payload and
+manifest. An embedded trial can have several matches at the same outer
+base64 span. Keep the normal scan blocking until every remaining finding is
+resolved. No per-run policy change or repeat measurement is needed for
+verified Tukey statistics.
+
 ### Reviewing Gitleaks exceptions
 
 Run `just security-secrets` to produce fresh history and working-tree reports.
@@ -250,9 +309,9 @@ For a history finding, inspect the reported path and line at the reported
 commit. For a working-tree finding, inspect the current file at that location.
 After confirming the value is nonsecret, copy the existing policy to a
 candidate file. Keep the default rules enabled and scope the exception to the
-specific rule, file, and known nonsecret value. In this example, the flagged
-value is a base64-encoded array of four numeric benchmark statistics. The
-exception applies to that exact value in one generated report.
+specific rule, file, and known nonsecret value. This example covers a manually
+reviewed value in a standalone report outside the complete-run archive.
+For a retained Criterion run, follow the [acquisition recovery procedure](#recovering-an-acquired-benchmark-release).
 
 ```toml
 [extend]
@@ -283,7 +342,8 @@ scans the same captured set of Git refs and working-tree snapshot with each
 policy, then shows suppressed and introduced findings and matching locations. Findings are
 paired by rule ID, file, line and column range, and commit. Review matching
 locations when a detection rule changes because the rule may select a different
-value at the same location. The command retains both policy
+value at the same location. This comparison includes native Tukey matches under
+both policies so that every policy difference remains visible. The command retains both policy
 files and their local extensions and checks them for changes during comparison.
 Keep Git refs stable during the comparison. A zero exit means the comparison
 completed. Review every suppressed location before committing the approved
