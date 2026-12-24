@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Literal
 
 from research_repo_tools._parsed_values import typed_entries
-from research_repo_tools.evidence import _string
+from research_repo_tools.evidence import _digest, _object, _string
 from research_repo_tools.files import _paths_alias, _validate_distinct_paths, portable_spelling
 from research_repo_tools.publication import _path, _publication_name
 from research_repo_tools.publication_config import _table
@@ -28,6 +28,7 @@ class StaleReport:
 
 
 type ReportCheck = Literal["uninitialized", "current"] | StaleReport
+type _ReportConfiguration = tuple[bytes, dict[str, object]]
 
 
 def _names(value: object, name: str) -> tuple[str, ...]:
@@ -59,14 +60,14 @@ def _portable_observation(root: Path, name: str) -> None:
         parent = parent / part
 
 
-def report_configuration(root: Path, configuration: str) -> tuple[bytes, dict[str, object]]:
+def report_configuration(root: Path, configuration: str) -> _ReportConfiguration:
     """Parse the complete declaration, including first-use policy, before effects."""
     content = _path(root, configuration).read_bytes()
     document = tomllib.loads(content.decode("utf-8"))
     schema = document.get("schema")
     if type(schema) is not int or schema not in (1, 2):
         raise ValueError("report schema must be integer 1 or 2")
-    optional = {"prose-file"} if schema == 1 else {"measurement", "release"}
+    optional = {"prose-file"} if schema == 1 else {"measurement", "release", "retained-measurements"}
     raw = _table(document, "report", {"schema", "current", "archive", "title"}, optional | {"initialization"})
     current, archive = (_string(raw[key], key) for key in ("current", "archive"))
     _string(raw["title"], "title")
@@ -78,6 +79,18 @@ def report_configuration(root: Path, configuration: str) -> tuple[bytes, dict[st
     for key in ("prose-file", "measurement"):
         if key in raw:
             files.append(_string(raw[key], key))
+    if "retained-measurements" in raw:
+        if "measurement" not in raw:
+            raise ValueError("retained-measurements requires an active measurement declaration")
+        policies = _object(raw["retained-measurements"], "retained-measurements")
+        paths = set()
+        for identity, path in policies.items():
+            _digest(identity, "retained run identity")
+            paths.add(_publication_name(_string(path, "retained measurement")))
+        # Several runs may share one frozen declaration, independent of the active file.
+        for name in sorted(paths):
+            _validate_distinct_paths((_path(root, name), directory))
+            files.append(name)
     if "release" in raw and type(raw["release"]) is not bool:
         raise ValueError("report release must be a boolean")
     if raw.get("release") and "measurement" not in raw:
@@ -107,7 +120,8 @@ def check_report(root: Path, configuration: str) -> ReportCheck:
     or placeholders are created, and no measurements or network calls occur.
     """
     root = root.resolve(strict=True)
-    _, raw = report_configuration(root, configuration)
+    config = report_configuration(root, configuration)
+    _, raw = config
     current = _path(root, _string(raw["current"], "current"))
     policy = raw.get("initialization")
     if not current.exists() and isinstance(policy, dict) and policy["allow-empty"]:
@@ -121,6 +135,8 @@ def check_report(root: Path, configuration: str) -> ReportCheck:
         inventory.extend(_path(root, name) for name in _names(policy["guards"], "guards") if _path(root, name).exists())
         if inventory:
             raise ValueError("uninitialized report has orphaned inventory: " + ", ".join(sorted(path.relative_to(root).as_posix() for path in inventory)))
+        if raw.get("retained-measurements"):
+            raise ValueError("retained measurements require indexed runs")
         if "prose-file" in raw:
             _path(root, _string(raw["prose-file"], "prose-file")).read_bytes().decode("utf-8")
         if "measurement" in raw:
@@ -128,7 +144,7 @@ def check_report(root: Path, configuration: str) -> ReportCheck:
 
             load_measurement(root, _string(raw["measurement"], "measurement"))
         return "uninitialized"
-    from research_repo_tools.performance_reports import load_report_plan
+    from research_repo_tools.performance_reports import _plan_report
 
-    plan = load_report_plan(root, configuration)
+    plan = _plan_report(root, configuration, config)
     return StaleReport(plan.changed_paths) if plan.changed_paths else "current"

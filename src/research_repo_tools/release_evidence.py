@@ -281,11 +281,16 @@ def _bounded_file(path: Path, limit: int) -> bytes:
     return data
 
 
-def _crate(payload: bytes, package: str, version: str, commit: str, path_in_vcs: str) -> str:
-    """Check the archive's package and Git metadata against the release, then return the SHA-256 of the original compressed bytes."""
-    prefix = f"{_package(package)}-{_version(version)}"
-    _commit(commit)
-    _relative(path_in_vcs)
+def _cargo_identity(payload: bytes, package: str, version: str) -> tuple[str, str]:
+    """Read a bounded package's clean Git identity without extracting any files."""
+    try:
+        return _read_cargo_identity(payload, package, version)
+    except (OSError, EOFError, zlib.error, tarfile.TarError) as error:
+        raise ValueError("Cargo archive is not a readable gzip/tar package") from error
+
+
+def _read_cargo_identity(payload: bytes, package: str, version: str) -> tuple[str, str]:
+    prefix = f"{package}-{version}"
     with gzip.GzipFile(fileobj=io.BytesIO(payload)) as compressed:
         expanded = compressed.read(MAX_CRATE_BYTES + 1)
     if len(expanded) > MAX_CRATE_BYTES:
@@ -318,14 +323,9 @@ def _crate(payload: bytes, package: str, version: str, commit: str, path_in_vcs:
     identity = _object(parse_release_json(metadata[".cargo_vcs_info.json"]))
     packaged = _object(tomllib.loads(metadata["Cargo.toml"].decode("utf-8")).get("package"))
     git = _object(identity.get("git"))
-    if (
-        git.get("sha1") != commit
-        or git.get("dirty", False) is not False
-        or identity.get("path_in_vcs") != path_in_vcs
-        or (packaged.get("name"), packaged.get("version")) != (package, version)
-    ):
+    if "path_in_vcs" not in identity or git.get("dirty", False) is not False or (packaged.get("name"), packaged.get("version")) != (package, version):
         raise ValueError("Cargo archive source/package/version differs from the clean release identity")
-    return hashlib.sha256(payload).hexdigest()
+    return _commit(git.get("sha1", "")), _relative(identity["path_in_vcs"])
 
 
 def verify_cargo_archive(archive: Path, package: str, version: str, commit: str, *, path_in_vcs: str = "") -> str:
@@ -335,10 +335,9 @@ def verify_cargo_archive(archive: Path, package: str, version: str, commit: str,
     it does not prove native tests, feature checks, signatures or registry upload.
     """
     payload = _bounded_file(archive, MAX_CRATE_BYTES)
-    try:
-        return _crate(payload, package, version, commit, path_in_vcs)
-    except (OSError, EOFError, zlib.error, tarfile.TarError) as error:
-        raise ValueError("Cargo archive is not a readable gzip/tar package") from error
+    if _cargo_identity(payload, _package(package), _version(version)) != (_commit(commit), _relative(path_in_vcs)):
+        raise ValueError("Cargo archive source/package/version differs from the clean release identity")
+    return hashlib.sha256(payload).hexdigest()
 
 
 def _manifest(policy: EvidencePolicy, version: str, run: dict[str, Any]) -> dict[str, Any]:

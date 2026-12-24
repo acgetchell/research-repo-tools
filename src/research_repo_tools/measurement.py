@@ -10,7 +10,18 @@ from pathlib import Path
 
 from research_repo_tools._parsed_values import positive_integer
 from research_repo_tools.criterion import COMPARISON_SCHEMA, Sample, Statistic, Unit, _statistic, _unit, collect_sample, compare_samples, serialize_comparison
-from research_repo_tools.evidence import Evidence, Provenance, _object, _pairs, _string, _string_pairs, compare_provenance, fingerprint_files
+from research_repo_tools.evidence import (
+    Evidence,
+    Provenance,
+    _object,
+    _pairs,
+    _string,
+    _string_pairs,
+    compare_provenance,
+    deterministic_json,
+    fingerprint_files,
+    sha256,
+)
 from research_repo_tools.git_inspect import _resolve_local_commit
 from research_repo_tools.host_metadata import capture_host, serialize_host
 from research_repo_tools.measurement_checkpoints import GatedCheckpoint
@@ -53,6 +64,7 @@ class MeasurementConfig:
     compatible: tuple[str, ...] = ()
     minimum_release: str | None = field(default=None, kw_only=True)
     workloads: tuple[str, ...] = field(default=(), kw_only=True)
+    dependency_records: tuple[tuple[str, str], ...] = field(default=(), kw_only=True)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "workloads", _strings(self.workloads, "workloads", nonempty=False))
@@ -64,6 +76,8 @@ class MeasurementConfig:
             probes.append((name, _strings(value, f"probe {name}")))
         object.__setattr__(self, "probes", tuple(probes))
         object.__setattr__(self, "dependencies", _string_pairs(self.dependencies, "dependency name", "dependency path"))
+        records = _string_pairs(self.dependency_records, "package name", "lockfile path")
+        object.__setattr__(self, "dependency_records", tuple(sorted(records)))
         entries = []
         for key, value in _pairs(self.context, "context"):
             name = _string(key, "context name")
@@ -106,11 +120,16 @@ class MeasurementConfig:
             "phase-source-case-sensitive",
         }
         context = dict(self.context)
-        if len(context) != len(self.context) or context.keys() & reserved or any(key.startswith(("tool.", "dependency.", "host.")) for key in context):
+        if (
+            len(context) != len(self.context)
+            or context.keys() & reserved
+            or any(key.startswith(("tool.", "dependency.", "dependency-record.", "host.")) for key in context)
+        ):
             raise ValueError("measurement context duplicates or replaces captured metadata")
-        if len(dict(self.probes)) != len(self.probes) or len(dict(self.dependencies)) != len(self.dependencies):
+        packages = (*self.dependencies, *records)
+        if len(dict(self.probes)) != len(self.probes) or len(dict(packages)) != len(packages):
             raise ValueError("measurement probes/dependencies must have unique names")
-        for _, path in self.dependencies:
+        for _, path in packages:
             _publication_name(path)
         if self.compatible:
             # Check field names before running any configured commands.
@@ -125,7 +144,12 @@ class MeasurementConfig:
 
 def load_measurement(root: Path, configuration: str) -> MeasurementConfig | CompleteMeasurementPlan | SuiteMeasurementPlan:
     """Read strict measurement TOML; commands are trusted consumer configuration."""
-    document = tomllib.loads(_path(root.resolve(), configuration).read_bytes().decode("utf-8"))
+    return _parse_measurement(_path(root.resolve(), configuration).read_bytes())
+
+
+def _parse_measurement(content: bytes) -> MeasurementConfig | CompleteMeasurementPlan | SuiteMeasurementPlan:
+    """Parse exactly the independent declaration bytes captured for validation."""
+    document = tomllib.loads(content.decode("utf-8"))
     if type(document.get("schema")) is int and document["schema"] in {5, 6}:
         from research_repo_tools.suite_measurement import parse_suite_plan
 
@@ -169,6 +193,25 @@ def resolve_revision(root: Path, reference: str) -> str:
     return _resolve_local_commit(root, reference if reference == "HEAD" else f"refs/tags/{reference}")
 
 
+class _CargoLock:
+    """Resolve individual packages from one snapshot without disclosing package sources."""
+
+    def __init__(self, content: bytes, path: str) -> None:
+        packages = tomllib.loads(content.decode("utf-8")).get("package", [])
+        if not isinstance(packages, list):
+            raise ValueError(f"{path} requires a Cargo package array")
+        self.path = path
+        self.packages = packages
+
+    def package(self, name: str) -> tuple[str, dict[str, object]]:
+        matches = [entry for entry in self.packages if isinstance(entry, dict) and entry.get("name") == name]
+        if len(matches) != 1:
+            reason = "ambiguous" if matches else "missing"
+            raise ValueError(f"{self.path}: {reason} {name} package, expected exactly one record")
+        version = _string(matches[0].get("version"), f"{name} dependency version")
+        return version, _object(matches[0], f"{name} package")
+
+
 def capture_provenance(
     root: Path, configuration: MeasurementConfig, tag: str, *, mode: str, env: Mapping[str, str] | None = None, source: CapturedSource | None = None
 ) -> Provenance:
@@ -205,12 +248,22 @@ def capture_provenance(
         if result is None:
             raise ValueError(f"unavailable tool version probe: {name}")
         context[f"tool.{name}"] = json.dumps(result, ensure_ascii=False)
-    for name, path in configuration.dependencies:
-        lock = tomllib.loads(_path(root, path).read_bytes().decode("utf-8"))
-        versions = [entry.get("version") for entry in lock.get("package", []) if isinstance(entry, dict) and entry.get("name") == name]
-        if len(versions) != 1:
-            raise ValueError(f"{path} must contain exactly one {name} dependency version")
-        context[f"dependency.{name}"] = _string(versions[0], f"{name} dependency version")
+    records = dict(configuration.dependency_records)
+    for name, path in (*configuration.dependencies, *configuration.dependency_records):
+        content = _path(root, path).read_bytes()
+        context[f"dependency.{name}"], package = _CargoLock(content, path).package(name)
+        if name in records:
+            # A common harness can overlay the current lockfile on the baseline.
+            # The effective record must also match the original phase export.
+            original = next((data for key, data, _ in source.files if key == path), None) if source is not None else None
+            if original is None:
+                raise ValueError(f"missing exported lockfile for {name}: {path}")
+            digest = sha256(deterministic_json(package))
+            if original != content:
+                _, exported = _CargoLock(original, path).package(name)
+                if sha256(deterministic_json(exported)) != digest:
+                    raise ValueError(f"{path}: {name} package record differs from original export before timing")
+            context[f"dependency-record.{name}"] = digest
     if source is not None:
         context["source-export"] = source.provenance()
     return Provenance(

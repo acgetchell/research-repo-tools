@@ -152,6 +152,63 @@ See the [publication fields and accepted evidence](publication-api.md#publicatio
 for input and output constraints, and the [presentation API](complete-run-api.md#configured-presentation)
 for the Python equivalent, style defaults and comparison arithmetic.
 
+### Publishing peer identities
+
+In schema 2, set the project's `label-version` to `"release"` and each
+peer's to `"dependency.NAME"`. The owning observation supplies the version.
+For a peer with only a recorded version, the publisher leaves the commit and
+digest unavailable. It never searches a Cargo cache or resolves a version tag.
+
+To add supplemental identities, supply each original compressed crate by
+**series name** and root-relative path. The publisher checks the measured
+harness fingerprint and the declared lockfile, including its source-export
+digest when available. It verifies the archive against the locked checksum
+before inspecting the packaged name, version and clean Git commit. The files
+remain checked inputs through publication. Supply the same options for previews,
+writes and checks. Both `performance publish` and `performance readme` accept them.
+
+For example, the la-stack v0.6.0 public series uses the following inputs.
+Keep the original run archive, source, lockfile, measurement declaration,
+publication configuration and tooling pins byte-identical. Place the two
+archives outside the measured globs. When the project's pinned publisher
+predates this feature, run the updated tool from its own environment and
+pass the consumer root explicitly. For a separate local edition of an
+already tagged run, put a second schema-2 view at `target/local-view.toml`.
+Start with the original publication settings, use relative links by omitting
+`repository` and `tag-policy`, and select the local output paths. Retain the
+archive, measurement, release assertions, references, formatter and selectors.
+The original view stays in the measured harness. Use the updated executable's
+full path if it is outside `PATH`.
+
+```sh
+research-repo-tools --root ../la-stack performance publish target/local-view.toml \
+  --current-release v0.6.0 \
+  --current-revision 76e4e43977dd00bc4c2fd6b6efcf867ee7015da0 \
+  --crate-archive lu-solve/nalgebra target/peers/nalgebra-0.35.0.crate \
+  --crate-archive lu-solve/faer target/peers/faer-0.24.4.crate
+```
+
+When using tagged links, the existing tag must contain the exact candidate
+figure and CSV bytes. A changed local edition needs its own links. Repeat with
+`--check` to verify stability. Publication performs no discovery, preflight,
+sampling or evidence updates.
+
+The long-form CSV keeps its original 19 columns in order and appends
+`source_kind`, `dependency` and `version`. Read columns by header and allow
+empty commit and digest fields. `release`, `phase` and `harness_sha256`
+describe the benchmark. `revision` and `source_sha256` identify the library.
+
+| `source_kind` | `revision` | `source_sha256` |
+| --- | --- | --- |
+| `working-tree` | Base commit | Measured source fingerprint |
+| `tag` | Measured commit | Measured source fingerprint |
+| `crate-archive` | Packaged Git commit | SHA-256 of the original compressed crate |
+| `version-only` | Empty | Empty |
+
+Earlier CSVs could repeat the measured repository's identity for peers.
+Regenerate them from retained evidence before interpreting those fields as
+peer provenance.
+
 ## Complete figure generations
 
 Use the same directory primitive for a complete scientific figure set:

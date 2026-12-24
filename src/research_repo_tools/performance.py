@@ -40,6 +40,24 @@ def _phase_identities(args: argparse.Namespace) -> dict[str, tuple[str, str]]:
     return identities
 
 
+def _add_crate_archive(command: argparse.ArgumentParser) -> None:
+    command.add_argument(
+        "--crate-archive",
+        nargs=2,
+        action="append",
+        metavar=("SERIES", "PATH"),
+        help="verify a dependency series against a root-relative .crate file (repeatable)",
+    )
+
+
+def _crate_archives(args: argparse.Namespace) -> dict[str, str]:
+    pairs = args.crate_archive or []
+    archives = dict[str, str](pairs)
+    if len(archives) != len(pairs):
+        raise ValueError("duplicate crate archive for a series")
+    return archives
+
+
 def add_commands(groups) -> None:
     """Register the shared benchmark acquisition, comparison, and evidence commands."""
     from research_repo_tools.performance_workflows import add_command
@@ -115,6 +133,7 @@ def add_commands(groups) -> None:
     publish = commands.add_parser("publish", help="publish a marked document section and figures from verified retained evidence")
     publish.add_argument("configuration", help="publication TOML path relative to the consumer root")
     publish.add_argument("--artifacts-only", action="store_true", help="render only configured figures and CSV without editing a document")
+    _add_crate_archive(publish)
     for phase in ("baseline", "current"):
         publish.add_argument(f"--{phase}-release", help=f"independent {phase} release assertion")
         publish.add_argument(f"--{phase}-revision", help=f"independent full {phase} commit assertion")
@@ -240,7 +259,9 @@ def run(args: argparse.Namespace, settings: Config) -> int:
         from research_repo_tools.publication import preview_publication, publish_publication
         from research_repo_tools.publication_config import load_publication
 
-        plan = load_publication(settings.root, args.configuration, identities=_phase_identities(args), artifacts_only=args.artifacts_only)
+        plan = load_publication(
+            settings.root, args.configuration, identities=_phase_identities(args), artifacts_only=args.artifacts_only, crate_archives=_crate_archives(args)
+        )
         if args.preview:
             _write_stdout(preview_publication(plan).encode("utf-8"))
         elif args.check:

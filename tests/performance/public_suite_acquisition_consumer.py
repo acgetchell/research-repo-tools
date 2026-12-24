@@ -14,6 +14,7 @@ import tarfile
 import tempfile
 import time
 import unicodedata
+import xml.etree.ElementTree as ET
 from contextlib import ExitStack, chdir, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import dataclass, replace
 from functools import partial
@@ -353,6 +354,137 @@ class TestSuiteAcquisition(AcquisitionCase):
             )
         return replace(selected, suites=tuple(suites))
 
+    @pytest.mark.parametrize("change", ["checksum", "source", "dependencies", "missing", "ambiguous", "matching", "overlay"])
+    def test_cargo_records_compare_exported_packages_before_timing(self, change, capsys):
+        declaration = plan(self.log, ("shared",), sources=(*SUITE_SOURCES, "Cargo.lock")).document()
+        measurement = declaration["suites"][0]["measurement"]
+        measurement["dependency-records"] = {"criterion": "Cargo.lock"}
+        if change == "overlay":
+            measurement["harness"] = [*measurement["harness"], "Cargo.lock"]
+        (self.root / "measurement.toml").write_bytes(tomli_w.dumps(declaration).encode())
+        record = {"name": "criterion", "version": "0.8.2", "source": "registry+https://private.example", "checksum": "a" * 64, "dependencies": ["a"]}
+        baseline = dict(reversed(list(record.items())))
+        if change in ("checksum", "overlay"):
+            baseline["checksum"] = "b" * 64
+        elif change == "source":
+            baseline["source"] = "registry+https://other.example"
+        elif change == "dependencies":
+            baseline["dependencies"] = ["a", "b"]
+        packages = [] if change == "missing" else [baseline]
+        if change == "ambiguous":
+            packages.append({**record, "version": "0.8.1"})
+        self.revisions[PAIR.baseline]["Cargo.lock"] = tomli_w.dumps({"package": [*packages, {"name": "extra", "version": "1"}]}).encode()
+        self.revisions[PAIR.current]["Cargo.lock"] = b"# layout\r\n" + tomli_w.dumps({"package": [record]}).encode()
+        (self.root / "Cargo.toml").write_bytes(self.revisions[PAIR.current]["Cargo.toml"])
+        args = ["--root", str(self.root), "performance", "measure", "measurement.toml", PAIR.current, PAIR.baseline]
+        status = main([*args, "--payload", "run.json", "--manifest", "evidence.json", "--progress", "none"])
+        error = capsys.readouterr().err
+        assert "private.example" not in error
+        if change != "matching":
+            assert status == 1
+            assert {"missing": "missing", "ambiguous": "ambiguous"}.get(change, "differs") in error
+            assert "criterion" in error
+            assert not self.log.exists() or b" measure " not in self.log.read_bytes()
+            assert not (self.root / "run.json").exists()
+            return
+        assert status == 0, error
+        evidence = parse_evidence((self.root / "run.json").read_bytes(), (self.root / "evidence.json").read_bytes())
+        assert b"private.example" not in evidence.payload
+        run = parse_suite_run(evidence)
+        assert run.plan.document()["suites"][0]["measurement"]["dependency-records"] == {"criterion": "Cargo.lock"}
+        for _, _, _, source in run.observations:
+            context = dict(source.context)
+            assert context["dependency.criterion"] == "0.8.2"
+            assert context["dependency-record.criterion"] == hashlib.sha256(deterministic_json(record)).hexdigest()
+        # The independent policy must still require the record on replay.
+        del measurement["dependency-records"]
+        (self.root / "measurement.toml").write_bytes(tomli_w.dumps(declaration).encode())
+        with pytest.raises(ValueError, match="declaration"):
+            validate_run_policy(evidence, load_measurement(self.root, "measurement.toml"))
+        damaged = json.loads(evidence.payload)
+        damaged["units"][0]["observations"]["current"]["source"]["context"]["dependency-record.criterion"] = "invalid"
+        with pytest.raises(ValueError, match="package record"):
+            parse_suite_run(replace(evidence, payload=deterministic_json(damaged)))
+
+    def test_report_checks_select_only_indexed_historical_declarations(self, capsys):
+        (self.root / "Cargo.toml").write_bytes(self.revisions[PAIR.current]["Cargo.toml"])
+        declaration = plan(self.log, ("shared",)).document()
+        declaration.update(schema=6, schedule={"order": "sequential", "trials": 1})
+        original = tomli_w.dumps(declaration).encode()
+        active = self.root / "active.toml"
+        frozen = self.root / "frozen.toml"
+        active.write_bytes(original)
+        frozen.write_bytes(original)
+        report = self.root / "report.toml"
+        config = b'schema=2\ncurrent="current.md"\narchive="history"\ntitle="Fixture"\nmeasurement="active.toml"\nrelease=true\n'
+        report.write_bytes(config)
+        args = ["--root", str(self.root), "performance"]
+        paths = ["--payload", "run.json", "--manifest", "evidence.json"]
+        acquire = [*args, "measure", "active.toml", PAIR.current, PAIR.baseline, *paths, "--progress", "none"]
+        promote = [*args, "promote", "report.toml"]
+        check = [*promote, "--check"]
+        assert main(acquire) == 0
+        assert main([*promote, *paths]) == 0
+        history = self.root / "history"
+        identity = json.loads((history / "latest.json").read_bytes())["run"]["id"]
+        prior = history / "runs" / identity
+        archived = {file: file.read_bytes() for file in prior.iterdir()}
+        declaration["suites"][0]["measurement"]["probes"]["python"] = [sys.executable, "-V"]
+        active.write_bytes(tomli_w.dumps(declaration).encode())
+        assert main(check) == 1
+        assert "scheduled acquisition declaration changed" in capsys.readouterr().err
+        mapping = f'[retained-measurements]\n"{identity}" = "frozen.toml"\n'.encode()
+        report.write_bytes(config + mapping)
+        with substitute("research_repo_tools.measurement.capture_host", raises(AssertionError("offline"))):
+            assert main(check) == 0
+            read = Path.read_bytes
+
+            def change_report(path):
+                data = read(path)
+                if path == report and data == config + mapping:
+                    report.write_bytes(config + mapping + b"# changed during planning\n")
+                return data
+
+            with attribute(Path, "read_bytes", change_report):
+                assert main(check) == 1
+                assert "validated input changed" in capsys.readouterr().err
+            report.write_bytes(config + mapping)
+            planned = load_run_report_plan(self.root, "report.toml")
+            assert main([*promote, *paths]) == 1
+            assert "scheduled acquisition declaration changed" in capsys.readouterr().err
+            frozen.write_bytes(active.read_bytes())
+            with pytest.raises(ValueError, match="changed after planning"):
+                publish_publication(planned)
+            assert main(check) == 1
+            assert "scheduled acquisition declaration changed" in capsys.readouterr().err
+            frozen.write_bytes(original)
+            for invalid in (mapping.replace(identity.encode(), b"0" * 64), mapping + mapping, mapping.replace(b"frozen", b"missing")):
+                report.write_bytes(config + invalid)
+                assert main(check) == 1
+            report.write_bytes(config + mapping)
+            retained = prior / "run.json"
+            retained.write_bytes(archived[retained] + b" ")
+            assert main(check) == 1
+            retained.write_bytes(archived[retained])
+        assert main(acquire) == 0
+        successor = run_identity(parse_evidence((self.root / "run.json").read_bytes(), (self.root / "evidence.json").read_bytes()))
+        assert successor != identity
+        report.write_bytes(config + mapping + f'"{successor}" = "frozen.toml"\n'.encode())
+        assert main([*promote, *paths]) == 1
+        assert "does not identify an indexed run" in capsys.readouterr().err
+        report.write_bytes(config + mapping)
+        assert main([*promote, *paths]) == 0
+        assert main(check) == 0
+        assert json.loads((history / "latest.json").read_bytes())["run"]["id"] == successor
+        # A bad selected mapping cannot fall back to a matching active policy.
+        report.write_bytes(config + mapping + f'"{successor}" = "frozen.toml"\n'.encode())
+        assert main(check) == 1
+        assert "scheduled acquisition declaration changed" in capsys.readouterr().err
+        report.write_bytes(config + mapping)
+        assert {file: file.read_bytes() for file in prior.iterdir()} == archived
+        retained.write_bytes(archived[retained] + b" ")
+        assert main(check) == 1
+
     def test_dependency_labels_use_owning_suite_and_originating_phase(self, subtests):
         selected = self.dependency_plan()
         evidence = measure_pair(self.root, selected, PAIR, progress=self.quiet)
@@ -383,6 +515,9 @@ class TestSuiteAcquisition(AcquisitionCase):
         (self.root / "publication.toml").write_text(config, encoding="utf-8", newline="\n")
         prepared = load_publication(self.root, "publication.toml", artifacts_only=True)
         assert not (self.root / "result.csv").exists()
+        records = list(csv.DictReader(io.StringIO(dict(prepared.outputs)["result.csv"].decode())))
+        assert [(row["phase"], row["version"]) for row in records] == [("baseline", "1.0.0"), ("current", "1.1.0"), ("baseline", "2.0.0"), ("current", "2.1.0")]
+        assert all(row["source_kind"] == "version-only" and row["revision"] == row["source_sha256"] == "" for row in records)
         for content in dict(prepared.outputs).values():
             for label in (b"shared baseline 1.0.0", b"shared current 1.1.0", b"later baseline 2.0.0", b"later current 2.1.0"):
                 assert label in content
@@ -1373,6 +1508,148 @@ class TestSuiteAcquisition(AcquisitionCase):
         history = SeriesHistory(series.declaration, ((PAIR.baseline, 1, "a" * 40, None),))
         return self.acquire_series(declaration, SeriesBaseline(PAIR.current, history)), history
 
+    def test_publish_verified_peer_archives_from_shared_working_tree(self, capsys):
+        packages = []
+        archives = {}
+        for name, version, commit in (("left", "2.0.0", "c" * 40), ("right", "3.0.0", "d" * 40)):
+            buffer = io.BytesIO()
+            with tarfile.open(fileobj=buffer, mode="w:gz") as crate:
+                for member, data in (
+                    ("Cargo.toml", tomli_w.dumps({"package": {"name": name, "version": version}}).encode()),
+                    (".cargo_vcs_info.json", deterministic_json({"git": {"sha1": commit}, "path_in_vcs": "crates/" + name})),
+                ):
+                    info = tarfile.TarInfo(f"{name}-{version}/{member}")
+                    info.size = len(data)
+                    crate.addfile(info, io.BytesIO(data))
+            payload = buffer.getvalue()
+            path = self.root / f"{name} library.crate"
+            path.write_bytes(payload)
+            digest = hashlib.sha256(payload).hexdigest()
+            packages.append({"name": name, "version": version, "checksum": digest, "source": "registry+https://example.test"})
+            archives[name] = (path, version, commit, digest)
+        cases = ("project", "left", "right")
+        settings = plan(self.log, ("shared",), owner="local").document()
+        measurement = settings["suites"][0]["measurement"]
+        measurement.update(
+            harness=[*measurement["harness"], "Cargo.lock", "view.toml", "pyproject.toml"],
+            dependencies={name: "Cargo.lock" for name in archives},
+            series=[{"name": name, "phase": "current", "rows": {"one": name}} for name in cases],
+        )
+        measurement["raw-files"] = []
+        for phase in measurement["phases"].values():
+            del phase["discovery"]
+            phase.update(command=[sys.executable, "bench.py", "--counts", json.dumps(dict.fromkeys(cases, 2))], expected=cases)
+        series = BenchmarkSeries("shared", PAIR.current, (("shared", cases),))
+        declaration = replace(parse_suite_plan(json.loads(deterministic_json(settings))), benchmark_series=series)
+        history = SeriesHistory(series.declaration, ((PAIR.baseline, 1, "a" * 40, None),))
+        view = {
+            "schema": 2,
+            "archive": "history",
+            "measurement": series.declaration,
+            "release": True,
+            "document": "README.md",
+            "begin": "<!-- BEGIN -->",
+            "end": "<!-- END -->",
+            "csv": "results.csv",
+            "unit": "ns",
+            "statistic": "median",
+            "plot": {"path": "results.svg", "title": "Timings", "x-label": "Size", "y-label": "Time"},
+            "table": {"row-heading": "Dimension", "timing-legend": True},
+            "rows": [{"key": "one", "label": "1", "coordinate": 1}],
+            "series": [
+                {"name": f"shared/{name}", "label": name, "label-version": "release" if name == "project" else f"dependency.{name}", "rows": {"one": name}}
+                for name in cases
+            ],
+            "provenance": {"current": {"release": PAIR.current, "revision": "b" * 40}},
+            "references": [
+                {"path": "Cargo.toml", "pattern": '^version="(?P<value>[^"]+)"$', "source": "version"},
+                {"path": "version.txt", "pattern": "^(?P<value>v.*)$", "source": "tag"},
+            ],
+        }
+        (self.root / "src").mkdir()
+        self.revisions[PAIR.current].update(
+            {
+                "src/point.txt": b"5",
+                "Cargo.lock": tomli_w.dumps({"package": packages}).encode(),
+                "view.toml": tomli_w.dumps(view).encode(),
+                "pyproject.toml": b'[project]\ndependencies=["research-repo-tools==0.3.7"]\n',
+                "version.txt": b"v1.1.0\n",
+                "README.md": b"# Timings\n<!-- BEGIN -->\nold\n<!-- END -->\n",
+            }
+        )
+        evidence = self.acquire_series(declaration, SeriesBaseline(PAIR.current, history))
+        (self.root / "report.toml").write_bytes(b'schema=2\ncurrent="report.md"\narchive="history"\ntitle="Timings"\n')
+        publish_publication(load_run_report_plan(self.root, "report.toml", payload="run.json", manifest="manifest.json"))
+        original = snapshot(self.root / "history")
+        command = ["--root", str(self.root), "performance", "publish", "view.toml"]
+        pairs = {f"shared/{name}": path.name for name, (path, *_) in archives.items()}
+        options = [value for key, path in pairs.items() for value in ("--crate-archive", key, path)]
+        with substitute("research_repo_tools.common_measurement.run_command_live", raises(AssertionError("publication must not reacquire"))):
+            assert main(command) == 0
+
+            def rows():
+                return list(csv.DictReader(io.StringIO((self.root / "results.csv").read_bytes().decode())))
+
+            def plot():
+                return ET.fromstring((self.root / "results.svg").read_bytes())
+
+            before = rows()
+            coordinates = [point.attrib for point in plot().iterfind(".//{*}circle")]
+            assert all(row["revision"] == row["source_sha256"] == "" for row in before[1:])
+            assert main([*command, *options]) == 0, capsys.readouterr().err
+            assert main([*command, *options, "--check"]) == 0
+            assert main([*command, *options]) == 0
+        table = " ".join((self.root / "README.md").read_text(encoding="utf-8").split())
+        assert table.count("working-tree snapshot") == 1
+        assert "All 3 shared measurements" in table and "1 dimension and 3 libraries" in table
+        assert "ratio" not in table.lower() and "reduction" not in table.lower()
+        assert "Complete run evidence" in table and "Selected timings CSV" in table
+        assert "supplemental" in table.lower()
+        result = rows()
+        assert len(result) == len(coordinates) == 3
+        assert [point.attrib for point in plot().iterfind(".//{*}circle")] == coordinates
+        assert result[0]["revision"] == "b" * 40
+        assert result[0]["source_kind"] == "working-tree"
+        for old, new in zip(before, result, strict=True):
+            assert new["run_id"] == run_identity(evidence)
+            assert new["release"] == PAIR.current and new["harness_sha256"] == result[0]["harness_sha256"]
+            for field in ("series", "label", "phase", "benchmark", "point", "lower", "upper", "confidence_level"):
+                assert new[field] == old[field]
+        for row, (name, (_, version, commit, digest)) in zip(result[1:], archives.items(), strict=True):
+            assert (row["dependency"], row["version"], row["revision"], row["source_sha256"], row["source_kind"]) == (
+                name,
+                version,
+                commit,
+                digest,
+                "crate-archive",
+            )
+            group = plot().find(f".//{{*}}g[@data-series='shared/{name}']")
+            assert group is not None
+            for text in (table, plot().findtext("{*}desc", ""), group.findtext("{*}circle/{*}title", "")):
+                assert f"{name} {version}" in text and commit in text and digest in text
+            assert commit[:12] in group.findtext("{*}text", "")
+            assert "b" * 12 not in "".join(group.itertext())
+        outputs = {self.root / path: (self.root / path).read_bytes() for path in ("README.md", "results.csv", "results.svg")}
+        pending = load_publication(self.root, "view.toml", crate_archives=pairs)
+        with pytest.raises(ValueError, match="right crate archive checksum"):
+            load_publication(self.root, "view.toml", artifacts_only=True, crate_archives={**pairs, "shared/right": pairs["shared/left"]})
+        for invalid in ("shared/project", "unselected"):
+            with pytest.raises(ValueError, match="selected dependency"):
+                load_publication(self.root, "view.toml", crate_archives={invalid: archives["left"][0].name})
+        left = archives["left"][0]
+        left.write_bytes(archives["right"][0].read_bytes())
+        with pytest.raises(ValueError, match="changed after planning"):
+            publish_publication(pending)
+        with pytest.raises(ValueError, match="checksum"):
+            load_publication(self.root, "view.toml", crate_archives=pairs)
+        assert main([*command, *options, *options[:3]]) == 1
+        assert "duplicate" in capsys.readouterr().err
+        (self.root / "Cargo.lock").write_bytes(b"# different bytes\n" + (self.root / "Cargo.lock").read_bytes())
+        with pytest.raises(ValueError, match="harness"):
+            load_publication(self.root, "view.toml", crate_archives=pairs)
+        assert {path: path.read_bytes() for path in outputs} == outputs
+        assert snapshot(self.root / "history") == original
+
     def test_series_history_owns_immutable_release_records(self):
         row = ["v1.0.0", 1, "a" * 40, None]
         rows = [row]
@@ -1961,7 +2238,7 @@ class TestSuiteAcquisition(AcquisitionCase):
             ]
         )
         if scheduled:
-            publication = "trial=2\n" + publication
+            publication = 'trial=2\ncsv="target/selected.csv"\n' + publication
         (self.root / "publication.toml").write_text(publication + "\n", encoding="utf-8", newline="\n")
         with substitute("research_repo_tools.common_measurement.run_command_live", raises(AssertionError("README retry must not acquire"))):
             assert main([*args, "publish", "publication.toml"]) == 0
@@ -1977,6 +2254,11 @@ class TestSuiteAcquisition(AcquisitionCase):
             assert f"Complete run: `{run_identity(evidence)}`".encode() in before
             assert b"Selected trial run (CSV/plot identity)" in before
             assert f"`{run_identity(select_trial(evidence, 2))}`".encode() in before
+            records = list(csv.DictReader(io.StringIO((self.root / "target/selected.csv").read_bytes().decode())))
+            assert len(records) == 2
+            assert {row["run_id"] for row in records} == {run_identity(select_trial(evidence, 2))}
+            assert records[0]["version"] == "1.1.0" and records[0]["revision"] == records[0]["source_sha256"] == ""
+            assert records[1]["revision"] == "b" * 40
         (self.root / "input-shared.json").write_bytes(b"changed")
         assert main([*args, "publish", "publication.toml"]) != 0
         assert (self.root / "README.md").read_bytes() == before
