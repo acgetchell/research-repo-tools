@@ -15,11 +15,10 @@ import time
 import zipfile
 from dataclasses import asdict
 from pathlib import Path
-from typing import override
 from urllib.parse import urlsplit
 
 from research_repo_tools import _dependency_probe
-from research_repo_tools._http import HTTPSRedirect, open_https
+from research_repo_tools._registry_requests import read_release_asset
 from research_repo_tools._venv_config import environment_python
 from research_repo_tools.dependency_build_policy import ExternalBuildInput, SourceBuildPolicy, native_platform
 from research_repo_tools.dependency_build_receipts import MAX_WHEEL_BYTES, VerifiedBuild, _publish_build_receipt, canonical, context, digest, read_regular
@@ -38,18 +37,9 @@ from research_repo_tools.dependency_sources import (
 from research_repo_tools.process import get_safe_executable, run_safe_command
 
 
-class _ReleaseRedirect(HTTPSRedirect):
-    @override
-    def validate(self, url: str) -> None:
-        super().validate(url)
-        if urlsplit(url).netloc not in {"release-assets.githubusercontent.com", "objects.githubusercontent.com"}:
-            raise ValueError("external build input redirected outside GitHub release storage")
-
-
 def _external(input: ExternalBuildInput) -> tuple[dict[str, object], bytes]:
-    with open_https(input.url, timeout=60, redirects=_ReleaseRedirect()) as response:
-        payload = response.read(MAX_WHEEL_BYTES + 1)
-    if len(payload) > MAX_WHEEL_BYTES or digest(payload) != input.sha256:
+    payload = read_release_asset(input, limit=MAX_WHEEL_BYTES)
+    if digest(payload) != input.sha256:
         raise ValueError("external build input differs from its pinned SHA-256")
     if input.url.endswith(".zip"):
         with zipfile.ZipFile(io.BytesIO(payload)) as archive:

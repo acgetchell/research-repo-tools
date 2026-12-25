@@ -1139,6 +1139,13 @@ independently checks the archive hash and compares the packaged executable byte
 for byte. This repository's [policy](../dependency-sources.toml) provides a complete
 actionlint example. Keep these pins synchronized when updating that dependency.
 
+GitHub release asset downloads use the same three-attempt limit and
+`RRT_REGISTRY_TIMEOUT_SECONDS` budget as public registry downloads (60 seconds
+by default, shared across attempts). After a transient failure, the builder
+reports the next attempt and starts again from the pinned URL. It discards
+partial downloads. An untrusted redirect or a SHA-256 mismatch stops the build
+immediately.
+
 Receipts and retained wheels live in `~/.research-repo-tools/source-builds`,
 outside the checkout. `RESEARCH_REPO_TOOLS_BUILD_STORE` can select another absolute,
 private directory outside it. Receipts authenticate the source, lock, policy,

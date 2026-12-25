@@ -5,6 +5,271 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.8] - 2026-12-25
+
+### Merged Pull Requests
+
+- Support optional benchmark history and unified cleanup on Rust 1.101.0 [#393](https://github.com/acgetchell/research-repo-tools/pull/393)
+- Allow benchmark retries and align recovery guides [#392](https://github.com/acgetchell/research-repo-tools/pull/392)
+- Verify retained Criterion Tukey matches in secret scans [#391](https://github.com/acgetchell/research-repo-tools/pull/391)
+- Preserve benchmark provenance across Cargo checks and retained report publication [#390](https://github.com/acgetchell/research-repo-tools/pull/390)
+- Keep shared Python workflow pins aligned and check external Action references [#389](https://github.com/acgetchell/research-repo-tools/pull/389)
+- Isolate notebook sync and distinguish Semgrep probe timeouts [#388](https://github.com/acgetchell/research-repo-tools/pull/388)
+- Synchronize selected Rust minimums and preserve toolchain adoption settings [#387](https://github.com/acgetchell/research-repo-tools/pull/387)
+- Verify reviewed release tags and improve changelog and release tooling [#384](https://github.com/acgetchell/research-repo-tools/pull/384)
+- Resolve historical SemVer tags and consolidate Git fixtures [#383](https://github.com/acgetchell/research-repo-tools/pull/383)
+- Simplify Python workflows and strengthen validation and recovery [#381](https://github.com/acgetchell/research-repo-tools/pull/381)
+- Bump the github-actions group with 3 updates [#380](https://github.com/acgetchell/research-repo-tools/pull/380)
+- Bump astral-sh/setup-uv [#360](https://github.com/acgetchell/research-repo-tools/pull/360)
+
+### Added
+
+- Support optional benchmark history and unified cleanup on Rust 1.101.0 [#393](https://github.com/acgetchell/research-repo-tools/pull/393)
+  [`25acb7c`](https://github.com/acgetchell/research-repo-tools/commit/25acb7cedf12998bf14018187feac3e65afc54f5)
+
+  - Support optional benchmark history and unified cleanup on Rust 1.101.0
+
+  Retain published series history when collecting current results and limit
+  historical ratios to compatible workloads. Check Cargo inputs and lockfile
+  selection, exercise path trimming and default managed Cargo to Git CLI.
+
+  Remove obsolete tools, coverage and stale review runs by default. Verify
+  ownership before deletion and let uv prune unused cache entries.
+
+  - Validate shared benchmark baselines and honor cleanup settings
+
+  Check fixed baseline inventories before preparation and replay, and narrow per-case counts to the shared workloads. Use the configured uv for pruning,
+  preserve managed Python in offline tests and exercise native cleanup preview explicitly.
+
+### Changed
+
+- Simplify Python workflows and strengthen validation and recovery [#381](https://github.com/acgetchell/research-repo-tools/pull/381)
+  [`569de41`](https://github.com/acgetchell/research-repo-tools/commit/569de415f67a1b0ec70e3e3c506442a6eadf33ce)
+
+  - Simplify Python workflows and strengthen validation and recovery
+
+  Model acquisition and release states explicitly, centralize CLI diagnostics, and preserve original files when dependency updates or publication fail.
+
+  Consolidate test fixtures and overlapping cases, remove unused helpers, and refresh the locked Python development tools.
+
+  - Roll back interrupted evidence publication and resolve handoff paths once
+
+  Keep exclusive file rollback active during cleanup. Exercise interrupted publication with and without a report, relative release roots, and the full registry
+  dispatch path.
+
+  - Commit evidence and reports together before backup cleanup
+
+  Reject hidden workflow subtrees and allow unrelated file links in glob prefixes. Document coverage path matching and exercise interrupted journal writes,
+  competing release outputs, and retained evidence invariants.
+
+  - Preserve Windows paths in newline scan diagnostics
+
+  Render the failing filename separately from the OS message so a partial scan reports the original path and still checks readable stubs.
+
+  - Keep creation identities through transaction cleanup
+
+  Use one rollback pass for exclusive creations and replacements. Publish ZIP recordings with the extracted files and reuse exclusive creation for pending
+  review records. Exercise teardown interrupts with and without a competing writer.
+
+- Resolve historical SemVer tags and consolidate Git fixtures [#383](https://github.com/acgetchell/research-repo-tools/pull/383)
+  [`5d12b90`](https://github.com/acgetchell/research-repo-tools/commit/5d12b908b5752b701fe64c0caf998bac8901d565)
+
+  - Resolve historical SemVer tags and consolidate Git fixtures
+
+  Expose full SemVer validation and local tag resolution for archived evidence. Preserve stable release policy and use the same commit checks for both lookup
+  paths.
+
+  Share Git fixture setup across checkout and installed tests. Consolidate duplicate JSON, publication and measurement checks while retaining their regression
+  coverage.
+
+  Refs #366
+
+  - Keep tag lookups in the requested repository and cover Git failure paths
+
+  Clear inherited repository selectors during local resolution and tag existence checks. Preserve explicit caller environments for general Git inspection.
+
+  Exercise redirected lookups, batch framing and size boundaries, linked release outputs, and the installation checker Git policy.
+
+- Verify reviewed release tags and improve changelog and release tooling [#384](https://github.com/acgetchell/research-repo-tools/pull/384)
+  [`031196b`](https://github.com/acgetchell/research-repo-tools/commit/031196b8d597057e53a049049feb641d21d4074d)
+
+#### feat(release): verify reviewed tags and harden shared tooling
+
+  Bind optional acceptance paths to the reviewed candidate, run tagging in the managed environment and verify the written annotated tag before reporting
+  success.
+
+  Preserve CommonMark links and code in changelogs, check release inputs and archive failures, and tighten measurement and workflow contracts. Exercise those
+  behaviors in source and installed consumer tests.
+
+#### fix(changelog): format wildcard names immediately before pipe tables
+
+#### fix(changelog): follow rendered links and table boundaries and cover review gaps
+
+- fix(changelog): preserve physical line endings when formatting archived entries
+
+---
+
+- Synchronize selected Rust minimums and preserve toolchain adoption settings [#387](https://github.com/acgetchell/research-repo-tools/pull/387)
+  [`df1a629`](https://github.com/acgetchell/research-repo-tools/commit/df1a62948c5e31a812708cfa92630fed2895202d)
+  Closes [#371](https://github.com/acgetchell/research-repo-tools/issues/371), [#372](https://github.com/acgetchell/research-repo-tools/issues/372),
+  [#386](https://github.com/acgetchell/research-repo-tools/issues/386).
+
+#### feat(toolchain): synchronize selected Rust minimums and preserve overrides
+
+  Extend Rust version checks, previews and rollback to opted-in Cargo projects, and report conflicting Clippy minimums.
+
+  Preserve comments, formatting and line endings when adding missing Semgrep constraints. Validate the dev group includes tooling during setup, checks and
+  adoption.
+
+  Protect concurrent edits during dependency updates, preserve Git failure diagnostics and reject incomplete registry responses. Refresh bracex and starlette in
+  the development lockfile.
+
+#### fix(selection): omit deleted children of replaced directories
+
+  Keep selecting a replacement file when Git still lists its deleted descendants. Continue to surface access errors and reject non-file Clippy configuration.
+
+#### fix(toolchain): recheck aligned Rust inputs after synchronization
+
+  Reject concurrent changes even when no Rust edits are planned. Preserve edited compiler pins on rollback and validate both Clippy paths during standalone
+  input capture.
+
+  Use a real child process for raw Git diagnostics and keep the dependency group and Rust adoption examples in the README.
+
+#### fix(toolchain): preserve local Rust edits during adoption
+
+  Check ignored Clippy settings and capture absent files. Recheck the source inventory after installing tools and verify the captured inputs after staging.
+  Leave concurrent edits intact if publication stops.
+
+---
+
+- Isolate notebook sync and distinguish Semgrep probe timeouts [#388](https://github.com/acgetchell/research-repo-tools/pull/388)
+  [`5db102f`](https://github.com/acgetchell/research-repo-tools/commit/5db102f5159541d3de84fb9d6ea5eea50b3d8657)
+
+  - Isolate notebook sync and distinguish Semgrep probe timeouts
+
+  Use the selected notebook environment and give the Semgrep version probe a bounded startup budget. Normalize extras and replace embedded programs with
+  testable probes and shared fixtures.
+
+  Refresh the audited PDF and Semgrep dependencies. Preserve offline release builds and test byte transport through an isolated child.
+
+  - Reap the Windows stream forwarder directly and verify tool selection
+
+  Bypass the venv launcher for the stdlib forwarder and direct-child test workload so timeout cleanup releases both spool handles. Preserve caller commands and
+  immediate cleanup assertions.
+
+  Exercise supplier extra spelling, missing local extras and the real validators recorded by the measurement worker.
+
+- Keep shared Python workflow pins aligned and check external Action references [#389](https://github.com/acgetchell/research-repo-tools/pull/389)
+  [`2f2eadb`](https://github.com/acgetchell/research-repo-tools/commit/2f2eadbc134f85f0bc464a3377d8024e95a10d4b)
+
+  - Reconcile supplier workflow pins and check external Action references
+
+  Include declared signer and reusable workflow edits in reviewed shared Python adoption plans. Ship opt-in Semgrep checks for external Action SHAs and version
+  comments.
+
+  Preserve complete CLI output, validate process inputs before launch and share scalar validation and regression fixtures.
+
+  Refs #370, #373
+
+  - Reject setup-uv interpreter overrides and recognize external Action subdirectories
+
+  Exercise the isolated runner, release evidence and managed adoption checks through installed consumer regressions.
+
+  - Exercise adoption rollback during concurrent edits and reject invalid inputs
+  - Check signer container overrides and verify release evidence during adoption
+
+  Keep consumer Semgrep instructions in the README and cover no-change maintenance and both sides of release verification.
+
+  - Check Docker environment options and cover supplier snapshot and metadata boundaries
+  - Follow Actions runner quoting and Docker option arity in signer checks
+
+- Preserve benchmark provenance across Cargo checks and retained report publication [#390](https://github.com/acgetchell/research-repo-tools/pull/390)
+  [`88fe7ca`](https://github.com/acgetchell/research-repo-tools/commit/88fe7ca79e7954679f274e20cc2f4b80afd4e6d1)
+
+  - Verify Cargo dependencies and preserve provenance in retained benchmark reports
+
+  Bind offline report checks to the indexed run’s original declaration. Keep explicit promotions on the active policy and check opted-in Cargo records before
+  timing.
+
+  Attribute peer libraries to verified packages in Markdown, CSV and SVG. Count distinct observations and describe only the comparison columns shown.
+
+  Refs #376, #375, #362
+
+  - Protect profiling lockfiles and verify the captured publication inputs
+
+  Record local package digests for profiles without a phase export. Use the same fingerprint framing for the exact bytes captured by the archive verifier.
+  Exercise both failures in the installed consumer suite.
+
+  - Cover retained policy rejection and verified peer publication across lockfile sources
+
+  Exercise legacy checksums, record selection, policy changes and unavailable cross-suite comparisons through the installed consumer tests.
+
+  - Protect every suite’s lockfiles during profiling and document peer publication in the README
+
+  Exercise output collisions with later suites and distinguish matching harness overlays from absent exported lockfiles.
+
+  - Run the synthetic review writer directly and cover invalid report inputs
+
+  Avoid a Windows venv launcher retaining the test directory on early output failure. Verify promotion rejects an absent policy or non-boolean release flag, and
+  schema 1 rejects peer archives without changing files.
+
+### Fixed
+
+- Verify retained Criterion Tukey matches in secret scans [#391](https://github.com/acgetchell/research-repo-tools/pull/391)
+  [`c00aef4`](https://github.com/acgetchell/research-repo-tools/commit/c00aef4dfec43801e583045985ff08cffaa17e79)
+  Closes [#363](https://github.com/acgetchell/research-repo-tools/issues/363).
+
+  Check complete runs and embedded trials against the scanned evidence before clearing full or clipped findings from both redacted reports. Keep ambiguous
+  matches and other rules blocking.
+
+  Expose the original findings for audits and document how to scan an acquired release without changing tracked policy or repeating measurements.
+
+- Allow benchmark retries and align recovery guides [#392](https://github.com/acgetchell/research-repo-tools/pull/392)
+  [`24b0f64`](https://github.com/acgetchell/research-repo-tools/commit/24b0f64ba1fe311cc0506e0ab13896f46693d233)
+  Closes [#385](https://github.com/acgetchell/research-repo-tools/issues/385), [#377](https://github.com/acgetchell/research-repo-tools/issues/377),
+  [#364](https://github.com/acgetchell/research-repo-tools/issues/364), [#368](https://github.com/acgetchell/research-repo-tools/issues/368).
+
+  Reserve time for recovery markers after the final annotated tag read.
+  Bound fetch and confirmation retries across the entire operation.
+
+  Pair each release step with its recovery procedure and preserve old links.
+  Explain how to revalidate an amended candidate, check the merge commit
+  and follow the original run through manual registry approval.
+
+### Maintenance
+
+- Bump astral-sh/setup-uv [#360](https://github.com/acgetchell/research-repo-tools/pull/360)
+  [`cb44391`](https://github.com/acgetchell/research-repo-tools/commit/cb44391315ac6067475d3a1663741af585810de3)
+
+  Bumps the github-actions group with 1 update: [astral-sh/setup-uv](https://github.com/astral-sh/setup-uv).
+
+  Updates `astral-sh/setup-uv` from 10.4.0 to 10.4.2
+
+  - [Release notes](https://github.com/astral-sh/setup-uv/releases)
+  - [Commits](https://github.com/astral-sh/setup-uv/compare/1db35dd8eee11c5894872e0b383ae6c406cf738d...36300bab3f61b84e19f32b6bd26b7897f3c7e951)
+
+- Bump the github-actions group with 3 updates [#380](https://github.com/acgetchell/research-repo-tools/pull/380)
+  [`b1dd64b`](https://github.com/acgetchell/research-repo-tools/commit/b1dd64b5f63b87837bce37bb8ae871ce19d6e14a)
+
+  Bumps the github-actions group with 3 updates: [github/codeql-action/init](https://github.com/github/codeql-action),
+  [github/codeql-action/analyze](https://github.com/github/codeql-action) and [github/codeql-action/upload-sarif](https://github.com/github/codeql-action).
+
+  Updates `github/codeql-action/init` from 4.39.5 to 4.39.6
+
+  - [Release notes](https://github.com/github/codeql-action/releases)
+  - [Changelog](https://github.com/github/codeql-action/blob/main/CHANGELOG.md)
+  - [Commits](https://github.com/github/codeql-action/compare/915412ff23e8b7659517e607487dbeae018f2934...819595899d1cfe1cc8699600736abce75d59edb3)
+
+  Updates `github/codeql-action/analyze` from 4.39.5 to 4.39.6
+  - [Release notes](https://github.com/github/codeql-action/releases)
+  - [Changelog](https://github.com/github/codeql-action/blob/main/CHANGELOG.md)
+  - [Commits](https://github.com/github/codeql-action/compare/915412ff23e8b7659517e607487dbeae018f2934...819595899d1cfe1cc8699600736abce75d59edb3)
+
+  Updates `github/codeql-action/upload-sarif` from 4.39.5 to 4.39.6
+  - [Release notes](https://github.com/github/codeql-action/releases)
+  - [Changelog](https://github.com/github/codeql-action/blob/main/CHANGELOG.md)
+  - [Commits](https://github.com/github/codeql-action/compare/915412ff23e8b7659517e607487dbeae018f2934...819595899d1cfe1cc8699600736abce75d59edb3)
+
 ## [0.3.7] - 2026-12-11
 
 ### Merged Pull Requests
@@ -805,6 +1070,7 @@ Older releases are archived by minor series:
 - [0.2.x](docs/archives/changelog/0.2.md)
 - [0.1.x](docs/archives/changelog/0.1.md)
 
+[0.3.8]: https://github.com/acgetchell/research-repo-tools/compare/v0.3.7...v0.3.8
 [0.3.7]: https://github.com/acgetchell/research-repo-tools/compare/v0.3.6...v0.3.7
 [0.3.6]: https://github.com/acgetchell/research-repo-tools/compare/v0.3.5...v0.3.6
 [0.3.5]: https://github.com/acgetchell/research-repo-tools/compare/v0.3.4...v0.3.5
