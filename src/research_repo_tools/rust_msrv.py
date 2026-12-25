@@ -37,9 +37,8 @@ class MsrvSelection:
         return changes
 
 
-def _owners(name: str, payload: bytes) -> dict[tuple[str, str], str]:
-    """Return direct owners, or an empty mapping for an inheriting workspace member."""
-    document = tomllib.loads(payload.decode("utf-8"))
+def owners(name: str, document: dict[str, object], *, required: bool) -> dict[tuple[str, str], str]:
+    """Read direct minimums, following workspace inheritance at the declaration site."""
     package = table(document.get("package", {}), f"{name} package")
     workspace = table(document.get("workspace", {}), f"{name} workspace")
     shared = table(workspace.get("package", {}), f"{name} workspace.package")
@@ -53,7 +52,7 @@ def _owners(name: str, payload: bytes) -> dict[tuple[str, str], str]:
         if not isinstance(version, str):
             raise ValueError(f"{name} {owner}.rust-version must be a string")
         versions[name, owner] = version
-    if versions or (name != "Cargo.toml" and inherits_workspace(package.get("rust-version"))):
+    if not required or versions or (name != "Cargo.toml" and inherits_workspace(package.get("rust-version"))):
         return versions
     raise ValueError(f"inherit-rust-msrv requires a declared package.rust-version or workspace.package.rust-version in {name}")
 
@@ -96,8 +95,8 @@ def select(settings: Config | None, inventory: Mapping[str, bytes | None] | None
         payload = capture(name)
         if payload is None:
             raise ValueError(f"inherit-rust-msrv requires a tracked {name}")
-        if owners := _owners(name, payload):
-            cargo.update(owners)
+        if declarations := owners(name, tomllib.loads(payload.decode("utf-8")), required=True):
+            cargo.update(declarations)
         else:
             inherited.append(name)
         for filename in ("clippy.toml", ".clippy.toml"):

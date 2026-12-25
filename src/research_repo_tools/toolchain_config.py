@@ -39,6 +39,8 @@ CARGO_TOOLS = {
 }
 RUSTUP_VERSION = "1.29.1"
 RUST_TRIM_PATHS = "all"
+TRIM_PATHS_MINIMUM = (1, 101)
+TRIM_PATHS_REQUIREMENT = "Rust 1.101 or newer. Raise rust-version manually or set inherit-rust-msrv = true"
 
 
 @dataclass(frozen=True)
@@ -134,11 +136,33 @@ def root_cargo_manifest(root: Path) -> bytes | None:
     return files._read_if_present(path)
 
 
-def trim_paths_drift(manifest: bytes | None) -> dict[str, str | None]:
-    """Check the two base profiles. Cargo inherits test from dev and bench from release."""
+@dataclass(frozen=True, slots=True)
+class ProfileDrift:
+    """Report incompatible minimums before suggesting unsupported profile edits."""
+
+    minimums: dict[str, str]
+    profiles: dict[str, str | None]
+
+
+def _supports_trim_paths(version: str) -> bool:
+    # Cargo accepts a bare major, major.minor, or major.minor.patch.
+    full = version + ".0" * (2 - version.count("."))
+    if not STABLE.fullmatch(full):
+        raise ValueError(f"invalid Cargo rust-version {version!r}")
+    return tuple(map(int, full.split(".")[:2])) >= TRIM_PATHS_MINIMUM
+
+
+def trim_paths_drift(manifest: bytes | None, channel: str) -> ProfileDrift:
+    """Check Cargo compatibility before the profiles inherited by tests and benchmarks."""
     if manifest is None:
-        return {}
+        return ProfileDrift({}, {})
+    if not _supports_trim_paths(channel):
+        raise ValueError(f"trim-paths requires a supplier with Rust 1.101 or newer, found {channel}")
     document = tomllib.loads(manifest.decode("utf-8"))
+    owners = rust_msrv.owners("Cargo.toml", document, required=False)
+    incompatible = {owner: version for (_, owner), version in owners.items() if not _supports_trim_paths(version)}
+    if incompatible:
+        return ProfileDrift(incompatible, {})
     profiles = table(document.get("profile", {}), "Cargo.toml profile")
     drift: dict[str, str | None] = {}
     for name in ("dev", "release"):
@@ -148,7 +172,7 @@ def trim_paths_drift(manifest: bytes | None) -> dict[str, str | None]:
             raise ValueError(f"Cargo.toml profile.{name}.trim-paths must be a string")
         if actual != RUST_TRIM_PATHS:
             drift[name] = actual
-    return drift
+    return ProfileDrift({}, drift)
 
 
 def rust_adoption_changes(
@@ -165,9 +189,13 @@ def rust_adoption_changes(
         changes.update((selection or rust_msrv.select(None, originals)).changes(channel))
     # Compose profile edits with any rust-version change in the same manifest.
     cargo = changes.get("Cargo.toml", originals.get("Cargo.toml"))
-    if cargo is not None and (drift := trim_paths_drift(cargo)):
+    drift = trim_paths_drift(cargo, channel)
+    if drift.minimums:
+        conflicts = ", ".join(f"{owner}.rust-version={value!r}" for owner, value in drift.minimums.items())
+        raise ValueError(f"Cargo.toml {conflicts} is incompatible with trim-paths. Use {TRIM_PATHS_REQUIREMENT}")
+    if cargo is not None and drift.profiles:
         text = cargo.decode("utf-8")
-        for name in drift:
+        for name in drift.profiles:
             text = toml_source.set_table_string(text, f"profile.{name}", "trim-paths", RUST_TRIM_PATHS)
         changes["Cargo.toml"] = text.encode("utf-8")
     return changes

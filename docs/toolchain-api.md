@@ -84,8 +84,10 @@ participate in the same snapshot and rollback. Their verification requires
 the exact published release and online provider access.
 With `inherit-rust = true`, the plan reconciles the Rust toolchain file and sets
 `trim-paths = "all"` in the root Cargo manifest's `dev` and `release` profiles
-when that manifest exists. Rust toolchain checks report missing or different
-values in these profiles. Opting in to `inherit-rust-msrv` also reconciles
+when that manifest exists. The supplier and each declared root package or
+workspace minimum must support Rust 1.101 or newer. Toolchain checks report
+incompatible minimums before reporting missing or different profile values.
+Raise older minimums manually or set `inherit-rust-msrv = true` to reconcile
 `rust-version` in the root manifest and any
 [named secondary Cargo projects](UPDATING_DEPENDENCIES.md#selecting-additional-cargo-minimums)
 in the same preview, publication and rollback. A conflicting Clippy `msrv`

@@ -2,6 +2,7 @@
 
 import base64
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -246,9 +247,21 @@ class TestSourceBuilds:
             assert dependency_builds._external(item)[1] == PAYLOAD
         assert partial.closed and full.closed and len(sleep.calls) == 1
 
-    def test_external_asset_rejects_bad_hash_and_permanent_http_errors_without_retry(self, external_asset, subtests):
+    def test_external_asset_redacts_malformed_response(self, external_asset):
         item, _ = external_asset
+        malformed = http.client.BadStatusLine("https://example.org/download?sig=sensitive")
+        with (
+            attribute(urllib.request.OpenerDirector, "open", scripted([malformed])),
+            pytest.raises(ValueError, match="sample-pkg.*invalid HTTP response") as failure,
+        ):
+            dependency_builds._external(item)
+        assert "sensitive" not in str(failure.value)
+        assert failure.value.__suppress_context__
+
+    def test_external_asset_rejects_bad_hash_and_permanent_http_errors_without_retry(self, external_asset, subtests):
+        item, archive = external_asset
         for response, message in (
+            (http_response(item.url, b"HTTP/1.1 206 Partial Content\r\n\r\n" + archive), "unexpected HTTP 206"),
             (http_response(item.url, b"HTTP/1.1 200 OK\r\n\r\nwrong"), "SHA-256"),
             (urllib.error.HTTPError(item.url, 404, "missing", Message(), io.BytesIO()), "HTTP 404"),
         ):

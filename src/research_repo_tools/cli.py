@@ -805,7 +805,16 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
                     statuses.append(toolchain.Status(f"{name} msrv", expected, version, str(settings.root / name), False))
             else:
                 cargo = toolchain_config.root_cargo_manifest(settings.root)
-            for name, value in toolchain_config.trim_paths_drift(cargo).items():
+            drift = toolchain_config.trim_paths_drift(cargo, expected)
+            # With MSRV inheritance the exact supplier pin is already reported above.
+            if not settings.toolchain.inherit_rust_msrv:
+                for owner, version in drift.minimums.items():
+                    statuses.append(
+                        toolchain.Status(
+                            f"Cargo.toml {owner}.rust-version", toolchain_config.TRIM_PATHS_REQUIREMENT, version, str(settings.root / "Cargo.toml"), False
+                        )
+                    )
+            for name, value in drift.profiles.items():
                 statuses.append(
                     toolchain.Status(
                         f"Cargo.toml profile.{name}.trim-paths",

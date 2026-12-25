@@ -36,6 +36,18 @@ if __name__ == "__main__":
 TRIM_PROFILES = b'\n[profile.dev]\ntrim-paths = "all"\n\n[profile.release]\ntrim-paths = "all"\n'
 
 
+def test_profile_insertion_targets_only_the_requested_table():
+    from research_repo_tools.toml_source import set_table_string
+
+    decoy = "[package.metadata]\ndev = { debug = false }\n"
+    profile = "[profile]\ndev = { debug = true }\n"
+    updated = set_table_string(decoy + profile, "profile.dev", "trim-paths", "all")
+    assert updated.startswith(decoy)
+    assert tomllib.loads(updated)["profile"]["dev"] == {"debug": True, "trim-paths": "all"}
+    with pytest.raises(ValueError, match="expected a table"):
+        set_table_string("profile.dev = false\n", "profile.dev", "trim-paths", "all")
+
+
 def test_flat_table_edits_treat_dots_as_part_of_the_table_name():
     from research_repo_tools.toml_source import replace_flat_table_string
 
@@ -65,6 +77,7 @@ def test_profile_defaults_preserve_dotted_and_inline_options(source):
 @pytest.mark.parametrize(
     ("cargo", "message"),
     [
+        (b"[package]\nrust-version='1.101.0-beta'\n", "invalid Cargo rust-version"),
         (b"[profile]\ndev=false\n", "profile.dev must be a table"),
         (b"[profile.release]\ntrim-paths=true\n", "profile.release.trim-paths must be a string"),
     ],
@@ -75,15 +88,27 @@ def test_rust_adoption_rejects_malformed_profile_settings(cargo, message):
         toolchain_config.rust_adoption_changes(originals, "1.101.0", inherit_msrv=False)
 
 
+def test_profile_defaults_check_both_root_minimums_and_the_supplier():
+    cargo = b"[package]\nrust-version='1.101'\n[workspace.package]\nrust-version='1.100.1'\n"
+    inputs = {"rust-toolchain.toml": b"[toolchain]\nchannel='1.101.0'\n", "Cargo.toml": cargo}
+    with pytest.raises(ValueError, match=r"workspace\.package\.rust-version=.*1\.100\.1"):
+        toolchain_config.rust_adoption_changes(inputs, "1.101.0", inherit_msrv=False)
+    with pytest.raises(ValueError, match="supplier with Rust 1.101"):
+        toolchain_config.rust_adoption_changes(inputs, "1.100.1", inherit_msrv=True)
+    compatible = cargo.replace(b"1.100.1", b"1.101.0")
+    changes = toolchain_config.rust_adoption_changes(inputs | {"Cargo.toml": compatible}, "1.101.0", inherit_msrv=False)
+    assert changes == {"Cargo.toml": compatible + TRIM_PROFILES}
+
+
 def test_inherited_root_msrv_updates_only_the_workspace_owner():
     cargo = (
         b"[package]\nrust-version.workspace=true\n[package.metadata]\nrust-version='1.78'\nscore=nan\n"
         b"[workspace.package]\nrust-version='1.78' # shared minimum\n"
     )
-    originals = {"rust-toolchain.toml": b"[toolchain]\nchannel='1.98.0'\n", "Cargo.toml": cargo}
-    changes = toolchain_config.rust_adoption_changes(originals, "1.98.0", inherit_msrv=True)
-    assert changes == {"Cargo.toml": cargo.replace(b"'1.78' # shared", b"'1.98.0' # shared") + TRIM_PROFILES}
-    assert toolchain_config.rust_adoption_changes(originals | changes, "1.98.0", inherit_msrv=True) == {}
+    originals = {"rust-toolchain.toml": b"[toolchain]\nchannel='1.101.0'\n", "Cargo.toml": cargo}
+    changes = toolchain_config.rust_adoption_changes(originals, "1.101.0", inherit_msrv=True)
+    assert changes == {"Cargo.toml": cargo.replace(b"'1.78' # shared", b"'1.101.0' # shared") + TRIM_PROFILES}
+    assert toolchain_config.rust_adoption_changes(originals | changes, "1.101.0", inherit_msrv=True) == {}
 
 
 @pytest.mark.parametrize(
@@ -97,7 +122,7 @@ def test_inherited_root_msrv_updates_only_the_workspace_owner():
 )
 def test_msrv_adoption_rejects_missing_or_invalid_owners(pin, cargo, error):
     with pytest.raises(ValueError, match=error):
-        toolchain_config.rust_adoption_changes({"rust-toolchain.toml": pin, "Cargo.toml": cargo}, "1.98.0", inherit_msrv=True)
+        toolchain_config.rust_adoption_changes({"rust-toolchain.toml": pin, "Cargo.toml": cargo}, "1.101.0", inherit_msrv=True)
 
 
 class SelectedTools:
@@ -135,19 +160,19 @@ class SelectedTools:
             assert "GH_TOKEN" not in kwargs["env"] and "GITHUB_TOKEN" not in kwargs["env"]
         if path == self.runtime.rustup:
             if args[:2] == ["toolchain", "install"]:
-                assert args == ["toolchain", "install", "1.98.0", "--profile", "minimal", "--no-self-update"]
+                assert args == ["toolchain", "install", "1.101.0", "--profile", "minimal", "--no-self-update"]
                 for name in ("rustc", "cargo"):
-                    self.add(executable(path.parent, name), f"{name} 1.98.0")
+                    self.add(executable(path.parent, name), f"{name} 1.101.0")
                 return subprocess.CompletedProcess([], 0, "", "")
             if args[:1] == ["which"]:
                 selected = executable(path.parent, args[-1])
                 if not selected.exists():
                     raise subprocess.CalledProcessError(1, [command, *args], stderr="not installed")
                 return subprocess.CompletedProcess([], 0, str(selected), "")
-            if args[:4] == ["run", "1.98.0", "cargo", "install"]:
+            if args[:4] == ["run", "1.101.0", "cargo", "install"]:
                 assert args[-1] == "zizmor", f"unselected Cargo install: {args}"
                 assert "--locked" in args and "=1.23.1" in args
-                assert args[args.index("--target-dir") + 1] == str(self.runtime.build_home / self.runtime.host / "1.98.0")
+                assert args[args.index("--target-dir") + 1] == str(self.runtime.build_home / self.runtime.host / "1.101.0")
                 if self.fail == "install":
                     raise subprocess.CalledProcessError(17, [command, *args], stderr="inert install failure")
                 self.add(executable(Path(args[args.index("--root") + 1]) / "bin", "zizmor"), "zizmor 1.23.1")
@@ -209,7 +234,7 @@ def catalog(root):
     )
     (root / ".python-version").write_bytes(b"3.15\r\n")
     (root / "rust-toolchain.toml").write_bytes(
-        b'[toolchain]\nchannel="1.98.0"\nprofile="default"\ncomponents=["llvm-tools-preview"]\ntargets=["wasm32-unknown-unknown"]\n'
+        b'[toolchain]\nchannel="1.101.0"\nprofile="default"\ncomponents=["llvm-tools-preview"]\ntargets=["wasm32-unknown-unknown"]\n'
     )
     (root / "uv.lock").write_bytes(b'version = 1\r\n[[package]]\r\nname="sample"\r\nversion="1.2.3"\r\nsource={editable="."}\r\n')
 
@@ -316,12 +341,12 @@ class TestSelectedTools:
         with (self.root / "pyproject.toml").open("ab") as manifest:
             manifest.write(b"\n[tool.research-repo-tools.toolchain]\ninherit-rust=true\n")
         for name, status in (("gitleaks", 0), ("cargo", 1)):
-            with subtests.test(name=name), attribute(toolchain_config, "shared_rust_channel", returns("1.98.1")):
+            with subtests.test(name=name), attribute(toolchain_config, "shared_rust_channel", returns("1.101.1")):
                 assert self.invoke("sync", [name]) == 0
                 with contextlib.redirect_stdout(io.StringIO()) as out:
                     assert cli.main(["--root", str(self.root), "toolchain", "check", "--tool", name, "--json"]) == status
                 failed = [(row["name"], row["required"], row["actual"]) for row in json.loads(out.getvalue()) if not row["ok"]]
-                assert failed == ([("rust-toolchain.toml", "1.98.1", "1.98.0")] if name == "cargo" else [])
+                assert failed == ([("rust-toolchain.toml", "1.101.1", "1.101.0")] if name == "cargo" else [])
 
     def test_profile_drift_requires_rust_inheritance_and_a_rust_selection(self):
         cargo = self.root / "Cargo.toml"
@@ -332,7 +357,7 @@ class TestSelectedTools:
         assert cli.main([*args, "cargo"]) == 0
         with (self.root / "pyproject.toml").open("ab") as manifest:
             manifest.write(b"\n[tool.research-repo-tools.toolchain]\ninherit-rust=true\n")
-        with attribute(toolchain_config, "shared_rust_channel", returns("1.98.0")):
+        with attribute(toolchain_config, "shared_rust_channel", returns("1.101.0")):
             assert cli.main([*args, "gitleaks"]) == 0
             with contextlib.redirect_stdout(io.StringIO()) as out:
                 assert cli.main([*args, "cargo"]) == 1
@@ -351,41 +376,62 @@ class TestSelectedTools:
                 assert cli.main([*args, "cargo"]) == 1
             assert "regular Cargo.toml" in errors.getvalue()
 
+    @pytest.mark.parametrize("owner", ["package", "workspace.package"])
+    def test_retained_minimum_blocks_adoption_and_profile_drift(self, owner):
+        with (self.root / "pyproject.toml").open("ab") as manifest:
+            manifest.write(b"\n[tool.research-repo-tools.toolchain]\ninherit-rust=true\n")
+        assert self.invoke("sync", ["cargo"]) == 0
+        args = ["--root", str(self.root), "toolchain", "check", "--tool", "cargo", "--json"]
+        original = f'[{owner}]\nrust-version="1.100.1"\n'.encode()
+        cargo = self.root / "Cargo.toml"
+        cargo.write_bytes(original)
+        inputs = {"rust-toolchain.toml": (self.root / "rust-toolchain.toml").read_bytes(), "Cargo.toml": original}
+        with pytest.raises(ValueError, match="1.101.*inherit-rust-msrv = true"):
+            toolchain_config.rust_adoption_changes(inputs, "1.101.0", inherit_msrv=False)
+        with attribute(toolchain_config, "shared_rust_channel", returns("1.101.0")), contextlib.redirect_stdout(io.StringIO()) as out:
+            assert cli.main(args) == 1
+        failed = [row for row in json.loads(out.getvalue()) if not row["ok"]]
+        assert [(row["name"], row["actual"]) for row in failed] == [(f"Cargo.toml {owner}.rust-version", "1.100.1")]
+        assert "1.101" in failed[0]["required"] and "inherit-rust-msrv = true" in failed[0]["required"]
+        assert cargo.read_bytes() == original
+        changes = toolchain_config.rust_adoption_changes(inputs, "1.101.0", inherit_msrv=True)
+        assert changes["Cargo.toml"] == original.replace(b"1.100.1", b"1.101.0") + TRIM_PROFILES
+
     def test_msrv_drift_with_an_aligned_compiler(self):
         with (self.root / "pyproject.toml").open("ab") as manifest:
             manifest.write(b"\n[tool.research-repo-tools.toolchain]\ninherit-rust=true\ninherit-rust-msrv=true\n")
         cargo = self.root / "Cargo.toml"
         assert self.invoke("sync", ["cargo"]) == 0
         args = ["--root", str(self.root), "toolchain", "check", "--tool", "cargo", "--json"]
-        with attribute(toolchain_config, "shared_rust_channel", returns("1.98.0")):
+        with attribute(toolchain_config, "shared_rust_channel", returns("1.101.0")):
             cargo.write_bytes(b'[package]\nrust-version="1.78"\n' + TRIM_PROFILES)
             with contextlib.redirect_stdout(io.StringIO()) as out:
                 assert cli.main(args) == 1
             failed = [row for row in json.loads(out.getvalue()) if not row["ok"]]
-            assert [(row["name"], row["required"], row["actual"]) for row in failed] == [("Cargo.toml package.rust-version", "1.98.0", "1.78")]
-            cargo.write_bytes(b'[package]\nrust-version="1.98.0"\n' + TRIM_PROFILES)
+            assert [(row["name"], row["required"], row["actual"]) for row in failed] == [("Cargo.toml package.rust-version", "1.101.0", "1.78")]
+            cargo.write_bytes(b'[package]\nrust-version="1.101.0"\n' + TRIM_PROFILES)
             assert cli.main(args) == 0
 
     def test_selected_secondary_msrv_and_clippy_drift(self):
         with (self.root / "pyproject.toml").open("ab") as manifest:
             manifest.write(b'\n[tool.research-repo-tools.toolchain]\ninherit-rust=true\ninherit-rust-msrv=true\nrust-msrv-projects=["helper"]\n')
         (self.root / "dependency-sources.toml").write_bytes(b'schema=1\n[projects.helper]\necosystem="cargo"\ndirectory="tools/check"\n')
-        (self.root / "Cargo.toml").write_bytes(b'[package]\nrust-version="1.98.0"\n' + TRIM_PROFILES)
+        (self.root / "Cargo.toml").write_bytes(b'[package]\nrust-version="1.101.0"\n' + TRIM_PROFILES)
         cargo = self.root / "tools/check/Cargo.toml"
         cargo.parent.mkdir(parents=True)
         cargo.write_bytes(b'[package]\nrust-version="1.78"\n')
         (self.root / ".clippy.toml").write_bytes(b'msrv="1.77" # explicit\n')
         assert self.invoke("sync", ["cargo"]) == 0
         args = ["--root", str(self.root), "toolchain", "check", "--tool", "cargo", "--json"]
-        with attribute(toolchain_config, "shared_rust_channel", returns("1.98.0")):
+        with attribute(toolchain_config, "shared_rust_channel", returns("1.101.0")):
             with contextlib.redirect_stdout(io.StringIO()) as out:
                 assert cli.main(args) == 1
             assert {(row["name"], row["actual"]) for row in json.loads(out.getvalue()) if not row["ok"]} == {
                 ("tools/check/Cargo.toml package.rust-version", "1.78"),
                 (".clippy.toml msrv", "1.77"),
             }
-            cargo.write_bytes(b'[package]\nrust-version="1.98.0"\n')
-            (self.root / ".clippy.toml").write_bytes(b'msrv="1.98"\n')
+            cargo.write_bytes(b'[package]\nrust-version="1.101.0"\n')
+            (self.root / ".clippy.toml").write_bytes(b'msrv="1.101"\n')
             assert cli.main(args) == 0
             cargo.with_name("clippy.toml").mkdir()
             with contextlib.redirect_stderr(io.StringIO()) as errors:
@@ -396,7 +442,7 @@ class TestSelectedTools:
         runtime = toolchain.Runtime(self.tools.plan, tools=["cargo"])
         runtime.sync()
         assert Counter([(status.name, status.ok) for status in runtime.inspect()]) == Counter([("rustup", True), ("rustc", True), ("cargo", True)])
-        assert runtime.plan.rust == toolchain_config.RustToolchain("1.98.0", (), (), "minimal")
+        assert runtime.plan.rust == toolchain_config.RustToolchain("1.101.0", (), (), "minimal")
         self.tools.fail = "publish"
         for command in (["cargo", "publish", "--locked", "--registry", "crates-io"], ("--", "cargo", "publish", "--locked", "--registry", "crates-io")):
             with subtests.test(command=command):

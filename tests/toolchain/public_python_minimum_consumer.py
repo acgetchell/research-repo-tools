@@ -146,6 +146,8 @@ class TestPythonMinimumConsumer:
             cargo = root / "Cargo.toml"
             minimum = b'[package]\nname="pin_consumer"\nversion="1.0.0"\nrust-version="1.78"\n'
             minimum += b"[package.metadata.analysis]\nmissing = nan # preserve metadata\n"
+            if not track_msrv:
+                minimum = minimum.replace(b"1.78", b"1.101")
             cargo.write_bytes(minimum)
             manifest.write_bytes(original)
             (root / ".python-version").write_bytes(authority.selected.encode() + b"\n")
