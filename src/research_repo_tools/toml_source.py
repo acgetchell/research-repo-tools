@@ -147,14 +147,14 @@ def replace_flat_table_string(text: str, table: str, key: str, value: str) -> st
     return replace_table_string(text, string_literal(table), key, value)
 
 
+def _float_token(token: str) -> tuple[str]:
+    """Compare float tokens by spelling. Separately decoded TOML NaNs are unequal."""
+    return (token,)
+
+
 def replace_table_string(text: str, table: str, key: str, value: str, *, index: int | None = None) -> str:
     """Replace one parsed string in a table or indexed array of tables, preserving surrounding bytes."""
-
-    # Compare float tokens by spelling. Separately decoded TOML NaNs are unequal.
-    def float_token(token: str) -> tuple[str]:
-        return (token,)
-
-    expected = tomllib.loads(text, parse_float=float_token)
+    expected = tomllib.loads(text, parse_float=_float_token)
     path = _key_path(tomllib.loads(f"[{table}]")) + (key,)
     owner = expected
     for part in path[:-1]:
@@ -182,15 +182,65 @@ def replace_table_string(text: str, table: str, key: str, value: str, *, index: 
         if literal is not None:
             quoted = string_literal(value, prefer_literal=literal.group().startswith("'"))
             result = text[: literal.start()] + quoted + text[literal.end() :]
-            if tomllib.loads(result, parse_float=float_token) == expected:
+            if tomllib.loads(result, parse_float=_float_token) == expected:
                 return result
     raise ValueError(f"could not locate string assignment [{table}].{key}")
+
+
+def _encoded_key(key: str) -> str:
+    return key if re.fullmatch(r"[A-Za-z0-9_-]+", key) else string_literal(key)
+
+
+def set_table_string(text: str, table: str, key: str, value: str) -> str:
+    """Set a string even when a dotted or inline declaration prevents adding a table header."""
+    path = _key_path(tomllib.loads(f"[{table}]"))
+    expected = tomllib.loads(text, parse_float=_float_token)
+    owner = expected
+    for part in path:
+        owner = owner.setdefault(part, {})
+        if not isinstance(owner, dict):
+            raise ValueError(f"expected a table at [{table}]")
+    if key in owner:
+        return replace_table_string(text, table, key, value)
+    literal = string_literal(value)
+    try:
+        return set_value(text, table, key, literal)
+    except tomllib.TOMLDecodeError:
+        # TOML forbids reopening tables defined by dotted keys or inline literals.
+        # Try inserting alongside the original assignment and verify the whole document.
+        owner[key] = value
+    newline = "\r\n" if "\r\n" in text else "\n"
+    for field in _FIELD_TOKEN.finditer(text):
+        if (raw := field.group("key")) is None:
+            continue
+        parts = _key_path(tomllib.loads(raw + " = 0"))
+        for index, name in enumerate(path):
+            if parts[-1] == name and text.startswith("{", field.end()):
+                start = field.end() + 1
+                while text[start] in " \t":
+                    start += 1
+                suffix = path[index + 1 :]
+                separator = "" if text[start:].lstrip().startswith("}") else ", "
+            elif parts[0] == name and len(parts) > 1:
+                start = field.start()
+                suffix = path[index:]
+                separator = newline
+            else:
+                continue
+            dotted = ".".join(map(_encoded_key, (*suffix, key)))
+            result = text[:start] + f"{dotted} = {literal}" + separator + text[start:]
+            try:
+                if tomllib.loads(result, parse_float=_float_token) == expected:
+                    return result
+            except tomllib.TOMLDecodeError:
+                continue
+    raise ValueError(f"could not insert string assignment [{table}].{key}")
 
 
 def set_value(text: str, table: str, key: str, value: str) -> str:
     """Set a TOML literal, retaining unrelated bytes and rejecting inline owners."""
     tomllib.loads("value = " + value)
-    encoded_key = key if re.fullmatch(r"[A-Za-z0-9_-]+", key) else string_literal(key)
+    encoded_key = _encoded_key(key)
     newline = "\r\n" if "\r\n" in text else "\n"
     lines = StringIO(text, newline="\n").readlines()
     try:

@@ -564,9 +564,42 @@ class TestPythonUpdates:
         (self.project / "dependency-sources.toml").write_bytes(b'schema=1\n[projects.diagnostic]\necosystem="cargo"\ndirectory="diagnostics"\n')
         (self.project / "diagnostics").mkdir()
         (self.project / "rust-toolchain.toml").write_bytes(pin)
-        for name in ("Cargo.toml", "diagnostics/Cargo.toml"):
-            (self.project / name).write_bytes(b"[package]\nrust-version='1.98.1'\n[workspace]\n")
+        package = b"[package]\nrust-version='1.98.1'\n[workspace]\n"
+        (self.project / "Cargo.toml").write_bytes(package + b'[profile.dev]\ntrim-paths="all"\n[profile.release]\ntrim-paths="all"\n')
+        (self.project / "diagnostics/Cargo.toml").write_bytes(package)
         return pin
+
+    @pytest.mark.parametrize("concurrent_edit", [False, True])
+    def test_profile_only_update_guards_the_manifest_without_reinstalling_rust(self, concurrent_edit):
+        pin = self.rust_supplier_wheel()
+        manifest = self.manifest.read_bytes().replace(b'tooling=["fixture-tool<3"]', b'tooling=["research-repo-tools==1.2.3"]')
+        self.manifest.write_bytes(manifest + b"[tool.research-repo-tools.toolchain]\ninherit-rust=true\n")
+        (self.project / "rust-toolchain.toml").write_bytes(pin)
+        cargo = self.project / "Cargo.toml"
+        original = b"[workspace]\n[profile.release]\ntrim-paths='none'\n"
+        cargo.write_bytes(original)
+        edited = original + b"# concurrent edit\n"
+
+        def sync_then_edit(command, args, **kwargs):
+            result = run_command_live(command, args, **kwargs)
+            if args[0] == "sync" and concurrent_edit:
+                cargo.write_bytes(edited)
+            return result
+
+        with (
+            attribute(python_updates.toolchain.Runtime, "sync", lambda _: pytest.fail("compiler is already current")),
+            attribute(python_updates, "run_command_live", sync_then_edit),
+        ):
+            result, errors = self.all_projects()
+        if concurrent_edit:
+            assert result == 1
+            assert "file changed before publication" in errors and str(cargo) in errors
+            assert cargo.read_bytes() == edited
+            assert not (self.project / "uv.lock").exists()
+        else:
+            assert result == 0, errors
+            assert cargo.read_bytes() == original.replace(b"'none'", b"'all'") + b'\n[profile.dev]\ntrim-paths = "all"\n'
+        assert (self.project / "rust-toolchain.toml").read_bytes() == pin
 
     def test_secondary_minimum_can_catch_up_without_reinstalling_rust(self):
         pin = self._aligned_rust_project()

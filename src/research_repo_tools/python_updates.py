@@ -291,6 +291,7 @@ def update(
     targets = tuple(dict.fromkeys((*targets, *workspace, *planned)))
     rust_pin = settings.root / "rust-toolchain.toml"
     msrv = None
+    rust_inputs: dict[str, bytes | None] = {}
     published_cargo: dict[Path, tuple[bytes, bytes]] = {}
     inherit_rust = settings.toolchain.inherit_rust and maintenance
     if inherit_rust:
@@ -299,6 +300,10 @@ def update(
         targets += (rust_pin,)
         if settings.toolchain.inherit_rust_msrv:
             msrv = rust_msrv.select(settings)
+            # A supplier promotion can repin the source in dependency-sources.toml.
+            rust_inputs.update({name: planned.get(settings.root / name, data) for name, data in msrv.inputs.items()})
+        else:
+            rust_inputs["Cargo.toml"] = toolchain_config.root_cargo_manifest(settings.root)
     had_environment = {project: files._entry_stat(project / ".venv") is not None for project in active_projects}
     attempted_sync: list[Path] = []
     originals: Mapping[Path, bytes | None] = dict[Path, bytes | None]()
@@ -427,10 +432,7 @@ def update(
                 channel = toolchain_config.shared_rust_channel(rust_package)
                 if runtime.plan.rust is None:
                     raise ValueError("inherit-rust requires a checked-in rust-toolchain.toml")
-                rust_inputs = {rust_pin.name: originals[rust_pin]}
-                if msrv is not None:
-                    # A supplier promotion can repin the source in dependency-sources.toml.
-                    rust_inputs.update({name: planned.get(settings.root / name, data) for name, data in msrv.inputs.items()})
+                rust_inputs[rust_pin.name] = originals[rust_pin]
                 updates = toolchain_config.rust_adoption_changes(rust_inputs, channel, inherit_msrv=msrv is not None, selection=msrv)
                 if rust_pin.name in updates:
                     # Cargo tools are keyed by compiler version. Install the new selection

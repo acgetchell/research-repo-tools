@@ -181,8 +181,14 @@ The same command accepts a wheel for any platform or a Rust `.crate` with its
 
 Set `inherit-rust = true` under `[tool.research-repo-tools.toolchain]` to use
 the Rust version declared by your RRT pin. Run `just update` to reconcile
-`rust-toolchain.toml` and install the compiler and tools. From v0.3.7, projects
-whose minimum supported Rust version follows that compiler can also set
+`rust-toolchain.toml` and install the compiler and tools.
+
+Starting with v0.3.8, Rust inheritance also sets `trim-paths = "all"` in
+`[profile.dev]` and `[profile.release]` when the repository has a root
+`Cargo.toml`. Tests and benchmarks inherit those defaults unless they override
+them. See [path trimming and benchmark inputs](docs/RECORDING_PERFORMANCE.md#path-trimming).
+
+If your minimum supported Rust version follows the compiler, also set
 `inherit-rust-msrv = true` to update the root Cargo manifest's `rust-version`.
 
 To include a separate crate declared as `[projects.diagnostic]` in

@@ -594,6 +594,31 @@ def _write_rust_inputs(root, monkeypatch, sources):
     monkeypatch.setattr(toolchain_config, "shared_rust_channel", lambda: "1.98.0")
 
 
+def test_rust_adoption_trims_root_profiles_independently_of_msrv(consumer, monkeypatch, capsys):
+    root, _ = consumer
+    manifest = root / "pyproject.toml"
+    manifest.write_bytes(manifest.read_bytes().replace(b"inherit-python = true", b"inherit-rust = true"))
+    original = (
+        b"[package]\r\nrust-version='1.78'\r\n[package.metadata]\r\ntrim-paths='object'\r\n"
+        b"[profile.'dev'] # local settings\r\ntrim-paths = 'object' # keep\r\nopt-level=1\r\n"
+        b'[profile.release]\r\nlto=true\r\n[profile.bench]\r\ntrim-paths="object"\r\n'
+    )
+    sources = {"rust-toolchain.toml": b"[toolchain]\nchannel='1.98.0'\n", "Cargo.toml": original, "member/Cargo.toml": b"[package]\n"}
+    _write_rust_inputs(root, monkeypatch, sources)
+    command = ["--root", str(root), "toolchain", "adopt"]
+    before = snapshot(root)
+    assert cli.main([*command, "--dry-run"]) == 0
+    preview = capsys.readouterr().out
+    assert "Would update: Cargo.toml" in preview and "Would update: rust-toolchain.toml" not in preview
+    assert snapshot(root) == before
+    assert cli.main([*command, "--apply"]) == 0
+    expected = original.replace(b"'object' # keep", b"'all' # keep").replace(b"lto=true", b'trim-paths = "all"\r\nlto=true')
+    assert {name: (root / name).read_bytes() for name in sources} == sources | {"Cargo.toml": expected}
+    capsys.readouterr()
+    assert cli.main([*command, "--dry-run"]) == 0
+    assert "Would update" not in capsys.readouterr().out
+
+
 @pytest.fixture
 def helper_project(consumer, monkeypatch):
     root, _ = consumer
@@ -718,6 +743,7 @@ def test_secondary_msrv_adoption_and_rollback(consumer, monkeypatch, capsys):
     assert "Would update: legacy/" not in preview and "Would update: member/" not in preview
     assert snapshot(root) == before
     expected = {name: data.replace(b"1.78", b"1.98.0").replace(b"1.97.0", b"1.98.0") for name, data in sources.items()}
+    expected["Cargo.toml"] += b'\n[profile.dev]\ntrim-paths = "all"\n\n[profile.release]\ntrim-paths = "all"\n'
     sync = python_adoption._sync
 
     def fail_after_publication(uv, cwd, *args, **kwargs):

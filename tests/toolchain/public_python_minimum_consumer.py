@@ -158,7 +158,7 @@ class TestPythonMinimumConsumer:
                 assert cli.main([*command, "--dry-run"]) == 0
                 preview = capsys.readouterr().out
                 assert "Would update: rust-toolchain.toml" in preview
-                assert ("Would update: Cargo.toml" in preview) is track_msrv
+                assert "Would update: Cargo.toml" in preview
                 assert rust.read_bytes() == old
                 assert cargo.read_bytes() == minimum
                 assert manifest.read_bytes() == original
@@ -166,7 +166,8 @@ class TestPythonMinimumConsumer:
                 assert not (root / ".venv").exists()
                 assert cli.main([*command, "--apply"]) == 0
                 assert rust.read_bytes() == old.replace(b"1.80.0", toolchain_config.shared_rust_channel().encode("ascii"))
-                assert cargo.read_bytes() == (minimum.replace(b"1.78", toolchain_config.shared_rust_channel().encode("ascii")) if track_msrv else minimum)
+                expected = minimum.replace(b"1.78", toolchain_config.shared_rust_channel().encode("ascii")) if track_msrv else minimum
+                assert cargo.read_bytes() == expected + b'\n[profile.dev]\ntrim-paths = "all"\n\n[profile.release]\ntrim-paths = "all"\n'
             document = tomllib.loads(manifest.read_bytes().decode())
             pin = f"research-repo-tools=={authority.package_version}"
             assert document["project"]["dependencies"] == [pin]

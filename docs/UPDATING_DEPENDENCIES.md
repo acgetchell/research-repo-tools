@@ -198,7 +198,11 @@ in `tooling`, opt in to [automatic supplier adoption](#automatically-adopting-a-
 
 A uv workspace resolves eligible root and member group pins together against its shared lock. Runtime compatibility ranges
 and optional consumer profiles retain their declared constraints. With `inherit-rust = true` and supplier discovery disabled,
-the installed shared package supplies the Rust channel. Consumers that also enable
+the installed shared package supplies the Rust channel. Rust inheritance also
+adds or corrects `trim-paths = "all"` in the root `Cargo.toml` for the `dev`
+and `release` profiles, even when the compiler is already current. The updater
+leaves other profile settings intact and skips this step if the manifest is absent.
+Consumers that also enable
 [`inherit-rust-msrv`](../README.md#inherit-the-shared-rust-compiler) update the declared
 minimum Rust version in the root `Cargo.toml` and any [selected Cargo projects](#selecting-additional-cargo-minimums)
 together with `rust-toolchain.toml`. If the root environment

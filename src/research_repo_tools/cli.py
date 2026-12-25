@@ -797,11 +797,24 @@ def run(args: argparse.Namespace, settings: config.Config) -> int:
                 from research_repo_tools import rust_msrv
 
                 msrv = rust_msrv.select(settings)
+                cargo = msrv.inputs["Cargo.toml"]
                 for (name, owner), version in msrv.cargo.items():
                     if version != expected:
                         statuses.append(toolchain.Status(f"{name} {owner}.rust-version", expected, version, str(settings.root / name), False))
                 for name, version in msrv.conflicts(expected).items():
                     statuses.append(toolchain.Status(f"{name} msrv", expected, version, str(settings.root / name), False))
+            else:
+                cargo = toolchain_config.root_cargo_manifest(settings.root)
+            for name, value in toolchain_config.trim_paths_drift(cargo).items():
+                statuses.append(
+                    toolchain.Status(
+                        f"Cargo.toml profile.{name}.trim-paths",
+                        toolchain_config.RUST_TRIM_PATHS,
+                        "missing" if value is None else value,
+                        str(settings.root / "Cargo.toml"),
+                        False,
+                    )
+                )
         ok = toolchain.report(statuses, json_output=getattr(args, "json", False))
         if args.action == "sync" and args.dry_run and not ok:
             print("Dry run: FAIL entries need installation or prerequisite repair; no changes made.")

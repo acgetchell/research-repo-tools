@@ -44,6 +44,7 @@ def test_workspace_msrv_preview_apply_and_rollback(consumer, monkeypatch, capsys
     assert cargo.read_bytes() == original_cargo and pin.read_bytes() == original_pin
     plan = adoption.plan_python_adoption(config.load(root=root))
     expected_cargo = original_cargo.replace(b"1.78", b"1.98.0")
+    expected_cargo += b'\r\n[profile.dev]\r\ntrim-paths = "all"\r\n\r\n[profile.release]\r\ntrim-paths = "all"\r\n'
     expected_pin = original_pin.replace(b"1.97.0", b"1.98.0")
 
     def fail_after_publication(*_args, **_kwargs):

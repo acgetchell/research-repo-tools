@@ -2160,7 +2160,9 @@ class TestSourceWorkflows:
                         assert hashlib.file_digest(stream, "sha256").hexdigest() == original_digest
                 expected = original_rust if workspace else original_rust.replace(b"1.98.0", b"1.98.1")
                 assert rust.read_bytes() == expected
-                assert cargo.read_bytes() == (original_msrv if workspace else original_msrv.replace(b"1.78", b"1.98.1"))
+                profiles = b'\r\n[profile.dev]\r\ntrim-paths = "all"\r\n\r\n[profile.release]\r\ntrim-paths = "all"\r\n'
+                adopted = original_msrv.replace(b"1.78", b"1.98.1") + profiles
+                assert cargo.read_bytes() == (original_msrv if workspace else adopted)
                 if not workspace:
                     assert helper.read_bytes() == helper_manifest.replace(b"1.78", b"1.98.1")
                     # First opt-in against an already pinned supplier, both with and without discovery.
@@ -2169,7 +2171,7 @@ class TestSourceWorkflows:
                         cargo.write_bytes(original_msrv)
                         assert cli.main(options) == 0, errors.getvalue()
                         assert rust.read_bytes() == expected
-                        assert cargo.read_bytes() == original_msrv.replace(b"1.78", b"1.98.1")
+                        assert cargo.read_bytes() == adopted
                 timestamp = rust.stat().st_mtime_ns
                 installs = len(sync_tools.calls)
                 assert cli.main(arguments) == 0, errors.getvalue()
@@ -2184,6 +2186,7 @@ class TestSourceWorkflows:
                 assert cli.main(arguments[:-2]) == 0, errors.getvalue()
                 assert member.read_bytes() == member_bytes
                 assert rust.read_bytes() == original_rust.replace(b"1.98.0", b"1.98.1")
+                assert cargo.read_bytes() == original_msrv + profiles
         assert tomllib.loads(manifest.read_text(encoding="utf-8"))["dependency-groups"][supplier_group] == [f"{name}[python-tools]==1.3.0"]
         assert tomllib.loads(manifest.read_bytes().decode())["dependency-groups"]["dev"] == [{"include-group": "tooling"}]
         assert tomllib.loads(lock.read_text(encoding="utf-8"))["package"][1]["version"] == "1.3.0"
