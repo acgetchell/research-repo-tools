@@ -11,7 +11,8 @@ from typing import Any, cast
 
 from packaging.specifiers import SpecifierSet
 
-from research_repo_tools import rust_msrv
+from research_repo_tools import files, rust_msrv, toml_source
+from research_repo_tools._parsed_values import table
 from research_repo_tools.config import Config
 from research_repo_tools.tool_pins import SEMVER, STABLE
 
@@ -37,6 +38,9 @@ CARGO_TOOLS = {
     "zizmor": ("zizmor", ("--version",)),
 }
 RUSTUP_VERSION = "1.29.1"
+RUST_TRIM_PATHS = "all"
+TRIM_PATHS_MINIMUM = (1, 101)
+TRIM_PATHS_REQUIREMENT = "Rust 1.101 or newer. Raise rust-version manually or set inherit-rust-msrv = true"
 
 
 @dataclass(frozen=True)
@@ -115,29 +119,85 @@ def shared_rust_channel(package: Path | None = None) -> str:
 
 def adopted_rust_pin(original: bytes, channel: str) -> bytes:
     """Update only the consumer channel, retaining matching files byte for byte."""
-    from research_repo_tools.toml_source import replace_flat_table_string
-
     text = original.decode("utf-8")
     table = tomllib.loads(text).get("toolchain")
     if not isinstance(table, dict) or not isinstance(table.get("channel"), str):
         raise ValueError("inherit-rust requires a checked-in rust-toolchain.toml with a channel")
     if table["channel"] == channel:
         return original
-    return replace_flat_table_string(text, "toolchain", "channel", channel).encode("utf-8")
+    return toml_source.replace_flat_table_string(text, "toolchain", "channel", channel).encode("utf-8")
+
+
+def root_cargo_manifest(root: Path) -> bytes | None:
+    """Snapshot the optional workspace manifest without following links."""
+    path = root / "Cargo.toml"
+    if not files._regular_or_missing(path):
+        raise ValueError("inherit-rust requires a regular Cargo.toml without links when present")
+    return files._read_if_present(path)
+
+
+@dataclass(frozen=True, slots=True)
+class ProfileDrift:
+    """Report incompatible minimums before suggesting unsupported profile edits."""
+
+    minimums: dict[str, str]
+    profiles: dict[str, str | None]
+
+
+def _supports_trim_paths(version: str) -> bool:
+    # Cargo accepts a bare major, major.minor, or major.minor.patch.
+    full = version + ".0" * (2 - version.count("."))
+    if not STABLE.fullmatch(full):
+        raise ValueError(f"invalid Cargo rust-version {version!r}")
+    return tuple(map(int, full.split(".")[:2])) >= TRIM_PATHS_MINIMUM
+
+
+def trim_paths_drift(manifest: bytes | None, channel: str) -> ProfileDrift:
+    """Check Cargo compatibility before the profiles inherited by tests and benchmarks."""
+    if manifest is None:
+        return ProfileDrift({}, {})
+    if not _supports_trim_paths(channel):
+        raise ValueError(f"trim-paths requires a supplier with Rust 1.101 or newer, found {channel}")
+    document = tomllib.loads(manifest.decode("utf-8"))
+    owners = rust_msrv.owners("Cargo.toml", document, required=False)
+    incompatible = {owner: version for (_, owner), version in owners.items() if not _supports_trim_paths(version)}
+    if incompatible:
+        return ProfileDrift(incompatible, {})
+    profiles = table(document.get("profile", {}), "Cargo.toml profile")
+    drift: dict[str, str | None] = {}
+    for name in ("dev", "release"):
+        profile = table(profiles.get(name, {}), f"Cargo.toml profile.{name}")
+        actual = profile.get("trim-paths")
+        if actual is not None and not isinstance(actual, str):
+            raise ValueError(f"Cargo.toml profile.{name}.trim-paths must be a string")
+        if actual != RUST_TRIM_PATHS:
+            drift[name] = actual
+    return ProfileDrift({}, drift)
 
 
 def rust_adoption_changes(
     originals: Mapping[str, bytes | None], channel: str, *, inherit_msrv: bool, selection: rust_msrv.MsrvSelection | None = None
 ) -> dict[str, bytes]:
-    """Plan compiler and selected MSRV changes from the same supplier channel."""
+    """Plan compiler, workspace profile and optional MSRV changes together."""
     pin = originals.get("rust-toolchain.toml")
     if pin is None:
         raise ValueError("inherit-rust requires a tracked rust-toolchain.toml")
-    changes = {}
+    changes: dict[str, bytes] = {}
     if (updated := adopted_rust_pin(pin, channel)) != pin:
         changes["rust-toolchain.toml"] = updated
     if inherit_msrv:
         changes.update((selection or rust_msrv.select(None, originals)).changes(channel))
+    # Compose profile edits with any rust-version change in the same manifest.
+    cargo = changes.get("Cargo.toml", originals.get("Cargo.toml"))
+    drift = trim_paths_drift(cargo, channel)
+    if drift.minimums:
+        conflicts = ", ".join(f"{owner}.rust-version={value!r}" for owner, value in drift.minimums.items())
+        raise ValueError(f"Cargo.toml {conflicts} is incompatible with trim-paths. Use {TRIM_PATHS_REQUIREMENT}")
+    if cargo is not None and drift.profiles:
+        text = cargo.decode("utf-8")
+        for name in drift.profiles:
+            text = toml_source.set_table_string(text, f"profile.{name}", "trim-paths", RUST_TRIM_PATHS)
+        changes["Cargo.toml"] = text.encode("utf-8")
     return changes
 
 

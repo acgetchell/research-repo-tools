@@ -7,6 +7,7 @@ import math
 import os
 import re
 import socket
+import sys
 import threading
 import time
 import urllib.error
@@ -18,13 +19,17 @@ from datetime import datetime, timezone
 from email.message import Message
 from email.utils import parsedate_to_datetime
 from queue import Empty, Queue
-from typing import BinaryIO, cast, override
+from typing import TYPE_CHECKING, BinaryIO, cast, override
 from urllib.parse import SplitResult, urlsplit
 
 from research_repo_tools._dependency_limits import check_limit, count_download
-from research_repo_tools._http import close_http_error, closing_http_errors
+from research_repo_tools._http import HTTPSRedirect, close_http_error, closing_http_errors
 from research_repo_tools._parsed_values import positive_integer
 from research_repo_tools.dependency_progress import report
+
+if TYPE_CHECKING:
+    from research_repo_tools.dependency_build_policy import ExternalBuildInput
+
 
 _LOCK = threading.Lock()
 _requested_at: float | None = None
@@ -286,6 +291,16 @@ def _retry_after(value: str | None) -> float:
     return max(0.0, delay)
 
 
+def _open(
+    opener: urllib.request.OpenerDirector, request: str | urllib.request.Request, timeout: float, remaining: Callable[[], float]
+) -> http.client.HTTPResponse:
+    token = _remaining.set(remaining)
+    try:
+        return cast(http.client.HTTPResponse, opener.open(request, timeout=timeout))
+    finally:
+        _remaining.reset(token)
+
+
 @contextmanager
 def _response(
     url: str, timeout: float, remaining: Callable[[], float], *, accept: str = "application/json", resume: tuple[int, str] | None = None
@@ -295,15 +310,10 @@ def _response(
         offset, validator = resume
         headers.update({"Range": f"bytes={offset}-", "If-Range": validator})
     request = urllib.request.Request(url, headers=headers)
-    token = _remaining.set(remaining)
-    try:
-        response = _OPENER.open(request, timeout=timeout)
-    finally:
-        _remaining.reset(token)
-    with response:
+    with _open(_OPENER, request, timeout, remaining) as response:
         if response.url != url or not (response.status == 200 or resume is not None and response.status == 206):
             raise ValueError("registry returned an unexpected status or redirect")
-        yield cast(http.client.HTTPResponse, response)
+        yield response
 
 
 def _chunks(response: http.client.HTTPResponse, limit: int, remaining: Callable[[], float]) -> Iterator[bytes]:
@@ -329,14 +339,18 @@ def _chunks(response: http.client.HTTPResponse, limit: int, remaining: Callable[
         yield chunk
 
 
-def _request(url: str, timeout: float, limit: int, *, remaining: Callable[[], float]) -> bytes:
+def _read_body(response: http.client.HTTPResponse, limit: int, remaining: Callable[[], float]) -> bytes:
     payload = bytearray()
-    with _response(url, timeout, remaining) as response:
-        for chunk in _chunks(response, limit, remaining):
-            if len(payload) + len(chunk) > limit:
-                raise ValueError("registry response exceeds its byte limit or is not bytes")
-            payload.extend(chunk)
+    for chunk in _chunks(response, limit, remaining):
+        if len(payload) + len(chunk) > limit:
+            raise ValueError("registry response exceeds its byte limit or is not bytes")
+        payload.extend(chunk)
     return bytes(payload)
+
+
+def _request(url: str, timeout: float, limit: int, *, remaining: Callable[[], float]) -> bytes:
+    with _response(url, timeout, remaining) as response:
+        return _read_body(response, limit, remaining)
 
 
 def _wheel_header(response: http.client.HTTPResponse, key: str, package: str) -> str | None:
@@ -500,6 +514,35 @@ def download_wheel(
             raise TransientRegistryError(f"{package}: {error} (wheel bytes received={transfer.received}, expected={transfer.total})") from error
 
 
+class _ReleaseRedirect(HTTPSRedirect):
+    @override
+    def validate(self, url: str) -> None:
+        super().validate(url)
+        if urlsplit(url).netloc not in {"release-assets.githubusercontent.com", "objects.githubusercontent.com"}:
+            raise ValueError("external build input redirected outside GitHub release storage")
+
+
+def read_release_asset(asset: ExternalBuildInput, *, limit: int) -> bytes:
+    """Restart each GET at the pinned release URL, never a signed redirect or partial download."""
+    budget = registry_timeout()
+    print(f"Downloading GitHub release asset for {asset.package} ({asset.platform}, {budget}s budget)", file=sys.stderr, flush=True)
+
+    def attempt(timeout: float, remaining: Callable[[], float]) -> bytes:
+        redirect = _ReleaseRedirect()
+        opener = urllib.request.build_opener(RegistryHTTPSHandler(), redirect)
+        with _open(opener, asset.url, timeout, remaining) as response:
+            if response.url != asset.url:
+                redirect.validate(response.url)
+            if response.status != 200:
+                raise ValueError(f"unexpected HTTP {response.status}")
+            return _read_body(response, limit, remaining)
+
+    try:
+        return _retry_get(asset.url, attempt, clock=time.monotonic, sleep=time.sleep, budget=budget, github_package=asset.package)
+    except http.client.HTTPException:
+        raise ValueError(f"GitHub release asset for {asset.package}: invalid HTTP response") from None
+
+
 def read_registry(
     url: str,
     *,
@@ -533,7 +576,20 @@ def _public_get[T](
     parsed = urlsplit(url)
     if parsed.scheme != "https" or parsed.netloc not in _HOSTS or parsed.query or parsed.fragment or "\\" in url or any(c.isspace() for c in url):
         raise ValueError("dependency registry URL must use an exact supported public HTTPS origin without credentials or query")
-    identity = _identity(parsed)
+    return _retry_get(url, attempt_get, clock=clock, sleep=sleep, budget=budget)
+
+
+def _retry_get[T](
+    url: str,
+    attempt_get: Callable[[float, Callable[[], float]], T],
+    *,
+    clock: Callable[[], float],
+    sleep: Callable[[float], None],
+    budget: int,
+    github_package: str | None = None,
+) -> T:
+    parsed = urlsplit(url)
+    identity = f"GitHub release asset for {github_package}" if github_package is not None else f"registry GET {_identity(parsed)}"
     deadline = clock() + budget
 
     def remaining() -> float:
@@ -576,13 +632,18 @@ def _public_get[T](
             if remaining() <= 0:
                 last_failure = "total download budget exhausted"
                 break
-            if error.url != url or error.code not in _TRANSIENT:
+            if github_package is not None:
+                if error.url != url:
+                    _ReleaseRedirect().validate(error.url)
+                if error.code not in _TRANSIENT:
+                    raise ValueError(f"{identity}: HTTP {error.code}") from None
+            elif error.url != url or error.code not in _TRANSIENT:
                 raise
             last_failure = f"HTTP {error.code}"
             try:
                 delay = max(delay, _retry_after(error.headers.get("Retry-After")))
             except ValueError as retry_error:
-                raise ValueError(f"registry GET {identity}: {retry_error}") from None
+                raise ValueError(f"{identity}: {retry_error}") from None
         except _BudgetExpired:
             last_failure = "total download budget exhausted"
             break
@@ -599,16 +660,19 @@ def _public_get[T](
             elif isinstance(reason, (TimeoutError, ConnectionError)):
                 last_failure = "total download budget exhausted" if remaining() <= 0 else "connection or response-header timeout/failure"
             else:
-                raise ValueError(f"registry GET {identity} failed; availability is unproven") from None
+                raise ValueError(f"{identity} failed; availability is unproven") from None
         except ValueError as error:
-            raise ValueError(f"registry GET {identity}: {error}") from None
+            raise ValueError(f"{identity}: {error}") from None
         if attempt == 2 or delay >= remaining():
             break
-        report("retry", "registry", detail=f"{parsed.netloc}; attempt {attempt + 2}/3 after {delay:g}s")
+        retry = f"attempt {attempt + 2}/3 after {delay:g}s"
+        if github_package is not None:
+            print(f"{identity}: {last_failure}, {retry}", file=sys.stderr, flush=True)
+        report("retry", "registry", detail=f"{parsed.netloc}; {retry}")
         if delay >= remaining():
             break
         sleep(delay)
     raise TransientRegistryError(
-        f"registry GET {identity} exhausted three attempts or its {budget}-second retry budget; last failure: {last_failure}; "
+        f"{identity} exhausted three attempts or its {budget}-second retry budget; last failure: {last_failure}; "
         "availability is unproven; retry verification with retained evidence"
     )

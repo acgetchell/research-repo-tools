@@ -488,28 +488,33 @@ Keep the workspace lock in the declared inputs. The probe excludes the tool inst
 `install.profile` and `CARGO_INSTALL_PROFILE`. Keep explicit `--profile` flags
 in the declared commands.
 
-For reproducible test and benchmark paths, use Rust 1.101.0 or newer and set
-`trim-paths` in the workspace `Cargo.toml`. Cargo's default `bench` profile inherits from `release`, while
-`test` inherits from `dev`.
-
-```toml
-[profile.release]
-trim-paths = "all"
-
-[profile.test]
-trim-paths = "all"
-```
-
-Use explicit paths for runtime fixtures. Compiler diagnostic spans and
-`file!()` can contain remapped paths. Keep `*.trim-paths.json` files private
-and verify profiler source lookup before collecting a new baseline.
-
 The fingerprint includes potential inputs across targets. An unused fallback flag
 or the first matching JSON file on `RUST_TARGET_PATH` can change it even when the
 compiler uses a built-in target. Pass an absolute linker path to `-fuse-ld` or
 `--ld-path` so the probe can identify the executable. When replacing a local probe,
 remove its script from measured sources, start a new acquisition and retain historical
 evidence under its original probe identity.
+
+### Path trimming
+
+With [Rust inheritance](../README.md#inherit-the-shared-rust-compiler) enabled,
+toolchain adoption and `just update` set these defaults in the root `Cargo.toml`.
+Cargo's `test` profile inherits from `dev` and `bench` inherits from `release`.
+Explicit settings in those child profiles, Cargo configuration and environment
+overrides still apply.
+
+```toml
+[profile.dev]
+trim-paths = "all"
+
+[profile.release]
+trim-paths = "all"
+```
+
+Use explicit paths for runtime fixtures. Compiler diagnostic spans and
+`file!()` can contain remapped paths. Keep `*.trim-paths.json` files private
+because they record local paths. Verify profiler source lookup before
+collecting a new baseline.
 
 ## Host and profiling metadata
 

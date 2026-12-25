@@ -436,7 +436,7 @@ class TestPythonUpdates:
         return probe_venv(project / ".venv", "version", name)
 
     def rust_supplier_wheel(self) -> bytes:
-        pin = b'[toolchain]\nchannel="1.98.1"\n'
+        pin = b'[toolchain]\nchannel="1.101.1"\n'
         (self.wheels / "research_repo_tools-1.2.3-py3-none-any.whl").write_bytes(
             fixture_wheel("research-repo-tools", "1.2.3", "py3-none-any", resources={"rust-toolchain.toml": pin})
         )
@@ -528,7 +528,7 @@ class TestPythonUpdates:
 
     def _assert_rust_pin_inherited(self, pin: bytes) -> None:
         rust = self.project / "rust-toolchain.toml"
-        older = pin.replace(b"1.98.1", b"1.98.0")
+        older = pin.replace(b"1.101.1", b"1.98.0")
         assert older != pin
         rust.write_bytes(older)
         with attribute(python_updates.toolchain.Runtime, "sync", returns(None)):
@@ -564,9 +564,61 @@ class TestPythonUpdates:
         (self.project / "dependency-sources.toml").write_bytes(b'schema=1\n[projects.diagnostic]\necosystem="cargo"\ndirectory="diagnostics"\n')
         (self.project / "diagnostics").mkdir()
         (self.project / "rust-toolchain.toml").write_bytes(pin)
-        for name in ("Cargo.toml", "diagnostics/Cargo.toml"):
-            (self.project / name).write_bytes(b"[package]\nrust-version='1.98.1'\n[workspace]\n")
+        package = b"[package]\nrust-version='1.101.1'\n[workspace]\n"
+        (self.project / "Cargo.toml").write_bytes(package + b'[profile.dev]\ntrim-paths="all"\n[profile.release]\ntrim-paths="all"\n')
+        (self.project / "diagnostics/Cargo.toml").write_bytes(package)
         return pin
+
+    @pytest.mark.parametrize("scenario", ["success", "concurrent-edit", "cleanup-interrupt"])
+    def test_profile_only_update_guards_the_manifest_without_reinstalling_rust(self, scenario):
+        pin = self.rust_supplier_wheel()
+        manifest = self.manifest.read_bytes().replace(b'tooling=["fixture-tool<3"]', b'tooling=["research-repo-tools==1.2.3"]')
+        self.manifest.write_bytes(manifest + b"[tool.research-repo-tools.toolchain]\ninherit-rust=true\n")
+        (self.project / "rust-toolchain.toml").write_bytes(pin)
+        cargo = self.project / "Cargo.toml"
+        original = b"[workspace]\n[profile.release]\ntrim-paths='none'\n"
+        cargo.write_bytes(original)
+        edited = original + b"# concurrent edit\n"
+        expected = original.replace(b"'none'", b"'all'") + b'\n[profile.dev]\ntrim-paths = "all"\n'
+        cleanup = python_updates.files._cleanup_temporary_paths
+
+        interrupted = False
+
+        def interrupt_after_publication(paths, preserved=None):
+            nonlocal interrupted
+            cleanup(paths, preserved)
+            if scenario == "cleanup-interrupt" and not interrupted and cargo.read_bytes() == expected:
+                interrupted = True
+                raise KeyboardInterrupt("Cargo cleanup")
+
+        def sync_then_edit(command, args, **kwargs):
+            result = run_command_live(command, args, **kwargs)
+            if args[0] == "sync" and scenario == "concurrent-edit":
+                cargo.write_bytes(edited)
+            return result
+
+        with (
+            attribute(python_updates.toolchain.Runtime, "sync", lambda _: pytest.fail("compiler is already current")),
+            attribute(python_updates, "run_command_live", sync_then_edit),
+            attribute(python_updates.files, "_cleanup_temporary_paths", interrupt_after_publication),
+        ):
+            if scenario == "cleanup-interrupt":
+                with pytest.raises(KeyboardInterrupt, match="Cargo cleanup"):
+                    self.all_projects()
+                assert cargo.read_bytes() == original
+                assert (self.project / "rust-toolchain.toml").read_bytes() == pin
+                assert not (self.project / "uv.lock").exists() and not (self.project / ".venv").exists()
+                return
+            result, errors = self.all_projects()
+        if scenario == "concurrent-edit":
+            assert result == 1
+            assert "file changed before publication" in errors and str(cargo) in errors
+            assert cargo.read_bytes() == edited
+            assert not (self.project / "uv.lock").exists()
+        else:
+            assert result == 0, errors
+            assert cargo.read_bytes() == expected
+        assert (self.project / "rust-toolchain.toml").read_bytes() == pin
 
     def test_secondary_minimum_can_catch_up_without_reinstalling_rust(self):
         pin = self._aligned_rust_project()
@@ -577,7 +629,7 @@ class TestPythonUpdates:
         with attribute(python_updates.toolchain.Runtime, "sync", lambda _: pytest.fail("compiler is already current")):
             result, errors = self.all_projects()
         assert result == 0, errors
-        assert helper.read_bytes() == b"[package]\r\nrust-version='1.98.1' # minimum\r\n[workspace]\r\n"
+        assert helper.read_bytes() == b"[package]\r\nrust-version='1.101.1' # minimum\r\n[workspace]\r\n"
         assert cargo.read_bytes() == original
         assert (self.project / "rust-toolchain.toml").read_bytes() == pin
 
@@ -587,7 +639,7 @@ class TestPythonUpdates:
         edits = {
             "diagnostics/Cargo.toml": b"[package]\nrust-version='1.78'\n[workspace]\n",
             "diagnostics/.clippy.toml": b"msrv='1.78'\n",
-            "rust-toolchain.toml": pin.replace(b"1.98.1", b"1.97.0"),
+            "rust-toolchain.toml": pin.replace(b"1.101.1", b"1.97.0"),
         }
 
         def sync_then_edit(command, args, **kwargs):
@@ -618,6 +670,8 @@ class TestPythonUpdates:
             "late-member-edit",
             "late-root-edit",
             "late-incompatible-edit",
+            "cleanup-error",
+            "rename-error",
             "uv-sync-write",
         ],
     )
@@ -637,7 +691,7 @@ class TestPythonUpdates:
         member.parent.mkdir()
         member.write_bytes(b'[project]\nname="member"\nversion="1"\nrequires-python=">=3.15"\n')
         rust = self.project / "rust-toolchain.toml"
-        rust.write_bytes(pin.replace(b"1.98.1", b"1.98.0"))
+        rust.write_bytes(pin.replace(b"1.101.1", b"1.98.0"))
         cargo = self.project / "Cargo.toml"
         cargo.write_bytes(b'[package]\nname="consumer"\nversion="1.0.0"\nrust-version="1.78"\n')
         lock = self.project / "uv.lock"
@@ -668,10 +722,24 @@ class TestPythonUpdates:
             return read(path)
 
         def publish_then_edit(updates, **kwargs):
+            if failure == "rename-error" and cargo in updates and rust in updates:
+                rename = python_updates.files._replace_path
+
+                def reject_helper(source, destination):
+                    if destination == helper:
+                        raise OSError("secondary Cargo rename failed")
+                    rename(source, destination)
+
+                with attribute(python_updates.files, "_replace_path", reject_helper):
+                    publish(updates, **kwargs)
+                pytest.fail("expected the secondary Cargo rename to fail")
             publish(updates, **kwargs)
             if cargo in updates and rust in updates:
                 assert read(self.manifest) == updated_root != original[self.manifest]
-                assert read(helper) == original[helper].replace(b"1.78", b"1.98.1")
+                assert read(helper) == original[helper].replace(b"1.78", b"1.101.1")
+                if failure == "cleanup-error":
+                    assert read(rust) == pin
+                    raise OSError("interrupted after Rust publication")
                 if failure == "late-cargo-edit":
                     assert read(cargo) != original[cargo]
                     cargo.write_bytes(cargo_edit)
@@ -706,9 +774,13 @@ class TestPythonUpdates:
             "cargo-edit": "changed before publication",
             "new-clippy": "changed before publication",
             "read-error": "workspace verification interrupted after Cargo publication",
+            "cleanup-error": "interrupted after Rust publication",
+            "rename-error": "secondary Cargo rename failed",
             "late-cargo-edit": "workspace verification interrupted after Cargo publication",
         }
         assert diagnostic.get(failure, "workspace manifest changed during supplier update") in errors
+        if failure == "rename-error":
+            assert "file changed before publication" not in errors
         if failure == "late-cargo-edit":
             assert "file changed before publication" in errors
             assert str(cargo) in errors
@@ -740,7 +812,7 @@ class TestPythonUpdates:
         source = supplier / "src/research_repo_tools"
         source.mkdir(parents=True)
         shutil.copyfile(FIXTURES / "must_not_run.py", source / "__init__.py")
-        pin = b'[toolchain]\nchannel="1.98.1"\n'
+        pin = b'[toolchain]\nchannel="1.101.1"\n'
         (supplier / "rust-toolchain.toml").write_bytes(pin)
         (supplier / "pyproject.toml").write_bytes(
             b'[project]\nname="research-repo-tools"\nversion="1.2.3"\nrequires-python=">=3.15"\n'
@@ -782,7 +854,7 @@ class TestPythonUpdates:
         ):
             with subtests.test(declaration=declaration):
                 member.write_bytes(b'[project]\nname="supplier"\nversion="0.1"\nrequires-python=">=3.15"\n' + declaration + b"\n")
-                rust.write_bytes(pin.replace(b"1.98.1", b"1.98.0"))
+                rust.write_bytes(pin.replace(b"1.101.1", b"1.98.0"))
                 self.uv("lock")
                 with attribute(python_updates.toolchain.Runtime, "sync", returns(None)):
                     result, errors = self.all_projects()
@@ -815,7 +887,7 @@ class TestPythonUpdates:
             ).encode()
         )
         rust = root / "rust-toolchain.toml"
-        rust.write_bytes(pin.replace(b"1.98.1", b"1.98.0"))
+        rust.write_bytes(pin.replace(b"1.101.1", b"1.98.0"))
         self.uv("lock")
         self.uv("venv", ".venv")
         lock = root / "uv.lock"

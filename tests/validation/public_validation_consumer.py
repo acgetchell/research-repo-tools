@@ -635,9 +635,19 @@ class TestSelectionPreflight:
         assert (root / "calls").read_bytes() == b"checked\nchecked\n"
 
     @pytest.mark.usefixtures("release_project")
-    def test_cargo_tests_remap_diagnostics_and_refresh_receipts(self, cargo_project, monkeypatch, capsys):
+    @pytest.mark.parametrize("inherited", [False, True])
+    def test_cargo_tests_remap_diagnostics_and_refresh_receipts(self, cargo_project, monkeypatch, capsys, inherited):
+        from research_repo_tools import toolchain_config
+
         root = cargo_project
-        (root / "Cargo.toml").write_bytes(b'[package]\nname="trim-fixture"\nversion="0.1.0"\nedition="2024"\n[profile.test]\ntrim-paths="all"\n')
+        manifest = b'[package]\nname="trim-fixture"\nversion="0.1.0"\nedition="2024"\n'
+        if inherited:
+            channel = toolchain_config.shared_rust_channel()
+            inputs = {"rust-toolchain.toml": f'[toolchain]\nchannel="{channel}"\n'.encode(), "Cargo.toml": manifest}
+            manifest = toolchain_config.rust_adoption_changes(inputs, channel, inherit_msrv=False)["Cargo.toml"]
+        else:
+            manifest += b'[profile.test]\ntrim-paths="all"\n'
+        (root / "Cargo.toml").write_bytes(manifest)
         (root / "src").mkdir()
         # An absolute include distinguishes remapping from Cargo's already-relative source names.
         (root / "src/lib.rs").write_bytes(b'include!(concat!(env!("CARGO_MANIFEST_DIR"), "/case.rs"));\n')

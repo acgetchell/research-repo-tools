@@ -291,6 +291,7 @@ def update(
     targets = tuple(dict.fromkeys((*targets, *workspace, *planned)))
     rust_pin = settings.root / "rust-toolchain.toml"
     msrv = None
+    rust_inputs: dict[str, bytes | None] = {}
     published_cargo: dict[Path, tuple[bytes, bytes]] = {}
     inherit_rust = settings.toolchain.inherit_rust and maintenance
     if inherit_rust:
@@ -299,6 +300,10 @@ def update(
         targets += (rust_pin,)
         if settings.toolchain.inherit_rust_msrv:
             msrv = rust_msrv.select(settings)
+            # A supplier promotion can repin the source in dependency-sources.toml.
+            rust_inputs.update({name: planned.get(settings.root / name, data) for name, data in msrv.inputs.items()})
+        else:
+            rust_inputs["Cargo.toml"] = toolchain_config.root_cargo_manifest(settings.root)
     had_environment = {project: files._entry_stat(project / ".venv") is not None for project in active_projects}
     attempted_sync: list[Path] = []
     originals: Mapping[Path, bytes | None] = dict[Path, bytes | None]()
@@ -427,10 +432,7 @@ def update(
                 channel = toolchain_config.shared_rust_channel(rust_package)
                 if runtime.plan.rust is None:
                     raise ValueError("inherit-rust requires a checked-in rust-toolchain.toml")
-                rust_inputs = {rust_pin.name: originals[rust_pin]}
-                if msrv is not None:
-                    # A supplier promotion can repin the source in dependency-sources.toml.
-                    rust_inputs.update({name: planned.get(settings.root / name, data) for name, data in msrv.inputs.items()})
+                rust_inputs[rust_pin.name] = originals[rust_pin]
                 updates = toolchain_config.rust_adoption_changes(rust_inputs, channel, inherit_msrv=msrv is not None, selection=msrv)
                 if rust_pin.name in updates:
                     # Cargo tools are keyed by compiler version. Install the new selection
@@ -452,14 +454,19 @@ def update(
                     for name in updates:
                         print(console_text(f"Updating {name} to Rust {channel}", sys.stdout), flush=True)
                     expected = {settings.root / name: data for name, data in rust_inputs.items() if data is not None}
-                    files.replace_many(
-                        {settings.root / name: data for name, data in updates.items()},
-                        expected=expected,
-                        verify=verify_rust_inputs,
-                    )
-                    if rust_pin.name in updates:
-                        verified_workspace[rust_pin] = updates[rust_pin.name]
-                    published_cargo = {settings.root / name: (expected[settings.root / name], data) for name, data in updates.items() if name != rust_pin.name}
+                    replacements = {settings.root / name: data for name, data in updates.items()}
+
+                    def prepare_rust_publication() -> None:
+                        verify_rust_inputs()
+                        # Arm recovery after checking snapshots, before any rename.
+                        # Backup cleanup can be interrupted after all writes succeed.
+                        for path, data in replacements.items():
+                            if path == rust_pin:
+                                verified_workspace[path] = data
+                            else:
+                                published_cargo[path] = (expected[path], data)
+
+                    files.replace_many(replacements, expected=expected, verify=prepare_rust_publication)
             _verify_workspace(expected_workspace)
             if captured is not None:
                 for path, original in captured.files:
@@ -469,11 +476,13 @@ def update(
         # Re-sync existing environments only against their original declarations.
         # A new environment can be removed even when a later user edit is retained.
         recovery_errors: list[BaseException] = []
-        for cargo, (original, published) in published_cargo.items():
+        for cargo, (original, replacement) in published_cargo.items():
             try:
                 if not files._regular_or_missing(cargo):
                     raise ValueError(f"file changed before rollback: {cargo}")
-                files.replace_many({cargo: original}, expected={cargo: published})
+                # The inner transaction may have restored this file already.
+                if not _matches_snapshot(cargo, original):
+                    files.replace_many({cargo: original}, expected={cargo: replacement})
             except BaseException as recovery:
                 recovery_errors.append(recovery)
         for project in reversed(attempted_sync):

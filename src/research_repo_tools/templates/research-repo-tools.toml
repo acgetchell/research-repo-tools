@@ -10,9 +10,11 @@ schema = 1
 # inherit-python = true
 # Inherit Ruff/ty/pytest pins through the installed python-tools extra independently.
 # inherit-python-tools = true
-# Adopt the supplier's Rust compiler when updating the toolchain.
+# Adopt the supplier's Rust compiler and set trim-paths = "all" in the
+# dev and release profiles of the root Cargo.toml, if present.
 # inherit-rust = true
-# With inherit-rust, also update the declared minimum version in the root Cargo.toml.
+# Raise any declared root rust-version to at least 1.101 manually, or
+# enable this setting to track the supplier's compiler version instead.
 # inherit-rust-msrv = true
 # Also track these secondary Cargo projects by name from dependency-sources.toml.
 # rust-msrv-projects = ["diagnostic"]

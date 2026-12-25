@@ -71,6 +71,21 @@ If the manifest, lock or citation is incomplete, [update the release metadata](R
 [generate the release notes](RELEASING.md#14-generate-the-release-notes) using the prepared date.
 When the notes and archives match the intended release, [build dependency receipts](RELEASING.md#15-build-dependency-receipts).
 
+#### Recover a dependency download timeout
+
+If `just release-dependency-builds` reports another download attempt, let it finish.
+For each PyPI source archive or pinned GitHub release asset, RRT shares a
+60-second budget across up to three attempts by default. If the command exits
+after a timeout, keep the prepared release files and retry the same step.
+For a slow connection, extend the download budget for this run.
+
+```bash
+RRT_REGISTRY_TIMEOUT_SECONDS=180 just release-dependency-builds
+```
+
+If a redirect is rejected or a SHA-256 digest differs, stop and investigate the
+source and its reviewed pin. After the build succeeds, continue with the release checks below.
+
 #### Recover the release checks and candidate commit
 
 If a build receipt is missing or stale, [build dependency receipts](RELEASING.md#15-build-dependency-receipts) for the reviewed dependency sources.

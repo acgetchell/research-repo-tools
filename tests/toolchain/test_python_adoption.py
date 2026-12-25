@@ -35,16 +35,17 @@ def test_workspace_msrv_preview_apply_and_rollback(consumer, monkeypatch, capsys
     cargo.write_bytes(original_cargo)
     inventory = (*adoption.select_files(root), "Cargo.toml", "member/Cargo.toml", "rust-toolchain.toml")
     monkeypatch.setattr(adoption, "select_files", lambda *_args, **_kwargs: inventory)
-    monkeypatch.setattr(toolchain_config, "shared_rust_channel", lambda: "1.98.0")
+    monkeypatch.setattr(toolchain_config, "shared_rust_channel", lambda: "1.101.0")
     args = ["--root", str(root), "toolchain", "adopt"]
     assert cli.main([*args, "--dry-run"]) == 0
     preview = capsys.readouterr().out
-    assert "Would update: Cargo.toml" in preview and "+rust-version = '1.98.0' # minimum" in preview
-    assert "Would update: rust-toolchain.toml" in preview and "+channel='1.98.0' # compiler" in preview
+    assert "Would update: Cargo.toml" in preview and "+rust-version = '1.101.0' # minimum" in preview
+    assert "Would update: rust-toolchain.toml" in preview and "+channel='1.101.0' # compiler" in preview
     assert cargo.read_bytes() == original_cargo and pin.read_bytes() == original_pin
     plan = adoption.plan_python_adoption(config.load(root=root))
-    expected_cargo = original_cargo.replace(b"1.78", b"1.98.0")
-    expected_pin = original_pin.replace(b"1.97.0", b"1.98.0")
+    expected_cargo = original_cargo.replace(b"1.78", b"1.101.0")
+    expected_cargo += b'\r\n[profile.dev]\r\ntrim-paths = "all"\r\n\r\n[profile.release]\r\ntrim-paths = "all"\r\n'
+    expected_pin = original_pin.replace(b"1.97.0", b"1.101.0")
 
     def fail_after_publication(*_args, **_kwargs):
         assert cargo.read_bytes() == expected_cargo and pin.read_bytes() == expected_pin

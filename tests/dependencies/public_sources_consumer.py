@@ -1912,7 +1912,7 @@ class TestSourceWorkflows:
             helper.parent.mkdir(parents=True)
             helper.write_bytes(helper_manifest)
             helper.with_name("Cargo.lock").write_bytes(b'version=4\n[[package]]\nname="measure"\nversion="1.0.0"\n')
-        wheel_payload = fixture_wheel(name, "1.3.0", "py3-none-any", resources={"rust-toolchain.toml": b'[toolchain]\nchannel="1.98.1"\n'})
+        wheel_payload = fixture_wheel(name, "1.3.0", "py3-none-any", resources={"rust-toolchain.toml": b'[toolchain]\nchannel="1.101.0"\n'})
         wheel_digest = hashlib.sha256(wheel_payload).hexdigest()
 
         def uploads(version: str) -> list[dict[str, object]]:
@@ -2158,32 +2158,40 @@ class TestSourceWorkflows:
                     path, original_digest = retained
                     with path.open("rb") as stream:
                         assert hashlib.file_digest(stream, "sha256").hexdigest() == original_digest
-                expected = original_rust if workspace else original_rust.replace(b"1.98.0", b"1.98.1")
+                expected = original_rust if workspace else original_rust.replace(b"1.98.0", b"1.101.0")
                 assert rust.read_bytes() == expected
-                assert cargo.read_bytes() == (original_msrv if workspace else original_msrv.replace(b"1.78", b"1.98.1"))
+                profiles = b'\r\n[profile.dev]\r\ntrim-paths = "all"\r\n\r\n[profile.release]\r\ntrim-paths = "all"\r\n'
+                adopted = original_msrv.replace(b"1.78", b"1.101.0") + profiles
+                assert cargo.read_bytes() == (original_msrv if workspace else adopted)
                 if not workspace:
-                    assert helper.read_bytes() == helper_manifest.replace(b"1.78", b"1.98.1")
+                    assert helper.read_bytes() == helper_manifest.replace(b"1.78", b"1.101.0")
                     # First opt-in against an already pinned supplier, both with and without discovery.
                     for options in (arguments, arguments[:-2]):
                         rust.write_bytes(original_rust)
                         cargo.write_bytes(original_msrv)
                         assert cli.main(options) == 0, errors.getvalue()
                         assert rust.read_bytes() == expected
-                        assert cargo.read_bytes() == original_msrv.replace(b"1.78", b"1.98.1")
+                        assert cargo.read_bytes() == adopted
                 timestamp = rust.stat().st_mtime_ns
                 installs = len(sync_tools.calls)
                 assert cli.main(arguments) == 0, errors.getvalue()
                 assert rust.stat().st_mtime_ns == timestamp
                 assert len(sync_tools.calls) == installs
-                assert [call.args[0].plan.rust.channel for call in sync_tools.calls] == ([] if workspace else ["1.98.1"] * 4)
+                assert [call.args[0].plan.rust.channel for call in sync_tools.calls] == ([] if workspace else ["1.101.0"] * 4)
             assert len(resolver.calls) == (2 if workspace else 3)
             assert len(installed.calls) == (2 if workspace else 3)
             if workspace:
                 member_bytes = member.read_bytes()
                 manifest.write_bytes(manifest.read_bytes() + b"\n[tool.research-repo-tools.toolchain]\ninherit-rust=true\n")
+                assert cli.main(arguments[:-2]) == 1
+                assert "inherit-rust-msrv = true" in errors.getvalue()
+                assert cargo.read_bytes() == original_msrv and rust.read_bytes() == original_rust
+                manual_msrv = original_msrv.replace(b"1.78", b"1.101")
+                cargo.write_bytes(manual_msrv)
                 assert cli.main(arguments[:-2]) == 0, errors.getvalue()
                 assert member.read_bytes() == member_bytes
-                assert rust.read_bytes() == original_rust.replace(b"1.98.0", b"1.98.1")
+                assert rust.read_bytes() == original_rust.replace(b"1.98.0", b"1.101.0")
+                assert cargo.read_bytes() == manual_msrv + profiles
         assert tomllib.loads(manifest.read_text(encoding="utf-8"))["dependency-groups"][supplier_group] == [f"{name}[python-tools]==1.3.0"]
         assert tomllib.loads(manifest.read_bytes().decode())["dependency-groups"]["dev"] == [{"include-group": "tooling"}]
         assert tomllib.loads(lock.read_text(encoding="utf-8"))["package"][1]["version"] == "1.3.0"

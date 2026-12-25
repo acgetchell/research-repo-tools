@@ -591,7 +591,40 @@ def _write_rust_inputs(root, monkeypatch, sources):
         path.write_bytes(payload)
     inventory = (*python_adoption.select_files(root), *sources)
     monkeypatch.setattr(python_adoption, "select_files", lambda *_args, **_kwargs: inventory)
-    monkeypatch.setattr(toolchain_config, "shared_rust_channel", lambda: "1.98.0")
+    monkeypatch.setattr(toolchain_config, "shared_rust_channel", lambda: "1.101.0")
+
+
+def test_rust_adoption_trims_root_profiles_independently_of_msrv(consumer, monkeypatch, capsys):
+    root, _ = consumer
+    manifest = root / "pyproject.toml"
+    manifest.write_bytes(manifest.read_bytes().replace(b"inherit-python = true", b"inherit-rust = true"))
+    original = (
+        b"[package]\r\nrust-version='1.78'\r\n[package.metadata]\r\ntrim-paths='object'\r\n"
+        b"[profile.'dev'] # local settings\r\ntrim-paths = 'object' # keep\r\nopt-level=1\r\n"
+        b'[profile.release]\r\nlto=true\r\n[profile.bench]\r\ntrim-paths="object"\r\n'
+    )
+    sources = {"rust-toolchain.toml": b"[toolchain]\nchannel='1.101.0'\n", "Cargo.toml": original, "member/Cargo.toml": b"[package]\n"}
+    _write_rust_inputs(root, monkeypatch, sources)
+    command = ["--root", str(root), "toolchain", "adopt"]
+    before = snapshot(root)
+    for mode in ("--dry-run", "--apply"):
+        assert cli.main([*command, mode]) == 1
+        assert "inherit-rust-msrv = true" in capsys.readouterr().err
+        assert snapshot(root) == before
+
+    original = original.replace(b"'1.78'", b"'1.101'")
+    (root / "Cargo.toml").write_bytes(original)
+    before = snapshot(root)
+    assert cli.main([*command, "--dry-run"]) == 0
+    preview = capsys.readouterr().out
+    assert "Would update: Cargo.toml" in preview and "Would update: rust-toolchain.toml" not in preview
+    assert snapshot(root) == before
+    assert cli.main([*command, "--apply"]) == 0
+    expected = original.replace(b"'object' # keep", b"'all' # keep").replace(b"lto=true", b'trim-paths = "all"\r\nlto=true')
+    assert {name: (root / name).read_bytes() for name in sources} == sources | {"Cargo.toml": expected}
+    capsys.readouterr()
+    assert cli.main([*command, "--dry-run"]) == 0
+    assert "Would update" not in capsys.readouterr().out
 
 
 @pytest.fixture
@@ -631,14 +664,14 @@ def test_adoption_checks_ignored_clippy_settings(helper_project, capsys, mirror)
     before = snapshot(root)
     command = ["--root", str(root), "toolchain", "adopt", "--apply"]
     assert cli.main(command) == 1
-    assert f"{mirror} msrv='1.78' conflicts with Rust 1.98.0" in capsys.readouterr().err
+    assert f"{mirror} msrv='1.78' conflicts with Rust 1.101.0" in capsys.readouterr().err
     assert not calls and snapshot(root) == before
 
-    aligned = b"msrv='1.98' # local\r\n"
+    aligned = b"msrv='1.101' # local\r\n"
     path.write_bytes(aligned)
     assert cli.main(command) == 0
     assert path.read_bytes() == aligned
-    assert b"rust-version='1.98.0'" in (root / "helper/Cargo.toml").read_bytes()
+    assert b"rust-version='1.101.0'" in (root / "helper/Cargo.toml").read_bytes()
 
 
 @pytest.mark.parametrize(
@@ -655,7 +688,7 @@ def test_adoption_preserves_edits_before_publication(helper_project, monkeypatch
     root, calls = helper_project
     (root / ".venv").mkdir()
     (root / ".venv/pyvenv.cfg").write_bytes(b"previous interpreter\n")
-    (root / "clippy.toml").write_bytes(b"msrv='1.98'\n")
+    (root / "clippy.toml").write_bytes(b"msrv='1.101'\n")
     inventory = python_adoption.select_files(root)
     assert "clippy.toml" not in inventory and "helper/.clippy.toml" not in inventory
     before = snapshot(root)
@@ -714,10 +747,11 @@ def test_secondary_msrv_adoption_and_rollback(consumer, monkeypatch, capsys):
     preview = capsys.readouterr().out
     assert preview.count("Would update: Cargo.toml") == 1
     assert "Would update: tools/diagnostic/Cargo.toml" in preview
-    assert '+rust-version = "1.98.0" # keep' in preview
+    assert '+rust-version = "1.101.0" # keep' in preview
     assert "Would update: legacy/" not in preview and "Would update: member/" not in preview
     assert snapshot(root) == before
-    expected = {name: data.replace(b"1.78", b"1.98.0").replace(b"1.97.0", b"1.98.0") for name, data in sources.items()}
+    expected = {name: data.replace(b"1.78", b"1.101.0").replace(b"1.97.0", b"1.101.0") for name, data in sources.items()}
+    expected["Cargo.toml"] += b'\n[profile.dev]\ntrim-paths = "all"\n\n[profile.release]\ntrim-paths = "all"\n'
     sync = python_adoption._sync
 
     def fail_after_publication(uv, cwd, *args, **kwargs):

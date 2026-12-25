@@ -2,6 +2,7 @@
 
 import base64
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -11,10 +12,14 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import tomllib
+import urllib.error
+import urllib.request
 import zipfile
 from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import FrozenInstanceError, replace
+from email.message import Message
 from functools import partial
 from importlib.metadata import PathDistribution
 from pathlib import Path, PurePosixPath
@@ -26,6 +31,7 @@ import tomli_w
 from research_repo_tools import (
     _dependency_limits,
     _dependency_probe,
+    _registry_requests,
     _wheel_archive,
     dependency_build_receipts,
     dependency_builds,
@@ -37,7 +43,7 @@ from research_repo_tools import (
 from research_repo_tools._dependency_limits import NATIVE_INSTALLATION, NATIVE_WHEEL, InstalledLimits
 from research_repo_tools._dependency_probe import DistributionSnapshot, distribution_inventory, inspect_distribution, inspect_installation
 from research_repo_tools.dependency_artifacts import verify_python_environment
-from research_repo_tools.dependency_build_policy import parse_build_policy
+from research_repo_tools.dependency_build_policy import ExternalBuildInput, native_platform, parse_build_policy
 from research_repo_tools.dependency_build_receipts import verify_build_receipt
 from research_repo_tools.dependency_builds import prepare_dependency_builds
 from research_repo_tools.dependency_policy import DependencyProject, load_policy, parse_policy
@@ -45,7 +51,7 @@ from research_repo_tools.dependency_provenance import verify_wheel_payload
 from research_repo_tools.process import run_safe_command
 from tests.doubles import Recorder, attribute, raises, returns, scripted, temporary_mapping
 from tests.fixture_environment import uv_environment
-from tests.fixtures import FIXTURES, VENV_PYTHON, directory_alias
+from tests.fixtures import FIXTURES, VENV_PYTHON, directory_alias, http_response
 from tests.fixtures.archives import INERT_MODULE, fixture_wheel, write_site_packages, zip_bytes
 
 SOURCE_URL = "https://files.pythonhosted.org/packages/fixture/sample_pkg-1.2.3.tar.gz"
@@ -156,6 +162,117 @@ class TestSourceBuilds:
 
         with attribute(dependency_builds, "_build_environment", isolated):
             return prepare_dependency_builds(self.root, provider=self.provider)
+
+    @pytest.fixture
+    def external_asset(self):
+        archive = zip_bytes([("tool.exe", PAYLOAD)])
+        item = ExternalBuildInput(
+            "sample-pkg",
+            native_platform(),
+            "https://github.com/example/tool/releases/download/v1/tool.zip",
+            hashlib.sha256(archive).hexdigest(),
+            "tool.exe",
+            "sample_pkg-1.2.3.data/scripts/native-tool.exe",
+        )
+        policy = self.root / "dependency-sources.toml"
+        entry = {
+            "package": item.package,
+            "platform": item.platform,
+            "url": item.url,
+            "sha256": item.sha256,
+            "member": item.member,
+            "wheel-member": item.wheel_member,
+        }
+        policy.write_bytes(policy.read_bytes() + tomli_w.dumps({"source-builds": {"external": [entry]}}).encode())
+        return item, archive
+
+    def test_external_asset_timeout_retries_original_download_then_builds(self, external_asset, capsys):
+        item, archive = external_asset
+        signed = "https://release-assets.githubusercontent.com/a?sig=sensitive"
+        unavailable = urllib.error.HTTPError(signed, 503, "sensitive", Message(), io.BytesIO())
+        success = http_response(signed, b"HTTP/1.1 200 OK\r\n\r\n" + archive)
+        attempts = Recorder(scripted([urllib.error.URLError(TimeoutError("timed out")), unavailable, success]))
+        with attribute(urllib.request.OpenerDirector, "open", attempts), attribute(time, "sleep", Recorder()) as sleep:
+            self.build()
+        assert [call.args[0] for call in attempts.calls] == [item.url] * 3
+        assert [call.args[0] for call in sleep.calls] == [1, 2]
+        assert unavailable.closed and success.closed
+        diagnostic = capsys.readouterr().err
+        assert "sample-pkg" in diagnostic and "attempt 2/3" in diagnostic and "attempt 3/3" in diagnostic
+        assert "sensitive" not in diagnostic
+        assert verify_build_receipt(self.root, "sample-pkg", "1.2.3", self.source).payload == self.wheel
+
+    def test_external_asset_exhaustion_stops_before_build_and_receipt(self, external_asset, capsys):
+        attempts = Recorder(scripted([urllib.error.URLError(TimeoutError("timed out")) for _ in range(3)]))
+        with (
+            attribute(urllib.request.OpenerDirector, "open", attempts),
+            attribute(time, "sleep", Recorder()) as sleep,
+            pytest.raises(ValueError, match="sample-pkg.*exhausted") as failure,
+        ):
+            self.build()
+        assert len(attempts.calls) == 3 and len(sleep.calls) == 2
+        assert "timeout" in str(failure.value)
+        assert "Building verified source" not in capsys.readouterr().err
+        assert not self.store.exists()
+
+    def test_external_asset_budget_prevents_a_late_retry(self, external_asset, monkeypatch):
+        item, _ = external_asset
+        monkeypatch.setenv("RRT_REGISTRY_TIMEOUT_SECONDS", "1")
+        timeout = Recorder(raises(urllib.error.URLError(TimeoutError("timed out"))))
+        with (
+            attribute(urllib.request.OpenerDirector, "open", timeout),
+            attribute(time, "sleep", raises(AssertionError("backoff would exceed the budget"))),
+            pytest.raises(ValueError, match="1-second retry budget"),
+        ):
+            dependency_builds._external(item)
+        assert len(timeout.calls) == 1
+        assert 0 < timeout.calls[0].kwargs["timeout"] <= 1
+
+    def test_external_asset_rejects_untrusted_redirect_before_following(self, external_asset):
+        item, _ = external_asset
+        response = http_response(item.url, b"HTTP/1.1 302 Found\r\nLocation: https://other.example/asset?sig=sensitive\r\n\r\n")
+        with (
+            attribute(_registry_requests.RegistryHTTPSHandler, "do_open", scripted([response])),
+            pytest.raises(ValueError, match="outside GitHub release storage") as failure,
+        ):
+            dependency_builds._external(item)
+        assert "sensitive" not in str(failure.value)
+        assert response.closed
+
+    def test_external_asset_discards_truncated_body_before_retry(self, external_asset):
+        item, archive = external_asset
+        partial = http_response(item.url, b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\npartial")
+        full = http_response(item.url, b"HTTP/1.1 200 OK\r\n\r\n" + archive)
+        with attribute(urllib.request.OpenerDirector, "open", scripted([partial, full])), attribute(time, "sleep", Recorder()) as sleep:
+            assert dependency_builds._external(item)[1] == PAYLOAD
+        assert partial.closed and full.closed and len(sleep.calls) == 1
+
+    def test_external_asset_redacts_malformed_response(self, external_asset):
+        item, _ = external_asset
+        malformed = http.client.BadStatusLine("https://example.org/download?sig=sensitive")
+        with (
+            attribute(urllib.request.OpenerDirector, "open", scripted([malformed])),
+            pytest.raises(ValueError, match="sample-pkg.*invalid HTTP response") as failure,
+        ):
+            dependency_builds._external(item)
+        assert "sensitive" not in str(failure.value)
+        assert failure.value.__suppress_context__
+
+    def test_external_asset_rejects_bad_hash_and_permanent_http_errors_without_retry(self, external_asset, subtests):
+        item, archive = external_asset
+        for response, message in (
+            (http_response(item.url, b"HTTP/1.1 206 Partial Content\r\n\r\n" + archive), "unexpected HTTP 206"),
+            (http_response(item.url, b"HTTP/1.1 200 OK\r\n\r\nwrong"), "SHA-256"),
+            (urllib.error.HTTPError(item.url, 404, "missing", Message(), io.BytesIO()), "HTTP 404"),
+        ):
+            with (
+                subtests.test(message=message),
+                attribute(urllib.request.OpenerDirector, "open", scripted([response])),
+                attribute(time, "sleep", raises(AssertionError("permanent failure must not retry"))),
+                pytest.raises(ValueError, match=message),
+            ):
+                dependency_builds._external(item)
+            assert response.closed
 
     def test_source_build_with_a_verified_runtime_index_installs_only_locked_build_wheels(self) -> None:
         index = "https://index.example/simple"

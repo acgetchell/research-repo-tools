@@ -198,10 +198,17 @@ in `tooling`, opt in to [automatic supplier adoption](#automatically-adopting-a-
 
 A uv workspace resolves eligible root and member group pins together against its shared lock. Runtime compatibility ranges
 and optional consumer profiles retain their declared constraints. With `inherit-rust = true` and supplier discovery disabled,
-the installed shared package supplies the Rust channel. Consumers that also enable
-[`inherit-rust-msrv`](../README.md#inherit-the-shared-rust-compiler) update the declared
-minimum Rust version in the root `Cargo.toml` and any [selected Cargo projects](#selecting-additional-cargo-minimums)
-together with `rust-toolchain.toml`. If the root environment
+the installed shared package supplies the Rust channel. Rust inheritance also
+adds or corrects `trim-paths = "all"` in the root `Cargo.toml` for the `dev`
+and `release` profiles, even when the compiler is already current. The updater
+leaves other profile settings intact and skips this step if the manifest is absent.
+If the root manifest declares a package or workspace `rust-version` below 1.101,
+raise it manually to at least 1.101 before updating. Alternatively, set
+[`inherit-rust-msrv = true`](../README.md#inherit-the-shared-rust-compiler) to update
+the declared minimums in the root `Cargo.toml` and any [selected Cargo projects](#selecting-additional-cargo-minimums)
+together with `rust-toolchain.toml` and the profile edits.
+
+If the root environment
 does not include it, the updater synchronizes the root with a member that declares the supplier as a
 dependency, in a dependency group, or in an extra. Unrelated workspace members stay outside that sync.
 When groups conflict, uv checks which supplier scope can be installed alongside `dev`. For an editable
@@ -1138,6 +1145,13 @@ asset `url`, `sha256`, archive `member`, and destination `wheel-member`. The bui
 independently checks the archive hash and compares the packaged executable byte
 for byte. This repository's [policy](../dependency-sources.toml) provides a complete
 actionlint example. Keep these pins synchronized when updating that dependency.
+
+GitHub release asset downloads use the same three-attempt limit and
+`RRT_REGISTRY_TIMEOUT_SECONDS` budget as public registry downloads (60 seconds
+by default, shared across attempts). After a transient failure, the builder
+reports the next attempt and starts again from the pinned URL. It discards
+partial downloads. An untrusted redirect or a SHA-256 mismatch stops the build
+immediately.
 
 Receipts and retained wheels live in `~/.research-repo-tools/source-builds`,
 outside the checkout. `RESEARCH_REPO_TOOLS_BUILD_STORE` can select another absolute,
