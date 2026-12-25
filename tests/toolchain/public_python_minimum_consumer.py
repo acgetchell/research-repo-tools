@@ -114,7 +114,8 @@ class TestPythonMinimumConsumer:
 
         source = b'# channel="1.80.0"\r\n"toolchain" = { components = ["clippy"], \'channel\' = \'1.80.0\', profile = "minimal" } # pin\r\n'
         assert adopted_rust_pin(source, "1.80.0") == source
-        assert adopted_rust_pin(source, "1.100.1") == source.replace(b"'1.80.0'", b"'1.100.1'")
+        channel = toolchain_config.shared_rust_channel()
+        assert adopted_rust_pin(source, channel) == source.replace(b"'1.80.0'", f"'{channel}'".encode("ascii"))
 
     @pytest.mark.parametrize("track_msrv", [False, True])
     def test_adopt_repins_runtime_extras_and_groups_in_one_resolution(self, track_msrv, capsys):

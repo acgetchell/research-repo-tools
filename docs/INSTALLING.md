@@ -50,6 +50,11 @@ The contract supports stable `X.Y.Z` toolchains and the `minimal` or
 profile are rejected explicitly. Python-only consumers can omit the Rust file and
 Cargo tool table.
 
+Managed Rust environments default to `CARGO_NET_GIT_FETCH_WITH_CLI=true` for
+installs, builds, dependency updates and exported CI steps. Keep Git on PATH.
+An explicit value in the caller's environment takes precedence. Offline
+dependency checks still use the local cache.
+
 Supported Cargo packages are `cargo-audit`, `cargo-deny`, `cargo-edit`, `cargo-llvm-cov`,
 `cargo-machete`, `cargo-nextest`, `clippy-sarif`, `dprint`, `git-cliff`, `rumdl`, `samply`, `sarif-fmt`,
 `taplo-cli`, `tectonic`, `tex-fmt`, `typos-cli`, and `zizmor`. Versions accept
@@ -137,7 +142,7 @@ The underlying commands are:
 
 | Command | Behavior |
 | --- | --- |
-| `clean [--dry-run \| --apply] [--keep-root PATH]...` | Compose managed-installation and retained-coverage cleanup |
+| `clean [--dry-run \| --apply] [--keep-root PATH]...` | Remove obsolete installations, retained coverage and stale reviews, then prune the shared uv cache |
 | `coverage clean [--dry-run \| --apply]` | Preview/remove retained coverage shards and runs, preserving current database and reports |
 | `setup` | Install user Just and declared tools, configure PATH, and sync the locked Python environment |
 | `toolchain adopt (--dry-run \| --apply)` | Plan or apply migration to the executing shared package and its mandatory Python minimum, plus enabled development mirrors |
@@ -215,11 +220,22 @@ toolchain. Old cache entries remain available until deliberately removed.
 
 ## Cleaning obsolete installations
 
-`just clean` previews obsolete installations and [retained coverage](#cleaning-retained-coverage);
-`just clean --apply` performs removals after checking the inventories and declarations
-again. The CLI `toolchain clean` keeps its installation-only scope. Neither mode installs tools. Both use
-the locked project environment without synchronizing it or downloading Python.
-Run setup first if that environment is missing.
+Run `just clean --dry-run` to preview, then `just clean` to remove obsolete
+installations, [retained coverage](#cleaning-retained-coverage) and
+[stale reviews](#cleaning-review-evidence) and prune the shared uv cache.
+The aggregate CLI `research-repo-tools clean` has the same default. Stop
+writers first. The narrower `toolchain clean` and `coverage clean` commands
+still preview by default and require `--apply` to remove anything. Run setup
+first if the locked environment is missing.
+
+The recipe uses `uv run --no-cache --locked --no-sync --no-python-downloads`
+so its launcher does not hold the cache lock needed by `uv cache prune`.
+Use this launcher for direct invocations too. The child honors your uv cache
+settings. Pruning affects **all projects** sharing that cache, including
+unused entries and cached environments. Preview names this operation without
+running it. Only uv can determine the actual removals. If the cache is busy
+or unavailable, close other uv processes and retry. Earlier removals remain
+applied. See [uv cache management](https://docs.astral.sh/uv/concepts/cache/#clearing-the-cache).
 
 The store can be shared across repositories. Pass `--keep-root PATH` for each
 other consumer whose declarations must be retained, in both preview and apply.
@@ -257,6 +273,47 @@ especially on Windows where open executables can prevent removal. Do not install
 tools or edit declarations concurrently. Cleanup stops on the first failure;
 earlier removals remain applied. Correct the cause and preview again.
 
+## Cleaning review evidence
+
+A producer can opt in by storing a run under
+`$RESEARCH_REPO_TOOLS_HOME/review-runs/<id>/` in the managed store.
+Use a fresh ID of 32 lowercase hexadecimal digits and keep all disposable
+files in `proof/`. Publish `finished.json` atomically as the last step.
+For example, a finished run without a handoff can use this record.
+
+```json
+{
+  "schema": "research-repo-tools/finished-review/v1",
+  "run": "123456789abcdef0123456789abcdef0",
+  "checkout": "/absolute/canonical/checkout",
+  "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "handoff": null
+}
+```
+
+Use the reviewed checkout's canonical absolute path and full lowercase Git
+commit ID. For a verified commit handoff, set `handoff` to an object with
+`from` equal to `commit`, `to` equal to the last verified commit and
+`verified` equal to true. Both commits must use the same Git object ID
+length as the checkout. The producer verifies the transition and binds
+the evidence before publishing the record. Leave the marker absent for
+unfinished or unverified work.
+
+Acquire the run's exclusive `lease/` with atomic directory creation before
+writing or referencing its proofs, including references from another run
+or pending handoff. Recheck ownership after acquiring it. Keep the lease
+until the last reference is released. Never reuse a run ID. If acquisition
+fails, do not use that run. Cleanup uses the same lease, rechecks the
+inventory, completion record and checkout HEAD, and removes only the listed
+proofs if HEAD differs from the bound commit. Equal HEAD retains the run.
+Cleanup removes `finished.json` before deleting any proof files. If deletion
+stops partway through, inspect the incomplete run manually. Later cleanups
+skip it. Evidence reuse still requires separate index and working-tree validation.
+
+Unknown entries, missing checkouts, links, inconsistent records and busy
+runs are skipped. Unregistered temporary directories remain producer-owned.
+Tests must clean their own temporary trees at teardown.
+
 ## Cleaning retained coverage
 
 The consumer template exports `clean-coverage` and includes the same shared
@@ -270,7 +327,7 @@ just clean-coverage
 just clean-coverage --apply
 ```
 
-Stop coverage writers before applying cleanup. Preview is the default, reports
+Stop coverage writers before applying cleanup. The standalone coverage preview reports
 selected file bytes, and makes no changes. Cleanup selects regular root
 `.coverage.*` files and direct `coverage/failed-*` or `coverage/.run-*` directories
 containing only `.coverage`, `.coverage.*`, staged `cobertura.xml`, or pytest's
@@ -288,10 +345,12 @@ Application rechecks the complete inventory before deletion and rejects changes.
 It does not lock coverage processes or establish that a run has stopped. Removal
 uses individual files followed by empty directories, never a recursive sweep.
 An I/O failure stops cleanup, reports that earlier removals remain applied, and
-requires a fresh preview after resolving the cause. Aggregate cleanup plans both
-capabilities before deleting anything, then removes tools followed by coverage;
-it does not roll back successful deletions if a later operation fails.
-`--keep-root` retains other consumers' tool pins; it does not clean their coverage.
+requires a fresh preview after resolving the cause. Aggregate cleanup plans
+tool, coverage and review removals before deleting anything. It applies them
+in that order, then runs `uv cache prune` using the executable configured by
+`deps.uv` (default `uv`). uv selects unused entries across projects at execution
+time. Earlier deletions remain in effect if a later step fails. `--keep-root`
+retains other consumers' tool pins and leaves their coverage alone.
 
 ## Installing and recovering tools
 
@@ -313,8 +372,11 @@ linkers remain consumer/platform prerequisites even when Rust targets are presen
 
 ### Additional Cargo tools and native prerequisites
 
-All catalog entries use the same exact `cargo install --locked` contract and
-post-install executable verification. The version probes for the additional tools
+All catalog entries use `cargo install --locked --profile release` and
+post-install executable verification. The explicit profile takes precedence
+over `install.profile` and `CARGO_INSTALL_PROFILE`. Cargo uses the published
+package's lockfile when available. If it is absent, `cargo install --locked`
+warns and resolves dependencies. The version probes for the additional tools
 are listed below; probes do not run an audit, dependency scan, profiler, typesetter,
 or formatter.
 
@@ -412,15 +474,14 @@ Python interpreters, use the shared `clean` recipe. Include every other consumer
 whose installed pins you want to retain:
 
 ```sh
+just clean --dry-run --keep-root ../la-stack
 just clean --keep-root ../la-stack
-just clean --apply --keep-root ../la-stack
 ```
 
-The default is a preview. Cleanup preserves current declarations, newer versions,
-unknown tools, other hosts, and Python interpreters referenced by the selected
-consumers' environments or uv tools. It only removes installations inside the
-package-owned store; user-wide Cargo, rustup and uv Python installs, project
-`.venv`, build artifacts, and dependency caches remain intact. See the
+Cleanup preserves current declarations, newer versions, unknown tools, other
+hosts and Python interpreters referenced by the selected consumers' environments
+or uv tools. Installation cleanup only removes managed tools. The separate uv
+prune step applies to the shared cache. See the
 [cleanup contract](INSTALLING.md#cleaning-obsolete-installations) for retention
 rules and Windows guidance. Consumers copy the packaged recipe and pin the shared
 package; the cleanup implementation lives here.

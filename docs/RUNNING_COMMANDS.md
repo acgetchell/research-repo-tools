@@ -29,7 +29,7 @@ arguments in lexicographic order.
 | `just changelog-release TAG [DATE]` | Generate a prospective release from prepared citation metadata or an explicit date |
 | `just check` | Run Python, Semgrep fixture, and zizmor validation; extend with consumer domain gates |
 | `just ci` | Run `just check` and the ordinary correctness suite when `tooling/release-tests.toml` is present |
-| `just clean [ARGS...]` | Preview obsolete tool installs and retained coverage; `--apply` removes them; repeat `--keep-root PATH` to retain other consumers' pins |
+| `just clean [ARGS...]` | Remove obsolete tools, retained coverage and stale reviews and prune the shared uv cache. Preview with `--dry-run` and retain tool pins with `--keep-root PATH` |
 | `just clean-coverage [--dry-run \| --apply]` | Preview/remove retained coverage shards and runs while preserving current reports |
 | `just command-time CONFIG OUTPUT` | Acquire exploratory external-command timings into a new JSON report and print a summary |
 | `just dependency-source NAME [--apply]` | Preview or apply a verified Python/Cargo source and lock transition with recoverable multi-file publication |
@@ -133,7 +133,7 @@ root/configuration options before the group. See
 | Actions | `actions allowlist`, `check`, `update` | [Strict consumer allowlists, offline pin consistency, and opt-in updates](UPDATING_DEPENDENCIES.md#actions-allowlists-and-opt-in-pin-updates) |
 | Changelog | `changelog archive`, `check`, `generate`, `normalize`, `notes`, `rebuild`, `tag` | Root `CHANGELOG.md`; completed minor series in `docs/archives/changelog/` |
 | CI environment | `ci export` | Validate all single-line values before appending a GitHub environment command file |
-| Cleanup | `clean` | Compose tool-installation and coverage cleanup; preview by default; `--keep-root` retains other consumers' tool pins |
+| Cleanup | `clean` | Remove eligible artifacts by default. See [cleanup scope and preview](INSTALLING.md#cleaning-obsolete-installations). |
 | Coverage | `coverage clean`, `report` | Preview/remove retained Python coverage artifacts; summarize Cobertura with deduplicated source lines |
 | Dependencies | `deps check-uv`, `source`, `update-python`, `update-tools`, `update-uv`, `verify-artifact` | Verify dependency archives, source changes and exact tool pins. Use `update-python --adopt-supplier SOURCE` for automatic supplier updates. |
 | Documentation | `docs check-lines` | Existing explicit-path Markdown policy: 160 characters with table exemptions |

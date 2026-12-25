@@ -427,9 +427,10 @@ def check(dist: Path) -> None:
         obsolete = selected["git-cliff"].parent.parent.with_name("0.0.1")
         obsolete.mkdir()
         (obsolete / "sentinel").write_bytes(b"obsolete installation fixture\r\n")
-        assert str(obsolete) in run([just, "clean"], cwd=consumer, env=active)
+        assert str(obsolete) in run([just, "clean", "--dry-run"], cwd=consumer, env=active)
         assert obsolete.is_dir(), "preview removed an installation"
-        run([just, "clean", "--apply"], cwd=consumer, env=active)
+        assert (obsolete / "sentinel").read_bytes() == b"obsolete installation fixture\r\n"
+        run([just, "clean"], cwd=consumer, env=active)
         assert not obsolete.exists(), "cleanup retained an obsolete installation"
         assert _installed_paths(tool_statuses()).keys() == selected.keys(), "cleanup changed the checked tool inventory"
         print("PASS: native setup, managed execution, upgrade and cleanup, Cargo update, Rust compilation, user Just, and repeat setup", flush=True)

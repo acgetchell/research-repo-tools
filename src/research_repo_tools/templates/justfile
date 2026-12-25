@@ -61,9 +61,9 @@ check: python-check semgrep-check zizmor-check
 ci: check
     if [ -f tooling/release-tests.toml ]; then just --justfile {{ quote(justfile()) }} test-all; fi
 
-# Preview obsolete tool installs and retained coverage; pass --apply to remove them.
+# Remove obsolete tools, old coverage and stale reviews and prune the shared uv cache. Preview with --dry-run.
 clean *args:
-    uv run --locked --no-sync --no-python-downloads research-repo-tools clean "$@"
+    uv run --no-cache --locked --no-sync --no-python-downloads research-repo-tools clean "$@"
 
 # Preview retained coverage shards/runs, preserving current reports; pass --apply.
 clean-coverage *args:

@@ -37,6 +37,7 @@ from research_repo_tools import (
 from research_repo_tools.toolchain_clean import apply_clean, plan_clean
 from research_repo_tools.toolchain_config import CargoTool, RustToolchain, Toolchain, load
 from tests.doubles import Recorder, attribute, raises, returns, scripted, substitute, temporary_mapping
+from tests.fixture_environment import uv_environment
 from tests.fixtures import FIXTURES, http_response, link_directory
 
 
@@ -178,7 +179,8 @@ class TestToolchainConsumer:
                     pytest.fail("unsafe runtime must never dispatch")
                 assert not probe.calls
 
-    def test_cargo_build_cache_reuses_compilation_without_reusing_installations(self):
+    def test_cargo_build_cache_reuses_compilation_without_reusing_installations(self, monkeypatch):
+        monkeypatch.setenv("CARGO_INSTALL_PROFILE", "dev")
         with tempfile.TemporaryDirectory(prefix="cargo cache café ") as directory:
             root = Path(directory).resolve()
             build_home = root / "shared build"
@@ -212,6 +214,7 @@ class TestToolchainConsumer:
                         runtime.sync()
                     args = install.calls[-1].args[1]
                     assert "--locked" in args
+                    assert args[args.index("--profile") + 1] == "release"
                     assert f"={version}" in args
                     commands.append(args)
             targets = [args[args.index("--target-dir") + 1] for args in commands]
@@ -782,3 +785,28 @@ class TestManagedReleaseConsumer:
         self.failure = None
         assert self.invoke()[0] == 0
         assert self.target.read_bytes() == self.payload
+
+
+def test_aggregate_clean_prunes_only_the_selected_uv_cache_from_uv_run(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    cache = root / "shared uv cache"
+    env = uv_environment(cache)
+    env.update(UV_LOCK_TIMEOUT="3", UV_OFFLINE="1", UV_PYTHON_DOWNLOADS="never", RESEARCH_REPO_TOOLS_HOME=str(root / "managed"))
+    version = process.run_command("uv", ["--version"], cwd=root, env=env).stdout.split()[1]
+    (root / "pyproject.toml").write_bytes(f'[tool.uv]\nrequired-version="=={version}"\n'.encode())
+    (root / ".python-version").write_bytes(b"3.15\n")
+    process.run_command("uv", ["run", "--no-sync", sys.executable, "--version"], cwd=root, env=env)
+    assert (cache / "CACHEDIR.TAG").is_file()
+    stale = cache / "archive-v0" / "unreferenced"
+    stale.mkdir(parents=True)
+    (stale / "sentinel").write_bytes(b"old cache entry")
+    shard = root / ".coverage.worker"
+    shard.write_bytes(b"unused")
+    args = ["run", "--no-cache", "--no-sync", "--no-python-downloads", sys.executable, "-I", "-m", "research_repo_tools", "clean"]
+    preview = process.run_command("uv", [*args, "--dry-run"], cwd=root, env=env, timeout=45)
+    assert "Preview only" in preview.stdout and shard.is_file() and stale.exists()
+    result = process.run_command("uv", args, cwd=root, env=env, timeout=45, check=False)
+    assert result.returncode == 0, result.stderr
+    assert "Removed" in result.stderr and not stale.exists() and not shard.exists()
+    repeat = process.run_command("uv", args, cwd=root, env=env, timeout=45)
+    assert "Removed 0 coverage entries" in repeat.stdout and not stale.exists()

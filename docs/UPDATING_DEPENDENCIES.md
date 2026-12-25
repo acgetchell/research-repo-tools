@@ -581,7 +581,7 @@ binaries. Preview exact candidates with `toolchain upgrade --dry-run`. The
 updater selects stable, non-yanked Cargo releases and stable upstream binary
 releases. It retains equal-precedence versions and never downgrades. It checks
 Cargo compatibility by building the exact release with
-`cargo install --locked --version =VERSION`. Change Rust compiler pins separately.
+`cargo install --locked --profile release --version =VERSION`. Change Rust compiler pins separately.
 
 Candidates install in separate managed directories. All selected executables
 must verify, including unchanged versions. Repair a missing current installation
@@ -1064,7 +1064,16 @@ owner's release graph keeps its own lock and ownership boundary.
 A preview verifies the selected upstream identity, copies the consumer to a
 disposable directory, preserves dependency aliases, extras/features, dependency
 kinds, target conditions and workspace inheritance, then asks uv or Cargo to
-reconcile the native lock. It prints the complete manifest/lock diff. Resolution
+reconcile the native lock. Cargo previews require the candidate workspace's
+`Cargo.lock`. Remove `resolver.lockfile-path` from project and Cargo home
+configuration and their includes. Unset `CARGO_RESOLVER_LOCKFILE_PATH`.
+A relative `CARGO_HOME` is resolved from the selected project directory and
+keeps that location when Cargo runs in a temporary directory. Both locations
+must have valid configuration. Required includes must exist and include chains
+must be acyclic. A missing optional include that appears later invalidates the
+preview.
+
+The preview prints the complete manifest/lock diff. Resolution
 may populate native caches; it does not synchronize the normal environment.
 Apply rechecks provider evidence and original input bytes before a recoverable
 multi-file publication. Failed resolution leaves the checkout unchanged; a

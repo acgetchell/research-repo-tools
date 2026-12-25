@@ -82,8 +82,8 @@ class CandidatePolicy:
 
     @property
     def current_only(self) -> bool:
-        """Return whether the acquisition has no predecessor to measure."""
-        return self.first_release or (self.series_history is not None and self.series_history.predecessor is None)
+        """Return whether the acquisition deliberately omits the historical phase."""
+        return self.first_release or (self.series_history is not None and self.series_history.current_only)
 
     def __post_init__(self) -> None:
         _repository(self.repository)
@@ -101,6 +101,7 @@ class CandidatePolicy:
         if (self.series_history is None) != (self.measurement.benchmark_series is None):
             raise ValueError("series candidate requires its frozen selection and workload contract")
         if self.series_history is not None:
+            self.series_history.selection(self.measurement, self.tag)
             captured = dict(self.candidate.context).get("benchmark-series-selection")
             if self.first_release or self.report is None or captured != self.series_history.context_value():
                 raise ValueError("series candidate differs from original selection")

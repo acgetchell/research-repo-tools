@@ -14,7 +14,9 @@ commands below.
 A declared series can acquire its first baseline in an existing repository.
 Series candidates use policy v4, with the measurement contract and complete
 published-history selection bound to the original acquisition assertions.
-Current-only series runs use complete-run v7. Follow the [series declaration,
+Both initial baselines and current-only successors use complete-run v7.
+The selection records whether a predecessor existed and which policy applied. Compatible comparisons retain the previous
+inventory and check each ratio against it. Follow the [series declaration,
 preparation, and recovery procedure](REUSING_BENCHMARKS.md#starting-a-benchmark-series-after-earlier-releases).
 
 Candidate verification accepts the original history before publication and that

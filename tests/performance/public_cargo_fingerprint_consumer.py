@@ -171,6 +171,7 @@ def test_registry_credentials_in_cargo_env_do_not_change_fingerprint(checkout, m
         (b"[env]\nTARGET_PATH={relative=true}", "requires a string value"),
         (b'[env]\nTARGET_PATH={value="tools",force="false"}', "relative and force must be booleans"),
         (b'[target.board]\nlinker=["ld"]', "linker must be an executable name or path"),
+        (b'[resolver]\nlockfile-path="locks/other.lock"', "resolver.lockfile-path must point to a Cargo.lock"),
         (b'[build]\nrustflags=["-C",1]', "expected an array of Cargo strings"),
     ],
 )
@@ -178,6 +179,90 @@ def test_invalid_cargo_configuration_cannot_produce_measurement_evidence(checkou
     (checkout / ".cargo/config.toml").write_bytes(declaration)
     with pytest.raises(ValueError, match=error):
         cargo_fingerprint(checkout)
+
+
+def test_redirected_lockfile_tracks_effective_selection_and_bytes(checkout, monkeypatch):
+    original = cargo_fingerprint(checkout)
+    config = checkout / ".cargo/config.toml"
+    config.write_bytes(b'[resolver]\nlockfile-path="locks/Cargo.lock"\n')
+    missing = cargo_fingerprint(checkout)
+    assert missing["configuration_sha256"] != original["configuration_sha256"]
+
+    selected = checkout / "locks/Cargo.lock"
+    selected.parent.mkdir()
+    selected.write_bytes(b"version = 4\n")
+    configured = cargo_fingerprint(checkout)
+    assert configured["configuration_sha256"] != missing["configuration_sha256"]
+    selected.write_bytes(b"version = 4\n# changed\n")
+    assert cargo_fingerprint(checkout)["configuration_sha256"] != configured["configuration_sha256"]
+
+    override = checkout / "override/Cargo.lock"
+    override.parent.mkdir()
+    override.write_bytes(selected.read_bytes())
+    monkeypatch.setenv("CARGO_RESOLVER_LOCKFILE_PATH", "override/Cargo.lock")
+    overridden = cargo_fingerprint(checkout)
+    assert overridden["environment_sha256"] != configured["environment_sha256"]
+    selected.unlink()
+    assert cargo_fingerprint(checkout) == overridden
+    override.write_bytes(b"version = 4\n")
+    assert cargo_fingerprint(checkout)["environment_sha256"] != overridden["environment_sha256"]
+
+
+def test_redirected_lockfile_directory_is_not_an_absent_lock(checkout):
+    (checkout / ".cargo/config.toml").write_bytes(b'[resolver]\nlockfile-path="locks/Cargo.lock"\n')
+    selected = checkout / "locks/Cargo.lock"
+    cargo_fingerprint(checkout)
+    selected.mkdir(parents=True)
+    with pytest.raises(ValueError, match="regular file"):
+        cargo_fingerprint(checkout)
+
+
+def test_redirected_lockfile_stat_error_is_not_an_absent_lock(checkout, monkeypatch):
+    selected = checkout / "private/Cargo.lock"
+    selected.parent.mkdir()
+    selected.write_bytes(b"version = 4\n")
+    monkeypatch.setenv("CARGO_RESOLVER_LOCKFILE_PATH", "private/Cargo.lock")
+    original = Path.stat
+
+    def stat(path, **kwargs):
+        if path == selected:
+            raise PermissionError("lock metadata unavailable")
+        return original(path, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", stat)
+    with pytest.raises(PermissionError, match="lock metadata unavailable"):
+        cargo_fingerprint(checkout)
+
+
+def test_benchmark_fingerprint_tracks_inherited_and_overridden_path_trimming(checkout, monkeypatch):
+    manifest = checkout / "Cargo.toml"
+    manifest.write_bytes(b'[profile.release]\ntrim-paths="object"\n')
+    original = cargo_fingerprint(checkout)
+    manifest.write_bytes(b'[profile.release]\ntrim-paths="all"\n')
+    inherited = cargo_fingerprint(checkout)
+    assert inherited["manifest_sha256"] != original["manifest_sha256"]
+
+    (checkout / ".cargo/config.toml").write_bytes(b'[profile.bench]\ntrim-paths="object"\n')
+    configured = cargo_fingerprint(checkout)
+    assert configured["configuration_sha256"] != inherited["configuration_sha256"]
+    monkeypatch.setenv("CARGO_PROFILE_BENCH_TRIM_PATHS", "all")
+    assert cargo_fingerprint(checkout)["environment_sha256"] != configured["environment_sha256"]
+
+
+@pytest.mark.parametrize("source", ["config", "environment"])
+def test_default_build_profile_is_distinct_from_tool_install_profile(checkout, monkeypatch, source):
+    def fingerprint(build, install):
+        if source == "config":
+            (checkout / ".cargo/config.toml").write_bytes(f'build.profile="{build}"\ninstall.profile="{install}"\n'.encode())
+        else:
+            monkeypatch.setenv("CARGO_BUILD_PROFILE", build)
+            monkeypatch.setenv("CARGO_INSTALL_PROFILE", install)
+        return cargo_fingerprint(checkout)
+
+    original = fingerprint("dev", "release")
+    assert fingerprint("dev", "dev") == original
+    field = "configuration_sha256" if source == "config" else "environment_sha256"
+    assert fingerprint("release", "release")[field] != original[field]
 
 
 @pytest.mark.parametrize("override", [None, "CARGO_INCREMENTAL", "CARGO_BUILD_INCREMENTAL", "build.incremental"])

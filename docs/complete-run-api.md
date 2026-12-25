@@ -83,7 +83,11 @@ and original evidence. Schema-2 document publication does not accept v6;
 use report promotion rather than a paired README configuration. The candidate
 policy records explicit first-release intent and binds the original publisher
 receipt to final native evidence. For a workload introduced after earlier releases,
-a declared initial benchmark series produces v7 evidence. Its current-only
+both the initial series baseline and successors with `history_policy="current-only"`
+use complete-run v7. Both require complete current samples. `SuiteRun.history`
+provides the verified series selection. `run.series_baseline` identifies an
+inaugural run and `run.comparison_skipped` identifies a successor that opted out
+of measuring its predecessor. Their current-only
 document publication is covered by the [schema-2 contract](publication-api.md#publication-configuration-v2).
 
 ## Availability-aware suite APIs (v0.2.5)
@@ -116,11 +120,14 @@ through the ordinary exact-byte evidence envelope.
 
 `suite_runs.comparison_incompatibilities(evidence, numerator, denominator)` takes
 two `(phase, native_full_id)` tuples and returns diagnostic strings. Unknown
-observations raise `ValueError`. Tables and ratio figures use individual checks;
-the legacy global `ratio_incompatibilities` deliberately rejects blanket v4
-eligibility. `validate_run_policy` checks independently supplied suite policy;
-`release=True` additionally validates shared release comparisons. Offline reports,
-immutable history and transactional README publication use the same public APIs.
+observations raise `ValueError`. Tables and ratio figures check each comparison.
+The legacy global `ratio_incompatibilities` rejects blanket v4 eligibility.
+`validate_run_policy` checks the independently supplied suite policy. With
+`release=True`, a paired release requires at least one eligible shared comparison
+and rejects ineligible shared workloads within a suite. Compatible history
+allows a complete current inventory with no eligible ratios. Reports explain
+each omission. Current-only acquisition requires no historical comparison.
+Offline reports, immutable history and transactional README publication use the same public APIs.
 Current document-input checks derive from each suite's recorded declarations.
 
 `performance_progress.ProgressReporter(*, mode="human", cadence=300, stream=None,
@@ -258,7 +265,7 @@ The supported names in `complete_runs` are:
 | `RUN_SCHEMA_V4` | `research-repo-tools/complete-run/v4`; suite availability, complete acquisition units and observation-level comparisons |
 | `RUN_SCHEMA_V5` | `research-repo-tools/complete-run/v5`; separately retained trials, declared schedule and observed execution receipts |
 | `RUN_SCHEMA_V6` | `research-repo-tools/complete-run/v6` for a first-release acquisition with current-only suite observations |
-| `RUN_SCHEMA_V7` | `research-repo-tools/complete-run/v7` for the initial acquisition of a declared benchmark series, with current-only observations and the published-history selection |
+| `RUN_SCHEMA_V7` | `research-repo-tools/complete-run/v7` for current-only series measurements, with the policy and published-history selection in the retained metadata |
 | `CompleteCase(storage_path, benchmark, estimates, sample, *, raw_files=())` | Portable relative path plus original immutable bytes for Criterion's three core JSON files and optional `(filename, bytes)` pairs |
 | `CompletePolicy(expected, *, sampling=UniformCount(100))` | Exact unique semantic IDs with a uniform count or exhaustive `PerCaseCounts` assignments. Set `statistics`, `confidence_level` and `unit` by keyword. |
 | `CompleteRun(phases, series, compatible=("harness_sha256",), *, schema=RUN_SCHEMA, harness_mode="common")` | Exactly baseline/current complete samples, named views and required provenance selection; defaults to v1, with v2 for independent phase counts and v3 for independent acquisition |

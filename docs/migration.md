@@ -190,13 +190,20 @@ configuration at the configured root. Run live reviews only when authorized.
 The [CI ownership guide](#ci-ownership-after-adoption) explains
 which tests to move upstream when retiring a helper.
 
-If a consumer's existing `clean` recipe removes build or custom coverage artifacts,
-keep that repository-specific work in a separate recipe when adopting the shared `clean`
-contract. Shared cleanup handles obsolete owned installations and the
-[standard retained Python coverage layout](INSTALLING.md#cleaning-retained-coverage),
-while preserving current coverage reports. New package-managed
-Python installs use the private store; existing user-wide uv interpreters remain
-user-owned. See the [installation guide](INSTALLING.md#cleaning-obsolete-installations).
+**The aggregate `clean` command now removes eligible artifacts by default.**
+Change preview jobs to `just clean --dry-run` before upgrading. Consumers
+such as dotfiles that call `toolchain clean` can adopt the updated package
+pin and lock, then copy the packaged `clean` recipe. Use the aggregate
+`research-repo-tools clean` command and include `--no-cache` on the outer
+`uv run` so it releases the shared cache for pruning. Forward arguments,
+including `--keep-root`, unchanged. The installation-only and coverage-only
+commands keep their preview defaults.
+
+Keep custom build cleanup separate. The aggregate also cleans retained
+coverage, eligible [finished reviews](INSTALLING.md#cleaning-review-evidence)
+and unused shared uv cache entries. Existing review producers must opt into
+the ownership and lease contract before any proof directories are eligible.
+See the [installation guide](INSTALLING.md#cleaning-obsolete-installations).
 
 For projects upgrading from v0.1.7, check [mandatory Python support inheritance](migration.md#mandatory-python-support-inheritance).
 For first-time publication, an Unreleased-only changelog is accepted during

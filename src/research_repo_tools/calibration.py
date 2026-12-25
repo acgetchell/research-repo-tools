@@ -20,6 +20,7 @@ from packaging.utils import canonicalize_name
 from research_repo_tools._calibration_process import capture
 from research_repo_tools.calibration_analysis import Result, qualify, report, results, verify_controls
 from research_repo_tools.calibration_plan import CargoStudy, NativeControl, Pair, Study, parse
+from research_repo_tools.cargo_fingerprint import _workspace_lock_layers
 from research_repo_tools.command_timing import _file
 from research_repo_tools.complete_runs import _sample_document, collect_complete_sample
 from research_repo_tools.dependency_provenance import PACKAGE, check_development_dependency
@@ -54,7 +55,8 @@ def _environment(*, cargo: bool) -> dict[str, str]:
     if cargo:
         # Rustup selects the compiler. MSVC discovery locates Visual Studio via
         # Program Files and reads the registered installations from ProgramData.
-        keys.update(("RUSTUP_TOOLCHAIN", "RUSTUP_AUTO_INSTALL", "RUSTUP_NO_UPDATE_CHECK", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMDATA"))
+        keys.update(("CARGO_NET_GIT_FETCH_WITH_CLI", "RUSTUP_TOOLCHAIN", "RUSTUP_AUTO_INSTALL", "RUSTUP_NO_UPDATE_CHECK"))
+        keys.update(("PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMDATA"))
     return {k: v for k, v in os.environ.items() if k.upper() in keys} | {"LC_ALL": "C", "LANG": "C"}
 
 
@@ -74,6 +76,8 @@ def _inputs(root: Path, study: Study, env: dict[str, str]) -> dict[str, object]:
     if study.settings.series:
         commands.extend(probe.command for probe in study.settings.series.probes)
     if study.cargo:
+        # Recheck the workspace lock binding when resuming existing builds too.
+        _workspace_lock_layers(root, env)
         commands.extend([("cargo",), ("rustc",)])
     executables = {}
     for name in sorted({cmd[0] for cmd in commands}):

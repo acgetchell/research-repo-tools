@@ -7,6 +7,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, assert_never
 
+from research_repo_tools.benchmark_series import SeriesHistory
 from research_repo_tools.common_measurement import CompleteMeasurementPlan, DiscoveredSeries, _phase_policy, _validate_phase_sample
 from research_repo_tools.complete_runs import (
     RUN_SCHEMA_V4,
@@ -49,13 +50,14 @@ class _PreparedSource:
     plan: CompleteMeasurementPlan
     phase: str
     source: Provenance
+    selection: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         context = dict(self.source.context)
         if {"gate-status", "saved-sample"} & context.keys():
             raise ValueError("prepared phase cannot claim completed sample results")
         _validate_phase_source(self.source, self.phase)
-        policy = _phase_policy(self.plan, self.phase, self.source)
+        policy = _phase_policy(self.plan, self.phase, self.source, selection=self.selection)
         if parse_policy(context.get("sampling-policy", "").encode("utf-8")) != policy:
             raise ValueError("prepared sampling policy differs from declaration")
 
@@ -66,10 +68,11 @@ class _CompletedSource:
     phase: str
     source: Provenance
     sample: CompleteSample
+    selection: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         _validate_sample_source(self.source, self.phase)
-        _validate_phase_sample(self.plan, self.phase, self.sample, self.source)
+        _validate_phase_sample(self.plan, self.phase, self.sample, self.source, selection=self.selection)
         if parse_policy(dict(self.source.context).get("sampling-policy", "").encode("utf-8")) != self.sample.policy:
             raise ValueError("unit retained sampling policy differs from its complete sample")
 
@@ -83,6 +86,8 @@ def validate_unit(
     suite: AcquisitionSuite,
     decisions: dict[str, Any],
     prepared: dict[str, Provenance] | None = None,
+    *,
+    baseline_selection: tuple[str, ...] | None = None,
 ) -> tuple[tuple[str, CompleteSample, Provenance], ...]:
     """Validate a whole paired unit; unavailable sides have no sample object."""
     unit = _object(value, "acquisition unit", {"name", "contract", "availability", "session", "started_ns", "finished_ns", "observations"})
@@ -103,7 +108,7 @@ def validate_unit(
         sample = _parse_complete_sample(observation["sample"])
         source = _source(observation["source"])
         context = dict(source.context)
-        completed = _CompletedSource(suite.measurement, phase, source, sample)
+        completed = _CompletedSource(suite.measurement, phase, source, sample, baseline_selection if phase == "baseline" else None)
         if context.get("release") != decisions[phase]["release"] or context.get("source-export") is None:
             raise ValueError("unit source differs from independently resolved availability")
         record = parse_source_record(context["source-export"], source.revision)
@@ -112,7 +117,7 @@ def validate_unit(
         if prepared is not None and (phase not in prepared or not completed.matches_preparation(prepared[phase])):
             raise ValueError(f"{suite.name}/{phase} checkpoint observations differ from current independently prepared inputs")
         parsed.append((phase, sample, source))
-    if len(parsed) == 2 and suite.measurement.harness_mode == "common":
+    if len(parsed) == 2 and suite.measurement.harness_mode == "common" and decisions["baseline"].get("history-policy") != "compatible":
         compatible = compare_provenance(parsed[0][2], parsed[1][2], fields=suite.measurement.measurement.compatible)
         if not compatible.compatible:
             raise ValueError(f"common suite provenance differs: {compatible.differences}")
@@ -148,7 +153,7 @@ class SeriesView:
 
 
 class SuiteRunMode(StrEnum):
-    """The acquisition mode recorded by a retained suite-run schema."""
+    """The phase layout of a retained run. Series history records why a baseline phase is absent."""
 
     PAIRED = SUITE_RUN_SCHEMA
     FIRST_RELEASE = FIRST_RELEASE_RUN_SCHEMA
@@ -171,7 +176,9 @@ type _Observations = tuple[tuple[str, str, CompleteSample, Provenance], ...]
 type _Sources = tuple[tuple[str, Provenance], ...]
 
 
-def _unit_inputs(plan: SuiteMeasurementPlan, unit: dict[str, Any], phases: tuple[str, ...], envelope: _Sources | None) -> dict[str, tuple[str, str]]:
+def _unit_inputs(
+    plan: SuiteMeasurementPlan, unit: dict[str, Any], phases: tuple[str, ...], envelope: _Sources | None
+) -> tuple[dict[str, tuple[str, str]], SeriesHistory | None]:
     """Bind every suite to the same release labels and source receipts, including absent sides."""
     sources = dict(envelope or ())
     first = "baseline" not in phases
@@ -209,21 +216,21 @@ def _unit_inputs(plan: SuiteMeasurementPlan, unit: dict[str, Any], phases: tuple
             raise ValueError("baseline requires a revision source")
     elif selection.current != releases["current"] or current.mode != "working-tree":
         raise ValueError("first-release evidence requires a canonical release and working-tree source")
+    history = None
     if plan.benchmark_series is not None and envelope is not None:
-        from research_repo_tools.benchmark_series import SeriesHistory
-
         selections = {dict(source.context).get("benchmark-series-selection") for source in sources.values()}
         if len(selections) != 1 or (recorded := selections.pop()) is None:
             raise ValueError("every phase must record the same benchmark series selection")
         history = SeriesHistory.parse(_load_json(recorded.encode(), "series selection"))
         history.selection(plan, releases["current"])
-        predecessor = None if first else (releases["baseline"], sources["baseline"].revision)
-        if history.predecessor != predecessor:
+        if history.current_only != first or (not first and history.predecessor != (releases["baseline"], sources["baseline"].revision)):
             raise ValueError("retained series predecessor differs")
-    return {phase: (releases[phase], receipts[phase]) for phase in phases}
+    elif plan.history_policy != "paired":
+        raise ValueError("optional history requires the frozen release selection")
+    return {phase: (releases[phase], receipts[phase]) for phase in phases}, history
 
 
-def _parse_units(plan: SuiteMeasurementPlan, units: _Units, mode: SuiteRunMode, sources: _Sources | None) -> _Observations:
+def _parse_units(plan: SuiteMeasurementPlan, units: _Units, mode: SuiteRunMode, sources: _Sources | None) -> tuple[_Observations, SeriesHistory | None]:
     """Validate each unit once and retain observations in suite and phase order."""
     if plan.schedule is not None:
         raise ValueError("scheduled declarations require complete-run v5 receipts")
@@ -232,12 +239,19 @@ def _parse_units(plan: SuiteMeasurementPlan, units: _Units, mode: SuiteRunMode, 
     if [item.get("name") for item in units] != [item.name for item in plan.suites]:
         raise ValueError("suite unit inventory/order differs from declaration")
     phases = mode._phases
-    inputs = _unit_inputs(plan, units[0], phases, sources)
+    inputs, history = _unit_inputs(plan, units[0], phases, sources)
+    expected: dict[tuple[str, str], tuple[str, ...]] = {}
     observations = []
     owners: set[tuple[str, str]] = set()
     for suite, unit in zip(plan.suites, units, strict=True):
-        decisions = {phase: suite.decision(*inputs[phase]) for phase in phases}
-        for phase, sample, source in validate_unit(unit, suite, decisions):
+        decisions = {phase: plan.decision(suite, phase, *inputs[phase], history) for phase in phases}
+        if plan.benchmark_series is not None:
+            for phase in phases:
+                if phase == "baseline" and plan.history_policy == "compatible" and decisions[phase]["state"] == "unavailable":
+                    continue
+                expected[suite.name, phase] = plan.required(suite.name, phase, history)
+        selection = plan.baseline_selection(suite.name, history) if (suite.name, "baseline") in expected else None
+        for phase, sample, source in validate_unit(unit, suite, decisions, baseline_selection=selection):
             for full_id in sample.policy.expected:
                 owner = (phase, full_id)
                 if owner in owners:
@@ -246,12 +260,9 @@ def _parse_units(plan: SuiteMeasurementPlan, units: _Units, mode: SuiteRunMode, 
             observations.append((suite.name, phase, sample, source))
     if mode is not SuiteRunMode.PAIRED and not observations:
         raise ValueError("first-release evidence requires at least one complete suite observation")
-    if plan.benchmark_series is not None:
-        expected = dict(plan.benchmark_series.workloads)
-        for phase in phases:
-            if {name: sample.policy.expected for name, side, sample, _ in observations if side == phase} != expected:
-                raise ValueError("retained series workload inventory differs")
-    return tuple(observations)
+    if plan.benchmark_series is not None and {(name, side): sample.policy.expected for name, side, sample, _ in observations} != expected:
+        raise ValueError("retained series workload inventory differs")
+    return tuple(observations), history
 
 
 @dataclass(frozen=True, slots=True, init=False)
@@ -263,6 +274,7 @@ class SuiteRun:
     _documents: tuple[bytes, ...] = field(repr=False)
     _sources: _Sources | None = field(repr=False, compare=False)
     _observations: _Observations = field(init=False, repr=False)
+    history: SeriesHistory | None = field(init=False, repr=False)
 
     def __init__(
         self,
@@ -281,7 +293,8 @@ class SuiteRun:
         else:
             units = tuple(_object(unit, "unit") for unit in units)
         sources = None if _sources is None else tuple((phase, source) for phase, source in _sources)
-        parsed = _parse_units(plan, units, mode, sources)
+        parsed, history = _parse_units(plan, units, mode, sources)
+        object.__setattr__(self, "history", history)
         object.__setattr__(self, "_sources", sources)
         object.__setattr__(self, "plan", plan)
         object.__setattr__(self, "mode", mode)
@@ -308,7 +321,12 @@ class SuiteRun:
     @property
     def series_baseline(self) -> bool:
         """Return whether this run established the initial baseline for a declared benchmark series."""
-        return self.mode is SuiteRunMode.SERIES_BASELINE
+        return self.mode is SuiteRunMode.SERIES_BASELINE and not self.comparison_skipped
+
+    @property
+    def comparison_skipped(self) -> bool:
+        """Whether a published predecessor existed and the policy omitted its measurement."""
+        return self.current_only and self.history is not None and self.history.predecessor is not None
 
     @property
     def current_only(self) -> bool:
@@ -411,6 +429,8 @@ def comparison_for_run(run: SuiteRun, numerator: tuple[str, str], denominator: t
     """
     a, left, first = run.observation(*numerator)
     b, right, second = run.observation(*denominator)
+    if run.comparison_skipped:
+        return ("historical comparison was not requested",)
     if run.series_baseline:
         return ("initial benchmark series baselines contain absolute timings only",)
     reasons = []
@@ -421,6 +441,11 @@ def comparison_for_run(run: SuiteRun, numerator: tuple[str, str], denominator: t
         reasons.append("workload IDs differ within the semantic contract")
     if numerator[0] != denominator[0]:
         compilation = dict(suite.compilation)
+        if run.plan.history_policy == "compatible":
+            if first.harness_sha256 is None or first.harness_sha256 != second.harness_sha256:
+                reasons.append("measurement harness differs or is unknown")
+            if dict(first.context).get("gate-command") != dict(second.context).get("gate-command"):
+                reasons.append("correctness protocols differ")
         if compilation.get(numerator[0]) != compilation.get(denominator[0]):
             reasons.append("compilation commands differ; flag equivalence is not established")
     # Defaults do not demand whole-inventory equality. Explicit consumer
@@ -450,6 +475,10 @@ def _require_release_comparison(suite: _ParsedSuite) -> None:
     pair = ReleasePair(dict(sources["current"].context)["release"], dict(sources["baseline"].context)["release"])
     if pair.current == pair.baseline:
         raise ValueError("same-release acquisitions cannot be promoted as release comparisons")
+    if run.plan.history_policy == "compatible":
+        # The complete current inventory is required independently. Eligibility
+        # gates individual ratios, including when none can be published.
+        return
     phases = dict(run.phases)
     shared = set(phases["baseline"].policy.expected) & set(phases["current"].policy.expected)
     eligible = False
@@ -466,6 +495,28 @@ def _require_release_comparison(suite: _ParsedSuite) -> None:
         raise ValueError("release comparison has no eligible shared workloads; retain as absolute evidence")
 
 
+def history_notes(run: SuiteRun) -> list[str]:
+    """Describe omitted comparisons even when no ratio column was requested."""
+    history = run.history
+    if history is None or history.previous is None or run.plan.benchmark_series is None:
+        return []
+    old = {key for _, group in history.previous.series.workloads for key in group}
+    current = {key for _, group in run.plan.benchmark_series.workloads for key in group}
+    notes = [f"- {_markdown_text(key)}: retired workload." for key in sorted(old - current)]
+    for unit, suite in zip(run.units, run.plan.suites, strict=True):
+        decision = unit["availability"]["baseline"]
+        for key in dict(run.plan.benchmark_series.workloads)[suite.name]:
+            if decision["state"] != "available":
+                reasons = (decision["reason"],)
+            elif key not in dict(history.previous.series.workloads)[suite.name]:
+                reasons = ("new workload",)
+            else:
+                reasons = comparison_for_run(run, ("baseline", key), ("current", key))
+            if reasons:
+                notes.append(f"- {_markdown_text(key)}: {_markdown_text('; '.join(reasons))}.")
+    return ["", "Historical comparisons omitted", "", *notes] if notes else []
+
+
 def _suite_body(parsed: _ParsedSuite) -> list[str]:
     """Render the same validated measurements for a standalone report or one scheduled trial."""
     run = parsed.run
@@ -476,6 +527,12 @@ def _suite_body(parsed: _ParsedSuite) -> list[str]:
             "The measured source is a working-tree snapshot. The listed revision is its base commit, "
             "and the measured source SHA-256 identifies the snapshot."
         )
+    elif run.comparison_skipped:
+        assert run.plan.benchmark_series is not None
+        introduction = (
+            f"Benchmark series `{run.plan.benchmark_series.name}`. Historical comparison was not requested. "
+            "Current timings include uncertainty intervals. The revision identifies the base commit of the measured working-tree snapshot."
+        )
     elif run.series_baseline:
         assert run.plan.benchmark_series is not None
         introduction = (
@@ -484,7 +541,7 @@ def _suite_body(parsed: _ParsedSuite) -> list[str]:
         )
     else:
         introduction = "Ratios are point estimates within one accepted paired suite. Marginal timing intervals do not establish significance."
-    lines = [introduction]
+    lines = [introduction, *history_notes(run)]
     observations = {(name, phase): (sample, source) for name, phase, sample, source in run.observations}
     for suite, unit in zip(run.plan.suites, parsed.units, strict=True):
         lines.extend(

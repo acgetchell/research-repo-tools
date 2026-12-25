@@ -66,6 +66,44 @@ class TestCargoDocumentation:
         assert snapshot(self.root) == original
         assert not (self.root / "target").exists()
 
+    @pytest.mark.parametrize(
+        ("variable", "value"), [("CARGO_BUILD_PROFILE", "release"), ("CARGO_PROFILE_DEV_TRIM_PATHS", "object"), ("CARGO_PROFILE_DEV_TRIM_PATHS", "all")]
+    )
+    def test_documentation_evidence_tracks_profile_overrides(self, monkeypatch, variable, value):
+        before = check_documentation(self.root, "docs-fixture")
+        monkeypatch.setenv(variable, value)
+        after = check_documentation(self.root, "docs-fixture")
+        assert before.configuration_sha256 != after.configuration_sha256
+
+    @pytest.mark.parametrize("source", ["environment", "include"])
+    def test_documentation_rejects_redirected_lock(self, monkeypatch, source):
+        lock = self.root / "Cargo.lock"
+        other = self.root / "alternate/Cargo.lock"
+        other.parent.mkdir()
+        original = lock.read_bytes()
+        other.write_bytes(original + b"# alternate\n")
+        if source == "environment":
+            monkeypatch.setenv("CARGO_RESOLVER_LOCKFILE_PATH", str(other))
+        else:
+            config = self.root / ".cargo"
+            config.mkdir()
+            (config / "config.toml").write_bytes(b'include = ["resolver.toml"]\n')
+            (config / "resolver.toml").write_bytes(b'[resolver]\nlockfile-path = "alternate/Cargo.lock"\n')
+        with pytest.raises(ValueError, match="lockfile-path"):
+            check_documentation(self.root, "docs-fixture")
+        assert lock.read_bytes() == original and other.read_bytes() == original + b"# alternate\n"
+
+    def test_documentation_evidence_tracks_included_profile(self):
+        config = self.root / ".cargo"
+        config.mkdir()
+        (config / "config.toml").write_bytes(b'include = ["profiles.toml"]\n')
+        profile = config / "profiles.toml"
+        profile.write_bytes(b'build.profile = "dev"\n')
+        before = check_documentation(self.root, "docs-fixture")
+        profile.write_bytes(b'build.profile = "release"\n')
+        after = check_documentation(self.root, "docs-fixture")
+        assert before.configuration_sha256 != after.configuration_sha256
+
     def test_broken_optional_intra_doc_link_fails_the_stable_gate(self, capsys):
         self.library.write_bytes(self.library.read_bytes().replace(b"See [optional_api].", b"See [missing_optional_api]."))
         check_documentation(self.root, "docs-fixture")
@@ -104,3 +142,7 @@ class TestCargoDocumentation:
         with temporary_mapping(os.environ, {"RUSTC_BOOTSTRAP": "1"}):
             with pytest.raises(ValueError, match="requires RUSTC_BOOTSTRAP to be unset"):
                 check_documentation(self.root, "docs-fixture")
+        (self.root / ".cargo").mkdir(exist_ok=True)
+        (self.root / ".cargo/config.toml").write_bytes(b'[env]\nRUSTC_BOOTSTRAP = { value = "1", force = true }\n')
+        with pytest.raises(ValueError, match=r"requires RUSTC_BOOTSTRAP to be unset in .*config\.toml"):
+            check_documentation(self.root, "docs-fixture")

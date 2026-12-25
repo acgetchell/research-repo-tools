@@ -25,7 +25,7 @@ from research_repo_tools.criterion import (
 )
 from research_repo_tools.evidence import Evidence, Provenance, _string, _string_pairs, serialize_evidence
 from research_repo_tools.publication import TableLayout, _render_ratio_svg
-from research_repo_tools.suite_runs import SeriesView, SuiteRun, comparison_for_run
+from research_repo_tools.suite_runs import SeriesView, SuiteRun, comparison_for_run, history_notes
 
 __all__ = [
     "CoordinatePlot",
@@ -345,6 +345,11 @@ def render_run_table(evidence: Evidence, layout: RunLayout, *, style: RunTableSt
             percentage = percentage.rstrip("0").rstrip(".")
         caption += f" Confidence level: {percentage}%."
     lines = [caption, ""]
+    if isinstance(run, SuiteRun):
+        if run.comparison_skipped:
+            lines.extend(["Historical comparison was not requested.", ""])
+        if notes := history_notes(run):
+            lines.extend([*notes, "", "Measured series", ""])
     lines.extend(_provenance_lines(origins))
     headers = [_markdown_text(style.row_heading), *(_markdown_text(item.label) for item in layout.series)]
     meanings = []

@@ -10,8 +10,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from research_repo_tools._cargo_metadata import workspace_packages
-from research_repo_tools._parsed_values import typed_entries
+from research_repo_tools._parsed_values import table, typed_entries
 from research_repo_tools.archives import extract_archive
+from research_repo_tools.cargo_fingerprint import _workspace_lock_layers
 from research_repo_tools.evidence import _load_json, _object, _string
 from research_repo_tools.process import run_command
 from research_repo_tools.release_policy import relative_path
@@ -42,24 +43,16 @@ class DocumentationEvidence:
 def _configuration_digest(root: Path, env: dict[str, str]) -> str:
     # Include both discovered config files and inherited compiler/doc flags in
     # the evidence without disclosing registry credentials or config contents.
-    cargo_home = (root / env["CARGO_HOME"]).resolve() if env.get("CARGO_HOME", "") else Path.home() / ".cargo"
-    directories = [cargo_home, *(parent / ".cargo" for parent in (*reversed(root.parents), root))]
     files = []
-    for directory in directories:
-        for name in ("config", "config.toml"):
-            path = directory / name
-            if not path.is_file():
-                continue
-            payload = path.read_bytes()
-            config = tomllib.loads(payload.decode("utf-8"))
-            if any(key.upper() == "RUSTC_BOOTSTRAP" for key in config.get("env", {})):
-                raise ValueError(f"stable Cargo documentation requires RUSTC_BOOTSTRAP to be unset in {path}")
-            files.append(hashlib.sha256(payload).hexdigest())
+    for path, payload, config in _workspace_lock_layers(root, env):
+        if any(key.upper() == "RUSTC_BOOTSTRAP" for key in table(config.get("env", {}), "env")):
+            raise ValueError(f"stable Cargo documentation requires RUSTC_BOOTSTRAP to be unset in {path}")
+        files.append(hashlib.sha256(payload).hexdigest())
     flags = {
         key: value
         for key, value in env.items()
-        if key.upper() in {"RUSTFLAGS", "RUSTDOCFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_ENCODED_RUSTDOCFLAGS"}
-        or key.upper().startswith(("CARGO_BUILD_RUST", "CARGO_TARGET_"))
+        if key.upper() in {"RUSTFLAGS", "RUSTDOCFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_ENCODED_RUSTDOCFLAGS", "CARGO_BUILD_PROFILE"}
+        or key.upper().startswith(("CARGO_BUILD_RUST", "CARGO_PROFILE_", "CARGO_TARGET_"))
     }
     return hashlib.sha256(json.dumps([files, flags], sort_keys=True).encode("utf-8")).hexdigest()
 

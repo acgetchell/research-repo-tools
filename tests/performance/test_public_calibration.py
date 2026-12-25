@@ -13,6 +13,7 @@ from tests.doubles import Recorder, expected_call, returns, scripted, substitute
 
 def test_cargo_environment_preserves_msvc_discovery_and_isolates_build_storage(monkeypatch):
     discovery = {"ProgramFiles": "programs", "ProgramFiles(x86)": "programs-x86", "ProgramData": "visual-studio-state", "RUSTUP_TOOLCHAIN": "stable"}
+    discovery["CARGO_NET_GIT_FETCH_WITH_CLI"] = "true"
     for key, value in discovery.items():
         monkeypatch.setenv(key, value)
     monkeypatch.setenv("CARGO_TARGET_DIR", "caller-build")

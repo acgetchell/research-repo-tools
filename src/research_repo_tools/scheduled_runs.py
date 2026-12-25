@@ -12,6 +12,7 @@ import uuid
 from collections.abc import Callable, Iterator
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -145,7 +146,7 @@ class _TrialParser:
             if history["schema"] != LIFECYCLE_SCHEMA:
                 raise ValueError("unknown trial lifecycle schema")
             events = _array(history["events"], "trial lifecycle events")
-            recovery = replay_trial(events, plan, index + 1, complete=True)
+            recovery = replay_trial(events, plan, index + 1, complete=True, history=run.history)
             if (
                 (started, ended, record["session"]) != (recovery.started, recovery.finished, events[0]["session"])
                 or deterministic_json(parsed.units) != deterministic_json(recovery.units)
@@ -220,6 +221,7 @@ def measure_schedule(
     """
     assert plan.schedule is not None
     base = replace(plan, schedule=None, outputs=())
+    replay = partial(replay_trial, history=pair.history if isinstance(pair, SeriesPair) else None)
     if resume and checkpoint is None:
         raise ValueError("resume requires an explicit checkpoint")
     captures = {
@@ -269,7 +271,7 @@ def measure_schedule(
             elif trial_events:
                 if index != len(prefix):
                     raise ValueError("recovery trial events must form a contiguous prefix")
-                replay_trial(trial_events, plan, index + 1)
+                replay(trial_events, plan, index + 1)
         parser = _TrialParser(plan)
         asserted_units = ()
         for index, retained_record in enumerate(prefix):
@@ -299,7 +301,7 @@ def measure_schedule(
                 trial_events = [event for event in events if event["trial"] == index + 1]
                 if trial_events:
                     _event_timestamp(trial_events[0], parser.previous_end)
-                recovery = replay_trial(trial_events, plan, index + 1)
+                recovery = replay(trial_events, plan, index + 1)
                 receipts = list(recovery.receipts)
 
                 def event(item: dict[str, Any]) -> None:
@@ -350,7 +352,7 @@ def measure_schedule(
                         on_prepared=prepared if lifecycle_enabled else None,
                         on_event=event if lifecycle_enabled and recovery.finished is None else None,
                     )
-                    if lifecycle_enabled and replay_trial(trial_events, plan, index + 1).finished is None:
+                    if lifecycle_enabled and replay(trial_events, plan, index + 1).finished is None:
                         event({"kind": "segment-end", "at_ns": time.time_ns()})
                 except BaseException as error:
                     if lifecycle_enabled:
@@ -359,7 +361,7 @@ def measure_schedule(
                             # append beyond it or reinterpret it as missing work.
                             if journal:
                                 trial_events[:] = [item for item in journal.read_events() if item.get("trial") == index + 1]
-                            state = replay_trial(trial_events, plan, index + 1)
+                            state = replay(trial_events, plan, index + 1)
                             if state.opened:
                                 event({"kind": "abandoned", "at_ns": time.time_ns(), "reason": type(error).__name__})
                         except BaseException as retention_error:
@@ -367,7 +369,7 @@ def measure_schedule(
                     raise
                 finish = time.time_ns()
                 if lifecycle_enabled:
-                    recovery = replay_trial(trial_events, plan, index + 1, complete=True)
+                    recovery = replay(trial_events, plan, index + 1, complete=True)
                     start, finish = recovery.started, recovery.finished
                     receipts = recovery.receipts
                     # Reconstruct from durable pairs, including when assembly

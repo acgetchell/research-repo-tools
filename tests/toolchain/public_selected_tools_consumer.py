@@ -139,6 +139,7 @@ class SelectedTools:
                     assert tomllib.loads(manifest.read_text(encoding="utf-8"))["package"]["name"] == "sample"
                     assert args[args.index("--package") + 1] == "sample"
             if args[0] == "fetch":
+                assert kwargs["env"]["CARGO_NET_GIT_FETCH_WITH_CLI"] == "true"
                 assert "--package" not in args and "CARGO_REGISTRY_TOKEN" not in kwargs["env"]
                 return subprocess.CompletedProcess([], 0, "", "")
             if args[0] == "publish":
@@ -207,7 +208,8 @@ class TestSelectedTools:
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             return cli.main(["--root", str(self.root), "toolchain", action, *options, *args])
 
-    def test_cli_cargo_binary_and_multiple_selections_share_checked_environment(self, subtests):
+    def test_cli_cargo_binary_and_multiple_selections_share_checked_environment(self, subtests, monkeypatch):
+        monkeypatch.delenv("CARGO_NET_GIT_FETCH_WITH_CLI", raising=False)
         for names in (("gitleaks",), ("zizmor",), ("cargo",), ("zizmor", "gitleaks")):
             with subtests.test(names=names):
                 self.tools.calls.clear()
@@ -223,10 +225,12 @@ class TestSelectedTools:
                 assert "UV_PYTHON_INSTALL_DIR" not in exported
                 assert "GITHUB_TOKEN" not in exported
                 assert ("RUSTUP_TOOLCHAIN" in exported) == (names != ("gitleaks",))
+                assert exported.get("CARGO_NET_GIT_FETCH_WITH_CLI") == (None if names == ("gitleaks",) else "true")
                 assert "tectonic" not in exported["PATH"]
                 assert "osv-scanner" not in exported["PATH"]
                 executable_name = "gitleaks" if "gitleaks" in names else "zizmor" if "zizmor" in names else "cargo"
                 assert self.invoke("run", names, "--", executable_name, "version" if executable_name == "gitleaks" else "--version") == 0
+                assert self.tools.calls[-1][2]["env"].get("CARGO_NET_GIT_FETCH_WITH_CLI") == exported.get("CARGO_NET_GIT_FETCH_WITH_CLI")
                 if names == ("gitleaks",):
                     assert not any("rustup" in command for command, _, _ in self.tools.calls)
                 self.tools.calls.clear()
@@ -234,6 +238,14 @@ class TestSelectedTools:
                 assert not any("install" in args for _, args, _ in self.tools.calls)
         assert {path: path.read_bytes() for path in self.before} == self.before
         assert not (self.root / ".venv").exists()
+
+    def test_managed_cargo_respects_explicit_transport_without_changing_parent(self, monkeypatch):
+        runtime = toolchain.Runtime(self.tools.plan, tools=["cargo"])
+        monkeypatch.delenv("CARGO_NET_GIT_FETCH_WITH_CLI", raising=False)
+        assert runtime.setup_environment()["CARGO_NET_GIT_FETCH_WITH_CLI"] == "true"
+        assert "CARGO_NET_GIT_FETCH_WITH_CLI" not in os.environ
+        monkeypatch.setenv("CARGO_NET_GIT_FETCH_WITH_CLI", "false")
+        assert runtime.environment()["CARGO_NET_GIT_FETCH_WITH_CLI"] == "false"
 
     def test_api_binary_and_multiple_selections_freeze_names_and_export_verified_paths(self, subtests):
         for names, expected in ((("gitleaks",), ["gitleaks"]), (("zizmor", "gitleaks"), ["rustup", "rustc", "cargo", "zizmor", "gitleaks"])):
@@ -788,6 +800,7 @@ class TestCargoWorkflowShell:
                 MSYS2_ARG_CONV_EXCL="*",
             )
             env.pop("CARGO_REGISTRY_TOKEN", None)
+            env.pop("CARGO_NET_GIT_FETCH_WITH_CLI", None)
             original = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
             prefix = 'uv() { "$FIXTURE_PYTHON" -I -X utf8 "$FIXTURE_SCRIPT" --cargo-workflow-fixture "$@"; }\n'
             prefix += 'gh() { cat "$FIXTURE_RESPONSE/${2##*/}.json"; }\n'

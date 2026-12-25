@@ -10,6 +10,7 @@ from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 
 from research_repo_tools._parsed_values import positive_integer
+from research_repo_tools.cargo_fingerprint import cargo_fingerprint
 from research_repo_tools.evidence import _load_json, _object, _string, deterministic_json, fingerprint_files, sha256
 from research_repo_tools.files import _validate_distinct_paths, replace_many
 from research_repo_tools.measurement import _strings, resolve_revision
@@ -130,6 +131,11 @@ def _correctness_observer(root: Path, configuration: str, declaration: bytes, po
             "environment": sha256(deterministic_json({key: os.environ.get(key) for key in variables})),
             "tools": [[p, v.stdout, v.stderr] for p, v in zip(probes, versions, strict=True)],
         }
+        # Cargo can select a different test profile outside the declared source
+        # tree. Bind reuse and offline promotion to the same build inputs.
+        manifest = root / "Cargo.toml"
+        if "Cargo.toml" in files or any(name.casefold() == "cargo.toml" and manifest.is_file() and manifest.samefile(root / name) for name in files):
+            observed["cargo_build"] = cargo_fingerprint(root)
         if _path(root, configuration).read_bytes() != declaration:
             raise ValueError("correctness declaration changed during validation")
         if _inventory(root, inputs) != files:

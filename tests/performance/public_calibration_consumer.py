@@ -490,6 +490,35 @@ class TestCalibration:
         assert study.argv(pair, "baseline")[0] == "built/base"
         assert study.argv(pair, "comparison")[0] == "built/slow"
 
+    @pytest.mark.parametrize("source", ["configuration", "baseline", "slowdown"])
+    def test_cargo_calibration_rejects_redirected_locks_before_native_work(self, monkeypatch, source):
+        from research_repo_tools import calibration, calibration_cargo
+
+        (self.root / "Cargo.toml").write_bytes(b'[package]\nname="fixture"\nversion="0.1.0"\n')
+        (self.root / "Cargo.lock").write_bytes(b"version = 4\n")
+        self.plan["cargo"] = {"targets": {"case": {"package": "fixture", "bench": "control"}}, "baseline": {}, "slowdown": {}}
+        self.plan["cases"] = [{"id": "solver/a", "family": "solver", "target": "case"}]
+        monkeypatch.setenv("CARGO_HOME", str(self.root / "cargo home"))
+        if source == "configuration":
+            config = self.root / ".cargo"
+            config.mkdir()
+            (config / "config.toml").write_bytes(b'include = ["redirect.toml"]\n')
+            (config / "redirect.toml").write_bytes(b'[resolver]\nlockfile-path = "elsewhere/Cargo.lock"\n')
+        else:
+            name = "CARGO_RESOLVER_LOCKFILE_PATH" if source == "baseline" else "cargo_resolver_lockfile_path"
+            self.plan["cargo"][source]["env"] = {name: "elsewhere/Cargo.lock"}
+        (self.root / "study.toml").write_bytes(tomli_w.dumps(self.plan).encode())
+
+        def unexpected(*args, **kwargs):
+            pytest.fail("native command attempted with an untracked lockfile")
+
+        monkeypatch.setattr(calibration_cargo, "resolve_executable", lambda *args, **kwargs: Path(sys.executable))
+        monkeypatch.setattr(calibration_cargo, "capture", unexpected)
+        with pytest.raises(ValueError, match=r"workspace Cargo\.lock"):
+            calibration.calibrate(self.root, "study.toml", "sessions", session=None, resume=False, series=True)
+        assert not (self.root / "sessions").exists()
+        assert not list(self.root.glob("sessions.cargo-*"))
+
     def test_cargo_build_that_changes_an_input_discards_its_artifacts(self):
         (self.root / "Cargo.toml").write_bytes(b'[package]\nname="fixture"\nversion="0.1.0"\nedition="2024"\n')
         (self.root / "Cargo.lock").write_bytes(b'version = 4\n[[package]]\nname = "fixture"\nversion = "0.1.0"\n')
@@ -518,7 +547,7 @@ class TestCalibration:
         self.plan.update(
             {
                 "cargo": {
-                    "profile": "dev",
+                    # The default bench profile inherits trim-paths from release.
                     "targets": {
                         "product": {"bench": "control", "package": "calibration-fixture"},
                         "square": {"bench": "square", "package": "calibration-fixture", "features": ["square"]},

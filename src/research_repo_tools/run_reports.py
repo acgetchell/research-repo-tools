@@ -4,7 +4,7 @@ import re
 from pathlib import Path
 from typing import Literal
 
-from research_repo_tools.complete_runs import _render_run_v1, _render_run_v2, _render_wrapped_report, render_run, run_identity, validate_run_evidence
+from research_repo_tools.complete_runs import _render_run_v1, _render_run_v2, _render_wrapped_report, _run_digest, render_run, validate_run_evidence
 from research_repo_tools.evidence import Evidence, _load_json, _object, _string, deterministic_json, parse_evidence, serialize_evidence
 from research_repo_tools.files import _read_if_present, _validate_distinct_paths
 from research_repo_tools.markdown import _GeneratedLinks
@@ -28,20 +28,21 @@ def _report_renderer(value: object) -> _ReportRenderer:
 
 
 def _entry(evidence: Evidence) -> dict[str, str]:
-    from research_repo_tools.complete_runs import RUN_SCHEMA_V7
-    from research_repo_tools.suite_runs import parse_suite_run
+    from research_repo_tools.suite_runs import SuiteRun
 
+    run = validate_run_evidence(evidence)
     labels = {}
-    if evidence.payload_schema == RUN_SCHEMA_V7:
-        series = parse_suite_run(evidence).plan.benchmark_series
-        assert series is not None
-        labels["benchmark_series"] = series.name
-    return {"id": run_identity(evidence), **labels, **{name: dict(source.context)["release"] for name, source in evidence.sources}}
+    if isinstance(run, SuiteRun) and run.current_only and (series := run.plan.benchmark_series) is not None:
+        labels["current_series" if run.comparison_skipped else "benchmark_series"] = series.name
+    return {"id": _run_digest(*serialize_evidence(evidence)), **labels, **{name: dict(source.context)["release"] for name, source in evidence.sources}}
 
 
 def _parse_entry(value: object) -> dict[str, str]:
     raw = _object(value, "run entry")
-    _object(raw, "run entry", {"id", "current"} | ({"baseline"} if "baseline" in raw else {"benchmark_series"} if "benchmark_series" in raw else set()))
+    labels = raw.keys() & {"baseline", "benchmark_series", "current_series"}
+    if len(labels) > 1:
+        raise ValueError("conflicting release labels in run entry")
+    _object(raw, "run entry", {"id", "current"} | labels)
     entry = {name: _string(value, name) for name, value in raw.items()}
     if re.fullmatch(r"[0-9a-f]{64}", entry["id"]) is None:
         raise ValueError("invalid run identity")
@@ -191,7 +192,7 @@ def _plan_run_report(root: Path, configuration: str, config: _ReportConfiguratio
         if name not in inputs:
             inputs[name] = _path(root, name).read_bytes()
     evidence = parse_evidence(inputs[payload], inputs[manifest])
-    validate_run_evidence(evidence)
+    entry = _entry(evidence)
     if "measurement" in raw:
         from research_repo_tools.common_measurement import validate_run_policy
         from research_repo_tools.measurement import _parse_measurement
@@ -200,7 +201,6 @@ def _plan_run_report(root: Path, configuration: str, config: _ReportConfiguratio
         _validate_distinct_paths(tuple(_path(root, name) for name in (policy_name, configuration, payload, manifest, *mutable)))
         inputs[policy_name] = _path(root, policy_name).read_bytes()
         validate_run_policy(evidence, _parse_measurement(inputs[policy_name]), release=raw.get("release") is True)
-    entry = _entry(evidence)
     targets = _targets(archive, entry["id"])
     # Reserve the whole history directory, including case/Unicode aliases on
     # every host. A current report inside it would corrupt the next index read.
@@ -229,6 +229,8 @@ def _plan_run_report(root: Path, configuration: str, config: _ReportConfiguratio
                     if "baseline" in item
                     else f"{item['current']} ({item['benchmark_series']} baseline)"
                     if "benchmark_series" in item
+                    else f"{item['current']} ({item['current_series']} current only)"
+                    if "current_series" in item
                     else f"{item['current']} (first release)"
                 )
                 + f" — {key}",

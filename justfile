@@ -41,7 +41,7 @@ changelog-release tag date="":
 
 # Install the pinned external generator through Cargo.
 changelog-setup:
-    cargo install git-cliff --version {{ git_cliff_version }} --locked
+    cargo install git-cliff --version {{ git_cliff_version }} --locked --profile release
 
 # Exercise generator contracts with the exact declared external version.
 changelog-test: changelog-tools-check
@@ -75,9 +75,9 @@ ci: check build publish-check ci-tests
 [private]
 ci-tests: coverage check-dist
 
-# Preview obsolete tool installs and retained coverage; pass --apply to remove them.
+# Remove obsolete tools, old coverage and stale reviews and prune the shared uv cache. Preview with --dry-run.
 clean *args:
-    uv run --locked --no-sync --no-python-downloads research-repo-tools clean "$@"
+    uv run --no-cache --locked --no-sync --no-python-downloads research-repo-tools clean "$@"
 
 # Preview retained coverage shards/runs, preserving current reports; pass --apply.
 clean-coverage *args:

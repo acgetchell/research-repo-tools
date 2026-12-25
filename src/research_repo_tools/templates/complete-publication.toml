@@ -1,5 +1,5 @@
 # Edit named views, semantic IDs, coordinates and independent provenance pins.
-# Scientific eligibility stays consumer-owned. For an inaugural benchmark series,
+# Scientific eligibility stays consumer-owned. For a current-only series run,
 # select only current series, keep provenance.current and version/tag references,
 # and omit the baseline table, previous-tag reference, comparisons and ratio SVG.
 # Set measurement = "tooling/measurement-full.toml" to enforce that policy,

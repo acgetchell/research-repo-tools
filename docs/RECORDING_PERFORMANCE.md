@@ -40,6 +40,10 @@ just test-slow
 
 The correctness checks can reuse a successful receipt from
 `target/rrt-release-tests/` for the same revision, configuration, input bytes, host architecture, environment and tool probes.
+When the inputs include the root `Cargo.toml`, receipts and offline promotion
+also verify the [Cargo build fingerprint](#fingerprint-a-cargo-benchmark-build).
+Changing the default build profile invalidates earlier results even when the
+manifest and lockfile stay unchanged. Regenerate receipts that lack the fingerprint.
 Only restore receipts from a trusted CI run for that candidate. Correctness inputs must cover local edits and generated test inputs.
 An experiment belongs in the measurement declaration. A short public-interface smoke test can stay in the ordinary suite.
 
@@ -55,7 +59,7 @@ Set the repository, measurement, report and publication paths, set `correctness 
 and ignore the declared scratch directory in Git. If published releases predate this workload, follow
 [starting a benchmark series](REUSING_BENCHMARKS.md#starting-a-benchmark-series-after-earlier-releases) to record its current-only baseline.
 
-The bare release recipe captures a candidate handoff. Configure a scheduled suite or a declared benchmark series baseline,
+The bare release recipe captures a candidate handoff. Configure a scheduled suite or a [current-only series run](REUSING_BENCHMARKS.md#choosing-a-history-policy-for-a-successor),
 a schema-2 complete-run report, and `repository` and `acquisition-owner = "local"` in each suite's context.
 
 ```sh
@@ -474,6 +478,31 @@ environment. The v1 record hashes manifest profiles and features, ordered compil
 settings, environment overrides, and the contents of selected compilers, wrappers,
 linkers, runners and custom JSON targets. Runner arguments and compiler flags
 contribute through digests. The probe reads configuration without launching Cargo or rustc.
+
+The probe tracks `build.profile`, `CARGO_BUILD_PROFILE`, profile tables and
+`CARGO_PROFILE_*` overrides, including path trimming. When `resolver.lockfile-path`
+or `CARGO_RESOLVER_LOCKFILE_PATH` redirects dependency resolution, the probe
+also hashes the selected lockfile path and contents. It records a missing file
+as absent and fails if the selected path is unreadable or points to a directory.
+Keep the workspace lock in the declared inputs. The probe excludes the tool installation defaults
+`install.profile` and `CARGO_INSTALL_PROFILE`. Keep explicit `--profile` flags
+in the declared commands.
+
+For reproducible test and benchmark paths, use Rust 1.101.0 or newer and set
+`trim-paths` in the workspace `Cargo.toml`. Cargo's default `bench` profile inherits from `release`, while
+`test` inherits from `dev`.
+
+```toml
+[profile.release]
+trim-paths = "all"
+
+[profile.test]
+trim-paths = "all"
+```
+
+Use explicit paths for runtime fixtures. Compiler diagnostic spans and
+`file!()` can contain remapped paths. Keep `*.trim-paths.json` files private
+and verify profiler source lookup before collecting a new baseline.
 
 The fingerprint includes potential inputs across targets. An unused fallback flag
 or the first matching JSON file on `RUST_TARGET_PATH` can change it even when the

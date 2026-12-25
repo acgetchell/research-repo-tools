@@ -12,7 +12,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from research_repo_tools.benchmark_series import BenchmarkSeries, SeriesBaseline, SeriesPair
+from research_repo_tools.benchmark_series import BenchmarkSeries, SeriesBaseline, SeriesHistory, SeriesPair
 from research_repo_tools.common_measurement import CompleteMeasurementPlan, DiscoveryPolicy, _plan_document, _prepare_phases, parse_plan
 from research_repo_tools.complete_runs import CompletePolicy, CompleteSample, _integer, _sample_document, serialize_policy
 from research_repo_tools.evidence import Evidence, Provenance, _object, _string, deterministic_json, sha256
@@ -93,6 +93,7 @@ class SuiteMeasurementPlan:
     outputs: tuple[str, ...] = ()
     preparation_storage_bytes: int = 0
     benchmark_series: BenchmarkSeries | None = None
+    history_policy: str = "paired"
 
     def __post_init__(self) -> None:
         if type(self.preparation_storage_bytes) is not int or self.preparation_storage_bytes < 0:
@@ -115,6 +116,12 @@ class SuiteMeasurementPlan:
         _names(None, outputs)
         if self.benchmark_series is not None and set(dict(self.benchmark_series.workloads)) != {suite.name for suite in suites}:
             raise ValueError("series workload inventory must cover every declared suite")
+        if self.history_policy not in ("paired", "current-only", "compatible"):
+            raise ValueError("unknown history-policy")
+        if self.history_policy != "paired" and self.benchmark_series is None:
+            raise ValueError("history-policy requires a declared benchmark series")
+        if self.history_policy == "current-only" and self.schedule is not None:
+            raise ValueError("current-only measurements require an unscheduled schema-5 plan")
         if outputs and self.schedule is None and self.benchmark_series is None:
             raise ValueError("candidate output declarations require a schema-6 schedule")
         if self.schedule is not None and not isinstance(self.schedule, TrialSchedule):
@@ -175,6 +182,40 @@ class SuiteMeasurementPlan:
         """Return the sorted union of harness patterns across suites."""
         return self.measurement.harness
 
+    def decision(self, suite: AcquisitionSuite, phase: str, release: str, source: str, history: SeriesHistory | None) -> dict[str, object]:
+        """Derive acquisition and replay eligibility from the same frozen history."""
+        decision = suite.decision(release, source)
+        if phase == "baseline" and history is not None and self.benchmark_series is not None:
+            if history.policy == "compatible":
+                decision["history-policy"] = history.policy
+            reason = history.omission(suite.name, suite.contract, self.benchmark_series)
+            if reason is not None:
+                decision.update(state="unavailable", reason=reason)
+        return decision
+
+    def required(self, suite: str, phase: str, history: SeriesHistory | None) -> tuple[str, ...]:
+        """Retain the entire current inventory and only previously declared matching historical IDs."""
+        assert self.benchmark_series is not None
+        current = dict(self.benchmark_series.workloads)[suite]
+        if phase == "baseline" and history is not None and history.previous is not None:
+            prior = set(dict(history.previous.series.workloads).get(suite, ()))
+            return tuple(case for case in current if case in prior)
+        return current
+
+    def baseline_selection(self, suite: str, history: SeriesHistory | None) -> tuple[str, ...] | None:
+        """Require compatible baselines to measure exactly the shared workloads."""
+        if self.history_policy != "compatible":
+            return None
+        if history is None or history.previous is None:
+            raise ValueError("compatible baseline discovery requires the predecessor inventory")
+        selection = self.required(suite, "baseline", history)
+        if not selection:
+            raise ValueError("baseline discovery requires a shared workload")
+        policy = next(item.measurement.baseline.policy for item in self.suites if item.name == suite)
+        if isinstance(policy, CompletePolicy) and policy.expected != selection:
+            raise ValueError(f"fixed baseline inventory for {suite} must match the shared workloads")
+        return selection
+
     def validate_release(self, release: str) -> None:
         """Require each available suite's floor without inspecting or acquiring sources."""
         for suite in self.suites:
@@ -185,6 +226,7 @@ class SuiteMeasurementPlan:
         """Represent the complete acquisition policy as a schema-versioned JSON-compatible document."""
         return {
             "schema": self.schema,
+            **({"history-policy": self.history_policy} if self.history_policy != "paired" else {}),
             **({"schedule": self.schedule.document(), "outputs": list(self.outputs)} if self.schedule else {}),
             **({"benchmark-series": self.benchmark_series.document()} if self.benchmark_series is not None else {}),
             **({"outputs": list(self.outputs)} if self.outputs and self.schedule is None else {}),
@@ -206,7 +248,9 @@ class SuiteMeasurementPlan:
 
 def parse_suite_plan(document: dict[str, Any]) -> SuiteMeasurementPlan:
     """Validate the suite declarations and schema-specific schedule and output options."""
-    raw = _table(document, "suite measurement", {"schema", "suites"}, {"schedule", "outputs", "preparation-storage-bytes", "benchmark-series"})
+    raw = _table(
+        document, "suite measurement", {"schema", "suites"}, {"schedule", "outputs", "preparation-storage-bytes", "benchmark-series", "history-policy"}
+    )
     if type(raw["schema"]) is not int or raw["schema"] not in {5, 6} or not isinstance(raw["suites"], list):
         raise ValueError("suite measurement requires schema 5 or 6 and a suite array")
     if (raw["schema"] == 6) != ("schedule" in raw) or (raw["schema"] == 5 and "outputs" in raw and "benchmark-series" not in raw):
@@ -233,6 +277,7 @@ def parse_suite_plan(document: dict[str, Any]) -> SuiteMeasurementPlan:
         _strings(raw.get("outputs", []), "outputs", nonempty=False),
         _integer(raw.get("preparation-storage-bytes", 0), "preparation-storage-bytes"),
         BenchmarkSeries.parse(raw["benchmark-series"]) if "benchmark-series" in raw else None,
+        _string(raw.get("history-policy", "paired"), "history policy"),
     )
 
 
@@ -323,6 +368,8 @@ def measure_suites(
     """Resolve availability before native commands and resume whole complete units."""
     reporter = ProgressReporter() if progress is None else progress
     try:
+        if isinstance(pair, SeriesPair) and pair.history.selection(plan, pair.current) != pair:
+            raise ValueError("paired measurement differs from the prepared series selection")
         if plan.schedule is not None:
             from research_repo_tools.scheduled_runs import measure_schedule
 
@@ -352,7 +399,7 @@ def _measure_suites(
     on_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> Evidence:
     """Resolve availability before native commands and resume whole complete units."""
-    from research_repo_tools.suite_runs import FIRST_RELEASE_RUN_SCHEMA, SUITE_RUN_SCHEMA, parse_suite_run, validate_unit
+    from research_repo_tools.suite_runs import SuiteRunMode, parse_suite_run, validate_unit
 
     if resume and checkpoint is None:
         raise ValueError("resume requires an explicit checkpoint path")
@@ -381,8 +428,10 @@ def _measure_suites(
                 with export_source(captures["current"], Path(temporary).resolve() / "source") as original:
                     if "v" + read_package_info(original).version != pair.current:
                         raise ValueError("working-tree availability label differs from original package version")
+        history = pair.history if isinstance(pair, (SeriesBaseline, SeriesPair)) else None
         decisions = {
-            suite.name: {phase: suite.decision(getattr(pair, phase), capture.provenance()) for phase, capture in captures.items()} for suite in plan.suites
+            suite.name: {phase: plan.decision(suite, phase, getattr(pair, phase), capture.provenance(), history) for phase, capture in captures.items()}
+            for suite in plan.suites
         }
     envelope = tuple(
         (
@@ -437,8 +486,11 @@ def _measure_suites(
         active_phases = {suite.name: tuple(phase for phase in captures if decisions[suite.name][phase]["state"] == "available") for suite in plan.suites}
         checked = {suite.name: _checked_executables(suite, active_phases[suite.name]) for suite in plan.suites} if plan.preparation_storage_bytes else {}
 
-        if plan.benchmark_series is not None and any(set(active) != set(captures) for active in active_phases.values()):
+        required_phases = {"current"} if plan.history_policy == "compatible" else set(captures)
+        if plan.benchmark_series is not None and any(not required_phases.issubset(active) for active in active_phases.values()):
             raise ValueError("series workload contract requires every declared suite in each selected phase")
+
+        selections = {name: plan.baseline_selection(name, history) for name, phases in active_phases.items() if "baseline" in phases}
 
         def prepare(
             suite: AcquisitionSuite,
@@ -465,6 +517,7 @@ def _measure_suites(
                 active=active,
                 progress=reporter,
                 compilation=dict(suite.compilation),
+                baseline_selection=selections.get(suite.name),
                 checked_executables=checked.get(suite.name),
                 on_sample=accepted_sample,
                 phase_order=phase_order,
@@ -496,8 +549,7 @@ def _measure_suites(
             with ExitStack() as resources:
                 policies, declared, acquire = prepare(suite, resources)
                 if plan.benchmark_series is not None:
-                    required = dict(plan.benchmark_series.workloads)[suite.name]
-                    if any(tuple(sorted(policy.expected)) != required for policy in policies.values()):
+                    if any(tuple(sorted(policy.expected)) != plan.required(suite.name, phase, history) for phase, policy in policies.items()):
                         raise ValueError(f"series workload inventory differs for {suite.name}")
                 if suite.name not in retained and checked.get(suite.name, "") and remaining_storage:
                     used = 0
@@ -527,16 +579,20 @@ def _measure_suites(
                 elif nominal is not None:
                     nominal += len(policy.expected) * suite.nominal_seconds_per_case
         reporter.budget(counts, nominal, inventory=inventory)
+
+        def check_unit(suite: AcquisitionSuite, unit: dict[str, Any]) -> None:
+            validate_unit(unit, suite, decisions[suite.name], prepared.get(suite.name, ({}, {}))[1], baseline_selection=selections.get(suite.name))
+
         if asserted_units:
             if [unit.get("name") for unit in asserted_units] != [suite.name for suite in plan.suites]:
                 raise ValueError("asserted unit inventory differs")
             for suite, unit in zip(plan.suites, asserted_units, strict=True):
-                validate_unit(unit, suite, decisions[suite.name], prepared.get(suite.name, ({}, {}))[1])
+                check_unit(suite, unit)
         # Validate every retained unit before accepting or measuring any work.
         for suite in plan.suites:
             if suite.name in retained:
                 with reporter.stage("checkpoint", suite=suite.name):
-                    validate_unit(retained[suite.name], suite, decisions[suite.name], prepared.get(suite.name, ({}, {}))[1])
+                    check_unit(suite, retained[suite.name])
         if on_prepared is not None:
             on_prepared({suite.name: prepared.get(suite.name, ({}, {}))[1] for suite in plan.suites})
         units = []
@@ -575,7 +631,7 @@ def _measure_suites(
                         phase: {"sample": _sample_document(sample), "source": _source_record(dict(sources)[phase])} for phase, sample in measurements
                     },
                 }
-                validate_unit(unit, suite, decisions[suite.name], prepared.get(suite.name, ({}, {}))[1])
+                check_unit(suite, unit)
                 unchanged()
                 if on_event is not None:
                     on_event({"kind": "suite-complete", "unit": unit})
@@ -591,9 +647,8 @@ def _measure_suites(
                     reporter.state, reporter.phase = "checkpoint", phase
                     reporter.accept(_work_class(suite, declared[phase], policy), len(policy.expected), elapsed * len(policy.expected) / count, retained=reused)
         unchanged()
-        from research_repo_tools.complete_runs import RUN_SCHEMA_V7
-
-        schema = RUN_SCHEMA_V7 if isinstance(pair, SeriesBaseline) else FIRST_RELEASE_RUN_SCHEMA if first else SUITE_RUN_SCHEMA
+        mode = SuiteRunMode.SERIES_BASELINE if isinstance(pair, SeriesBaseline) else SuiteRunMode.FIRST_RELEASE if first else SuiteRunMode.PAIRED
+        schema = mode.value
         result = Evidence(
             deterministic_json({"schema": schema, "declaration": plan.document(), "units": units, "reused": sorted(retained)}),
             schema,

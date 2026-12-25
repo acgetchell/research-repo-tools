@@ -197,7 +197,7 @@ class Runtime:
             names.append("UV_PYTHON_INSTALL_DIR")
         names.append("PATH")
         if self.plan.rust:
-            names.extend(["CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "RUSTUP_AUTO_INSTALL", "RUSTUP_NO_UPDATE_CHECK"])
+            names.extend(["CARGO_HOME", "CARGO_NET_GIT_FETCH_WITH_CLI", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "RUSTUP_AUTO_INSTALL", "RUSTUP_NO_UPDATE_CHECK"])
         export_environment(destination, names, environment=environment)
 
     def setup_environment(self) -> dict[str, str]:
@@ -222,6 +222,7 @@ class Runtime:
         paths.extend(self.binary_path(tool).parent for tool in self.plan.binaries)
         if self.plan.rust:
             paths.append(self.rustup.parent)
+            env.setdefault("CARGO_NET_GIT_FETCH_WITH_CLI", "true")
             env.update(
                 CARGO_HOME=str(self.manager / "cargo"),
                 RUSTUP_HOME=str(self.manager / "toolchains"),
@@ -432,6 +433,8 @@ class Runtime:
                         "cargo",
                         "install",
                         "--locked",
+                        "--profile",
+                        "release",
                         "--version",
                         f"={tool.version}",
                         "--root",

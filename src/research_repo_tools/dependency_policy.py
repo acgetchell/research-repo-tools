@@ -8,10 +8,12 @@ import hashlib
 import os
 import stat
 import tomllib
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 
 from research_repo_tools._parsed_values import typed_entries
+from research_repo_tools.cargo_fingerprint import _config_directories, _config_includes
 from research_repo_tools.dependency_build_policy import SourceBuildPolicy, parse_build_policy
 from research_repo_tools.dependency_sources import (
     Ecosystem,
@@ -253,10 +255,47 @@ def configuration_paths(root: Path, ecosystem: Ecosystem) -> tuple[Path, ...]:
     """List candidate resolver configuration paths whose presence or contents can affect verification."""
     if ecosystem == "python":
         return tuple(parent / "uv.toml" for parent in (root, *root.parents))
-    paths = [parent / ".cargo" / name for parent in (root, *root.parents) for name in ("config", "config.toml")]
-    home = Path(os.environ.get("CARGO_HOME", str(Path.home() / ".cargo")))
-    paths.extend(home / name for name in ("config", "config.toml"))
-    return tuple(dict.fromkeys(paths))
+    return tuple(path for path, _ in _cargo_configuration(root, os.environ))
+
+
+def _cargo_configuration(root: Path, env: Mapping[str, str]) -> Iterator[tuple[Path, dict[str, object] | None]]:
+    """Walk Cargo inputs once, retaining optional absences for snapshot verification."""
+    budget = _InputBudget()
+    identities: dict[Path, Path | None] = {}
+
+    def candidates() -> Iterator[tuple[Path, bool]]:
+        for directory in _config_directories(root, env):
+            legacy = directory / "config"
+            yield legacy, True
+            if identities[legacy] is None:
+                yield directory / "config.toml", True
+
+    # Each frame holds the unconsumed edges of one active file. A completed
+    # file can be shared by any number of parents without expanding it again.
+    active: dict[Path | None, Iterator[tuple[Path, bool]]] = {None: candidates()}
+    while active:
+        parent = next(reversed(active))
+        edge = next(active[parent], None)
+        if edge is None:
+            del active[parent]
+            continue
+        path, optional = edge
+        first_visit = path not in identities
+        payload = budget.read(path) if first_visit else None
+        if first_visit:
+            identities[path] = path.resolve(strict=True) if payload is not None else None
+        identity = identities[path]
+        if identity is None:
+            if not optional:
+                raise ValueError(f"missing required Cargo include: {path}")
+            if first_visit:
+                yield path, None
+        elif identity in active:
+            raise ValueError("Cargo build configuration contains an include cycle")
+        elif payload is not None:
+            document = table(tomllib.loads(payload.decode("utf-8")), "Cargo configuration")
+            active[identity] = _config_includes(path, document)
+            yield path, document
 
 
 def _read_input(path: Path, limit: int) -> bytes | None:
@@ -275,6 +314,33 @@ def _read_input(path: Path, limit: int) -> bytes | None:
     return content
 
 
+class _InputBudget:
+    """Apply the same read limits during discovery and exact snapshot capture."""
+
+    def __init__(self) -> None:
+        self.remaining = MAX_SNAPSHOT_BYTES
+        self.count = 0
+
+    def read(self, path: Path) -> bytes | None:
+        if self.count >= MAX_SNAPSHOT_FILES:
+            raise ValueError("dependency snapshot exceeds the file-count limit")
+        self.count += 1
+        content = _read_input(path, min(MAX_SNAPSHOT_FILE_BYTES, self.remaining))
+        if content is not None:
+            self.remaining -= len(content)
+        return content
+
+
+def _bounded_inputs(paths: Iterable[Path]) -> Iterator[tuple[Path, bytes | None]]:
+    """Read each distinct path once within the dependency snapshot limits."""
+    seen = set()
+    budget = _InputBudget()
+    for path in paths:
+        if path not in seen:
+            seen.add(path)
+            yield path, budget.read(path)
+
+
 @dataclass(frozen=True, slots=True)
 class InputSnapshot:
     """Exact bytes and absence assertions, rechecked around all effects."""
@@ -285,20 +351,7 @@ class InputSnapshot:
     @classmethod
     def capture(cls, paths: tuple[Path, ...]) -> InputSnapshot:
         """Capture bounded input bytes, absent paths, and the resolver environment."""
-        files = []
-        seen = set()
-        remaining = MAX_SNAPSHOT_BYTES
-        for path in paths:
-            if path in seen:
-                continue
-            if len(seen) >= MAX_SNAPSHOT_FILES:
-                raise ValueError("dependency snapshot exceeds the file-count limit")
-            seen.add(path)
-            content = _read_input(path, min(MAX_SNAPSHOT_FILE_BYTES, remaining))
-            if content is not None:
-                remaining -= len(content)
-            files.append((path, content))
-        return cls(tuple(files), _environment())
+        return cls(tuple(_bounded_inputs(paths)), _environment())
 
     @property
     def digest(self) -> str:

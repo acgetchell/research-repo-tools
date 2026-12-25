@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import cast
 from urllib.parse import quote
 
-from research_repo_tools.complete_runs import RUN_SCHEMA_V4, RUN_SCHEMA_V6, RUN_SCHEMA_V7, run_identity
+from research_repo_tools.complete_runs import run_identity
 from research_repo_tools.criterion import COMPARISON_SCHEMA, _markdown_text, _unit, parse_comparison
 from research_repo_tools.evidence import (
     Evidence,
@@ -350,12 +350,15 @@ def _load_publication(
     _validate_distinct_paths(tuple(_path(root, name) for name in (configuration, *names.values())))
     if schema == 1 and retained.payload_schema != COMPARISON_SCHEMA:
         raise ValueError(f"publication schema 1 requires {COMPARISON_SCHEMA}; use schema 2 for complete-run evidence ({retained.payload_schema})")
-    if schema == 2:
-        from research_repo_tools.complete_runs import validate_run_evidence
+    from research_repo_tools.complete_runs import validate_run_evidence
+    from research_repo_tools.scheduled_runs import ScheduledRun, select_trial
+    from research_repo_tools.suite_runs import SuiteRun
 
-        if retained.payload_schema == RUN_SCHEMA_V6:
+    run = validate_run_evidence(retained) if schema == 2 else None
+    current_only = isinstance(run, SuiteRun) and run.current_only
+    if schema == 2:
+        if isinstance(run, SuiteRun) and run.first_release:
             raise ValueError("first-release evidence requires complete-run report promotion")
-        validate_run_evidence(retained)
         if "release" in raw and "measurement" not in raw:
             raise ValueError("publication release policy requires a measurement declaration")
         if "measurement" in raw:
@@ -377,18 +380,18 @@ def _load_publication(
 
                 if not isinstance(measurement, SuiteMeasurementPlan):
                     raw = ChainMap(raw, {"current-sources": list(measurement.sources), "current-harness": list(measurement.harness)})
-        if retained.payload_schema == RUN_SCHEMA_V7 and (raw.get("comparisons") or "svg" in raw):
+        if current_only and (raw.get("comparisons") or "svg" in raw):
+            if isinstance(run, SuiteRun) and run.comparison_skipped:
+                raise ValueError("current-only series publication requires absolute timings")
             raise ValueError("initial series baseline publication requires absolute timings")
         if (
             not artifacts_only
-            and retained.payload_schema != RUN_SCHEMA_V7
+            and not current_only
             and dict(dict(retained.sources)["current"].context)["release"] == dict(dict(retained.sources)["baseline"].context)["release"]
         ):
             raise ValueError("same-release local comparisons cannot be published as release documentation")
     selected_trial = None
-    from research_repo_tools.scheduled_runs import SCHEDULED_RUN_SCHEMA, select_trial
-
-    if retained.payload_schema == SCHEDULED_RUN_SCHEMA:
+    if isinstance(run, ScheduledRun):
         if "trial" not in raw:
             raise ValueError("scheduled README publication requires an explicit trial")
         from research_repo_tools.complete_runs import _integer
@@ -397,7 +400,8 @@ def _load_publication(
         retained = select_trial(retained, selected_trial[0])
     elif "trial" in raw:
         raise ValueError("trial selection requires scheduled evidence")
-    phases = ("current",) if retained.payload_schema == RUN_SCHEMA_V7 else ("baseline", "current")
+    suite_evidence = isinstance(run, (SuiteRun, ScheduledRun))
+    phases = ("current",) if current_only else ("baseline", "current")
     if require_all_phases and set(identities) != set(phases):
         raise ValueError(f"README publication requires explicit release and revision assertions for {', '.join(phases)}")
     if set(identities) - set(phases):
@@ -480,11 +484,11 @@ def _load_publication(
             "baseline" in releases and _tag_version(releases["current"]) <= _tag_version(releases["baseline"])
         ):
             raise ValueError("prepare policy requires prospective working-tree evidence newer than its baseline")
-        if retained.payload_schema not in {RUN_SCHEMA_V4, RUN_SCHEMA_V7} and not {"current-sources", "current-harness"} <= raw.keys():
+        if not suite_evidence and not {"current-sources", "current-harness"} <= raw.keys():
             raise ValueError("prepare policy requires current-sources and current-harness inventories")
     inventories: list[GlobCheck] = []
     files = _CrateInputs(root, dict(crate_archives or {}), inputs, inventories)
-    if retained.payload_schema in {RUN_SCHEMA_V4, RUN_SCHEMA_V7}:
+    if suite_evidence:
         if {"current-sources", "current-harness"} & raw.keys():
             raise ValueError("suite evidence derives current input checks from its per-suite declarations")
         if not artifacts_only or tag_policy == "prepare":
@@ -582,7 +586,7 @@ def _load_publication(
             _validate_distinct_paths(tuple(_path(root, name) for name in (_string(raw["document"], "document"), *figures)))
         for selection in run_checks:
             _validate_distinct_paths((root / selection.archive, *(_path(root, name) for name in figures)))
-        if retained.payload_schema in {RUN_SCHEMA_V4, RUN_SCHEMA_V7} and tag_policy == "prepare":
+        if suite_evidence and tag_policy == "prepare":
             paths = tuple(dict.fromkeys([*(name for name in inputs if name != configuration), *figures]))
             checks.append(GitCheck(releases["current"], paths, allow_missing=True))
         plan = plan_outputs(root, figures, inputs=inputs | files.archives)
