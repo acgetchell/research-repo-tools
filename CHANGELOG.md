@@ -246,6 +246,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Explain how to revalidate an amended candidate, check the merge commit
   and follow the original run through manual registry approval.
 
+- Require Rust 1.101 for trimmed Cargo profiles [`7efc93d`](https://github.com/acgetchell/research-repo-tools/commit/7efc93d613356c6fc3c61b7833d47473e17dd229)
+
+  Check declared root minimums before applying trim-paths. Explain how to
+  raise rust-version manually or opt into supplier-managed minimums.
+
+  Register Cargo and compiler rollback before the first rename so an
+  interrupt during backup cleanup cannot leave a partial update. Cover
+  recovery, profile placement and invalid release asset responses.
+
 ### Maintenance
 
 - Bump astral-sh/setup-uv [#360](https://github.com/acgetchell/research-repo-tools/pull/360)
