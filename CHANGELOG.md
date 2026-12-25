@@ -41,6 +41,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Check fixed baseline inventories before preparation and replay, and narrow per-case counts to the shared workloads. Use the configured uv for pruning,
   preserve managed Python in offline tests and exercise native cleanup preview explicitly.
 
+- Inherit Cargo path trimming defaults [`ab8baa5`](https://github.com/acgetchell/research-repo-tools/commit/ab8baa58ef1ff027f44c32bca7849dfd3f097146)
+
+  With `inherit-rust = true`, toolchain adoption and `just update` set
+  `trim-paths = "all"` in the root Cargo manifest’s `dev` and `release`
+  profiles. Tests and benchmarks inherit these defaults unless they
+  override them.
+
+  Report profile drift in `toolchain check` even when the compiler is
+  current. Leave repositories without a root `Cargo.toml` unchanged.
+
 ### Changed
 
 - Simplify Python workflows and strengthen validation and recovery [#381](https://github.com/acgetchell/research-repo-tools/pull/381)
