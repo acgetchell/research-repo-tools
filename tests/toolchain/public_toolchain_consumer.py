@@ -37,6 +37,7 @@ from research_repo_tools import (
 from research_repo_tools.toolchain_clean import apply_clean, plan_clean
 from research_repo_tools.toolchain_config import CargoTool, RustToolchain, Toolchain, load
 from tests.doubles import Recorder, attribute, raises, returns, scripted, substitute, temporary_mapping
+from tests.fixture_environment import uv_environment
 from tests.fixtures import FIXTURES, http_response, link_directory
 
 
@@ -789,8 +790,8 @@ class TestManagedReleaseConsumer:
 def test_aggregate_clean_prunes_only_the_selected_uv_cache_from_uv_run(tmp_path: Path) -> None:
     root = tmp_path.resolve()
     cache = root / "shared uv cache"
-    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("UV_")}
-    env.update(UV_CACHE_DIR=str(cache), UV_LOCK_TIMEOUT="3", UV_OFFLINE="1", UV_PYTHON_DOWNLOADS="never", RESEARCH_REPO_TOOLS_HOME=str(root / "managed"))
+    env = uv_environment(cache)
+    env.update(UV_LOCK_TIMEOUT="3", UV_OFFLINE="1", UV_PYTHON_DOWNLOADS="never", RESEARCH_REPO_TOOLS_HOME=str(root / "managed"))
     version = process.run_command("uv", ["--version"], cwd=root, env=env).stdout.split()[1]
     (root / "pyproject.toml").write_bytes(f'[tool.uv]\nrequired-version="=={version}"\n'.encode())
     (root / ".python-version").write_bytes(b"3.15\n")

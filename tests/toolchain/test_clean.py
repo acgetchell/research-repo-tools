@@ -48,7 +48,7 @@ def install(path):
 
 def test_aggregate_cleanup_shares_preview_apply_and_retention(owned, tmp_path, capsys, monkeypatch):
     pruned = []
-    monkeypatch.setattr(cleanup, "_prune", pruned.append)
+    monkeypatch.setattr(cleanup, "_prune", lambda config: pruned.append(config.root))
     settings, runtime = owned
     obsolete = install(runtime.cargo_root(runtime.plan.cargo[0]).with_name("2.13.0"))
     retained = consumer(tmp_path / "retained", cargo="2.13.0")
@@ -65,6 +65,18 @@ def test_aggregate_cleanup_shares_preview_apply_and_retention(owned, tmp_path, c
     shard.write_bytes(b"more data")
     assert cli.main(["--root", str(settings.root), "clean", "--apply"]) == 0
     assert not shard.exists() and not obsolete.exists()
+
+
+def test_aggregate_cleanup_stops_before_deletion_if_coverage_changes(owned, monkeypatch, capsys):
+    settings, runtime = owned
+    obsolete = install(runtime.cargo_root(runtime.plan.cargo[0]).with_name("2.13.0"))
+    shard = settings.root / ".coverage.worker"
+    shard.write_bytes(b"old data")
+    monkeypatch.setattr(cleanup.coverage_clean, "print_plan", lambda _: shard.write_bytes(b"new coverage data"))
+    assert cli.main(["--root", str(settings.root), "clean"]) == 1
+    assert "coverage inventory changed" in capsys.readouterr().err
+    assert shard.read_bytes() == b"new coverage data"
+    assert (obsolete / "sentinel").read_bytes() == b"fixture\r\n"
 
 
 def test_aggregate_invalid_tool_plan_does_not_remove_coverage(owned, tmp_path):
@@ -402,6 +414,29 @@ def test_review_rechecks_before_deletion(owned, monkeypatch, change):
     assert (run / "lease").exists() == (change == "lease")
 
 
+def test_review_cleanup_preserves_proof_changed_after_lease(owned, monkeypatch):
+    settings, runtime = owned
+    run = _review(runtime.base, settings.root, 1)
+    monkeypatch.setattr(review_clean, "_head", lambda _: "b" * 40)
+    plan = review_clean.plan_clean(runtime.base)
+    marker = run / "finished.json"
+    proof = run / "proof/nested/sentinel"
+    unlink = Path.unlink
+
+    def change_proof(path, *args, **kwargs):
+        unlink(path, *args, **kwargs)
+        if path == marker:
+            assert (run / "lease").is_dir()
+            proof.write_bytes(b"new proof after lease")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", change_proof)
+        with pytest.raises(ValueError, match="review file changed during cleanup"):
+            review_clean.apply_clean(plan)
+    assert proof.read_bytes() == b"new proof after lease"
+    assert not marker.exists() and not (run / "lease").exists()
+
+
 @pytest.mark.parametrize("relative", ["proof/nested/sentinel", "finished.json"])
 def test_read_only_review_entries_are_removable_after_revalidation(owned, monkeypatch, relative):
     settings, runtime = owned
@@ -523,7 +558,7 @@ def test_review_and_cache_diagnostics_redact_credentials(owned, capsys, monkeypa
         return subprocess.CompletedProcess(args, 0, f"pruned {token}\n", "warning https://user:pass@example.org/cache\n")
 
     monkeypatch.setattr(cleanup, "run_command", prune)
-    cleanup._prune(settings.root)
+    cleanup._prune(settings)
     output = capsys.readouterr()
     assert "pruned" in output.out and token not in output.out
     assert "warning" in output.err and "user:pass" not in output.err
@@ -536,6 +571,7 @@ def test_incomplete_or_inconsistent_review_ownership_never_confers_deletion(owne
         [
             {"run": "0" * 31 + "1"},
             {"checkout": str(settings.root / "missing")},
+            {"checkout": "relative"},
             {"schema": "unknown"},
             {"commit": "not a commit"},
             {"commit": "a" * 64, "handoff": {"from": "a" * 64, "to": "c" * 40, "verified": True}},
@@ -545,6 +581,8 @@ def test_incomplete_or_inconsistent_review_ownership_never_confers_deletion(owne
         ]
     ):
         _review(runtime.base, settings.root, index, **fields)
+    oversized = _review(runtime.base, settings.root, 10) / "finished.json"
+    oversized.write_bytes(oversized.read_bytes().ljust(16385))
     active = _review(runtime.base, settings.root, 11)
     (active / "finished.json").unlink()
     marker = _review(runtime.base, settings.root, 12) / "finished.json"
@@ -563,6 +601,21 @@ def test_review_cleanup_rejects_directory_aliases(owned, monkeypatch):
     run = _review(runtime.base, settings.root, 2)
     link_directory(run / "proof/alias", settings.root)
     assert review_clean.plan_clean(runtime.base) == ()
+
+
+def test_cache_pruning_uses_the_configured_uv_under_the_consumer_root(owned, monkeypatch):
+    settings, _ = owned
+    manifest = settings.root / "pyproject.toml"
+    manifest.write_bytes(manifest.read_bytes() + b'[tool.research-repo-tools.deps]\nuv="custom tools/uv"\n')
+    calls = []
+
+    def prune(command, args, *, cwd, **kwargs):
+        calls.append((command, args, cwd))
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(cleanup, "run_command", prune)
+    assert cli.main(["--root", str(settings.root), "clean"]) == 0
+    assert calls == [(str(settings.root / "custom tools/uv"), ["cache", "prune"], settings.root)]
 
 
 @pytest.mark.parametrize("failure", [True, False])

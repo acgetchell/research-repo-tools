@@ -44,7 +44,7 @@ from research_repo_tools.candidate_reuse import (
 )
 from research_repo_tools.cli import main, parser
 from research_repo_tools.common_measurement import DiscoveredSeries, DiscoveryPolicy, _validate_phase_identity, validate_run_policy
-from research_repo_tools.complete_runs import RUN_SCHEMA_V7, render_run, run_identity, validate_run_evidence
+from research_repo_tools.complete_runs import RUN_SCHEMA_V7, CompletePolicy, PerCaseCounts, UniformCount, render_run, run_identity, validate_run_evidence
 from research_repo_tools.evidence import Evidence, deterministic_json, parse_evidence, serialize_evidence
 from research_repo_tools.measurement import load_measurement, measure_pair
 from research_repo_tools.measurement_checkpoints import Checkpoint, open_checkpoint
@@ -1825,6 +1825,10 @@ class TestSuiteAcquisition(AcquisitionCase):
         pair = SeriesPair(PAIR.current, PAIR.baseline, history)
         with pytest.raises(ValueError, match="current-only"):
             Preparation("example/library", history.declaration, "0" * 64, "1.1.0", pair, "b" * 40, "a" * 40, True, order="version")
+        with pytest.raises(ValueError, match="cannot include a baseline revision"):
+            Preparation(
+                "example/library", history.declaration, "0" * 64, "1.1.0", SeriesBaseline(PAIR.current, history), "b" * 40, "a" * 40, True, order="version"
+            )
 
     def test_series_successor_omits_history_but_requires_current_peer_and_full_inventory(self):
         from research_repo_tools.source_exports import capture_source
@@ -1877,7 +1881,8 @@ class TestSuiteAcquisition(AcquisitionCase):
         with pytest.raises(ValueError, match="declaration|policy"):
             validate_run_policy(evidence, replace(declaration, history_policy="paired"), release=True)
 
-    def test_compatible_history_restricts_native_discovery_within_one_suite(self):
+    @pytest.fixture
+    def compatible_history(self):
         # Native discovery still lists an old case. The benchmark command is
         # configured to time only the stable case in both revisions.
         self.revisions[PAIR.baseline]["apis.json"] = b'{"shared":{"extra_cases":["shared/retired"]}}'
@@ -1885,6 +1890,17 @@ class TestSuiteAcquisition(AcquisitionCase):
         previous = PublishedWorkloads(replace(series, workloads=(("shared", ("shared/case", "shared/retired")),)), (("shared", "shared-v1"),))
         selected = replace(plan(self.log, ("shared",)), benchmark_series=series, history_policy="compatible", schedule=TrialSchedule(1, SequentialOrder()))
         history = SeriesHistory(series.declaration, ((PAIR.baseline, 1, "a" * 40, previous.digest),), "compatible", previous)
+        return selected, history
+
+    @pytest.mark.parametrize("per_case", [False, True])
+    def test_compatible_history_restricts_native_discovery_within_one_suite(self, compatible_history, per_case):
+        selected, history = compatible_history
+        if per_case:
+            (suite,) = selected.suites
+            baseline = suite.measurement.baseline
+            counts = PerCaseCounts((("shared/case", 2), ("shared/retired", 7)))
+            measured = replace(suite.measurement, baseline=replace(baseline, policy=replace(baseline.policy, sampling=counts)))
+            selected = replace(selected, suites=(replace(suite, measurement=measured),))
         evidence = self.acquire_series(selected, history.selection(selected, PAIR.current))
         validate_run_policy(evidence, selected, release=True)
         trial = select_trial(evidence, 1)
@@ -1892,6 +1908,8 @@ class TestSuiteAcquisition(AcquisitionCase):
         _, sample, source = run.observation("baseline", "shared/case")
         assert json.loads(dict(source.context)["discovery-inventory"])["suites"]["shared"] == ["shared/case", "shared/retired"]
         assert sample.policy.expected == ("shared/case",)
+        if per_case:
+            assert sample.policy.sampling == PerCaseCounts((("shared/case", 2),))
         assert not comparison_incompatibilities(trial, ("baseline", "shared/case"), ("current", "shared/case"))
         assert b"shared/retired: retired workload" in render_run(evidence)
         layout = RunLayout((SeriesSelection("shared/current", "Current", (("case", "shared/case"),)),), (RunRow("case", "Case"),), "median", "ns")
@@ -1904,6 +1922,87 @@ class TestSuiteAcquisition(AcquisitionCase):
         context["discovery-inventory"] = json.dumps(inventory, sort_keys=True)
         with pytest.raises(ValueError, match="omits required"):
             parse_suite_run(replace(trial, payload=deterministic_json(damaged)))
+
+    def test_compatible_history_requires_counts_and_discovery_for_selected_cases(self, compatible_history):
+        selected, _ = compatible_history
+        policy = selected.suites[0].measurement.baseline.policy
+        assert isinstance(policy, DiscoveryPolicy)
+        inventory = ("shared/case", "shared/retired")
+        counts = PerCaseCounts((("shared/retired", 7),))
+        with pytest.raises(ValueError, match="sample count inventory differs"):
+            replace(policy, sampling=counts).resolve(inventory, selection=("shared/case",))
+        with pytest.raises(ValueError, match="sample count inventory differs"):
+            replace(policy, sampling=counts).resolve(inventory)
+        with pytest.raises(ValueError, match="baseline discovery omits required IDs"):
+            policy.resolve(("shared/retired",), selection=("shared/case",))
+
+    def test_compatible_fixed_baseline_rejects_retired_cases_before_preparation(self, compatible_history):
+        selected, history = compatible_history
+        (suite,) = selected.suites
+        fixed = CompletePolicy(("shared/case", "shared/retired"), sampling=UniformCount(2))
+        measured = replace(suite.measurement, baseline=replace(suite.measurement.baseline, policy=fixed))
+        selected = replace(selected, suites=(replace(suite, measurement=measured),))
+        with pytest.raises(ValueError, match="fixed baseline"):
+            self.acquire_series(selected, history.selection(selected, PAIR.current))
+        assert not self.log.exists()
+
+    def test_compatible_fixed_baseline_rechecks_the_intersection_on_replay(self, compatible_history):
+        from research_repo_tools.trial_recovery import replay_trial
+
+        selected, history = compatible_history
+        (suite,) = selected.suites
+        fixed = CompletePolicy(("shared/case",), sampling=UniformCount(2))
+        measured = replace(suite.measurement, baseline=replace(suite.measurement.baseline, policy=fixed))
+        selected = replace(selected, suites=(replace(suite, measurement=measured),))
+        evidence = self.acquire_series(selected, history.selection(selected, PAIR.current))
+        validate_run_policy(evidence, selected, release=True)
+        segment = json.loads(evidence.payload)["trials"][0]["lifecycle"]["events"][0]
+        assert replay_trial([segment], selected, 1, history=history).prepared is not None
+        # If the retired case returns, it must also appear in the prepared baseline.
+        assert history.previous is not None
+        expanded = replace(selected, benchmark_series=history.previous.series)
+        with pytest.raises(ValueError, match="fixed baseline"):
+            replay_trial([segment], expanded, 1, history=history)
+
+    def test_compatible_history_rejects_inconsistent_declarations(self, compatible_history):
+        selected, history = compatible_history
+        assert history.previous is not None
+        with pytest.raises(ValueError, match="requires a declared benchmark series"):
+            replace(selected, benchmark_series=None)
+        with pytest.raises(ValueError, match="unscheduled"):
+            replace(selected, history_policy="current-only")
+        with pytest.raises(ValueError, match="unexpected predecessor inventory"):
+            replace(history, policy="current-only")
+        with pytest.raises(ValueError, match="historical contracts differ"):
+            replace(history.previous, contracts=(("other", "shared-v1"),))
+
+    def test_compatible_history_omits_ratio_when_correctness_gates_differ(self, compatible_history):
+        selected, history = compatible_history
+        (suite,) = selected.suites
+        baseline = suite.measurement.baseline
+        gate = (baseline.gate[0], "-I", *baseline.gate[1:])
+        measured = replace(suite.measurement, baseline=replace(baseline, gate=gate))
+        selected = replace(selected, suites=(replace(suite, measurement=measured),))
+        evidence = self.acquire_series(selected, history.selection(selected, PAIR.current))
+        validate_run_policy(evidence, selected, release=True)
+        trial = select_trial(evidence, 1)
+        assert "correctness protocols differ" in comparison_incompatibilities(trial, ("baseline", "shared/case"), ("current", "shared/case"))
+        line = next(line for line in render_run(evidence).splitlines() if line.startswith(b"| shared/case |"))
+        assert b"unavailable" in line and b"correctness protocols differ" in line
+
+    def test_compatible_history_keeps_absolute_timings_when_no_workloads_overlap(self, compatible_history):
+        selected, history = compatible_history
+        assert history.previous is not None
+        retired = replace(history.previous.series, workloads=(("shared", ("shared/retired",)),))
+        previous = replace(history.previous, series=retired)
+        history = replace(history, previous=previous, releases=((PAIR.baseline, 1, "a" * 40, previous.digest),))
+        evidence = self.acquire_series(selected, history.selection(selected, PAIR.current))
+        validate_run_policy(evidence, selected, release=True)
+        trial = parse_suite_run(select_trial(evidence, 1))
+        assert [(name, phase) for name, phase, _, _ in trial.observations] == [("shared", "current")]
+        report = render_run(evidence)
+        assert b"shared/case: no shared workloads" in report
+        assert b"shared/retired: retired workload" in report
 
     def test_compatible_history_distinguishes_changed_new_and_retired_cases(self):
         self.revisions[PAIR.current]["apis.json"] = b'{"shared":{"estimate":10},"later":{},"new":{}}'

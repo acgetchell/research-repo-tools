@@ -107,12 +107,18 @@ class DiscoveryPolicy(_SampleSettings):
 
     def resolve(self, expected: tuple[str, ...], *, selection: tuple[str, ...] | None = None) -> CompletePolicy:
         """Bind the complete discovery result or a verified historical selection."""
+        sampling = self.sampling
         if selection is not None:
-            missing = set(selection) - set(expected)
-            if missing:
+            selected = set(selection)
+            if missing := selected - set(expected):
                 raise ValueError(f"baseline discovery omits required IDs: {sorted(missing)}")
+            if isinstance(sampling, PerCaseCounts):
+                counts = dict(sampling.assignments)
+                if missing := selected - counts.keys():
+                    raise ValueError(f"sample count inventory differs: missing={sorted(missing)}")
+                sampling = PerCaseCounts(tuple((name, counts[name]) for name in selection))
             expected = selection
-        return CompletePolicy(expected, statistics=self.statistics, confidence_level=self.confidence_level, unit=self.unit, sampling=self.sampling)
+        return CompletePolicy(expected, statistics=self.statistics, confidence_level=self.confidence_level, unit=self.unit, sampling=sampling)
 
 
 @dataclass(frozen=True, slots=True)

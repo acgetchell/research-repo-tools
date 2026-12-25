@@ -203,7 +203,7 @@ class SuiteMeasurementPlan:
         return current
 
     def baseline_selection(self, suite: str, history: SeriesHistory | None) -> tuple[str, ...] | None:
-        """Restrict only optional historical discovery to the verified intersection."""
+        """Require compatible baselines to measure exactly the shared workloads."""
         if self.history_policy != "compatible":
             return None
         if history is None or history.previous is None:
@@ -211,6 +211,9 @@ class SuiteMeasurementPlan:
         selection = self.required(suite, "baseline", history)
         if not selection:
             raise ValueError("baseline discovery requires a shared workload")
+        policy = next(item.measurement.baseline.policy for item in self.suites if item.name == suite)
+        if isinstance(policy, CompletePolicy) and policy.expected != selection:
+            raise ValueError(f"fixed baseline inventory for {suite} must match the shared workloads")
         return selection
 
     def validate_release(self, release: str) -> None:

@@ -142,3 +142,7 @@ class TestCargoDocumentation:
         with temporary_mapping(os.environ, {"RUSTC_BOOTSTRAP": "1"}):
             with pytest.raises(ValueError, match="requires RUSTC_BOOTSTRAP to be unset"):
                 check_documentation(self.root, "docs-fixture")
+        (self.root / ".cargo").mkdir(exist_ok=True)
+        (self.root / ".cargo/config.toml").write_bytes(b'[env]\nRUSTC_BOOTSTRAP = { value = "1", force = true }\n')
+        with pytest.raises(ValueError, match=r"requires RUSTC_BOOTSTRAP to be unset in .*config\.toml"):
+            check_documentation(self.root, "docs-fixture")

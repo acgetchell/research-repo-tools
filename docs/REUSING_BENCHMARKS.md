@@ -265,10 +265,17 @@ correctness gates, complete samples, provenance and uncertainty remain required.
 
 For compatible comparisons, declare the exact **current** inventory. Include
 only matching IDs from the previous release in the baseline command of a
-shared suite. Native discovery may list retired cases. The evidence retains
-that full list and binds the baseline sampling policy to the shared IDs.
-Missing shared IDs and unexpected timing output fail validation. Split workloads with different semantic contracts into separate
-suites. A new suite or changed contract runs only on the current release.
+shared suite. Use the harness's own filters to limit timing. RRT runs the
+declared command unchanged. Native discovery may list retired cases and the
+evidence retains that full list.
+
+When using per-case counts, provide a count for every shared ID. Acquisition
+and replay ignore counts for retired cases. A fixed baseline inventory must
+match the shared IDs exactly. Missing shared IDs and unexpected timing output
+fail validation.
+
+Split workloads with different semantic contracts into separate suites.
+A new suite or changed contract runs only on the current release.
 Retired workloads stay in the archive. The report explains each omission.
 Matching IDs alone cannot justify a ratio. The measured inputs, harness,
 commands, sample counts, host, environment and configured compatibility

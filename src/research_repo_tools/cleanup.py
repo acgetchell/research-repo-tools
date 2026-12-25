@@ -11,11 +11,12 @@ from research_repo_tools._diagnostics import redact_credentials
 from research_repo_tools.process import ExecutableNotFoundError, run_command
 
 
-def _prune(root: Path) -> None:
+def _prune(settings: config.Config) -> None:
+    uv = settings.executable(settings.deps.uv)
     env = dict(os.environ)
     env.setdefault("UV_LOCK_TIMEOUT", "5")
     try:
-        result = run_command("uv", ["cache", "prune"], cwd=root, env=env, check=False, errors="replace", timeout=600)
+        result = run_command(uv, ["cache", "prune"], cwd=settings.root, env=env, check=False, errors="replace", timeout=600)
     except (ExecutableNotFoundError, OSError, subprocess.TimeoutExpired) as error:
         reason = redact_credentials(str(error))
         raise RuntimeError(f"Shared uv cache unavailable or busy. Check uv and retry after other uv processes exit. {reason}") from error
@@ -46,4 +47,4 @@ def clean(settings: config.Config, *, config_path: Path | None, keep_roots: tupl
     coverage_clean.apply_clean(coverage)
     print(f"Removed {len(coverage.removals)} coverage entries.")
     review_clean.apply_clean(reviews)
-    _prune(settings.root)
+    _prune(settings)

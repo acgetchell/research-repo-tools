@@ -347,10 +347,10 @@ uses individual files followed by empty directories, never a recursive sweep.
 An I/O failure stops cleanup, reports that earlier removals remain applied, and
 requires a fresh preview after resolving the cause. Aggregate cleanup plans
 tool, coverage and review removals before deleting anything. It applies them
-in that order, then runs `uv cache prune`. uv selects unused entries across
-projects at execution time. Earlier deletions remain in effect if a later
-step fails. `--keep-root` retains other consumers' tool pins and leaves their
-coverage alone.
+in that order, then runs `uv cache prune` using the executable configured by
+`deps.uv` (default `uv`). uv selects unused entries across projects at execution
+time. Earlier deletions remain in effect if a later step fails. `--keep-root`
+retains other consumers' tool pins and leaves their coverage alone.
 
 ## Installing and recovering tools
 
